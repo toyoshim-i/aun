@@ -1318,3 +1318,979 @@ pub(super) fn avoid_post_rot_mask_spill_via_push_de(
 
     out
 }
+
+fn has_fallthrough_into(kinds: &[RuleKind], start: usize, hdr: usize) -> bool {
+    let mut prev = hdr;
+    while prev > start {
+        prev -= 1;
+        match &kinds[prev] {
+            RuleKind::EmptyOrComment => continue,
+            RuleKind::Label(_) => return true,
+            RuleKind::Directive => return false,
+            RuleKind::Inst { inst, .. } => {
+                return !matches!(
+                    inst,
+                    LirInst::Jr { cond: None, .. }
+                        | LirInst::Jp { cond: None, .. }
+                        | LirInst::JpInd(_)
+                        | LirInst::Ret(None)
+                        | LirInst::Reti
+                        | LirInst::Retn
+                        | LirInst::Halt
+                );
+            }
+        }
+    }
+    false
+}
+
+fn has_external_entry(
+    kinds: &[RuleKind],
+    label_pos: &HashMap<&str, usize>,
+    start: usize,
+    end: usize,
+    hdr: usize,
+    be: usize,
+) -> bool {
+    kinds
+        .iter()
+        .enumerate()
+        .take(end)
+        .skip(start)
+        .any(|(idx, k)| {
+            if idx >= hdr && idx <= be {
+                return false;
+            }
+            let RuleKind::Inst { inst, .. } = k else {
+                return false;
+            };
+            let tgt = match inst {
+                LirInst::Djnz(t)
+                | LirInst::Jr { target: t, .. }
+                | LirInst::Jp { target: t, .. } => Some(t.as_str()),
+                _ => None,
+            };
+            tgt.and_then(|t| label_pos.get(t))
+                .is_some_and(|&tp| tp >= hdr && tp <= be)
+        })
+}
+
+/// Pass 5 (#932): Hoist loop-carried spilled `HL` pointers, paired `ex de, hl` + memory-loaded
+/// `DE` strides, and single-BB loop-invariant `ld a, r` loads out of small inner loops.
+pub(super) fn hoist_loop_carried_hl_ptr_and_de_stride(
+    lines: &[LirLine],
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+) -> LineBuffer {
+    let stage1 = hoist_general_loop_hl_cursor(lines, fn_private_ranges);
+    let stage2 = hoist_ex_de_hl_mem_stride(&stage1, fn_private_ranges);
+    hoist_single_bb_invariant_ld_a_reg(&stage2)
+}
+
+/// Sub-pass 5a (#932): Generalize `keep_multiblock_djnz_cursor_in_hl` to any single-entry loop
+/// (`djnz`, conditional `jr`/`jp`, or unconditional `jr`/`jp` with conditional `ret` exits)
+/// where `HL` exclusively holds a private `__aun_ram` pointer.
+fn hoist_general_loop_hl_cursor(
+    lines: &[LirLine],
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+) -> LineBuffer {
+    if fn_private_ranges.is_empty() {
+        return lines.to_vec().into();
+    }
+    let uchiguri_base = super::detect_uchiguri_base(lines).unwrap_or(0);
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let fn_spans = collect_fn_spans(lines, &kinds);
+    let mut out = LineBuffer::with_capacity(lines.len() + 8);
+    let hl_mask = RegSet::r16(Reg16::HL);
+
+    for (start, end) in fn_spans {
+        let priv_ranges = match &kinds[start] {
+            RuleKind::Label(lbl) => fn_private_ranges.get(lbl).map(Vec::as_slice),
+            _ => None,
+        };
+        let Some(priv_ranges) = priv_ranges else {
+            out.extend_from_slice(&lines[start..end]);
+            continue;
+        };
+        if priv_ranges.is_empty() {
+            out.extend_from_slice(&lines[start..end]);
+            continue;
+        }
+
+        let mut label_pos: HashMap<&str, usize> = HashMap::new();
+        for (idx, kind) in kinds.iter().enumerate().take(end).skip(start) {
+            if let RuleKind::Label(lbl) = kind {
+                label_pos.insert(lbl.as_str(), idx);
+            }
+        }
+
+        let mut delete_indices: HashSet<usize> = HashSet::new();
+        let mut insert_before: HashMap<usize, Vec<LirLine>> = HashMap::new();
+        let mut insert_after: HashMap<usize, Vec<LirLine>> = HashMap::new();
+        let mut claimed: Vec<(usize, usize)> = Vec::new();
+
+        for (be, kind) in kinds.iter().enumerate().take(end).skip(start) {
+            let (target, be_is_uncond) = match kind {
+                RuleKind::Inst {
+                    inst: LirInst::Djnz(target),
+                    ..
+                } => (target.as_str(), false),
+                RuleKind::Inst {
+                    inst: LirInst::Jr { cond, target } | LirInst::Jp { cond, target },
+                    ..
+                } => (target.as_str(), cond.is_none()),
+                _ => continue,
+            };
+            let Some(&hdr) = label_pos.get(target) else {
+                continue;
+            };
+            if !(start < hdr && hdr < be) {
+                continue;
+            }
+            if claimed.iter().any(|&(a, b)| hdr <= b && a <= be) {
+                continue;
+            }
+            if !has_fallthrough_into(&kinds, start, hdr)
+                || has_external_entry(&kinds, &label_pos, start, end, hdr, be)
+            {
+                continue;
+            }
+
+            let mut m_sym: Option<SymExpr> = None;
+            let mut load_idxs: Vec<usize> = Vec::new();
+            let mut store_idxs: Vec<usize> = Vec::new();
+            let mut early_exit_targets: Vec<usize> = Vec::new();
+            let mut hl_loaded_in_bb = false;
+            let mut body_ok = true;
+
+            for idx in (hdr + 1)..be {
+                if is_non_volatile_barrier(&lines[idx]) || lines[idx].inline_asm {
+                    body_ok = false;
+                    break;
+                }
+                match &kinds[idx] {
+                    RuleKind::EmptyOrComment => continue,
+                    RuleKind::Label(_) => {
+                        hl_loaded_in_bb = false;
+                        continue;
+                    }
+                    RuleKind::Directive => {
+                        body_ok = false;
+                        break;
+                    }
+                    RuleKind::Inst { inst, .. } => match inst {
+                        LirInst::Call { .. }
+                        | LirInst::Ret(None)
+                        | LirInst::Reti
+                        | LirInst::Retn
+                        | LirInst::JpInd(_)
+                        | LirInst::Raw(_) => {
+                            body_ok = false;
+                            break;
+                        }
+                        LirInst::Ret(Some(_)) => {
+                            let hl_live_on_ret =
+                                lines[idx].annotations.live.as_ref().is_none_or(|regs| {
+                                    regs.iter().any(|r| matches!(r, Reg8::H | Reg8::L))
+                                });
+                            if hl_live_on_ret {
+                                body_ok = false;
+                                break;
+                            }
+                        }
+                        LirInst::Jr { target: t, .. }
+                        | LirInst::Jp { target: t, .. }
+                        | LirInst::Djnz(t) => {
+                            if let Some(&tp) = label_pos.get(t.as_str()) {
+                                if tp > be {
+                                    early_exit_targets.push(tp);
+                                } else if tp < hdr {
+                                    body_ok = false;
+                                    break;
+                                }
+                            } else {
+                                body_ok = false;
+                                break;
+                            }
+                        }
+                        LirInst::Ld16Mem {
+                            dst: Reg16::HL,
+                            addr,
+                        } => {
+                            if !is_private_aun_ram(addr, uchiguri_base, priv_ranges) {
+                                body_ok = false;
+                                break;
+                            }
+                            if let Some(ref existing) = m_sym {
+                                if existing != addr {
+                                    body_ok = false;
+                                    break;
+                                }
+                            } else {
+                                m_sym = Some(addr.clone());
+                            }
+                            load_idxs.push(idx);
+                            hl_loaded_in_bb = true;
+                        }
+                        LirInst::St16Mem {
+                            addr,
+                            src: Reg16::HL,
+                        } => {
+                            if m_sym.as_ref() != Some(addr) || !hl_loaded_in_bb {
+                                body_ok = false;
+                                break;
+                            }
+                            store_idxs.push(idx);
+                        }
+                        LirInst::StHlInd8 { .. }
+                        | LirInst::Ld8 {
+                            src: Op8::HlInd, ..
+                        }
+                        | LirInst::Alu8 {
+                            src: Op8::HlInd, ..
+                        } => {
+                            if !hl_loaded_in_bb {
+                                body_ok = false;
+                                break;
+                            }
+                        }
+                        LirInst::Inc16(Reg16::HL)
+                        | LirInst::Dec16(Reg16::HL)
+                        | LirInst::Add16 { dst: Reg16::HL, .. } => {
+                            if !hl_loaded_in_bb {
+                                body_ok = false;
+                                break;
+                            }
+                            let Some(next_i) = next_code_in_block(&kinds, idx + 1, be - 1) else {
+                                body_ok = false;
+                                break;
+                            };
+                            if !matches!(
+                                &kinds[next_i],
+                                RuleKind::Inst {
+                                    inst: LirInst::St16Mem {
+                                        addr,
+                                        src: Reg16::HL,
+                                    },
+                                    ..
+                                } if m_sym.as_ref() == Some(addr)
+                            ) {
+                                body_ok = false;
+                                break;
+                            }
+                        }
+                        _ => {
+                            let eff = inst.effects();
+                            if eff.unknown
+                                || eff.reads.intersects(hl_mask)
+                                || eff.writes.intersects(hl_mask)
+                            {
+                                body_ok = false;
+                                break;
+                            }
+                        }
+                    },
+                }
+            }
+
+            let Some(m_sym) = m_sym else {
+                continue;
+            };
+            if !body_ok || load_idxs.is_empty() || store_idxs.is_empty() {
+                continue;
+            }
+            // Verify no other instruction in `(hdr + 1)..be` overlaps `m_sym`.
+            let other_mem_overlap = ((hdr + 1)..be).any(|idx| {
+                !load_idxs.contains(&idx)
+                    && !store_idxs.contains(&idx)
+                    && sym_overlaps_word(&lines[idx], &m_sym)
+            });
+            if other_mem_overlap {
+                continue;
+            }
+            // Reject if `m_sym`'s address is taken as an immediate anywhere in the function.
+            let addr_taken = kinds[start..end].iter().any(|k| {
+                matches!(
+                    k,
+                    RuleKind::Inst {
+                        inst: LirInst::Ld16Imm { val, .. },
+                        ..
+                    } if val == &m_sym
+                )
+            });
+            if addr_taken {
+                continue;
+            }
+
+            let mut all_exits: Vec<usize> = Vec::new();
+            if !be_is_uncond && be + 1 < end {
+                all_exits.push(be + 1);
+            }
+            all_exits.extend_from_slice(&early_exit_targets);
+            if !all_exits.is_empty()
+                && !is_regpair_dead_from(lines, &kinds, &label_pos, end, &all_exits, Reg16::HL)
+            {
+                continue;
+            }
+            let m_read_after = !all_exits.is_empty()
+                && ((be + 1)..end).any(|k| sym_overlaps_word(&lines[k], &m_sym));
+            if m_read_after && (be_is_uncond || !early_exit_targets.is_empty()) {
+                continue;
+            }
+
+            // If the immediately preceding instruction before `hdr` is already `ld (m_sym), hl`,
+            // `HL` already holds `m_sym` on entry so no preheader reload is needed.
+            let prev_already_holds_hl = (start..hdr)
+                .rev()
+                .find(|&p| !matches!(&kinds[p], RuleKind::EmptyOrComment))
+                .is_some_and(|p| {
+                    matches!(
+                        &kinds[p],
+                        RuleKind::Inst {
+                            inst: LirInst::St16Mem {
+                                addr,
+                                src: Reg16::HL,
+                            },
+                            ..
+                        } if addr == &m_sym
+                    )
+                });
+
+            claimed.push((hdr, be));
+            for i in load_idxs {
+                delete_indices.insert(i);
+            }
+            for i in store_idxs {
+                delete_indices.insert(i);
+            }
+            if !prev_already_holds_hl {
+                insert_before
+                    .entry(hdr)
+                    .or_default()
+                    .push(LirLine::from(LirInst::Ld16Mem {
+                        dst: Reg16::HL,
+                        addr: m_sym.clone(),
+                    }));
+            }
+            if m_read_after {
+                insert_after
+                    .entry(be)
+                    .or_default()
+                    .push(LirLine::from(LirInst::St16Mem {
+                        addr: m_sym,
+                        src: Reg16::HL,
+                    }));
+            }
+        }
+
+        for (i, line) in lines.iter().enumerate().take(end).skip(start) {
+            if let Some(pre) = insert_before.get(&i) {
+                out.extend_from_slice(pre);
+            }
+            if !delete_indices.contains(&i) {
+                out.push(line.clone());
+            }
+            if let Some(post) = insert_after.get(&i) {
+                out.extend_from_slice(post);
+            }
+        }
+    }
+
+    out
+}
+
+/// Sub-pass 5b (#932): In a single-BB bottom-tested loop wrapped in `ex de, hl ... ld de, (M_sy);
+/// add hl, de; ex de, hl`, hoist `ex de, hl` and `ld de, (M_sy)` into the preheader so the
+/// pointer stays in `HL` and the invariant stride stays in `DE`.
+fn hoist_ex_de_hl_mem_stride(
+    lines: &[LirLine],
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+) -> LineBuffer {
+    if fn_private_ranges.is_empty() {
+        return lines.to_vec().into();
+    }
+    let uchiguri_base = super::detect_uchiguri_base(lines).unwrap_or(0);
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let fn_spans = collect_fn_spans(lines, &kinds);
+    let mut out = LineBuffer::with_capacity(lines.len() + 8);
+    let de_mask = RegSet::r16(Reg16::DE);
+    let hl_mask = RegSet::r16(Reg16::HL);
+
+    for (start, end) in fn_spans {
+        let priv_ranges = match &kinds[start] {
+            RuleKind::Label(lbl) => fn_private_ranges.get(lbl).map(Vec::as_slice),
+            _ => None,
+        };
+        let Some(priv_ranges) = priv_ranges else {
+            out.extend_from_slice(&lines[start..end]);
+            continue;
+        };
+        if priv_ranges.is_empty() {
+            out.extend_from_slice(&lines[start..end]);
+            continue;
+        }
+
+        let mut label_pos: HashMap<&str, usize> = HashMap::new();
+        for (idx, kind) in kinds.iter().enumerate().take(end).skip(start) {
+            if let RuleKind::Label(lbl) = kind {
+                label_pos.insert(lbl.as_str(), idx);
+            }
+        }
+
+        let mut delete_indices: HashSet<usize> = HashSet::new();
+        let mut insert_before: HashMap<usize, Vec<LirLine>> = HashMap::new();
+        let mut insert_after: HashMap<usize, Vec<LirLine>> = HashMap::new();
+        let mut claimed: Vec<(usize, usize)> = Vec::new();
+
+        for (be, kind) in kinds.iter().enumerate().take(end).skip(start) {
+            let target = match kind {
+                RuleKind::Inst {
+                    inst: LirInst::Djnz(target),
+                    ..
+                } => target.as_str(),
+                RuleKind::Inst {
+                    inst:
+                        LirInst::Jr {
+                            cond: Some(_),
+                            target,
+                        }
+                        | LirInst::Jp {
+                            cond: Some(_),
+                            target,
+                        },
+                    ..
+                } => target.as_str(),
+                _ => continue,
+            };
+            let Some(&hdr) = label_pos.get(target) else {
+                continue;
+            };
+            if !(start < hdr && hdr < be) {
+                continue;
+            }
+            if claimed.iter().any(|&(a, b)| hdr <= b && a <= be) {
+                continue;
+            }
+            if !has_fallthrough_into(&kinds, start, hdr)
+                || has_external_entry(&kinds, &label_pos, start, end, hdr, be)
+            {
+                continue;
+            }
+
+            // Locate `first_ex`, `ld de, (stride_sym)`, `add hl, de`, `last_ex` in `(hdr + 1)..be`.
+            let mut first_ex: Option<usize> = None;
+            let mut ld_de_idx: Option<(usize, SymExpr)> = None;
+            let mut add_idx: Option<usize> = None;
+            let mut last_ex: Option<usize> = None;
+            let mut body_ok = true;
+
+            for idx in (hdr + 1)..be {
+                if is_non_volatile_barrier(&lines[idx]) || lines[idx].inline_asm {
+                    body_ok = false;
+                    break;
+                }
+                match &kinds[idx] {
+                    RuleKind::EmptyOrComment => continue,
+                    RuleKind::Label(_) | RuleKind::Directive => {
+                        body_ok = false;
+                        break;
+                    }
+                    RuleKind::Inst { inst, .. } => {
+                        if matches!(
+                            inst,
+                            LirInst::Call { .. }
+                                | LirInst::Ret(_)
+                                | LirInst::Reti
+                                | LirInst::Retn
+                                | LirInst::Jr { .. }
+                                | LirInst::Jp { .. }
+                                | LirInst::Djnz(_)
+                                | LirInst::JpInd(_)
+                                | LirInst::Raw(_)
+                        ) {
+                            body_ok = false;
+                            break;
+                        }
+                        if matches!(inst, LirInst::ExDeHl) {
+                            if first_ex.is_none() {
+                                first_ex = Some(idx);
+                            } else if add_idx.is_some() && last_ex.is_none() {
+                                last_ex = Some(idx);
+                            } else {
+                                body_ok = false;
+                                break;
+                            }
+                            continue;
+                        }
+                        if first_ex.is_none() {
+                            let eff = inst.effects();
+                            if eff.unknown
+                                || eff.reads.intersects(de_mask | hl_mask)
+                                || eff.writes.intersects(de_mask | hl_mask)
+                            {
+                                body_ok = false;
+                                break;
+                            }
+                            continue;
+                        }
+                        if last_ex.is_some() {
+                            let eff = inst.effects();
+                            if eff.unknown
+                                || eff.reads.intersects(de_mask | hl_mask)
+                                || eff.writes.intersects(de_mask | hl_mask)
+                            {
+                                body_ok = false;
+                                break;
+                            }
+                            continue;
+                        }
+                        if ld_de_idx.is_none() {
+                            if let LirInst::Ld16Mem {
+                                dst: Reg16::DE,
+                                addr,
+                            } = inst
+                                && is_private_aun_ram(addr, uchiguri_base, priv_ranges)
+                            {
+                                ld_de_idx = Some((idx, addr.clone()));
+                                continue;
+                            }
+                            let eff = inst.effects();
+                            if eff.unknown
+                                || eff.reads.intersects(de_mask)
+                                || eff.writes.intersects(de_mask)
+                            {
+                                body_ok = false;
+                                break;
+                            }
+                            continue;
+                        }
+                        if add_idx.is_none()
+                            && matches!(
+                                inst,
+                                LirInst::Add16 {
+                                    dst: Reg16::HL,
+                                    src: Reg16::DE,
+                                }
+                            )
+                        {
+                            add_idx = Some(idx);
+                            continue;
+                        }
+                        let eff = inst.effects();
+                        if eff.unknown || eff.writes.intersects(de_mask) {
+                            body_ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let (Some(f_ex), Some((ld_de, stride_sym)), Some(_), Some(l_ex)) =
+                (first_ex, ld_de_idx, add_idx, last_ex)
+            else {
+                continue;
+            };
+            if !body_ok {
+                continue;
+            }
+            // Ensure no other instruction in `(hdr + 1)..be` overlaps `stride_sym` and its
+            // address is never taken in the function.
+            let overlap = ((hdr + 1)..be)
+                .any(|idx| idx != ld_de && sym_overlaps_word(&lines[idx], &stride_sym));
+            let addr_taken = kinds[start..end].iter().any(|k| {
+                matches!(
+                    k,
+                    RuleKind::Inst {
+                        inst: LirInst::Ld16Imm { val, .. },
+                        ..
+                    } if val == &stride_sym
+                )
+            });
+            if overlap || addr_taken {
+                continue;
+            }
+
+            // `HL` must be dead after the loop; if `DE` is live, restore via post-loop `ex de, hl`.
+            let exits = if be + 1 < end { vec![be + 1] } else { vec![] };
+            if !is_regpair_dead_from(lines, &kinds, &label_pos, end, &exits, Reg16::HL) {
+                continue;
+            }
+            let de_dead_after =
+                is_regpair_dead_from(lines, &kinds, &label_pos, end, &exits, Reg16::DE);
+
+            claimed.push((hdr, be));
+            delete_indices.insert(f_ex);
+            delete_indices.insert(ld_de);
+            delete_indices.insert(l_ex);
+            let pre = insert_before.entry(hdr).or_default();
+            pre.push(LirLine::from(LirInst::ExDeHl));
+            pre.push(LirLine::from(LirInst::Ld16Mem {
+                dst: Reg16::DE,
+                addr: stride_sym,
+            }));
+            if !de_dead_after {
+                insert_after
+                    .entry(be)
+                    .or_default()
+                    .push(LirLine::from(LirInst::ExDeHl));
+            }
+        }
+
+        for (i, line) in lines.iter().enumerate().take(end).skip(start) {
+            if let Some(pre) = insert_before.get(&i) {
+                out.extend_from_slice(pre);
+            }
+            if !delete_indices.contains(&i) {
+                out.push(line.clone());
+            }
+            if let Some(post) = insert_after.get(&i) {
+                out.extend_from_slice(post);
+            }
+        }
+    }
+
+    out
+}
+
+/// Sub-pass 5c (#932): Hoist loop-invariant `ld a, r` (`r != A`) out of a single-BB bottom-tested
+/// loop when `A` is unread before `ld a, r` and neither `A` nor `r` is written anywhere else in
+/// the loop.
+fn hoist_single_bb_invariant_ld_a_reg(lines: &[LirLine]) -> LineBuffer {
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let fn_spans = collect_fn_spans(lines, &kinds);
+    let mut out = LineBuffer::with_capacity(lines.len() + 8);
+    let a_mask = RegSet::r8(Reg8::A);
+
+    for (start, end) in fn_spans {
+        let mut label_pos: HashMap<&str, usize> = HashMap::new();
+        for (idx, kind) in kinds.iter().enumerate().take(end).skip(start) {
+            if let RuleKind::Label(lbl) = kind {
+                label_pos.insert(lbl.as_str(), idx);
+            }
+        }
+
+        let mut delete_indices: HashSet<usize> = HashSet::new();
+        let mut insert_before: HashMap<usize, Vec<LirLine>> = HashMap::new();
+
+        for (be, kind) in kinds.iter().enumerate().take(end).skip(start) {
+            let target = match kind {
+                RuleKind::Inst {
+                    inst: LirInst::Djnz(target),
+                    ..
+                } => target.as_str(),
+                RuleKind::Inst {
+                    inst:
+                        LirInst::Jr {
+                            cond: Some(_),
+                            target,
+                        }
+                        | LirInst::Jp {
+                            cond: Some(_),
+                            target,
+                        },
+                    ..
+                } => target.as_str(),
+                _ => continue,
+            };
+            let Some(&hdr) = label_pos.get(target) else {
+                continue;
+            };
+            if !(start < hdr && hdr < be) {
+                continue;
+            }
+            if !has_fallthrough_into(&kinds, start, hdr)
+                || has_external_entry(&kinds, &label_pos, start, end, hdr, be)
+            {
+                continue;
+            }
+
+            // Verify single-BB loop and find a unique `ld a, r` candidate.
+            let mut cand: Option<(usize, Reg8)> = None;
+            let mut ok = true;
+            for idx in (hdr + 1)..be {
+                if is_non_volatile_barrier(&lines[idx]) || lines[idx].inline_asm {
+                    ok = false;
+                    break;
+                }
+                match &kinds[idx] {
+                    RuleKind::EmptyOrComment => continue,
+                    RuleKind::Label(_) | RuleKind::Directive => {
+                        ok = false;
+                        break;
+                    }
+                    RuleKind::Inst { inst, .. } => {
+                        if matches!(
+                            inst,
+                            LirInst::Call { .. }
+                                | LirInst::Ret(_)
+                                | LirInst::Reti
+                                | LirInst::Retn
+                                | LirInst::Jr { .. }
+                                | LirInst::Jp { .. }
+                                | LirInst::Djnz(_)
+                                | LirInst::JpInd(_)
+                                | LirInst::Raw(_)
+                        ) {
+                            ok = false;
+                            break;
+                        }
+                        let eff = inst.effects();
+                        if eff.unknown {
+                            ok = false;
+                            break;
+                        }
+                        if let LirInst::Ld8 {
+                            dst: Reg8::A,
+                            src: Op8::Reg(src_r),
+                        } = inst
+                            && *src_r != Reg8::A
+                        {
+                            if cand.is_some() {
+                                ok = false;
+                                break;
+                            }
+                            cand = Some((idx, *src_r));
+                        } else if cand.is_none() {
+                            if eff.reads.intersects(a_mask) || eff.writes.intersects(a_mask) {
+                                ok = false;
+                                break;
+                            }
+                        } else if eff.writes.intersects(a_mask) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let Some((ld_idx, src_r)) = cand else {
+                continue;
+            };
+            if !ok {
+                continue;
+            }
+            let src_mask = RegSet::r8(src_r);
+            let src_written = ((hdr + 1)..=be).any(|idx| {
+                matches!(&kinds[idx], RuleKind::Inst { inst, .. }
+                    if inst.effects().writes.intersects(src_mask))
+            });
+            if src_written {
+                continue;
+            }
+
+            delete_indices.insert(ld_idx);
+            insert_before
+                .entry(hdr)
+                .or_default()
+                .push(LirLine::from(LirInst::Ld8 {
+                    dst: Reg8::A,
+                    src: Op8::Reg(src_r),
+                }));
+        }
+
+        for (i, line) in lines.iter().enumerate().take(end).skip(start) {
+            if let Some(pre) = insert_before.get(&i) {
+                out.extend_from_slice(pre);
+            }
+            if !delete_indices.contains(&i) {
+                out.push(line.clone());
+            }
+        }
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lir::{LirLine, Reg8};
+
+    fn parse_lines(src: &str) -> Vec<LirLine> {
+        src.lines().map(LirLine::from).collect()
+    }
+
+    fn format_lines(lines: &[LirLine]) -> String {
+        lines.iter().map(|l| &**l).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn issue932_horizontal_fill_hoists_hl_ptr_and_invariant_ld_a_c() {
+        let lines = parse_lines(
+            "__aun_ram = 0xE000\n\
+             draw_line:\n\
+                 ld b, 8\n\
+             draw_line_bb29:\n\
+                 ld hl, (__aun_ram + 2)\n\
+                 ld a, c\n\
+                 ld (hl), a\n\
+                 inc hl\n\
+                 ld (__aun_ram + 2), hl\n\
+                 djnz draw_line_bb29\n\
+                 ld hl, (__aun_ram + 2)\n\
+                 ld (hl), d\n\
+                 ret",
+        );
+        let mut priv_ranges = HashMap::new();
+        priv_ranges.insert("draw_line".to_string(), vec![(0xE000, 0xE010)]);
+        let out = hoist_loop_carried_hl_ptr_and_de_stride(&lines, &priv_ranges);
+        let asm = format_lines(&out);
+        let body = asm
+            .split("draw_line_bb29:\n")
+            .nth(1)
+            .unwrap()
+            .split("djnz draw_line_bb29")
+            .next()
+            .unwrap();
+        assert!(
+            !body.contains("__aun_ram + 2"),
+            "loop body should not reload/store p:\n{asm}"
+        );
+        assert!(
+            !body.contains("ld a, c"),
+            "loop body should hoist invariant `ld a, c`:\n{asm}"
+        );
+        assert!(
+            asm.contains("    ld hl, (__aun_ram + 2)\n    ld a, c\ndraw_line_bb29:"),
+            "preheader should hoist both ptr load and `ld a, c`:\n{asm}"
+        );
+        assert!(
+            asm.contains("djnz draw_line_bb29\n    ld (__aun_ram + 2), hl"),
+            "post-loop should store updated HL back because p is read after:\n{asm}"
+        );
+    }
+
+    #[test]
+    fn issue932_vertical_solid_hoists_ex_de_hl_mem_stride_and_ld_a_b() {
+        let mut lines = parse_lines(
+            "__aun_ram = 0xE000\n\
+             draw_line:\n\
+                 ld c, 10\n\
+             draw_line_bb39:\n\
+                 ex de, hl\n\
+                 ld a, b\n\
+                 ld (hl), a\n\
+                 ld de, (__aun_ram + 7)\n\
+                 add hl, de\n\
+                 ex de, hl\n\
+                 dec c\n\
+                 jr nz, draw_line_bb39\n\
+                 ret",
+        );
+        lines.last_mut().unwrap().annotations.live = Some(vec![]);
+        let mut priv_ranges = HashMap::new();
+        priv_ranges.insert("draw_line".to_string(), vec![(0xE000, 0xE010)]);
+        let out = hoist_loop_carried_hl_ptr_and_de_stride(&lines, &priv_ranges);
+        let asm = format_lines(&out);
+        let body = asm
+            .split("draw_line_bb39:\n")
+            .nth(1)
+            .unwrap()
+            .split("jr nz, draw_line_bb39")
+            .next()
+            .unwrap();
+        assert!(
+            !body.contains("ex de, hl")
+                && !body.contains("__aun_ram + 7")
+                && !body.contains("ld a, b"),
+            "vertical solid loop body should contain only ld (hl), a / add hl, de / dec c:\n{asm}"
+        );
+        assert!(
+            asm.contains("    ex de, hl\n    ld de, (__aun_ram + 7)\n    ld a, b\ndraw_line_bb39:"),
+            "preheader should hoist ex de, hl, stride load, and ld a, b:\n{asm}"
+        );
+    }
+
+    #[test]
+    fn issue932_vertical_dashed_hoists_hl_across_ret_z_and_uncond_jr() {
+        let mut lines = parse_lines(
+            "__aun_ram = 0xE000\n\
+             draw_line:\n\
+                 ld c, 10\n\
+             draw_line_bb45:\n\
+                 ld a, c\n\
+                 or a\n\
+                 ret z\n\
+                 and 0x04\n\
+                 ld e, a\n\
+                 ld a, (__aun_ram + 3)\n\
+                 cp e\n\
+                 jr nz, draw_line_bb50\n\
+                 ld hl, (__aun_ram + 9)\n\
+                 ld a, b\n\
+                 ld (hl), a\n\
+             draw_line_bb50:\n\
+                 ld hl, (__aun_ram + 9)\n\
+                 ld de, (__aun_ram + 7)\n\
+                 add hl, de\n\
+                 ld (__aun_ram + 9), hl\n\
+                 dec c\n\
+                 jr draw_line_bb45",
+        );
+        // Mark `ret z` as void return (`HL` dead).
+        for line in &mut lines {
+            if matches!(line.item, LirItem::Inst(LirInst::Ret(Some(_)))) {
+                line.annotations.live = Some(vec![]);
+            }
+        }
+        let mut priv_ranges = HashMap::new();
+        priv_ranges.insert("draw_line".to_string(), vec![(0xE000, 0xE010)]);
+        let out = hoist_loop_carried_hl_ptr_and_de_stride(&lines, &priv_ranges);
+        let asm = format_lines(&out);
+        let body = asm.split("draw_line_bb45:\n").nth(1).unwrap();
+        assert!(
+            !body.contains("__aun_ram + 9"),
+            "vertical dashed loop body should not reload or store off:\n{asm}"
+        );
+        assert!(
+            asm.contains("    ld hl, (__aun_ram + 9)\ndraw_line_bb45:"),
+            "preheader should hoist ld hl, (__aun_ram + 9):\n{asm}"
+        );
+    }
+
+    #[test]
+    fn issue932_rejects_hl_live_on_ret_z_and_external_entry() {
+        // 1. `ret z` with `HL` live must NOT hoist `HL`.
+        let mut lines = parse_lines(
+            "__aun_ram = 0xE000\n\
+             draw_line:\n\
+                 ld c, 10\n\
+             draw_line_bb45:\n\
+                 ld a, c\n\
+                 or a\n\
+                 ret z\n\
+                 ld hl, (__aun_ram + 9)\n\
+                 ld (hl), b\n\
+                 inc hl\n\
+                 ld (__aun_ram + 9), hl\n\
+                 dec c\n\
+                 jr draw_line_bb45",
+        );
+        for line in &mut lines {
+            if matches!(line.item, LirItem::Inst(LirInst::Ret(Some(_)))) {
+                line.annotations.live = Some(vec![Reg8::H, Reg8::L]);
+            }
+        }
+        let mut priv_ranges = HashMap::new();
+        priv_ranges.insert("draw_line".to_string(), vec![(0xE000, 0xE010)]);
+        let out = hoist_loop_carried_hl_ptr_and_de_stride(&lines, &priv_ranges);
+        assert_eq!(format_lines(&out), format_lines(&lines));
+
+        // 2. External jump directly into loop header must NOT hoist.
+        let lines_ext = parse_lines(
+            "__aun_ram = 0xE000\n\
+             draw_line:\n\
+                 jr z, draw_line_bb29\n\
+                 ld b, 8\n\
+             draw_line_bb29:\n\
+                 ld hl, (__aun_ram + 2)\n\
+                 ld a, c\n\
+                 ld (hl), a\n\
+                 inc hl\n\
+                 ld (__aun_ram + 2), hl\n\
+                 djnz draw_line_bb29\n\
+                 ret",
+        );
+        let out_ext = hoist_loop_carried_hl_ptr_and_de_stride(&lines_ext, &priv_ranges);
+        assert_eq!(format_lines(&out_ext), format_lines(&lines_ext));
+    }
+}

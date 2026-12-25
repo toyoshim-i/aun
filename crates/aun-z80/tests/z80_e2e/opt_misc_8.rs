@@ -298,3 +298,79 @@ pub fn main() -> u8 {
     cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
     assert_eq!(cpu.a, 1, "issue #933: Z80 VM execution must return 1");
 }
+
+#[test]
+fn issue932_inner_loops_execute_and_avoid_ptr_stride_spills() {
+    let src = r#"
+static mut VRAM: [u8; 64] = [0u8; 64];
+
+#[inline(never)]
+#[hot]
+pub fn fill_horiz(off0: u16, col_diff: u8, fill: u8, rmask: u8) {
+    let mut p: u16 = off0 +% 1u16;
+    for _i in 1u8..col_diff {
+        VRAM[p] = fill;
+        p = p +% 1u16;
+    }
+    VRAM[p] = rmask;
+}
+
+#[inline(never)]
+#[hot]
+pub fn fill_vert_solid(off0: u16, dy: u8, sy: u16, mask0: u8) {
+    let mut off: u16 = off0;
+    let cnt: u8 = dy +% 1u8;
+    for _i in 0u8..cnt {
+        VRAM[off] = mask0;
+        off = off +% sy;
+    }
+}
+
+#[inline(never)]
+#[hot]
+pub fn fill_vert_dashed(off0: u16, dy: u8, sy: u16, mask0: u8, color: u8) {
+    let mut off: u16 = off0;
+    let mut cnt: u8 = dy +% 1u8;
+    let phase_bit: u8 = if (color & 0x40u8) != 0u8 { 4u8 } else { 0u8 };
+    while cnt != 0u8 {
+        if (cnt & 4u8) == phase_bit {
+            VRAM[off] = mask0;
+        }
+        off = off +% sy;
+        cnt = cnt -% 1u8;
+    }
+}
+
+pub fn main() -> u8 {
+    fill_horiz(0u16, 4u8, 0xAAu8, 0x55u8);
+    fill_vert_solid(10u16, 3u8, 4u16, 0x33u8);
+    fill_vert_dashed(30u16, 5u8, 2u16, 0x77u8, 0x40u8);
+    if VRAM[1] == 0xAAu8
+        && VRAM[2] == 0xAAu8
+        && VRAM[3] == 0xAAu8
+        && VRAM[4] == 0x55u8
+        && VRAM[10] == 0x33u8
+        && VRAM[14] == 0x33u8
+        && VRAM[18] == 0x33u8
+        && VRAM[22] == 0x33u8
+        && VRAM[30] == 0x77u8
+        && VRAM[32] == 0x77u8
+        && VRAM[34] == 0x77u8
+        && VRAM[36] == 0x00u8
+    {
+        1u8
+    } else {
+        0u8
+    }
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #932");
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 #932");
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
+    assert_eq!(cpu.a, 1, "issue #932: Z80 VM execution must return 1");
+}

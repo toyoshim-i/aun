@@ -300,6 +300,16 @@ fn optimize_lines(
             None,
         );
         let mut out = optimize_chunk_inter(stage1.into(), fn_private_ranges, no_bc_fns, size_mode);
+        if size_peep_ext2::forward_spilled_reg_reloads(&mut out)
+            && !(fn_private_ranges.is_empty() && fn_sb_ranges.is_empty())
+        {
+            let (cleaned, _) = eliminate_dead_scratch_stores(
+                &LineBuffer::from(out),
+                fn_private_ranges,
+                fn_sb_ranges,
+            );
+            out = cleaned.into_vec();
+        }
         for line in &mut out {
             line.strip_asm_begin_annotations();
         }
@@ -461,6 +471,13 @@ fn optimize_lines(
         fn_sb_ranges,
         no_bc_fns,
     );
+    if size_peep_ext2::forward_spilled_reg_reloads(&mut out)
+        && !(fn_private_ranges.is_empty() && fn_sb_ranges.is_empty())
+    {
+        let (cleaned, _) =
+            eliminate_dead_scratch_stores(&LineBuffer::from(out), fn_private_ranges, fn_sb_ranges);
+        out = cleaned.into_vec();
+    }
     for line in &mut out {
         line.strip_asm_begin_annotations();
     }
@@ -703,10 +720,6 @@ fn optimize_chunk_intra(
         } else {
             coalesce_duplicate_private_spills(&next1c, fn_private_ranges, fn_sb_ranges)
         };
-        let mut next1d_vec = next1d.into_vec();
-        let changed1f = size_peep_ext2::forward_spilled_reg_reloads(&mut next1d_vec);
-        let next1d = LineBuffer::from(next1d_vec);
-        let changed1d = changed1d || changed1f;
         let (next2, changed2) = if fn_private_ranges.is_empty() && fn_sb_ranges.is_empty() {
             (next1d, false)
         } else {
@@ -866,6 +879,7 @@ fn optimize_chunk_inter(
     let (lines, _) = index_copy::fold_bc_to_de_hl_arith(&lines);
     let lines = hoist_loop_invariant_ix_iy_stride_de(&lines, fn_private_ranges);
     let lines = late_peep::run_late_peep_folds(&lines);
+    let lines = loop_bresenham::hoist_loop_carried_hl_ptr_and_de_stride(&lines, fn_private_ranges);
     loop_djnz::hoist_scan_stride(&lines).into_vec()
 }
 

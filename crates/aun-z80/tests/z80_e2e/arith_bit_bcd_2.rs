@@ -2069,8 +2069,8 @@ fn z80_e2e_issue202_narrow_byte_product_multiplies() {
             );
         } else {
             assert!(
-                out.asm_listing.contains("__aun_mul16:"),
-                "issue #429: cold multiplies should share the helper:\n{}",
+                out.asm_listing.contains("__aun_mul16x8:"),
+                "issue #429 / #933: cold narrow multiplies should share __aun_mul16x8:\n{}",
                 out.asm_listing
             );
         }
