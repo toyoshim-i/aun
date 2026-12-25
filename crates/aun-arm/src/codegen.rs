@@ -1118,6 +1118,31 @@ impl<'a> Codegen<'a> {
                             (*rhs, *lhs)
                         };
                         let (src_x, sh_mn, k) = deferred_rhs_shifts[&sh_v];
+                        // #930: `(x >> k) & low_mask` -> 1-cycle `ubfx rD, rX, #k, #w` instead of
+                        // `mov rTmp, #mask; and rD, rTmp, rX, lsr #k` (saves 1 inst + shifted-op penalty).
+                        if *op == IrBinOp::BitAnd
+                            && let Some(&(mask, _)) = self.fn_consts.get(&plain_v)
+                            && mask > 0
+                            && mask.checked_add(1).is_some_and(u32::is_power_of_two)
+                            && let w = (mask + 1).trailing_zeros()
+                            && (sh_mn == "lsr" || (sh_mn == "asr" && k + w <= 32))
+                        {
+                            let eff_w = w.min(32 - k);
+                            let xr = self.read_val_reg("r0", fid, src_x, 4, false);
+                            let dst_t = self.alloc_dst_reg(*dst, 4, "r0");
+                            let dr = dst_t.reg;
+                            let _ = writeln!(self.asm, "    ubfx {dr}, {xr}, #{k}, #{eff_w}");
+                            let ext = if eff_w <= 8 {
+                                ValExt::ZeroExt8
+                            } else if eff_w <= 16 {
+                                ValExt::ZeroExt16
+                            } else {
+                                ValExt::Full
+                            };
+                            self.commit_dst_reg(dst_t, fid, *dst, 4, ext);
+                            ii += 1;
+                            continue;
+                        }
                         let mn = match op {
                             IrBinOp::Add => "add",
                             IrBinOp::Sub => "sub",

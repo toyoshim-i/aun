@@ -384,3 +384,61 @@ fn issue929_pre_init_rejects_sram_callee_and_bss_global_access() {
         "pre_init with parameters must be rejected"
     );
 }
+
+#[test]
+fn issue930_shifted_mask_ubfx_and_ldrb_mov_coalesce() {
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramCode @ 0x20000000..0x2003FFFF;
+            space SramData @ 0x20040000..0x2007FFFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+        static mut READ_MAP: [u8; 16];
+        static mut PRG_CACHE: [u8; 4096];
+        volatile static mut PIO0_TXF1: u32 @ 0x50200014;
+        volatile static mut PIO0_RXF0: u32 @ 0x50200020;
+
+        #[hot]
+        #[inline(never)]
+        pub fn read_step(bus: u32) {
+            let block: u32 = READ_MAP[(bus >> 12u32) & 15u32] as u32;
+            if likely(block != 255u32) {
+                PIO0_TXF1 = PRG_CACHE[((block << 8u32) +% (bus & 0xFFu32)) & 0xFFFu32] as u32;
+            }
+        }
+
+        pub fn main() {
+            READ_MAP[3] = 2u8;
+            PRG_CACHE[0x234u32] = 0xABu8;
+            read_step(0x3034u32);
+            read_step(PIO0_RXF0);
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("arm compile");
+    let body = out
+        .asm_listing
+        .split("// fn read_step")
+        .nth(1)
+        .unwrap()
+        .split("// fn ")
+        .next()
+        .unwrap();
+    assert!(
+        body.contains("ubfx ") && body.contains(", #12, #4"),
+        "#930: expected `ubfx rD, rX, #12, #4` instead of shifted `and`:\n{body}"
+    );
+    assert!(
+        !body.contains("lsr #12"),
+        "#930: shifted `and ..., lsr #12` should be lowered to `ubfx`:\n{body}"
+    );
+    // Ensure no `ldrb rT, ...; mov rD, rT; cmp rD, #255` copy between ldrb and cmp.
+    let lines: Vec<&str> = body.lines().map(str::trim).collect();
+    for w in lines.windows(3) {
+        assert!(
+            !(w[0].starts_with("ldrb ") && w[1].starts_with("mov ") && w[2].starts_with("cmp ")),
+            "#930: unexpected mov between ldrb and cmp:\n{body}"
+        );
+    }
+}

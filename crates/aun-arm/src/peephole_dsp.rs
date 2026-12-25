@@ -1143,7 +1143,7 @@ fn elide_ping_pong_and_dead_movs(mut lines: Vec<String>) -> Vec<String> {
                 && rd != rt
                 && rd != "r9"
                 && let Some((mn, rest)) = lines[i].trim().split_once(' ')
-                && matches!(
+                && (matches!(
                     mn,
                     "uxth"
                         | "uxtb"
@@ -1170,9 +1170,10 @@ fn elide_ping_pong_and_dead_movs(mut lines: Vec<String>) -> Vec<String> {
                         | "smmla"
                         | "pkhbt"
                         | "pkhtb"
-                )
+                ) || matches!(mn, "ldr" | "ldrh" | "ldrb" | "ldrsh" | "ldrsb"))
                 && let Some((op_dst, srcs)) = rest.split_once(',')
                 && op_dst.trim() == rt
+                && (!mn.starts_with("ldr") || (!srcs.contains('!') && !srcs.contains("],")))
                 && is_reg_dead_after(&lines, i + 1, rt, rd)
             {
                 // Retarget destination of `<op> rT, ...; mov rD, rT` directly to `rD` (#338).
