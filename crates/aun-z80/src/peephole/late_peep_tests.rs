@@ -276,6 +276,9 @@ _gfx_restore_balls_2x5:
     ld (__aun_ram), de
     ld b, 0x04
 _gfx_restore_balls_2x5_bb1:
+    ld a, c
+    or a
+    jp z, __aun_bank_exit_HighWindow_HighMainRam_ei_d0
     call gvram_off_lut__ovlclone_0_4 ; @uses=a,e
     ld a, h
     add a, 0xC0

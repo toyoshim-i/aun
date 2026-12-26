@@ -1908,6 +1908,9 @@ fn fold_hl_spill_to_ex_de_hl(
                             }
                             LirItem::Inst(LirInst::Jp { cond: None, target })
                             | LirItem::Inst(LirInst::Jr { cond: None, target }) => {
+                                if target.starts_with("__aun_bank_exit_") {
+                                    break;
+                                }
                                 if let Some(&tp) = label_pos.get(target.as_str()) {
                                     work.push(tp);
                                     break;
@@ -1924,6 +1927,10 @@ fn fold_hl_spill_to_ex_de_hl(
                                 target,
                             })
                             | LirItem::Inst(LirInst::Djnz(target)) => {
+                                if target.starts_with("__aun_bank_exit_") {
+                                    cur += 1;
+                                    continue;
+                                }
                                 if let Some(&tp) = label_pos.get(target.as_str()) {
                                     work.push(tp);
                                     cur += 1;
