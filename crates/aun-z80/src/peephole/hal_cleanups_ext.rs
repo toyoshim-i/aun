@@ -66,6 +66,18 @@ pub(super) fn module_callee_kills_a(target: &str) -> bool {
     })
 }
 
+pub(super) fn has_module_callee_summaries() -> bool {
+    MODULE_CALLEE_SUMMARIES.with(|c| c.borrow().is_some())
+}
+
+pub(super) fn module_callee_clobbers(target: &str) -> Option<RegSet> {
+    MODULE_CALLEE_SUMMARIES.with(|c| {
+        c.borrow()
+            .as_ref()
+            .and_then(|ms| ms.fn_clobbers.get(target).copied())
+    })
+}
+
 pub(super) fn compute_module_callee_summaries(
     lines: &[LirLine],
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,

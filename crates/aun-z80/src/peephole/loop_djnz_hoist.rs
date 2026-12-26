@@ -1058,7 +1058,7 @@ fn hoist_multibb_djnz_invariant_u8_reloads(
                     continue;
                 }
                 let dead_at_exits = exits.iter().all(|&ex| {
-                    is_dead_at(
+                    super::liveness::is_dead_at_tracking_ex_de_hl(
                         lines,
                         &kinds,
                         end,
@@ -1889,6 +1889,8 @@ s4_step_ambient_bb19:
     ld a, c
     add a, 0x05
     ld c, a
+    call resident_helper_ret_hl ; @uses=a
+    ld (__aun_ram + 111), hl
     ld b, 0x04
 s4_step_ambient_bb57:
     ld a, c
@@ -1909,6 +1911,8 @@ s4_step_ambient_bb58:
 s4_step_ambient_bb60:
     call s4_amb_drag ; @uses=-
 s4_step_ambient_bb31:
+    call resident_helper_ret_hl ; @uses=-
+    ld (__aun_ram + 113), hl
     ret ; @live=
 ";
         let lines = parse_lines(asm);

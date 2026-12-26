@@ -707,6 +707,28 @@ fn is_dead_at_impl(
                                     .iter()
                                     .fold(RegSet::NONE, |acc, &r| acc | RegSet::r8(r));
                                 if !uses_set.intersects(rem_regs) {
+                                    // If we have a callee clobber summary, any clobbered register
+                                    // not in `uses_set` is dead entering the call. Otherwise (e.g.
+                                    // cross-overlay/resident Aun call), Aun ABI never preserves
+                                    // `A` or `HL` across calls unless `fn_preserves_regs` proved
+                                    // a local leaf preserves `HL` (#946).
+                                    let clob_opt = summary
+                                        .and_then(|s| {
+                                            s.fn_clobbers.and_then(|m| m.get(target).copied())
+                                        })
+                                        .or_else(|| {
+                                            super::hal_cleanups_ext::module_callee_clobbers(target)
+                                        });
+                                    if let Some(clob) = clob_opt {
+                                        rem_regs = rem_regs.without(clob);
+                                    } else if super::hal_cleanups_ext::has_module_callee_summaries()
+                                    {
+                                        // Cross-overlay / Resident Aun call (`@uses=...`, not a
+                                        // local leaf in `fn_preserves_regs`): Aun ABI never
+                                        // preserves `A` or `HL` across cross-unit calls.
+                                        rem_regs = rem_regs
+                                            .without(RegSet::r8(Reg8::A) | RegSet::r16(Reg16::HL));
+                                    }
                                     if rem_regs == RegSet::NONE {
                                         break;
                                     }
