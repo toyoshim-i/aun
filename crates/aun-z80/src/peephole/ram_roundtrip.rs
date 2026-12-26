@@ -63,12 +63,14 @@ fn next_code_in_bb(kinds: &[RuleKind], mut idx: usize, end: usize) -> Option<usi
     None
 }
 
-/// Runs all three #950 RAM roundtrip eliminations.
+/// Runs all #950 RAM roundtrip eliminations.
 pub(super) fn eliminate_ram_roundtrips(
     lines: &[LirLine],
     no_bc_fns: &HashSet<String>,
 ) -> LineBuffer {
     let lines = fold_dead_reg_swap_ram_roundtrips(lines, no_bc_fns);
+    let lines = fold_hl_walk_dead_reg_swap(&lines, no_bc_fns);
+    let lines = fold_single_dead_byte_ram_roundtrip(&lines, no_bc_fns);
     let lines = fold_push_ex_store_de_and_forward(&lines);
     fold_immediate_hl_spill_reload_pairs(&lines)
 }
@@ -321,6 +323,474 @@ fn fold_dead_reg_swap_ram_roundtrips(lines: &[LirLine], no_bc_fns: &HashSet<Stri
             );
             delete_idxs.insert(r2);
             delete_idxs.insert(r3);
+        }
+
+        for (i, line) in lines.iter().enumerate().take(fn_e).skip(fn_s) {
+            if delete_idxs.contains(&i) {
+                continue;
+            }
+            if let Some(repl) = replace_line.get(&i) {
+                out.extend_from_slice(repl);
+            } else {
+                out.push(line.clone());
+            }
+        }
+    }
+    out
+}
+
+/// #950 Case 1b: Eliminate dead `A <-> r` RAM-swap roundtrips that `walk_ram_arg_loads_via_hl`
+/// already lowered into an `HL` pointer walk (`ld hl, __aun_ram + k; ld (hl), a; inc/dec hl; ...;
+/// ld e, (hl); inc hl; ld a, (hl)`), e.g. `_gfx_save_draw_2x5` (72 T, 14 B -> 29 T, 7 B).
+fn fold_hl_walk_dead_reg_swap(lines: &[LirLine], no_bc_fns: &HashSet<String>) -> LineBuffer {
+    use std::collections::BTreeMap;
+
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let fn_spans = collect_fn_spans(lines, &kinds);
+    let mut out = LineBuffer::with_capacity(lines.len());
+    let hl_mask = RegSet::r16(Reg16::HL);
+
+    for (fn_s, fn_e) in fn_spans {
+        let fn_name = match &kinds[fn_s] {
+            RuleKind::Label(lbl) => lbl.as_str(),
+            _ => "",
+        };
+        let forbid_bc = no_bc_fns.contains(fn_name);
+        let mut label_pos: HashMap<&str, usize> = HashMap::new();
+        for (idx, kind) in kinds.iter().enumerate().take(fn_e).skip(fn_s) {
+            if let RuleKind::Label(lbl) = kind {
+                label_pos.insert(lbl.as_str(), idx);
+            }
+        }
+
+        let mut i = fn_s;
+        while i < fn_e {
+            if lines[i].inline_asm || lines[i].is_barrier() {
+                out.push(lines[i].clone());
+                i += 1;
+                continue;
+            }
+            let LirItem::Inst(LirInst::Ld16Imm {
+                dst: Reg16::HL,
+                val: base_sym,
+            }) = &lines[i].item
+            else {
+                out.push(lines[i].clone());
+                i += 1;
+                continue;
+            };
+            let Some((base_name, base_off)) = sym_base_off(base_sym) else {
+                out.push(lines[i].clone());
+                i += 1;
+                continue;
+            };
+            if base_name != "__aun_ram" {
+                out.push(lines[i].clone());
+                i += 1;
+                continue;
+            }
+
+            // Symbolically trace a straight-line `(hl)` walk of `inc hl` / `dec hl` /
+            // `ld (hl), r` / `ld r, (hl)` (where `r` is in `A, B, C, D, E`).
+            let mut reg_val: HashMap<Reg8, Reg8> = [
+                (Reg8::A, Reg8::A),
+                (Reg8::B, Reg8::B),
+                (Reg8::C, Reg8::C),
+                (Reg8::D, Reg8::D),
+                (Reg8::E, Reg8::E),
+            ]
+            .into_iter()
+            .collect();
+            let mut slot_val: BTreeMap<i32, Reg8> = BTreeMap::new();
+            let mut slot_read: HashSet<i32> = HashSet::new();
+            let mut cur_off = base_off;
+            let mut walk_end = None;
+            let mut steps = 0usize;
+            let mut scan = i + 1;
+            let mut ok = true;
+
+            while scan < fn_e && steps < 18 {
+                if lines[scan].inline_asm || lines[scan].is_barrier() {
+                    break;
+                }
+                match &kinds[scan] {
+                    RuleKind::EmptyOrComment => {
+                        scan += 1;
+                        continue;
+                    }
+                    RuleKind::Label(_) | RuleKind::Directive => break,
+                    RuleKind::Inst { inst, .. } => {
+                        match inst {
+                            LirInst::Inc16(Reg16::HL) => {
+                                cur_off += 1;
+                                steps += 1;
+                            }
+                            LirInst::Dec16(Reg16::HL) => {
+                                cur_off -= 1;
+                                steps += 1;
+                            }
+                            LirInst::StHlInd8 {
+                                src: Op8::Reg(src_r),
+                            } if !matches!(src_r, Reg8::H | Reg8::L) => {
+                                let Some(&orig) = reg_val.get(src_r) else {
+                                    ok = false;
+                                    break;
+                                };
+                                slot_val.insert(cur_off, orig);
+                                walk_end = Some(scan);
+                                steps += 1;
+                            }
+                            LirInst::Ld8 {
+                                dst,
+                                src: Op8::HlInd,
+                            } if !matches!(dst, Reg8::H | Reg8::L) => {
+                                let Some(&orig) = slot_val.get(&cur_off) else {
+                                    ok = false;
+                                    break;
+                                };
+                                slot_read.insert(cur_off);
+                                reg_val.insert(*dst, orig);
+                                walk_end = Some(scan);
+                                steps += 1;
+                            }
+                            _ => break,
+                        }
+                        scan += 1;
+                    }
+                }
+            }
+
+            if let Some(we) = walk_end
+                && ok
+                && slot_read.len() >= 2
+                && is_dead_at(
+                    lines,
+                    &kinds,
+                    fn_e,
+                    &label_pos,
+                    we + 1,
+                    hl_mask,
+                    FlagSet::NONE,
+                )
+            {
+                // Check if modified GPRs are an exact `A <-> r_swap` swap.
+                let mut modified: Vec<(Reg8, Reg8)> = Vec::new();
+                for r in [Reg8::A, Reg8::B, Reg8::C, Reg8::D, Reg8::E] {
+                    let cur = reg_val[&r];
+                    if cur != r {
+                        modified.push((r, cur));
+                    }
+                }
+                let swap_r = if modified.len() == 2
+                    && modified[0].0 == Reg8::A
+                    && modified[1].1 == Reg8::A
+                    && modified[0].1 == modified[1].0
+                {
+                    Some(modified[1].0)
+                } else {
+                    None
+                };
+
+                if let Some(r_swap) = swap_r {
+                    // Classify written slots into dead roundtrip slots vs escaping live stores.
+                    let slot_used_outside = |off: i32| -> bool {
+                        let sym = if off == 0 {
+                            SymExpr::Sym("__aun_ram".to_string())
+                        } else {
+                            SymExpr::SymOffset("__aun_ram".to_string(), off as i16)
+                        };
+                        (fn_s..fn_e).any(|k| {
+                            if k >= i && k <= we {
+                                return false;
+                            }
+                            if sym_overlaps_range(&lines[k], &sym, 1) {
+                                return true;
+                            }
+                            // Guard against any other `ld hl, __aun_ram + o` walk reaching `off`.
+                            if let LirItem::Inst(LirInst::Ld16Imm { val, .. }) = &lines[k].item
+                                && let Some((b, o)) = sym_base_off(val)
+                                && b == "__aun_ram"
+                                && (o - off).abs() <= 32
+                            {
+                                return true;
+                            }
+                            false
+                        })
+                    };
+
+                    let mut dead_slots = 0usize;
+                    let mut live_stores: Vec<(i32, Reg8)> = Vec::new();
+                    for (&off, &orig_r) in &slot_val {
+                        if slot_read.contains(&off) && !slot_used_outside(off) {
+                            dead_slots += 1;
+                        } else {
+                            live_stores.push((off, orig_r));
+                        }
+                    }
+
+                    if dead_slots >= 2 && live_stores.len() <= 2 {
+                        let live_srcs = live_stores
+                            .iter()
+                            .fold(RegSet::NONE, |acc, &(_, r)| acc | RegSet::r8(r));
+                        let tmp_opt = [Reg8::B, Reg8::D, Reg8::H, Reg8::L, Reg8::C]
+                            .into_iter()
+                            .find(|&cand| {
+                                cand != r_swap
+                                    && !(forbid_bc && matches!(cand, Reg8::B | Reg8::C))
+                                    && !live_srcs.intersects(RegSet::r8(cand))
+                                    && is_dead_at(
+                                        lines,
+                                        &kinds,
+                                        fn_e,
+                                        &label_pos,
+                                        we + 1,
+                                        RegSet::r8(cand),
+                                        FlagSet::NONE,
+                                    )
+                            });
+                        if let Some(tmp) = tmp_opt {
+                            out.push(LirLine::from(LirInst::Ld8 {
+                                dst: tmp,
+                                src: Op8::Reg(Reg8::A),
+                            }));
+                            for &(off, orig_r) in &live_stores {
+                                let addr = if off == 0 {
+                                    SymExpr::Sym("__aun_ram".to_string())
+                                } else {
+                                    SymExpr::SymOffset("__aun_ram".to_string(), off as i16)
+                                };
+                                if orig_r == Reg8::A {
+                                    out.push(LirLine::from(LirInst::Ld8 {
+                                        dst: Reg8::A,
+                                        src: Op8::Reg(tmp),
+                                    }));
+                                } else {
+                                    out.push(LirLine::from(LirInst::Ld8 {
+                                        dst: Reg8::A,
+                                        src: Op8::Reg(orig_r),
+                                    }));
+                                }
+                                out.push(LirLine::from(LirInst::StMem8 { addr, src: Reg8::A }));
+                            }
+                            out.push(LirLine::from(LirInst::Ld8 {
+                                dst: Reg8::A,
+                                src: Op8::Reg(r_swap),
+                            }));
+                            out.push(LirLine::from(LirInst::Ld8 {
+                                dst: r_swap,
+                                src: Op8::Reg(tmp),
+                            }));
+                            i = we + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            out.push(lines[i].clone());
+            i += 1;
+        }
+    }
+    out
+}
+
+/// #950 Case 1c: Eliminate a single dead intra-BB 8-bit RAM roundtrip
+/// `[ld a, src_r;] ld (m), a; [1..=8 insns not touching tmp/m]; ld a, (m)`
+/// into `ld tmp, src_r; [insns]; ld a, tmp` (or `ld tmp, a; [insns]; ld a, tmp`), e.g.
+/// `Game__Play___gfx_blit_1x5_pair_alu` where `intra` already promoted the first swap slot to `H`
+/// leaving the second slot (`__aun_ram + 1177`) round-tripping through RAM while `L` is free.
+fn fold_single_dead_byte_ram_roundtrip(
+    lines: &[LirLine],
+    no_bc_fns: &HashSet<String>,
+) -> LineBuffer {
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let fn_spans = collect_fn_spans(lines, &kinds);
+    let mut out = LineBuffer::with_capacity(lines.len());
+    let a_mask = RegSet::r8(Reg8::A);
+
+    for (fn_s, fn_e) in fn_spans {
+        let fn_name = match &kinds[fn_s] {
+            RuleKind::Label(lbl) => lbl.as_str(),
+            _ => "",
+        };
+        let forbid_bc = no_bc_fns.contains(fn_name);
+        let mut label_pos: HashMap<&str, usize> = HashMap::new();
+        for (idx, kind) in kinds.iter().enumerate().take(fn_e).skip(fn_s) {
+            if let RuleKind::Label(lbl) = kind {
+                label_pos.insert(lbl.as_str(), idx);
+            }
+        }
+
+        let mut replace_line: HashMap<usize, Vec<LirLine>> = HashMap::new();
+        let mut delete_idxs: HashSet<usize> = HashSet::new();
+        let mut claimed: Vec<(usize, usize)> = Vec::new();
+
+        for i in fn_s..fn_e {
+            if delete_idxs.contains(&i)
+                || replace_line.contains_key(&i)
+                || claimed.iter().any(|&(a, b)| i >= a && i <= b)
+            {
+                continue;
+            }
+            if lines[i].inline_asm || lines[i].is_barrier() {
+                continue;
+            }
+            let LirItem::Inst(LirInst::StMem8 {
+                addr: m,
+                src: Reg8::A,
+            }) = &lines[i].item
+            else {
+                continue;
+            };
+            if !is_aun_ram_sym(m) {
+                continue;
+            }
+
+            let mut gap_touched = RegSet::NONE;
+            let mut gap_a_written = false;
+            let mut gap_reads_a_before_write = false;
+            let mut gap_count = 0usize;
+            let mut scan = i + 1;
+            let mut reload_idx = None;
+
+            while scan < fn_e && gap_count <= 8 {
+                if lines[scan].inline_asm || lines[scan].is_barrier() {
+                    break;
+                }
+                match &kinds[scan] {
+                    RuleKind::EmptyOrComment => {
+                        scan += 1;
+                        continue;
+                    }
+                    RuleKind::Label(_) | RuleKind::Directive => break,
+                    RuleKind::Inst { inst, .. } => {
+                        if matches!(
+                            inst,
+                            LirInst::LdMem8 {
+                                dst: Reg8::A,
+                                addr,
+                            } if addr == m
+                        ) {
+                            if gap_count >= 1 {
+                                reload_idx = Some(scan);
+                            }
+                            break;
+                        }
+                        let eff = inst.effects();
+                        if eff.unknown
+                            || eff.flow != ControlFlow::Next
+                            || sym_overlaps_range(&lines[scan], m, 1)
+                        {
+                            break;
+                        }
+                        if !gap_a_written && eff.reads.intersects(a_mask) {
+                            gap_reads_a_before_write = true;
+                        }
+                        if eff.writes.intersects(a_mask) {
+                            gap_a_written = true;
+                        }
+                        gap_touched |= eff.reads | eff.writes;
+                        gap_count += 1;
+                        scan += 1;
+                    }
+                }
+            }
+
+            let Some(r_idx) = reload_idx else {
+                continue;
+            };
+            if claimed.iter().any(|&(a, b)| r_idx >= a && i <= b) {
+                continue;
+            }
+            let m_elsewhere =
+                (fn_s..fn_e).any(|k| k != i && k != r_idx && sym_overlaps_range(&lines[k], m, 1));
+            if m_elsewhere {
+                continue;
+            }
+
+            let tmp_opt = [Reg8::L, Reg8::H, Reg8::D, Reg8::B, Reg8::C]
+                .into_iter()
+                .find(|&cand| {
+                    if forbid_bc && matches!(cand, Reg8::B | Reg8::C) {
+                        return false;
+                    }
+                    !gap_touched.intersects(RegSet::r8(cand))
+                        && is_dead_at(
+                            lines,
+                            &kinds,
+                            fn_e,
+                            &label_pos,
+                            r_idx + 1,
+                            RegSet::r8(cand),
+                            FlagSet::NONE,
+                        )
+                });
+            let Some(tmp) = tmp_opt else {
+                continue;
+            };
+
+            // Check if `i` is immediately preceded by `ld a, src_r` (`src_r != A`) and `A` is
+            // dead between `i` and `r_idx` (`!gap_reads_a_before_write`), so we can collapse
+            // `ld a, src_r; ld (m), a` directly into `ld tmp, src_r`.
+            let prev_ld_a = if !gap_reads_a_before_write {
+                (fn_s..i)
+                    .rev()
+                    .find(|&k| !matches!(&kinds[k], RuleKind::EmptyOrComment))
+                    .and_then(|p| {
+                        if delete_idxs.contains(&p)
+                            || replace_line.contains_key(&p)
+                            || lines[p].inline_asm
+                            || lines[p].is_barrier()
+                            || claimed.iter().any(|&(a, b)| p >= a && p <= b)
+                        {
+                            return None;
+                        }
+                        if let LirItem::Inst(LirInst::Ld8 {
+                            dst: Reg8::A,
+                            src: Op8::Reg(src_r),
+                        }) = &lines[p].item
+                            && *src_r != Reg8::A
+                        {
+                            Some((p, *src_r))
+                        } else {
+                            None
+                        }
+                    })
+            } else {
+                None
+            };
+
+            if let Some((p, src_r)) = prev_ld_a {
+                delete_idxs.insert(p);
+                if src_r == tmp {
+                    delete_idxs.insert(i);
+                } else {
+                    replace_line.insert(
+                        i,
+                        vec![LirLine::from(LirInst::Ld8 {
+                            dst: tmp,
+                            src: Op8::Reg(src_r),
+                        })],
+                    );
+                }
+                claimed.push((p, r_idx));
+            } else {
+                replace_line.insert(
+                    i,
+                    vec![LirLine::from(LirInst::Ld8 {
+                        dst: tmp,
+                        src: Op8::Reg(Reg8::A),
+                    })],
+                );
+                claimed.push((i, r_idx));
+            }
+            replace_line.insert(
+                r_idx,
+                vec![LirLine::from(LirInst::Ld8 {
+                    dst: Reg8::A,
+                    src: Op8::Reg(tmp),
+                })],
+            );
         }
 
         for (i, line) in lines.iter().enumerate().take(fn_e).skip(fn_s) {
@@ -1041,6 +1511,65 @@ _gfx_blit_1x5_pair_alu:
         assert!(
             got_r.contains("ld h, a\n    ld a, d\n    ld (__aun_ram + 1180), a\n    push iy\n    ld a, e\n    ld e, h\n    call gvram_off_lut"),
             "issue #950 reopen: expected _gfx_blit_1x5_pair_alu swap via H across gap2:\n{got_r}"
+        );
+
+        // #950 reopen 2:
+        // (1) `_gfx_save_draw_2x5` after `walk_ram_arg_loads_via_hl` lowered the swap to an `HL`
+        //     pointer walk (`ld hl, __aun_ram + 1199; ld (hl), a; inc hl; ...`).
+        // (2) `Game__Play___gfx_blit_1x5_pair_alu` after `intra` promoted `A -> H`, leaving a
+        //     single dead byte roundtrip `ld a, e; ld (__aun_ram + 1177), a; ...; ld a, (__aun_ram + 1177)`.
+        let asm_reopen2 = "\
+gvram_off_lut:
+    ld l, e
+    ld h, 0x00
+    ld d, 0x00
+    add hl, de
+    ret ; @live=h,l
+_gfx_save_draw_2x5_walk:
+    ld hl, __aun_ram + 1199
+    ld (hl), a
+    inc hl
+    inc hl
+    ld (hl), c
+    dec hl
+    ld (hl), e
+    dec hl
+    ld e, (hl)
+    inc hl
+    ld a, (hl)
+    call gvram_off_lut ; @uses=a,e
+    ret ; @live=
+_gfx_blit_1x5_pair_alu_half:
+    ld (__aun_ram + 1178), bc
+    ld h, a
+    ld a, e
+    ld (__aun_ram + 1177), a
+    ld a, d
+    ld (__aun_ram + 1180), a
+    ld e, h
+    ld a, (__aun_ram + 1177)
+    call gvram_off_lut ; @uses=a,e
+    ret ; @live=
+";
+        let lines_r2 = parse_lines(asm_reopen2);
+        let summaries2 = super::super::hal_cleanups_ext::compute_module_callee_summaries(
+            &lines_r2,
+            &HashMap::new(),
+        );
+        let out_r2 =
+            super::super::hal_cleanups_ext::with_module_callee_summaries(summaries2, || {
+                eliminate_ram_roundtrips(&lines_r2, &HashSet::new())
+            });
+        let got_r2 = format_lines(&out_r2);
+        assert!(
+            !got_r2.contains("__aun_ram + 1199")
+                && !got_r2.contains("__aun_ram + 1177")
+                && got_r2.contains("ld (__aun_ram + 1201), a"),
+            "issue #950 reopen 2: expected HL-walk swap and single dead byte roundtrip eliminated:\n{got_r2}"
+        );
+        assert!(
+            got_r2.contains("ld h, a\n    ld l, e\n    ld a, d\n    ld (__aun_ram + 1180), a\n    ld e, h\n    ld a, l\n    call gvram_off_lut"),
+            "issue #950 reopen 2: expected _gfx_blit_1x5_pair_alu to use L for E:\n{got_r2}"
         );
     }
 
