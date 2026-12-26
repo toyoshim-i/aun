@@ -284,3 +284,48 @@ fn issue932_vertical_dashed_hoists_both_hl_and_de_when_xor_frees_e() {
         "vertical dashed loop should hoist both HL=off and DE=sy:\n{asm}"
     );
 }
+
+#[test]
+fn issue932_non_escaping_prior_hl_walk_does_not_block_bb29_cursor_hoist() {
+    let lines = parse_lines(
+        "__aun_ram = 0xE000\n\
+         draw_line:\n\
+             ld hl, __aun_ram + 2\n\
+             ld a, (hl)\n\
+             inc hl\n\
+             ld (hl), a\n\
+             inc hl\n\
+             ld (hl), d\n\
+         draw_line_bb9:\n\
+             ld h, b\n\
+             ld l, c\n\
+             ld (__aun_ram + 2), hl\n\
+             ld a, e\n\
+             ld d, a\n\
+             dec a\n\
+             ld b, a\n\
+             ld a, 0x01\n\
+             cp d\n\
+             jr nc, draw_line_bb31\n\
+             ld a, c\n\
+         draw_line_bb29:\n\
+             ld hl, (__aun_ram + 2)\n\
+             ld (hl), a\n\
+             inc hl\n\
+             ld (__aun_ram + 2), hl\n\
+             djnz draw_line_bb29\n\
+         draw_line_bb31:\n\
+             ld a, (__aun_ram + 1)\n\
+             ld (hl), a\n\
+             ret ; @live=-",
+    );
+    let mut priv_ranges = HashMap::new();
+    priv_ranges.insert("draw_line".to_string(), vec![(0xE000, 0xE010)]);
+    let out = hoist_loop_carried_hl_ptr_and_de_stride(&lines, &priv_ranges);
+    let asm = format_lines(&out);
+    let after_bb9 = asm.split("draw_line_bb9:\n").nth(1).unwrap();
+    assert!(
+        !after_bb9.contains("__aun_ram + 2"),
+        "issue #932: non-escaping prior HL walk must not block bb29 hoist or dead preheader store elimination:\n{asm}"
+    );
+}

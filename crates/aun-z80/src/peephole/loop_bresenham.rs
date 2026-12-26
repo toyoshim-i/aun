@@ -1610,20 +1610,103 @@ fn hoist_general_loop_hl_cursor(
                 continue;
             }
             // Reject if `m_sym`'s address is taken as an immediate on any path that can reach
-            // the loop header (including the loop body itself). Disjoint branches that never
-            // reach `hdr` (e.g. a sibling branch after `bb31`'s `ret` reusing the same scratch
-            // slot via `ld hl, __aun_ram + 2; inc (hl)`) must not block hoisting (#932).
+            // the loop header (including the loop body itself), ignoring pure non-escaping local
+            // `HL` pointer walks outside the loop (e.g. `walk_ram_arg_loads_via_hl` in a prior BB
+            // where `HL` is only dereferenced/stepped and dies immediately after, #932).
+            let is_non_escaping_local_hl_walk = |imm_idx: usize| -> bool {
+                if imm_idx >= hdr && imm_idx <= be {
+                    return false;
+                }
+                if !matches!(
+                    &kinds[imm_idx],
+                    RuleKind::Inst {
+                        inst: LirInst::Ld16Imm { dst: Reg16::HL, .. },
+                        ..
+                    }
+                ) {
+                    return false;
+                }
+                let mut scan = imm_idx + 1;
+                let mut walk_end = imm_idx;
+                let mut steps = 0usize;
+                while scan < end && steps < 20 {
+                    if is_non_volatile_barrier(&lines[scan]) || lines[scan].inline_asm {
+                        break;
+                    }
+                    match &kinds[scan] {
+                        RuleKind::EmptyOrComment => {
+                            scan += 1;
+                            continue;
+                        }
+                        RuleKind::Label(_) | RuleKind::Directive => break,
+                        RuleKind::Inst { inst, .. } => {
+                            if is_dead_at(
+                                lines,
+                                &kinds,
+                                end,
+                                &label_pos,
+                                scan,
+                                hl_mask,
+                                FlagSet::NONE,
+                            ) {
+                                return true;
+                            }
+                            let is_safe_hl_walk_op = match inst {
+                                LirInst::Inc16(Reg16::HL) | LirInst::Dec16(Reg16::HL) => true,
+                                LirInst::Ld8 {
+                                    dst,
+                                    src: Op8::HlInd,
+                                } if !matches!(dst, Reg8::H | Reg8::L) => true,
+                                LirInst::StHlInd8 { src }
+                                    if !matches!(src, Op8::Reg(Reg8::H | Reg8::L)) =>
+                                {
+                                    true
+                                }
+                                LirInst::Inc8(Op8::HlInd)
+                                | LirInst::Dec8(Op8::HlInd)
+                                | LirInst::Alu8 {
+                                    src: Op8::HlInd, ..
+                                } => true,
+                                _ => {
+                                    let eff = inst.effects();
+                                    !eff.unknown
+                                        && eff.flow == ControlFlow::Next
+                                        && !eff.reads.intersects(hl_mask)
+                                        && !eff.writes.intersects(hl_mask)
+                                }
+                            };
+                            if !is_safe_hl_walk_op {
+                                return false;
+                            }
+                            walk_end = scan;
+                            steps += 1;
+                            scan += 1;
+                        }
+                    }
+                }
+                is_dead_at(
+                    lines,
+                    &kinds,
+                    end,
+                    &label_pos,
+                    walk_end + 1,
+                    hl_mask,
+                    FlagSet::NONE,
+                )
+            };
             let can_reach_hdr = collect_can_reach(&kinds, &label_pos, start, end, hdr);
             let addr_taken = can_reach_hdr.iter().enumerate().any(|(rel, &reaches)| {
+                let idx = start + rel;
                 reaches
                     && matches!(
-                        &kinds[start + rel],
+                        &kinds[idx],
                         RuleKind::Inst {
                             inst: LirInst::Ld16Imm { .. },
                             ..
                         }
                     )
-                    && sym_overlaps_word(&lines[start + rel], &m_sym)
+                    && sym_overlaps_word(&lines[idx], &m_sym)
+                    && !is_non_escaping_local_hl_walk(idx)
             });
             if addr_taken {
                 continue;
@@ -1666,9 +1749,10 @@ fn hoist_general_loop_hl_cursor(
 
             // Walk backward in the straight-line fallthrough preheader before `hdr`: if `HL` was
             // stored to `m_sym` and untouched since, `HL` already holds `m_sym` on entry so no
-            // preheader reload is needed (#932).
-            let prev_already_holds_hl = {
-                let mut found = false;
+            // preheader reload is needed (#932). If `m_sym` is also unread on every path reachable
+            // from `st_p + 1` once the loop's loads/stores are removed, delete the dead store too.
+            let prev_store_idx = {
+                let mut found = None;
                 for p in (start..hdr).rev() {
                     match &kinds[p] {
                         RuleKind::EmptyOrComment => continue,
@@ -1681,7 +1765,7 @@ fn hoist_general_loop_hl_cursor(
                                     src: Reg16::HL,
                                 } if addr == &m_sym
                             ) {
-                                found = true;
+                                found = Some(p);
                                 break;
                             }
                             if matches!(
@@ -1709,13 +1793,29 @@ fn hoist_general_loop_hl_cursor(
             };
 
             claimed.push((hdr, be));
-            for i in load_idxs {
+            for &i in &load_idxs {
                 delete_indices.insert(i);
             }
-            for i in store_idxs {
+            for &i in &store_idxs {
                 delete_indices.insert(i);
             }
-            if !prev_already_holds_hl {
+            if let Some(st_p) = prev_store_idx {
+                if !m_read_after {
+                    let reachable_from_st =
+                        collect_reachable_from(&kinds, &label_pos, start, end, &[st_p + 1]);
+                    let st_used = reachable_from_st.iter().enumerate().any(|(rel, &reach)| {
+                        let idx = start + rel;
+                        reach
+                            && idx != st_p
+                            && !load_idxs.contains(&idx)
+                            && !store_idxs.contains(&idx)
+                            && sym_overlaps_word(&lines[idx], &m_sym)
+                    });
+                    if !st_used {
+                        delete_indices.insert(st_p);
+                    }
+                }
+            } else {
                 insert_before
                     .entry(hdr)
                     .or_default()
