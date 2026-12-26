@@ -385,6 +385,12 @@ pub(super) fn strip_unused_index_save_restore(
             label_pos.insert(lbl.as_str(), idx);
         }
     }
+    let is_block_xfer_raw = |inst: &LirInst| -> bool {
+        matches!(inst, LirInst::Raw(s) if matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "ldi" | "ldd" | "ldir" | "lddr"
+        ))
+    };
     let is_safe_region_or_ldi = |idx: usize| -> bool {
         matches!(
             &fn_lines[idx].item,
@@ -395,7 +401,11 @@ pub(super) fn strip_unused_index_save_restore(
                         | crate::lir::LirRegion::VolatileBegin
                         | crate::lir::LirRegion::VolatileEnd
                 )
-        ) || matches!(&fn_lines[idx].item, LirItem::Inst(LirInst::Raw(s)) if s.trim() == "ldi")
+        ) || matches!(&fn_lines[idx].item, LirItem::Inst(inst) if is_block_xfer_raw(inst)
+            || (!matches!(inst, LirInst::Raw(_))
+                && !inst.effects().unknown
+                && inst.effects().flow == ControlFlow::Next
+                && inst.effects().stack == crate::lir::StackEffect::Adjust(0)))
     };
     let fn_has_unsafe_barrier = (0..fn_lines.len()).any(|idx| {
         ((fn_lines[idx].is_barrier() || fn_lines[idx].inline_asm) && !is_safe_region_or_ldi(idx))
@@ -432,6 +442,8 @@ pub(super) fn strip_unused_index_save_restore(
                         return;
                     }
                     seen_branch_or_label = true;
+                } else if is_block_xfer_raw(inst) {
+                    // `ldi`/`ldd`/`ldir`/`lddr` never touch `IX`/`IY` or control flow.
                 } else {
                     let eff = inst.effects();
                     if eff.unknown || eff.reads.intersects(mask) || eff.writes.intersects(mask) {

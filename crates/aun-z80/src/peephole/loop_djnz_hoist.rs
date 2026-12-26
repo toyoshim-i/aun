@@ -789,7 +789,8 @@ pub(super) fn demote_ix_iy_strided_byte_copy_loops(
         // `push hl; pop ix` / `push ix; pop hl` when preheader setup could not be eliminated).
         let callee_preserves = |target: &str, reg: Reg16| -> bool {
             let mask = RegSet::r16(reg);
-            super::hal_cleanups_ext::module_callee_preserves_reg(target, reg)
+            target.starts_with("__aun_bank_")
+                || super::hal_cleanups_ext::module_callee_preserves_reg(target, reg)
                 || super::index_copy::known_runtime_call_abi(target)
                     .is_some_and(|(u, c)| !(u | c).intersects(mask))
         };

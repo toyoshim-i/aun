@@ -38,7 +38,12 @@ fn sym_overlaps_range(line: &LirLine, sym: &SymExpr, width: i32) -> bool {
         LirInst::Ld16Mem { addr, .. } | LirInst::St16Mem { addr, .. } => (addr, 2i32),
         LirInst::LdMem8 { addr, .. } | LirInst::StMem8 { addr, .. } => (addr, 1i32),
         LirInst::Ld16Imm { val, .. } => (val, 2i32),
-        LirInst::Raw(_) => return true,
+        LirInst::Raw(s) => {
+            return !matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "ldi" | "ldd" | "ldir" | "lddr"
+            );
+        }
         _ => return false,
     };
     let Some((a_base, a_off)) = sym_base_off(addr) else {
@@ -110,13 +115,24 @@ fn fold_dead_reg_swap_ram_roundtrips(lines: &[LirLine], no_bc_fns: &HashSet<Stri
                 continue;
             }
 
-            // Scan forward up to 4 instructions for `ld a, r; ld (m2), a; ld a, (m1); ld r, a; ld a, (m2)`.
-            let mut gap_touched = RegSet::NONE;
-            let mut gap_count = 0usize;
+            struct SwapMatch {
+                s1: usize,
+                s2: usize,
+                r1: usize,
+                r2: usize,
+                r3: usize,
+                r_swap: Reg8,
+                m2: SymExpr,
+                gap2_touched: RegSet,
+            }
+            // Scan forward up to 4 instructions (`gap1`) for `ld a, r; ld (m2), a`, followed by
+            // `0..=4` independent instructions (`gap2`) and `ld a, (m1); ld r, a; ld a, (m2)`.
+            let mut gap1_touched = RegSet::NONE;
+            let mut gap1_count = 0usize;
             let mut scan = i + 1;
-            let mut matched: Option<(usize, usize, Reg8, SymExpr)> = None;
+            let mut matched: Option<SwapMatch> = None;
 
-            while scan < fn_e && gap_count <= 4 {
+            while scan < fn_e && gap1_count <= 4 {
                 if lines[scan].inline_asm || lines[scan].is_barrier() {
                     break;
                 }
@@ -127,55 +143,101 @@ fn fold_dead_reg_swap_ram_roundtrips(lines: &[LirLine], no_bc_fns: &HashSet<Stri
                     }
                     RuleKind::Label(_) | RuleKind::Directive => break,
                     RuleKind::Inst { inst, .. } => {
-                        // Try matching the 5-insn swap tail starting at `scan`.
+                        // Try matching `s1: ld a, r_swap; s2: ld (m2), a; [gap2]; r1: ld a, (m1); r2: ld r_swap, a; r3: ld a, (m2)`.
                         if let LirInst::Ld8 {
                             dst: Reg8::A,
                             src: Op8::Reg(r_swap),
                         } = inst
                             && *r_swap != Reg8::A
-                            && !gap_touched.intersects(RegSet::r8(*r_swap))
-                            && let Some(k1) = next_code_in_bb(&kinds, scan + 1, fn_e)
-                            && !lines[k1].inline_asm
-                            && !lines[k1].is_barrier()
+                            && !gap1_touched.intersects(RegSet::r8(*r_swap))
+                            && let Some(s2) = next_code_in_bb(&kinds, scan + 1, fn_e)
+                            && !lines[s2].inline_asm
+                            && !lines[s2].is_barrier()
                             && let LirItem::Inst(LirInst::StMem8 {
                                 addr: m2,
                                 src: Reg8::A,
-                            }) = &lines[k1].item
+                            }) = &lines[s2].item
                             && is_aun_ram_sym(m2)
                             && m2 != m1
-                            && let Some(k2) = next_code_in_bb(&kinds, k1 + 1, fn_e)
-                            && !lines[k2].inline_asm
-                            && !lines[k2].is_barrier()
-                            && matches!(
-                                &lines[k2].item,
-                                LirItem::Inst(LirInst::LdMem8 {
-                                    dst: Reg8::A,
-                                    addr,
-                                }) if addr == m1
-                            )
-                            && let Some(k3) = next_code_in_bb(&kinds, k2 + 1, fn_e)
-                            && !lines[k3].inline_asm
-                            && !lines[k3].is_barrier()
-                            && matches!(
-                                &lines[k3].item,
-                                LirItem::Inst(LirInst::Ld8 {
-                                    dst,
-                                    src: Op8::Reg(Reg8::A),
-                                }) if dst == r_swap
-                            )
-                            && let Some(k4) = next_code_in_bb(&kinds, k3 + 1, fn_e)
-                            && !lines[k4].inline_asm
-                            && !lines[k4].is_barrier()
-                            && matches!(
-                                &lines[k4].item,
-                                LirItem::Inst(LirInst::LdMem8 {
-                                    dst: Reg8::A,
-                                    addr,
-                                }) if addr == m2
-                            )
                         {
-                            matched = Some((scan, k4, *r_swap, m2.clone()));
-                            break;
+                            let mut gap2_touched = RegSet::NONE;
+                            let mut gap2_a_written = false;
+                            let mut gap2_count = 0usize;
+                            let mut g2 = s2 + 1;
+                            while g2 < fn_e && gap2_count <= 4 {
+                                if lines[g2].inline_asm || lines[g2].is_barrier() {
+                                    break;
+                                }
+                                match &kinds[g2] {
+                                    RuleKind::EmptyOrComment => {
+                                        g2 += 1;
+                                        continue;
+                                    }
+                                    RuleKind::Label(_) | RuleKind::Directive => break,
+                                    RuleKind::Inst { inst: g2_inst, .. } => {
+                                        if matches!(
+                                            g2_inst,
+                                            LirInst::LdMem8 {
+                                                dst: Reg8::A,
+                                                addr,
+                                            } if addr == m1
+                                        ) && let Some(r2) = next_code_in_bb(&kinds, g2 + 1, fn_e)
+                                            && !lines[r2].inline_asm
+                                            && !lines[r2].is_barrier()
+                                            && matches!(
+                                                &lines[r2].item,
+                                                LirItem::Inst(LirInst::Ld8 {
+                                                    dst,
+                                                    src: Op8::Reg(Reg8::A),
+                                                }) if dst == r_swap
+                                            )
+                                            && let Some(r3) = next_code_in_bb(&kinds, r2 + 1, fn_e)
+                                            && !lines[r3].inline_asm
+                                            && !lines[r3].is_barrier()
+                                            && matches!(
+                                                &lines[r3].item,
+                                                LirItem::Inst(LirInst::LdMem8 {
+                                                    dst: Reg8::A,
+                                                    addr,
+                                                }) if addr == m2
+                                            )
+                                        {
+                                            matched = Some(SwapMatch {
+                                                s1: scan,
+                                                s2,
+                                                r1: g2,
+                                                r2,
+                                                r3,
+                                                r_swap: *r_swap,
+                                                m2: m2.clone(),
+                                                gap2_touched,
+                                            });
+                                            break;
+                                        }
+                                        let g2_eff = g2_inst.effects();
+                                        let a_mask = RegSet::r8(Reg8::A);
+                                        if g2_eff.unknown
+                                            || g2_eff.flow != ControlFlow::Next
+                                            || sym_overlaps_range(&lines[g2], m1, 1)
+                                            || sym_overlaps_range(&lines[g2], m2, 1)
+                                            || (g2_eff.reads | g2_eff.writes)
+                                                .intersects(RegSet::r8(*r_swap))
+                                            || (!gap2_a_written && g2_eff.reads.intersects(a_mask))
+                                        {
+                                            break;
+                                        }
+                                        if g2_eff.writes.intersects(a_mask) {
+                                            gap2_a_written = true;
+                                        }
+                                        gap2_touched |= g2_eff.reads | g2_eff.writes;
+                                        gap2_count += 1;
+                                        g2 += 1;
+                                    }
+                                }
+                            }
+                            if matched.is_some() {
+                                break;
+                            }
                         }
                         let eff = inst.effects();
                         if eff.unknown
@@ -184,27 +246,37 @@ fn fold_dead_reg_swap_ram_roundtrips(lines: &[LirLine], no_bc_fns: &HashSet<Stri
                         {
                             break;
                         }
-                        gap_touched |= eff.reads | eff.writes;
-                        gap_count += 1;
+                        gap1_touched |= eff.reads | eff.writes;
+                        gap1_count += 1;
                         scan += 1;
                     }
                 }
             }
 
-            let Some((tail_s, tail_e, r_swap, m2)) = matched else {
+            let Some(SwapMatch {
+                s1,
+                s2,
+                r1,
+                r2,
+                r3,
+                r_swap,
+                m2,
+                gap2_touched,
+            }) = matched
+            else {
                 continue;
             };
+            let gap_touched = gap1_touched | gap2_touched;
             // Verify neither `m1` nor `m2` is referenced anywhere else in the function.
-            let m1_elsewhere = (fn_s..fn_e).any(|k| {
-                k != i && !(k >= tail_s && k <= tail_e) && sym_overlaps_range(&lines[k], m1, 1)
-            });
-            let m2_elsewhere = (fn_s..fn_e)
-                .any(|k| !(k >= tail_s && k <= tail_e) && sym_overlaps_range(&lines[k], &m2, 1));
+            let m1_elsewhere =
+                (fn_s..fn_e).any(|k| k != i && k != r1 && sym_overlaps_range(&lines[k], m1, 1));
+            let m2_elsewhere =
+                (fn_s..fn_e).any(|k| k != s2 && k != r3 && sym_overlaps_range(&lines[k], &m2, 1));
             if m1_elsewhere || m2_elsewhere {
                 continue;
             }
             // Pick a free scratch register `tmp` untouched in `gap_touched`, distinct from `A`/`r_swap`,
-            // and dead immediately after `tail_e`.
+            // and dead immediately after `r3`.
             let tmp_opt = [Reg8::D, Reg8::H, Reg8::L, Reg8::B, Reg8::C]
                 .into_iter()
                 .find(|&cand| {
@@ -216,7 +288,7 @@ fn fold_dead_reg_swap_ram_roundtrips(lines: &[LirLine], no_bc_fns: &HashSet<Stri
                             &kinds,
                             fn_e,
                             &label_pos,
-                            tail_e + 1,
+                            r3 + 1,
                             RegSet::r8(cand),
                             FlagSet::NONE,
                         )
@@ -232,11 +304,10 @@ fn fold_dead_reg_swap_ram_roundtrips(lines: &[LirLine], no_bc_fns: &HashSet<Stri
                     src: Op8::Reg(Reg8::A),
                 })],
             );
-            for k in (tail_s + 1)..=tail_e {
-                delete_idxs.insert(k);
-            }
+            delete_idxs.insert(s1);
+            delete_idxs.insert(s2);
             replace_line.insert(
-                tail_s,
+                r1,
                 vec![
                     LirLine::from(LirInst::Ld8 {
                         dst: Reg8::A,
@@ -248,6 +319,8 @@ fn fold_dead_reg_swap_ram_roundtrips(lines: &[LirLine], no_bc_fns: &HashSet<Stri
                     }),
                 ],
             );
+            delete_idxs.insert(r2);
+            delete_idxs.insert(r3);
         }
 
         for (i, line) in lines.iter().enumerate().take(fn_e).skip(fn_s) {
@@ -902,6 +975,72 @@ save_draw_2x5:
         assert!(
             got.contains("ld d, a\n    ld a, c\n    ld (__aun_ram + 12), a\n    ld a, e\n    ld e, d\n    call gvram_off_lut"),
             "issue #950 Case 1: expected register swap via D:\n{got}"
+        );
+
+        // #950 reopen: real sites with (1) a later `ldi` block and callee summary for
+        // `gvram_off_lut`, and (2) intervening `ld a, d; ld (m), a; push iy` between
+        // `ld (m2), a` and `ld a, (m1)`.
+        let asm_reopen = "\
+gvram_off_lut:
+    ld l, e
+    ld h, 0x00
+    ld d, 0x00
+    add hl, de
+    ret ; @live=h,l
+_gfx_save_draw_2x5:
+    ld (__aun_ram + 1199), a
+    ld a, c
+    ld (__aun_ram + 1201), a
+    ld a, e
+    ld (__aun_ram + 1200), a
+    ld a, (__aun_ram + 1199)
+    ld e, a
+    ld a, (__aun_ram + 1200)
+    call gvram_off_lut ; @uses=a,e
+    push bc
+; @aun:asm_begin @uses=h,l,d,e @clobbers=a,b,c,d,e,h,l
+    ld bc, 0x0050
+    ldi
+    ldi
+; @aun:asm_end
+    pop bc
+    ret ; @live=
+_gfx_blit_1x5_pair_alu:
+    push ix
+    ld (__aun_ram + 1178), bc
+    ld (__aun_ram + 1176), a
+    ld a, e
+    ld (__aun_ram + 1177), a
+    ld a, d
+    ld (__aun_ram + 1180), a
+    push iy
+    ld a, (__aun_ram + 1176)
+    ld e, a
+    ld a, (__aun_ram + 1177)
+    call gvram_off_lut ; @uses=a,e
+    pop iy
+    pop ix
+    ret ; @live=
+";
+        let lines_r = parse_lines(asm_reopen);
+        let summaries = super::super::hal_cleanups_ext::compute_module_callee_summaries(
+            &lines_r,
+            &HashMap::new(),
+        );
+        let out_r = super::super::hal_cleanups_ext::with_module_callee_summaries(summaries, || {
+            eliminate_ram_roundtrips(&lines_r, &HashSet::new())
+        });
+        let got_r = format_lines(&out_r);
+        assert!(
+            !got_r.contains("__aun_ram + 1199")
+                && !got_r.contains("__aun_ram + 1200")
+                && !got_r.contains("__aun_ram + 1176")
+                && !got_r.contains("__aun_ram + 1177"),
+            "issue #950 reopen: expected both _gfx_save_draw_2x5 and _gfx_blit_1x5_pair_alu RAM swaps eliminated:\n{got_r}"
+        );
+        assert!(
+            got_r.contains("ld h, a\n    ld a, d\n    ld (__aun_ram + 1180), a\n    push iy\n    ld a, e\n    ld e, h\n    call gvram_off_lut"),
+            "issue #950 reopen: expected _gfx_blit_1x5_pair_alu swap via H across gap2:\n{got_r}"
         );
     }
 
