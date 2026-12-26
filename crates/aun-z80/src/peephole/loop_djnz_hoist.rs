@@ -128,8 +128,694 @@ pub(super) fn hoist_multibb_djnz_invariants_and_ix_cursor(
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
     no_bc_fns: &HashSet<String>,
 ) -> LineBuffer {
-    let lines = hoist_multibb_djnz_invariant_u8_reloads(lines, fn_private_ranges, no_bc_fns);
+    let lines = demote_ix_iy_strided_byte_copy_loops(lines, no_bc_fns);
+    let lines = hoist_multibb_djnz_invariant_u8_reloads(&lines, fn_private_ranges, no_bc_fns);
     promote_spilled_second_djnz_ptr_to_ix(&lines, fn_private_ranges)
+}
+
+/// #949: Eliminate `IX+IY` double-index-register overhead in simple 1-byte-per-row strided
+/// volatile copy loops (`ld a, (iy + 0); ld (ix + 0), a; add ix, de; inc/dec iy; djnz`).
+/// - For small constant trip counts `2 <= N <= 5` with `BC` dead on exit: unroll using
+///   `HL = dst`, `DE = src`, `BC = stride` (`31 T/row`, last row `14 T`, zero IX/IY).
+/// - For runtime trip counts with `0 < stride < 256` and `C` dead on exit: lower to
+///   `HL = dst`, `DE = src`, `B = count`, `C = stride` (`56-59 T/row`, zero IX/IY).
+/// - Otherwise: demote `dst` index register to `HL` (`60 T/row`, eliminates one index reg).
+///
+/// Then strips any now-unused `push ix`/`pop ix` and `push iy`/`pop iy` pairs in the function.
+pub(super) fn demote_ix_iy_strided_byte_copy_loops(
+    lines: &[LirLine],
+    no_bc_fns: &HashSet<String>,
+) -> LineBuffer {
+    use crate::lir::{AluOp8, Cond};
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let fn_spans = collect_fn_spans(lines, &kinds);
+    let mut out = LineBuffer::with_capacity(lines.len() + 32);
+    let hl_mask = RegSet::r16(Reg16::HL);
+    let de_mask = RegSet::r16(Reg16::DE);
+    let bc_mask = RegSet::r16(Reg16::BC);
+    let c_mask = RegSet::r8(Reg8::C);
+    let a_mask = RegSet::r8(Reg8::A);
+
+    for (start, end) in fn_spans {
+        let fn_name = match &kinds[start] {
+            RuleKind::Label(lbl) => lbl.as_str(),
+            _ => {
+                out.extend_from_slice(&lines[start..end]);
+                continue;
+            }
+        };
+        let forbid_bc = no_bc_fns.contains(fn_name);
+        let mut label_pos: HashMap<&str, usize> = HashMap::new();
+        for (idx, kind) in kinds.iter().enumerate().take(end).skip(start) {
+            if let RuleKind::Label(lbl) = kind {
+                label_pos.insert(lbl.as_str(), idx);
+            }
+        }
+
+        let mut replace_range: HashMap<usize, (usize, Vec<LirLine>)> = HashMap::new();
+        let mut delete_indices: HashSet<usize> = HashSet::new();
+        let mut replace_single: HashMap<usize, LirLine> = HashMap::new();
+        let mut claimed: Vec<(usize, usize)> = Vec::new();
+        let mut any_changed = false;
+
+        for (be, kind) in kinds.iter().enumerate().take(end).skip(start) {
+            let RuleKind::Inst {
+                inst: LirInst::Djnz(target),
+                ..
+            } = kind
+            else {
+                continue;
+            };
+            let Some(&hdr) = label_pos.get(target.as_str()) else {
+                continue;
+            };
+            if !(start < hdr && hdr < be) {
+                continue;
+            }
+            if claimed.iter().any(|&(a, b)| hdr <= b && a <= be) {
+                continue;
+            }
+            if !has_fallthrough_into(&kinds, start, hdr)
+                || has_external_entry(&kinds, &label_pos, start, end, hdr, be)
+            {
+                continue;
+            }
+
+            // Collect real instructions inside `(hdr + 1)..be`.
+            let mut body_insts: Vec<usize> = Vec::new();
+            let mut body_ok = true;
+            let mut has_vol_store = false;
+            let mut in_vol = false;
+            for idx in (hdr + 1)..be {
+                match lines[idx].annotations.region {
+                    Some(LirRegion::VolatileBegin) => {
+                        in_vol = true;
+                        continue;
+                    }
+                    Some(LirRegion::VolatileEnd) => {
+                        in_vol = false;
+                        continue;
+                    }
+                    _ => {}
+                }
+                if is_non_volatile_barrier(&lines[idx]) || lines[idx].inline_asm {
+                    body_ok = false;
+                    break;
+                }
+                match &kinds[idx] {
+                    RuleKind::EmptyOrComment => continue,
+                    RuleKind::Inst { .. } => {
+                        if in_vol {
+                            has_vol_store = true;
+                        }
+                        body_insts.push(idx);
+                    }
+                    _ => {
+                        body_ok = false;
+                        break;
+                    }
+                }
+            }
+            if !body_ok || body_insts.len() != 4 {
+                continue;
+            }
+            // Match:
+            // [0]: `ld a, (src_idx + 0)`
+            // [1]: `ld (dst_idx + 0), a`
+            // [2],[3]: `add dst_idx, de` and `inc/dec src_idx` (in either order)
+            let (src_idx, dst_idx) = match (&kinds[body_insts[0]], &kinds[body_insts[1]]) {
+                (
+                    RuleKind::Inst {
+                        inst:
+                            LirInst::Ld8 {
+                                dst: Reg8::A,
+                                src: Op8::Indexed(sr, 0),
+                            },
+                        ..
+                    },
+                    RuleKind::Inst {
+                        inst:
+                            LirInst::LdInd8 {
+                                reg: dr,
+                                disp: 0,
+                                src: Op8::Reg(Reg8::A),
+                            },
+                        ..
+                    },
+                ) if sr != dr => (*sr, *dr),
+                _ => continue,
+            };
+            let dst_r16 = match dst_idx {
+                IndexReg::IX => Reg16::IX,
+                IndexReg::IY => Reg16::IY,
+            };
+            let src_r16 = match src_idx {
+                IndexReg::IX => Reg16::IX,
+                IndexReg::IY => Reg16::IY,
+            };
+            let is_dst_add = |k: &RuleKind| {
+                matches!(
+                    k,
+                    RuleKind::Inst {
+                        inst: LirInst::Add16 {
+                            dst,
+                            src: Reg16::DE,
+                        },
+                        ..
+                    } if *dst == dst_r16
+                )
+            };
+            let src_step = |k: &RuleKind| match k {
+                RuleKind::Inst {
+                    inst: LirInst::Inc16(r),
+                    ..
+                } if *r == src_r16 => Some(true),
+                RuleKind::Inst {
+                    inst: LirInst::Dec16(r),
+                    ..
+                } if *r == src_r16 => Some(false),
+                _ => None,
+            };
+            let src_inc = if is_dst_add(&kinds[body_insts[2]])
+                && let Some(inc) = src_step(&kinds[body_insts[3]])
+            {
+                inc
+            } else if is_dst_add(&kinds[body_insts[3]])
+                && let Some(inc) = src_step(&kinds[body_insts[2]])
+            {
+                inc
+            } else {
+                continue;
+            };
+
+            // Require `dst_r16`, `HL`, `A`, and flags dead on loop exit.
+            let dst_mask = RegSet::r16(dst_r16);
+            let src_mask = RegSet::r16(src_r16);
+            if !is_dead_at(
+                lines,
+                &kinds,
+                end,
+                &label_pos,
+                be + 1,
+                dst_mask | hl_mask | a_mask,
+                FlagSet::ALL,
+            ) {
+                continue;
+            }
+
+            // Scan backward in the straight-line preheader before `hdr` to locate:
+            // - `ld de, <stride>` (optional constant stride)
+            // - `ld b, <count>` (optional constant count)
+            // - `src_r16` setup (`ld hl, (M); push hl; pop src` / `push hl; pop src` / `ld src, imm`)
+            // - `dst_r16` setup (`push hl; pop dst` / `ld dst, imm`)
+            let mut stride_info: Option<(usize, u16)> = None;
+            let mut b_const_info: Option<(usize, u8)> = None;
+            let mut src_setup: Option<(usize, usize, Option<SymExpr>, Option<SymExpr>)> = None; // (first_idx, pop_idx, mem_sym, imm_sym)
+            let mut dst_setup: Option<(usize, usize, Option<SymExpr>)> = None; // (first_idx, pop_idx, imm_sym)
+            let mut de_touched = false;
+            let mut b_touched = false;
+            let mut hl_clobbered_after_dst = false;
+            let mut p = hdr;
+            let mut steps = 0usize;
+            while p > start && steps < 24 {
+                p -= 1;
+                if is_non_volatile_barrier(&lines[p]) || lines[p].inline_asm {
+                    break;
+                }
+                if claimed.iter().any(|&(a, b)| p >= a && p <= b) {
+                    break;
+                }
+                match &kinds[p] {
+                    RuleKind::EmptyOrComment => continue,
+                    RuleKind::Label(_) | RuleKind::Directive => break,
+                    RuleKind::Inst { inst, .. } => {
+                        steps += 1;
+                        if matches!(
+                            inst,
+                            LirInst::Call { .. }
+                                | LirInst::Ret(_)
+                                | LirInst::Reti
+                                | LirInst::Retn
+                                | LirInst::Jp { .. }
+                                | LirInst::Jr { .. }
+                                | LirInst::Djnz(_)
+                                | LirInst::JpInd(_)
+                                | LirInst::Exx
+                                | LirInst::Raw(_)
+                        ) {
+                            break;
+                        }
+                        if !de_touched
+                            && let LirInst::Ld16Imm {
+                                dst: Reg16::DE,
+                                val: SymExpr::Addr(k),
+                            } = inst
+                        {
+                            stride_info = Some((p, *k));
+                            de_touched = true;
+                            continue;
+                        }
+                        if !b_touched
+                            && let LirInst::Ld8 {
+                                dst: Reg8::B,
+                                src: Op8::Imm(cnt),
+                            } = inst
+                        {
+                            b_const_info = Some((p, *cnt));
+                            b_touched = true;
+                            continue;
+                        }
+                        if src_setup.is_none()
+                            && matches!(inst, LirInst::Pop(r) if *r == src_r16)
+                            && let Some(prev_p) = (start..p)
+                                .rev()
+                                .find(|&q| !matches!(&kinds[q], RuleKind::EmptyOrComment))
+                            && matches!(
+                                &kinds[prev_p],
+                                RuleKind::Inst {
+                                    inst: LirInst::Push(Reg16::HL),
+                                    ..
+                                }
+                            )
+                        {
+                            // Check if preceded by `ld hl, (M)` or `ld hl, imm`.
+                            let prev2 = (start..prev_p)
+                                .rev()
+                                .find(|&q| !matches!(&kinds[q], RuleKind::EmptyOrComment));
+                            if let Some(p2) = prev2
+                                && let RuleKind::Inst {
+                                    inst:
+                                        LirInst::Ld16Mem {
+                                            dst: Reg16::HL,
+                                            addr,
+                                        },
+                                    ..
+                                } = &kinds[p2]
+                            {
+                                src_setup = Some((p2, p, Some(addr.clone()), None));
+                                p = p2;
+                                continue;
+                            }
+                            if let Some(p2) = prev2
+                                && let RuleKind::Inst {
+                                    inst:
+                                        LirInst::Ld16Imm {
+                                            dst: Reg16::HL,
+                                            val,
+                                        },
+                                    ..
+                                } = &kinds[p2]
+                            {
+                                src_setup = Some((p2, p, None, Some(val.clone())));
+                                p = p2;
+                                continue;
+                            }
+                            break;
+                        }
+                        if src_setup.is_none()
+                            && let LirInst::Ld16Imm { dst, val } = inst
+                            && *dst == src_r16
+                        {
+                            src_setup = Some((p, p, None, Some(val.clone())));
+                            continue;
+                        }
+                        if dst_setup.is_none()
+                            && matches!(inst, LirInst::Pop(r) if *r == dst_r16)
+                            && let Some(prev_p) = (start..p)
+                                .rev()
+                                .find(|&q| !matches!(&kinds[q], RuleKind::EmptyOrComment))
+                            && matches!(
+                                &kinds[prev_p],
+                                RuleKind::Inst {
+                                    inst: LirInst::Push(Reg16::HL),
+                                    ..
+                                }
+                            )
+                        {
+                            dst_setup = Some((prev_p, p, None));
+                            break;
+                        }
+                        if dst_setup.is_none()
+                            && let LirInst::Ld16Imm { dst, val } = inst
+                            && *dst == dst_r16
+                        {
+                            dst_setup = Some((p, p, Some(val.clone())));
+                            break;
+                        }
+                        let eff = inst.effects();
+                        if eff.writes.intersects(de_mask) || eff.reads.intersects(de_mask) {
+                            de_touched = true;
+                        }
+                        if eff.writes.intersects(RegSet::r8(Reg8::B))
+                            || eff.reads.intersects(RegSet::r8(Reg8::B))
+                        {
+                            b_touched = true;
+                        }
+                        if eff.writes.intersects(hl_mask) || eff.reads.intersects(hl_mask) {
+                            hl_clobbered_after_dst = true;
+                        }
+                        if eff.writes.intersects(dst_mask) || eff.writes.intersects(src_mask) {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let src_dead_on_exit = is_dead_at(
+                lines,
+                &kinds,
+                end,
+                &label_pos,
+                be + 1,
+                src_mask | de_mask,
+                FlagSet::NONE,
+            );
+            let bc_dead_on_exit = !forbid_bc
+                && is_dead_at(
+                    lines,
+                    &kinds,
+                    end,
+                    &label_pos,
+                    be + 1,
+                    bc_mask,
+                    FlagSet::NONE,
+                );
+            let c_dead_on_exit = !forbid_bc
+                && is_dead_at(
+                    lines,
+                    &kinds,
+                    end,
+                    &label_pos,
+                    be + 1,
+                    c_mask,
+                    FlagSet::NONE,
+                );
+
+            // Check if we can completely eliminate BOTH `IX` and `IY` (using `HL=dst`, `DE=src`).
+            let can_drop_both_idx = src_dead_on_exit && stride_info.is_some();
+
+            // Mode 1: Unroll small constant trip count `2 <= N <= 5` into `HL=dst, DE=src, BC=stride`.
+            if can_drop_both_idx
+                && bc_dead_on_exit
+                && let Some((b_idx, cnt)) = b_const_info
+                && (2..=5).contains(&cnt)
+                && let Some((de_idx, stride)) = stride_info
+            {
+                let mut pre_emit: Vec<LirLine> = Vec::new();
+                // Rewrite dst setup -> HL (or `push dst; pop hl` if dst came from earlier).
+                if let Some((d_first, d_pop, d_imm)) = dst_setup
+                    && !hl_clobbered_after_dst
+                {
+                    if let Some(imm) = d_imm {
+                        replace_single.insert(
+                            d_first,
+                            LirLine::from(LirInst::Ld16Imm {
+                                dst: Reg16::HL,
+                                val: imm,
+                            }),
+                        );
+                    } else {
+                        delete_indices.insert(d_first);
+                        delete_indices.insert(d_pop);
+                    }
+                } else {
+                    pre_emit.push(LirLine::from(LirInst::Push(dst_r16)));
+                    pre_emit.push(LirLine::from(LirInst::Pop(Reg16::HL)));
+                }
+                // Rewrite src setup -> DE (or `push src; pop de`).
+                if let Some((s_first, s_pop, s_mem, s_imm)) = src_setup {
+                    for k in s_first..=s_pop {
+                        delete_indices.insert(k);
+                    }
+                    if let Some(m) = s_mem {
+                        pre_emit.push(LirLine::from(LirInst::Ld16Mem {
+                            dst: Reg16::DE,
+                            addr: m,
+                        }));
+                    } else if let Some(imm) = s_imm {
+                        pre_emit.push(LirLine::from(LirInst::Ld16Imm {
+                            dst: Reg16::DE,
+                            val: imm,
+                        }));
+                    }
+                } else {
+                    pre_emit.push(LirLine::from(LirInst::Push(src_r16)));
+                    pre_emit.push(LirLine::from(LirInst::Pop(Reg16::DE)));
+                }
+                delete_indices.insert(b_idx);
+                delete_indices.insert(de_idx);
+                pre_emit.push(LirLine::from(LirInst::Ld16Imm {
+                    dst: Reg16::BC,
+                    val: SymExpr::Addr(stride),
+                }));
+
+                for iter_n in 0..cnt {
+                    pre_emit.push(LirLine::from(LirInst::LdAInd16(Reg16::DE)));
+                    if has_vol_store {
+                        let mut vb = LirLine::from_cached_spelling(
+                            "; @aun:volatile_begin".to_string(),
+                            false,
+                        );
+                        vb.annotations.region = Some(LirRegion::VolatileBegin);
+                        pre_emit.push(vb);
+                    }
+                    pre_emit.push(LirLine::from(LirInst::StHlInd8 {
+                        src: Op8::Reg(Reg8::A),
+                    }));
+                    if has_vol_store {
+                        let mut ve =
+                            LirLine::from_cached_spelling("; @aun:volatile_end".to_string(), false);
+                        ve.annotations.region = Some(LirRegion::VolatileEnd);
+                        pre_emit.push(ve);
+                    }
+                    if iter_n + 1 < cnt {
+                        pre_emit.push(LirLine::from(if src_inc {
+                            LirInst::Inc16(Reg16::DE)
+                        } else {
+                            LirInst::Dec16(Reg16::DE)
+                        }));
+                        pre_emit.push(LirLine::from(LirInst::Add16 {
+                            dst: Reg16::HL,
+                            src: Reg16::BC,
+                        }));
+                    }
+                }
+                replace_range.insert(hdr, (be, pre_emit));
+                claimed.push((hdr, be));
+                any_changed = true;
+                continue;
+            }
+
+            // Mode 2: Runtime count with `0 < stride < 256` and `C` dead on exit ->
+            // `HL=dst, DE=src, B=count, C=stride` (zero IX/IY).
+            if can_drop_both_idx
+                && c_dead_on_exit
+                && let Some((de_idx, stride)) = stride_info
+                && (1..=255).contains(&stride)
+            {
+                let mut pre_emit: Vec<LirLine> = Vec::new();
+                if let Some((d_first, d_pop, d_imm)) = dst_setup
+                    && !hl_clobbered_after_dst
+                {
+                    if let Some(imm) = d_imm {
+                        replace_single.insert(
+                            d_first,
+                            LirLine::from(LirInst::Ld16Imm {
+                                dst: Reg16::HL,
+                                val: imm,
+                            }),
+                        );
+                    } else {
+                        delete_indices.insert(d_first);
+                        delete_indices.insert(d_pop);
+                    }
+                } else {
+                    pre_emit.push(LirLine::from(LirInst::Push(dst_r16)));
+                    pre_emit.push(LirLine::from(LirInst::Pop(Reg16::HL)));
+                }
+                if let Some((s_first, s_pop, s_mem, s_imm)) = src_setup {
+                    for k in s_first..=s_pop {
+                        delete_indices.insert(k);
+                    }
+                    if let Some(m) = s_mem {
+                        pre_emit.push(LirLine::from(LirInst::Ld16Mem {
+                            dst: Reg16::DE,
+                            addr: m,
+                        }));
+                    } else if let Some(imm) = s_imm {
+                        pre_emit.push(LirLine::from(LirInst::Ld16Imm {
+                            dst: Reg16::DE,
+                            val: imm,
+                        }));
+                    }
+                } else {
+                    pre_emit.push(LirLine::from(LirInst::Push(src_r16)));
+                    pre_emit.push(LirLine::from(LirInst::Pop(Reg16::DE)));
+                }
+                delete_indices.insert(de_idx);
+                pre_emit.push(LirLine::from(LirInst::Ld8 {
+                    dst: Reg8::C,
+                    src: Op8::Imm(stride as u8),
+                }));
+                let nc_lbl = format!("{target}_nc949");
+                pre_emit.push(lines[hdr].clone());
+                pre_emit.push(LirLine::from(LirInst::LdAInd16(Reg16::DE)));
+                if has_vol_store {
+                    let mut vb =
+                        LirLine::from_cached_spelling("; @aun:volatile_begin".to_string(), false);
+                    vb.annotations.region = Some(LirRegion::VolatileBegin);
+                    pre_emit.push(vb);
+                }
+                pre_emit.push(LirLine::from(LirInst::StHlInd8 {
+                    src: Op8::Reg(Reg8::A),
+                }));
+                if has_vol_store {
+                    let mut ve =
+                        LirLine::from_cached_spelling("; @aun:volatile_end".to_string(), false);
+                    ve.annotations.region = Some(LirRegion::VolatileEnd);
+                    pre_emit.push(ve);
+                }
+                pre_emit.push(LirLine::from(if src_inc {
+                    LirInst::Inc16(Reg16::DE)
+                } else {
+                    LirInst::Dec16(Reg16::DE)
+                }));
+                pre_emit.push(LirLine::from(LirInst::Ld8 {
+                    dst: Reg8::A,
+                    src: Op8::Reg(Reg8::L),
+                }));
+                pre_emit.push(LirLine::from(LirInst::Alu8 {
+                    op: AluOp8::Add,
+                    src: Op8::Reg(Reg8::C),
+                }));
+                pre_emit.push(LirLine::from(LirInst::Ld8 {
+                    dst: Reg8::L,
+                    src: Op8::Reg(Reg8::A),
+                }));
+                pre_emit.push(LirLine::from(LirInst::Jr {
+                    cond: Some(Cond::NC),
+                    target: nc_lbl.clone(),
+                }));
+                pre_emit.push(LirLine::from(LirInst::Inc8(Op8::Reg(Reg8::H))));
+                pre_emit.push(lines[hdr].insert_label(nc_lbl));
+                pre_emit.push(lines[be].clone());
+
+                replace_range.insert(hdr, (be, pre_emit));
+                claimed.push((hdr, be));
+                any_changed = true;
+                continue;
+            }
+
+            // Mode 3: Demote `dst_idx` to `HL`, keeping `src_idx` and `DE=stride` (-16 T/row).
+            let mut pre_emit: Vec<LirLine> = Vec::new();
+            if let Some((d_first, d_pop, d_imm)) = dst_setup
+                && !hl_clobbered_after_dst
+                && src_setup.is_none()
+            {
+                if let Some(imm) = d_imm {
+                    replace_single.insert(
+                        d_first,
+                        LirLine::from(LirInst::Ld16Imm {
+                            dst: Reg16::HL,
+                            val: imm,
+                        }),
+                    );
+                } else {
+                    delete_indices.insert(d_first);
+                    delete_indices.insert(d_pop);
+                }
+            } else {
+                pre_emit.push(LirLine::from(LirInst::Push(dst_r16)));
+                pre_emit.push(LirLine::from(LirInst::Pop(Reg16::HL)));
+            }
+            pre_emit.push(lines[hdr].clone());
+            pre_emit.push(lines[body_insts[0]].clone());
+            if has_vol_store {
+                let mut vb =
+                    LirLine::from_cached_spelling("; @aun:volatile_begin".to_string(), false);
+                vb.annotations.region = Some(LirRegion::VolatileBegin);
+                pre_emit.push(vb);
+            }
+            pre_emit.push(LirLine::from(LirInst::StHlInd8 {
+                src: Op8::Reg(Reg8::A),
+            }));
+            if has_vol_store {
+                let mut ve =
+                    LirLine::from_cached_spelling("; @aun:volatile_end".to_string(), false);
+                ve.annotations.region = Some(LirRegion::VolatileEnd);
+                pre_emit.push(ve);
+            }
+            pre_emit.push(LirLine::from(LirInst::Add16 {
+                dst: Reg16::HL,
+                src: Reg16::DE,
+            }));
+            pre_emit.push(LirLine::from(if src_inc {
+                LirInst::Inc16(src_r16)
+            } else {
+                LirInst::Dec16(src_r16)
+            }));
+            pre_emit.push(lines[be].clone());
+
+            replace_range.insert(hdr, (be, pre_emit));
+            claimed.push((hdr, be));
+            any_changed = true;
+        }
+
+        if !any_changed {
+            out.extend_from_slice(&lines[start..end]);
+            continue;
+        }
+
+        let mut new_fn: Vec<LirLine> = Vec::with_capacity(end - start + 16);
+        let mut i = start;
+        while i < end {
+            if let Some((range_end, repl)) = replace_range.get(&i) {
+                new_fn.extend_from_slice(repl);
+                i = *range_end + 1;
+                continue;
+            }
+            if delete_indices.contains(&i) {
+                i += 1;
+                continue;
+            }
+            if let Some(rep) = replace_single.get(&i) {
+                new_fn.push(rep.clone());
+            } else {
+                new_fn.push(lines[i].clone());
+            }
+            i += 1;
+        }
+
+        // Strip any now-unused `push ix`/`pop ix` or `push iy`/`pop iy` pairs.
+        for idx_r16 in [Reg16::IX, Reg16::IY] {
+            let mask = RegSet::r16(idx_r16);
+            let used_beyond_save = new_fn.iter().any(|l| {
+                if l.inline_asm {
+                    return true;
+                }
+                let crate::lir::LirItem::Inst(inst) = &l.item else {
+                    return false;
+                };
+                if matches!(inst, LirInst::Push(r) | LirInst::Pop(r) if *r == idx_r16) {
+                    return false;
+                }
+                let eff = inst.effects();
+                eff.unknown || eff.reads.intersects(mask) || eff.writes.intersects(mask)
+            });
+            if !used_beyond_save {
+                new_fn.retain(|l| {
+                    !matches!(
+                        &l.item,
+                        crate::lir::LirItem::Inst(LirInst::Push(r) | LirInst::Pop(r))
+                            if *r == idx_r16
+                    )
+                });
+            }
+        }
+        out.extend_from_slice(&new_fn);
+    }
+
+    out
 }
 
 fn hoist_multibb_djnz_invariant_u8_reloads(
@@ -1013,6 +1699,88 @@ render_boss_anim_bb49:
                 && body.contains("ld a, (ix + 0)")
                 && body.contains("inc ix"),
             "issue #946 Case 3: expected ld ix, (m) in preheader + ld a, (ix+0) + inc ix:\n{got}"
+        );
+    }
+
+    #[test]
+    fn issue949_eliminates_ix_iy_in_1x5_strided_volatile_copy_loop() {
+        let asm = "\
+__aun_ram = 0xE000
+blit_1x5_pair:
+    push ix
+    push iy
+    push hl
+    pop ix
+    ld hl, (__aun_ram + 10)
+    push hl
+    pop iy
+    ld b, 0x05
+    ld de, 0x0050
+blit_1x5_pair_bb2:
+    ld a, (iy + 0)
+; @aun:volatile_begin
+    ld (ix + 0), a
+; @aun:volatile_end
+    add ix, de
+    inc iy
+    djnz blit_1x5_pair_bb2
+    pop iy
+    pop ix
+    ret ; @live=
+";
+        let lines = parse_lines(asm);
+        let out = demote_ix_iy_strided_byte_copy_loops(&lines, &HashSet::new());
+        let got = format_lines(&out);
+        assert!(
+            !got.contains("ix") && !got.contains("iy"),
+            "issue #949: expected zero IX/IY instructions after unrolling 1x5 strided copy:\n{got}"
+        );
+        assert!(
+            got.contains("ld de, (__aun_ram + 10)")
+                && got.contains("ld bc, 0x0050")
+                && got.matches("ld a, (de)").count() == 5
+                && got.matches("ld (hl), a").count() == 5
+                && got.matches("add hl, bc").count() == 4,
+            "issue #949: expected 5x unrolled HL/DE/BC copy:\n{got}"
+        );
+
+        // Runtime trip count variant (count already in B, stride < 256) -> zero IX/IY loop with C=0x50.
+        let asm_rt = "\
+__aun_ram = 0xE000
+blit_rt:
+    push ix
+    push iy
+    push hl
+    pop ix
+    ld hl, (__aun_ram + 10)
+    push hl
+    pop iy
+    ld de, 0x0050
+blit_rt_bb2:
+    ld a, (iy + 0)
+; @aun:volatile_begin
+    ld (ix + 0), a
+; @aun:volatile_end
+    add ix, de
+    inc iy
+    djnz blit_rt_bb2
+    pop iy
+    pop ix
+    ret ; @live=
+";
+        let lines_rt = parse_lines(asm_rt);
+        let out_rt = demote_ix_iy_strided_byte_copy_loops(&lines_rt, &HashSet::new());
+        let got_rt = format_lines(&out_rt);
+        assert!(
+            !got_rt.contains("ix") && !got_rt.contains("iy"),
+            "issue #949 runtime count: expected zero IX/IY instructions:\n{got_rt}"
+        );
+        assert!(
+            got_rt.contains("ld c, 0x50")
+                && got_rt.contains("ld a, (de)")
+                && got_rt.contains("add a, c")
+                && got_rt.contains("djnz blit_rt_bb2"),
+            "issue #949 runtime count: expected HL/DE/C=0x50 zero-index loop:\n{got_rt}"
         );
     }
 }

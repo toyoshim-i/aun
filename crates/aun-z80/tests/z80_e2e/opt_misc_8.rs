@@ -1110,3 +1110,61 @@ pub fn main() -> u8 {
     // 11+22+33+44+55 + 1+5 = 171
     assert_eq!(cpu.a, 171u8);
 }
+
+#[test]
+fn issue949_blit_1x5_avoids_ix_iy_double_index_overhead() {
+    let src = r#"
+volatile static mut GVRAM: [u8; 16000] @ 0xC000;
+static mut SRC: [u8; 5] = [0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8];
+
+#[inline(never)]
+#[hot]
+fn blit_1x5(dst_off: u16, src: &[u8; 5]) {
+    let mut off: u16 = dst_off;
+    let mut i: u8 = 0u8;
+    while i < 5u8 {
+        GVRAM[off] = src[i as u16];
+        off = off +% 80u16;
+        i = i +% 1u8;
+    }
+}
+
+pub fn main() -> u8 {
+    blit_1x5(10u16, &SRC);
+    GVRAM[10u16] +% GVRAM[90u16] +% GVRAM[170u16] +% GVRAM[250u16] +% GVRAM[330u16]
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #949");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x8000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #949");
+
+    let blit_asm = out
+        .asm_listing
+        .split("\nblit_1x5:\n")
+        .nth(1)
+        .unwrap()
+        .split("\n\n")
+        .next()
+        .unwrap();
+    assert!(
+        !(blit_asm.contains("push ix") && blit_asm.contains("push iy")),
+        "issue #949: blit_1x5 must not use both IX and IY:\n{blit_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 100_000);
+    // 0x11+0x22+0x33+0x44+0x55 = 0xFF
+    assert_eq!(cpu.a, 0xFFu8);
+}
