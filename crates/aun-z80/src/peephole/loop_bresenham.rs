@@ -1609,15 +1609,21 @@ fn hoist_general_loop_hl_cursor(
             if other_mem_overlap {
                 continue;
             }
-            // Reject if `m_sym`'s address is taken as an immediate anywhere in the function.
-            let addr_taken = kinds[start..end].iter().any(|k| {
-                matches!(
-                    k,
-                    RuleKind::Inst {
-                        inst: LirInst::Ld16Imm { val, .. },
-                        ..
-                    } if val == &m_sym
-                )
+            // Reject if `m_sym`'s address is taken as an immediate on any path that can reach
+            // the loop header (including the loop body itself). Disjoint branches that never
+            // reach `hdr` (e.g. a sibling branch after `bb31`'s `ret` reusing the same scratch
+            // slot via `ld hl, __aun_ram + 2; inc (hl)`) must not block hoisting (#932).
+            let can_reach_hdr = collect_can_reach(&kinds, &label_pos, start, end, hdr);
+            let addr_taken = can_reach_hdr.iter().enumerate().any(|(rel, &reaches)| {
+                reaches
+                    && matches!(
+                        &kinds[start + rel],
+                        RuleKind::Inst {
+                            inst: LirInst::Ld16Imm { .. },
+                            ..
+                        }
+                    )
+                    && sym_overlaps_word(&lines[start + rel], &m_sym)
             });
             if addr_taken {
                 continue;
@@ -1648,29 +1654,59 @@ fn hoist_general_loop_hl_cursor(
             {
                 continue;
             }
-            let m_read_after = !all_exits.is_empty()
-                && ((be + 1)..end).any(|k| sym_overlaps_word(&lines[k], &m_sym));
+            let reachable_from_exits =
+                collect_reachable_from(&kinds, &label_pos, start, end, &all_exits);
+            let m_read_after = reachable_from_exits
+                .iter()
+                .enumerate()
+                .any(|(rel, &reach)| reach && sym_overlaps_word(&lines[start + rel], &m_sym));
             if m_read_after && (be_is_uncond || !early_exit_targets.is_empty()) {
                 continue;
             }
 
-            // If the immediately preceding instruction before `hdr` is already `ld (m_sym), hl`,
-            // `HL` already holds `m_sym` on entry so no preheader reload is needed.
-            let prev_already_holds_hl = (start..hdr)
-                .rev()
-                .find(|&p| !matches!(&kinds[p], RuleKind::EmptyOrComment))
-                .is_some_and(|p| {
-                    matches!(
-                        &kinds[p],
-                        RuleKind::Inst {
-                            inst: LirInst::St16Mem {
-                                addr,
-                                src: Reg16::HL,
-                            },
-                            ..
-                        } if addr == &m_sym
-                    )
-                });
+            // Walk backward in the straight-line fallthrough preheader before `hdr`: if `HL` was
+            // stored to `m_sym` and untouched since, `HL` already holds `m_sym` on entry so no
+            // preheader reload is needed (#932).
+            let prev_already_holds_hl = {
+                let mut found = false;
+                for p in (start..hdr).rev() {
+                    match &kinds[p] {
+                        RuleKind::EmptyOrComment => continue,
+                        RuleKind::Label(_) | RuleKind::Directive => break,
+                        RuleKind::Inst { inst, .. } => {
+                            if matches!(
+                                inst,
+                                LirInst::St16Mem {
+                                    addr,
+                                    src: Reg16::HL,
+                                } if addr == &m_sym
+                            ) {
+                                found = true;
+                                break;
+                            }
+                            if matches!(
+                                inst,
+                                LirInst::Call { .. }
+                                    | LirInst::Ret(None)
+                                    | LirInst::Reti
+                                    | LirInst::Retn
+                                    | LirInst::Jp { cond: None, .. }
+                                    | LirInst::Jr { cond: None, .. }
+                                    | LirInst::JpInd(_)
+                                    | LirInst::Raw(_)
+                            ) || sym_overlaps_word(&lines[p], &m_sym)
+                            {
+                                break;
+                            }
+                            let eff = inst.effects();
+                            if eff.unknown || eff.writes.intersects(hl_mask) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                found
+            };
 
             claimed.push((hdr, be));
             for i in load_idxs {
@@ -1713,6 +1749,108 @@ fn hoist_general_loop_hl_cursor(
     }
 
     out
+}
+
+/// Computes CFG successors of `idx` within `start..end`.
+fn cfg_succs(
+    kinds: &[RuleKind],
+    label_pos: &HashMap<&str, usize>,
+    start: usize,
+    end: usize,
+    idx: usize,
+) -> (Option<usize>, Option<usize>) {
+    let fall = (idx + 1 < end).then_some(idx + 1);
+    match &kinds[idx] {
+        RuleKind::Inst { inst, .. } => match inst {
+            LirInst::Ret(None) | LirInst::Reti | LirInst::Retn | LirInst::JpInd(_) => (None, None),
+            LirInst::Jr { cond: None, target } | LirInst::Jp { cond: None, target } => (
+                label_pos
+                    .get(target.as_str())
+                    .copied()
+                    .filter(|&p| p >= start && p < end),
+                None,
+            ),
+            LirInst::Jr {
+                cond: Some(_),
+                target,
+            }
+            | LirInst::Jp {
+                cond: Some(_),
+                target,
+            }
+            | LirInst::Djnz(target) => (
+                fall,
+                label_pos
+                    .get(target.as_str())
+                    .copied()
+                    .filter(|&p| p >= start && p < end),
+            ),
+            _ => (fall, None),
+        },
+        _ => (fall, None),
+    }
+}
+
+/// Forward CFG reachability within `start..end` from `seeds`.
+fn collect_reachable_from(
+    kinds: &[RuleKind],
+    label_pos: &HashMap<&str, usize>,
+    start: usize,
+    end: usize,
+    seeds: &[usize],
+) -> Vec<bool> {
+    let n = end - start;
+    let mut vis = vec![false; n];
+    let mut stack: Vec<usize> = Vec::new();
+    for &s in seeds {
+        if s >= start && s < end && !vis[s - start] {
+            vis[s - start] = true;
+            stack.push(s);
+        }
+    }
+    while let Some(u) = stack.pop() {
+        let (s1, s2) = cfg_succs(kinds, label_pos, start, end, u);
+        for v in [s1, s2].into_iter().flatten() {
+            if !vis[v - start] {
+                vis[v - start] = true;
+                stack.push(v);
+            }
+        }
+    }
+    vis
+}
+
+/// Backward CFG reachability within `start..end` to `target`.
+fn collect_can_reach(
+    kinds: &[RuleKind],
+    label_pos: &HashMap<&str, usize>,
+    start: usize,
+    end: usize,
+    target: usize,
+) -> Vec<bool> {
+    let n = end - start;
+    let mut rev: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for u in start..end {
+        let (s1, s2) = cfg_succs(kinds, label_pos, start, end, u);
+        for v in [s1, s2].into_iter().flatten() {
+            rev[v - start].push(u);
+        }
+    }
+    let mut vis = vec![false; n];
+    let mut stack = Vec::new();
+    if target >= start && target < end {
+        vis[target - start] = true;
+        stack.push(target);
+    }
+    while let Some(v) = stack.pop() {
+        for &u in &rev[v - start] {
+            if !vis[u - start] {
+                vis[u - start] = true;
+                stack.push(u);
+            }
+        }
+    }
+    vis
 }
 
 /// Sub-pass 5b (#932): In a single-BB bottom-tested loop wrapped in `ex de, hl ... ld de, (M_sy);
@@ -2118,271 +2256,5 @@ fn hoist_single_bb_invariant_ld_a_reg(lines: &[LirLine]) -> LineBuffer {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::lir::{LirLine, Reg8};
-
-    fn parse_lines(src: &str) -> Vec<LirLine> {
-        src.lines().map(LirLine::from).collect()
-    }
-
-    fn format_lines(lines: &[LirLine]) -> String {
-        lines.iter().map(|l| &**l).collect::<Vec<_>>().join("\n")
-    }
-
-    #[test]
-    fn issue932_horizontal_fill_hoists_hl_ptr_and_invariant_ld_a_c() {
-        let lines = parse_lines(
-            "__aun_ram = 0xE000\n\
-             draw_line:\n\
-                 ld b, 8\n\
-             draw_line_bb29:\n\
-                 ld hl, (__aun_ram + 2)\n\
-                 ld a, c\n\
-                 ld (hl), a\n\
-                 inc hl\n\
-                 ld (__aun_ram + 2), hl\n\
-                 djnz draw_line_bb29\n\
-                 ld hl, (__aun_ram + 2)\n\
-                 ld (hl), d\n\
-                 ret",
-        );
-        let mut priv_ranges = HashMap::new();
-        priv_ranges.insert("draw_line".to_string(), vec![(0xE000, 0xE010)]);
-        let out = hoist_loop_carried_hl_ptr_and_de_stride(&lines, &priv_ranges);
-        let asm = format_lines(&out);
-        let body = asm
-            .split("draw_line_bb29:\n")
-            .nth(1)
-            .unwrap()
-            .split("djnz draw_line_bb29")
-            .next()
-            .unwrap();
-        assert!(
-            !body.contains("__aun_ram + 2"),
-            "loop body should not reload/store p:\n{asm}"
-        );
-        assert!(
-            !body.contains("ld a, c"),
-            "loop body should hoist invariant `ld a, c`:\n{asm}"
-        );
-        assert!(
-            asm.contains("    ld hl, (__aun_ram + 2)\n    ld a, c\ndraw_line_bb29:"),
-            "preheader should hoist both ptr load and `ld a, c`:\n{asm}"
-        );
-        assert!(
-            asm.contains("djnz draw_line_bb29\n    ld (__aun_ram + 2), hl"),
-            "post-loop should store updated HL back because p is read after:\n{asm}"
-        );
-    }
-
-    #[test]
-    fn issue932_vertical_solid_hoists_ex_de_hl_mem_stride_and_ld_a_b() {
-        let mut lines = parse_lines(
-            "__aun_ram = 0xE000\n\
-             draw_line:\n\
-                 ld c, 10\n\
-             draw_line_bb39:\n\
-                 ex de, hl\n\
-                 ld a, b\n\
-                 ld (hl), a\n\
-                 ld de, (__aun_ram + 7)\n\
-                 add hl, de\n\
-                 ex de, hl\n\
-                 dec c\n\
-                 jr nz, draw_line_bb39\n\
-                 ret",
-        );
-        lines.last_mut().unwrap().annotations.live = Some(vec![]);
-        let mut priv_ranges = HashMap::new();
-        priv_ranges.insert("draw_line".to_string(), vec![(0xE000, 0xE010)]);
-        let out = hoist_loop_carried_hl_ptr_and_de_stride(&lines, &priv_ranges);
-        let asm = format_lines(&out);
-        let body = asm
-            .split("draw_line_bb39:\n")
-            .nth(1)
-            .unwrap()
-            .split("jr nz, draw_line_bb39")
-            .next()
-            .unwrap();
-        assert!(
-            !body.contains("ex de, hl")
-                && !body.contains("__aun_ram + 7")
-                && !body.contains("ld a, b"),
-            "vertical solid loop body should contain only ld (hl), a / add hl, de / dec c:\n{asm}"
-        );
-        assert!(
-            asm.contains("    ex de, hl\n    ld de, (__aun_ram + 7)\n    ld a, b\ndraw_line_bb39:"),
-            "preheader should hoist ex de, hl, stride load, and ld a, b:\n{asm}"
-        );
-    }
-
-    #[test]
-    fn issue932_vertical_dashed_hoists_hl_across_ret_z_and_uncond_jr() {
-        let mut lines = parse_lines(
-            "__aun_ram = 0xE000\n\
-             draw_line:\n\
-                 ld c, 10\n\
-             draw_line_bb45:\n\
-                 ld a, c\n\
-                 or a\n\
-                 ret z\n\
-                 and 0x04\n\
-                 ld e, a\n\
-                 ld a, (__aun_ram + 3)\n\
-                 cp e\n\
-                 jr nz, draw_line_bb50\n\
-                 ld hl, (__aun_ram + 9)\n\
-                 ld a, b\n\
-                 ld (hl), a\n\
-             draw_line_bb50:\n\
-                 ld hl, (__aun_ram + 9)\n\
-                 ld de, (__aun_ram + 7)\n\
-                 add hl, de\n\
-                 ld (__aun_ram + 9), hl\n\
-                 dec c\n\
-                 jr draw_line_bb45",
-        );
-        // Mark `ret z` as void return (`HL` dead).
-        for line in &mut lines {
-            if matches!(line.item, LirItem::Inst(LirInst::Ret(Some(_)))) {
-                line.annotations.live = Some(vec![]);
-            }
-        }
-        let mut priv_ranges = HashMap::new();
-        priv_ranges.insert("draw_line".to_string(), vec![(0xE000, 0xE010)]);
-        let out = hoist_loop_carried_hl_ptr_and_de_stride(&lines, &priv_ranges);
-        let asm = format_lines(&out);
-        let body = asm.split("draw_line_bb45:\n").nth(1).unwrap();
-        assert!(
-            !body.contains("__aun_ram + 9"),
-            "vertical dashed loop body should not reload or store off:\n{asm}"
-        );
-        assert!(
-            asm.contains("    ld hl, (__aun_ram + 9)\ndraw_line_bb45:"),
-            "preheader should hoist ld hl, (__aun_ram + 9):\n{asm}"
-        );
-    }
-
-    #[test]
-    fn issue932_rejects_hl_live_on_ret_z_and_external_entry() {
-        // 1. `ret z` with `HL` live must NOT hoist `HL`.
-        let mut lines = parse_lines(
-            "__aun_ram = 0xE000\n\
-             draw_line:\n\
-                 ld c, 10\n\
-             draw_line_bb45:\n\
-                 ld a, c\n\
-                 or a\n\
-                 ret z\n\
-                 ld hl, (__aun_ram + 9)\n\
-                 ld (hl), b\n\
-                 inc hl\n\
-                 ld (__aun_ram + 9), hl\n\
-                 dec c\n\
-                 jr draw_line_bb45",
-        );
-        for line in &mut lines {
-            if matches!(line.item, LirItem::Inst(LirInst::Ret(Some(_)))) {
-                line.annotations.live = Some(vec![Reg8::H, Reg8::L]);
-            }
-        }
-        let mut priv_ranges = HashMap::new();
-        priv_ranges.insert("draw_line".to_string(), vec![(0xE000, 0xE010)]);
-        let out = hoist_loop_carried_hl_ptr_and_de_stride(&lines, &priv_ranges);
-        assert_eq!(format_lines(&out), format_lines(&lines));
-
-        // 2. External jump directly into loop header must NOT hoist.
-        let lines_ext = parse_lines(
-            "__aun_ram = 0xE000\n\
-             draw_line:\n\
-                 jr z, draw_line_bb29\n\
-                 ld b, 8\n\
-             draw_line_bb29:\n\
-                 ld hl, (__aun_ram + 2)\n\
-                 ld a, c\n\
-                 ld (hl), a\n\
-                 inc hl\n\
-                 ld (__aun_ram + 2), hl\n\
-                 djnz draw_line_bb29\n\
-                 ret",
-        );
-        let out_ext = hoist_loop_carried_hl_ptr_and_de_stride(&lines_ext, &priv_ranges);
-        assert_eq!(format_lines(&out_ext), format_lines(&lines_ext));
-    }
-
-    #[test]
-    fn issue932_horizontal_fill_hoists_when_hl_live_into_post_loop_bb31() {
-        let lines = parse_lines(
-            "__aun_ram = 0xE000\n\
-             draw_line:\n\
-                 ld a, c\n\
-             draw_line_bb29:\n\
-                 ld hl, (__aun_ram + 2)\n\
-                 ld (hl), a\n\
-                 inc hl\n\
-                 ld (__aun_ram + 2), hl\n\
-                 djnz draw_line_bb29\n\
-             draw_line_bb31:\n\
-                 ld a, (__aun_ram + 1)\n\
-                 ld (hl), a\n\
-                 ret",
-        );
-        let mut priv_ranges = HashMap::new();
-        priv_ranges.insert("draw_line".to_string(), vec![(0xE000, 0xE010)]);
-        let out = hoist_loop_carried_hl_ptr_and_de_stride(&lines, &priv_ranges);
-        let asm = format_lines(&out);
-        let body = asm
-            .split("draw_line_bb29:\n")
-            .nth(1)
-            .unwrap()
-            .split("djnz draw_line_bb29")
-            .next()
-            .unwrap();
-        assert!(
-            !body.contains("__aun_ram + 2"),
-            "bb29 should hoist HL even when bb31 reads (hl):\n{asm}"
-        );
-    }
-
-    #[test]
-    fn issue932_vertical_dashed_hoists_both_hl_and_de_when_xor_frees_e() {
-        let mut lines = parse_lines(
-            "__aun_ram = 0xE000\n\
-             draw_line:\n\
-                 ld c, 10\n\
-             draw_line_bb45:\n\
-                 ld a, c\n\
-                 or a\n\
-                 ret z\n\
-                 ld a, (__aun_ram + 3)\n\
-                 xor c\n\
-                 and 0x04\n\
-                 jr nz, draw_line_bb50\n\
-                 ld hl, (__aun_ram + 9)\n\
-                 ld a, b\n\
-                 ld (hl), a\n\
-             draw_line_bb50:\n\
-                 ld hl, (__aun_ram + 9)\n\
-                 ld de, (__aun_ram + 7)\n\
-                 add hl, de\n\
-                 ld (__aun_ram + 9), hl\n\
-                 dec c\n\
-                 jr draw_line_bb45",
-        );
-        for line in &mut lines {
-            if matches!(line.item, LirItem::Inst(LirInst::Ret(Some(_)))) {
-                line.annotations.live = Some(vec![]);
-            }
-        }
-        let mut priv_ranges = HashMap::new();
-        priv_ranges.insert("draw_line".to_string(), vec![(0xE000, 0xE010)]);
-        let out = hoist_loop_carried_hl_ptr_and_de_stride(&lines, &priv_ranges);
-        let asm = format_lines(&out);
-        let body = asm.split("draw_line_bb45:\n").nth(1).unwrap();
-        assert!(
-            !body.contains("__aun_ram + 9") && !body.contains("__aun_ram + 7"),
-            "vertical dashed loop should hoist both HL=off and DE=sy:\n{asm}"
-        );
-    }
-}
+#[path = "loop_bresenham_tests.rs"]
+mod tests;
