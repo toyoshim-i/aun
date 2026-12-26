@@ -1685,7 +1685,7 @@ pub(super) fn run_late_peep_folds(lines: &[LirLine]) -> LineBuffer {
 fn fold_hl_spill_to_ex_de_hl(lines: &[LirLine]) -> LineBuffer {
     use super::index_copy::{collect_fn_spans, is_dead_at};
     use super::{RuleKind, rule_view};
-    use crate::lir::{FlagSet, RegSet, SymExpr};
+    use crate::lir::{FlagSet, LirRegion, RegSet, SymExpr};
     use std::collections::HashSet;
 
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
@@ -1713,7 +1713,12 @@ fn fold_hl_spill_to_ex_de_hl(lines: &[LirLine]) -> LineBuffer {
             LirInst::Ld16Mem { addr, .. } | LirInst::St16Mem { addr, .. } => (addr, 2i32),
             LirInst::LdMem8 { addr, .. } | LirInst::StMem8 { addr, .. } => (addr, 1i32),
             LirInst::Ld16Imm { val, .. } => (val, 2i32),
-            LirInst::Raw(_) => return true,
+            LirInst::Raw(s) => {
+                return !matches!(
+                    s.trim().to_ascii_lowercase().as_str(),
+                    "ldi" | "ldd" | "ldir" | "lddr"
+                );
+            }
             _ => return false,
         };
         let Some((a_base, a_off)) = sym_base_off(addr) else {
@@ -1793,11 +1798,110 @@ fn fold_hl_spill_to_ex_de_hl(lines: &[LirLine]) -> LineBuffer {
             let Some(reload_idx) = found_reload else {
                 continue;
             };
-            // Ensure `m_sym` is not referenced anywhere else in the function.
+            // Ensure `m_sym` is not address-taken anywhere in the function and is dead after
+            // `reload_idx` (either never referenced elsewhere, or overwritten before any read on
+            // all reachable paths — e.g. uchiguri scratch slot reused by a second blit).
+            let addr_taken_or_raw = (fn_s..fn_e).any(|k| {
+                matches!(
+                    &lines[k].item,
+                    LirItem::Inst(LirInst::Ld16Imm { .. } | LirInst::Raw(_))
+                ) && sym_overlaps(&lines[k], m_sym)
+            });
+            if addr_taken_or_raw {
+                continue;
+            }
             let used_elsewhere =
                 (fn_s..fn_e).any(|k| k != i && k != reload_idx && sym_overlaps(&lines[k], m_sym));
             if used_elsewhere {
-                continue;
+                // Verify `m_sym` is dead from `reload_idx + 1` (never read before a full 16-bit
+                // overwrite or function return) and not read by an unrelated loop back-edge.
+                let mut visited: HashSet<usize> = HashSet::new();
+                let mut work: Vec<usize> = vec![reload_idx + 1];
+                let mut dead_after = true;
+                while let Some(mut cur) = work.pop() {
+                    while cur < fn_e {
+                        if !visited.insert(cur) {
+                            break;
+                        }
+                        if visited.len() > 256 {
+                            dead_after = false;
+                            break;
+                        }
+                        if matches!(lines[cur].annotations.region, Some(LirRegion::AsmBegin)) {
+                            let mut scan = cur + 1;
+                            let mut ae = None;
+                            while scan < fn_e {
+                                if matches!(lines[scan].annotations.region, Some(LirRegion::AsmEnd))
+                                {
+                                    ae = Some(scan);
+                                    break;
+                                }
+                                if sym_overlaps(&lines[scan], m_sym) {
+                                    ae = None;
+                                    break;
+                                }
+                                scan += 1;
+                            }
+                            if let Some(end_idx) = ae {
+                                cur = end_idx + 1;
+                                continue;
+                            }
+                            dead_after = false;
+                            break;
+                        }
+                        match &lines[cur].item {
+                            LirItem::Inst(LirInst::St16Mem { addr, .. }) if addr == m_sym => {
+                                break;
+                            }
+                            LirItem::Inst(LirInst::Ret(None) | LirInst::Reti | LirInst::Retn) => {
+                                break;
+                            }
+                            LirItem::Inst(LirInst::Jp { cond: None, target })
+                            | LirItem::Inst(LirInst::Jr { cond: None, target }) => {
+                                if let Some(&tp) = label_pos.get(target.as_str()) {
+                                    work.push(tp);
+                                    break;
+                                }
+                                dead_after = false;
+                                break;
+                            }
+                            LirItem::Inst(LirInst::Jp {
+                                cond: Some(_),
+                                target,
+                            })
+                            | LirItem::Inst(LirInst::Jr {
+                                cond: Some(_),
+                                target,
+                            })
+                            | LirItem::Inst(LirInst::Djnz(target)) => {
+                                if let Some(&tp) = label_pos.get(target.as_str()) {
+                                    work.push(tp);
+                                    cur += 1;
+                                    continue;
+                                }
+                                dead_after = false;
+                                break;
+                            }
+                            LirItem::Inst(LirInst::Call { .. } | LirInst::JpInd(_)) => {
+                                dead_after = false;
+                                break;
+                            }
+                            _ => {
+                                if sym_overlaps(&lines[cur], m_sym) {
+                                    dead_after = false;
+                                    break;
+                                }
+                                cur += 1;
+                            }
+                        }
+                    }
+                    if !dead_after {
+                        break;
+                    }
+                }
+                if !dead_after {
+                    continue;
+                }
             }
             replace_with_ex.insert(i);
             delete_idxs.insert(reload_idx);
@@ -2151,214 +2255,5 @@ fn fold_unrolled_strided_hl_chain(lines: &[LirLine]) -> LineBuffer {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::run_late_peep_folds;
-    use crate::lir::{LirLine, format_zilog_lir};
-
-    #[test]
-    fn issue887_fold_inc_push_dec_ld_pop_to_forward_walk() {
-        let asm = "\
-Game__Play__rz_draw_vfx_entry:
-    ld c, (ix + 4)
-    ld a, c
-    and 0x20
-    jr z, Game__Play__rz_draw_vfx_entry_bb1
-    ld l, (ix + 2)
-    ld h, (ix + 3)
-    ld a, c
-    cpl
-    and 0x07
-    or 0x70
-    ld d, a
-    inc hl
-    inc hl
-    push hl
-    dec hl
-    ld b, (hl)
-    dec hl
-    ld c, (hl)
-    pop hl
-    ld (__aun_ram + 39), hl
-    ld e, (ix + 1)
-    ld a, (ix + 0)
-    jp gfx_blit_mask_alu
-Game__Play__rz_draw_vfx_entry_bb1:
-    ret
-";
-        let lines: Vec<LirLine> = asm.lines().map(LirLine::from).collect();
-        let out = run_late_peep_folds(&lines);
-        let got = format_zilog_lir(&out.iter().map(|l| l.item.clone()).collect::<Vec<_>>());
-        assert!(
-            got.contains(
-                "ld c, (hl)\n    inc hl\n    ld b, (hl)\n    inc hl\n    ld (__aun_ram + 39), hl"
-            ),
-            "issue #887: must fold inc hl; inc hl; push hl; dec hl; ld b,(hl); dec hl; ld c,(hl); pop hl to forward walk:\n{got}"
-        );
-        assert!(
-            !got.contains("push hl") && !got.contains("pop hl") && !got.contains("dec hl"),
-            "issue #887: must eliminate push hl / pop hl / dec hl:\n{got}"
-        );
-    }
-
-    #[test]
-    fn issue891_fold_ld_r_indexed_ld_a_alu_r() {
-        let asm = "\
-s4_step_ambient:
-    ld b, 0x04
-s4_step_ambient_bb22:
-    ld d, (iy + 1)
-    ld a, (__aun_ram + 1186)
-    sub d
-    add a, 0x06
-    cp 0x0D
-    jr nc, s4_step_ambient_bb23
-    ld d, (iy + 2)
-    ld a, (__aun_ram + 1187)
-    sub d
-    add a, 0x05
-    cp 0x0B
-    jr c, s4_step_ambient_bb25
-s4_step_ambient_bb23:
-    ld de, 0x0003
-    add iy, de
-    djnz s4_step_ambient_bb22
-s4_step_ambient_bb25:
-    ld e, (ix + 8)
-    ld a, (ix + 5)
-    add a, e
-    ret ; @live=a
-";
-        let lines: Vec<LirLine> = asm.lines().map(LirLine::from).collect();
-        let out = run_late_peep_folds(&lines);
-        let got = format_zilog_lir(&out.iter().map(|l| l.item.clone()).collect::<Vec<_>>());
-        assert!(
-            got.contains("ld a, (__aun_ram + 1186)\n    sub (iy + 1)")
-                && got.contains("ld a, (__aun_ram + 1187)\n    sub (iy + 2)")
-                && got.contains("ld a, (ix + 5)\n    add a, (ix + 8)"),
-            "issue #891: must fold ld r,(ix/iy+d); ld a,X; <alu> r into ld a,X; <alu> (ix/iy+d):\n{got}"
-        );
-        assert!(
-            !got.contains("ld d, (iy + 1)")
-                && !got.contains("ld d, (iy + 2)")
-                && !got.contains("ld e, (ix + 8)"),
-            "issue #891: scratch indexed loads must be eliminated:\n{got}"
-        );
-    }
-
-    #[test]
-    fn issue944_shr16_by_2_and_3_via_rra_and_xor_add_const_fold() {
-        let asm = "\
-shr3_to_c:
-    srl h
-    rr l
-    srl h
-    rr l
-    srl h
-    rr l
-    ld c, l
-    ret ; @live=c
-shr2_signed_to_a:
-    sra h
-    rr l
-    sra h
-    rr l
-    ld a, l
-    ret ; @live=a
-shr3_full_hl:
-    srl h
-    rr l
-    srl h
-    rr l
-    srl h
-    rr l
-    ret ; @live=h,l
-addr_page_hi:
-    ld l, a
-    xor a
-    add a, 0xEC
-    ld h, a
-    ret ; @live=h,l
-shr3_live_a_preserved:
-    srl h
-    rr l
-    srl h
-    rr l
-    srl h
-    rr l
-    ret ; @live=a,h,l
-";
-        let lines: Vec<LirLine> = asm.lines().map(LirLine::from).collect();
-        let out = run_late_peep_folds(&lines);
-        let got = format_zilog_lir(&out.iter().map(|l| l.item.clone()).collect::<Vec<_>>());
-        assert!(
-            got.contains(
-                "shr3_to_c:\n    ld a, l\n    srl h\n    rra\n    srl h\n    rra\n    srl h\n    rra\n    ld c, a"
-            ),
-            "issue #944: >> 3 into C must use ld a, l; 3*(srl h; rra); ld c, a:\n{got}"
-        );
-        assert!(
-            got.contains(
-                "shr2_signed_to_a:\n    ld a, l\n    sra h\n    rra\n    sra h\n    rra\n    ret"
-            ),
-            "issue #944: signed >> 2 into A must drop trailing ld a, l:\n{got}"
-        );
-        assert!(
-            got.contains(
-                "shr3_full_hl:\n    ld a, l\n    srl h\n    rra\n    srl h\n    rra\n    srl h\n    rra\n    ld l, a"
-            ),
-            "issue #944: full HL >> 3 must rotate through A and restore L:\n{got}"
-        );
-        assert!(
-            got.contains("addr_page_hi:\n    ld l, a\n    ld h, 0xEC\n    ret"),
-            "issue #944: xor a; add a, 0xEC; ld h, a must fold to ld h, 0xEC:\n{got}"
-        );
-        assert!(
-            got.contains(
-                "shr3_live_a_preserved:\n    srl h\n    rr l\n    srl h\n    rr l\n    srl h\n    rr l"
-            ),
-            "issue #944: must preserve srl h; rr l when A is live after:\n{got}"
-        );
-    }
-
-    #[test]
-    fn issue945_page_add_avoids_de_clobber_and_folds_spill_to_ex_de_hl() {
-        let asm = "\
-restore_2x5:
-    ld de, 0xC000
-    add hl, de
-    ld (__aun_ram), hl
-    ld hl, (__aun_ram + 3)
-    ld de, 0xC000
-    add hl, de
-    push bc
-    ld de, (__aun_ram)
-    ld a, (hl)
-    ld (de), a
-    pop bc
-    ret ; @live=
-blit_bb8:
-    ld de, 0xC000
-    add hl, de
-    ld a, c
-    or a
-    ret z ; @live=
-    ld (hl), a
-    ret ; @live=
-";
-        let lines: Vec<LirLine> = asm.lines().map(LirLine::from).collect();
-        let out = run_late_peep_folds(&lines);
-        let got = format_zilog_lir(&out.iter().map(|l| l.item.clone()).collect::<Vec<_>>());
-        assert!(
-            !got.contains("ld de, 0xC000"),
-            "issue #945: expected both ld de, 0xC000; add hl, de sites lowered via ld a, h; add a, 0xC0; ld h, a:\n{got}"
-        );
-        assert!(
-            got.contains("add a, 0xC0\n    ld h, a\n    ex de, hl\n    ld hl, (__aun_ram + 3)"),
-            "issue #945: expected spill/reload folded to ex de, hl once DE is preserved:\n{got}"
-        );
-        assert!(
-            !got.contains("ld (__aun_ram), hl") && !got.contains("ld de, (__aun_ram)"),
-            "issue #945: dead __aun_ram spill and reload should be eliminated:\n{got}"
-        );
-    }
-}
+#[path = "late_peep_tests.rs"]
+mod tests;

@@ -295,6 +295,13 @@ pub(super) fn is_regpair_dead_from(
         .all(|&s| is_dead_at(lines, kinds, end, label_pos, s, mask, FlagSet::NONE))
 }
 
+fn is_block_xfer_raw(inst: &LirInst) -> bool {
+    matches!(inst, LirInst::Raw(s) if matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "ldi" | "ldd" | "ldir" | "lddr"
+    ))
+}
+
 fn swap_de_hl_bits(regs: RegSet) -> RegSet {
     let mut out = regs.without(RegSet::r16(Reg16::DE) | RegSet::r16(Reg16::HL));
     if regs.intersects(RegSet::r8(Reg8::D)) {
@@ -381,6 +388,16 @@ fn is_dead_at_impl(
                                     break;
                                 }
                                 if let LirItem::Inst(ref inst) = lines[scan_f].item {
+                                    if is_block_xfer_raw(inst) {
+                                        rem_flags = rem_flags
+                                            .without(FlagSet::H | FlagSet::PV | FlagSet::N);
+                                        if rem_flags == FlagSet::NONE {
+                                            flags_safe = true;
+                                            break;
+                                        }
+                                        scan_f += 1;
+                                        continue;
+                                    }
                                     let eff = inst.effects();
                                     if !matches!(eff.flow, ControlFlow::Next)
                                         || eff.flags_read.intersects(rem_flags)
@@ -428,10 +445,11 @@ fn is_dead_at_impl(
                                 }
                                 RuleKind::Inst { .. } => {
                                     let ok = if let LirItem::Inst(ref inst) = lines[scan].item {
-                                        matches!(
-                                            inst.effects().flow,
-                                            ControlFlow::Next | ControlFlow::Call { .. }
-                                        )
+                                        is_block_xfer_raw(inst)
+                                            || matches!(
+                                                inst.effects().flow,
+                                                ControlFlow::Next | ControlFlow::Call { .. }
+                                            )
                                     } else {
                                         false
                                     };
