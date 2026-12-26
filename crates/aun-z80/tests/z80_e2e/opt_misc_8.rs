@@ -782,3 +782,71 @@ pub fn main() -> u8 {
         );
     }
 }
+
+#[test]
+fn issue947_hot_u16_range_check_uses_h_zero_split_even_when_hl_dead() {
+    let src = r#"
+#[inline(never)]
+#[hot]
+fn in_band_hot(y: u16) -> u8 {
+    let d: u16 = y -% 228u16;
+    if d < 49u16 {
+        return 1u8;
+    }
+    return 0u8;
+}
+
+#[inline(never)]
+fn in_band_size(y: u16) -> u8 {
+    let d: u16 = y -% 228u16;
+    if d < 49u16 {
+        return 1u8;
+    }
+    return 0u8;
+}
+
+pub fn main() -> u8 {
+    let a: u8 = in_band_hot(227u16);
+    let b: u8 = in_band_hot(228u16);
+    let c: u8 = in_band_hot(276u16);
+    let d: u8 = in_band_hot(277u16);
+    let e: u8 = in_band_size(250u16);
+    a +% (b << 1u8) +% (c << 2u8) +% (d << 3u8) +% (e << 4u8)
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #947");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x8000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #947");
+
+    let hot_asm = out
+        .asm_listing
+        .split("\nin_band_hot:\n")
+        .nth(1)
+        .unwrap()
+        .split("\n\n")
+        .next()
+        .unwrap();
+    assert!(
+        hot_asm.contains("ld a, h\n    or a")
+            && hot_asm.contains("cp 0x31")
+            && !hot_asm.contains("sbc hl, de"),
+        "issue #947: #[hot] u16 < 49 must emit H==0 split compare even when HL is dead:\n{hot_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 100_000);
+    // a=0, b=1 (2), c=1 (4), d=0, e=1 (16) -> 22
+    assert_eq!(cpu.a, 22u8);
+}

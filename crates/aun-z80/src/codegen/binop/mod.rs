@@ -1906,8 +1906,8 @@ impl<'a> EmitCtx<'a> {
                                 })
                             })
                         };
-                        let is_speed =
-                            self.program.fn_opt_goal(self.func.id) == aun_ir::OptGoal::Speed;
+                        let is_speed = self.func.is_hot
+                            || self.program.fn_opt_goal(self.func.id) == aun_ir::OptGoal::Speed;
                         let worth_splitting = is_speed
                             || in_pair
                             || reused_in_succ
