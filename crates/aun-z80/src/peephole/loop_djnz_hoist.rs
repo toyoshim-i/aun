@@ -204,16 +204,20 @@ pub(super) fn demote_ix_iy_strided_byte_copy_loops(
             // Collect real instructions inside `(hdr + 1)..be`.
             let mut body_insts: Vec<usize> = Vec::new();
             let mut body_ok = true;
+            let mut vol_begin_line: Option<LirLine> = None;
+            let mut vol_end_line: Option<LirLine> = None;
             let mut has_vol_store = false;
             let mut in_vol = false;
             for idx in (hdr + 1)..be {
                 match lines[idx].annotations.region {
                     Some(LirRegion::VolatileBegin) => {
                         in_vol = true;
+                        vol_begin_line = Some(lines[idx].clone());
                         continue;
                     }
                     Some(LirRegion::VolatileEnd) => {
                         in_vol = false;
+                        vol_end_line = Some(lines[idx].clone());
                         continue;
                     }
                     _ => {}
@@ -335,6 +339,7 @@ pub(super) fn demote_ix_iy_strided_byte_copy_loops(
             let mut de_touched = false;
             let mut b_touched = false;
             let mut hl_clobbered_after_dst = false;
+            let mut mem_written_after_src = false;
             let mut p = hdr;
             let mut steps = 0usize;
             while p > start && steps < 24 {
@@ -386,6 +391,7 @@ pub(super) fn demote_ix_iy_strided_byte_copy_loops(
                             continue;
                         }
                         if src_setup.is_none()
+                            && !hl_clobbered_after_dst
                             && matches!(inst, LirInst::Pop(r) if *r == src_r16)
                             && let Some(prev_p) = (start..p)
                                 .rev()
@@ -403,6 +409,7 @@ pub(super) fn demote_ix_iy_strided_byte_copy_loops(
                                 .rev()
                                 .find(|&q| !matches!(&kinds[q], RuleKind::EmptyOrComment));
                             if let Some(p2) = prev2
+                                && !mem_written_after_src
                                 && let RuleKind::Inst {
                                     inst:
                                         LirInst::Ld16Mem {
@@ -463,6 +470,17 @@ pub(super) fn demote_ix_iy_strided_byte_copy_loops(
                             break;
                         }
                         let eff = inst.effects();
+                        if eff.unknown {
+                            break;
+                        }
+                        if eff
+                            .memory
+                            .iter()
+                            .flatten()
+                            .any(|m| matches!(m.kind, MemoryKind::Write | MemoryKind::ReadWrite))
+                        {
+                            mem_written_after_src = true;
+                        }
                         if eff.writes.intersects(de_mask) || eff.reads.intersects(de_mask) {
                             de_touched = true;
                         }
@@ -571,22 +589,14 @@ pub(super) fn demote_ix_iy_strided_byte_copy_loops(
 
                 for iter_n in 0..cnt {
                     pre_emit.push(LirLine::from(LirInst::LdAInd16(Reg16::DE)));
-                    if has_vol_store {
-                        let mut vb = LirLine::from_cached_spelling(
-                            "; @aun:volatile_begin".to_string(),
-                            false,
-                        );
-                        vb.annotations.region = Some(LirRegion::VolatileBegin);
-                        pre_emit.push(vb);
+                    if has_vol_store && let Some(ref vb) = vol_begin_line {
+                        pre_emit.push(vb.clone());
                     }
                     pre_emit.push(LirLine::from(LirInst::StHlInd8 {
                         src: Op8::Reg(Reg8::A),
                     }));
-                    if has_vol_store {
-                        let mut ve =
-                            LirLine::from_cached_spelling("; @aun:volatile_end".to_string(), false);
-                        ve.annotations.region = Some(LirRegion::VolatileEnd);
-                        pre_emit.push(ve);
+                    if has_vol_store && let Some(ref ve) = vol_end_line {
+                        pre_emit.push(ve.clone());
                     }
                     if iter_n + 1 < cnt {
                         pre_emit.push(LirLine::from(if src_inc {
@@ -660,20 +670,14 @@ pub(super) fn demote_ix_iy_strided_byte_copy_loops(
                 let nc_lbl = format!("{target}_nc949");
                 pre_emit.push(lines[hdr].clone());
                 pre_emit.push(LirLine::from(LirInst::LdAInd16(Reg16::DE)));
-                if has_vol_store {
-                    let mut vb =
-                        LirLine::from_cached_spelling("; @aun:volatile_begin".to_string(), false);
-                    vb.annotations.region = Some(LirRegion::VolatileBegin);
-                    pre_emit.push(vb);
+                if has_vol_store && let Some(ref vb) = vol_begin_line {
+                    pre_emit.push(vb.clone());
                 }
                 pre_emit.push(LirLine::from(LirInst::StHlInd8 {
                     src: Op8::Reg(Reg8::A),
                 }));
-                if has_vol_store {
-                    let mut ve =
-                        LirLine::from_cached_spelling("; @aun:volatile_end".to_string(), false);
-                    ve.annotations.region = Some(LirRegion::VolatileEnd);
-                    pre_emit.push(ve);
+                if has_vol_store && let Some(ref ve) = vol_end_line {
+                    pre_emit.push(ve.clone());
                 }
                 pre_emit.push(LirLine::from(if src_inc {
                     LirInst::Inc16(Reg16::DE)
@@ -730,20 +734,14 @@ pub(super) fn demote_ix_iy_strided_byte_copy_loops(
             }
             pre_emit.push(lines[hdr].clone());
             pre_emit.push(lines[body_insts[0]].clone());
-            if has_vol_store {
-                let mut vb =
-                    LirLine::from_cached_spelling("; @aun:volatile_begin".to_string(), false);
-                vb.annotations.region = Some(LirRegion::VolatileBegin);
-                pre_emit.push(vb);
+            if has_vol_store && let Some(ref vb) = vol_begin_line {
+                pre_emit.push(vb.clone());
             }
             pre_emit.push(LirLine::from(LirInst::StHlInd8 {
                 src: Op8::Reg(Reg8::A),
             }));
-            if has_vol_store {
-                let mut ve =
-                    LirLine::from_cached_spelling("; @aun:volatile_end".to_string(), false);
-                ve.annotations.region = Some(LirRegion::VolatileEnd);
-                pre_emit.push(ve);
+            if has_vol_store && let Some(ref ve) = vol_end_line {
+                pre_emit.push(ve.clone());
             }
             pre_emit.push(LirLine::from(LirInst::Add16 {
                 dst: Reg16::HL,
@@ -786,32 +784,25 @@ pub(super) fn demote_ix_iy_strided_byte_copy_loops(
             i += 1;
         }
 
-        // Strip any now-unused `push ix`/`pop ix` or `push iy`/`pop iy` pairs.
-        for idx_r16 in [Reg16::IX, Reg16::IY] {
-            let mask = RegSet::r16(idx_r16);
-            let used_beyond_save = new_fn.iter().any(|l| {
-                if l.inline_asm {
-                    return true;
-                }
-                let crate::lir::LirItem::Inst(inst) = &l.item else {
-                    return false;
-                };
-                if matches!(inst, LirInst::Push(r) | LirInst::Pop(r) if *r == idx_r16) {
-                    return false;
-                }
-                let eff = inst.effects();
-                eff.unknown || eff.reads.intersects(mask) || eff.writes.intersects(mask)
-            });
-            if !used_beyond_save {
-                new_fn.retain(|l| {
-                    !matches!(
-                        &l.item,
-                        crate::lir::LirItem::Inst(LirInst::Push(r) | LirInst::Pop(r))
-                            if *r == idx_r16
-                    )
-                });
-            }
-        }
+        // Strip any now-unused callee-save `push ix`/`pop ix` or `push iy`/`pop iy` prologue/epilogue
+        // pairs using `strip_unused_index_save_restore` (preserving mid-body register transfers like
+        // `push hl; pop ix` / `push ix; pop hl` when preheader setup could not be eliminated).
+        let callee_preserves = |target: &str, reg: Reg16| -> bool {
+            let mask = RegSet::r16(reg);
+            super::hal_cleanups_ext::module_callee_preserves_reg(target, reg)
+                || super::index_copy::known_runtime_call_abi(target)
+                    .is_some_and(|(u, c)| !(u | c).intersects(mask))
+        };
+        super::hal_cleanups::strip_unused_index_save_restore(
+            &mut new_fn,
+            Reg16::IX,
+            &callee_preserves,
+        );
+        super::hal_cleanups::strip_unused_index_save_restore(
+            &mut new_fn,
+            Reg16::IY,
+            &callee_preserves,
+        );
         out.extend_from_slice(&new_fn);
     }
 
@@ -1781,6 +1772,48 @@ blit_rt_bb2:
                 && got_rt.contains("add a, c")
                 && got_rt.contains("djnz blit_rt_bb2"),
             "issue #949 runtime count: expected HL/DE/C=0x50 zero-index loop:\n{got_rt}"
+        );
+
+        // Guarded loop (zero-count early exit between IX/IY setup and loop header, as in #777):
+        // must NOT strip `push hl; pop ix` / `push ix; pop hl` transfers or callee-save IX/IY.
+        let asm_guarded = "\
+__aun_ram = 0xE000
+put_col_guarded:
+    push ix
+    push iy
+    push hl
+    pop ix
+    ld hl, (__aun_ram + 10)
+    push hl
+    pop iy
+    ld b, c
+    ld a, c
+    or a
+    jr z, put_col_guarded_bb4
+    ld de, 0x0050
+put_col_guarded_bb2:
+    ld a, (iy + 0)
+; @aun:volatile_begin
+    ld (ix + 0), a
+; @aun:volatile_end
+    add ix, de
+    inc iy
+    djnz put_col_guarded_bb2
+put_col_guarded_bb4:
+    pop iy
+    pop ix
+    ret ; @live=
+";
+        let lines_g = parse_lines(asm_guarded);
+        let out_g = demote_ix_iy_strided_byte_copy_loops(&lines_g, &HashSet::new());
+        let got_g = format_lines(&out_g);
+        assert!(
+            got_g.contains("pop ix")
+                && got_g.contains("push ix")
+                && got_g.contains("pop iy")
+                && got_g.contains("push iy")
+                && got_g.contains("ld c, 0x50"),
+            "issue #949 guarded loop: must keep IX/IY transfers and callee-save stack balance:\n{got_g}"
         );
     }
 }

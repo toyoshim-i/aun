@@ -736,6 +736,19 @@ fn fold_immediate_hl_spill_reload_pairs(lines: &[LirLine]) -> LineBuffer {
                         FlagSet::NONE,
                     );
                 if hl_dead_after {
+                    let sym_addr_taken = |sym: &SymExpr| {
+                        (fn_s..fn_e).any(|k| {
+                            matches!(
+                                &lines[k].item,
+                                LirItem::Inst(LirInst::Ld16Imm { .. } | LirInst::Raw(_))
+                            ) && sym_overlaps_range(&lines[k], sym, 2)
+                        })
+                    };
+                    if sym_addr_taken(m_a) || sym_addr_taken(m_b) {
+                        step1.push(lines[i].clone());
+                        i += 1;
+                        continue;
+                    }
                     let mb_used_elsewhere = (fn_s..fn_e)
                         .any(|k| k != i && k != ld_b && sym_overlaps_range(&lines[k], m_b, 2));
                     if mb_used_elsewhere {
@@ -816,20 +829,31 @@ fn fold_immediate_hl_spill_reload_pairs(lines: &[LirLine]) -> LineBuffer {
                                 crate::lir::MemoryKind::Write | crate::lir::MemoryKind::ReadWrite
                             )
                         });
-                        if writes_mem
-                            && (sym_overlaps_range(line, sym, 2)
-                                || eff.memory.iter().flatten().any(|m| {
+                        if writes_mem {
+                            let indirect_write = eff.memory.iter().flatten().any(|m| {
+                                matches!(
+                                    m.kind,
+                                    crate::lir::MemoryKind::Write
+                                        | crate::lir::MemoryKind::ReadWrite
+                                ) && !matches!(m.address, crate::lir::MemoryAddress::Fixed(_))
+                            });
+                            let sym_addr_taken = indirect_write
+                                && (fn_s..fn_e).any(|k| {
                                     matches!(
-                                        m.kind,
-                                        crate::lir::MemoryKind::Write
-                                            | crate::lir::MemoryKind::ReadWrite
-                                    ) && !matches!(m.address, crate::lir::MemoryAddress::Fixed(_))
-                                }) && matches!(
-                                    inst,
-                                    LirInst::StHlInd8 { .. } | LirInst::StInd16A(_)
-                                ))
-                        {
-                            hl_holds = None;
+                                        &step1[k].item,
+                                        LirItem::Inst(LirInst::Ld16Imm { .. } | LirInst::Raw(_))
+                                    ) && sym_overlaps_range(&step1[k], sym, 2)
+                                });
+                            if sym_overlaps_range(line, sym, 2)
+                                || sym_addr_taken
+                                || (indirect_write
+                                    && matches!(
+                                        inst,
+                                        LirInst::StHlInd8 { .. } | LirInst::StInd16A(_)
+                                    ))
+                            {
+                                hl_holds = None;
+                            }
                         }
                     }
                     out.push(line.clone());
