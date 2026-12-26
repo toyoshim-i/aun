@@ -850,3 +850,186 @@ pub fn main() -> u8 {
     // a=0, b=1 (2), c=1 (4), d=0, e=1 (16) -> 22
     assert_eq!(cpu.a, 22u8);
 }
+
+#[test]
+fn issue943_step_free_dashed_bresenham_uses_bit_k_b() {
+    let src = r#"
+volatile static mut GVRAM_ALU: [u8; 16000] @ 0xC000;
+
+#[inline(never)]
+#[hot]
+#[requires(di)]
+fn xl_xmajor_dash_b(off0: u16, mask0: u8, dx: u8, dy: u8, sy: u16) {
+    let mut off: u16 = off0;
+    let mut mask: u8 = mask0;
+    let mut err: u8 = dx >> 1u8;
+    let mut cnt: u8 = dx +% 1u8;
+    loop {
+        if (cnt & 4u8) == 0u8 {
+            GVRAM_ALU[off] = mask;
+        }
+        mask = (mask >> 1u8) | (mask << 7u8);
+        if (mask & 0x80u8) != 0u8 {
+            off = off +% 1u16;
+        }
+        if err < dy {
+            err = (err -% dy) +% dx;
+            off = off +% sy;
+        } else {
+            err = err -% dy;
+        }
+        cnt = cnt -% 1u8;
+        if cnt == 0u8 {
+            break;
+        }
+    }
+}
+
+#[inline(never)]
+#[hot]
+#[requires(di)]
+fn xl_ymajor_dash_b(off0: u16, mask0: u8, dx: u8, dy: u8, sy: u16) {
+    let mut off: u16 = off0;
+    let mut mask: u8 = mask0;
+    let mut err: u8 = dy >> 1u8;
+    let mut cnt: u8 = dy +% 1u8;
+    loop {
+        if (cnt & 4u8) != 0u8 {
+            GVRAM_ALU[off] = mask;
+        }
+        off = off +% sy;
+        if err < dx {
+            err = (err -% dx) +% dy;
+            mask = (mask >> 1u8) | (mask << 7u8);
+            if (mask & 0x80u8) != 0u8 {
+                off = off +% 1u16;
+            }
+        } else {
+            err = err -% dx;
+        }
+        cnt = cnt -% 1u8;
+        if cnt == 0u8 {
+            break;
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    critical {
+        xl_xmajor_dash_b(100u16, 0x80u8, 9u8, 3u8, 80u16);
+        xl_ymajor_dash_b(2000u16, 0x80u8, 3u8, 9u8, 80u16);
+    }
+    GVRAM_ALU[100u16] +% GVRAM_ALU[2000u16]
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #943");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x8000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #943");
+
+    let xm_asm = out
+        .asm_listing
+        .split("\nxl_xmajor_dash_b:\n")
+        .nth(1)
+        .unwrap()
+        .split("\n\n")
+        .next()
+        .unwrap();
+    let ym_asm = out
+        .asm_listing
+        .split("\nxl_ymajor_dash_b:\n")
+        .nth(1)
+        .unwrap()
+        .split("\n\n")
+        .next()
+        .unwrap();
+
+    assert!(
+        xm_asm.contains("bit 2, b\n    jr nz,")
+            && xm_asm.contains("ld (hl), c")
+            && xm_asm.contains("rrc c\n    jr nc,")
+            && xm_asm.contains("djnz xl_xmajor_dash_b_")
+            && !xm_asm.contains("inc (ix"),
+        "issue #943: xl_xmajor_dash_b must use step-free bit 2, b in IX kernel:\n{xm_asm}"
+    );
+    assert!(
+        ym_asm.contains("bit 2, b\n    jr z,")
+            && ym_asm.contains("ld (hl), c")
+            && ym_asm.contains("add hl, de\n    sub (ix + 0)\n    jr nc,")
+            && ym_asm.contains("djnz xl_ymajor_dash_b_")
+            && !ym_asm.contains("inc (ix"),
+        "issue #943: xl_ymajor_dash_b must use step-free bit 2, b in IX kernel:\n{ym_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 500_000);
+
+    let mut off: usize = 100;
+    let mut mask: u8 = 0x80;
+    let mut err: u8 = 9 >> 1;
+    let mut cnt: u8 = 10;
+    let mut expected_x = [0u8; 400];
+    while cnt != 0 {
+        if (cnt & 4) == 0 {
+            expected_x[off - 100] = mask;
+        }
+        mask = mask.rotate_right(1);
+        if (mask & 0x80) != 0 {
+            off += 1;
+        }
+        if err < 3 {
+            err = err.wrapping_sub(3).wrapping_add(9);
+            off += 80;
+        } else {
+            err = err.wrapping_sub(3);
+        }
+        cnt -= 1;
+    }
+    for (i, &exp) in expected_x.iter().enumerate() {
+        assert_eq!(
+            cpu.ram[0xC000 + 100 + i],
+            exp,
+            "X-major step-free dash mismatch at +{i}"
+        );
+    }
+
+    let mut off: usize = 2000;
+    let mut mask: u8 = 0x80;
+    let mut err: u8 = 9 >> 1;
+    let mut cnt: u8 = 10;
+    let mut expected_y = [0u8; 1000];
+    while cnt != 0 {
+        if (cnt & 4) != 0 {
+            expected_y[off - 2000] = mask;
+        }
+        off += 80;
+        if err < 3 {
+            err = err.wrapping_sub(3).wrapping_add(9);
+            mask = mask.rotate_right(1);
+            if (mask & 0x80) != 0 {
+                off += 1;
+            }
+        } else {
+            err = err.wrapping_sub(3);
+        }
+        cnt -= 1;
+    }
+    for (i, &exp) in expected_y.iter().enumerate() {
+        assert_eq!(
+            cpu.ram[0xC000 + 2000 + i],
+            exp,
+            "Y-major step-free dash mismatch at +{i}"
+        );
+    }
+}

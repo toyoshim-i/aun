@@ -115,18 +115,29 @@ fn volatile_end_line() -> LirLine {
     line
 }
 
+enum DashSource {
+    /// Separate RAM step counter `(m_step)` incremented each pixel (#932).
+    StepMem(SymExpr),
+    /// Direct `djnz` counter `B` (`bit k, b; jr nz/z, skip`) with zero step traffic (#943).
+    CounterB,
+}
+
 struct DashPlotPrefix {
-    m_step: SymExpr,
+    source: DashSource,
     bit_n: u8,
+    skip_cond: Cond,
     skip_lbl: String,
     skip_line_idx: usize,
     m_off: Option<SymExpr>,
     mask_mem: Option<SymExpr>,
 }
 
-/// Match a dashed-Bresenham plot prefix (#932):
-/// `ld a, (m_step); and <1<<bit_n>; jr/jp nz, <skip_lbl>; [ld hl, (m_off);]
-/// ld a, (m_mask)|e; ld (hl), a; <skip_lbl>: ld hl, m_step; inc (hl)`
+/// Match a dashed-Bresenham plot prefix:
+/// - Step-memory form (#932): `ld a, (m_step); and <1<<bit_n>; jr/jp nz|z, <skip_lbl>;
+///   [ld hl, (m_off);] ld a, (m_mask)|e; ld (hl), a; <skip_lbl>: ld hl, m_step; inc (hl)`
+/// - Step-free `djnz` counter `B` form (#943): `(bit <bit_n>, b | ld a, b; and <1<<bit_n>);
+///   jr/jp nz|z, <skip_lbl>; [ld hl, (m_off);] (ld a, (m_mask)|e; ld (hl), a | ld (hl), e);
+///   <skip_lbl>:`
 fn match_dash_plot_prefix(
     items: &[usize],
     kinds: &[RuleKind],
@@ -136,45 +147,82 @@ fn match_dash_plot_prefix(
 ) -> Option<(DashPlotPrefix, usize)> {
     let at = |k: usize| items.get(k).map(|&i| &kinds[i]);
     let mut p = p_start;
-    let m_step = match at(p) {
+    let (source, bit_n) = match at(p) {
         Some(RuleKind::Inst {
             inst: LirInst::LdMem8 { dst: Reg8::A, addr },
             ..
         }) if is_private_aun_ram(addr, uchiguri_base, priv_ranges) => {
+            let m_step = addr.clone();
             p += 1;
-            addr.clone()
+            let bit_n = match at(p) {
+                Some(RuleKind::Inst {
+                    inst:
+                        LirInst::Alu8 {
+                            op: AluOp8::And,
+                            src: Op8::Imm(mask),
+                        },
+                    ..
+                }) if mask.is_power_of_two() => {
+                    p += 1;
+                    mask.trailing_zeros() as u8
+                }
+                _ => return None,
+            };
+            (DashSource::StepMem(m_step), bit_n)
         }
-        _ => return None,
-    };
-    let bit_n = match at(p) {
         Some(RuleKind::Inst {
             inst:
-                LirInst::Alu8 {
-                    op: AluOp8::And,
-                    src: Op8::Imm(mask),
+                LirInst::Bit {
+                    bit,
+                    target: Op8::Reg(Reg8::B),
                 },
             ..
-        }) if mask.is_power_of_two() => {
+        }) => {
             p += 1;
-            mask.trailing_zeros() as u8
+            (DashSource::CounterB, *bit)
+        }
+        Some(RuleKind::Inst {
+            inst:
+                LirInst::Ld8 {
+                    dst: Reg8::A,
+                    src: Op8::Reg(Reg8::B),
+                },
+            ..
+        }) => {
+            p += 1;
+            let bit_n = match at(p) {
+                Some(RuleKind::Inst {
+                    inst:
+                        LirInst::Alu8 {
+                            op: AluOp8::And,
+                            src: Op8::Imm(mask),
+                        },
+                    ..
+                }) if mask.is_power_of_two() => {
+                    p += 1;
+                    mask.trailing_zeros() as u8
+                }
+                _ => return None,
+            };
+            (DashSource::CounterB, bit_n)
         }
         _ => return None,
     };
-    let skip_lbl = match at(p) {
+    let (skip_cond, skip_lbl) = match at(p) {
         Some(RuleKind::Inst {
             inst:
                 LirInst::Jr {
-                    cond: Some(Cond::NZ),
+                    cond: Some(cond @ (Cond::NZ | Cond::Z)),
                     target: t,
                 }
                 | LirInst::Jp {
-                    cond: Some(Cond::NZ),
+                    cond: Some(cond @ (Cond::NZ | Cond::Z)),
                     target: t,
                 },
             ..
         }) => {
             p += 1;
-            t.clone()
+            (*cond, t.clone())
         }
         _ => return None,
     };
@@ -194,6 +242,15 @@ fn match_dash_plot_prefix(
     };
     let mask_mem = match at(p) {
         Some(RuleKind::Inst {
+            inst: LirInst::StHlInd8 {
+                src: Op8::Reg(Reg8::E),
+            },
+            ..
+        }) => {
+            p += 1;
+            None
+        }
+        Some(RuleKind::Inst {
             inst:
                 LirInst::Ld8 {
                     dst: Reg8::A,
@@ -202,81 +259,97 @@ fn match_dash_plot_prefix(
             ..
         }) => {
             p += 1;
+            if !matches!(
+                at(p),
+                Some(RuleKind::Inst {
+                    inst: LirInst::StHlInd8 {
+                        src: Op8::Reg(Reg8::A)
+                    },
+                    ..
+                })
+            ) {
+                return None;
+            }
+            p += 1;
             None
         }
         Some(RuleKind::Inst {
             inst: LirInst::LdMem8 { dst: Reg8::A, addr },
             ..
         }) if is_private_aun_ram(addr, uchiguri_base, priv_ranges) => {
+            let mm = addr.clone();
             p += 1;
-            Some(addr.clone())
+            if !matches!(
+                at(p),
+                Some(RuleKind::Inst {
+                    inst: LirInst::StHlInd8 {
+                        src: Op8::Reg(Reg8::A)
+                    },
+                    ..
+                })
+            ) {
+                return None;
+            }
+            p += 1;
+            Some(mm)
         }
         _ => return None,
     };
-    if !matches!(
-        at(p),
-        Some(RuleKind::Inst {
-            inst: LirInst::StHlInd8 {
-                src: Op8::Reg(Reg8::A)
-            },
-            ..
-        })
-    ) {
-        return None;
-    }
-    p += 1;
     if !matches!(at(p), Some(RuleKind::Label(l)) if *l == skip_lbl) {
         return None;
     }
     let skip_line_idx = items[p];
     p += 1;
-    if matches!(
-        at(p),
-        Some(RuleKind::Inst {
-            inst: LirInst::Ld16Imm {
-                dst: Reg16::HL,
-                val
-            },
-            ..
-        }) if *val == m_step
-    ) && matches!(
-        at(p + 1),
-        Some(RuleKind::Inst {
-            inst: LirInst::Inc8(Op8::HlInd),
-            ..
-        })
-    ) {
-        p += 2;
-    } else if matches!(
-        at(p),
-        Some(RuleKind::Inst {
-            inst: LirInst::LdMem8 { dst: Reg8::A, addr },
-            ..
-        }) if *addr == m_step
-    ) && matches!(
-        at(p + 1),
-        Some(RuleKind::Inst {
-            inst: LirInst::Inc8(Op8::Reg(Reg8::A)),
-            ..
-        })
-    ) && matches!(
-        at(p + 2),
-        Some(RuleKind::Inst {
-            inst: LirInst::StMem8 {
-                addr,
-                src: Reg8::A
-            },
-            ..
-        }) if *addr == m_step
-    ) {
-        p += 3;
-    } else {
-        return None;
+    if let DashSource::StepMem(ref m_step) = source {
+        if matches!(
+            at(p),
+            Some(RuleKind::Inst {
+                inst: LirInst::Ld16Imm {
+                    dst: Reg16::HL,
+                    val
+                },
+                ..
+            }) if val == m_step
+        ) && matches!(
+            at(p + 1),
+            Some(RuleKind::Inst {
+                inst: LirInst::Inc8(Op8::HlInd),
+                ..
+            })
+        ) {
+            p += 2;
+        } else if matches!(
+            at(p),
+            Some(RuleKind::Inst {
+                inst: LirInst::LdMem8 { dst: Reg8::A, addr },
+                ..
+            }) if addr == m_step
+        ) && matches!(
+            at(p + 1),
+            Some(RuleKind::Inst {
+                inst: LirInst::Inc8(Op8::Reg(Reg8::A)),
+                ..
+            })
+        ) && matches!(
+            at(p + 2),
+            Some(RuleKind::Inst {
+                inst: LirInst::StMem8 {
+                    addr,
+                    src: Reg8::A
+                },
+                ..
+            }) if addr == m_step
+        ) {
+            p += 3;
+        } else {
+            return None;
+        }
     }
     Some((
         DashPlotPrefix {
-            m_step,
+            source,
             bit_n,
+            skip_cond,
             skip_lbl,
             skip_line_idx,
             m_off,
@@ -869,16 +942,20 @@ pub(super) fn optimize_xmajor_bresenham_de_sy_ix(
                 continue;
             }
 
-            let delta_step = if let Some(ref dp) = dash_plot {
-                let Some(ds) = sym_offset_delta(&m_dy, &dp.m_step) else {
-                    continue;
-                };
-                if ((be + 1)..end).any(|k| sym_overlaps_word(&lines[k], &dp.m_step)) {
-                    continue;
+            let delta_step = match &dash_plot {
+                Some(DashPlotPrefix {
+                    source: DashSource::StepMem(m_step),
+                    ..
+                }) => {
+                    let Some(ds) = sym_offset_delta(&m_dy, m_step) else {
+                        continue;
+                    };
+                    if ((be + 1)..end).any(|k| sym_overlaps_word(&lines[k], m_step)) {
+                        continue;
+                    }
+                    Some(ds)
                 }
-                Some(ds)
-            } else {
-                None
+                _ => None,
             };
             if let Some(ref off) = m_off
                 && ((be + 1)..end).any(|k| sym_overlaps_word(&lines[k], off))
@@ -932,22 +1009,43 @@ pub(super) fn optimize_xmajor_bresenham_de_sy_ix(
             }));
 
             let mut new_body: Vec<LirLine> = vec![lines[hdr].clone()];
-            if let (Some(dp), Some(ds)) = (dash_plot, delta_step) {
-                new_body.push(LirLine::from(LirInst::Bit {
-                    bit: dp.bit_n,
-                    target: Op8::Indexed(IndexReg::IX, ds),
-                }));
-                new_body.push(LirLine::from(LirInst::Jr {
-                    cond: Some(Cond::NZ),
-                    target: dp.skip_lbl,
-                }));
-                new_body.push(volatile_begin_line());
-                new_body.push(LirLine::from(LirInst::StHlInd8 {
-                    src: Op8::Reg(Reg8::C),
-                }));
-                new_body.push(volatile_end_line());
-                new_body.push(lines[dp.skip_line_idx].clone());
-                new_body.push(LirLine::from(LirInst::Inc8(Op8::Indexed(IndexReg::IX, ds))));
+            if let Some(dp) = dash_plot {
+                match (&dp.source, delta_step) {
+                    (DashSource::StepMem(_), Some(ds)) => {
+                        new_body.push(LirLine::from(LirInst::Bit {
+                            bit: dp.bit_n,
+                            target: Op8::Indexed(IndexReg::IX, ds),
+                        }));
+                        new_body.push(LirLine::from(LirInst::Jr {
+                            cond: Some(dp.skip_cond),
+                            target: dp.skip_lbl,
+                        }));
+                        new_body.push(volatile_begin_line());
+                        new_body.push(LirLine::from(LirInst::StHlInd8 {
+                            src: Op8::Reg(Reg8::C),
+                        }));
+                        new_body.push(volatile_end_line());
+                        new_body.push(lines[dp.skip_line_idx].clone());
+                        new_body.push(LirLine::from(LirInst::Inc8(Op8::Indexed(IndexReg::IX, ds))));
+                    }
+                    (DashSource::CounterB, _) => {
+                        new_body.push(LirLine::from(LirInst::Bit {
+                            bit: dp.bit_n,
+                            target: Op8::Reg(Reg8::B),
+                        }));
+                        new_body.push(LirLine::from(LirInst::Jr {
+                            cond: Some(dp.skip_cond),
+                            target: dp.skip_lbl,
+                        }));
+                        new_body.push(volatile_begin_line());
+                        new_body.push(LirLine::from(LirInst::StHlInd8 {
+                            src: Op8::Reg(Reg8::C),
+                        }));
+                        new_body.push(volatile_end_line());
+                        new_body.push(lines[dp.skip_line_idx].clone());
+                    }
+                    _ => continue,
+                }
             } else {
                 new_body.push(volatile_begin_line());
                 new_body.push(LirLine::from(LirInst::StHlInd8 {
@@ -1623,16 +1721,20 @@ pub(super) fn optimize_ymajor_bresenham_de_sy_ix(
             let Some(delta_dy) = sym_offset_delta(&m_dx, &m_dy) else {
                 continue;
             };
-            let delta_step = if let Some(ref dp) = dash_plot {
-                let Some(ds) = sym_offset_delta(&m_dx, &dp.m_step) else {
-                    continue;
-                };
-                if ((be + 1)..end).any(|k| sym_overlaps_word(&lines[k], &dp.m_step)) {
-                    continue;
+            let delta_step = match &dash_plot {
+                Some(DashPlotPrefix {
+                    source: DashSource::StepMem(m_step),
+                    ..
+                }) => {
+                    let Some(ds) = sym_offset_delta(&m_dx, m_step) else {
+                        continue;
+                    };
+                    if ((be + 1)..end).any(|k| sym_overlaps_word(&lines[k], m_step)) {
+                        continue;
+                    }
+                    Some(ds)
                 }
-                Some(ds)
-            } else {
-                None
+                _ => None,
             };
             let mask_str = m_mask.format_zilog();
             let m_off_read_after = m_off
@@ -1694,22 +1796,43 @@ pub(super) fn optimize_ymajor_bresenham_de_sy_ix(
             }));
 
             let mut new_body: Vec<LirLine> = vec![lines[hdr].clone()];
-            if let (Some(dp), Some(ds)) = (dash_plot, delta_step) {
-                new_body.push(LirLine::from(LirInst::Bit {
-                    bit: dp.bit_n,
-                    target: Op8::Indexed(IndexReg::IX, ds),
-                }));
-                new_body.push(LirLine::from(LirInst::Jr {
-                    cond: Some(Cond::NZ),
-                    target: dp.skip_lbl,
-                }));
-                new_body.push(volatile_begin_line());
-                new_body.push(LirLine::from(LirInst::StHlInd8 {
-                    src: Op8::Reg(Reg8::C),
-                }));
-                new_body.push(volatile_end_line());
-                new_body.push(lines[dp.skip_line_idx].clone());
-                new_body.push(LirLine::from(LirInst::Inc8(Op8::Indexed(IndexReg::IX, ds))));
+            if let Some(dp) = dash_plot {
+                match (&dp.source, delta_step) {
+                    (DashSource::StepMem(_), Some(ds)) => {
+                        new_body.push(LirLine::from(LirInst::Bit {
+                            bit: dp.bit_n,
+                            target: Op8::Indexed(IndexReg::IX, ds),
+                        }));
+                        new_body.push(LirLine::from(LirInst::Jr {
+                            cond: Some(dp.skip_cond),
+                            target: dp.skip_lbl,
+                        }));
+                        new_body.push(volatile_begin_line());
+                        new_body.push(LirLine::from(LirInst::StHlInd8 {
+                            src: Op8::Reg(Reg8::C),
+                        }));
+                        new_body.push(volatile_end_line());
+                        new_body.push(lines[dp.skip_line_idx].clone());
+                        new_body.push(LirLine::from(LirInst::Inc8(Op8::Indexed(IndexReg::IX, ds))));
+                    }
+                    (DashSource::CounterB, _) => {
+                        new_body.push(LirLine::from(LirInst::Bit {
+                            bit: dp.bit_n,
+                            target: Op8::Reg(Reg8::B),
+                        }));
+                        new_body.push(LirLine::from(LirInst::Jr {
+                            cond: Some(dp.skip_cond),
+                            target: dp.skip_lbl,
+                        }));
+                        new_body.push(volatile_begin_line());
+                        new_body.push(LirLine::from(LirInst::StHlInd8 {
+                            src: Op8::Reg(Reg8::C),
+                        }));
+                        new_body.push(volatile_end_line());
+                        new_body.push(lines[dp.skip_line_idx].clone());
+                    }
+                    _ => continue,
+                }
             } else {
                 new_body.push(volatile_begin_line());
                 new_body.push(LirLine::from(LirInst::StHlInd8 {

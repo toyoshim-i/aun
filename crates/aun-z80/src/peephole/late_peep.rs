@@ -7,8 +7,9 @@ use super::RuleKind;
 use super::buffer::LineBuffer;
 use crate::lir::{AluOp8, ControlFlow, LirInst, LirItem, LirLine, Op8, Reg8, Reg16, ShiftOp};
 
-/// Fold `dec b; jr/jp nz, target` -> `djnz target` when the branch distance fits in `i8`
-/// (`<= 100` bytes conservatively) and the flags written by `dec b` are dead on both paths (#870).
+/// Fold `dec b; [ld a, b; or a;] jr/jp nz, target` -> `djnz target` and
+/// `dec b; [ld a, b; or a;] ret z; jr/jp target` -> `djnz target; ret` when the branch distance
+/// fits in `i8` (`<= 100` bytes conservatively) and flags (and `A` if elided) are dead (#870, #943).
 fn try_fold_dec_b_nz_to_djnz(
     lines: &[LirLine],
     kinds: &[RuleKind],
@@ -19,57 +20,123 @@ fn try_fold_dec_b_nz_to_djnz(
 ) -> Option<usize> {
     use super::index_copy::is_dead_at;
     use super::opt_wave::{inst_of, is_barrier_comment, next_inst_idx};
-    use crate::lir::{FlagSet, RegSet};
+    use crate::lir::{Cond, FlagSet, RegSet};
 
-    if matches!(inst_of(&lines[i]), Some(LirInst::Dec8(Op8::Reg(Reg8::B))))
-        && let Some(br_i) = next_inst_idx(lines, kinds, i + 1, fn_e)
-        && !((i + 1)..br_i).any(|k| is_barrier_comment(&lines[k]))
+    if !matches!(inst_of(&lines[i]), Some(LirInst::Dec8(Op8::Reg(Reg8::B)))) {
+        return None;
+    }
+    let mut cur = next_inst_idx(lines, kinds, i + 1, fn_e)?;
+    if ((i + 1)..cur).any(|k| is_barrier_comment(&lines[k])) {
+        return None;
+    }
+    // Optional redundant `ld a, b; or a` after `dec b` (which already sets Z).
+    let mut elided_a = false;
+    if matches!(
+        inst_of(&lines[cur]),
+        Some(LirInst::Ld8 {
+            dst: Reg8::A,
+            src: Op8::Reg(Reg8::B),
+        })
+    ) && let Some(or_i) = next_inst_idx(lines, kinds, cur + 1, fn_e)
+        && !((cur + 1)..or_i).any(|k| is_barrier_comment(&lines[k]))
+        && matches!(
+            inst_of(&lines[or_i]),
+            Some(LirInst::Alu8 {
+                op: AluOp8::Or,
+                src: Op8::Reg(Reg8::A),
+            })
+        )
+        && let Some(after_or) = next_inst_idx(lines, kinds, or_i + 1, fn_e)
+        && !((or_i + 1)..after_or).any(|k| is_barrier_comment(&lines[k]))
+    {
+        elided_a = true;
+        cur = after_or;
+    }
+
+    let fits_djnz = |tp: usize, from_i: usize, is_jp: bool| -> bool {
+        if !is_jp {
+            return true;
+        }
+        let (lo, hi) = if tp < from_i {
+            (tp, from_i)
+        } else {
+            (from_i, tp)
+        };
+        let span_bytes: usize = lines[lo..=hi]
+            .iter()
+            .map(|l| match &l.item {
+                LirItem::Inst(inst) => inst.byte_len(),
+                _ => 0,
+            })
+            .sum();
+        span_bytes <= 100
+    };
+    let dead_flags = if elided_a {
+        FlagSet::ALL
+    } else {
+        FlagSet::S | FlagSet::Z | FlagSet::H | FlagSet::PV | FlagSet::N
+    };
+    let dead_regs = if elided_a {
+        RegSet::r8(Reg8::A)
+    } else {
+        RegSet::NONE
+    };
+
+    // Case 1: `dec b; [ld a, b; or a;] jr/jp nz, target` -> `djnz target`
+    if let Some((target, is_jp)) = match inst_of(&lines[cur]) {
+        Some(LirInst::Jr {
+            cond: Some(Cond::NZ),
+            target,
+        }) => Some((target, false)),
+        Some(LirInst::Jp {
+            cond: Some(Cond::NZ),
+            target,
+        }) => Some((target, true)),
+        _ => None,
+    } && let Some(&tp) = label_pos.get(target.as_str())
+        && fits_djnz(tp, cur, is_jp)
+        && is_dead_at(
+            lines,
+            kinds,
+            fn_e,
+            label_pos,
+            cur + 1,
+            dead_regs,
+            dead_flags,
+        )
+        && is_dead_at(lines, kinds, fn_e, label_pos, tp + 1, dead_regs, dead_flags)
+    {
+        out.push(LirLine::from(LirInst::Djnz(target.clone())));
+        return Some(cur + 1);
+    }
+
+    // Case 2 (#943): `dec b; [ld a, b; or a;] ret z; jr/jp target` -> `djnz target; ret`
+    if matches!(inst_of(&lines[cur]), Some(LirInst::Ret(Some(Cond::Z))))
+        && (!elided_a
+            || lines[cur]
+                .annotations
+                .live
+                .as_ref()
+                .is_some_and(|regs| !regs.contains(&Reg8::A)))
+        && let Some(br_i) = next_inst_idx(lines, kinds, cur + 1, fn_e)
+        && !((cur + 1)..br_i).any(|k| is_barrier_comment(&lines[k]))
         && let Some((target, is_jp)) = match inst_of(&lines[br_i]) {
-            Some(LirInst::Jr {
-                cond: Some(crate::lir::Cond::NZ),
-                target,
-            }) => Some((target, false)),
-            Some(LirInst::Jp {
-                cond: Some(crate::lir::Cond::NZ),
-                target,
-            }) => Some((target, true)),
+            Some(LirInst::Jr { cond: None, target }) => Some((target, false)),
+            Some(LirInst::Jp { cond: None, target }) => Some((target, true)),
             _ => None,
         }
         && let Some(&tp) = label_pos.get(target.as_str())
-        && (!is_jp || {
-            let (lo, hi) = if tp < br_i { (tp, br_i) } else { (br_i, tp) };
-            let span_bytes: usize = lines[lo..=hi]
-                .iter()
-                .map(|l| match &l.item {
-                    LirItem::Inst(inst) => inst.byte_len(),
-                    _ => 0,
-                })
-                .sum();
-            span_bytes <= 100
-        })
+        && fits_djnz(tp, br_i, is_jp)
+        && is_dead_at(lines, kinds, fn_e, label_pos, tp + 1, dead_regs, dead_flags)
     {
-        let dec_flags = FlagSet::S | FlagSet::Z | FlagSet::H | FlagSet::PV | FlagSet::N;
-        if is_dead_at(
-            lines,
-            kinds,
-            fn_e,
-            label_pos,
-            br_i + 1,
-            RegSet::NONE,
-            dec_flags,
-        ) && is_dead_at(
-            lines,
-            kinds,
-            fn_e,
-            label_pos,
-            tp + 1,
-            RegSet::NONE,
-            dec_flags,
-        ) {
-            out.push(LirLine::from(LirInst::Djnz(target.clone())));
-            return Some(br_i + 1);
-        }
+        out.push(LirLine::from(LirInst::Djnz(target.clone())));
+        out.push(lines[cur].rewrite_instruction_with_live(
+            LirInst::Ret(None),
+            lines[cur].annotations.live.clone(),
+        ));
+        return Some(br_i + 1);
     }
+
     None
 }
 
