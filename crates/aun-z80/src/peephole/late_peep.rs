@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use super::RuleKind;
 use super::buffer::LineBuffer;
-use crate::lir::{AluOp8, ControlFlow, LirInst, LirItem, LirLine, Op8, Reg8, Reg16};
+use crate::lir::{AluOp8, ControlFlow, LirInst, LirItem, LirLine, Op8, Reg8, Reg16, ShiftOp};
 
 /// Fold `dec b; jr/jp nz, target` -> `djnz target` when the branch distance fits in `i8`
 /// (`<= 100` bytes conservatively) and the flags written by `dec b` are dead on both paths (#870).
@@ -1391,6 +1391,202 @@ pub(super) fn try_fold_cmp_swap_or_page_add(
         return Some(i + 3);
     }
 
+    // #944 (1): Optimize 16-bit right shifts by 2-3 (`srl/sra h; rr l` repeated 2-3 times) via
+    // `ld a, l; (srl/sra h; rra) * k` whenever `A` and flags are dead after the shift.
+    if !in_asm
+        && let Some(LirInst::Shift8 {
+            op: h_op @ (ShiftOp::Srl | ShiftOp::Sra),
+            target: Op8::Reg(Reg8::H),
+        }) = inst_of(&lines[i])
+    {
+        let mut pair_ends: [usize; 3] = [0; 3];
+        let mut count = 0usize;
+        let mut cur = i;
+        while count < 3 {
+            let Some(LirInst::Shift8 {
+                op: cur_op,
+                target: Op8::Reg(Reg8::H),
+            }) = inst_of(&lines[cur])
+            else {
+                break;
+            };
+            if *cur_op != *h_op {
+                break;
+            }
+            let Some(rr_idx) = next_inst_idx(lines, kinds, cur + 1, fn_e) else {
+                break;
+            };
+            if ((cur + 1)..rr_idx).any(|k| is_barrier_comment(&lines[k]))
+                || !matches!(
+                    inst_of(&lines[rr_idx]),
+                    Some(LirInst::Shift8 {
+                        op: ShiftOp::Rr,
+                        target: Op8::Reg(Reg8::L),
+                    })
+                )
+            {
+                break;
+            }
+            pair_ends[count] = rr_idx;
+            count += 1;
+            let Some(next_h) = next_inst_idx(lines, kinds, rr_idx + 1, fn_e) else {
+                break;
+            };
+            if ((rr_idx + 1)..next_h).any(|k| is_barrier_comment(&lines[k])) {
+                break;
+            }
+            cur = next_h;
+        }
+        if count >= 2 {
+            let last_rr = pair_ends[count - 1];
+            let tail_opt = next_inst_idx(lines, kinds, last_rr + 1, fn_e).and_then(|ti| {
+                if ((last_rr + 1)..ti).any(|k| is_barrier_comment(&lines[k])) {
+                    return None;
+                }
+                match inst_of(&lines[ti]) {
+                    Some(LirInst::Ld8 {
+                        dst,
+                        src: Op8::Reg(Reg8::L),
+                    }) if !matches!(dst, Reg8::H | Reg8::L) => Some((ti, *dst)),
+                    _ => None,
+                }
+            });
+            if let Some((ti, dst)) = tail_opt {
+                let dead_mask = if dst == Reg8::A {
+                    RegSet::r8(Reg8::L)
+                } else {
+                    RegSet::r8(Reg8::L) | RegSet::r8(Reg8::A)
+                };
+                if is_dead_at(
+                    lines,
+                    kinds,
+                    fn_e,
+                    label_pos,
+                    ti + 1,
+                    dead_mask,
+                    FlagSet::ALL,
+                ) {
+                    out.push(LirLine::from(LirInst::Ld8 {
+                        dst: Reg8::A,
+                        src: Op8::Reg(Reg8::L),
+                    }));
+                    for _ in 0..count {
+                        out.push(LirLine::from(LirInst::Shift8 {
+                            op: *h_op,
+                            target: Op8::Reg(Reg8::H),
+                        }));
+                        out.push(LirLine::from(LirInst::Rra));
+                    }
+                    if dst != Reg8::A {
+                        out.push(LirLine::from(LirInst::Ld8 {
+                            dst,
+                            src: Op8::Reg(Reg8::A),
+                        }));
+                    }
+                    return Some(ti + 1);
+                }
+            }
+            if count == 3
+                && is_dead_at(
+                    lines,
+                    kinds,
+                    fn_e,
+                    label_pos,
+                    last_rr + 1,
+                    RegSet::r8(Reg8::A),
+                    FlagSet::ALL,
+                )
+            {
+                out.push(LirLine::from(LirInst::Ld8 {
+                    dst: Reg8::A,
+                    src: Op8::Reg(Reg8::L),
+                }));
+                for _ in 0..3 {
+                    out.push(LirLine::from(LirInst::Shift8 {
+                        op: *h_op,
+                        target: Op8::Reg(Reg8::H),
+                    }));
+                    out.push(LirLine::from(LirInst::Rra));
+                }
+                out.push(LirLine::from(LirInst::Ld8 {
+                    dst: Reg8::L,
+                    src: Op8::Reg(Reg8::A),
+                }));
+                return Some(last_rr + 1);
+            }
+        }
+    }
+
+    // #944 (2): Constant-fold `xor a; add a, imm` -> `ld a, imm`, and `xor a; add a, imm; ld r, a`
+    // -> `ld r, imm` (e.g. `ld l, a; xor a; add a, 0xEC; ld h, a` -> `ld l, a; ld h, 0xEC`)
+    // when flags (and `A` for the 3-insn form) are dead after.
+    if !in_asm
+        && matches!(
+            inst_of(&lines[i]),
+            Some(
+                LirInst::Alu8 {
+                    op: AluOp8::Xor,
+                    src: Op8::Reg(Reg8::A),
+                } | LirInst::Ld8 {
+                    dst: Reg8::A,
+                    src: Op8::Imm(0),
+                }
+            )
+        )
+        && let Some(add_idx) = next_inst_idx(lines, kinds, i + 1, fn_e)
+        && !((i + 1)..add_idx).any(|k| is_barrier_comment(&lines[k]))
+        && let Some(LirInst::Alu8 {
+            op: AluOp8::Add,
+            src: Op8::Imm(imm),
+        }) = inst_of(&lines[add_idx])
+    {
+        if let Some(ld_idx) = next_inst_idx(lines, kinds, add_idx + 1, fn_e)
+            && !((add_idx + 1)..ld_idx).any(|k| is_barrier_comment(&lines[k]))
+            && let Some(LirInst::Ld8 {
+                dst,
+                src: Op8::Reg(Reg8::A),
+            }) = inst_of(&lines[ld_idx])
+            && *dst != Reg8::A
+            && is_dead_at(
+                lines,
+                kinds,
+                fn_e,
+                label_pos,
+                ld_idx + 1,
+                RegSet::r8(Reg8::A),
+                FlagSet::ALL,
+            )
+        {
+            out.push(LirLine::from(LirInst::Ld8 {
+                dst: *dst,
+                src: Op8::Imm(*imm),
+            }));
+            return Some(ld_idx + 1);
+        }
+        if is_dead_at(
+            lines,
+            kinds,
+            fn_e,
+            label_pos,
+            add_idx + 1,
+            RegSet::NONE,
+            FlagSet::ALL,
+        ) {
+            if *imm == 0 {
+                out.push(LirLine::from(LirInst::Alu8 {
+                    op: AluOp8::Xor,
+                    src: Op8::Reg(Reg8::A),
+                }));
+            } else {
+                out.push(LirLine::from(LirInst::Ld8 {
+                    dst: Reg8::A,
+                    src: Op8::Imm(*imm),
+                }));
+            }
+            return Some(add_idx + 1);
+        }
+    }
+
     None
 }
 
@@ -1870,6 +2066,81 @@ s4_step_ambient_bb25:
                 && !got.contains("ld d, (iy + 2)")
                 && !got.contains("ld e, (ix + 8)"),
             "issue #891: scratch indexed loads must be eliminated:\n{got}"
+        );
+    }
+
+    #[test]
+    fn issue944_shr16_by_2_and_3_via_rra_and_xor_add_const_fold() {
+        let asm = "\
+shr3_to_c:
+    srl h
+    rr l
+    srl h
+    rr l
+    srl h
+    rr l
+    ld c, l
+    ret ; @live=c
+shr2_signed_to_a:
+    sra h
+    rr l
+    sra h
+    rr l
+    ld a, l
+    ret ; @live=a
+shr3_full_hl:
+    srl h
+    rr l
+    srl h
+    rr l
+    srl h
+    rr l
+    ret ; @live=h,l
+addr_page_hi:
+    ld l, a
+    xor a
+    add a, 0xEC
+    ld h, a
+    ret ; @live=h,l
+shr3_live_a_preserved:
+    srl h
+    rr l
+    srl h
+    rr l
+    srl h
+    rr l
+    ret ; @live=a,h,l
+";
+        let lines: Vec<LirLine> = asm.lines().map(LirLine::from).collect();
+        let out = run_late_peep_folds(&lines);
+        let got = format_zilog_lir(&out.iter().map(|l| l.item.clone()).collect::<Vec<_>>());
+        assert!(
+            got.contains(
+                "shr3_to_c:\n    ld a, l\n    srl h\n    rra\n    srl h\n    rra\n    srl h\n    rra\n    ld c, a"
+            ),
+            "issue #944: >> 3 into C must use ld a, l; 3*(srl h; rra); ld c, a:\n{got}"
+        );
+        assert!(
+            got.contains(
+                "shr2_signed_to_a:\n    ld a, l\n    sra h\n    rra\n    sra h\n    rra\n    ret"
+            ),
+            "issue #944: signed >> 2 into A must drop trailing ld a, l:\n{got}"
+        );
+        assert!(
+            got.contains(
+                "shr3_full_hl:\n    ld a, l\n    srl h\n    rra\n    srl h\n    rra\n    srl h\n    rra\n    ld l, a"
+            ),
+            "issue #944: full HL >> 3 must rotate through A and restore L:\n{got}"
+        );
+        assert!(
+            got.contains("addr_page_hi:\n    ld l, a\n    ld h, 0xEC\n    ret"),
+            "issue #944: xor a; add a, 0xEC; ld h, a must fold to ld h, 0xEC:\n{got}"
+        );
+        assert!(
+            got.contains(
+                "shr3_live_a_preserved:\n    srl h\n    rr l\n    srl h\n    rr l\n    srl h\n    rr l"
+            ),
+            "issue #944: must preserve srl h; rr l when A is live after:\n{got}"
         );
     }
 }
