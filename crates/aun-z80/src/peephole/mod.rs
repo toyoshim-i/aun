@@ -43,6 +43,7 @@ mod loop_u8_spill;
 mod opt_wave;
 mod opt_wave_ext;
 mod pair_copy;
+mod ram_roundtrip;
 mod reg_cache;
 mod shrink_wrap;
 mod size_peep;
@@ -870,6 +871,7 @@ fn optimize_chunk_inter(
         fn_private_ranges,
         no_bc_fns,
     );
+    let lines = ram_roundtrip::eliminate_ram_roundtrips(&lines, no_bc_fns);
     let lines = loop_bresenham::hoist_loop_carried_hl_ptr_and_de_stride(&lines, fn_private_ranges);
     loop_djnz::hoist_scan_stride(&lines).into_vec()
 }

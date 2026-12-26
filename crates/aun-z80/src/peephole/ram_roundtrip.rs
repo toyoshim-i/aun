@@ -1,0 +1,970 @@
+//! Intra-BB and diamond RAM spill/reload roundtrip eliminations (#950):
+//! 1. Dead 2-register swap (`A <-> r`) through two private `__aun_ram` slots -> `ld tmp, a; ...; ld a, r; ld r, tmp`.
+//! 2. `push de; ex de, hl; ld (m), hl; [HL-overwriting insns]; pop de` -> `ld (m), de; [...]`,
+//!    forwarding `DE` across preserved paths (`ld bc, (m)` -> `ld b, d; ld c, e`, `ld hl, (m); ld (m2), hl` -> `ld (m2), de`),
+//!    and dropping dead `ld (m), de` stores.
+//! 3. Reordering disjoint non-volatile `(ix/iy + d)` word stores when `HL` already holds the
+//!    second slot's value, eliminating redundant `ld hl, (m)` reloads and dead `ld (m), hl` spills.
+
+use std::collections::{HashMap, HashSet};
+
+use super::buffer::LineBuffer;
+use super::index_copy::{collect_fn_spans, is_dead_at};
+use super::{RuleKind, rule_view};
+use crate::lir::{
+    ControlFlow, FlagSet, LirInst, LirItem, LirLine, LirRegion, Op8, Reg8, Reg16, RegSet, SymExpr,
+};
+
+fn is_aun_ram_sym(sym: &SymExpr) -> bool {
+    matches!(sym, SymExpr::Sym(s) | SymExpr::SymOffset(s, _) if s == "__aun_ram")
+}
+
+fn sym_base_off(sym: &SymExpr) -> Option<(&str, i32)> {
+    match sym {
+        SymExpr::Sym(s) => Some((s.as_str(), 0)),
+        SymExpr::SymOffset(s, o) => Some((s.as_str(), i32::from(*o))),
+        _ => None,
+    }
+}
+
+fn sym_overlaps_range(line: &LirLine, sym: &SymExpr, width: i32) -> bool {
+    let Some((s_base, s_off)) = sym_base_off(sym) else {
+        return true;
+    };
+    let LirItem::Inst(inst) = &line.item else {
+        return false;
+    };
+    let (addr, iw) = match inst {
+        LirInst::Ld16Mem { addr, .. } | LirInst::St16Mem { addr, .. } => (addr, 2i32),
+        LirInst::LdMem8 { addr, .. } | LirInst::StMem8 { addr, .. } => (addr, 1i32),
+        LirInst::Ld16Imm { val, .. } => (val, 2i32),
+        LirInst::Raw(_) => return true,
+        _ => return false,
+    };
+    let Some((a_base, a_off)) = sym_base_off(addr) else {
+        return false;
+    };
+    a_base == s_base && a_off < s_off + width && s_off < a_off + iw
+}
+
+fn next_code_in_bb(kinds: &[RuleKind], mut idx: usize, end: usize) -> Option<usize> {
+    while idx < end {
+        match &kinds[idx] {
+            RuleKind::EmptyOrComment => idx += 1,
+            RuleKind::Inst { .. } => return Some(idx),
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Runs all three #950 RAM roundtrip eliminations.
+pub(super) fn eliminate_ram_roundtrips(
+    lines: &[LirLine],
+    no_bc_fns: &HashSet<String>,
+) -> LineBuffer {
+    let lines = fold_dead_reg_swap_ram_roundtrips(lines, no_bc_fns);
+    let lines = fold_push_ex_store_de_and_forward(&lines);
+    fold_immediate_hl_spill_reload_pairs(&lines)
+}
+
+/// #950 Case 1: Eliminate dead intra-BB `A <-> r` register swaps via two private `__aun_ram` slots:
+/// `ld (m1), a; [0..=4 insns not touching r/tmp/m1/m2]; ld a, r; ld (m2), a; ld a, (m1); ld r, a; ld a, (m2)`
+/// -> `ld tmp, a; [insns]; ld a, r; ld r, tmp` (saves 48 T and 11 B).
+fn fold_dead_reg_swap_ram_roundtrips(lines: &[LirLine], no_bc_fns: &HashSet<String>) -> LineBuffer {
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let fn_spans = collect_fn_spans(lines, &kinds);
+    let mut out = LineBuffer::with_capacity(lines.len());
+
+    for (fn_s, fn_e) in fn_spans {
+        let fn_name = match &kinds[fn_s] {
+            RuleKind::Label(lbl) => lbl.as_str(),
+            _ => "",
+        };
+        let forbid_bc = no_bc_fns.contains(fn_name);
+        let mut label_pos: HashMap<&str, usize> = HashMap::new();
+        for (idx, kind) in kinds.iter().enumerate().take(fn_e).skip(fn_s) {
+            if let RuleKind::Label(lbl) = kind {
+                label_pos.insert(lbl.as_str(), idx);
+            }
+        }
+
+        let mut replace_line: HashMap<usize, Vec<LirLine>> = HashMap::new();
+        let mut delete_idxs: HashSet<usize> = HashSet::new();
+
+        for i in fn_s..fn_e {
+            if delete_idxs.contains(&i) || replace_line.contains_key(&i) {
+                continue;
+            }
+            if lines[i].inline_asm || lines[i].is_barrier() {
+                continue;
+            }
+            let LirItem::Inst(LirInst::StMem8 {
+                addr: m1,
+                src: Reg8::A,
+            }) = &lines[i].item
+            else {
+                continue;
+            };
+            if !is_aun_ram_sym(m1) {
+                continue;
+            }
+
+            // Scan forward up to 4 instructions for `ld a, r; ld (m2), a; ld a, (m1); ld r, a; ld a, (m2)`.
+            let mut gap_touched = RegSet::NONE;
+            let mut gap_count = 0usize;
+            let mut scan = i + 1;
+            let mut matched: Option<(usize, usize, Reg8, SymExpr)> = None;
+
+            while scan < fn_e && gap_count <= 4 {
+                if lines[scan].inline_asm || lines[scan].is_barrier() {
+                    break;
+                }
+                match &kinds[scan] {
+                    RuleKind::EmptyOrComment => {
+                        scan += 1;
+                        continue;
+                    }
+                    RuleKind::Label(_) | RuleKind::Directive => break,
+                    RuleKind::Inst { inst, .. } => {
+                        // Try matching the 5-insn swap tail starting at `scan`.
+                        if let LirInst::Ld8 {
+                            dst: Reg8::A,
+                            src: Op8::Reg(r_swap),
+                        } = inst
+                            && *r_swap != Reg8::A
+                            && !gap_touched.intersects(RegSet::r8(*r_swap))
+                            && let Some(k1) = next_code_in_bb(&kinds, scan + 1, fn_e)
+                            && !lines[k1].inline_asm
+                            && !lines[k1].is_barrier()
+                            && let LirItem::Inst(LirInst::StMem8 {
+                                addr: m2,
+                                src: Reg8::A,
+                            }) = &lines[k1].item
+                            && is_aun_ram_sym(m2)
+                            && m2 != m1
+                            && let Some(k2) = next_code_in_bb(&kinds, k1 + 1, fn_e)
+                            && !lines[k2].inline_asm
+                            && !lines[k2].is_barrier()
+                            && matches!(
+                                &lines[k2].item,
+                                LirItem::Inst(LirInst::LdMem8 {
+                                    dst: Reg8::A,
+                                    addr,
+                                }) if addr == m1
+                            )
+                            && let Some(k3) = next_code_in_bb(&kinds, k2 + 1, fn_e)
+                            && !lines[k3].inline_asm
+                            && !lines[k3].is_barrier()
+                            && matches!(
+                                &lines[k3].item,
+                                LirItem::Inst(LirInst::Ld8 {
+                                    dst,
+                                    src: Op8::Reg(Reg8::A),
+                                }) if dst == r_swap
+                            )
+                            && let Some(k4) = next_code_in_bb(&kinds, k3 + 1, fn_e)
+                            && !lines[k4].inline_asm
+                            && !lines[k4].is_barrier()
+                            && matches!(
+                                &lines[k4].item,
+                                LirItem::Inst(LirInst::LdMem8 {
+                                    dst: Reg8::A,
+                                    addr,
+                                }) if addr == m2
+                            )
+                        {
+                            matched = Some((scan, k4, *r_swap, m2.clone()));
+                            break;
+                        }
+                        let eff = inst.effects();
+                        if eff.unknown
+                            || eff.flow != ControlFlow::Next
+                            || sym_overlaps_range(&lines[scan], m1, 1)
+                        {
+                            break;
+                        }
+                        gap_touched |= eff.reads | eff.writes;
+                        gap_count += 1;
+                        scan += 1;
+                    }
+                }
+            }
+
+            let Some((tail_s, tail_e, r_swap, m2)) = matched else {
+                continue;
+            };
+            // Verify neither `m1` nor `m2` is referenced anywhere else in the function.
+            let m1_elsewhere = (fn_s..fn_e).any(|k| {
+                k != i && !(k >= tail_s && k <= tail_e) && sym_overlaps_range(&lines[k], m1, 1)
+            });
+            let m2_elsewhere = (fn_s..fn_e)
+                .any(|k| !(k >= tail_s && k <= tail_e) && sym_overlaps_range(&lines[k], &m2, 1));
+            if m1_elsewhere || m2_elsewhere {
+                continue;
+            }
+            // Pick a free scratch register `tmp` untouched in `gap_touched`, distinct from `A`/`r_swap`,
+            // and dead immediately after `tail_e`.
+            let tmp_opt = [Reg8::D, Reg8::H, Reg8::L, Reg8::B, Reg8::C]
+                .into_iter()
+                .find(|&cand| {
+                    cand != r_swap
+                        && !(forbid_bc && matches!(cand, Reg8::B | Reg8::C))
+                        && !gap_touched.intersects(RegSet::r8(cand))
+                        && is_dead_at(
+                            lines,
+                            &kinds,
+                            fn_e,
+                            &label_pos,
+                            tail_e + 1,
+                            RegSet::r8(cand),
+                            FlagSet::NONE,
+                        )
+                });
+            let Some(tmp) = tmp_opt else {
+                continue;
+            };
+
+            replace_line.insert(
+                i,
+                vec![LirLine::from(LirInst::Ld8 {
+                    dst: tmp,
+                    src: Op8::Reg(Reg8::A),
+                })],
+            );
+            for k in (tail_s + 1)..=tail_e {
+                delete_idxs.insert(k);
+            }
+            replace_line.insert(
+                tail_s,
+                vec![
+                    LirLine::from(LirInst::Ld8 {
+                        dst: Reg8::A,
+                        src: Op8::Reg(r_swap),
+                    }),
+                    LirLine::from(LirInst::Ld8 {
+                        dst: r_swap,
+                        src: Op8::Reg(tmp),
+                    }),
+                ],
+            );
+        }
+
+        for (i, line) in lines.iter().enumerate().take(fn_e).skip(fn_s) {
+            if delete_idxs.contains(&i) {
+                continue;
+            }
+            if let Some(repl) = replace_line.get(&i) {
+                out.extend_from_slice(repl);
+            } else {
+                out.push(line.clone());
+            }
+        }
+    }
+    out
+}
+
+/// #950 Case 2:
+/// (a) Collapse `push de; ex de, hl; ld (m), hl; [0..=4 insns overwriting HL without reading HL/DE]; pop de`
+///     into `ld (m), de; [insns]` (-21 T, -2 B).
+/// (b) Forward `ld (m), de` across a branch diamond where `DE` is preserved (`ld bc, (m)` ->
+///     `ld b, d; ld c, e`, `ld hl, (m); ld (m2), hl` -> `ld (m2), de`), and delete `ld (m), de`
+///     once no reads of `m` remain in the function.
+fn fold_push_ex_store_de_and_forward(lines: &[LirLine]) -> LineBuffer {
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let fn_spans = collect_fn_spans(lines, &kinds);
+    let mut pass1 = LineBuffer::with_capacity(lines.len());
+    let de_mask = RegSet::r16(Reg16::DE);
+    let hl_mask = RegSet::r16(Reg16::HL);
+
+    // Sub-pass 2a: `push de; ex de, hl; ld (m), hl; [...]; pop de` -> `ld (m), de; [...]`
+    for (fn_s, fn_e) in &fn_spans {
+        let (fn_s, fn_e) = (*fn_s, *fn_e);
+        let mut label_pos: HashMap<&str, usize> = HashMap::new();
+        for (idx, kind) in kinds.iter().enumerate().take(fn_e).skip(fn_s) {
+            if let RuleKind::Label(lbl) = kind {
+                label_pos.insert(lbl.as_str(), idx);
+            }
+        }
+        let mut i = fn_s;
+        while i < fn_e {
+            if !lines[i].inline_asm
+                && !lines[i].is_barrier()
+                && matches!(lines[i].item, LirItem::Inst(LirInst::Push(Reg16::DE)))
+                && let Some(k1) = next_code_in_bb(&kinds, i + 1, fn_e)
+                && !lines[k1].inline_asm
+                && !lines[k1].is_barrier()
+                && matches!(lines[k1].item, LirItem::Inst(LirInst::ExDeHl))
+                && let Some(k2) = next_code_in_bb(&kinds, k1 + 1, fn_e)
+                && !lines[k2].inline_asm
+                && !lines[k2].is_barrier()
+                && let LirItem::Inst(LirInst::St16Mem {
+                    addr: m_sym,
+                    src: Reg16::HL,
+                }) = &lines[k2].item
+            {
+                let mut pop_idx = None;
+                let mut mid_ok = true;
+                let mut hl_written = RegSet::NONE;
+                let mut steps = 0usize;
+                let mut cur = k2 + 1;
+                while cur < fn_e && steps <= 6 {
+                    if lines[cur].inline_asm || lines[cur].is_barrier() {
+                        mid_ok = false;
+                        break;
+                    }
+                    match &kinds[cur] {
+                        RuleKind::EmptyOrComment => {
+                            cur += 1;
+                            continue;
+                        }
+                        RuleKind::Label(_) | RuleKind::Directive => {
+                            mid_ok = false;
+                            break;
+                        }
+                        RuleKind::Inst {
+                            inst: LirInst::Pop(Reg16::DE),
+                            ..
+                        } => {
+                            pop_idx = Some(cur);
+                            break;
+                        }
+                        RuleKind::Inst { inst, .. } => {
+                            steps += 1;
+                            let eff = inst.effects();
+                            if eff.unknown
+                                || eff.flow != ControlFlow::Next
+                                || eff.reads.intersects(de_mask)
+                                || eff.writes.intersects(de_mask)
+                                || matches!(inst, LirInst::Push(_) | LirInst::Pop(_))
+                            {
+                                mid_ok = false;
+                                break;
+                            }
+                            let unread_hl = hl_mask.without(hl_written);
+                            if eff.reads.intersects(unread_hl) {
+                                mid_ok = false;
+                                break;
+                            }
+                            if eff.writes.intersects(RegSet::r8(Reg8::H)) {
+                                hl_written |= RegSet::r8(Reg8::H);
+                            }
+                            if eff.writes.intersects(RegSet::r8(Reg8::L)) {
+                                hl_written |= RegSet::r8(Reg8::L);
+                            }
+                            cur += 1;
+                        }
+                    }
+                }
+                if mid_ok
+                    && let Some(pop_i) = pop_idx
+                    && (hl_written == hl_mask
+                        || is_dead_at(
+                            lines,
+                            &kinds,
+                            fn_e,
+                            &label_pos,
+                            pop_i + 1,
+                            hl_mask.without(hl_written),
+                            FlagSet::NONE,
+                        ))
+                {
+                    pass1.push(LirLine::from(LirInst::St16Mem {
+                        addr: m_sym.clone(),
+                        src: Reg16::DE,
+                    }));
+                    for line in &lines[(k2 + 1)..pop_i] {
+                        pass1.push(line.clone());
+                    }
+                    i = pop_i + 1;
+                    continue;
+                }
+            }
+            pass1.push(lines[i].clone());
+            i += 1;
+        }
+    }
+
+    // Sub-pass 2b: Forward `ld (m), de` along straight-line fallthrough and single-predecessor
+    // conditional-branch targets while `DE` is unmodified, then delete dead `ld (m), de`.
+    let kinds2: Vec<RuleKind> = pass1.iter().map(rule_view).collect();
+    let fn_spans2 = collect_fn_spans(&pass1, &kinds2);
+    let mut out = LineBuffer::with_capacity(pass1.len());
+
+    for (fn_s, fn_e) in fn_spans2 {
+        let mut label_pos: HashMap<&str, usize> = HashMap::new();
+        let mut label_in_deg: HashMap<&str, usize> = HashMap::new();
+        for (idx, kind) in kinds2.iter().enumerate().take(fn_e).skip(fn_s) {
+            if let RuleKind::Label(lbl) = kind {
+                label_pos.insert(lbl.as_str(), idx);
+                // Count fallthrough predecessor if previous instruction can fall through.
+                let falls_in = (fn_s..idx)
+                    .rev()
+                    .find(|&p| !matches!(&kinds2[p], RuleKind::EmptyOrComment))
+                    .is_some_and(|p| match &kinds2[p] {
+                        RuleKind::Inst { inst, .. } => !matches!(
+                            inst,
+                            LirInst::Jr { cond: None, .. }
+                                | LirInst::Jp { cond: None, .. }
+                                | LirInst::Ret(None)
+                                | LirInst::Reti
+                                | LirInst::Retn
+                                | LirInst::JpInd(_)
+                                | LirInst::Halt
+                        ),
+                        _ => true,
+                    });
+                if falls_in {
+                    *label_in_deg.entry(lbl.as_str()).or_default() += 1;
+                }
+            }
+        }
+        for kind in &kinds2[fn_s..fn_e] {
+            if let RuleKind::Inst { inst, .. } = kind
+                && let Some(t) = match inst {
+                    LirInst::Jr { target, .. }
+                    | LirInst::Jp { target, .. }
+                    | LirInst::Djnz(target) => Some(target.as_str()),
+                    _ => None,
+                }
+            {
+                *label_in_deg.entry(t).or_default() += 1;
+            }
+        }
+
+        let mut replace_line: HashMap<usize, Vec<LirLine>> = HashMap::new();
+        let mut delete_idxs: HashSet<usize> = HashSet::new();
+
+        for i in fn_s..fn_e {
+            if pass1[i].inline_asm || pass1[i].is_barrier() {
+                continue;
+            }
+            let LirItem::Inst(LirInst::St16Mem {
+                addr: m_sym,
+                src: Reg16::DE,
+            }) = &pass1[i].item
+            else {
+                continue;
+            };
+            if !is_aun_ram_sym(m_sym) {
+                continue;
+            }
+            // Only rewrite when `m_sym` is stored solely at `i` (no other stores/addr-taken in fn).
+            let other_write_or_addr = (fn_s..fn_e).any(|k| {
+                if k == i {
+                    return false;
+                }
+                match &pass1[k].item {
+                    LirItem::Inst(
+                        LirInst::St16Mem { .. }
+                        | LirInst::StMem8 { .. }
+                        | LirInst::Ld16Imm { .. }
+                        | LirInst::Raw(_),
+                    ) => sym_overlaps_range(&pass1[k], m_sym, 2),
+                    _ => false,
+                }
+            });
+            if other_write_or_addr {
+                continue;
+            }
+
+            // Walk forward from `i + 1` (and into single-predecessor branch targets while `DE`
+            // is untouched), forwarding reloads of `m_sym`.
+            let mut work: Vec<usize> = vec![i + 1];
+            let mut visited: HashSet<usize> = HashSet::new();
+            let mut forwarded_sites: HashSet<usize> = HashSet::new();
+
+            while let Some(mut cur) = work.pop() {
+                while cur < fn_e {
+                    if !visited.insert(cur) {
+                        break;
+                    }
+                    if pass1[cur].inline_asm || pass1[cur].is_barrier() {
+                        break;
+                    }
+                    match &kinds2[cur] {
+                        RuleKind::EmptyOrComment => {
+                            cur += 1;
+                            continue;
+                        }
+                        RuleKind::Label(lbl) => {
+                            if label_in_deg.get(lbl.as_str()).copied().unwrap_or(2) != 1 {
+                                break;
+                            }
+                            cur += 1;
+                            continue;
+                        }
+                        RuleKind::Directive => break,
+                        RuleKind::Inst { inst, .. } => {
+                            if let LirInst::Ld16Mem {
+                                dst: Reg16::BC,
+                                addr,
+                            } = inst
+                                && addr == m_sym
+                            {
+                                replace_line.insert(
+                                    cur,
+                                    vec![
+                                        LirLine::from(LirInst::Ld8 {
+                                            dst: Reg8::B,
+                                            src: Op8::Reg(Reg8::D),
+                                        }),
+                                        LirLine::from(LirInst::Ld8 {
+                                            dst: Reg8::C,
+                                            src: Op8::Reg(Reg8::E),
+                                        }),
+                                    ],
+                                );
+                                forwarded_sites.insert(cur);
+                                cur += 1;
+                                continue;
+                            }
+                            if let LirInst::Ld16Mem {
+                                dst: Reg16::HL,
+                                addr,
+                            } = inst
+                                && addr == m_sym
+                                && let Some(next_i) = next_code_in_bb(&kinds2, cur + 1, fn_e)
+                                && !pass1[next_i].inline_asm
+                                && !pass1[next_i].is_barrier()
+                                && let LirItem::Inst(LirInst::St16Mem {
+                                    addr: dst_m,
+                                    src: Reg16::HL,
+                                }) = &pass1[next_i].item
+                                && dst_m != m_sym
+                                && is_dead_at(
+                                    &pass1,
+                                    &kinds2,
+                                    fn_e,
+                                    &label_pos,
+                                    next_i + 1,
+                                    hl_mask,
+                                    FlagSet::NONE,
+                                )
+                            {
+                                delete_idxs.insert(cur);
+                                replace_line.insert(
+                                    next_i,
+                                    vec![LirLine::from(LirInst::St16Mem {
+                                        addr: dst_m.clone(),
+                                        src: Reg16::DE,
+                                    })],
+                                );
+                                forwarded_sites.insert(cur);
+                                cur = next_i + 1;
+                                continue;
+                            }
+                            if let LirInst::Jr {
+                                cond: Some(_),
+                                target,
+                            }
+                            | LirInst::Jp {
+                                cond: Some(_),
+                                target,
+                            } = inst
+                            {
+                                if label_in_deg.get(target.as_str()).copied().unwrap_or(2) == 1
+                                    && let Some(&tp) = label_pos.get(target.as_str())
+                                {
+                                    work.push(tp + 1);
+                                }
+                                cur += 1;
+                                continue;
+                            }
+                            let eff = inst.effects();
+                            if eff.unknown
+                                || eff.flow != ControlFlow::Next
+                                || eff.writes.intersects(de_mask)
+                            {
+                                break;
+                            }
+                            cur += 1;
+                        }
+                    }
+                }
+            }
+
+            if !forwarded_sites.is_empty() {
+                let any_remaining_ref = (fn_s..fn_e).any(|k| {
+                    k != i
+                        && !forwarded_sites.contains(&k)
+                        && sym_overlaps_range(&pass1[k], m_sym, 2)
+                });
+                if !any_remaining_ref {
+                    delete_idxs.insert(i);
+                }
+            }
+        }
+
+        for (i, line) in pass1.iter().enumerate().take(fn_e).skip(fn_s) {
+            if delete_idxs.contains(&i) {
+                continue;
+            }
+            if let Some(repl) = replace_line.get(&i) {
+                out.extend_from_slice(repl);
+            } else {
+                out.push(line.clone());
+            }
+        }
+    }
+
+    out
+}
+
+/// #950 Case 3: Reorder adjacent disjoint non-volatile `(ix/iy + d)` word stores when `HL`
+/// already holds the second store's RAM slot value (`ld (m_b), hl; ld hl, (m_a); ld (ix+d1), l;
+/// ld (ix+d1+1), h; ld hl, (m_b); ld (ix+d2), l; ld (ix+d2+1), h`), then eliminate redundant
+/// same-BB `ld hl, (m)` reloads and dead `ld (m_b), hl` spills.
+fn fold_immediate_hl_spill_reload_pairs(lines: &[LirLine]) -> LineBuffer {
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let fn_spans = collect_fn_spans(lines, &kinds);
+    let mut step1 = LineBuffer::with_capacity(lines.len());
+    let hl_mask = RegSet::r16(Reg16::HL);
+
+    let match_idx_word_store = |lines: &[LirLine],
+                                kinds: &[RuleKind],
+                                start_idx: usize,
+                                end: usize|
+     -> Option<(usize, usize, crate::lir::IndexReg, i8, i8)> {
+        if lines[start_idx].inline_asm || lines[start_idx].is_barrier() {
+            return None;
+        }
+        let LirItem::Inst(LirInst::LdInd8 {
+            reg: r1,
+            disp: d1,
+            src: Op8::Reg(s1),
+        }) = &lines[start_idx].item
+        else {
+            return None;
+        };
+        if !matches!(s1, Reg8::L | Reg8::H) {
+            return None;
+        }
+        let k2 = next_code_in_bb(kinds, start_idx + 1, end)?;
+        if lines[k2].inline_asm || lines[k2].is_barrier() {
+            return None;
+        }
+        let LirItem::Inst(LirInst::LdInd8 {
+            reg: r2,
+            disp: d2,
+            src: Op8::Reg(s2),
+        }) = &lines[k2].item
+        else {
+            return None;
+        };
+        if r1 != r2 || s1 == s2 || !matches!(s2, Reg8::L | Reg8::H) {
+            return None;
+        }
+        Some((start_idx, k2, *r1, *d1, *d2))
+    };
+
+    for (fn_s, fn_e) in fn_spans {
+        let mut label_pos: HashMap<&str, usize> = HashMap::new();
+        for (idx, kind) in kinds.iter().enumerate().take(fn_e).skip(fn_s) {
+            if let RuleKind::Label(lbl) = kind {
+                label_pos.insert(lbl.as_str(), idx);
+            }
+        }
+        let mut in_volatile = false;
+        let mut i = fn_s;
+        while i < fn_e {
+            match lines[i].annotations.region {
+                Some(LirRegion::VolatileBegin) => in_volatile = true,
+                Some(LirRegion::VolatileEnd) => in_volatile = false,
+                _ => {}
+            }
+            if !in_volatile
+                && !lines[i].inline_asm
+                && !lines[i].is_barrier()
+                && let LirItem::Inst(LirInst::St16Mem {
+                    addr: m_b,
+                    src: Reg16::HL,
+                }) = &lines[i].item
+                && is_aun_ram_sym(m_b)
+                && let Some(ld_a) = next_code_in_bb(&kinds, i + 1, fn_e)
+                && let LirItem::Inst(LirInst::Ld16Mem {
+                    dst: Reg16::HL,
+                    addr: m_a,
+                }) = &lines[ld_a].item
+                && is_aun_ram_sym(m_a)
+                && m_a != m_b
+                && let Some(st_a1_s) = next_code_in_bb(&kinds, ld_a + 1, fn_e)
+                && let Some((st_a1, st_a2, reg_a, da1, da2)) =
+                    match_idx_word_store(lines, &kinds, st_a1_s, fn_e)
+                && let Some(ld_b) = next_code_in_bb(&kinds, st_a2 + 1, fn_e)
+                && matches!(
+                    &lines[ld_b].item,
+                    LirItem::Inst(LirInst::Ld16Mem {
+                        dst: Reg16::HL,
+                        addr,
+                    }) if addr == m_b
+                )
+                && let Some(st_b1_s) = next_code_in_bb(&kinds, ld_b + 1, fn_e)
+                && let Some((st_b1, st_b2, reg_b, db1, db2)) =
+                    match_idx_word_store(lines, &kinds, st_b1_s, fn_e)
+                && reg_a == reg_b
+                && da1 != db1
+                && da1 != db2
+                && da2 != db1
+                && da2 != db2
+                && !((i + 1)..=st_b2).any(|k| {
+                    matches!(
+                        lines[k].annotations.region,
+                        Some(LirRegion::VolatileBegin | LirRegion::VolatileEnd)
+                    )
+                })
+            {
+                // Valid if the next instruction reloads `m_a` into `HL` (which will become redundant!)
+                // OR `HL` is dead immediately after `st_b2`.
+                let next_reloads_a = next_code_in_bb(&kinds, st_b2 + 1, fn_e).is_some_and(|nk| {
+                    matches!(
+                        &lines[nk].item,
+                        LirItem::Inst(LirInst::Ld16Mem {
+                            dst: Reg16::HL,
+                            addr,
+                        }) if addr == m_a
+                    )
+                });
+                let hl_dead_after = next_reloads_a
+                    || is_dead_at(
+                        lines,
+                        &kinds,
+                        fn_e,
+                        &label_pos,
+                        st_b2 + 1,
+                        hl_mask,
+                        FlagSet::NONE,
+                    );
+                if hl_dead_after {
+                    let mb_used_elsewhere = (fn_s..fn_e)
+                        .any(|k| k != i && k != ld_b && sym_overlaps_range(&lines[k], m_b, 2));
+                    if mb_used_elsewhere {
+                        step1.push(lines[i].clone());
+                    }
+                    // Store `m_b` first directly from `HL` (omitting `ld hl, (m_b)`!), then load and store `m_a`.
+                    step1.push(lines[st_b1].clone());
+                    step1.push(lines[st_b2].clone());
+                    step1.push(lines[ld_a].clone());
+                    step1.push(lines[st_a1].clone());
+                    step1.push(lines[st_a2].clone());
+                    i = st_b2 + 1;
+                    continue;
+                }
+            }
+            step1.push(lines[i].clone());
+            i += 1;
+        }
+    }
+
+    // Intra-BB redundant `ld hl, (m)` elimination: if `HL` already holds private `m` (from an
+    // earlier `ld hl, (m)` or `ld (m), hl` in the same BB with no intervening `HL` or `m` write),
+    // drop the redundant reload.
+    let kinds2: Vec<RuleKind> = step1.iter().map(rule_view).collect();
+    let fn_spans2 = collect_fn_spans(&step1, &kinds2);
+    let mut out = LineBuffer::with_capacity(step1.len());
+
+    for (fn_s, fn_e) in fn_spans2 {
+        let mut hl_holds: Option<SymExpr> = None;
+        for (idx, line) in step1.iter().enumerate().take(fn_e).skip(fn_s) {
+            if line.inline_asm || line.is_barrier() {
+                hl_holds = None;
+                out.push(line.clone());
+                continue;
+            }
+            match &kinds2[idx] {
+                RuleKind::EmptyOrComment => {
+                    out.push(line.clone());
+                }
+                RuleKind::Label(_) | RuleKind::Directive => {
+                    hl_holds = None;
+                    out.push(line.clone());
+                }
+                RuleKind::Inst { inst, .. } => {
+                    if let LirInst::Ld16Mem {
+                        dst: Reg16::HL,
+                        addr,
+                    } = inst
+                        && is_aun_ram_sym(addr)
+                    {
+                        if hl_holds.as_ref() == Some(addr) {
+                            continue;
+                        }
+                        hl_holds = Some(addr.clone());
+                        out.push(line.clone());
+                        continue;
+                    }
+                    if let LirInst::St16Mem {
+                        addr,
+                        src: Reg16::HL,
+                    } = inst
+                        && is_aun_ram_sym(addr)
+                    {
+                        hl_holds = Some(addr.clone());
+                        out.push(line.clone());
+                        continue;
+                    }
+                    let eff = inst.effects();
+                    if eff.unknown
+                        || eff.flow != ControlFlow::Next
+                        || eff.writes.intersects(hl_mask)
+                    {
+                        hl_holds = None;
+                    } else if let Some(ref sym) = hl_holds {
+                        let writes_mem = eff.memory.iter().flatten().any(|m| {
+                            matches!(
+                                m.kind,
+                                crate::lir::MemoryKind::Write | crate::lir::MemoryKind::ReadWrite
+                            )
+                        });
+                        if writes_mem
+                            && (sym_overlaps_range(line, sym, 2)
+                                || eff.memory.iter().flatten().any(|m| {
+                                    matches!(
+                                        m.kind,
+                                        crate::lir::MemoryKind::Write
+                                            | crate::lir::MemoryKind::ReadWrite
+                                    ) && !matches!(m.address, crate::lir::MemoryAddress::Fixed(_))
+                                }) && matches!(
+                                    inst,
+                                    LirInst::StHlInd8 { .. } | LirInst::StInd16A(_)
+                                ))
+                        {
+                            hl_holds = None;
+                        }
+                    }
+                    out.push(line.clone());
+                }
+            }
+        }
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_lines(src: &str) -> Vec<LirLine> {
+        src.lines().map(LirLine::from).collect()
+    }
+
+    fn format_lines(lines: &[LirLine]) -> String {
+        lines.iter().map(|l| &**l).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn issue950_eliminates_dead_a_e_swap_ram_roundtrip() {
+        let asm = "\
+save_draw_2x5:
+    ld (__aun_ram + 10), a
+    ld a, c
+    ld (__aun_ram + 12), a
+    ld a, e
+    ld (__aun_ram + 11), a
+    ld a, (__aun_ram + 10)
+    ld e, a
+    ld a, (__aun_ram + 11)
+    call gvram_off_lut ; @uses=a,e
+    ret ; @live=h,l
+";
+        let lines = parse_lines(asm);
+        let out = eliminate_ram_roundtrips(&lines, &HashSet::new());
+        let got = format_lines(&out);
+        assert!(
+            !got.contains("__aun_ram + 10") && !got.contains("__aun_ram + 11"),
+            "issue #950 Case 1: dead swap RAM slots must be eliminated:\n{got}"
+        );
+        assert!(
+            got.contains("ld d, a\n    ld a, c\n    ld (__aun_ram + 12), a\n    ld a, e\n    ld e, d\n    call gvram_off_lut"),
+            "issue #950 Case 1: expected register swap via D:\n{got}"
+        );
+    }
+
+    #[test]
+    fn issue950_collapses_push_ex_store_de_and_forwards_across_diamond() {
+        let asm = "\
+oct_dist_bb6:
+    push de
+    ex de, hl
+    ld (__aun_ram + 146), hl
+    ld h, b
+    ld l, c
+    pop de
+    or a
+    sbc hl, de
+    jr c, oct_dist_bb7
+    ld h, b
+    ld l, c
+    ld (__aun_ram + 148), hl
+    ld bc, (__aun_ram + 146)
+    jr oct_dist_bb9
+oct_dist_bb7:
+    ld hl, (__aun_ram + 146)
+    ld (__aun_ram + 148), hl
+oct_dist_bb9:
+    ld l, c
+    ld h, b
+    srl h
+    rr l
+    ex de, hl
+    ld hl, (__aun_ram + 148)
+    add hl, de
+    ret ; @live=h,l
+";
+        let lines = parse_lines(asm);
+        let out = eliminate_ram_roundtrips(&lines, &HashSet::new());
+        let got = format_lines(&out);
+        assert!(
+            !got.contains("push de") && !got.contains("pop de") && !got.contains("__aun_ram + 146"),
+            "issue #950 Case 2: push/ex/store/pop and __aun_ram + 146 roundtrips must be eliminated:\n{got}"
+        );
+        assert!(
+            got.contains("ld b, d\n    ld c, e")
+                && got.contains("oct_dist_bb7:\n    ld (__aun_ram + 148), de"),
+            "issue #950 Case 2: expected DE forwarded into BC and (__aun_ram + 148):\n{got}"
+        );
+    }
+
+    #[test]
+    fn issue950_eliminates_immediate_hl_spill_reload_pairs_in_shuriken() {
+        let asm = "\
+step_shuriken:
+    ld hl, (__aun_ram + 2)
+    ld e, (ix + 5)
+    ld d, (ix + 6)
+    add hl, de
+    ld (__aun_ram + 6), hl
+    ld hl, (__aun_ram + 4)
+    ld e, (ix + 7)
+    ld d, (ix + 8)
+    add hl, de
+    ld (__aun_ram + 8), hl
+    ld hl, (__aun_ram + 6)
+    ld (ix + 1), l
+    ld (ix + 2), h
+    ld hl, (__aun_ram + 8)
+    ld (ix + 3), l
+    ld (ix + 4), h
+    ld hl, (__aun_ram + 6)
+    bit 7, h
+    ret ; @live=
+";
+        let lines = parse_lines(asm);
+        let out = eliminate_ram_roundtrips(&lines, &HashSet::new());
+        let got = format_lines(&out);
+        assert!(
+            !got.contains("__aun_ram + 8"),
+            "issue #950 Case 3: dead ny spill and reload (__aun_ram + 8) must be eliminated:\n{got}"
+        );
+        assert_eq!(
+            got.matches("ld hl, (__aun_ram + 6)").count(),
+            1,
+            "issue #950 Case 3: redundant 2nd reload of nx before bit 7, h must be eliminated:\n{got}"
+        );
+        assert!(
+            got.contains("ld (ix + 3), l\n    ld (ix + 4), h\n    ld hl, (__aun_ram + 6)\n    ld (ix + 1), l\n    ld (ix + 2), h\n    bit 7, h"),
+            "issue #950 Case 3: expected reordered stores with zero extra reloads:\n{got}"
+        );
+    }
+}
