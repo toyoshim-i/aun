@@ -677,6 +677,142 @@ fn has_inline_asm(f: &IrFunction) -> bool {
     })
 }
 
+fn banks_satisfy(active_banks: &[String], required_banks: &[String]) -> bool {
+    for req_entry in required_banks {
+        let req_alts: Vec<&str> = req_entry
+            .split('|')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if req_alts.is_empty() {
+            continue;
+        }
+        let satisfied = active_banks.iter().any(|c_entry| {
+            let c_alts: Vec<&str> = c_entry
+                .split('|')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            !c_alts.is_empty() && c_alts.iter().all(|ca| req_alts.contains(ca))
+        });
+        if !satisfied {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns `true` if the call site `(caller_bb_id, call_idx)` in `caller` already satisfies
+/// `callee.requires_di` and `callee.requires_banks`, either via `caller`'s function-level
+/// `#[requires(...)]` attributes or via enclosing `BankEnter`/`CriticalEnter` scopes (#948).
+fn caller_satisfies_callee_bank_di(
+    caller: &IrFunction,
+    caller_bb_id: BlockId,
+    call_idx: usize,
+    callee: &IrFunction,
+) -> bool {
+    if !callee.requires_di && callee.requires_banks.is_empty() {
+        return true;
+    }
+    if (!callee.requires_di || caller.requires_di)
+        && banks_satisfy(&caller.requires_banks, &callee.requires_banks)
+    {
+        return true;
+    }
+    let has_scope_inst = caller.blocks.iter().any(|bb| {
+        bb.insts
+            .iter()
+            .any(|inst| matches!(inst, IrInst::BankEnter { .. } | IrInst::CriticalEnter))
+    });
+    if !has_scope_inst || caller.blocks.is_empty() {
+        return false;
+    }
+
+    use std::collections::BTreeSet;
+    let base_banks: BTreeSet<String> = caller.requires_banks.iter().cloned().collect();
+    let base_di = caller.requires_di;
+    let apply_inst = |inst: &IrInst, di: &mut bool, banks: &mut BTreeSet<String>| match inst {
+        IrInst::CriticalEnter => *di = true,
+        IrInst::CriticalExit => *di = base_di,
+        IrInst::BankEnter {
+            banks: enter_banks,
+            needs_di,
+            ..
+        } => {
+            if *needs_di {
+                *di = true;
+            }
+            for b in enter_banks {
+                banks.insert(b.clone());
+            }
+        }
+        IrInst::BankExit { restore_ei, .. } => {
+            *banks = base_banks.clone();
+            if *restore_ei {
+                *di = base_di;
+            }
+        }
+        _ => {}
+    };
+
+    let cfg = Cfg::build(caller);
+    let mut in_state: HashMap<BlockId, (bool, BTreeSet<String>)> = HashMap::new();
+    let mut out_state: HashMap<BlockId, (bool, BTreeSet<String>)> = HashMap::new();
+    let entry_id = caller.blocks[0].id;
+    in_state.insert(entry_id, (base_di, base_banks.clone()));
+    let mut worklist = VecDeque::new();
+    worklist.push_back(entry_id);
+    while let Some(bid) = worklist.pop_front() {
+        let Some((mut di, mut banks)) = in_state.get(&bid).cloned() else {
+            continue;
+        };
+        if let Some(bb) = caller.blocks.iter().find(|b| b.id == bid) {
+            for inst in &bb.insts {
+                apply_inst(inst, &mut di, &mut banks);
+            }
+        }
+        let next_out = (di, banks);
+        if out_state.get(&bid) == Some(&next_out) {
+            continue;
+        }
+        out_state.insert(bid, next_out.clone());
+        for &succ in cfg.succs(bid) {
+            let changed = match in_state.get_mut(&succ) {
+                None => {
+                    in_state.insert(succ, next_out.clone());
+                    true
+                }
+                Some((s_di, s_banks)) => {
+                    let new_di = *s_di && next_out.0;
+                    let new_banks: BTreeSet<String> =
+                        s_banks.intersection(&next_out.1).cloned().collect();
+                    if new_di != *s_di || new_banks != *s_banks {
+                        *s_di = new_di;
+                        *s_banks = new_banks;
+                        true
+                    } else {
+                        false
+                    }
+                }
+            };
+            if changed {
+                worklist.push_back(succ);
+            }
+        }
+    }
+
+    let Some((mut di, mut banks)) = in_state.get(&caller_bb_id).cloned() else {
+        return false;
+    };
+    if let Some(bb) = caller.blocks.iter().find(|b| b.id == caller_bb_id) {
+        for inst in bb.insts.iter().take(call_idx) {
+            apply_inst(inst, &mut di, &mut banks);
+        }
+    }
+    let active_vec: Vec<String> = banks.into_iter().collect();
+    (!callee.requires_di || di) && banks_satisfy(&active_vec, &callee.requires_banks)
+}
+
 fn is_callee_basically_inlineable(
     program: &IrProgram,
     callee: &IrFunction,
@@ -700,8 +836,6 @@ fn is_callee_basically_inlineable(
         || isr_roots.contains(&callee.id)
         || callee.isr_using.is_some()
         || (callee.is_reentrant && callee.inline_hint != InlineHint::Always)
-        || !callee.requires_banks.is_empty()
-        || callee.requires_di
         || addr_taken.contains(&callee.id)
         || machine_fns.contains(&callee.id)
         || callee.locals.len() < callee.param_count
@@ -725,7 +859,7 @@ fn callee_has_inlineable_call(
     cost_model: &dyn TargetCostModel,
 ) -> bool {
     callee.blocks.iter().any(|bb| {
-        bb.insts.iter().any(|inst| {
+        bb.insts.iter().enumerate().any(|(ii, inst)| {
             if let IrInst::Call { func, args, .. } = inst
                 && let Some(sub) = snapshots.get(*func as usize)
                 && sub.id != callee.id
@@ -739,6 +873,7 @@ fn callee_has_inlineable_call(
                     policy,
                     cost_model,
                 )
+                && caller_satisfies_callee_bank_di(callee, bb.id, ii, sub)
                 && !can_reach(sub.id as usize, callee.id as usize, callees)
             {
                 let sub_cost = fn_inst_cost_with(sub, cost_model);
@@ -859,6 +994,7 @@ fn should_inline_site(
     caller_cost: usize,
     caller_placement: FnPlacement,
     caller_bb_id: BlockId,
+    caller_inst_idx: usize,
     callee: &IrFunction,
     callee_placement: FnPlacement,
     placements: &[FnPlacement],
@@ -895,12 +1031,12 @@ fn should_inline_site(
             policy,
             cost_model,
         )
+        || !caller_satisfies_callee_bank_di(caller, caller_bb_id, caller_inst_idx, callee)
         || can_reach(callee.id as usize, caller.id as usize, callees)
         || is_in_call_cycle(callee.id as usize, callees)
     {
         return false;
     }
-    let _ = caller_bb_id;
 
     if !is_ancestor_placement(program, callee_placement, caller_placement) {
         return false;
@@ -1559,6 +1695,7 @@ pub fn inline_functions_with_cost_model(
                         caller_cost,
                         placements[caller_idx],
                         bb.id,
+                        ii,
                         callee,
                         placements[callee_idx],
                         &placements,

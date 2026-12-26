@@ -234,6 +234,7 @@ pub(super) fn run_cluster_local_inlining(
                             caller_cost,
                             placements[caller_idx],
                             bb.id,
+                            ii,
                             callee,
                             placements[callee_idx],
                             &placements,

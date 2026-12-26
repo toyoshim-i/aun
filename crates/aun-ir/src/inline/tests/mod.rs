@@ -2269,3 +2269,133 @@ fn issue692_overlay_small_leaf_inlining_governed_by_cost_model() {
         "Z80 Speed overlay must keep Resident pub hot asm! leaf out-of-line"
     );
 }
+
+#[test]
+fn issue948_inlines_requires_bank_di_callee_when_caller_satisfies_requirements() {
+    let u8t = IrType::Int(IntType::U8);
+    // 0: #[inline] #[requires(bank(VramB | VramR | VramG), di)] fn sp_getb() -> u8
+    let mut sp_getb = make_test_fn(
+        0,
+        "sp_getb",
+        false,
+        0,
+        vec![],
+        u8t.clone(),
+        vec![BasicBlock {
+            id: 0,
+            insts: vec![IrInst::ConstInt {
+                dst: 0,
+                val: 42,
+                ty: u8t.clone(),
+            }],
+            term: Terminator::Return(Some(0)),
+        }],
+        1,
+    );
+    sp_getb.inline_hint = InlineHint::Always;
+    sp_getb.requires_banks = vec!["VramB | VramR | VramG".into()];
+    sp_getb.requires_di = true;
+
+    // 1: pub #[hot] #[requires(bank(VramB | VramR | VramG), di)] fn sp_apply_plane() -> u8
+    let mut sp_apply_plane = make_test_fn(
+        1,
+        "sp_apply_plane",
+        true,
+        0,
+        vec![],
+        u8t.clone(),
+        vec![BasicBlock {
+            id: 0,
+            insts: vec![IrInst::Call {
+                dst: Some(0),
+                func: 0,
+                args: vec![],
+            }],
+            term: Terminator::Return(Some(0)),
+        }],
+        1,
+    );
+    sp_apply_plane.is_hot = true;
+    sp_apply_plane.requires_banks = vec!["VramB | VramR | VramG".into()];
+    sp_apply_plane.requires_di = true;
+
+    // 2: pub fn scoped_caller() -> u8 { with bank(VramB) [di] { sp_getb() } }
+    let scoped_caller = make_test_fn(
+        2,
+        "scoped_caller",
+        true,
+        0,
+        vec![],
+        u8t.clone(),
+        vec![BasicBlock {
+            id: 0,
+            insts: vec![
+                IrInst::BankEnter {
+                    group: "vram".into(),
+                    banks: vec!["VramB".into()],
+                    needs_di: true,
+                },
+                IrInst::Call {
+                    dst: Some(0),
+                    func: 0,
+                    args: vec![],
+                },
+                IrInst::BankExit {
+                    group: "vram".into(),
+                    restore_banks: vec!["Main".into()],
+                    restore_ei: true,
+                },
+            ],
+            term: Terminator::Return(Some(0)),
+        }],
+        1,
+    );
+
+    // 3: pub fn incompatible_caller() -> u8 (no bank/di -> must NOT inline sp_getb)
+    let incompatible_caller = make_test_fn(
+        3,
+        "incompatible_caller",
+        true,
+        0,
+        vec![],
+        u8t.clone(),
+        vec![BasicBlock {
+            id: 0,
+            insts: vec![IrInst::Call {
+                dst: Some(0),
+                func: 0,
+                args: vec![],
+            }],
+            term: Terminator::Return(Some(0)),
+        }],
+        1,
+    );
+
+    let mut prog = IrProgram {
+        opt_goal: OptGoal::Speed,
+        functions: vec![sp_getb, sp_apply_plane, scoped_caller, incompatible_caller],
+        ..Default::default()
+    };
+    let changed = inline_functions(&mut prog, &OptConfig::z80());
+    assert!(changed, "compatible bank/di call sites should be inlined");
+    let has_call = |fid: usize| {
+        prog.functions[fid]
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|i| matches!(i, IrInst::Call { func: 0, .. }))
+    };
+    assert!(
+        !has_call(1),
+        "sp_apply_plane with matching #[requires(bank(...), di)] must inline sp_getb"
+    );
+    assert!(
+        !has_call(2),
+        "scoped_caller inside BankEnter(VramB, needs_di) must inline sp_getb"
+    );
+    assert!(
+        has_call(3),
+        "incompatible_caller without bank/di must NOT inline sp_getb"
+    );
+    verify::verify_program(&prog).expect("MIR must verify after #948 inlining");
+}
