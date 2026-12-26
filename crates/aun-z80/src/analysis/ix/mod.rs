@@ -684,6 +684,22 @@ pub(super) fn detect_ix_local(
             }
         }
         if !bad && score >= 4 && deref_or_field_count >= 1 {
+            // #942: Skip IX promotion for a non-loop single-BB write-only contiguous 1-byte
+            // struct initialization (`v.x0 = x0; v.y0 = y0; ...`): walking `HL` with `ld (hl), r;
+            // inc hl` avoids `push ix; push hl; pop ix; pop ix` (54T) and 19T `(ix + d)` stores.
+            if !used_in_loop && deref_or_field_count >= 2 && {
+                let disp_map: HashMap<ValueId, i32> =
+                    ix_vals.iter().map(|(&k, &(d, _, _))| (k, d)).collect();
+                is_single_bb_write_only_seq_byte_stores(
+                    program,
+                    func,
+                    &disp_map,
+                    |inst| matches!(inst, IrInst::StoreLocal { slot, .. } if *slot == cslot),
+                    |slot| slot == cslot,
+                )
+            } {
+                continue;
+            }
             let feeds_ix_callee = detect_ix_loop_lockstep(program, func, cslot).is_some_and(|ls| {
                 wanted_ix_keys.contains(&(ls.global, ls.base_offset, ls.elem_size))
                     && ls.loop_bbs.iter().any(|&bid| {
@@ -1201,6 +1217,85 @@ pub(super) struct IxStaticEvalCtx<'a> {
     pub slot_addr_vals: &'a HashMap<SlotId, Vec<ValueId>>,
 }
 
+/// #942: Returns `true` when all definitions and uses of `ix_vals` occur in a single basic block
+/// and consist solely of contiguous, monotonically non-decreasing (step `<= 2`) non-volatile
+/// 1-byte `StorePtr`s with no `HL`-clobbering instructions in between.
+fn is_single_bb_write_only_seq_byte_stores(
+    program: &IrProgram,
+    func: &IrFunction,
+    ix_vals: &HashMap<ValueId, i32>,
+    is_root_inst: impl Fn(&IrInst) -> bool,
+    is_alias_slot: impl Fn(SlotId) -> bool,
+) -> bool {
+    let mut single_bb: Option<usize> = None;
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        let touches = bb
+            .insts
+            .iter()
+            .any(|inst| is_root_inst(inst) || ix_vals.keys().any(|&v| inst.uses_val(v)));
+        if touches {
+            if single_bb.is_some() {
+                return false;
+            }
+            single_bb = Some(bi);
+        }
+    }
+    let Some(bi) = single_bb else {
+        return false;
+    };
+    let bb = &func.blocks[bi];
+    let first_root_idx = bb.insts.iter().position(&is_root_inst);
+    let last_use_idx = bb
+        .insts
+        .iter()
+        .rposition(|inst| ix_vals.keys().any(|&v| inst.uses_val(v)));
+    let (Some(first_i), Some(last_i)) = (first_root_idx, last_use_idx) else {
+        return false;
+    };
+    if first_i >= last_i {
+        return false;
+    }
+    let mut cur_off = 0i32;
+    let mut seq_stores = 0usize;
+    for inst in &bb.insts[(first_i + 1)..=last_i] {
+        match inst {
+            IrInst::StorePtr {
+                addr,
+                ty,
+                volatile: false,
+                ..
+            } if ix_vals.contains_key(addr) => {
+                let disp = ix_vals[addr];
+                if program.type_size(ty) != 1 || disp < cur_off || disp - cur_off > 2 {
+                    return false;
+                }
+                cur_off = disp;
+                seq_stores += 1;
+            }
+            IrInst::FieldAddr { base, .. } if ix_vals.contains_key(base) => {}
+            IrInst::Cast {
+                dst,
+                val,
+                from_ty,
+                to_ty,
+            } if (ix_vals.contains_key(val) && ix_vals.contains_key(dst))
+                || (program.type_size(from_ty) == 1 && program.type_size(to_ty) == 1) => {}
+            IrInst::ConstInt { .. } | IrInst::ConstBool { .. } => {}
+            IrInst::AddrLocal { slot, .. } if is_alias_slot(*slot) => {}
+            IrInst::LoadPtr {
+                dst,
+                volatile: false,
+                ..
+            } if ix_vals.contains_key(dst) => {}
+            IrInst::StoreLocal { slot, .. } if is_alias_slot(*slot) => {}
+            IrInst::LoadLocal { dst, ty, .. }
+                if ix_vals.contains_key(dst) || program.type_size(ty) == 1 => {}
+            _ => return false,
+        }
+    }
+    seq_stores >= 2
+}
+
 pub(super) fn eval_ix_static_cand(
     ctx: &IxStaticEvalCtx<'_>,
     cand: &IxStaticCand,
@@ -1418,6 +1513,24 @@ pub(super) fn eval_ix_static_cand(
         {
             return None;
         }
+    }
+
+    // #942: When a non-loop static element is only written sequentially in a single basic block
+    // via contiguous 1-byte `StorePtr`s (e.g. pushing a 5-byte queue entry `v.x0 = x0; ...`),
+    // walking `HL` (`ld (hl), r; inc hl`) avoids `push ix; push hl; pop ix; pop ix` (54T) and
+    // 19T `ld (ix + d), r` stores (~90T saved). Skip IX promotion in that case.
+    if cand.hoist_param.is_none()
+        && in_loop_access_count == 0
+        && access_count >= 2
+        && is_single_bb_write_only_seq_byte_stores(
+            program,
+            func,
+            &ix_vals,
+            |inst| inst.dst().is_some_and(|d| cand.roots.contains(&d)),
+            |slot| candidate_alias_slots.contains_key(&slot),
+        )
+    {
+        return None;
     }
 
     let rank = (access_score, cand.hoist_param.is_some(), access_count);

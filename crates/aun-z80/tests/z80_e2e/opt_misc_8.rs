@@ -1033,3 +1033,80 @@ pub fn main() -> u8 {
         );
     }
 }
+
+#[test]
+fn issue942_write_only_contiguous_struct_stores_walk_hl_without_ix() {
+    let src = r#"
+struct VfxLine {
+    x0: u8,
+    y0: u8,
+    x1: u8,
+    y1: u8,
+    color: u8,
+}
+
+static mut S_VFX_CNT: u8 = 0u8;
+static mut S_VFX_BUF: [VfxLine; 16] = [
+    VfxLine { x0: 0u8, y0: 0u8, x1: 0u8, y1: 0u8, color: 0u8 }; 16
+];
+
+#[inline(never)]
+fn push_xor_line(x0: u8, y0: u8, x1: u8, y1: u8, color: u8) {
+    let cnt: u8 = S_VFX_CNT;
+    if cnt < 16u8 {
+        S_VFX_CNT = cnt +% 1u8;
+        let v: &mut VfxLine = &mut S_VFX_BUF[cnt as u16];
+        v.x0 = x0;
+        v.y0 = y0;
+        v.x1 = x1;
+        v.y1 = y1;
+        v.color = color;
+    }
+}
+
+pub fn main() -> u8 {
+    push_xor_line(11u8, 22u8, 33u8, 44u8, 55u8);
+    push_xor_line(1u8, 2u8, 3u8, 4u8, 5u8);
+    let a: &VfxLine = &S_VFX_BUF[0u16];
+    let b: &VfxLine = &S_VFX_BUF[1u16];
+    a.x0 +% a.y0 +% a.x1 +% a.y1 +% a.color +% b.x0 +% b.color
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #942");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x8000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #942");
+
+    let push_asm = out
+        .asm_listing
+        .split("\npush_xor_line:\n")
+        .nth(1)
+        .unwrap()
+        .split("\n\n")
+        .next()
+        .unwrap();
+    assert!(
+        !push_asm.contains("push ix") && !push_asm.contains("ld (ix"),
+        "issue #942: write-only contiguous struct push must not allocate an IX frame:\n{push_asm}"
+    );
+    assert!(
+        push_asm.contains("ld (hl),") && push_asm.contains("inc hl"),
+        "issue #942: expected sequential HL walk (ld (hl), r; inc hl):\n{push_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 100_000);
+    // 11+22+33+44+55 + 1+5 = 171
+    assert_eq!(cpu.a, 171u8);
+}
