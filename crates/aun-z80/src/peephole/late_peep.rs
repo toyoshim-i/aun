@@ -1629,7 +1629,15 @@ pub(super) fn try_fold_cmp_swap_or_page_add(
 /// Runs [`try_fold_cmp_swap_or_page_add`] as a standalone post-inter pass so patterns exposed
 /// after `optimize_chunk_inter` (e.g. `+0xC000` adds in strided-LDI / 2D-LDIR paths, #871) are
 /// also folded.
+#[cfg(test)]
 pub(super) fn run_late_peep_folds(lines: &[LirLine]) -> LineBuffer {
+    run_late_peep_folds_with_priv(lines, &HashMap::new())
+}
+
+pub(super) fn run_late_peep_folds_with_priv(
+    lines: &[LirLine],
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+) -> LineBuffer {
     use super::index_copy::collect_fn_spans;
     use super::{RuleKind, rule_view};
     use crate::lir::LirRegion;
@@ -1675,19 +1683,23 @@ pub(super) fn run_late_peep_folds(lines: &[LirLine]) -> LineBuffer {
     }
     let out = super::loop_djnz::fold_port_plus_one_reload_to_inc_c(&out);
     let out = fold_unrolled_strided_hl_chain(&out);
-    fold_hl_spill_to_ex_de_hl(&out)
+    fold_hl_spill_to_ex_de_hl(&out, fn_private_ranges)
 }
 
 /// #945: Eliminate an intra-BB single-use `ld (m), hl; ...; ld de, (m)` scratch roundtrip
 /// when `DE` is untouched across the gap, `HL` is dead immediately after `ld (m), hl`, and
-/// `m` is a private `__aun_ram` slot referenced nowhere else in the function. Replaces
-/// `ld (m), hl` with `ex de, hl` and deletes `ld de, (m)` (-32 T, -6 B).
-fn fold_hl_spill_to_ex_de_hl(lines: &[LirLine]) -> LineBuffer {
+/// `m` is a private `__aun_ram` slot dead after the reload. Replaces `ld (m), hl` with
+/// `ex de, hl` and deletes `ld de, (m)` (-32 T, -6 B).
+fn fold_hl_spill_to_ex_de_hl(
+    lines: &[LirLine],
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+) -> LineBuffer {
     use super::index_copy::{collect_fn_spans, is_dead_at};
     use super::{RuleKind, rule_view};
     use crate::lir::{FlagSet, LirRegion, RegSet, SymExpr};
     use std::collections::HashSet;
 
+    let uchiguri_base = super::detect_uchiguri_base(lines).unwrap_or(0);
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let fn_spans = collect_fn_spans(lines, &kinds);
     let mut out = LineBuffer::with_capacity(lines.len());
@@ -1728,6 +1740,14 @@ fn fold_hl_spill_to_ex_de_hl(lines: &[LirLine]) -> LineBuffer {
     };
 
     for (fn_s, fn_e) in fn_spans {
+        let fn_name = match &kinds[fn_s] {
+            RuleKind::Label(lbl) => lbl.as_str(),
+            _ => "",
+        };
+        let priv_ranges = fn_private_ranges
+            .get(fn_name)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let mut label_pos: HashMap<&str, usize> = HashMap::new();
         for (idx, kind) in kinds.iter().enumerate().take(fn_e).skip(fn_s) {
             if let RuleKind::Label(lbl) = kind {
@@ -1813,19 +1833,44 @@ fn fold_hl_spill_to_ex_de_hl(lines: &[LirLine]) -> LineBuffer {
             let used_elsewhere =
                 (fn_s..fn_e).any(|k| k != i && k != reload_idx && sym_overlaps(&lines[k], m_sym));
             if used_elsewhere {
-                // Verify `m_sym` is dead from `reload_idx + 1` (never read before a full 16-bit
-                // overwrite or function return) and not read by an unrelated loop back-edge.
+                let is_priv = sym_base_off(m_sym)
+                    .and_then(|(b, o)| {
+                        if b == "__aun_ram" {
+                            uchiguri_base.checked_add_signed(o as i16)
+                        } else {
+                            None
+                        }
+                    })
+                    .is_some_and(|abs| {
+                        priv_ranges
+                            .iter()
+                            .any(|&(lo, hi)| abs >= lo && abs.saturating_add(1) < hi)
+                    });
+                // Verify `m_sym` is dead from `reload_idx + 1` (never read on any reachable path
+                // before a full 16-bit overwrite at some other instruction or function return).
+                // Note: `i` and `reload_idx` themselves are being removed, so step past them
+                // rather than treating `i` as a kill.
                 let mut visited: HashSet<usize> = HashSet::new();
                 let mut work: Vec<usize> = vec![reload_idx + 1];
                 let mut dead_after = true;
                 while let Some(mut cur) = work.pop() {
                     while cur < fn_e {
+                        if matches!(lines[cur].item, LirItem::Blank | LirItem::Comment(_))
+                            && !matches!(lines[cur].annotations.region, Some(LirRegion::AsmBegin))
+                        {
+                            cur += 1;
+                            continue;
+                        }
                         if !visited.insert(cur) {
                             break;
                         }
-                        if visited.len() > 256 {
+                        if visited.len() > 1024 {
                             dead_after = false;
                             break;
+                        }
+                        if cur == i || cur == reload_idx {
+                            cur += 1;
+                            continue;
                         }
                         if matches!(lines[cur].annotations.region, Some(LirRegion::AsmBegin)) {
                             let mut scan = cur + 1;
@@ -1881,6 +1926,11 @@ fn fold_hl_spill_to_ex_de_hl(lines: &[LirLine]) -> LineBuffer {
                                 }
                                 dead_after = false;
                                 break;
+                            }
+                            LirItem::Inst(LirInst::Call { .. }) if is_priv => {
+                                // Private uchiguri frame slots cannot be accessed by callees.
+                                cur += 1;
+                                continue;
                             }
                             LirItem::Inst(LirInst::Call { .. } | LirInst::JpInd(_)) => {
                                 dead_after = false;

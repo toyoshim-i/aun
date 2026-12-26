@@ -864,7 +864,7 @@ fn optimize_chunk_inter(
     lines = loop_bresenham::keep_multiblock_djnz_cursor_in_hl(&lines, fn_private_ranges, true);
     lines = loop_cursor_cold::keep_djnz_scan_ptr_in_hl_with_cold_arm(&lines, fn_private_ranges);
     let (lines, _) = index_copy::fold_bc_to_de_hl_arith(&lines);
-    let lines = late_peep::run_late_peep_folds(&lines);
+    let lines = late_peep::run_late_peep_folds_with_priv(&lines, fn_private_ranges);
     let lines = hoist_loop_invariant_ix_iy_stride_de(&lines, fn_private_ranges);
     let lines = loop_djnz_hoist::hoist_multibb_djnz_invariants_and_ix_cursor(
         &lines,
