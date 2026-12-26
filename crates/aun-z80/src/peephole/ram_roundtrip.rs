@@ -37,7 +37,14 @@ fn sym_overlaps_range(line: &LirLine, sym: &SymExpr, width: i32) -> bool {
     let (addr, iw) = match inst {
         LirInst::Ld16Mem { addr, .. } | LirInst::St16Mem { addr, .. } => (addr, 2i32),
         LirInst::LdMem8 { addr, .. } | LirInst::StMem8 { addr, .. } => (addr, 1i32),
-        LirInst::Ld16Imm { val, .. } => (val, 2i32),
+        LirInst::Ld16Imm { val, .. } => {
+            if let Some((a_base, a_off)) = sym_base_off(val) {
+                // `ld ix/iy/hl, __aun_ram + k` can address any byte in `[k - 128, k + 128)` via
+                // indexed `(ix/iy + d)` displacements (e.g. `ld ix, __aun_ram + 6; add a, (ix - 1)`).
+                return a_base == s_base && a_off - 128 < s_off + width && s_off < a_off + 128;
+            }
+            return false;
+        }
         LirInst::Raw(s) => {
             return !matches!(
                 s.trim().to_ascii_lowercase().as_str(),
@@ -1570,6 +1577,29 @@ _gfx_blit_1x5_pair_alu_half:
         assert!(
             got_r2.contains("ld h, a\n    ld l, e\n    ld a, d\n    ld (__aun_ram + 1180), a\n    ld e, h\n    ld a, l\n    call gvram_off_lut"),
             "issue #950 reopen 2: expected _gfx_blit_1x5_pair_alu to use L for E:\n{got_r2}"
+        );
+
+        // Regression guard: `ld ix, __aun_ram + 6` + `add a, (ix - 1)` reads `__aun_ram + 5`,
+        // so `ld (__aun_ram + 5), a; ...; ld a, (__aun_ram + 5)` must NOT be eliminated.
+        let asm_ix_neg = "\
+bresenham_ix_neg:
+    ld a, c
+    ld (__aun_ram + 5), a
+    ld a, b
+    ld (__aun_ram + 6), a
+    ld a, (__aun_ram + 5)
+    push ix
+    ld ix, __aun_ram + 6
+    add a, (ix - 1)
+    pop ix
+    ret ; @live=a
+";
+        let lines_ix = parse_lines(asm_ix_neg);
+        let out_ix = eliminate_ram_roundtrips(&lines_ix, &HashSet::new());
+        let got_ix = format_lines(&out_ix);
+        assert!(
+            got_ix.contains("ld (__aun_ram + 5), a"),
+            "issue #950 soundness: must preserve __aun_ram + 5 when ld ix, __aun_ram + 6 is in function:\n{got_ix}"
         );
     }
 

@@ -1724,7 +1724,12 @@ fn fold_hl_spill_to_ex_de_hl(
         let (addr, width) = match inst {
             LirInst::Ld16Mem { addr, .. } | LirInst::St16Mem { addr, .. } => (addr, 2i32),
             LirInst::LdMem8 { addr, .. } | LirInst::StMem8 { addr, .. } => (addr, 1i32),
-            LirInst::Ld16Imm { val, .. } => (val, 2i32),
+            LirInst::Ld16Imm { val, .. } => {
+                if let Some((a_base, a_off)) = sym_base_off(val) {
+                    return a_base == s_base && a_off - 128 < s_off + 2 && s_off < a_off + 128;
+                }
+                return false;
+            }
             LirInst::Raw(s) => {
                 return !matches!(
                     s.trim().to_ascii_lowercase().as_str(),
