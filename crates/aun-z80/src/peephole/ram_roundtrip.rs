@@ -70,14 +70,179 @@ fn next_code_in_bb(kinds: &[RuleKind], mut idx: usize, end: usize) -> Option<usi
     None
 }
 
+fn sym_is_in_priv_ranges(sym: &SymExpr, uchiguri_base: u16, priv_ranges: &[(u16, u16)]) -> bool {
+    let Some((base, off)) = sym_base_off(sym) else {
+        return false;
+    };
+    if base != "__aun_ram" {
+        return false;
+    }
+    uchiguri_base
+        .checked_add_signed(off as i16)
+        .is_some_and(|abs| priv_ranges.iter().any(|&(lo, hi)| abs >= lo && abs < hi))
+}
+
+/// Returns `true` if the 1-byte `__aun_ram` slot `sym` is not address-taken outside `skip_range`
+/// and is dead immediately from `from_idx` (overwritten by a byte/word store covering `sym` or
+/// reaching a function return / `__aun_bank_exit_*` on every reachable path without any read).
+#[allow(clippy::too_many_arguments)]
+fn is_ram_byte_dead_after(
+    lines: &[LirLine],
+    label_pos: &HashMap<&str, usize>,
+    fn_s: usize,
+    fn_e: usize,
+    from_idx: usize,
+    sym: &SymExpr,
+    skip_range: (usize, usize),
+    is_priv: bool,
+) -> bool {
+    let Some((s_base, s_off)) = sym_base_off(sym) else {
+        return false;
+    };
+    let (sk_lo, sk_hi) = skip_range;
+    // Reject if `sym` is address-taken by any `Ld16Imm` or non-block-xfer `Raw` outside `skip_range`.
+    let addr_taken_or_raw = (fn_s..fn_e).any(|k| {
+        if k >= sk_lo && k <= sk_hi {
+            return false;
+        }
+        matches!(
+            &lines[k].item,
+            LirItem::Inst(LirInst::Ld16Imm { .. } | LirInst::Raw(_))
+        ) && sym_overlaps_range(&lines[k], sym, 1)
+    });
+    if addr_taken_or_raw {
+        return false;
+    }
+    // Fast path: if `sym` is never referenced anywhere outside `skip_range`, it is trivially dead.
+    let used_outside = (fn_s..fn_e).any(|k| {
+        if k >= sk_lo && k <= sk_hi {
+            return false;
+        }
+        sym_overlaps_range(&lines[k], sym, 1)
+    });
+    if !used_outside {
+        return true;
+    }
+
+    let mut visited: HashSet<usize> = HashSet::new();
+    let mut work: Vec<usize> = vec![from_idx];
+    while let Some(mut cur) = work.pop() {
+        while cur < fn_e {
+            if matches!(lines[cur].item, LirItem::Blank | LirItem::Comment(_))
+                && !matches!(lines[cur].annotations.region, Some(LirRegion::AsmBegin))
+            {
+                cur += 1;
+                continue;
+            }
+            if !visited.insert(cur) {
+                break;
+            }
+            if visited.len() > 1024 {
+                return false;
+            }
+            if cur >= sk_lo && cur <= sk_hi {
+                cur += 1;
+                continue;
+            }
+            if matches!(lines[cur].annotations.region, Some(LirRegion::AsmBegin)) {
+                let mut scan = cur + 1;
+                let mut ae = None;
+                while scan < fn_e {
+                    if matches!(lines[scan].annotations.region, Some(LirRegion::AsmEnd)) {
+                        ae = Some(scan);
+                        break;
+                    }
+                    if sym_overlaps_range(&lines[scan], sym, 1) {
+                        ae = None;
+                        break;
+                    }
+                    scan += 1;
+                }
+                if let Some(end_idx) = ae {
+                    cur = end_idx + 1;
+                    continue;
+                }
+                return false;
+            }
+            match &lines[cur].item {
+                LirItem::Inst(LirInst::StMem8 { addr, .. }) if addr == sym => break,
+                LirItem::Inst(LirInst::St16Mem { addr, .. })
+                    if sym_base_off(addr)
+                        .is_some_and(|(ab, ao)| ab == s_base && s_off >= ao && s_off < ao + 2) =>
+                {
+                    // Full 16-bit overwrite covering byte `sym` (e.g. uchiguri reusing
+                    // `(1176, 1177)` or `(1199, 1200)` as a 16-bit scratch slot).
+                    break;
+                }
+                LirItem::Inst(LirInst::Ret(None) | LirInst::Reti | LirInst::Retn) => break,
+                LirItem::Inst(LirInst::Jp { cond: None, target })
+                | LirItem::Inst(LirInst::Jr { cond: None, target }) => {
+                    if target.starts_with("__aun_bank_exit_") {
+                        break;
+                    }
+                    if let Some(&tp) = label_pos.get(target.as_str()) {
+                        work.push(tp);
+                        break;
+                    }
+                    return false;
+                }
+                LirItem::Inst(LirInst::Jp {
+                    cond: Some(_),
+                    target,
+                })
+                | LirItem::Inst(LirInst::Jr {
+                    cond: Some(_),
+                    target,
+                })
+                | LirItem::Inst(LirInst::Djnz(target)) => {
+                    if target.starts_with("__aun_bank_exit_") {
+                        cur += 1;
+                        continue;
+                    }
+                    if let Some(&tp) = label_pos.get(target.as_str()) {
+                        work.push(tp);
+                        cur += 1;
+                        continue;
+                    }
+                    return false;
+                }
+                LirItem::Inst(LirInst::Call { target, .. })
+                    if is_priv || target.starts_with("__aun_bank_") =>
+                {
+                    // Private uchiguri frame slots cannot be accessed by callees.
+                    cur += 1;
+                    continue;
+                }
+                LirItem::Inst(LirInst::Call { .. } | LirInst::JpInd(_)) => return false,
+                _ => {
+                    if sym_overlaps_range(&lines[cur], sym, 1) {
+                        return false;
+                    }
+                    cur += 1;
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Runs all #950 RAM roundtrip eliminations.
+#[cfg(test)]
 pub(super) fn eliminate_ram_roundtrips(
     lines: &[LirLine],
     no_bc_fns: &HashSet<String>,
 ) -> LineBuffer {
-    let lines = fold_dead_reg_swap_ram_roundtrips(lines, no_bc_fns);
-    let lines = fold_hl_walk_dead_reg_swap(&lines, no_bc_fns);
-    let lines = fold_single_dead_byte_ram_roundtrip(&lines, no_bc_fns);
+    eliminate_ram_roundtrips_with_priv(lines, &HashMap::new(), no_bc_fns)
+}
+
+pub(super) fn eliminate_ram_roundtrips_with_priv(
+    lines: &[LirLine],
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+    no_bc_fns: &HashSet<String>,
+) -> LineBuffer {
+    let lines = fold_dead_reg_swap_ram_roundtrips(lines, fn_private_ranges, no_bc_fns);
+    let lines = fold_hl_walk_dead_reg_swap(&lines, fn_private_ranges, no_bc_fns);
+    let lines = fold_single_dead_byte_ram_roundtrip(&lines, fn_private_ranges, no_bc_fns);
     let lines = fold_push_ex_store_de_and_forward(&lines);
     fold_immediate_hl_spill_reload_pairs(&lines)
 }
@@ -85,7 +250,12 @@ pub(super) fn eliminate_ram_roundtrips(
 /// #950 Case 1: Eliminate dead intra-BB `A <-> r` register swaps via two private `__aun_ram` slots:
 /// `ld (m1), a; [0..=4 insns not touching r/tmp/m1/m2]; ld a, r; ld (m2), a; ld a, (m1); ld r, a; ld a, (m2)`
 /// -> `ld tmp, a; [insns]; ld a, r; ld r, tmp` (saves 48 T and 11 B).
-fn fold_dead_reg_swap_ram_roundtrips(lines: &[LirLine], no_bc_fns: &HashSet<String>) -> LineBuffer {
+fn fold_dead_reg_swap_ram_roundtrips(
+    lines: &[LirLine],
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+    no_bc_fns: &HashSet<String>,
+) -> LineBuffer {
+    let uchiguri_base = super::detect_uchiguri_base(lines).unwrap_or(0);
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let fn_spans = collect_fn_spans(lines, &kinds);
     let mut out = LineBuffer::with_capacity(lines.len());
@@ -95,6 +265,10 @@ fn fold_dead_reg_swap_ram_roundtrips(lines: &[LirLine], no_bc_fns: &HashSet<Stri
             RuleKind::Label(lbl) => lbl.as_str(),
             _ => "",
         };
+        let priv_ranges = fn_private_ranges
+            .get(fn_name)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let forbid_bc = no_bc_fns.contains(fn_name);
         let mut label_pos: HashMap<&str, usize> = HashMap::new();
         for (idx, kind) in kinds.iter().enumerate().take(fn_e).skip(fn_s) {
@@ -276,12 +450,23 @@ fn fold_dead_reg_swap_ram_roundtrips(lines: &[LirLine], no_bc_fns: &HashSet<Stri
                 continue;
             };
             let gap_touched = gap1_touched | gap2_touched;
-            // Verify neither `m1` nor `m2` is referenced anywhere else in the function.
-            let m1_elsewhere =
-                (fn_s..fn_e).any(|k| k != i && k != r1 && sym_overlaps_range(&lines[k], m1, 1));
-            let m2_elsewhere =
-                (fn_s..fn_e).any(|k| k != s2 && k != r3 && sym_overlaps_range(&lines[k], &m2, 1));
-            if m1_elsewhere || m2_elsewhere {
+            // Verify both `m1` and `m2` are dead after `r3` (including when uchiguri later
+            // reuses the pair as a 16-bit scratch slot overwritten before any read).
+            let m1_priv = sym_is_in_priv_ranges(m1, uchiguri_base, priv_ranges);
+            let m2_priv = sym_is_in_priv_ranges(&m2, uchiguri_base, priv_ranges);
+            let m1_dead =
+                is_ram_byte_dead_after(lines, &label_pos, fn_s, fn_e, r3 + 1, m1, (i, r3), m1_priv);
+            let m2_dead = is_ram_byte_dead_after(
+                lines,
+                &label_pos,
+                fn_s,
+                fn_e,
+                r3 + 1,
+                &m2,
+                (i, r3),
+                m2_priv,
+            );
+            if !m1_dead || !m2_dead {
                 continue;
             }
             // Pick a free scratch register `tmp` untouched in `gap_touched`, distinct from `A`/`r_swap`,
@@ -349,9 +534,14 @@ fn fold_dead_reg_swap_ram_roundtrips(lines: &[LirLine], no_bc_fns: &HashSet<Stri
 /// #950 Case 1b: Eliminate dead `A <-> r` RAM-swap roundtrips that `walk_ram_arg_loads_via_hl`
 /// already lowered into an `HL` pointer walk (`ld hl, __aun_ram + k; ld (hl), a; inc/dec hl; ...;
 /// ld e, (hl); inc hl; ld a, (hl)`), e.g. `_gfx_save_draw_2x5` (72 T, 14 B -> 29 T, 7 B).
-fn fold_hl_walk_dead_reg_swap(lines: &[LirLine], no_bc_fns: &HashSet<String>) -> LineBuffer {
+fn fold_hl_walk_dead_reg_swap(
+    lines: &[LirLine],
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+    no_bc_fns: &HashSet<String>,
+) -> LineBuffer {
     use std::collections::BTreeMap;
 
+    let uchiguri_base = super::detect_uchiguri_base(lines).unwrap_or(0);
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let fn_spans = collect_fn_spans(lines, &kinds);
     let mut out = LineBuffer::with_capacity(lines.len());
@@ -362,6 +552,10 @@ fn fold_hl_walk_dead_reg_swap(lines: &[LirLine], no_bc_fns: &HashSet<String>) ->
             RuleKind::Label(lbl) => lbl.as_str(),
             _ => "",
         };
+        let priv_ranges = fn_private_ranges
+            .get(fn_name)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let forbid_bc = no_bc_fns.contains(fn_name);
         let mut label_pos: HashMap<&str, usize> = HashMap::new();
         for (idx, kind) in kinds.iter().enumerate().take(fn_e).skip(fn_s) {
@@ -500,35 +694,29 @@ fn fold_hl_walk_dead_reg_swap(lines: &[LirLine], no_bc_fns: &HashSet<String>) ->
 
                 if let Some(r_swap) = swap_r {
                     // Classify written slots into dead roundtrip slots vs escaping live stores.
-                    let slot_used_outside = |off: i32| -> bool {
+                    let slot_dead_after = |off: i32| -> bool {
                         let sym = if off == 0 {
                             SymExpr::Sym("__aun_ram".to_string())
                         } else {
                             SymExpr::SymOffset("__aun_ram".to_string(), off as i16)
                         };
-                        (fn_s..fn_e).any(|k| {
-                            if k >= i && k <= we {
-                                return false;
-                            }
-                            if sym_overlaps_range(&lines[k], &sym, 1) {
-                                return true;
-                            }
-                            // Guard against any other `ld hl, __aun_ram + o` walk reaching `off`.
-                            if let LirItem::Inst(LirInst::Ld16Imm { val, .. }) = &lines[k].item
-                                && let Some((b, o)) = sym_base_off(val)
-                                && b == "__aun_ram"
-                                && (o - off).abs() <= 32
-                            {
-                                return true;
-                            }
-                            false
-                        })
+                        let is_priv = sym_is_in_priv_ranges(&sym, uchiguri_base, priv_ranges);
+                        is_ram_byte_dead_after(
+                            lines,
+                            &label_pos,
+                            fn_s,
+                            fn_e,
+                            we + 1,
+                            &sym,
+                            (i, we),
+                            is_priv,
+                        )
                     };
 
                     let mut dead_slots = 0usize;
                     let mut live_stores: Vec<(i32, Reg8)> = Vec::new();
                     for (&off, &orig_r) in &slot_val {
-                        if slot_read.contains(&off) && !slot_used_outside(off) {
+                        if slot_read.contains(&off) && slot_dead_after(off) {
                             dead_slots += 1;
                         } else {
                             live_stores.push((off, orig_r));
@@ -608,8 +796,10 @@ fn fold_hl_walk_dead_reg_swap(lines: &[LirLine], no_bc_fns: &HashSet<String>) ->
 /// leaving the second slot (`__aun_ram + 1177`) round-tripping through RAM while `L` is free.
 fn fold_single_dead_byte_ram_roundtrip(
     lines: &[LirLine],
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
     no_bc_fns: &HashSet<String>,
 ) -> LineBuffer {
+    let uchiguri_base = super::detect_uchiguri_base(lines).unwrap_or(0);
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let fn_spans = collect_fn_spans(lines, &kinds);
     let mut out = LineBuffer::with_capacity(lines.len());
@@ -620,6 +810,10 @@ fn fold_single_dead_byte_ram_roundtrip(
             RuleKind::Label(lbl) => lbl.as_str(),
             _ => "",
         };
+        let priv_ranges = fn_private_ranges
+            .get(fn_name)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let forbid_bc = no_bc_fns.contains(fn_name);
         let mut label_pos: HashMap<&str, usize> = HashMap::new();
         for (idx, kind) in kinds.iter().enumerate().take(fn_e).skip(fn_s) {
@@ -709,9 +903,17 @@ fn fold_single_dead_byte_ram_roundtrip(
             if claimed.iter().any(|&(a, b)| r_idx >= a && i <= b) {
                 continue;
             }
-            let m_elsewhere =
-                (fn_s..fn_e).any(|k| k != i && k != r_idx && sym_overlaps_range(&lines[k], m, 1));
-            if m_elsewhere {
+            let m_priv = sym_is_in_priv_ranges(m, uchiguri_base, priv_ranges);
+            if !is_ram_byte_dead_after(
+                lines,
+                &label_pos,
+                fn_s,
+                fn_e,
+                r_idx + 1,
+                m,
+                (i, r_idx),
+                m_priv,
+            ) {
                 continue;
             }
 
@@ -1520,12 +1722,13 @@ _gfx_blit_1x5_pair_alu:
             "issue #950 reopen: expected _gfx_blit_1x5_pair_alu swap via H across gap2:\n{got_r}"
         );
 
-        // #950 reopen 2:
-        // (1) `_gfx_save_draw_2x5` after `walk_ram_arg_loads_via_hl` lowered the swap to an `HL`
-        //     pointer walk (`ld hl, __aun_ram + 1199; ld (hl), a; inc hl; ...`).
-        // (2) `Game__Play___gfx_blit_1x5_pair_alu` after `intra` promoted `A -> H`, leaving a
-        //     single dead byte roundtrip `ld a, e; ld (__aun_ram + 1177), a; ...; ld a, (__aun_ram + 1177)`.
+        // #950 reopen 2/3:
+        // (1) `_gfx_save_draw_2x5` after `walk_ram_arg_loads_via_hl`, where uchiguri later
+        //     overwrites `(__aun_ram + 1199)` as a 16-bit word (`ld (__aun_ram + 1199), hl`).
+        // (2) `Game__Play___gfx_blit_1x5_pair_alu` where uchiguri overwrites `(__aun_ram + 1176)`
+        //     as a 16-bit word right after `call gvram_off_lut`, covering byte `1177`.
         let asm_reopen2 = "\
+__aun_ram = 0xE000
 gvram_off_lut:
     ld l, e
     ld h, 0x00
@@ -1545,7 +1748,9 @@ _gfx_save_draw_2x5_walk:
     inc hl
     ld a, (hl)
     call gvram_off_lut ; @uses=a,e
-    ret ; @live=
+    ld (__aun_ram + 1199), hl
+    ld hl, (__aun_ram + 1199)
+    jp __aun_bank_exit_HighWindow_ei_d0
 _gfx_blit_1x5_pair_alu_half:
     ld (__aun_ram + 1178), bc
     ld h, a
@@ -1556,27 +1761,36 @@ _gfx_blit_1x5_pair_alu_half:
     ld e, h
     ld a, (__aun_ram + 1177)
     call gvram_off_lut ; @uses=a,e
-    ret ; @live=
+    ld (__aun_ram + 1176), hl
+    ld hl, (__aun_ram + 1176)
+    jp __aun_bank_exit_HighWindow_ei_d0
 ";
         let lines_r2 = parse_lines(asm_reopen2);
-        let summaries2 = super::super::hal_cleanups_ext::compute_module_callee_summaries(
-            &lines_r2,
-            &HashMap::new(),
+        let mut priv_r2: HashMap<String, Vec<(u16, u16)>> = HashMap::new();
+        priv_r2.insert(
+            "_gfx_save_draw_2x5_walk".to_string(),
+            vec![(0xE000, 0xE800)],
         );
+        priv_r2.insert(
+            "_gfx_blit_1x5_pair_alu_half".to_string(),
+            vec![(0xE000, 0xE800)],
+        );
+        let summaries2 =
+            super::super::hal_cleanups_ext::compute_module_callee_summaries(&lines_r2, &priv_r2);
         let out_r2 =
             super::super::hal_cleanups_ext::with_module_callee_summaries(summaries2, || {
-                eliminate_ram_roundtrips(&lines_r2, &HashSet::new())
+                eliminate_ram_roundtrips_with_priv(&lines_r2, &priv_r2, &HashSet::new())
             });
         let got_r2 = format_lines(&out_r2);
         assert!(
-            !got_r2.contains("__aun_ram + 1199")
+            !got_r2.contains("ld hl, __aun_ram + 1199")
                 && !got_r2.contains("__aun_ram + 1177")
                 && got_r2.contains("ld (__aun_ram + 1201), a"),
-            "issue #950 reopen 2: expected HL-walk swap and single dead byte roundtrip eliminated:\n{got_r2}"
+            "issue #950 reopen 2/3: expected HL-walk swap and single dead byte roundtrip eliminated despite later 16-bit reuse:\n{got_r2}"
         );
         assert!(
             got_r2.contains("ld h, a\n    ld l, e\n    ld a, d\n    ld (__aun_ram + 1180), a\n    ld e, h\n    ld a, l\n    call gvram_off_lut"),
-            "issue #950 reopen 2: expected _gfx_blit_1x5_pair_alu to use L for E:\n{got_r2}"
+            "issue #950 reopen 2/3: expected _gfx_blit_1x5_pair_alu to use L for E:\n{got_r2}"
         );
 
         // Regression guard: `ld ix, __aun_ram + 6` + `add a, (ix - 1)` reads `__aun_ram + 5`,
