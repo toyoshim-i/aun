@@ -732,7 +732,7 @@ fn fold_de_imm_add_hl_ldir_wrappers(lines: &mut Vec<LirLine>) -> bool {
                         op: AluOp8::Or,
                         src: Op8::Reg(Reg8::A),
                     }));
-                    out.push(LirLine::from(LirInst::Ret(Some(Cond::Z))));
+                    out.push(lines[i3].clone());
                     if let SymExpr::Addr(u) = base_sym
                         && (*u & 0x00FF) == 0
                     {

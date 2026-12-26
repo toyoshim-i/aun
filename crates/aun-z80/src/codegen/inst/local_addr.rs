@@ -1777,16 +1777,15 @@ impl<'a> EmitCtx<'a> {
                         let pb = self.possible_bits(eff_index);
                         h_possible_mask &= (pb >> 8) as u8;
                     }
-                    // #858: Page-aligned fixed base lowers to `set b, h` when H's possible 1-bits
+                    // #858/#945: Page-aligned fixed base lowers to `set b, h` when H's possible 1-bits
                     // are disjoint from `hi` (preserving A, DE, BC, F and saving 5+ T-states).
-                    // For 2-bit bases (like 0xC000), keep `ld de, imm; add hl, de` when the same
-                    // index is reused across multiple `IndexAddr`s so reg_cache CSEs `base + idx` (#682).
+                    // For 2-bit bases (like 0xC000), keep `ld de, imm; add hl, de` only when the
+                    // same `(base, index)` pair is reused within the *same* basic block so
+                    // intra-BB `reg_cache` can CSE `base + idx` (#682).
                     let idx_reused_in_index_addr = hi.count_ones() > 1
-                        && self
-                            .func
-                            .blocks
+                        && self.func.blocks[bb_idx]
+                            .insts
                             .iter()
-                            .flat_map(|b| &b.insts)
                             .filter(|inst| {
                                 matches!(
                                     inst,

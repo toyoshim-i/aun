@@ -612,7 +612,7 @@ pub(super) fn try_fold_cmp_swap_or_page_add(
 
     if !in_asm
         && let Some(LirInst::Ld16Imm {
-            dst: Reg16::DE,
+            dst: pair @ (Reg16::DE | Reg16::BC),
             val: SymExpr::Addr(imm),
         }) = inst_of(&lines[i])
         && (*imm & 0x00FF) == 0
@@ -623,72 +623,33 @@ pub(super) fn try_fold_cmp_swap_or_page_add(
             inst_of(&lines[add_idx]),
             Some(LirInst::Add16 {
                 dst: Reg16::HL,
-                src: Reg16::DE,
-            })
+                src,
+            }) if src == pair
         )
     {
         let hi = (*imm >> 8) as u8;
-        let de_dead = is_dead_at(
-            lines,
-            kinds,
-            fn_e,
-            label_pos,
-            add_idx + 1,
-            RegSet::r16(Reg16::DE),
-            FlagSet::ALL,
-        ) || (is_dead_at(
-            lines,
-            kinds,
-            fn_e,
-            label_pos,
-            add_idx + 1,
-            RegSet::NONE,
-            FlagSet::ALL,
-        ) && {
-            // #864/#871: `ex de, hl` after `add hl, de` (optionally after 1-2 non-DE-reading
-            // setup instructions like `ld a, (m)` / `ld a, r` / `ld bc, imm`) only moves `DE`
-            // into `HL`; if `HL` is dead after `ex de, hl`, `DE` was dead.
-            let mut scan = add_idx + 1;
-            let mut ex_idx = None;
-            for _ in 0..3 {
-                let Some(k) = next_inst_idx(lines, kinds, scan, fn_e) else {
-                    break;
-                };
-                if (scan..k).any(|m| is_barrier_comment(&lines[m])) {
-                    break;
-                }
-                match inst_of(&lines[k]) {
-                    Some(LirInst::ExDeHl) => {
-                        ex_idx = Some(k);
-                        break;
-                    }
-                    Some(inst) => {
-                        let eff = inst.effects();
-                        if eff.flow != ControlFlow::Next
-                            || eff.reads.intersects(RegSet::r16(Reg16::DE))
-                            || eff.writes.intersects(RegSet::r16(Reg16::DE))
-                            || eff.writes.intersects(RegSet::r16(Reg16::HL))
-                        {
-                            break;
-                        }
-                        scan = k + 1;
-                    }
-                    None => break,
-                }
-            }
-            ex_idx.is_some_and(|ex_i| {
-                is_dead_at(
-                    lines,
-                    kinds,
-                    fn_e,
-                    label_pos,
-                    ex_i + 1,
-                    RegSet::r16(Reg16::HL),
-                    FlagSet::NONE,
-                )
-            })
-        });
-        if de_dead {
+        let pair_dead = if *pair == Reg16::DE {
+            super::liveness::is_dead_at_tracking_ex_de_hl(
+                lines,
+                kinds,
+                fn_e,
+                label_pos,
+                add_idx + 1,
+                RegSet::r16(Reg16::DE),
+                FlagSet::ALL,
+            )
+        } else {
+            is_dead_at_for_bc_removal(
+                lines,
+                kinds,
+                fn_e,
+                label_pos,
+                add_idx + 1,
+                RegSet::r16(Reg16::BC),
+                FlagSet::ALL,
+            )
+        };
+        if pair_dead {
             if matches!(hi, 1 | 2 | 0xFE | 0xFF) {
                 let (is_inc, reps) = match hi {
                     1 => (true, 1),
@@ -737,24 +698,32 @@ pub(super) fn try_fold_cmp_swap_or_page_add(
         }
     }
 
-    // #871: `ld b, h; ld c, l; ld hl, (K << 8); add hl, bc` (6 B, 29 T) ->
-    // `ld a, h; add a, K; ld h, a` (4 B, 15 T) when `BC`, `A`, and flags are dead after.
+    // #871/#945: `ld b, h; ld c, l` (or `ld c, l; ld b, h`) + `ld hl, (K << 8); add hl, bc`
+    // (6 B, 29 T) -> `ld a, h; add a, K; ld h, a` (4 B, 15 T) when `BC`, `A`, and flags are dead.
     if !in_asm
-        && matches!(
-            inst_of(&lines[i]),
-            Some(LirInst::Ld8 {
-                dst: Reg8::B,
-                src: Op8::Reg(Reg8::H),
-            })
-        )
         && let Some(c_idx) = next_inst_idx(lines, kinds, i + 1, fn_e)
         && !((i + 1)..c_idx).any(|k| is_barrier_comment(&lines[k]))
         && matches!(
-            inst_of(&lines[c_idx]),
-            Some(LirInst::Ld8 {
-                dst: Reg8::C,
-                src: Op8::Reg(Reg8::L),
-            })
+            (inst_of(&lines[i]), inst_of(&lines[c_idx])),
+            (
+                Some(LirInst::Ld8 {
+                    dst: Reg8::B,
+                    src: Op8::Reg(Reg8::H),
+                }),
+                Some(LirInst::Ld8 {
+                    dst: Reg8::C,
+                    src: Op8::Reg(Reg8::L),
+                })
+            ) | (
+                Some(LirInst::Ld8 {
+                    dst: Reg8::C,
+                    src: Op8::Reg(Reg8::L),
+                }),
+                Some(LirInst::Ld8 {
+                    dst: Reg8::B,
+                    src: Op8::Reg(Reg8::H),
+                })
+            )
         )
         && let Some(hl_idx) = next_inst_idx(lines, kinds, c_idx + 1, fn_e)
         && !((c_idx + 1)..hl_idx).any(|k| is_barrier_comment(&lines[k]))
@@ -1638,7 +1607,147 @@ pub(super) fn run_late_peep_folds(lines: &[LirLine]) -> LineBuffer {
         }
     }
     let out = super::loop_djnz::fold_port_plus_one_reload_to_inc_c(&out);
-    fold_unrolled_strided_hl_chain(&out)
+    let out = fold_unrolled_strided_hl_chain(&out);
+    fold_hl_spill_to_ex_de_hl(&out)
+}
+
+/// #945: Eliminate an intra-BB single-use `ld (m), hl; ...; ld de, (m)` scratch roundtrip
+/// when `DE` is untouched across the gap, `HL` is dead immediately after `ld (m), hl`, and
+/// `m` is a private `__aun_ram` slot referenced nowhere else in the function. Replaces
+/// `ld (m), hl` with `ex de, hl` and deletes `ld de, (m)` (-32 T, -6 B).
+fn fold_hl_spill_to_ex_de_hl(lines: &[LirLine]) -> LineBuffer {
+    use super::index_copy::{collect_fn_spans, is_dead_at};
+    use super::{RuleKind, rule_view};
+    use crate::lir::{FlagSet, RegSet, SymExpr};
+    use std::collections::HashSet;
+
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let fn_spans = collect_fn_spans(lines, &kinds);
+    let mut out = LineBuffer::with_capacity(lines.len());
+    let de_mask = RegSet::r16(Reg16::DE);
+    let hl_mask = RegSet::r16(Reg16::HL);
+
+    let is_aun_ram_sym = |sym: &SymExpr| matches!(sym, SymExpr::Sym(s) | SymExpr::SymOffset(s, _) if s == "__aun_ram");
+    fn sym_base_off(sym: &SymExpr) -> Option<(&str, i32)> {
+        match sym {
+            SymExpr::Sym(s) => Some((s.as_str(), 0)),
+            SymExpr::SymOffset(s, o) => Some((s.as_str(), i32::from(*o))),
+            _ => None,
+        }
+    }
+    let sym_overlaps = |line: &LirLine, sym: &SymExpr| -> bool {
+        let Some((s_base, s_off)) = sym_base_off(sym) else {
+            return true;
+        };
+        let LirItem::Inst(inst) = &line.item else {
+            return false;
+        };
+        let (addr, width) = match inst {
+            LirInst::Ld16Mem { addr, .. } | LirInst::St16Mem { addr, .. } => (addr, 2i32),
+            LirInst::LdMem8 { addr, .. } | LirInst::StMem8 { addr, .. } => (addr, 1i32),
+            LirInst::Ld16Imm { val, .. } => (val, 2i32),
+            LirInst::Raw(_) => return true,
+            _ => return false,
+        };
+        let Some((a_base, a_off)) = sym_base_off(addr) else {
+            return false;
+        };
+        a_base == s_base && a_off < s_off + 2 && s_off < a_off + width
+    };
+
+    for (fn_s, fn_e) in fn_spans {
+        let mut label_pos: HashMap<&str, usize> = HashMap::new();
+        for (idx, kind) in kinds.iter().enumerate().take(fn_e).skip(fn_s) {
+            if let RuleKind::Label(lbl) = kind {
+                label_pos.insert(lbl.as_str(), idx);
+            }
+        }
+        let mut replace_with_ex: HashSet<usize> = HashSet::new();
+        let mut delete_idxs: HashSet<usize> = HashSet::new();
+
+        for i in fn_s..fn_e {
+            if delete_idxs.contains(&i) || replace_with_ex.contains(&i) {
+                continue;
+            }
+            let LirItem::Inst(LirInst::St16Mem {
+                addr: m_sym,
+                src: Reg16::HL,
+            }) = &lines[i].item
+            else {
+                continue;
+            };
+            if lines[i].inline_asm || lines[i].is_barrier() || !is_aun_ram_sym(m_sym) {
+                continue;
+            }
+            if !is_dead_at(
+                lines,
+                &kinds,
+                fn_e,
+                &label_pos,
+                i + 1,
+                hl_mask,
+                FlagSet::NONE,
+            ) {
+                continue;
+            }
+            let mut found_reload = None;
+            let mut steps = 0usize;
+            for (k, line_k) in lines.iter().enumerate().take(fn_e).skip(i + 1) {
+                if line_k.inline_asm || line_k.is_barrier() {
+                    break;
+                }
+                match &line_k.item {
+                    LirItem::Blank | LirItem::Comment(_) => continue,
+                    LirItem::Inst(LirInst::Ld16Mem {
+                        dst: Reg16::DE,
+                        addr,
+                    }) if addr == m_sym => {
+                        found_reload = Some(k);
+                        break;
+                    }
+                    LirItem::Inst(inst) => {
+                        steps += 1;
+                        if steps > 16 {
+                            break;
+                        }
+                        let eff = inst.effects();
+                        if eff.unknown
+                            || eff.flow != ControlFlow::Next
+                            || eff.reads.intersects(de_mask)
+                            || eff.writes.intersects(de_mask)
+                            || sym_overlaps(line_k, m_sym)
+                        {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            let Some(reload_idx) = found_reload else {
+                continue;
+            };
+            // Ensure `m_sym` is not referenced anywhere else in the function.
+            let used_elsewhere =
+                (fn_s..fn_e).any(|k| k != i && k != reload_idx && sym_overlaps(&lines[k], m_sym));
+            if used_elsewhere {
+                continue;
+            }
+            replace_with_ex.insert(i);
+            delete_idxs.insert(reload_idx);
+        }
+
+        for (i, line) in lines.iter().enumerate().take(fn_e).skip(fn_s) {
+            if delete_idxs.contains(&i) {
+                continue;
+            }
+            if replace_with_ex.contains(&i) {
+                out.push(LirLine::from(LirInst::ExDeHl));
+            } else {
+                out.push(line.clone());
+            }
+        }
+    }
+    out
 }
 
 /// #882: In an unrolled constant-stride chain (e.g. `#[unroll(100%)] sp_xor8_fast`) where
@@ -2141,6 +2250,48 @@ shr3_live_a_preserved:
                 "shr3_live_a_preserved:\n    srl h\n    rr l\n    srl h\n    rr l\n    srl h\n    rr l"
             ),
             "issue #944: must preserve srl h; rr l when A is live after:\n{got}"
+        );
+    }
+
+    #[test]
+    fn issue945_page_add_avoids_de_clobber_and_folds_spill_to_ex_de_hl() {
+        let asm = "\
+restore_2x5:
+    ld de, 0xC000
+    add hl, de
+    ld (__aun_ram), hl
+    ld hl, (__aun_ram + 3)
+    ld de, 0xC000
+    add hl, de
+    push bc
+    ld de, (__aun_ram)
+    ld a, (hl)
+    ld (de), a
+    pop bc
+    ret ; @live=
+blit_bb8:
+    ld de, 0xC000
+    add hl, de
+    ld a, c
+    or a
+    ret z ; @live=
+    ld (hl), a
+    ret ; @live=
+";
+        let lines: Vec<LirLine> = asm.lines().map(LirLine::from).collect();
+        let out = run_late_peep_folds(&lines);
+        let got = format_zilog_lir(&out.iter().map(|l| l.item.clone()).collect::<Vec<_>>());
+        assert!(
+            !got.contains("ld de, 0xC000"),
+            "issue #945: expected both ld de, 0xC000; add hl, de sites lowered via ld a, h; add a, 0xC0; ld h, a:\n{got}"
+        );
+        assert!(
+            got.contains("add a, 0xC0\n    ld h, a\n    ex de, hl\n    ld hl, (__aun_ram + 3)"),
+            "issue #945: expected spill/reload folded to ex de, hl once DE is preserved:\n{got}"
+        );
+        assert!(
+            !got.contains("ld (__aun_ram), hl") && !got.contains("ld de, (__aun_ram)"),
+            "issue #945: dead __aun_ram spill and reload should be eliminated:\n{got}"
         );
     }
 }

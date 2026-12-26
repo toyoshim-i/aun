@@ -1639,6 +1639,9 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
                         dst: Reg8::B,
                         src: Op8::Imm(0),
                     }));
+                    let ret_z_line = out[i3]
+                        .clone()
+                        .unwrap_or_else(|| LirLine::from(LirInst::Ret(Some(Cond::Z))));
                     out[i1] = Some(LirLine::from(LirInst::Ld8 {
                         dst: Reg8::L,
                         src: Op8::Reg(Reg8::A),
@@ -1651,7 +1654,7 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
                         op: AluOp8::Or,
                         src: Op8::Reg(Reg8::A),
                     }));
-                    out[i4] = Some(LirLine::from(LirInst::Ret(Some(Cond::Z))));
+                    out[i4] = Some(ret_z_line);
                     for item in out.iter_mut().take(i_ldir).skip(i5) {
                         *item = None;
                     }
