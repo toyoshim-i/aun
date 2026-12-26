@@ -814,9 +814,6 @@ fn hoist_multibb_djnz_invariant_u8_reloads(
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
     no_bc_fns: &HashSet<String>,
 ) -> LineBuffer {
-    if fn_private_ranges.is_empty() {
-        return lines.to_vec().into();
-    }
     let uchiguri_base = super::detect_uchiguri_base(lines).unwrap_or(0);
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let fn_spans = collect_fn_spans(lines, &kinds);
@@ -830,14 +827,10 @@ fn hoist_multibb_djnz_invariant_u8_reloads(
                 continue;
             }
         };
-        let Some(priv_ranges) = fn_private_ranges.get(fn_name).map(Vec::as_slice) else {
-            out.extend_from_slice(&lines[start..end]);
-            continue;
-        };
-        if priv_ranges.is_empty() {
-            out.extend_from_slice(&lines[start..end]);
-            continue;
-        }
+        let priv_ranges = fn_private_ranges
+            .get(fn_name)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let forbid_bc = no_bc_fns.contains(fn_name);
 
         let mut label_pos: HashMap<&str, usize> = HashMap::new();
@@ -889,14 +882,28 @@ fn hoist_multibb_djnz_invariant_u8_reloads(
 
             let mut body_ok = true;
             let mut body_touched = RegSet::NONE;
+            let mut body_has_any_store = false;
+            let mut in_volatile = false;
             let mut exits: Vec<usize> = Vec::new();
             if be + 1 < end {
                 exits.push(be + 1);
             }
             let mut ret_sites: Vec<usize> = Vec::new();
-            let mut load_sites: BTreeMap<u16, (SymExpr, Vec<usize>)> = BTreeMap::new();
+            // (abs_addr, sym, is_priv, load_indices)
+            let mut load_sites: BTreeMap<u16, (SymExpr, bool, Vec<usize>)> = BTreeMap::new();
 
             for idx in (hdr + 1)..be {
+                match lines[idx].annotations.region {
+                    Some(LirRegion::VolatileBegin) => {
+                        in_volatile = true;
+                        continue;
+                    }
+                    Some(LirRegion::VolatileEnd) => {
+                        in_volatile = false;
+                        continue;
+                    }
+                    _ => {}
+                }
                 if is_non_volatile_barrier(&lines[idx]) || lines[idx].inline_asm {
                     body_ok = false;
                     break;
@@ -935,20 +942,35 @@ fn hoist_multibb_djnz_invariant_u8_reloads(
                             }
                         }
                         let eff = inst.effects();
-                        if eff.unknown || matches!(eff.flow, ControlFlow::Unknown) {
+                        if eff.unknown || eff.io || matches!(eff.flow, ControlFlow::Unknown) {
                             body_ok = false;
                             break;
                         }
-                        body_touched |= eff.reads | eff.writes;
-                        if let LirInst::LdMem8 { dst: Reg8::A, addr } = inst
-                            && let Some(abs) = sym_to_abs(addr, uchiguri_base)
-                            && is_in_ranges(abs, priv_ranges)
+                        if eff
+                            .memory
+                            .iter()
+                            .flatten()
+                            .any(|m| matches!(m.kind, MemoryKind::Write | MemoryKind::ReadWrite))
                         {
-                            load_sites
-                                .entry(abs)
-                                .or_insert_with(|| (addr.clone(), Vec::new()))
-                                .1
-                                .push(idx);
+                            body_has_any_store = true;
+                        }
+                        body_touched |= eff.reads | eff.writes;
+                        if !in_volatile
+                            && let LirInst::LdMem8 { dst: Reg8::A, addr } = inst
+                            && let Some(abs) = sym_to_abs(addr, uchiguri_base)
+                        {
+                            let is_priv = is_in_ranges(abs, priv_ranges);
+                            let is_aun_ram = matches!(
+                                addr,
+                                SymExpr::Sym(s) | SymExpr::SymOffset(s, _) if s == "__aun_ram"
+                            );
+                            if is_priv || is_aun_ram {
+                                let entry = load_sites
+                                    .entry(abs)
+                                    .or_insert_with(|| (addr.clone(), is_priv, Vec::new()));
+                                entry.1 &= is_priv;
+                                entry.2.push(idx);
+                            }
                         }
                     }
                 }
@@ -959,7 +981,8 @@ fn hoist_multibb_djnz_invariant_u8_reloads(
 
             // Exclude any candidate slot written or address-taken anywhere inside the loop body,
             // or aliased by an indirect store `(hl)`/`(de)`/`(bc)`/`(ix+d)`/`(iy+d)` if its
-            // address was taken anywhere in the function.
+            // address was taken anywhere in the function. Non-private `__aun_ram` reads are only
+            // hoisted from pure read-only loops (`!body_has_any_store`).
             let body_has_indirect_store = ((hdr + 1)..be).any(|idx| {
                 let RuleKind::Inst { inst, .. } = &kinds[idx] else {
                     return false;
@@ -971,7 +994,10 @@ fn hoist_multibb_djnz_invariant_u8_reloads(
             });
 
             let mut valid_cands: Vec<(u16, SymExpr, Vec<usize>)> = Vec::new();
-            for (abs, (sym, sites)) in load_sites {
+            for (abs, (sym, is_priv, sites)) in load_sites {
+                if !is_priv && body_has_any_store {
+                    continue;
+                }
                 let mutated_in_loop = ((hdr + 1)..be).any(|idx| {
                     let RuleKind::Inst { inst, .. } = &kinds[idx] else {
                         return false;
@@ -1814,6 +1840,109 @@ put_col_guarded_bb4:
                 && got_g.contains("push iy")
                 && got_g.contains("ld c, 0x50"),
             "issue #949 guarded loop: must keep IX/IY transfers and callee-save stack balance:\n{got_g}"
+        );
+    }
+
+    #[test]
+    fn issue946_reopen_s4_step_ambient_hoists_stride_and_u8_across_early_exit_call() {
+        let asm = "\
+__aun_ram = 0xE000
+s4_amb_drag:
+    ld d, (ix + 0)
+    ld e, (ix + 1)
+    ld a, d
+    add a, e
+    ld (ix + 0), a
+    ret ; @live=
+s4_step_ambient:
+    ld b, 0x04
+s4_step_ambient_bb22:
+    ld a, (__aun_ram + 103)
+    sub (iy + 1)
+    add a, 0x06
+    cp 0x0D
+    jr nc, s4_step_ambient_bb23
+    ld a, (__aun_ram + 104)
+    sub (iy + 2)
+    add a, 0x05
+    cp 0x0B
+    jr c, s4_step_ambient_bb25
+s4_step_ambient_bb23:
+    ld de, 0x0003
+    add iy, de
+    djnz s4_step_ambient_bb22
+    jr s4_step_ambient_bb19
+s4_step_ambient_bb25:
+    ld (ix + 1), 0x0C
+    ld a, (iy + 0)
+    ld l, a
+    ld h, 0xEC
+    ld (__aun_ram + 109), hl
+    push bc
+    push ix
+    ld ix, (__aun_ram + 109)
+    call s4_amb_drag ; @uses=-
+    pop ix
+    pop bc
+s4_step_ambient_bb19:
+    ld a, c
+    add a, 0x05
+    ld c, a
+    ld b, 0x04
+s4_step_ambient_bb57:
+    ld a, c
+    sub (iy + 1)
+    add a, 0x05
+    cp 0x0B
+    jr nc, s4_step_ambient_bb58
+    ld a, (__aun_ram + 102)
+    sub (iy + 2)
+    add a, 0x04
+    cp 0x09
+    jr c, s4_step_ambient_bb60
+s4_step_ambient_bb58:
+    ld de, 0x0003
+    add iy, de
+    djnz s4_step_ambient_bb57
+    jr s4_step_ambient_bb31
+s4_step_ambient_bb60:
+    call s4_amb_drag ; @uses=-
+s4_step_ambient_bb31:
+    ret ; @live=
+";
+        let lines = parse_lines(asm);
+        let empty_priv: HashMap<String, Vec<(u16, u16)>> = HashMap::new();
+        let summaries =
+            super::super::hal_cleanups_ext::compute_module_callee_summaries(&lines, &empty_priv);
+        let out = super::super::hal_cleanups_ext::with_module_callee_summaries(summaries, || {
+            let after_de =
+                super::super::spill::hoist_loop_invariant_ix_iy_stride_de(&lines, &empty_priv);
+            hoist_multibb_djnz_invariants_and_ix_cursor(&after_de, &empty_priv, &HashSet::new())
+        });
+        let got = format_lines(&out);
+        let bb22 = got
+            .split("s4_step_ambient_bb22:")
+            .nth(1)
+            .expect("bb22")
+            .split("s4_step_ambient_bb25:")
+            .next()
+            .unwrap();
+        assert!(
+            !bb22.contains("ld de, 0x0003")
+                && !bb22.contains("__aun_ram + 103")
+                && !bb22.contains("__aun_ram + 104"),
+            "issue #946 reopen bb22: expected stride and invariant u8 loads hoisted out of djnz:\n{got}"
+        );
+        let bb57 = got
+            .split("s4_step_ambient_bb57:")
+            .nth(1)
+            .expect("bb57")
+            .split("s4_step_ambient_bb60:")
+            .next()
+            .unwrap();
+        assert!(
+            !bb57.contains("ld de, 0x0003") && !bb57.contains("__aun_ram + 102"),
+            "issue #946 reopen bb57: expected stride and invariant u8 load hoisted out of djnz:\n{got}"
         );
     }
 }

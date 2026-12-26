@@ -343,10 +343,16 @@ fn is_dead_at_impl(
             if rem_regs == RegSet::NONE && rem_flags == FlagSet::NONE {
                 break;
             }
+            if matches!(&kinds[cur], RuleKind::EmptyOrComment)
+                && lines[cur].annotations.region != Some(LirRegion::AsmBegin)
+            {
+                cur += 1;
+                continue;
+            }
             if !visited.insert((cur, rem_regs.bits(), rem_flags.bits())) {
                 break;
             }
-            if visited.len() > 512 {
+            if visited.len() > 2048 {
                 return false;
             }
             match &kinds[cur] {
@@ -660,6 +666,27 @@ fn is_dead_at_impl(
                                 }
                                 if let Some(dead_map) = sum.fn_entry_dead_mask
                                     && let Some(&mask) = dead_map.get(target)
+                                {
+                                    rem_regs = rem_regs.without(dead_mask_to_regset(mask));
+                                }
+                                if rem_regs == RegSet::NONE && rem_flags == FlagSet::NONE {
+                                    break;
+                                }
+                            } else {
+                                // Fall back to thread-local whole-module callee summaries active
+                                // during intra/inter parallel peephole passes (#946/#950).
+                                let a_mask = RegSet::r8(Reg8::A);
+                                if rem_regs.intersects(a_mask)
+                                    && super::hal_cleanups_ext::module_callee_kills_a(target)
+                                {
+                                    rem_regs = rem_regs.without(a_mask);
+                                    rem_flags = FlagSet::NONE;
+                                }
+                                if let Some(mask) =
+                                    super::hal_cleanups_ext::module_callee_entry_dead_mask(target)
+                                        .or_else(|| {
+                                            super::size_peep::callee_entry_dead_mask(target)
+                                        })
                                 {
                                     rem_regs = rem_regs.without(dead_mask_to_regset(mask));
                                 }

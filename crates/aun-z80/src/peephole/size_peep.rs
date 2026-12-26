@@ -41,7 +41,7 @@ pub(super) fn compute_callee_entry_dead_regs(lines: &[LirLine]) -> Arc<HashMap<S
     let mut called_targets: HashSet<&str> = HashSet::new();
     for k in &kinds {
         if let RuleKind::Inst {
-            inst: LirInst::Call { target, cond: None },
+            inst: LirInst::Call { target, .. },
             ..
         } = k
         {
@@ -77,6 +77,10 @@ pub(super) fn compute_callee_entry_dead_regs(lines: &[LirLine]) -> Arc<HashMap<S
         }
     }
     Arc::new(map)
+}
+
+pub(super) fn callee_entry_dead_mask(target: &str) -> Option<u8> {
+    CALLEE_ENTRY_DEAD_REGS.with(|c| c.borrow().as_ref().and_then(|m| m.get(target).copied()))
 }
 
 pub(super) fn with_callee_entry_dead_regs<R>(

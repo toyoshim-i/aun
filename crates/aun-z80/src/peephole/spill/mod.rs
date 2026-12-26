@@ -2226,93 +2226,19 @@ pub(super) fn hoist_loop_invariant_ix_iy_stride_de(
                     continue;
                 }
 
-                // Forward worklist verifying `DE` is dead (overwritten or reaches `ret`) from `exit_starts`.
-                let mut visited: HashSet<usize> = HashSet::new();
-                let mut work = exit_starts;
-                while let Some(mut cur) = work.pop() {
-                    while cur < end {
-                        if !visited.insert(cur) {
-                            break;
-                        }
-                        let is_vol_region = matches!(
-                            lines[cur].item,
-                            LirItem::Region(
-                                crate::lir::LirRegion::VolatileBegin
-                                    | crate::lir::LirRegion::VolatileEnd
-                            )
-                        );
-                        if visited.len() > 256 || (lines[cur].is_barrier() && !is_vol_region) {
-                            exit_ok = false;
-                            break;
-                        }
-                        match &kinds[cur] {
-                            RuleKind::EmptyOrComment | RuleKind::Label(_) => {
-                                cur += 1;
-                            }
-                            RuleKind::Directive => {
-                                exit_ok = false;
-                                break;
-                            }
-                            RuleKind::Inst {
-                                mnemonic,
-                                ops,
-                                inst,
-                            } => {
-                                if matches!(inst, LirInst::Raw(_))
-                                    || matches!(
-                                        mnemonic.as_str(),
-                                        "call" | "rst" | "reti" | "retn" | "exx"
-                                    )
-                                {
-                                    exit_ok = false;
-                                    break;
-                                }
-                                if mnemonic == "ret" {
-                                    if lines[cur].annotations.live.as_ref().is_none_or(|regs| {
-                                        regs.iter().any(|r| matches!(r, Reg8::D | Reg8::E))
-                                    }) {
-                                        exit_ok = false;
-                                        break;
-                                    }
-                                    if ops.is_empty() {
-                                        break;
-                                    }
-                                    cur += 1;
-                                    continue;
-                                }
-                                let eff = inst.effects();
-                                if eff.reads.intersects(de_mask) {
-                                    exit_ok = false;
-                                    break;
-                                }
-                                if eff.writes.contains(de_mask) {
-                                    // Both D and E overwritten before read -> dead on this path.
-                                    break;
-                                }
-                                if matches!(mnemonic.as_str(), "jp" | "jr" | "djnz") {
-                                    if let Some(tgt) = ops.last()
-                                        && let Some(&tp) = label_pos.get(tgt.trim())
-                                    {
-                                        work.push(tp);
-                                        let is_uncond = matches!(mnemonic.as_str(), "jp" | "jr")
-                                            && ops.len() == 1;
-                                        if is_uncond {
-                                            break;
-                                        }
-                                        cur += 1;
-                                        continue;
-                                    }
-                                    exit_ok = false;
-                                    break;
-                                }
-                                cur += 1;
-                            }
-                        }
-                    }
-                    if !exit_ok {
-                        break;
-                    }
-                }
+                // Verify `DE` is dead (overwritten or reaches `ret`) from every exit using
+                // canonical CFG liveness (which also understands `@uses=` and callee summaries).
+                exit_ok = exit_starts.into_iter().all(|ex| {
+                    super::index_copy::is_dead_at(
+                        lines,
+                        &kinds,
+                        end,
+                        &label_pos,
+                        ex,
+                        de_mask,
+                        crate::lir::FlagSet::NONE,
+                    )
+                });
             }
             if !exit_ok {
                 continue;

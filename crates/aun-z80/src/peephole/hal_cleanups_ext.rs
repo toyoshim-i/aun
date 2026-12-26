@@ -31,6 +31,8 @@ pub(super) struct ModuleCalleeSummaries {
     pub fn_no_hl_input: HashSet<String>,
     /// Local functions that transitively perform zero non-stack memory writes (#742 A3/A1).
     pub fn_no_mem_write: HashSet<String>,
+    /// Per-callee entry dead-register bitmasks (`a=1, b=2, c=4, d=8, e=16, h=32, l=64`).
+    pub fn_entry_dead_mask: HashMap<String, u8>,
 }
 
 thread_local! {
@@ -45,6 +47,22 @@ pub(super) fn module_callee_preserves_reg(target: &str, reg: Reg16) -> bool {
             .as_ref()
             .and_then(|ms| ms.fn_preserves_regs.get(target))
             .is_some_and(|p| p.contains(mask))
+    })
+}
+
+pub(super) fn module_callee_entry_dead_mask(target: &str) -> Option<u8> {
+    MODULE_CALLEE_SUMMARIES.with(|c| {
+        c.borrow()
+            .as_ref()
+            .and_then(|ms| ms.fn_entry_dead_mask.get(target).copied())
+    })
+}
+
+pub(super) fn module_callee_kills_a(target: &str) -> bool {
+    MODULE_CALLEE_SUMMARIES.with(|c| {
+        c.borrow()
+            .as_ref()
+            .is_some_and(|ms| ms.fn_kills_a.contains(target))
     })
 }
 
@@ -165,12 +183,15 @@ pub(super) fn compute_module_callee_summaries(
         .into_iter()
         .map(str::to_string)
         .collect();
+    let fn_entry_dead_mask =
+        Arc::unwrap_or_clone(super::size_peep::compute_callee_entry_dead_regs(lines));
     Arc::new(ModuleCalleeSummaries {
         fn_clobbers,
         fn_kills_a,
         fn_preserves_regs,
         fn_no_hl_input,
         fn_no_mem_write,
+        fn_entry_dead_mask,
     })
 }
 
