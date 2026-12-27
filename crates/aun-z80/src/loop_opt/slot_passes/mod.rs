@@ -2,9 +2,9 @@
 //! displacement coalescing, div/rem colocation, multi-use SSA slot promotion,
 //! and cross-block local-load rematerialization).
 
-use super::remove_dead_pure_insts;
-use crate::cfg::Cfg;
-use crate::*;
+use aun_ir::cfg::Cfg;
+use aun_ir::loop_opt::remove_dead_pure_insts;
+use aun_ir::*;
 use std::collections::{HashMap, HashSet};
 
 /// Coalesces non-loop `IndexAddr`s over sibling array fields of the same static global
@@ -1858,7 +1858,7 @@ pub fn colocate_div_rem(func: &mut IrFunction) {
 /// `(x as u8) -% (((x / C) as u8) *% (C as u8))` (`u16` with `1 <= C <= 255`) into `Rem(x, c)` (#417).
 #[allow(clippy::type_complexity)]
 fn rewrite_sub_mul_div_to_rem(
-    bb: &mut crate::BasicBlock,
+    bb: &mut BasicBlock,
     escaped: &[bool],
     fn_consts: &HashMap<ValueId, (IrType, i64)>,
     next_val: &mut ValueId,

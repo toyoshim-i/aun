@@ -5,12 +5,16 @@
 //! promotion, and cross-block rematerialization).
 
 mod nested_ldir;
+mod slot_passes;
 mod strided_ldi;
 #[cfg(test)]
 mod tests;
+mod volatile_copy;
 
 pub use aun_ir::loop_opt::*;
 use aun_ir::*;
+pub use slot_passes::*;
+pub use volatile_copy::*;
 
 /// Z80-configured MIR pre-codegen passes (implemented in `aun_ir::loop_opt`).
 pub(crate) fn optimize_z80_specific_mir(program: &mut IrProgram, is_release: bool) {

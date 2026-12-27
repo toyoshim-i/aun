@@ -10,8 +10,8 @@
 //!    the `count != 0` guard to the outer preheader edge and collapse `guard + body + exit`
 //!    into a single-block `LDIR` loop.
 
+use super::VolatileCopy;
 use aun_ir::cfg::Cfg;
-use aun_ir::loop_opt::VolatileCopy;
 use aun_ir::*;
 use std::collections::{HashMap, HashSet};
 

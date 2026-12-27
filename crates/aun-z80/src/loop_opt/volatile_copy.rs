@@ -1,6 +1,6 @@
 //! Recognize a rotated, guarded byte-copy loop. Keep volatile semantics
 //! separate from MemCopy, which can reorder or elide accesses.
-use crate::*;
+use aun_ir::*;
 use std::collections::HashSet;
 
 pub struct VolatileCopy {
