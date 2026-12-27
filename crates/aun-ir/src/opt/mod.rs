@@ -153,6 +153,10 @@ pub struct OptConfig {
     pub remat_u16_offsets: bool,
     /// Recycle dead Phi spill slots immediately after per-function optimization.
     pub recycle_phi_slots: bool,
+    /// Specialize private functions whose `&T` / `&mut T` parameter always receives the same
+    /// static global address. Enabled on targets with direct absolute addressing; disabled on
+    /// RISC targets where keeping a base pointer in a register beats re-materializing globals.
+    pub specialize_singleton_refs: bool,
     /// Target pointer and slice sizes used by memory alias / overlap analyses.
     pub data_layout: DataLayout,
 }
@@ -179,6 +183,7 @@ impl OptConfig {
             fold_narrow_mul_shr16: false,
             remat_u16_offsets: false,
             recycle_phi_slots: false,
+            specialize_singleton_refs: true,
             data_layout: TargetArch::Z80.data_layout(),
         }
     }
@@ -204,6 +209,7 @@ impl OptConfig {
             fold_narrow_mul_shr16: false,
             remat_u16_offsets: false,
             recycle_phi_slots: false,
+            specialize_singleton_refs: true,
             data_layout: TargetArch::Mcs51.data_layout(),
         }
     }
@@ -229,6 +235,7 @@ impl OptConfig {
             fold_narrow_mul_shr16: false,
             remat_u16_offsets: false,
             recycle_phi_slots: false,
+            specialize_singleton_refs: true,
             data_layout: TargetArch::Mos6502.data_layout(),
         }
     }
@@ -254,6 +261,7 @@ impl OptConfig {
             fold_narrow_mul_shr16: false,
             remat_u16_offsets: false,
             recycle_phi_slots: false,
+            specialize_singleton_refs: true,
             data_layout: TargetArch::Wdc65816.data_layout(),
         }
     }
@@ -280,6 +288,7 @@ impl OptConfig {
             fold_narrow_mul_shr16: false,
             remat_u16_offsets: false,
             recycle_phi_slots: false,
+            specialize_singleton_refs: true,
             data_layout: TargetArch::Spc700.data_layout(),
         }
     }
@@ -306,6 +315,7 @@ impl OptConfig {
             fold_narrow_mul_shr16: false,
             remat_u16_offsets: false,
             recycle_phi_slots: false,
+            specialize_singleton_refs: true,
             data_layout: TargetArch::M68k.data_layout(),
         }
     }
@@ -332,6 +342,7 @@ impl OptConfig {
             fold_narrow_mul_shr16: false,
             remat_u16_offsets: false,
             recycle_phi_slots: false,
+            specialize_singleton_refs: true,
             data_layout: TargetArch::I8086.data_layout(),
         }
     }
@@ -358,6 +369,7 @@ impl OptConfig {
             fold_narrow_mul_shr16: true,
             remat_u16_offsets: true,
             recycle_phi_slots: true,
+            specialize_singleton_refs: false,
             data_layout: TargetArch::Arm.data_layout(),
         }
     }
@@ -383,6 +395,7 @@ impl OptConfig {
             fold_narrow_mul_shr16: false,
             remat_u16_offsets: false,
             recycle_phi_slots: false,
+            specialize_singleton_refs: false,
             data_layout: TargetArch::Aarch64.data_layout(),
         }
     }
@@ -408,6 +421,7 @@ impl OptConfig {
             fold_narrow_mul_shr16: false,
             remat_u16_offsets: false,
             recycle_phi_slots: false,
+            specialize_singleton_refs: false,
             data_layout: TargetArch::Pi32v2.data_layout(),
         }
     }
@@ -433,6 +447,7 @@ impl OptConfig {
             fold_narrow_mul_shr16: false,
             remat_u16_offsets: false,
             recycle_phi_slots: false,
+            specialize_singleton_refs: true,
             data_layout: TargetArch::Wasm32.data_layout(),
         }
     }
@@ -529,6 +544,11 @@ pub fn optimize_program_with_cost_model(
     // Drop unreachable private functions before finite value-set analysis so dead callers'
     // stores do not pollute reachable globals' proven value sets (#708).
     eliminate_unreachable_functions_with_options(program, cfg.keep_test_roots);
+    if cfg.specialize_singleton_refs
+        && crate::specialize::specialize_singleton_ref_params(program, cfg, true) > 0
+    {
+        fold_const_rom_loads(program, cfg);
+    }
     if crate::finite::fold_proven_branches_in_ssa(program, cfg) {
         crate::parallel::par_for_each_mut_vec(&mut program.functions, |_, func| {
             run_cleanup_loop(func, cfg);

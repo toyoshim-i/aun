@@ -1122,6 +1122,7 @@ struct Obj {
 }
 
 static mut OBJ: Obj = Obj { x: 1u8, y: 2u8, vx: 3u8, vy: 4u8, flags: 0u8 };
+static mut OBJ2: Obj = Obj { x: 1u8, y: 2u8, vx: 3u8, vy: 4u8, flags: 0u8 };
 static mut ACC: u8 = 0u8;
 
 #[dispatch(patchable)]
@@ -1155,7 +1156,7 @@ machine Game {
     on Play::Stage2 {
         fn tick(&mut self) -> u8 {
             let a: u8 = play_five_args(6u8, 7u8, 8u8, 9u8, 10u8);
-            let b: u8 = play_mut_obj(&mut OBJ, 3u8);
+            let b: u8 = play_mut_obj(&mut OBJ2, 3u8);
             let c: u8 = play_tiny_inline(b);
             a +% b +% c
         }

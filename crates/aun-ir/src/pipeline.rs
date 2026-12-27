@@ -505,6 +505,9 @@ where
     opt_config.prove_private_globals = opts.prove_private_globals;
     opt_config.excluded_private_globals = opts.excluded_private_globals.clone();
     opt_config.excluded_private_fns = opts.excluded_private_fns.clone();
+    if !opts.release {
+        opt_config.specialize_singleton_refs = false;
+    }
     if profile.disable_inlining_in_debug && !opts.release {
         opt_config.inline_policy.max_inline_rounds = 0;
     }

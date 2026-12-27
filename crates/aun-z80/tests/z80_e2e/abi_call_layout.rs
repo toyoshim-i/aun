@@ -1336,6 +1336,7 @@ fn z80_e2e_issue81_bc_pointer_survives_third_argument_load() {
         static mut S: u16 = 0u16;\n\
         static mut F: u8 = 0u8;\n\
         static mut CFG: Cfg = Cfg { col: 0u8, row: 0u16 };\n\
+        static mut CFG2: Cfg = Cfg { col: 0u8, row: 0u16 };\n\
         fn sum(p: &Sp) -> u16 { (p.trk as u16) +% (p.sec as u16) +% (p.nsec as u16) }\n";
     // (label, program body, `S` for F = 1, `S` for F = 0)
     let cases: &[(&str, &str, u16, u16)] = &[
@@ -1371,7 +1372,7 @@ fn z80_e2e_issue81_bc_pointer_survives_third_argument_load() {
             "caller holds its own pointer in IX",
             "#[inline(never)] fn f(p: &Sp, a: u8, b: u8) { S = S +% sum(p) +% (a as u16) +% (b as u16); }\n\
              #[inline(never)] fn g(cfg: &Cfg) { let c: bool = F != 0u8; f(if c { &HI } else { &LO }, 2u8, cfg.col); S = S +% cfg.row; }\n\
-             pub fn main() { S = 0u16; CFG.col = 20u8; CFG.row = 100u16; g(&CFG); }",
+             pub fn main() { S = 0u16; CFG.col = 20u8; CFG.row = 100u16; CFG2.col = 20u8; CFG2.row = 100u16; g(if F != 0u8 { &CFG } else { &CFG2 }); }",
             128,
             137,
         ),
@@ -1910,6 +1911,7 @@ fn z80_e2e_issue594_same_overlay_private_reg_param2_extra_and_ix_in_reg() {
             flags: u8,
         }
         static mut OBJ: Obj = Obj { x: 1u8, y: 2u8, vx: 3u8, vy: 4u8, flags: 0u8 };
+        static mut OBJ2: Obj = Obj { x: 1u8, y: 2u8, vx: 3u8, vy: 4u8, flags: 0u8 };
         static mut ACC: u8 = 0u8;
 
         fn noop_swap(ops: &const [LoadOp]) {
@@ -1954,7 +1956,7 @@ fn z80_e2e_issue594_same_overlay_private_reg_param2_extra_and_ix_in_reg() {
                     let r1: u8 = ovl_five_args(seed, 10u8, 20u8, 30u8, 40u8);
                     let r2: u8 = ovl_five_args(r1, 1u8, 2u8, 3u8, 4u8);
                     let r3: u8 = ovl_five_args(r2, 5u8, 6u8, 7u8, 8u8);
-                    let r4: u8 = ovl_mut_obj(&mut OBJ, 2u8);
+                    let r4: u8 = ovl_mut_obj(if seed == 255u8 { &mut OBJ2 } else { &mut OBJ }, 2u8);
                     let r5: u8 = ovl_pub_three(1u8, 2u8, 3u8);
                     r3 +% r4 +% r5
                 }

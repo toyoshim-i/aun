@@ -2055,6 +2055,7 @@ fn z80_e2e_issue546_lo0_signed_i16_cmp_and_speed_s16_helper_threshold() {
             y: i16,
         }
         static mut V: Vec2 = Vec2 { x: 0i16, y: 0i16 };
+        static mut V2: Vec2 = Vec2 { x: 0i16, y: 0i16 };
 
         #[inline(never)]
         #[hot]
@@ -2116,9 +2117,9 @@ fn z80_e2e_issue546_lo0_signed_i16_cmp_and_speed_s16_helper_threshold() {
             V.x = 1024i16;
             V.y = -1024i16;
             if check_lo0_ix_and_bool(&V) != 2u8 { return 30u8; }
-            V.x = 1025i16;
-            V.y = -1023i16;
-            if check_lo0_ix_and_bool(&V) != 5u8 { return 31u8; }
+            V2.x = 1025i16;
+            V2.y = -1023i16;
+            if check_lo0_ix_and_bool(&V2) != 5u8 { return 31u8; }
             0u8
         }
     "#;

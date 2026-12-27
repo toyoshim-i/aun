@@ -910,6 +910,7 @@ pub fn main() {
     BODIES[0u8].vx = 100i16;
     BODIES[0u8].vy = 200i16;
     let i: u8 = SEL;
+    let _ = hit(&mut BODIES[1u8], i);
     if hit(&mut BODIES[0u8], i) {
         SEL = 1u8;
     }
@@ -1202,11 +1203,14 @@ fn proj(b: &mut Ball, i: u8, px: q8_8) -> q8_8 {
 }
 
 static mut B: Ball = Ball { x: 1.0, y: 2.0 };
+static mut B2: Ball = Ball { x: 1.0, y: 2.0 };
 static mut R: q8_8 = 0.0;
+static mut R2: q8_8 = 0.0;
 static mut I: u8 = 0u8;
 static mut P: q8_8 = 0.5;
 
 pub fn main() {
+    R2 = proj(&mut B2, I, P);
     R = proj(&mut B, I, P);
 }
 "#;
@@ -1687,6 +1691,7 @@ static mut RES: u8 = 0u8;
 {hit_body}
 
 pub fn main() {{
+    let _ = hit(&mut BODIES[1], SEL);
     BODIES[0].x = 12i16;
     BODIES[0].y = 21i16;
     SEL = 0u8;
@@ -2051,6 +2056,9 @@ pub fn main() {
     B.vy = Vel::from_raw(-796i16);
     lift(&mut B);
     OUT[2] = B.vy.raw();
+
+    let mut b2: Ball = B;
+    lift(&mut b2);
 }
 "#;
     let mut prog = aun_front::compile_str(0, src).expect("front #810");

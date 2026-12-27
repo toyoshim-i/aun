@@ -890,7 +890,7 @@ fn z80_e2e_issue124_collide_walls_loop_carried_ptr_in_iy() {
 
         pub fn run(ws: u16) -> u16 {
             HITS = 0u16;
-            collide_ref(&mut ORBS[0], ws, 4u16);
+            collide_ref(if ws == 99u16 { &mut ORBS[1] } else { &mut ORBS[0] }, ws, 4u16);
             (ORBS[0].x as u16) +% (ORBS[0].vx as u16) +% HITS
         }
     "#;
@@ -2391,6 +2391,9 @@ fn z80_e2e_issue547_dual_struct_param_iy_and_live_ix_reload() {
             if B.vx != 17i16 { return 2u8; }
             if B.vy != 8i16 { return 3u8; }
             if B.extra != 55i16 { return 4u8; }
+            let mut b2: Ball = B;
+            let s2: WallSeg = S;
+            let _ = collide_wall_seg(&mut b2, &s2);
             0u8
         }
     "#;

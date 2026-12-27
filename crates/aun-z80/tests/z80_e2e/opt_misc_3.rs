@@ -381,6 +381,7 @@ fn z80_e2e_issue622_defer_a_call_arg_avoids_push_pop_af() {
         }
 
         static mut SLOT: Slot @ 0xC100;
+        static mut SLOT2: Slot @ 0xC120;
         static mut OUT: [u8; 3] @ 0xC110;
 
         #[inline(never)]
@@ -397,6 +398,8 @@ fn z80_e2e_issue622_defer_a_call_arg_avoids_push_pop_af() {
         }
 
         pub fn main() {
+            SLOT2.meta = 0x11u8;
+            tele_xor_dash(&mut SLOT2, 1u8, 2u8, 3u8, 4u8);
             SLOT.meta = 0x55u8;
             tele_xor_dash(&mut SLOT, 10u8, 20u8, 30u8, 40u8);
         }
@@ -624,6 +627,7 @@ fn z80_e2e_issue627_internal_abi_uses_free_b_d_with_ix_and_runtime_args() {
         }
 
         const SPR: [u8; 4] = [10u8, 20u8, 30u8, 40u8];
+        const SPR2: [u8; 4] = [10u8, 20u8, 30u8, 40u8];
         static mut SEC: [u8; 8] @ 0xC100;
         static mut OUT: [u8; 8] @ 0xC120;
         static mut ARGS: [u8; 6] @ 0xC130;
@@ -652,6 +656,7 @@ fn z80_e2e_issue627_internal_abi_uses_free_b_d_with_ix_and_runtime_args() {
 
         #[inline(never)]
         fn driver() {
+            draw_spr16(ARGS[0], ARGS[1], &SPR2, ARGS[2]);
             draw_spr16(ARGS[0], ARGS[1], &SPR, ARGS[2]);
             tele_push_sec(&mut SEC[0], ARGS[0], ARGS[1], ARGS[2], ARGS[3]);
             tele_step(ARGS[0], ARGS[1], ARGS[2], ARGS[3], ARGS[4], ARGS[5]);
@@ -712,6 +717,7 @@ fn z80_e2e_issue627_callee_keeps_untouched_d_and_tail_call_reg_args() {
         }
 
         const SPR: [u8; 4] = [10u8, 20u8, 30u8, 40u8];
+        const SPR2: [u8; 4] = [10u8, 20u8, 30u8, 40u8];
         static mut SEC: [u8; 2] @ 0xC100;
         static mut ARGS: [u8; 8] @ 0xC110;
         static mut OUT: [u8; 8] @ 0xC120;
@@ -757,6 +763,7 @@ fn z80_e2e_issue627_callee_keeps_untouched_d_and_tail_call_reg_args() {
 
         #[inline(never)]
         fn driver() {
+            draw_spr16(ARGS[0], ARGS[1], &SPR2, ARGS[2]);
             draw_spr16(ARGS[0], ARGS[1], &SPR, ARGS[2]);
             tele_push_sec(&mut SEC[0], ARGS[0], ARGS[1], ARGS[2], ARGS[3]);
             // Early-return path: SEC[1] == 10 must not overwrite OUT[4..8].
