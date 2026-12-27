@@ -1,5 +1,10 @@
 use super::remove_dead_pure_insts;
-use crate::cfg::Cfg;
+pub use crate::analysis::{
+    PtrOrigin, PtrValRoot, collect_escaped_slots, compute_ptr_origins,
+    compute_ptr_origins_with_cfg, escaped_slot_may_alias, ptr_may_alias, ranges_overlap_opt,
+    type_size_opt,
+};
+use crate::cfg::{Cfg, LocalSlotLiveness};
 use crate::*;
 use std::collections::{HashMap, HashSet};
 
@@ -9,357 +14,8 @@ pub fn compute_non_escaped_slot_liveness(
     cfg: &Cfg,
     escaped: &[bool],
 ) -> (Vec<HashSet<SlotId>>, Vec<HashSet<SlotId>>) {
-    let n = func.blocks.len();
-    let mut bb_use: Vec<HashSet<SlotId>> = vec![HashSet::new(); n];
-    let mut bb_def: Vec<HashSet<SlotId>> = vec![HashSet::new(); n];
-    for (bi, bb) in func.blocks.iter().enumerate() {
-        for inst in &bb.insts {
-            match inst {
-                IrInst::LoadLocal { slot, .. } => {
-                    let s = *slot as usize;
-                    if (s >= escaped.len() || !escaped[s]) && !bb_def[bi].contains(slot) {
-                        bb_use[bi].insert(*slot);
-                    }
-                }
-                IrInst::StoreLocal { slot, .. } => {
-                    let s = *slot as usize;
-                    if s >= escaped.len() || !escaped[s] {
-                        bb_def[bi].insert(*slot);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    let id_to_idx: HashMap<BlockId, usize> = func
-        .blocks
-        .iter()
-        .enumerate()
-        .map(|(i, b)| (b.id, i))
-        .collect();
-    let mut live_in: Vec<HashSet<SlotId>> = vec![HashSet::new(); n];
-    let mut live_out: Vec<HashSet<SlotId>> = vec![HashSet::new(); n];
-    loop {
-        let mut changed = false;
-        for bi in (0..n).rev() {
-            let bid = func.blocks[bi].id;
-            if !cfg.is_reachable(bid) {
-                continue;
-            }
-            let mut new_out: HashSet<SlotId> = HashSet::new();
-            for &succ in cfg.succs(bid) {
-                if let Some(&si) = id_to_idx.get(&succ) {
-                    new_out.extend(live_in[si].iter().copied());
-                }
-            }
-            let mut new_in = bb_use[bi].clone();
-            for &s in &new_out {
-                if !bb_def[bi].contains(&s) {
-                    new_in.insert(s);
-                }
-            }
-            if new_out != live_out[bi] || new_in != live_in[bi] {
-                live_out[bi] = new_out;
-                live_in[bi] = new_in;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    (live_in, live_out)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum PtrValRoot {
-    UnmodSlot(SlotId),
-    BlockSlotEpoch(SlotId, u32),
-    Ssa(ValueId),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PtrOrigin {
-    Global(u32, Option<u16>),
-    Local(SlotId, Option<u16>),
-    Val(PtrValRoot, Option<u16>),
-    Unknown,
-}
-
-pub fn type_size_opt(
-    ty: &IrType,
-    structs: &[StructDef],
-    machines: &[MachineDef],
-    layout: DataLayout,
-) -> Option<u16> {
-    match ty {
-        IrType::Struct(id) if (*id as usize) >= structs.len() => None,
-        IrType::Machine(id) if (*id as usize) >= machines.len() => None,
-        IrType::Array { elem, .. } | IrType::Pool { elem, .. } | IrType::Queue { elem, .. } => {
-            type_size_opt(elem, structs, machines, layout)?;
-            Some(ty.byte_size_with_layout(structs, machines, layout))
-        }
-        _ => Some(ty.byte_size_with_layout(structs, machines, layout)),
-    }
-}
-
-pub fn collect_escaped_slots(func: &IrFunction) -> Vec<bool> {
-    let mut escaped = func.escaped_locals();
-    for bb in &func.blocks {
-        for inst in &bb.insts {
-            if let IrInst::AddrLocal { slot, .. } = inst {
-                let s = *slot as usize;
-                if s < escaped.len() {
-                    escaped[s] = true;
-                }
-            }
-        }
-    }
-    escaped
-}
-
-pub fn compute_ptr_origins(
-    func: &IrFunction,
-    escaped: &[bool],
-    intra_block_idx: Option<usize>,
-) -> HashMap<ValueId, PtrOrigin> {
-    let mut const_vals: HashMap<ValueId, i64> = HashMap::new();
-    let mut written_slots: HashSet<SlotId> = HashSet::new();
-    for bb in &func.blocks {
-        for inst in &bb.insts {
-            match inst {
-                IrInst::ConstInt { dst, val, .. } => {
-                    const_vals.insert(*dst, *val);
-                }
-                IrInst::StoreLocal { slot, .. } => {
-                    written_slots.insert(*slot);
-                }
-                _ => {}
-            }
-        }
-    }
-    let mut origins: HashMap<ValueId, PtrOrigin> = HashMap::new();
-    let cfg = Cfg::build(func);
-    let blocks_to_scan: Vec<usize> = if let Some(bi) = intra_block_idx {
-        vec![bi]
-    } else {
-        cfg.rpo_indices().to_vec()
-    };
-
-    for bi in blocks_to_scan {
-        let mut slot_epochs: HashMap<SlotId, u32> = HashMap::new();
-        let mut slot_origins: HashMap<SlotId, PtrOrigin> = HashMap::new();
-        for inst in &func.blocks[bi].insts {
-            match inst {
-                IrInst::AddrGlobal { dst, global } => {
-                    origins.insert(*dst, PtrOrigin::Global(*global, Some(0)));
-                }
-                IrInst::AddrLocal { dst, slot } => {
-                    origins.insert(*dst, PtrOrigin::Local(*slot, Some(0)));
-                }
-                IrInst::LoadLocal { dst, slot, .. } => {
-                    let s = *slot as usize;
-                    let is_esc = s < escaped.len() && escaped[s];
-                    if intra_block_idx.is_some()
-                        && !is_esc
-                        && let Some(&orig) = slot_origins.get(slot)
-                    {
-                        origins.insert(*dst, orig);
-                    } else {
-                        let root = if intra_block_idx.is_some() && !is_esc {
-                            let ep = slot_epochs.get(slot).copied().unwrap_or(0);
-                            PtrValRoot::BlockSlotEpoch(*slot, ep)
-                        } else if !is_esc && !written_slots.contains(slot) {
-                            PtrValRoot::UnmodSlot(*slot)
-                        } else {
-                            PtrValRoot::Ssa(*dst)
-                        };
-                        origins.insert(*dst, PtrOrigin::Val(root, Some(0)));
-                    }
-                }
-                IrInst::StoreLocal { slot, val, .. } => {
-                    if intra_block_idx.is_some() {
-                        let ep = slot_epochs.entry(*slot).or_insert(0);
-                        *ep += 1;
-                        let s = *slot as usize;
-                        let is_esc = s < escaped.len() && escaped[s];
-                        if !is_esc && let Some(&orig) = origins.get(val) {
-                            slot_origins.insert(*slot, orig);
-                        } else {
-                            slot_origins.remove(slot);
-                        }
-                    }
-                }
-                IrInst::FieldAddr {
-                    dst,
-                    base,
-                    byte_offset,
-                } => {
-                    let parent = origins
-                        .get(base)
-                        .copied()
-                        .unwrap_or(PtrOrigin::Val(PtrValRoot::Ssa(*base), Some(0)));
-                    let next = match parent {
-                        PtrOrigin::Global(g, o) => {
-                            PtrOrigin::Global(g, o.and_then(|v| v.checked_add(*byte_offset)))
-                        }
-                        PtrOrigin::Local(s, o) => {
-                            PtrOrigin::Local(s, o.and_then(|v| v.checked_add(*byte_offset)))
-                        }
-                        PtrOrigin::Val(r, o) => {
-                            PtrOrigin::Val(r, o.and_then(|v| v.checked_add(*byte_offset)))
-                        }
-                        PtrOrigin::Unknown => PtrOrigin::Unknown,
-                    };
-                    origins.insert(*dst, next);
-                }
-                IrInst::IndexAddr {
-                    dst,
-                    base,
-                    index,
-                    elem_size,
-                    len,
-                    ..
-                } => {
-                    let const_off = const_vals
-                        .get(index)
-                        .copied()
-                        .filter(|&c| *len == 0 || (c >= 0 && (c as u32) < *len))
-                        .and_then(|c| u16::try_from(c).ok())
-                        .and_then(|i| i.checked_mul(*elem_size));
-                    let parent = origins
-                        .get(base)
-                        .copied()
-                        .unwrap_or(PtrOrigin::Val(PtrValRoot::Ssa(*base), Some(0)));
-                    let next = match parent {
-                        PtrOrigin::Global(g, o) => PtrOrigin::Global(
-                            g,
-                            o.and_then(|v| const_off.and_then(|k| v.checked_add(k))),
-                        ),
-                        PtrOrigin::Local(s, o) => PtrOrigin::Local(
-                            s,
-                            o.and_then(|v| const_off.and_then(|k| v.checked_add(k))),
-                        ),
-                        PtrOrigin::Val(r, o) => PtrOrigin::Val(
-                            r,
-                            o.and_then(|v| const_off.and_then(|k| v.checked_add(k))),
-                        ),
-                        PtrOrigin::Unknown => PtrOrigin::Unknown,
-                    };
-                    origins.insert(*dst, next);
-                }
-                IrInst::Cast { dst, val, .. } => {
-                    if let Some(&o) = origins.get(val) {
-                        origins.insert(*dst, o);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    origins
-}
-
-pub fn ranges_overlap_opt(
-    o1: Option<u16>,
-    s1: Option<u16>,
-    o2: Option<u16>,
-    s2: Option<u16>,
-) -> bool {
-    let (Some(a), Some(sa), Some(b), Some(sb)) = (o1, s1, o2, s2) else {
-        return true;
-    };
-    let a_end = (a as u32) + (sa.max(1) as u32);
-    let b_end = (b as u32) + (sb.max(1) as u32);
-    (a as u32) < b_end && (b as u32) < a_end
-}
-
-fn states_are_ancestor_descendant(machines: &[MachineDef], mid: u32, s1: u8, s2: u8) -> bool {
-    let Some(mdef) = machines.get(mid as usize) else {
-        return false;
-    };
-    let is_ancestor = |anc: u8, mut cur: u8| -> bool {
-        for _ in 0..mdef.states.len() {
-            let Some(st) = mdef.states.get(cur as usize) else {
-                return false;
-            };
-            let Some(p) = st.parent else {
-                return false;
-            };
-            if p == anc {
-                return true;
-            }
-            cur = p;
-        }
-        false
-    };
-    is_ancestor(s1, s2) || is_ancestor(s2, s1)
-}
-
-pub fn ptr_may_alias(
-    origins: &HashMap<ValueId, PtrOrigin>,
-    a1: ValueId,
-    s1: Option<u16>,
-    a2: ValueId,
-    s2: Option<u16>,
-    globals: &[IrGlobal],
-    machines: &[MachineDef],
-) -> bool {
-    let o1 = origins.get(&a1).copied().unwrap_or(PtrOrigin::Unknown);
-    let o2 = origins.get(&a2).copied().unwrap_or(PtrOrigin::Unknown);
-    match (o1, o2) {
-        (PtrOrigin::Global(g1, off1), PtrOrigin::Global(g2, off2)) => {
-            if g1 == g2 {
-                ranges_overlap_opt(off1, s1, off2, s2)
-            } else {
-                let disjoint = match (globals.get(g1 as usize), globals.get(g2 as usize)) {
-                    (Some(ga), Some(gb))
-                        if ga.fixed_addr.is_none()
-                            && !ga.is_extern
-                            && gb.fixed_addr.is_none()
-                            && !gb.is_extern =>
-                    {
-                        match (ga.owner_state, gb.owner_state) {
-                            // Resident globals never overlap any other resident or state-scoped
-                            // global in Uchiguri layout (#595).
-                            (None, _) | (_, None) => true,
-                            // Distinct globals in different machines, the same state, or an
-                            // ancestor/descendant pair are simultaneously live and never share
-                            // storage; only mutually exclusive sibling states can overlap.
-                            (Some((m1, st1)), Some((m2, st2))) => {
-                                m1 != m2
-                                    || st1 == st2
-                                    || states_are_ancestor_descendant(machines, m1, st1, st2)
-                            }
-                        }
-                    }
-                    _ => false,
-                };
-                !disjoint
-            }
-        }
-        (PtrOrigin::Local(l1, off1), PtrOrigin::Local(l2, off2)) => {
-            l1 == l2 && ranges_overlap_opt(off1, s1, off2, s2)
-        }
-        (PtrOrigin::Global(..), PtrOrigin::Local(..))
-        | (PtrOrigin::Local(..), PtrOrigin::Global(..)) => false,
-        (PtrOrigin::Val(r1, off1), PtrOrigin::Val(r2, off2)) if r1 == r2 => {
-            ranges_overlap_opt(off1, s1, off2, s2)
-        }
-        _ => true,
-    }
-}
-
-pub fn escaped_slot_may_alias(
-    origins: &HashMap<ValueId, PtrOrigin>,
-    addr: ValueId,
-    slot: SlotId,
-) -> bool {
-    match origins.get(&addr).copied().unwrap_or(PtrOrigin::Unknown) {
-        PtrOrigin::Global(..) => false,
-        PtrOrigin::Local(s, _) => s == slot,
-        _ => true,
-    }
+    let live = LocalSlotLiveness::compute_non_escaped(cfg, func, escaped);
+    (live.live_in, live.live_out)
 }
 
 fn is_bank_transparent_for_load(
@@ -471,8 +127,9 @@ pub fn sink_cold_guard_spills_with_layout(
     }
     let mut any_changed = false;
 
+    // Moving instructions between existing blocks preserves CFG edges across rounds.
+    let cfg = Cfg::build(func);
     for _round in 0..16 {
-        let cfg = Cfg::build(func);
         // Treat ANY slot referenced by `AddrLocal` (not only `escaped_locals()`, since inlined
         // `LoadPtr`/`StorePtr` on `AddrLocal` also accesses the slot indirectly) as opaque.
         let escaped = collect_escaped_slots(func);
@@ -1061,10 +718,10 @@ pub fn sink_cold_loads_with_layout(
     }
     let mut any_changed = false;
 
+    let cfg = Cfg::build(func);
     for _round in 0..8 {
-        let cfg = Cfg::build(func);
         let escaped = collect_escaped_slots(func);
-        let origins = compute_ptr_origins(func, &escaped, None);
+        let origins = compute_ptr_origins_with_cfg(func, &cfg, &escaped);
         let id_to_idx: HashMap<BlockId, usize> = func
             .blocks
             .iter()

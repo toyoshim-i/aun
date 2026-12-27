@@ -3,6 +3,7 @@
 
 use crate::{BlockId, BranchHint, IrFunction, IrInst, SlotId, Terminator};
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::OnceLock;
 
 /// A natural loop identified by a back-edge `latch -> header` where `header` dominates `latch`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12,7 +13,17 @@ pub struct NaturalLoop {
     pub body: BTreeSet<BlockId>,
 }
 
-/// Control-flow and dominance analysis for a single `IrFunction`.
+#[derive(Debug, Clone)]
+struct DomTree {
+    idom_idx: Vec<Option<usize>>,
+    dom_children: Vec<Vec<BlockId>>,
+}
+
+/// Control-flow and on-demand dominance/loop analysis for a single `IrFunction`.
+///
+/// Building a [`Cfg`] only computes edges, reachability, and RPO in $O(V + E)$.
+/// The dominator tree, dominance frontiers, and natural loops are computed lazily
+/// on first query and cached inside [`OnceLock`] cells.
 #[derive(Debug, Clone)]
 pub struct Cfg {
     id_to_idx: HashMap<BlockId, usize>,
@@ -22,16 +33,18 @@ pub struct Cfg {
     rpo_indices: Vec<usize>,
     rpo_ids: Vec<BlockId>,
     rpo_num: Vec<Option<usize>>,
+    succ_indices: Vec<Vec<usize>>,
+    pred_indices: Vec<Vec<usize>>,
     succs: Vec<Vec<BlockId>>,
     preds: Vec<Vec<BlockId>>,
-    idom_idx: Vec<Option<usize>>,
-    dom_children: Vec<Vec<BlockId>>,
-    df: Vec<Vec<BlockId>>,
-    loops: Vec<NaturalLoop>,
+    dom: OnceLock<DomTree>,
+    df: OnceLock<Vec<Vec<BlockId>>>,
+    loops: OnceLock<Vec<NaturalLoop>>,
 }
 
 impl Cfg {
-    /// Builds CFG, dominator tree, dominance frontiers, and natural loops for `func`.
+    /// Builds the control-flow graph, reachability, and RPO for `func`.
+    /// Dominators, dominance frontiers, and natural loops are computed lazily on demand.
     pub fn build(func: &IrFunction) -> Self {
         let num_blocks = func.blocks.len();
         let mut id_to_idx = HashMap::with_capacity(num_blocks);
@@ -114,104 +127,6 @@ impl Cfg {
             rpo_num[idx] = Some(pos);
         }
 
-        // Cooper-Harvey-Kennedy iterative dominator algorithm.
-        let mut idom_idx: Vec<Option<usize>> = vec![None; num_blocks];
-        if let Some(entry) = entry_idx {
-            idom_idx[entry] = Some(entry);
-            let mut changed = true;
-            while changed {
-                changed = false;
-                for &b in rpo_indices.iter().skip(1) {
-                    let mut new_idom: Option<usize> = None;
-                    for &p in &pred_indices[b] {
-                        if idom_idx[p].is_some() {
-                            new_idom = Some(match new_idom {
-                                None => p,
-                                Some(cur) => intersect(p, cur, &idom_idx, &rpo_num),
-                            });
-                        }
-                    }
-                    if new_idom.is_some() && idom_idx[b] != new_idom {
-                        idom_idx[b] = new_idom;
-                        changed = true;
-                    }
-                }
-            }
-        }
-
-        // Dominator tree children (ordered by RPO).
-        let mut dom_children = vec![Vec::new(); num_blocks];
-        for &b in rpo_indices.iter().skip(1) {
-            if let Some(parent) = idom_idx[b] {
-                dom_children[parent].push(idx_to_id[b]);
-            }
-        }
-
-        // Dominance frontiers (Cooper-Harvey-Kennedy algorithm).
-        let mut df_sets: Vec<BTreeSet<BlockId>> = vec![BTreeSet::new(); num_blocks];
-        for &b in &rpo_indices {
-            let reach_preds: Vec<usize> = pred_indices[b]
-                .iter()
-                .copied()
-                .filter(|&p| reachable[p])
-                .collect();
-            if reach_preds.len() >= 2 {
-                let b_idom = idom_idx[b].expect("reachable join node must have idom");
-                let b_id = idx_to_id[b];
-                for p in reach_preds {
-                    let mut runner = p;
-                    while runner != b_idom {
-                        df_sets[runner].insert(b_id);
-                        runner = idom_idx[runner].expect("dominator chain must reach entry");
-                    }
-                }
-            }
-        }
-        let df: Vec<Vec<BlockId>> = df_sets
-            .into_iter()
-            .map(|s| s.into_iter().collect())
-            .collect();
-
-        // Natural loop detection via back-edges `latch -> header` where `header` dominates `latch`.
-        let mut loops = Vec::new();
-        for &latch in &rpo_indices {
-            for &header in &succ_indices[latch] {
-                if dominates_idx(header, latch, entry_idx, &reachable, &idom_idx) {
-                    let mut body_idx = BTreeSet::new();
-                    body_idx.insert(header);
-                    body_idx.insert(latch);
-                    if latch != header {
-                        let mut worklist = vec![latch];
-                        while let Some(node) = worklist.pop() {
-                            for &p in &pred_indices[node] {
-                                if reachable[p] && body_idx.insert(p) {
-                                    worklist.push(p);
-                                }
-                            }
-                        }
-                    }
-                    let body: BTreeSet<BlockId> =
-                        body_idx.into_iter().map(|i| idx_to_id[i]).collect();
-                    loops.push(NaturalLoop {
-                        header: idx_to_id[header],
-                        latch: idx_to_id[latch],
-                        body,
-                    });
-                }
-            }
-        }
-        loops.sort_by_key(|lp| {
-            let h_rpo = id_to_idx
-                .get(&lp.header)
-                .and_then(|&i| rpo_num[i])
-                .unwrap_or(usize::MAX);
-            let l_rpo = id_to_idx
-                .get(&lp.latch)
-                .and_then(|&i| rpo_num[i])
-                .unwrap_or(usize::MAX);
-            (h_rpo, l_rpo)
-        });
-
         Self {
             id_to_idx,
             idx_to_id,
@@ -220,13 +135,88 @@ impl Cfg {
             rpo_indices,
             rpo_ids,
             rpo_num,
+            succ_indices,
+            pred_indices,
             succs,
             preds,
-            idom_idx,
-            dom_children,
-            df,
-            loops,
+            dom: OnceLock::new(),
+            df: OnceLock::new(),
+            loops: OnceLock::new(),
         }
+    }
+
+    fn dom_tree(&self) -> &DomTree {
+        self.dom.get_or_init(|| {
+            let num_blocks = self.idx_to_id.len();
+            // Cooper-Harvey-Kennedy iterative dominator algorithm.
+            let mut idom_idx: Vec<Option<usize>> = vec![None; num_blocks];
+            if let Some(entry) = self.entry_idx {
+                idom_idx[entry] = Some(entry);
+                let mut changed = true;
+                while changed {
+                    changed = false;
+                    for &b in self.rpo_indices.iter().skip(1) {
+                        let mut new_idom: Option<usize> = None;
+                        for &p in &self.pred_indices[b] {
+                            if idom_idx[p].is_some() {
+                                new_idom = Some(match new_idom {
+                                    None => p,
+                                    Some(cur) => intersect(p, cur, &idom_idx, &self.rpo_num),
+                                });
+                            }
+                        }
+                        if new_idom.is_some() && idom_idx[b] != new_idom {
+                            idom_idx[b] = new_idom;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            let mut dom_children = vec![Vec::new(); num_blocks];
+            for &b in self.rpo_indices.iter().skip(1) {
+                if let Some(parent) = idom_idx[b] {
+                    dom_children[parent].push(self.idx_to_id[b]);
+                }
+            }
+            DomTree {
+                idom_idx,
+                dom_children,
+            }
+        })
+    }
+
+    fn df_table(&self) -> &[Vec<BlockId>] {
+        self.df.get_or_init(|| {
+            let num_blocks = self.idx_to_id.len();
+            let idom_idx = &self.dom_tree().idom_idx;
+            let mut df_sets: Vec<BTreeSet<BlockId>> = vec![BTreeSet::new(); num_blocks];
+            for &b in &self.rpo_indices {
+                let reach_preds: Vec<usize> = self.pred_indices[b]
+                    .iter()
+                    .copied()
+                    .filter(|&p| self.reachable[p])
+                    .collect();
+                if reach_preds.len() >= 2 {
+                    let b_idom = idom_idx[b].expect("reachable join node must have idom");
+                    let b_id = self.idx_to_id[b];
+                    for p in reach_preds {
+                        let mut runner = p;
+                        while runner != b_idom {
+                            df_sets[runner].insert(b_id);
+                            runner = idom_idx[runner].expect("dominator chain must reach entry");
+                        }
+                    }
+                }
+            }
+            df_sets
+                .into_iter()
+                .map(|s| s.into_iter().collect())
+                .collect()
+        })
+    }
+
+    pub fn block_idx(&self, bb: BlockId) -> Option<usize> {
+        self.id_to_idx.get(&bb).copied()
     }
 
     pub fn num_blocks(&self) -> usize {
@@ -280,19 +270,21 @@ impl Cfg {
         if Some(idx) == self.entry_idx || !self.reachable[idx] {
             return None;
         }
-        self.idom_idx[idx].map(|parent| self.idx_to_id[parent])
+        self.dom_tree().idom_idx[idx].map(|parent| self.idx_to_id[parent])
     }
 
     /// Direct children of `bb` in the dominator tree.
     pub fn dom_children(&self, bb: BlockId) -> &[BlockId] {
         self.id_to_idx
             .get(&bb)
-            .map_or(&[], |&idx| &self.dom_children[idx])
+            .map_or(&[], |&idx| &self.dom_tree().dom_children[idx])
     }
 
     /// Dominance frontier of `bb`.
     pub fn df(&self, bb: BlockId) -> &[BlockId] {
-        self.id_to_idx.get(&bb).map_or(&[], |&idx| &self.df[idx])
+        self.id_to_idx
+            .get(&bb)
+            .map_or(&[], |&idx| &self.df_table()[idx])
     }
 
     /// Returns `true` if reachable block `a` dominates reachable block `b`.
@@ -308,7 +300,7 @@ impl Cfg {
             b_idx,
             self.entry_idx,
             &self.reachable,
-            &self.idom_idx,
+            &self.dom_tree().idom_idx,
         )
     }
 
@@ -318,7 +310,50 @@ impl Cfg {
     }
 
     pub fn natural_loops(&self) -> &[NaturalLoop] {
-        &self.loops
+        self.loops.get_or_init(|| {
+            let idom_idx = &self.dom_tree().idom_idx;
+            let mut loops = Vec::new();
+            for &latch in &self.rpo_indices {
+                for &header in &self.succ_indices[latch] {
+                    if dominates_idx(header, latch, self.entry_idx, &self.reachable, idom_idx) {
+                        let mut body_idx = BTreeSet::new();
+                        body_idx.insert(header);
+                        body_idx.insert(latch);
+                        if latch != header {
+                            let mut worklist = vec![latch];
+                            while let Some(node) = worklist.pop() {
+                                for &p in &self.pred_indices[node] {
+                                    if self.reachable[p] && body_idx.insert(p) {
+                                        worklist.push(p);
+                                    }
+                                }
+                            }
+                        }
+                        let body: BTreeSet<BlockId> =
+                            body_idx.into_iter().map(|i| self.idx_to_id[i]).collect();
+                        loops.push(NaturalLoop {
+                            header: self.idx_to_id[header],
+                            latch: self.idx_to_id[latch],
+                            body,
+                        });
+                    }
+                }
+            }
+            loops.sort_by_key(|lp| {
+                let h_rpo = self
+                    .id_to_idx
+                    .get(&lp.header)
+                    .and_then(|&i| self.rpo_num[i])
+                    .unwrap_or(usize::MAX);
+                let l_rpo = self
+                    .id_to_idx
+                    .get(&lp.latch)
+                    .and_then(|&i| self.rpo_num[i])
+                    .unwrap_or(usize::MAX);
+                (h_rpo, l_rpo)
+            });
+            loops
+        })
     }
 
     /// Whether `to` is reachable from `from` without passing through `avoid`.
@@ -375,39 +410,15 @@ impl Cfg {
     /// the loop header nor dominating all loop latches) are discounted by half
     /// (minimum 1) relative to unconditional loop-body / latch blocks.
     pub fn block_weights(&self, func: &IrFunction) -> Vec<usize> {
-        let n = func.blocks.len();
-        let mut merged_loops: HashMap<BlockId, (BTreeSet<BlockId>, Vec<BlockId>)> = HashMap::new();
-        for lp in self.natural_loops() {
-            let entry = merged_loops.entry(lp.header).or_default();
-            entry.0.extend(lp.body.iter().copied());
-            if !entry.1.contains(&lp.latch) {
-                entry.1.push(lp.latch);
-            }
-        }
-        let mut loop_depth = vec![0u32; n];
-        let mut innermost_loop: Vec<Option<(usize, BlockId)>> = vec![None; n];
-        for (&header, (body, _)) in &merged_loops {
-            let len = body.len();
-            for &b in body {
-                if let Some(&bi) = self.id_to_idx.get(&b) {
-                    loop_depth[bi] += 1;
-                    if innermost_loop[bi]
-                        .is_none_or(|(best_len, best_hdr)| (len, header) < (best_len, best_hdr))
-                    {
-                        innermost_loop[bi] = Some((len, header));
-                    }
-                }
-            }
-        }
+        let loop_info = crate::analysis::LoopInfo::compute(self, func);
         func.blocks
             .iter()
             .enumerate()
             .map(|(bi, bb)| {
-                let bw = 1usize << (loop_depth[bi] + 1).min(4);
-                if let Some((_, hdr)) = innermost_loop[bi]
-                    && bb.id != hdr
-                    && let Some((_, latches)) = merged_loops.get(&hdr)
-                    && !latches.iter().all(|&l| self.dominates(bb.id, l))
+                let bw = 1usize << (loop_info.depth(bi) + 1).min(4);
+                if let Some(lp) = loop_info.innermost(bi)
+                    && bb.id != lp.header
+                    && !lp.latches.iter().all(|&l| self.dominates(bb.id, l))
                 {
                     (bw / 2).max(1)
                 } else {
@@ -567,6 +578,22 @@ pub struct LocalSlotLiveness {
 impl LocalSlotLiveness {
     /// Computes backward CFG liveness for all `LocalSlot`s in `slots`.
     pub fn compute(cfg: &Cfg, func: &IrFunction, slots: &HashSet<SlotId>) -> Self {
+        Self::compute_filtered(cfg, func, |slot| slots.contains(&slot))
+    }
+
+    /// Computes backward CFG liveness for all non-escaped `LocalSlot`s (`!escaped[slot]`).
+    pub fn compute_non_escaped(cfg: &Cfg, func: &IrFunction, escaped: &[bool]) -> Self {
+        Self::compute_filtered(cfg, func, |slot| {
+            let s = slot as usize;
+            s >= escaped.len() || !escaped[s]
+        })
+    }
+
+    fn compute_filtered(
+        cfg: &Cfg,
+        func: &IrFunction,
+        mut include_slot: impl FnMut(SlotId) -> bool,
+    ) -> Self {
         let n_bbs = func.blocks.len();
         let mut use_sets: Vec<HashSet<SlotId>> = vec![HashSet::new(); n_bbs];
         let mut def_sets: Vec<HashSet<SlotId>> = vec![HashSet::new(); n_bbs];
@@ -577,13 +604,13 @@ impl LocalSlotLiveness {
             }
             for inst in &bb.insts {
                 match inst {
-                    IrInst::LoadLocal { slot, .. } if slots.contains(slot) => {
+                    IrInst::LoadLocal { slot, .. } if include_slot(*slot) => {
                         touch_bbs.entry(*slot).or_default().insert(bi);
                         if !def_sets[bi].contains(slot) {
                             use_sets[bi].insert(*slot);
                         }
                     }
-                    IrInst::StoreLocal { slot, .. } if slots.contains(slot) => {
+                    IrInst::StoreLocal { slot, .. } if include_slot(*slot) => {
                         touch_bbs.entry(*slot).or_default().insert(bi);
                         def_sets[bi].insert(*slot);
                     }
@@ -760,8 +787,17 @@ mod tests {
         ]);
 
         let cfg = Cfg::build(&func);
+        // Lazy verification: building Cfg computes only graph + RPO; dom/df/loops stay empty.
+        assert!(cfg.dom.get().is_none());
+        assert!(cfg.df.get().is_none());
+        assert!(cfg.loops.get().is_none());
+
         assert_eq!(cfg.idom(0), None);
+        assert!(cfg.dom.get().is_none());
         assert_eq!(cfg.idom(1), Some(0));
+        assert!(cfg.dom.get().is_some());
+        assert!(cfg.df.get().is_none());
+        assert!(cfg.loops.get().is_none());
         assert_eq!(cfg.idom(2), Some(0));
         assert_eq!(cfg.idom(3), Some(0));
 
@@ -810,8 +846,17 @@ mod tests {
         ]);
 
         let cfg = Cfg::build(&func);
+        // Lazy verification: building Cfg computes only graph + RPO; dom/df/loops stay empty.
+        assert!(cfg.dom.get().is_none());
+        assert!(cfg.df.get().is_none());
+        assert!(cfg.loops.get().is_none());
+
         assert_eq!(cfg.idom(0), None);
+        assert!(cfg.dom.get().is_none());
         assert_eq!(cfg.idom(1), Some(0));
+        assert!(cfg.dom.get().is_some());
+        assert!(cfg.df.get().is_none());
+        assert!(cfg.loops.get().is_none());
         assert_eq!(cfg.idom(2), Some(1));
         assert_eq!(cfg.idom(3), Some(1));
 

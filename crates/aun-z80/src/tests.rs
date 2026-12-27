@@ -826,7 +826,7 @@ fn static_struct_array_ix_promotion_analysis_and_soundness() {
     let mut prog = aun_front::compile_str(0, src).expect("front compile");
     aun_ir::opt::optimize_program(&mut prog);
     loop_opt::optimize_z80_program(&mut prog, true);
-    let analysis = analysis::ProgramAnalysis::analyze(&prog);
+    let analysis = crate::analysis::ProgramAnalysis::analyze(&prog);
     let fa_of = |name: &str| {
         let idx = prog.functions.iter().position(|f| f.name == name).unwrap();
         &analysis.fns[idx]
@@ -933,7 +933,7 @@ fn post_inline_static_ix_base_cse_with_branches_and_ref_aliases() {
     let mut prog = aun_front::compile_str(0, src).expect("front compile");
     aun_ir::opt::optimize_program(&mut prog);
     loop_opt::optimize_z80_program(&mut prog, true);
-    let analysis = analysis::ProgramAnalysis::analyze(&prog);
+    let analysis = crate::analysis::ProgramAnalysis::analyze(&prog);
     let fn_idx = prog
         .functions
         .iter()

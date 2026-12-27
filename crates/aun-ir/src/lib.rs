@@ -1,5 +1,6 @@
 //! Target-independent intermediate representation (`aun-ir`) and middle-end passes.
 
+pub mod analysis;
 pub mod backend;
 pub mod bcd;
 pub mod blob_synth;
