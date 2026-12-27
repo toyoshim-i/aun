@@ -250,7 +250,7 @@ pub fn partition_program_with_limits(
                             has_call = true;
                             has_indirect_call = true;
                         }
-                        IrInst::InlineAsm { .. } => {
+                        IrInst::InlineAsm(_) => {
                             has_asm = true;
                         }
                         _ => {}

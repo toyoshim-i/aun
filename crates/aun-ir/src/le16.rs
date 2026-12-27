@@ -69,7 +69,7 @@ pub fn detect_le16_loads(
                 | IrInst::Call { .. }
                 | IrInst::StateTransition { .. }
                 | IrInst::StateDispatch { .. }
-                | IrInst::InlineAsm { .. }
+                | IrInst::InlineAsm(_)
         )
     };
 

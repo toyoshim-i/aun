@@ -817,14 +817,14 @@ impl<'a> CodegenPi32v2<'a> {
         let mut asm_clob_mask: u16 = 0;
         for bb in &f.blocks {
             for inst in &bb.insts {
-                if let IrInst::InlineAsm {
-                    inputs,
-                    outputs,
-                    dst,
-                    clobbers,
-                    ..
-                } = inst
-                {
+                if let IrInst::InlineAsm(asm) = inst {
+                    let aun_ir::InlineAsmInst {
+                        inputs,
+                        outputs,
+                        dst,
+                        clobbers,
+                        ..
+                    } = asm.as_ref();
                     if let Some(cs) = clobbers {
                         for r in cs
                             .iter()
@@ -2045,14 +2045,15 @@ impl<'a> CodegenPi32v2<'a> {
                 let _ = writeln!(self.asm, "\tcsync");
                 let _ = writeln!(self.asm, "\tsti");
             }
-            IrInst::InlineAsm {
-                template,
-                inputs,
-                outputs,
-                dst,
-                clobbers,
-            } => {
-                self.emit_inline_asm(fid, template, inputs, outputs, dst, clobbers)?;
+            IrInst::InlineAsm(asm) => {
+                self.emit_inline_asm(
+                    fid,
+                    &asm.template,
+                    &asm.inputs,
+                    &asm.outputs,
+                    &asm.dst,
+                    &asm.clobbers,
+                )?;
             }
             IrInst::Assert { cond, .. } | IrInst::Check { cond, .. } => {
                 let ok_lbl = self.fresh_lbl("assert_ok");

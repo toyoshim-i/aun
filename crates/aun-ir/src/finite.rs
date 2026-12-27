@@ -479,8 +479,8 @@ fn eligible_private_fns(p: &IrProgram, excluded_fns: &[u32]) -> HashSet<u32> {
                     } => {
                         addr_taken_fns.insert(*func);
                     }
-                    IrInst::InlineAsm { template, .. } => {
-                        for id in asm_identifiers(template) {
+                    IrInst::InlineAsm(asm) => {
+                        for id in asm_identifiers(&asm.template) {
                             asm_idents.insert(id.to_string());
                         }
                     }
@@ -948,8 +948,8 @@ fn global_values(
         }
         for b in &f.blocks {
             for i in &b.insts {
-                if let IrInst::InlineAsm { template, .. } = i {
-                    let idents = asm_identifiers(template);
+                if let IrInst::InlineAsm(asm) = i {
+                    let idents = asm_identifiers(&asm.template);
                     if idents.contains("__aun_ram") {
                         return (HashMap::new(), HashMap::new(), ptr_params);
                     }
@@ -1321,8 +1321,8 @@ fn param_values(
                     } => {
                         addr_taken_fns.insert(*func);
                     }
-                    IrInst::InlineAsm { template, .. } => {
-                        for id in asm_identifiers(template) {
+                    IrInst::InlineAsm(asm) => {
+                        for id in asm_identifiers(&asm.template) {
                             asm_idents.insert(id.to_string());
                         }
                     }

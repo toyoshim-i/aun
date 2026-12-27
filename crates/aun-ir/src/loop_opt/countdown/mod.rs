@@ -1168,7 +1168,7 @@ pub fn convert_trip_counters_to_countdown(func: &mut IrFunction) -> bool {
                 IrInst::Call { .. }
                     | IrInst::ExternCall { .. }
                     | IrInst::CallIndirect { .. }
-                    | IrInst::InlineAsm { .. }
+                    | IrInst::InlineAsm(_)
             )
         };
         let dom_depth = |b: BlockId| -> usize {

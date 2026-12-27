@@ -197,7 +197,7 @@ pub fn is_fn_spillable_to_secondary_space(program: &IrProgram, fid: usize) -> bo
     for bb in &f.blocks {
         for inst in &bb.insts {
             match inst {
-                IrInst::InlineAsm { .. }
+                IrInst::InlineAsm(_)
                 | IrInst::PortOut { .. }
                 | IrInst::PortBitOut { .. }
                 | IrInst::BankEnter { .. }
@@ -662,8 +662,10 @@ pub fn partition_program(
                     IrInst::AddrGlobal { global, .. } => {
                         record_rom_ref(*global as usize, u_owner);
                     }
-                    IrInst::InlineAsm { template, .. } if !rom_sym_to_gid.is_empty() => {
-                        for tok in template.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    IrInst::InlineAsm(asm) if !rom_sym_to_gid.is_empty() => {
+                        for tok in asm
+                            .template
+                            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
                         {
                             if let Some(&gid) = rom_sym_to_gid.get(tok) {
                                 record_rom_ref(gid, u_owner);
@@ -937,8 +939,8 @@ pub fn clone_overlay_helpers(program: &mut IrProgram) {
                     } => {
                         pinned.insert(*cid as usize);
                     }
-                    IrInst::InlineAsm { template, .. } => {
-                        let scan = crate::call_graph::scan_asm_call_targets(program, template);
+                    IrInst::InlineAsm(asm) => {
+                        let scan = crate::call_graph::scan_asm_call_targets(program, &asm.template);
                         pinned.extend(scan.callees);
                     }
                     _ => {}

@@ -23,7 +23,7 @@ const MAX_NON_HOT_LOOP_INSTS: usize = 96;
 fn clonable(inst: &IrInst) -> bool {
     !matches!(
         inst,
-        IrInst::InlineAsm { .. } | IrInst::StateDispatch { .. } | IrInst::StateTransition { .. }
+        IrInst::InlineAsm(_) | IrInst::StateDispatch { .. } | IrInst::StateTransition { .. }
     )
 }
 

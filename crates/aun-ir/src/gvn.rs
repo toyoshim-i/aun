@@ -300,7 +300,7 @@ fn fold_chained_const_adds(func: &mut IrFunction) -> bool {
                                             | IrInst::Call { .. }
                                             | IrInst::ExternCall { .. }
                                             | IrInst::CallIndirect { .. }
-                                            | IrInst::InlineAsm { .. }
+                                            | IrInst::InlineAsm(_)
                                             | IrInst::Assert { .. }
                                             | IrInst::Check { .. }
                                     )

@@ -595,7 +595,7 @@ impl<'a> EmitCtx<'a> {
                                                     | IrInst::ExternCall { .. }
                                                     | IrInst::StateDispatch { .. }
                                                     | IrInst::StateTransition { .. }
-                                                    | IrInst::InlineAsm { .. }
+                                                    | IrInst::InlineAsm(_)
                                                     | IrInst::MemCopy { .. }
                                                     | IrInst::MemFill { .. }
                                                     | IrInst::MemSet { .. }

@@ -848,13 +848,13 @@ pub(super) fn lower_strided_ldi_loops(
             asm_lines.push(format!("jr nz, {lbl}"));
         }
 
-        body_insts.push(IrInst::InlineAsm {
+        body_insts.push(IrInst::InlineAsm(Box::new(InlineAsmInst {
             template: asm_lines.join("\n"),
             inputs,
             outputs: vec![],
             dst: None,
             clobbers: Some(["af", "bc", "de", "hl"].map(String::from).into()),
-        });
+        })));
 
         let bb = f.blocks.iter_mut().find(|b| b.id == m.body).unwrap();
         bb.insts = body_insts;

@@ -1024,13 +1024,14 @@ impl<'a> Codegen<'a> {
             IrInst::CriticalExit => {
                 let _ = writeln!(self.asm, "    sti");
             }
-            IrInst::InlineAsm {
-                template,
-                inputs,
-                outputs,
-                dst,
-                ..
-            } => {
+            IrInst::InlineAsm(asm) => {
+                let InlineAsmInst {
+                    template,
+                    inputs,
+                    outputs,
+                    dst,
+                    ..
+                } = asm.as_ref();
                 if !inputs.is_empty() || !outputs.is_empty() || dst.is_some() {
                     return Err(
                         "aun-i8086: InlineAsm register inputs/outputs are not yet supported"

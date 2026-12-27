@@ -66,7 +66,7 @@ pub(crate) fn split(f: &mut IrFunction) {
                         IrInst::LoadLocal { slot, .. } if inside => {
                             reads.insert(*slot);
                         }
-                        IrInst::InlineAsm { .. } if inside => {
+                        IrInst::InlineAsm(_) if inside => {
                             has_inline_asm = true;
                         }
                         _ => {}

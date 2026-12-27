@@ -922,7 +922,7 @@ fn sink_unused_header_local_loads(func: &mut IrFunction) -> bool {
                 if ub.contains(&block.id)
                     || block.insts[start..].iter().any(|later| {
                         matches!(later, IrInst::StoreLocal { slot: s, .. } if s == slot)
-                            || matches!(later, IrInst::InlineAsm { .. })
+                            || matches!(later, IrInst::InlineAsm(_))
                     })
                 {
                     break;

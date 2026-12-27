@@ -56,8 +56,8 @@ pub(in crate::codegen) fn smc_methods(program: &IrProgram, mdef: &MachineDef) ->
                             }
                         }
                     }
-                    IrInst::InlineAsm { template, .. } => {
-                        scan_asm_template(template, &mut used);
+                    IrInst::InlineAsm(asm) => {
+                        scan_asm_template(&asm.template, &mut used);
                     }
                     _ => {}
                 }

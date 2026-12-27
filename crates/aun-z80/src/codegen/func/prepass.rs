@@ -1053,7 +1053,7 @@ pub(super) fn can_use_direct_djnz(
                 | IrInst::QueueLen { .. }
                 | IrInst::StateDispatch { .. }
                 | IrInst::StateTransition { .. }
-                | IrInst::InlineAsm { .. } => return false,
+                | IrInst::InlineAsm(_) => return false,
                 IrInst::BinOp {
                     op: IrBinOp::Mul | IrBinOp::MulFixedTrunc | IrBinOp::Div | IrBinOp::Rem,
                     ty,
@@ -1170,7 +1170,7 @@ pub(super) fn can_fuse_u8_term_across(
                 | IrInst::CriticalExit
                 | IrInst::StateDispatch { .. }
                 | IrInst::StateTransition { .. }
-                | IrInst::InlineAsm { .. }
+                | IrInst::InlineAsm(_)
         ) {
             return false;
         }
@@ -1364,7 +1364,7 @@ fn can_read_u8_val_across(
                 | IrInst::CriticalExit
                 | IrInst::StateDispatch { .. }
                 | IrInst::StateTransition { .. }
-                | IrInst::InlineAsm { .. } => return false,
+                | IrInst::InlineAsm(_) => return false,
                 _ => {}
             }
             if crate::regalloc::inst_internal_clobber_mask(program, inst_m, fn_consts)
@@ -1414,7 +1414,7 @@ fn can_read_u8_val_across(
                 | IrInst::MemFill { .. }
                 | IrInst::StateDispatch { .. }
                 | IrInst::StateTransition { .. }
-                | IrInst::InlineAsm { .. }
+                | IrInst::InlineAsm(_)
                     if escaped =>
                 {
                     return false;
@@ -1439,7 +1439,7 @@ fn can_read_u8_val_across(
             continue;
         }
         let inst_m = &bb.insts[m_ii];
-        if matches!(inst_m, IrInst::InlineAsm { .. }) {
+        if matches!(inst_m, IrInst::InlineAsm(_)) {
             return false;
         }
         if let Some(m_dst) = inst_m.dst()

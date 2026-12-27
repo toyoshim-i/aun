@@ -1201,7 +1201,7 @@ impl Interpreter {
                             });
                         }
                     }
-                    IrInst::InlineAsm { .. }
+                    IrInst::InlineAsm(_)
                     | IrInst::BankEnter { .. }
                     | IrInst::BankExit { .. }
                     | IrInst::CriticalEnter

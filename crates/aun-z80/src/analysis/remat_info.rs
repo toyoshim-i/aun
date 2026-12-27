@@ -471,7 +471,7 @@ impl ProgramAnalysis {
                         }
                         IrInst::ExternCall { .. }
                         | IrInst::CallIndirect { .. }
-                        | IrInst::InlineAsm { .. } => true,
+                        | IrInst::InlineAsm(_) => true,
                         _ => false,
                     })
                 });
@@ -549,7 +549,7 @@ impl ProgramAnalysis {
                         }
                         IrInst::ExternCall { .. }
                         | IrInst::CallIndirect { .. }
-                        | IrInst::InlineAsm { .. } => {
+                        | IrInst::InlineAsm(_) => {
                             sum.may_write_any = true;
                             sum.clobbers_iy = true;
                         }

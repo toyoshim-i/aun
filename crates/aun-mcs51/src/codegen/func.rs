@@ -82,7 +82,7 @@ impl<'a> Codegen<'a> {
                     | IrInst::Call { .. }
                     | IrInst::ExternCall { .. }
                     | IrInst::CallIndirect { .. }
-                    | IrInst::InlineAsm { .. }
+                    | IrInst::InlineAsm(_)
                     | IrInst::StateTransition { .. }
                     | IrInst::StateDispatch { .. }
                     | IrInst::MemCopy { .. }

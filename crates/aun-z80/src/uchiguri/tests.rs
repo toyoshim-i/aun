@@ -386,13 +386,13 @@ fn aliased_load_local_extends_slot_liveness_across_subsequent_store() {
                     slot: 1,
                     ty: u32t.clone(),
                 },
-                IrInst::InlineAsm {
+                IrInst::InlineAsm(Box::new(InlineAsmInst {
                     template: "nop".into(),
                     inputs: vec![],
                     outputs: vec![],
                     dst: None,
                     clobbers: None,
-                },
+                })),
             ],
             term: Terminator::Return(Some(4)),
         }],

@@ -88,7 +88,7 @@ fn fold_chained_and_distributive_bitwise(func: &mut IrFunction) -> bool {
                 | IrInst::Call { .. }
                 | IrInst::CallIndirect { .. }
                 | IrInst::ExternCall { .. }
-                | IrInst::InlineAsm { .. }
+                | IrInst::InlineAsm(_)
                 | IrInst::MemCopy { .. }
                 | IrInst::MemSet { .. }
                 | IrInst::MemFill { .. } => {

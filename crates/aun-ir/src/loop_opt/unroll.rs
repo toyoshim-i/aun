@@ -396,7 +396,7 @@ pub(crate) fn unroll_small_constant_loops_with_policy(
                     IrInst::Call { .. }
                     | IrInst::ExternCall { .. }
                     | IrInst::CallIndirect { .. }
-                    | IrInst::InlineAsm { .. }
+                    | IrInst::InlineAsm(_)
                     | IrInst::StateDispatch { .. }
                     | IrInst::StateTransition { .. }
                     | IrInst::Panic { .. }
@@ -1080,7 +1080,7 @@ pub(crate) fn unroll_hot_runtime_loops_2x_with_policy(
                     IrInst::Call { .. }
                     | IrInst::ExternCall { .. }
                     | IrInst::CallIndirect { .. }
-                    | IrInst::InlineAsm { .. }
+                    | IrInst::InlineAsm(_)
                     | IrInst::StateDispatch { .. }
                     | IrInst::StateTransition { .. }
                     | IrInst::Panic { .. }

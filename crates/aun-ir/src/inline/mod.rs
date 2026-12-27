@@ -45,8 +45,8 @@ fn fn_inst_cost_with(f: &IrFunction, cost_model: &dyn TargetCostModel) -> usize 
                         0
                     };
                     let asm_extra = match i {
-                        IrInst::InlineAsm { template, .. } => {
-                            inline_asm_inst_count(template).saturating_sub(1)
+                        IrInst::InlineAsm(asm) => {
+                            inline_asm_inst_count(&asm.template).saturating_sub(1)
                         }
                         _ => 0,
                     };
@@ -673,7 +673,7 @@ fn has_inline_asm(f: &IrFunction) -> bool {
     f.blocks.iter().any(|bb| {
         bb.insts
             .iter()
-            .any(|inst| matches!(inst, IrInst::InlineAsm { .. }))
+            .any(|inst| matches!(inst, IrInst::InlineAsm(_)))
     })
 }
 

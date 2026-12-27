@@ -697,13 +697,14 @@ impl<'a> Codegen<'a> {
                     writeln!(self.asm, "    {en}").unwrap();
                 }
             }
-            IrInst::InlineAsm {
-                template,
-                inputs,
-                outputs,
-                dst,
-                ..
-            } => {
+            IrInst::InlineAsm(asm) => {
+                let InlineAsmInst {
+                    template,
+                    inputs,
+                    outputs,
+                    dst,
+                    ..
+                } = asm.as_ref();
                 let reg_sfrs = |reg: &str| -> Result<&'static [&'static str], String> {
                     match reg.to_ascii_lowercase().as_str() {
                         "a" | "acc" => Ok(&["acc"]),

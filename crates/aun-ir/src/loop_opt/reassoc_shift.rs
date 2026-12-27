@@ -967,7 +967,7 @@ pub fn hoist_loop_invariant_index_offsets(
                                 IrInst::Call { .. }
                                     | IrInst::ExternCall { .. }
                                     | IrInst::CallIndirect { .. }
-                                    | IrInst::InlineAsm { .. }
+                                    | IrInst::InlineAsm(_)
                                     | IrInst::Assert { .. }
                             )
                         })

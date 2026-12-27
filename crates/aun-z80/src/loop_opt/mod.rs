@@ -403,13 +403,13 @@ pub(crate) fn lower_volatile_copies(program: &mut IrProgram) {
             if clobbers_iy {
                 clobbers.push("iy".into());
             }
-            body_insts.push(IrInst::InlineAsm {
+            body_insts.push(IrInst::InlineAsm(Box::new(InlineAsmInst {
                 template,
                 inputs,
                 outputs: vec![],
                 dst: None,
                 clobbers: Some(clobbers),
-            });
+            })));
             let bb = f.blocks.iter_mut().find(|b| b.id == copy.body).unwrap();
             bb.insts = body_insts;
             bb.term = Terminator::Goto(copy.exit);

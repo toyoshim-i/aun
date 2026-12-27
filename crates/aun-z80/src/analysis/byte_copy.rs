@@ -118,9 +118,10 @@ pub(crate) fn can_alias_reg_load(
                     && (args.first() == Some(&dst) || args.get(2) == Some(&dst)))
             }
             IrInst::ExternCall { .. } | IrInst::UnOp { .. } => true,
-            IrInst::InlineAsm {
-                inputs, outputs, ..
-            } => {
+            IrInst::InlineAsm(asm) => {
+                let InlineAsmInst {
+                    inputs, outputs, ..
+                } = asm.as_ref();
                 let asm_reg_mask = |r: &str| -> RegMask {
                     match r.to_ascii_lowercase().as_str() {
                         "b" => RegMask::B,
@@ -384,7 +385,7 @@ pub(crate) fn can_alias_local_load(
             | IrInst::ExternCall { .. }
             | IrInst::StateDispatch { .. }
             | IrInst::StateTransition { .. }
-            | IrInst::InlineAsm { .. } => return false,
+            | IrInst::InlineAsm(_) => return false,
             _ => {}
         }
     }
@@ -444,9 +445,10 @@ pub(crate) fn can_alias_ix_load(
             IrInst::CallIndirect { addr, args, .. } => {
                 *addr == dst && !args.iter().any(|(a, _)| *a == dst)
             }
-            IrInst::InlineAsm {
-                inputs, outputs, ..
-            } => {
+            IrInst::InlineAsm(asm) => {
+                let InlineAsmInst {
+                    inputs, outputs, ..
+                } = asm.as_ref();
                 !outputs.iter().any(|(_, a, _)| *a == dst)
                     && inputs.iter().all(|(r, v, ty)| {
                         *v != dst
@@ -550,7 +552,7 @@ pub(crate) fn can_alias_ix_load(
             | IrInst::ExternCall { .. }
             | IrInst::StateDispatch { .. }
             | IrInst::StateTransition { .. }
-            | IrInst::InlineAsm { .. } => return false,
+            | IrInst::InlineAsm(_) => return false,
             _ => {}
         }
     }
@@ -724,7 +726,7 @@ pub(crate) fn can_alias_const_addr_load(
             | IrInst::ExternCall { .. }
             | IrInst::StateDispatch { .. }
             | IrInst::StateTransition { .. }
-            | IrInst::InlineAsm { .. } => return false,
+            | IrInst::InlineAsm(_) => return false,
             _ => {}
         }
     }
@@ -1126,7 +1128,7 @@ pub(super) fn collect_direct_reg_dsts(
                         | IrInst::ExternCall { .. }
                         | IrInst::StateDispatch { .. }
                         | IrInst::StateTransition { .. }
-                        | IrInst::InlineAsm { .. }
+                        | IrInst::InlineAsm(_)
                 )
             });
             if safe {

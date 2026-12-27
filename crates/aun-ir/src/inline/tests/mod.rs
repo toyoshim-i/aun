@@ -2133,13 +2133,13 @@ fn issue692_overlay_small_leaf_inlining_governed_by_cost_model() {
                         slot: 0,
                         ty: i32t.clone(),
                     },
-                    IrInst::InlineAsm {
+                    IrInst::InlineAsm(Box::new(crate::InlineAsmInst {
                         template: "ssat {out}, #16, {x}".into(),
                         inputs: vec![("x".into(), 0, i32t.clone())],
                         outputs: vec![],
                         dst: Some(("out".into(), 1, i32t.clone())),
                         clobbers: None,
-                    },
+                    })),
                 ],
                 term: Terminator::Return(Some(1)),
             }],

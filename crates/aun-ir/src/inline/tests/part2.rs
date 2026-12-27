@@ -1915,13 +1915,13 @@ fn issue280_inlines_pub_asm_leaf_into_hot_speed_caller_only() {
                     slot: 0,
                     ty: i32t.clone(),
                 },
-                IrInst::InlineAsm {
+                IrInst::InlineAsm(Box::new(crate::InlineAsmInst {
                     template: "ssat r0, #16, r0".into(),
                     inputs: vec![("r0".into(), 0, i32t.clone())],
                     outputs: vec![],
                     dst: Some(("r0".into(), 1, i32t.clone())),
                     clobbers: Some(vec!["r0".into()]),
-                },
+                })),
             ],
             term: Terminator::Return(Some(1)),
         }],
@@ -2011,7 +2011,7 @@ fn issue280_inlines_pub_asm_leaf_into_hot_speed_caller_only() {
         .blocks
         .iter()
         .flat_map(|b| &b.insts)
-        .any(|i| matches!(i, IrInst::InlineAsm { .. }));
+        .any(|i| matches!(i, IrInst::InlineAsm(_)));
     let cold_has_call = prog.functions[2]
         .blocks
         .iter()

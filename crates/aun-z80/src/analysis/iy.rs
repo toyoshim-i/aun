@@ -18,20 +18,14 @@ pub(super) fn can_use_iy_in_fn(program: &IrProgram, func: &IrFunction) -> bool {
             match inst {
                 // 32-bit multiply/divide helpers preserve `IY`.
                 IrInst::CallIndirect { .. } => return false,
-                IrInst::InlineAsm {
-                    inputs,
-                    outputs,
-                    dst,
-                    clobbers,
-                    ..
-                } => {
+                IrInst::InlineAsm(asm) => {
                     let touches_iy =
                         |r: &str| matches!(r.to_ascii_lowercase().as_str(), "iy" | "iyh" | "iyl");
-                    let safe = clobbers.as_deref().is_some_and(|cs| {
+                    let safe = asm.clobbers.as_deref().is_some_and(|cs| {
                         !cs.iter().any(|c| touches_iy(c))
-                            && !inputs.iter().any(|(r, _, _)| touches_iy(r))
-                            && !outputs.iter().any(|(r, _, _)| touches_iy(r))
-                            && !dst.iter().any(|(r, _, _)| touches_iy(r))
+                            && !asm.inputs.iter().any(|(r, _, _)| touches_iy(r))
+                            && !asm.outputs.iter().any(|(r, _, _)| touches_iy(r))
+                            && !asm.dst.iter().any(|(r, _, _)| touches_iy(r))
                     });
                     if !safe {
                         return false;

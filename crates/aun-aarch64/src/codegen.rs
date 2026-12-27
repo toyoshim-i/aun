@@ -1125,13 +1125,11 @@ impl<'a> Codegen<'a> {
                             must_be_in_ram.insert(arg);
                         }
                     }
-                    IrInst::InlineAsm {
-                        inputs, outputs, ..
-                    } => {
-                        for &(_, v, _) in inputs {
+                    IrInst::InlineAsm(asm) => {
+                        for &(_, v, _) in &asm.inputs {
                             must_be_in_ram.insert(v);
                         }
-                        for &(_, v, _) in outputs {
+                        for &(_, v, _) in &asm.outputs {
                             must_be_in_ram.insert(v);
                         }
                     }
@@ -2374,13 +2372,14 @@ impl<'a> Codegen<'a> {
                 }
                 let _ = writeln!(self.asm, "{done_lbl}:");
             }
-            IrInst::InlineAsm {
-                template,
-                inputs,
-                outputs,
-                dst,
-                ..
-            } => {
+            IrInst::InlineAsm(asm) => {
+                let aun_ir::InlineAsmInst {
+                    template,
+                    inputs,
+                    outputs,
+                    dst,
+                    ..
+                } = asm.as_ref();
                 self.flush_regs_to_ram(fid);
                 let parse_aarch64_reg_num = |r: &str| -> Result<u8, String> {
                     r.strip_prefix('w')

@@ -755,7 +755,7 @@ pub(super) fn optimize_nested_ldir_row_loop(
             });
             c_val = narrowed;
         }
-        pre_bias_insts.push(IrInst::InlineAsm {
+        pre_bias_insts.push(IrInst::InlineAsm(Box::new(InlineAsmInst {
             template: format!(
                 "ld a, {max_n}\nsub e\nadd a, a\nld e, a\nld d, 0\nld iy, {run_lbl}\nadd iy, de"
             ),
@@ -763,7 +763,7 @@ pub(super) fn optimize_nested_ldir_row_loop(
             outputs: vec![],
             dst: None,
             clobbers: Some(["af", "de", "iy"].map(String::from).into()),
-        });
+        })));
     }
     pre_bias_insts.extend([
         IrInst::LoadLocal {
@@ -890,13 +890,13 @@ pub(super) fn optimize_nested_ldir_row_loop(
         inputs.push(("bc".to_string(), c_val, word.clone()));
         "ldir".into()
     };
-    merged_insts.push(IrInst::InlineAsm {
+    merged_insts.push(IrInst::InlineAsm(Box::new(InlineAsmInst {
         template,
         inputs,
         outputs: vec![],
         dst: None,
         clobbers: Some(["af", "bc", "de", "hl"].map(String::from).into()),
-    });
+    })));
     let extra_live_blocks: Vec<BasicBlock> = if d_live_after {
         // Unbias `dp_slot` back into `d_slot` on loop exit.
         let ub_dp = alloc();

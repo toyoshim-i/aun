@@ -629,7 +629,7 @@ pub(crate) fn analyze_shared_le16_bases(
                     IrInst::Call { .. }
                         | IrInst::ExternCall { .. }
                         | IrInst::CallIndirect { .. }
-                        | IrInst::InlineAsm { .. }
+                        | IrInst::InlineAsm(_)
                         | IrInst::Select { .. }
                         | IrInst::MemCopy { .. }
                         | IrInst::MemSet { .. }
@@ -1895,7 +1895,7 @@ pub(crate) fn analyze_shared_indexed_loads(
                 IrInst::Call { .. }
                     | IrInst::ExternCall { .. }
                     | IrInst::CallIndirect { .. }
-                    | IrInst::InlineAsm { .. }
+                    | IrInst::InlineAsm(_)
                     | IrInst::Select { .. }
                     | IrInst::MemCopy { .. }
                     | IrInst::MemSet { .. }

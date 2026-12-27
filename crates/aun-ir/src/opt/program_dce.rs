@@ -265,8 +265,8 @@ pub fn eliminate_unreachable_functions_with_options(
                             }
                         }
                     }
-                    IrInst::InlineAsm { template, .. } => {
-                        for_each_asm_sym(template, |sym| {
+                    IrInst::InlineAsm(asm) => {
+                        for_each_asm_sym(&asm.template, |sym| {
                             for (tfi, tf) in program.functions.iter().enumerate() {
                                 if asm_sym_matches(sym, &tf.name, tf.export_name.as_deref(), None) {
                                     mark(tfi, &mut reachable, &mut work);
@@ -547,8 +547,8 @@ pub fn eliminate_dead_whole_program_bin(
                             }
                         }
                     }
-                    IrInst::InlineAsm { template, .. } => {
-                        for_each_asm_sym(template, |sym| {
+                    IrInst::InlineAsm(asm) => {
+                        for_each_asm_sym(&asm.template, |sym| {
                             for (tfi, tf) in program.functions.iter().enumerate() {
                                 if !tf.is_test
                                     && !tf.blocks.is_empty()
@@ -682,8 +682,8 @@ pub fn eliminate_dead_whole_program_bin(
                             live_global[gi] = true;
                         }
                     }
-                    IrInst::InlineAsm { template, .. } => {
-                        for_each_asm_sym(template, |sym| {
+                    IrInst::InlineAsm(asm) => {
+                        for_each_asm_sym(&asm.template, |sym| {
                             for (gi, g) in program.globals.iter().enumerate() {
                                 if asm_sym_matches(
                                     sym,
@@ -800,13 +800,13 @@ mod tests {
             "main",
             vec![BasicBlock {
                 id: 0,
-                insts: vec![IrInst::InlineAsm {
+                insts: vec![IrInst::InlineAsm(Box::new(InlineAsmInst {
                     template: "ld a, (@aun_sym(G_VRTC))\ncall @aun_sym(asm_helper)".into(),
                     inputs: vec![],
                     outputs: vec![],
                     dst: None,
                     clobbers: Some(vec!["A".into()]),
-                }],
+                }))],
                 term: Terminator::Return(None),
             }],
         ));
@@ -849,13 +849,13 @@ mod tests {
             "main",
             vec![BasicBlock {
                 id: 0,
-                insts: vec![IrInst::InlineAsm {
+                insts: vec![IrInst::InlineAsm(Box::new(InlineAsmInst {
                     template: "call @aun_sym(_asm_target)".into(),
                     inputs: vec![],
                     outputs: vec![],
                     dst: None,
                     clobbers: Some(vec![]),
-                }],
+                }))],
                 term: Terminator::Return(None),
             }],
         ));

@@ -412,7 +412,7 @@ pub(super) fn convert_runtime_u8_trip_counters_to_countdown(func: &mut IrFunctio
                     | IrInst::ExternCall { .. }
                     | IrInst::StateDispatch { .. }
                     | IrInst::StateTransition { .. }
-                    | IrInst::InlineAsm { .. }
+                    | IrInst::InlineAsm(_)
                     | IrInst::PoolAlloc { .. }
                     | IrInst::PoolFree { .. }
                     | IrInst::QueuePush { .. }

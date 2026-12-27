@@ -516,7 +516,7 @@ pub(super) fn emit_function(
                 | IrInst::BankExit { .. }
                 | IrInst::CriticalEnter
                 | IrInst::CriticalExit
-                | IrInst::InlineAsm { .. } => {
+                | IrInst::InlineAsm(_) => {
                     cands.clear();
                 }
                 _ => {}
@@ -1229,7 +1229,7 @@ pub(super) fn emit_function(
                     | IrInst::BankExit { .. }
                     | IrInst::CriticalEnter
                     | IrInst::CriticalExit
-                    | IrInst::InlineAsm { .. } => {
+                    | IrInst::InlineAsm(_) => {
                         val_from_slot.clear();
                         blk_shifts.clear();
                     }
@@ -1458,7 +1458,7 @@ pub(super) fn emit_function(
                 | IrInst::BankExit { .. }
                 | IrInst::CriticalEnter
                 | IrInst::CriticalExit
-                | IrInst::InlineAsm { .. } => {
+                | IrInst::InlineAsm(_) => {
                     blk_shr_k.clear();
                     blk_shr8.clear();
                 }
@@ -1996,7 +1996,7 @@ pub(super) fn emit_function(
                 | IrInst::BankExit { .. }
                 | IrInst::CriticalEnter
                 | IrInst::CriticalExit
-                | IrInst::InlineAsm { .. } => {
+                | IrInst::InlineAsm(_) => {
                     blk_sign_tests.clear();
                 }
                 _ => {}
@@ -2077,7 +2077,7 @@ pub(super) fn emit_function(
                     | IrInst::BankExit { .. }
                     | IrInst::CriticalEnter
                     | IrInst::CriticalExit
-                    | IrInst::InlineAsm { .. } => {
+                    | IrInst::InlineAsm(_) => {
                         quick_loaded_ix.clear();
                     }
                     _ => {}

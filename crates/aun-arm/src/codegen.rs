@@ -608,13 +608,14 @@ impl<'a> Codegen<'a> {
                             must_be_in_ram.insert(arg);
                         }
                     }
-                    IrInst::InlineAsm {
-                        inputs,
-                        outputs,
-                        dst,
-                        clobbers,
-                        ..
-                    } => {
+                    IrInst::InlineAsm(asm) => {
+                        let aun_ir::InlineAsmInst {
+                            inputs,
+                            outputs,
+                            dst,
+                            clobbers,
+                            ..
+                        } = asm.as_ref();
                         // Inputs can be read directly from callee-saved `fn_val_regs` (since
                         // `asm_clob_mask` excludes all asm-touched regs from `fn_val_regs`, #299).
                         // Only output address values stay in RAM so they survive the asm block.
@@ -2338,14 +2339,15 @@ impl<'a> Codegen<'a> {
             IrInst::CriticalExit => {
                 let _ = writeln!(self.asm, "    cpsie i");
             }
-            IrInst::InlineAsm {
-                template,
-                inputs,
-                outputs,
-                dst,
-                clobbers,
-            } => {
-                self.emit_inline_asm(fid, template, inputs, outputs, dst, clobbers);
+            IrInst::InlineAsm(asm) => {
+                self.emit_inline_asm(
+                    fid,
+                    &asm.template,
+                    &asm.inputs,
+                    &asm.outputs,
+                    &asm.dst,
+                    &asm.clobbers,
+                );
             }
             IrInst::Assert { cond, .. } | IrInst::Check { cond, .. } => {
                 let ok = self.fresh_lbl("assert_ok");

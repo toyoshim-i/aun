@@ -1918,13 +1918,14 @@ impl<'a> EmitCtx<'a> {
                 emit_inst!(self.asm, And, b::arg(&mask)).unwrap();
                 emit_inst!(self.asm, Ld, b::arg(&da_mem), b::r8(Reg8::A)).unwrap();
             }
-            IrInst::InlineAsm {
-                template,
-                inputs,
-                outputs,
-                dst,
-                clobbers,
-            } => {
+            IrInst::InlineAsm(asm) => {
+                let InlineAsmInst {
+                    template,
+                    inputs,
+                    outputs,
+                    dst,
+                    clobbers,
+                } = asm.as_ref();
                 // 0. Caller-save live `DE`/`BC` around stack-balanced `InlineAsm` (#578).
                 let am = crate::regalloc::inline_asm_clobber_mask(
                     template, inputs, outputs, dst, clobbers,

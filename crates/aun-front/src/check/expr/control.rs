@@ -1127,13 +1127,13 @@ impl<'a> FnLowerer<'a> {
                             self.checker.error(msg, op.span);
                         } else {
                             let out_v = self.fresh_val();
-                            self.emit(IrInst::InlineAsm {
+                            self.emit(IrInst::InlineAsm(Box::new(InlineAsmInst {
                                 template: resolved_template,
                                 inputs: ir_inputs,
                                 outputs: Vec::new(),
                                 dst: Some((ir_reg(op), out_v, local_v.ty.clone())),
                                 clobbers: clobbers.clone(),
-                            });
+                            })));
                             self.emit(IrInst::StoreLocal {
                                 slot: local_v.slot,
                                 val: out_v,
@@ -1171,13 +1171,13 @@ impl<'a> FnLowerer<'a> {
                         }
                     }
                 }
-                self.emit(IrInst::InlineAsm {
+                self.emit(IrInst::InlineAsm(Box::new(InlineAsmInst {
                     template: resolved_template,
                     inputs: ir_inputs,
                     outputs: ir_outputs,
                     dst: None,
                     clobbers: clobbers.clone(),
-                });
+                })));
                 Some((0, IrType::Unit))
             }
             _ => unreachable!("unexpected expr kind in lower_control_expr"),

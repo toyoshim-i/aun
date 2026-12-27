@@ -354,14 +354,15 @@ fn inst_de_clobber_mask(
             }
         }
         IrInst::FieldAddr { byte_offset, .. } if *byte_offset <= 3 => RegMask::NONE,
-        IrInst::InlineAsm {
-            template,
-            inputs,
-            outputs,
-            dst,
-            clobbers,
-        } => RegMask(
-            inline_asm_clobber_mask(template, inputs, outputs, dst, clobbers).0 & RegMask::DE.0,
+        IrInst::InlineAsm(asm) => RegMask(
+            inline_asm_clobber_mask(
+                &asm.template,
+                &asm.inputs,
+                &asm.outputs,
+                &asm.dst,
+                &asm.clobbers,
+            )
+            .0 & RegMask::DE.0,
         ),
         _ => RegMask::DE,
     }
@@ -537,13 +538,13 @@ pub(crate) fn inst_internal_clobber_mask(
 ) -> RegMask {
     let de = inst_de_clobber_mask(program, inst, const_ints);
     let bc = match inst {
-        IrInst::InlineAsm {
-            template,
-            inputs,
-            outputs,
-            dst,
-            clobbers,
-        } => inline_asm_clobber_mask(template, inputs, outputs, dst, clobbers),
+        IrInst::InlineAsm(asm) => inline_asm_clobber_mask(
+            &asm.template,
+            &asm.inputs,
+            &asm.outputs,
+            &asm.dst,
+            &asm.clobbers,
+        ),
         IrInst::BcdCompare { .. }
         | IrInst::BcdRight { .. }
         | IrInst::BcdChain { .. }
@@ -722,7 +723,7 @@ fn analyze_internal_reg_constraints(
             }
             clob = clob.union(inst_internal_clobber_mask(program, inst, &const_ints));
             match inst {
-                IrInst::InlineAsm { .. } => {
+                IrInst::InlineAsm(_) => {
                     // Clobbers are already tracked precisely via `inst_internal_clobber_mask`
                     // and point-interval interference in `allocate_fn_regs_full` (#269).
                 }
@@ -1536,13 +1537,14 @@ pub fn allocate_fn_regs_full(
                         call_live_slots.push(((bi, ii), live.clone()));
                     }
                 }
-                IrInst::InlineAsm {
-                    template,
-                    inputs,
-                    outputs,
-                    dst,
-                    clobbers,
-                } => {
+                IrInst::InlineAsm(asm) => {
+                    let InlineAsmInst {
+                        template,
+                        inputs,
+                        outputs,
+                        dst,
+                        clobbers,
+                    } = asm.as_ref();
                     clear_all_clusters(
                         &mut cluster_c,
                         &mut cluster_b,
@@ -1939,7 +1941,7 @@ pub fn allocate_fn_regs_full(
                 IrInst::Call { .. }
                     | IrInst::CallIndirect { .. }
                     | IrInst::ExternCall { .. }
-                    | IrInst::InlineAsm { .. }
+                    | IrInst::InlineAsm(_)
                     | IrInst::MemCopy { .. }
                     | IrInst::MemFill { .. }
                     | IrInst::MemSet { .. }

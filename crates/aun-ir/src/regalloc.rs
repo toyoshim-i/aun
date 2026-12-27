@@ -208,18 +208,12 @@ fn is_caller_saved_clobber_inst(inst: &IrInst) -> bool {
             ty: IrType::Fixed { base, frac_bits },
             ..
         } if *frac_bits > 0 && base.byte_size() == 4 => true,
-        IrInst::InlineAsm {
-            inputs,
-            outputs,
-            dst,
-            clobbers,
-            ..
-        } => clobbers.as_ref().is_none_or(|cs| {
+        IrInst::InlineAsm(asm) => asm.clobbers.as_ref().is_none_or(|cs| {
             cs.iter()
                 .map(String::as_str)
-                .chain(inputs.iter().map(|(r, _, _)| r.as_str()))
-                .chain(outputs.iter().map(|(r, _, _)| r.as_str()))
-                .chain(dst.iter().map(|(r, _, _)| r.as_str()))
+                .chain(asm.inputs.iter().map(|(r, _, _)| r.as_str()))
+                .chain(asm.outputs.iter().map(|(r, _, _)| r.as_str()))
+                .chain(asm.dst.iter().map(|(r, _, _)| r.as_str()))
                 .any(|r| r == "r12")
         }),
         _ => false,

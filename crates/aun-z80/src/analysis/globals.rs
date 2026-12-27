@@ -427,8 +427,8 @@ fn global_escapes_to_extern(program: &IrProgram, target_gid: u32) -> bool {
                             return true;
                         }
                     }
-                    IrInst::InlineAsm { inputs, .. } => {
-                        if inputs.iter().any(|(_, v, _)| refers_target(*v)) {
+                    IrInst::InlineAsm(asm) => {
+                        if asm.inputs.iter().any(|(_, v, _)| refers_target(*v)) {
                             return true;
                         }
                     }
@@ -548,7 +548,7 @@ fn callee_may_write_global_range(
                     IrInst::CallIndirect { .. }
                     | IrInst::StateDispatch { .. }
                     | IrInst::StateTransition { .. }
-                    | IrInst::InlineAsm { .. } => return true,
+                    | IrInst::InlineAsm(_) => return true,
                     _ => {}
                 }
             }
@@ -581,7 +581,7 @@ fn inst_may_write_global_range(
         IrInst::CallIndirect { .. }
         | IrInst::StateDispatch { .. }
         | IrInst::StateTransition { .. }
-        | IrInst::InlineAsm { .. }
+        | IrInst::InlineAsm(_)
         | IrInst::BankEnter { .. }
         | IrInst::BankExit { .. } => true,
         _ => false,
@@ -1560,7 +1560,7 @@ pub(super) fn is_leaf_fn(func: &IrFunction) -> bool {
                     | IrInst::ExternCall { .. }
                     | IrInst::StateDispatch { .. }
                     | IrInst::StateTransition { .. }
-                    | IrInst::InlineAsm { .. }
+                    | IrInst::InlineAsm(_)
             ) {
                 return false;
             }
@@ -1570,11 +1570,9 @@ pub(super) fn is_leaf_fn(func: &IrFunction) -> bool {
 }
 
 pub(super) fn fn_has_inline_asm(func: &IrFunction) -> bool {
-    func.blocks.iter().any(|bb| {
-        bb.insts
-            .iter()
-            .any(|i| matches!(i, IrInst::InlineAsm { .. }))
-    })
+    func.blocks
+        .iter()
+        .any(|bb| bb.insts.iter().any(|i| matches!(i, IrInst::InlineAsm(_))))
 }
 
 /// Returns `true` if `func` uses the WPO-ABI 2nd-parameter register convention
@@ -1735,8 +1733,10 @@ pub(crate) fn internalize_whole_program_pub_fns(prog: &mut IrProgram, excluded: 
                     } => {
                         addr_taken.insert(*fid);
                     }
-                    IrInst::InlineAsm { template, .. } => {
-                        for tok in template.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    IrInst::InlineAsm(asm) => {
+                        for tok in asm
+                            .template
+                            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
                         {
                             if !tok.is_empty() {
                                 asm_syms.insert(tok.to_string());

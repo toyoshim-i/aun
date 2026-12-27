@@ -385,7 +385,7 @@ pub fn elide_bcd_operand_snapshots(program: &mut IrProgram) -> bool {
                         | IrInst::CallIndirect { .. }
                         | IrInst::StateDispatch { .. }
                         | IrInst::StateTransition { .. }
-                        | IrInst::InlineAsm { .. }
+                        | IrInst::InlineAsm(_)
                         | IrInst::PoolAlloc { .. }
                         | IrInst::QueuePush { .. } => {
                             has_unknown_write = true;

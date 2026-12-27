@@ -2415,8 +2415,8 @@ fn issue542_asm_machine_method_dispatch_interp_and_diagnostics() {
         bb.insts.iter().any(|inst| {
             matches!(
                 inst,
-                IrInst::InlineAsm { template, .. }
-                    if template.contains("call @aun_sym(game__Game_disp_render)")
+                IrInst::InlineAsm(asm)
+                    if asm.template.contains("call @aun_sym(game__Game_disp_render)")
             )
         })
     });

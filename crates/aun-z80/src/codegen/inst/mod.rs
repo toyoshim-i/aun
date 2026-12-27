@@ -297,7 +297,7 @@ impl<'a> EmitCtx<'a> {
             | IrInst::BankExit { .. }
             | IrInst::CriticalEnter
             | IrInst::CriticalExit
-            | IrInst::InlineAsm { .. } => {
+            | IrInst::InlineAsm(_) => {
                 self.shift_cse.clear();
                 self.index_cse.clear();
                 self.block_nonneg_ix = None;
@@ -358,7 +358,7 @@ impl<'a> EmitCtx<'a> {
             | IrInst::QueuePop { .. }
             | IrInst::QueueIsEmpty { .. }
             | IrInst::QueueLen { .. }
-            | IrInst::InlineAsm { .. } => self.emit_inst_state_pool(bb_idx, inst_idx, inst)?,
+            | IrInst::InlineAsm(_) => self.emit_inst_state_pool(bb_idx, inst_idx, inst)?,
             IrInst::Phi { .. } => {
                 return Err("unexpected Phi in Z80 codegen (run destruct_ssa first)".to_string());
             }
@@ -682,7 +682,7 @@ fn can_defer_aligned256(
                 | IrInst::ExternCall { .. }
                 | IrInst::StateDispatch { .. }
                 | IrInst::StateTransition { .. }
-                | IrInst::InlineAsm { .. }
+                | IrInst::InlineAsm(_)
                     if is_escaped =>
                 {
                     return false;
@@ -713,7 +713,7 @@ fn can_defer_aligned256(
                 | IrInst::ExternCall { .. }
                 | IrInst::StateDispatch { .. }
                 | IrInst::StateTransition { .. }
-                | IrInst::InlineAsm { .. } => return false,
+                | IrInst::InlineAsm(_) => return false,
                 _ => {}
             }
         }

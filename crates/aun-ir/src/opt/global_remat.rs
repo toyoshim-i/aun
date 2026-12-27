@@ -458,7 +458,7 @@ fn compute_global_mod_ref(
                             fn_any_all = true;
                         }
                     }
-                    IrInst::CallIndirect { .. } | IrInst::InlineAsm { .. } => {
+                    IrInst::CallIndirect { .. } | IrInst::InlineAsm(_) => {
                         fn_any_all = true;
                     }
                     _ => {}
@@ -872,7 +872,7 @@ fn rematerialize_in_fn(func: &mut IrFunction, env: &GlobalRematEnv<'_>) -> bool 
                     true
                 }
             }
-            IrInst::CallIndirect { .. } | IrInst::InlineAsm { .. } => true,
+            IrInst::CallIndirect { .. } | IrInst::InlineAsm(_) => true,
             _ => false,
         }
     };
@@ -889,7 +889,7 @@ fn rematerialize_in_fn(func: &mut IrFunction, env: &GlobalRematEnv<'_>) -> bool 
                         IrInst::Call { .. }
                             | IrInst::CallIndirect { .. }
                             | IrInst::ExternCall { .. }
-                            | IrInst::InlineAsm { .. }
+                            | IrInst::InlineAsm(_)
                             | IrInst::StateDispatch { .. }
                             | IrInst::StateTransition { .. }
                     )

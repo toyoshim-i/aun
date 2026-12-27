@@ -138,7 +138,7 @@ pub(crate) fn inst_clobbers_r3(program: &IrProgram, inst: &IrInst) -> bool {
         | IrInst::CallIndirect { .. }
         | IrInst::StateTransition { .. }
         | IrInst::StateDispatch { .. }
-        | IrInst::InlineAsm { .. }
+        | IrInst::InlineAsm(_)
         | IrInst::MemCopy { .. }
         | IrInst::MemSet { .. } => true,
         IrInst::BinOp { op, ty, .. } => {
@@ -1156,7 +1156,7 @@ fn alloc_bb(
         matches!(
             inst,
             IrInst::Select { .. }
-                | IrInst::InlineAsm { .. }
+                | IrInst::InlineAsm(_)
                 | IrInst::Call { .. }
                 | IrInst::CallIndirect { .. }
                 | IrInst::BinOp {

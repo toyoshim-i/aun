@@ -432,15 +432,9 @@ impl TargetCostModel for DefaultCostModel {
                     13
                 }
             }
-            IrInst::InlineAsm {
-                template,
-                inputs,
-                outputs,
-                dst,
-                ..
-            } => {
-                inline_asm_inst_count(template) * 2
-                    + (inputs.len() + outputs.len() + usize::from(dst.is_some())) * 2
+            IrInst::InlineAsm(asm) => {
+                inline_asm_inst_count(&asm.template) * 2
+                    + (asm.inputs.len() + asm.outputs.len() + usize::from(asm.dst.is_some())) * 2
             }
             _ => 10,
         }

@@ -1526,7 +1526,7 @@ pub fn thread_correlated_branches(func: &mut IrFunction) -> bool {
                         | IrInst::Call { .. }
                         | IrInst::CallIndirect { .. }
                         | IrInst::ExternCall { .. }
-                        | IrInst::InlineAsm { .. }
+                        | IrInst::InlineAsm(_)
                         | IrInst::StateTransition { .. }
                         | IrInst::StateDispatch { .. }
                         | IrInst::MemCopy { .. }

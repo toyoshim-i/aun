@@ -400,7 +400,7 @@ pub fn is_hard_mem_barrier_for_load_sink(inst: &IrInst) -> bool {
             | IrInst::CriticalEnter
             | IrInst::CriticalExit
             | IrInst::DelayCycles { .. }
-            | IrInst::InlineAsm { .. }
+            | IrInst::InlineAsm(_)
             | IrInst::PortIn { .. }
             | IrInst::PortOut { .. }
             | IrInst::PortBitIn { .. }
@@ -1707,7 +1707,7 @@ fn inst_may_write_memory(inst: &IrInst) -> bool {
             | IrInst::StateTransition { .. }
             | IrInst::MemSet { .. }
             | IrInst::MemCopy { .. }
-            | IrInst::InlineAsm { .. }
+            | IrInst::InlineAsm(_)
             | IrInst::PoolAlloc { .. }
             | IrInst::PoolFree { .. }
             | IrInst::QueuePush { .. }

@@ -1184,7 +1184,7 @@ pub(super) fn forward_memory_loads(func: &mut IrFunction, layout: DataLayout) ->
                         )
                     });
                 }
-                IrInst::InlineAsm { .. } => {
+                IrInst::InlineAsm(_) => {
                     exact_state.clear();
                     state.clear();
                     pending_base.clear();

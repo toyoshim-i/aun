@@ -1057,7 +1057,7 @@ pub(crate) fn collect_direct_call_load_locals(
                 | IrInst::Call { .. }
                 | IrInst::ExternCall { .. }
                 | IrInst::CallIndirect { .. }
-                | IrInst::InlineAsm { .. }
+                | IrInst::InlineAsm(_)
                 | IrInst::MemSet { .. }
                 | IrInst::MemCopy { .. }
                 | IrInst::MemFill { .. }

@@ -223,19 +223,12 @@ impl TargetArch {
 pub struct PreparedIr {
     program: IrProgram,
     arch: TargetArch,
-    clusters: crate::cluster::ClusterPlan,
 }
 
 impl PreparedIr {
     /// Returns the target architecture this program was prepared for.
     pub fn arch(&self) -> TargetArch {
         self.arch
-    }
-
-    /// Returns the call-graph auto-clustering plan and compact per-function summaries
-    /// computed for this prepared program.
-    pub fn clusters(&self) -> &crate::cluster::ClusterPlan {
-        &self.clusters
     }
 
     /// Borrows the prepared [`IrProgram`].
@@ -504,17 +497,9 @@ where
         }
     }
 
-    let clusters = {
-        let _t = crate::timings::phase("ir::auto_cluster");
-        let plan = crate::cluster::partition_program(&prog);
-        crate::timings::note(|| format!("ir::auto_cluster: {}", plan.summary_line()));
-        plan
-    };
-
     PreparedIr {
         program: prog,
         arch,
-        clusters,
     }
 }
 
@@ -621,10 +606,6 @@ mod tests {
                 );
                 let prepared = prepare(&prog, arch, &opts);
                 assert_eq!(prepared.arch(), arch);
-                assert_eq!(
-                    prepared.clusters().summaries.len(),
-                    prepared.functions.len()
-                );
                 assert!(
                     crate::verify::verify_program(&prepared).is_ok(),
                     "verify_program failed for {arch:?} (release={release})"

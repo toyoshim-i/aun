@@ -678,7 +678,7 @@ fn is_mem_write_or_barrier(inst: &IrInst) -> bool {
             | IrInst::Call { .. }
             | IrInst::CallIndirect { .. }
             | IrInst::ExternCall { .. }
-            | IrInst::InlineAsm { .. }
+            | IrInst::InlineAsm(_)
             | IrInst::BcdFromInt { .. }
             | IrInst::BcdChain { .. }
             | IrInst::BcdChainConst { .. }

@@ -482,9 +482,9 @@ impl<'a> Codegen<'a> {
             let mut mask = if helpers.is_empty() { 0 } else { u16::MAX };
             for inst in f.blocks.iter().flat_map(|b| &b.insts) {
                 match inst {
-                    IrInst::InlineAsm { template, .. } => {
+                    IrInst::InlineAsm(asm) => {
                         opaque = true;
-                        mask |= crate::asm::inline_scratch(template, layout.zp_base)
+                        mask |= crate::asm::inline_scratch(&asm.template, layout.zp_base)
                             .unwrap_or(u16::MAX);
                     }
                     IrInst::ExternCall { .. } | IrInst::CallIndirect { .. } => {
@@ -1545,13 +1545,14 @@ impl<'a> Codegen<'a> {
                     let _ = writeln!(self.asm, "    cli");
                 }
             }
-            IrInst::InlineAsm {
-                template,
-                inputs,
-                outputs,
-                dst,
-                ..
-            } => {
+            IrInst::InlineAsm(asm) => {
+                let InlineAsmInst {
+                    template,
+                    inputs,
+                    outputs,
+                    dst,
+                    ..
+                } = asm.as_ref();
                 if !inputs.is_empty() || !outputs.is_empty() || dst.is_some() {
                     return Err(
                         "aun-6502: InlineAsm register inputs/outputs are not yet supported"

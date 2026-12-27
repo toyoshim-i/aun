@@ -101,15 +101,14 @@ pub(crate) fn isr_extra_high_saved_count(func: &IrFunction) -> u32 {
     let mut high_mask = 0u8;
     for bb in &func.blocks {
         for inst in &bb.insts {
-            if let IrInst::InlineAsm {
-                template,
-                inputs,
-                outputs,
-                dst,
-                clobbers,
-                ..
-            } = inst
-            {
+            if let IrInst::InlineAsm(asm) = inst {
+                let aun_ir::InlineAsmInst {
+                    template,
+                    inputs,
+                    outputs,
+                    dst,
+                    clobbers,
+                } = asm.as_ref();
                 high_mask |= inline_asm_saved_mask(template, inputs, outputs, dst, clobbers) & 0x70;
             }
         }

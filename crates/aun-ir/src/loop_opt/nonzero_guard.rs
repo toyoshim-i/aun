@@ -347,7 +347,7 @@ fn inst_may_modify_global_mem(inst: &IrInst) -> bool {
             | IrInst::Call { .. }
             | IrInst::CallIndirect { .. }
             | IrInst::ExternCall { .. }
-            | IrInst::InlineAsm { .. }
+            | IrInst::InlineAsm(_)
             | IrInst::StateTransition { .. }
             | IrInst::StateDispatch { .. }
             | IrInst::PoolAlloc { .. }

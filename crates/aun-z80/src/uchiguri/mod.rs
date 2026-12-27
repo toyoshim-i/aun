@@ -674,8 +674,8 @@ pub fn allocate_uchiguri_with_overlay_plan(
                             }
                         }
                     }
-                    IrInst::InlineAsm { template, .. } => {
-                        let scan = scan_asm_call_targets(program, template);
+                    IrInst::InlineAsm(asm) => {
+                        let scan = scan_asm_call_targets(program, &asm.template);
                         for c in scan.callees {
                             if c != i && seen.insert(c) {
                                 callees[i].push(c);

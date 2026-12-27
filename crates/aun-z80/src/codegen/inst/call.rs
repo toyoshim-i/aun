@@ -180,7 +180,7 @@ impl<'a> EmitCtx<'a> {
                         && !callee.blocks.iter().any(|bb| {
                             bb.insts
                                 .iter()
-                                .any(|inst| matches!(inst, IrInst::InlineAsm { .. }))
+                                .any(|inst| matches!(inst, IrInst::InlineAsm(_)))
                         })
                 };
                 let callee_stack_params = self.program.fixed_abi_stack_params.get(callee_id);

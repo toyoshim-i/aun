@@ -529,7 +529,7 @@ pub(super) fn compute_direct_slot_coalesce(
                 IrInst::Call { .. }
                     | IrInst::CallIndirect { .. }
                     | IrInst::ExternCall { .. }
-                    | IrInst::InlineAsm { .. }
+                    | IrInst::InlineAsm(_)
                     | IrInst::StateTransition { .. }
                     | IrInst::StateDispatch { .. }
                     | IrInst::Assert { .. }
@@ -970,7 +970,7 @@ pub(super) fn fn_allows_r3_cb(program: &IrProgram, func: &IrFunction) -> bool {
             | IrInst::ExternCall { .. }
             | IrInst::StateTransition { .. }
             | IrInst::StateDispatch { .. }
-            | IrInst::InlineAsm { .. }
+            | IrInst::InlineAsm(_)
             | IrInst::MemCopy { .. }
             | IrInst::MemSet { .. }
             | IrInst::MemFill { .. } => false,

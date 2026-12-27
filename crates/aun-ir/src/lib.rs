@@ -1325,10 +1325,10 @@ impl IrProgram {
                     .unwrap_or(0);
                 Some((*dst, sz))
             }
-            IrInst::InlineAsm {
-                dst: Some((_, dst, ty)),
-                ..
-            } => Some((*dst, self.type_size(ty))),
+            IrInst::InlineAsm(asm) => asm
+                .dst
+                .as_ref()
+                .map(|(_, dst, ty)| (*dst, self.type_size(ty))),
             IrInst::StateDispatch {
                 dst: Some(dst),
                 machine_id,
@@ -1545,6 +1545,22 @@ pub enum AssertKind {
     Range,
     /// Compiler-inserted sub-slice runtime bounds check.
     Bounds,
+}
+
+/// Boxed payload for [`IrInst::InlineAsm`] to keep `size_of::<IrInst>()` compact.
+#[derive(Debug, Clone)]
+pub struct InlineAsmInst {
+    pub template: String,
+    /// `(reg_name, value, type)` inputs loaded into registers before executing `template`.
+    pub inputs: Vec<(String, ValueId, IrType)>,
+    /// `(reg_name, dst_addr, elem_type)` memory outputs stored from registers after executing `template`.
+    pub outputs: Vec<(String, ValueId, IrType)>,
+    /// Optional single direct SSA register output `(reg_name, dst_val, elem_type)` (#269 Phase 2),
+    /// avoiding `AddrLocal` escaping and RAM round-trips for `out("reg") local_var`.
+    pub dst: Option<(String, ValueId, IrType)>,
+    /// `None` when `clobbers(...)` was omitted (conservative fallback);
+    /// `Some(vec)` when explicitly specified (including empty `clobbers()`).
+    pub clobbers: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -1834,19 +1850,7 @@ pub enum IrInst {
         site_id: u16,
         kind: AssertKind,
     },
-    InlineAsm {
-        template: String,
-        /// `(reg_name, value, type)` inputs loaded into registers before executing `template`.
-        inputs: Vec<(String, ValueId, IrType)>,
-        /// `(reg_name, dst_addr, elem_type)` memory outputs stored from registers after executing `template`.
-        outputs: Vec<(String, ValueId, IrType)>,
-        /// Optional single direct SSA register output `(reg_name, dst_val, elem_type)` (#269 Phase 2),
-        /// avoiding `AddrLocal` escaping and RAM round-trips for `out("reg") local_var`.
-        dst: Option<(String, ValueId, IrType)>,
-        /// `None` when `clobbers(...)` was omitted (conservative fallback);
-        /// `Some(vec)` when explicitly specified (including empty `clobbers()`).
-        clobbers: Option<Vec<String>>,
-    },
+    InlineAsm(Box<InlineAsmInst>),
     /// Enters a `with bank(...)` scope, disabling interrupts if required and switching banks.
     BankEnter {
         group: String,
@@ -1985,7 +1989,7 @@ impl IrInst {
             | IrInst::ExternCall { dst, .. }
             | IrInst::StateDispatch { dst, .. }
             | IrInst::BcdChainConst { dst, .. } => *dst,
-            IrInst::InlineAsm { dst, .. } => dst.as_ref().map(|(_, d, _)| *d),
+            IrInst::InlineAsm(asm) => asm.dst.as_ref().map(|(_, d, _)| *d),
             _ => None,
         }
     }
@@ -2029,7 +2033,7 @@ impl IrInst {
             | IrInst::ExternCall { dst, .. }
             | IrInst::StateDispatch { dst, .. }
             | IrInst::BcdChainConst { dst, .. } => dst.as_mut(),
-            IrInst::InlineAsm { dst, .. } => dst.as_mut().map(|(_, d, _)| d),
+            IrInst::InlineAsm(asm) => asm.dst.as_mut().map(|(_, d, _)| d),
             _ => None,
         }
     }
@@ -2194,13 +2198,11 @@ impl IrInst {
             IrInst::QueueIsEmpty { queue_addr, .. } | IrInst::QueueLen { queue_addr, .. } => {
                 f(*queue_addr);
             }
-            IrInst::InlineAsm {
-                inputs, outputs, ..
-            } => {
-                for (_, val, _) in inputs {
+            IrInst::InlineAsm(asm) => {
+                for (_, val, _) in &asm.inputs {
                     f(*val);
                 }
-                for (_, addr, _) in outputs {
+                for (_, addr, _) in &asm.outputs {
                     f(*addr);
                 }
             }
@@ -2373,13 +2375,11 @@ impl IrInst {
             IrInst::QueueIsEmpty { queue_addr, .. } | IrInst::QueueLen { queue_addr, .. } => {
                 f(queue_addr);
             }
-            IrInst::InlineAsm {
-                inputs, outputs, ..
-            } => {
-                for (_, val, _) in inputs {
+            IrInst::InlineAsm(asm) => {
+                for (_, val, _) in &mut asm.inputs {
                     f(val);
                 }
-                for (_, addr, _) in outputs {
+                for (_, addr, _) in &mut asm.outputs {
                     f(addr);
                 }
             }
@@ -2428,5 +2428,14 @@ mod tests {
         assert_eq!(IntType::U32.bit_width(), 32);
         assert!(IntType::I8.is_signed());
         assert!(!IntType::U16.is_signed());
+    }
+
+    #[test]
+    fn ir_inst_size_stays_compact() {
+        assert!(
+            std::mem::size_of::<IrInst>() <= 80,
+            "IrInst grew to {} bytes",
+            std::mem::size_of::<IrInst>()
+        );
     }
 }

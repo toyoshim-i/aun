@@ -516,7 +516,7 @@ pub fn coalesce_offset_index_addrs_with_policy(
                 | IrInst::Call { .. }
                 | IrInst::CallIndirect { .. }
                 | IrInst::ExternCall { .. }
-                | IrInst::InlineAsm { .. }
+                | IrInst::InlineAsm(_)
                 | IrInst::Panic { .. }
                 | IrInst::LoadPtr { volatile: true, .. }
                 | IrInst::PortIn { .. }
