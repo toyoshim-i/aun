@@ -111,6 +111,7 @@ impl<'a> Codegen<'a> {
         emit_end: usize,
         fid: u32,
         bb_cb_entry_mask: u16,
+        bb_deact_mask: u16,
         all_frame_in_r9: bool,
         total_uses: &HashMap<ValueId, usize>,
         phi_copies: &PhiCopyMap,
@@ -215,6 +216,7 @@ impl<'a> Codegen<'a> {
             emit_end,
             fid,
             bb_cb_entry_mask,
+            bb_deact_mask,
             &self.fn_slot_regs,
             &self.fn_val_regs,
             &self.reg.local_rem,
@@ -231,6 +233,7 @@ impl<'a> Codegen<'a> {
             emit_end,
             all_frame_in_r9,
             &self.fn_consts,
+            &self.fn_proven_i16,
             &skipped_insts,
             &deferred_vals,
             sat_emit,
@@ -371,6 +374,7 @@ pub(super) fn compute_direct_slot_coalesce(
     emit_end: usize,
     fid: u32,
     bb_cb_entry_mask: u16,
+    bb_deact_mask: u16,
     fn_slot_regs: &HashMap<SlotId, &'static str>,
     fn_val_regs: &HashMap<ValueId, &'static str>,
     local_rem: &HashMap<ValueId, usize>,
@@ -628,16 +632,15 @@ pub(super) fn compute_direct_slot_coalesce(
         out.insert(v, r_slot);
         claimed.entry(r_slot).or_default().push((def_i, last_use_i));
 
-        // #768: Under extreme cross-block pressure (`>= 9` live cb regs, i.e. `r4..r11, r12, r3`)
-        // in blocks without `#772` dead-gap cb deactivation (`blk.insts.len() < 96`), also
-        // coalesce unrolled recurrence chains (`v0 = LoadLocal(s) -> v1 = v0 + d -> v2 = v1 + d
-        // -> StoreLocal(s, v2)`) backwards into `r_slot` so intermediate unrolled updates execute
-        // in-place without spilling temporaries.
-        if bb_cb_entry_mask.count_ones() < 9 || blk.insts.len() >= 96 {
+        // Coalesce unrolled recurrence chains (`v0 = LoadLocal(s) -> v1 = v0 + d -> v2 = v1 + d
+        // -> StoreLocal(s, v2)`) backwards into `r_slot` whenever `r_slot` stays reserved across
+        // the block (not deactivated by `#772` dead-gap release), so intermediate unrolled
+        // updates execute in-place without pinning scratch registers or spilling temporaries.
+        if (bb_deact_mask & (1u16 << pidx)) != 0 {
             continue;
         }
         let mut cur_def_i = def_i;
-        for _ in 0..8 {
+        for _ in 0..16 {
             let (cand_lhs, cand_rhs) = match &blk.insts[cur_def_i] {
                 IrInst::BinOp {
                     op:
@@ -646,6 +649,11 @@ pub(super) fn compute_direct_slot_coalesce(
                     rhs,
                     ..
                 } => (*lhs, *rhs),
+                IrInst::Select {
+                    true_val,
+                    false_val,
+                    ..
+                } => (*true_val, *false_val),
                 _ => break,
             };
             let mut prev_match: Option<(ValueId, usize)> = None;
@@ -665,6 +673,10 @@ pub(super) fn compute_direct_slot_coalesce(
                     continue;
                 }
                 let p_def_ok = matches!(
+                    &blk.insts[p_def_i],
+                    IrInst::Select { ty: sty, .. }
+                        if type_size(program, sty) == 4 && !matches!(sty, IrType::Fixed { .. })
+                ) || matches!(
                     &blk.insts[p_def_i],
                     IrInst::BinOp {
                         op: IrBinOp::Add
@@ -773,6 +785,7 @@ pub(super) fn bb_supports_r0_r1_intra(
     emit_end: usize,
     all_frame_in_r9: bool,
     fn_consts: &HashMap<ValueId, (u32, u16)>,
+    fn_proven_i16: &HashSet<ValueId>,
     skipped_insts: &HashSet<usize>,
     deferred_vals: &HashSet<ValueId>,
     sat_emit: &HashMap<usize, SatClampEmit>,
@@ -830,6 +843,15 @@ pub(super) fn bb_supports_r0_r1_intra(
             IrInst::BinOp {
                 op, ty, lhs, rhs, ..
             } => {
+                let fixed_smulwb = *op == IrBinOp::Mul
+                    && matches!(
+                        ty,
+                        IrType::Fixed {
+                            base: aun_ir::IntType::I32,
+                            frac_bits: 16,
+                        }
+                    )
+                    && (fn_proven_i16.contains(rhs) || fn_proven_i16.contains(lhs));
                 let fixed_const_smmul = *op == IrBinOp::Mul
                     && matches!(
                         ty,
@@ -848,7 +870,8 @@ pub(super) fn bb_supports_r0_r1_intra(
                     } else {
                         false
                     };
-                fixed_const_smmul
+                fixed_smulwb
+                    || fixed_const_smmul
                     || (type_size(program, ty) == 4
                         && !matches!(ty, IrType::Fixed { .. })
                         && (matches!(
@@ -909,9 +932,37 @@ pub(super) fn build_cb_reg_pool(
 }
 
 /// Returns `true` when `r3` (`ARM_R3_IDX`) can safely join `r12` as a second caller-saved
-/// cross-block register in `cb_alloc` (leaf functions with no aggregate copies or inline asm,
-/// #768).
+/// cross-block register in `cb_alloc` (leaf functions with no aggregate copies, inline asm,
+/// or 4-operand `Select` instructions needing more than 3 scratch registers, #768).
 pub(super) fn fn_allows_r3_cb(program: &IrProgram, func: &IrFunction) -> bool {
+    let mut small_consts: HashSet<ValueId> = HashSet::new();
+    let mut cmp_defs: HashMap<ValueId, (ValueId, ValueId, u16)> = HashMap::new();
+    for b in &func.blocks {
+        for inst in &b.insts {
+            match inst {
+                IrInst::ConstInt { dst, val, .. } if (0..=255).contains(val) => {
+                    small_consts.insert(*dst);
+                }
+                IrInst::BinOp {
+                    dst,
+                    op:
+                        IrBinOp::Eq
+                        | IrBinOp::Ne
+                        | IrBinOp::Lt
+                        | IrBinOp::Le
+                        | IrBinOp::Gt
+                        | IrBinOp::Ge,
+                    ty,
+                    lhs,
+                    rhs,
+                    ..
+                } => {
+                    cmp_defs.insert(*dst, (*lhs, *rhs, type_size(program, ty)));
+                }
+                _ => {}
+            }
+        }
+    }
     func.blocks.iter().all(|b| {
         b.insts.iter().all(|inst| match inst {
             IrInst::Call { .. }
@@ -922,8 +973,36 @@ pub(super) fn fn_allows_r3_cb(program: &IrProgram, func: &IrFunction) -> bool {
             | IrInst::InlineAsm { .. }
             | IrInst::MemCopy { .. }
             | IrInst::MemSet { .. }
-            | IrInst::MemFill { .. }
-            | IrInst::Select { .. } => false,
+            | IrInst::MemFill { .. } => false,
+            IrInst::Select {
+                ty,
+                cond,
+                true_val,
+                false_val,
+                ..
+            } => {
+                let sz = type_size(program, ty);
+                if sz > 4 {
+                    return false;
+                }
+                let mut regs: Vec<ValueId> = Vec::with_capacity(4);
+                let mut add = |v: ValueId, dedup: bool| {
+                    if !small_consts.contains(&v) && (!dedup || !regs.contains(&v)) {
+                        regs.push(v);
+                    }
+                };
+                let dedup = if let Some(&(lhs, rhs, c_sz)) = cmp_defs.get(cond) {
+                    add(lhs, true);
+                    add(rhs, true);
+                    sz == 4 && c_sz == 4
+                } else {
+                    add(*cond, true);
+                    false
+                };
+                add(*true_val, dedup);
+                add(*false_val, dedup);
+                regs.len() <= 3
+            }
             IrInst::LoadPtr { ty, .. } | IrInst::StorePtr { ty, .. } => type_size(program, ty) <= 4,
             IrInst::BinOp {
                 op: IrBinOp::Div,

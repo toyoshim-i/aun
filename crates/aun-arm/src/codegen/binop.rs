@@ -918,12 +918,12 @@ impl<'a> Codegen<'a> {
             Imm(u32),
         }
 
-        let (lr, cmp_rhs, eff_op) = if let Some(rc) = self
+        let (lr, cmp_rhs, eff_op, lr_val, rr_val) = if let Some(rc) = self
             .const_val_ext(rhs, l_sz, c_signed)
             .filter(|&c| crate::asm::encode_thumb_mod_imm(c).is_some())
         {
             let lr = self.read_val_reg("r0", fid, lhs, l_sz, c_signed);
-            (lr, CmpRhs::Imm(rc), cmp_op)
+            (lr, CmpRhs::Imm(rc), cmp_op, Some(lhs), None)
         } else if let Some(lc) = self
             .const_val_ext(lhs, l_sz, c_signed)
             .filter(|&c| crate::asm::encode_thumb_mod_imm(c).is_some())
@@ -936,17 +936,21 @@ impl<'a> Codegen<'a> {
                 IrBinOp::Ge => IrBinOp::Le,
                 other => other,
             };
-            (rr, CmpRhs::Imm(lc), flipped)
+            (rr, CmpRhs::Imm(lc), flipped, Some(rhs), None)
         } else {
             let lr = self.read_val_reg("r0", fid, lhs, l_sz, c_signed);
             let rr = self.read_val_reg("r1", fid, rhs, l_sz, c_signed);
-            (lr, CmpRhs::Reg(rr), cmp_op)
+            (lr, CmpRhs::Reg(rr), cmp_op, Some(lhs), Some(rhs))
         };
 
         let mut avoid: Vec<&str> = vec![lr];
-        if let CmpRhs::Reg(rr) = cmp_rhs {
+        let rr_reg = if let CmpRhs::Reg(rr) = cmp_rhs {
             avoid.push(rr);
-        }
+            Some(rr)
+        } else {
+            None
+        };
+        let same_ext = sz == l_sz && (sz >= 4 || v_signed == c_signed);
 
         let t_op = if let Some(c) = self
             .const_val_ext(true_val, sz, v_signed)
@@ -954,7 +958,14 @@ impl<'a> Codegen<'a> {
         {
             SelOp::Imm(c)
         } else {
-            let scr = self.pick_unpinned_scratch(&avoid);
+            let fallback = if same_ext && lr_val == Some(true_val) {
+                lr
+            } else if same_ext && rr_val == Some(true_val) {
+                rr_reg.unwrap_or("r0")
+            } else {
+                "r0"
+            };
+            let scr = self.try_pick_unpinned_scratch(&avoid).unwrap_or(fallback);
             let tr = self.read_val_reg(scr, fid, true_val, sz, v_signed);
             avoid.push(tr);
             SelOp::Reg(tr)
@@ -965,7 +976,18 @@ impl<'a> Codegen<'a> {
         {
             SelOp::Imm(c)
         } else {
-            let scr = self.pick_unpinned_scratch(&avoid);
+            let fallback = if same_ext && lr_val == Some(false_val) {
+                lr
+            } else if same_ext && rr_val == Some(false_val) {
+                rr_reg.unwrap_or("r0")
+            } else if false_val == true_val
+                && let SelOp::Reg(tr) = t_op
+            {
+                tr
+            } else {
+                "r0"
+            };
+            let scr = self.try_pick_unpinned_scratch(&avoid).unwrap_or(fallback);
             let fr = self.read_val_reg(scr, fid, false_val, sz, v_signed);
             SelOp::Reg(fr)
         };

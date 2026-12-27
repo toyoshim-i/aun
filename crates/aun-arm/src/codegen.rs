@@ -908,12 +908,16 @@ impl<'a> Codegen<'a> {
                 }
             }
 
+            let bb_deact_mask = bb_deactivate_at[bi]
+                .iter()
+                .fold(0u16, |acc, &(_, dm)| acc | dm);
             let (sel_cmp_skip, fused_sel_cmps) = self.init_bb_loop_reg_opts(
                 func,
                 blk,
                 emit_end,
                 fid,
                 bb_cb_live_masks[bi],
+                bb_deact_mask,
                 all_frame_in_r9,
                 &total_uses,
                 &phi_copies,
