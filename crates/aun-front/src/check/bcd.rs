@@ -1,8 +1,7 @@
-//! Packed-decimal lowering. Validation and policy use ordinary IR helpers;
-//! decimal carry chains, byte arithmetic and nibble rotations retain domain semantics.
+//! Packed-decimal lowering. Synthesizes helper MIR directly (without source string
+//! re-parsing) while preserving domain instructions for decimal carry chains, byte
+//! arithmetic, comparisons, and nibble rotations.
 use super::*;
-use crate::Parser;
-use std::fmt::Write;
 
 fn mode_name(m: ArithMode) -> &'static str {
     match m {
@@ -11,9 +10,7 @@ fn mode_name(m: ArithMode) -> &'static str {
         ArithMode::Saturating => "sat",
     }
 }
-fn int_name(i: IntType) -> String {
-    i.to_string()
-}
+
 fn unsigned(i: IntType) -> IntType {
     match i.byte_size() {
         1 => IntType::U8,
@@ -21,18 +18,221 @@ fn unsigned(i: IntType) -> IntType {
         _ => IntType::U32,
     }
 }
-fn read_bytes(body: &mut String, prefix: &str, ptr: &str, digits: u8) {
-    for i in 0..digits.div_ceil(2) {
-        writeln!(body, "let {prefix}{i}:u8=mem_read_u8({ptr}+%{i}u16);").unwrap();
+
+/// Direct MIR builder for synthesized `__aun_bcd_*` helper functions.
+struct BcdMirBuilder {
+    func: IrFunction,
+    cur_bb: BlockId,
+    ptr_bytes: u16,
+}
+
+impl BcdMirBuilder {
+    fn new(
+        id: u32,
+        name: String,
+        params: Vec<(&str, IrType)>,
+        ret_ty: IrType,
+        ptr_bytes: u16,
+    ) -> Self {
+        let locals = params
+            .iter()
+            .enumerate()
+            .map(|(i, (pname, ty))| {
+                LocalSlot::new(i as SlotId, (*pname).to_string(), ty.clone(), true)
+            })
+            .collect();
+        Self {
+            func: IrFunction {
+                id,
+                name,
+                inline_hint: InlineHint::Never,
+                param_count: params.len(),
+                locals,
+                ret_ty,
+                blocks: vec![BasicBlock::default()],
+                next_val: 0,
+                ..Default::default()
+            },
+            cur_bb: 0,
+            ptr_bytes,
+        }
     }
-}
-fn put(body: &mut String, ptr: &str, i: u8, value: &str) {
-    writeln!(body, "mem_write_u8({ptr}+%{i}u16,{value});").unwrap();
-}
-fn mask_top(body: &mut String, digits: u8) {
-    if digits % 2 == 1 {
-        let i = digits / 2;
-        put(body, "out", i, &format!("mem_read_u8(out+%{i}u16)&15u8"));
+
+    fn ptr_param_ty(ptr_bytes: u16, mutable: bool, len: u32) -> IrType {
+        if ptr_bytes == 8 {
+            IrType::Ref {
+                mutable,
+                inner: Box::new(IrType::Array {
+                    elem: Box::new(IrType::Int(IntType::U8)),
+                    len,
+                }),
+            }
+        } else if ptr_bytes == 4 {
+            IrType::Int(IntType::U32)
+        } else {
+            IrType::Int(IntType::U16)
+        }
+    }
+
+    fn val(&mut self) -> ValueId {
+        let id = self.func.next_val;
+        self.func.next_val += 1;
+        id
+    }
+
+    fn local(&mut self, name: &str, ty: IrType) -> SlotId {
+        let id = self.func.locals.len() as SlotId;
+        self.func
+            .locals
+            .push(LocalSlot::new(id, name.to_string(), ty, true));
+        id
+    }
+
+    fn bb(&mut self) -> BlockId {
+        let id = self.func.blocks.len() as BlockId;
+        self.func.blocks.push(BasicBlock {
+            id,
+            insts: Vec::new(),
+            term: Terminator::Unreachable,
+        });
+        id
+    }
+
+    fn switch(&mut self, bb: BlockId) {
+        self.cur_bb = bb;
+    }
+
+    fn emit(&mut self, inst: IrInst) {
+        self.func.blocks[self.cur_bb as usize].insts.push(inst);
+    }
+
+    fn term(&mut self, term: Terminator) {
+        self.func.blocks[self.cur_bb as usize].term = term;
+    }
+
+    fn load(&mut self, slot: SlotId) -> ValueId {
+        let ty = self.func.locals[slot as usize].ty.clone();
+        let dst = self.val();
+        self.emit(IrInst::LoadLocal { dst, slot, ty });
+        dst
+    }
+
+    fn store(&mut self, slot: SlotId, val: ValueId) {
+        let ty = self.func.locals[slot as usize].ty.clone();
+        self.emit(IrInst::StoreLocal { slot, val, ty });
+    }
+
+    fn cint(&mut self, it: IntType, val: i64) -> ValueId {
+        let dst = self.val();
+        self.emit(IrInst::ConstInt {
+            dst,
+            ty: IrType::Int(it),
+            val,
+        });
+        dst
+    }
+
+    fn cu8(&mut self, val: u8) -> ValueId {
+        self.cint(IntType::U8, i64::from(val))
+    }
+
+    fn bin(&mut self, op: IrBinOp, ty: IrType, lhs: ValueId, rhs: ValueId) -> ValueId {
+        let dst = self.val();
+        self.emit(IrInst::BinOp {
+            dst,
+            op,
+            mode: ArithMode::Wrapping,
+            ty,
+            lhs,
+            rhs,
+            site_id: 0,
+        });
+        dst
+    }
+
+    fn cast(&mut self, val: ValueId, from_ty: IrType, to_ty: IrType) -> ValueId {
+        let dst = self.val();
+        self.emit(IrInst::Cast {
+            dst,
+            val,
+            from_ty,
+            to_ty,
+        });
+        dst
+    }
+
+    fn byte_addr(&mut self, base: ValueId, off: u8) -> ValueId {
+        if off == 0 {
+            return base;
+        }
+        if self.ptr_bytes == 8 {
+            let dst = self.val();
+            self.emit(IrInst::FieldAddr {
+                dst,
+                base,
+                byte_offset: u16::from(off),
+            });
+            dst
+        } else {
+            let it = if self.ptr_bytes == 4 {
+                IntType::U32
+            } else {
+                IntType::U16
+            };
+            let off_v = self.cint(it, i64::from(off));
+            self.bin(IrBinOp::Add, IrType::Int(it), base, off_v)
+        }
+    }
+
+    fn read_byte(&mut self, base: ValueId, off: u8) -> ValueId {
+        let addr = self.byte_addr(base, off);
+        let dst = self.val();
+        self.emit(IrInst::LoadPtr {
+            dst,
+            addr,
+            ty: IrType::Int(IntType::U8),
+            volatile: false,
+        });
+        dst
+    }
+
+    fn read_bytes(&mut self, base: ValueId, digits: u8) -> Vec<ValueId> {
+        let n = digits.div_ceil(2);
+        (0..n).map(|i| self.read_byte(base, i)).collect()
+    }
+
+    fn write_byte(&mut self, base: ValueId, off: u8, val: ValueId) {
+        let addr = self.byte_addr(base, off);
+        self.emit(IrInst::StorePtr {
+            addr,
+            val,
+            ty: IrType::Int(IntType::U8),
+            volatile: false,
+        });
+    }
+
+    fn nibble(&mut self, byte: ValueId, is_high: bool) -> ValueId {
+        let u8t = IrType::Int(IntType::U8);
+        if is_high {
+            let four = self.cu8(4);
+            self.bin(IrBinOp::Shr, u8t, byte, four)
+        } else {
+            let mask = self.cu8(0x0F);
+            self.bin(IrBinOp::BitAnd, u8t, byte, mask)
+        }
+    }
+
+    fn mask_top_nibble(&mut self, out: ValueId, digits: u8) {
+        if digits % 2 == 1 {
+            let i = digits / 2;
+            let top = self.read_byte(out, i);
+            let masked = self.nibble(top, false);
+            self.write_byte(out, i, masked);
+        }
+    }
+
+    fn finish(self) -> IrFunction {
+        self.func
     }
 }
 
@@ -113,89 +313,37 @@ impl Checker {
         let value = raw.rem_euclid(modulus) as i64;
         Some(aun_ir::bcd::pack(value, digits))
     }
-    fn bcd_helper(
+    fn synthesize_bcd_helper(
         &mut self,
         key: &str,
-        params: &str,
-        ret: &str,
-        body: &str,
-        span: Span,
-    ) -> Option<u32> {
+        params: Vec<(&str, IrType)>,
+        ret_ty: IrType,
+        build: impl FnOnce(&mut BcdMirBuilder),
+    ) -> u32 {
         let name = format!("__aun_bcd_{key}");
         if let Some(sig) = self.fn_sigs.get(&name) {
-            return Some(sig.id);
+            return sig.id;
         }
+        let id = self.program.functions.len() as u32;
         let ptr_bytes = self.program.data_layout().pointer_bytes;
-        let (eff_params, eff_body) = if ptr_bytes == 8 {
-            let p = params
-                .replace("out:u16", "out:&mut [u8; 8]")
-                .replace("lhs:u16", "lhs:&[u8; 8]")
-                .replace("rhs:u16", "rhs:&[u8; 8]");
-            let mut b = body.to_string();
-            for ptr in ["out", "lhs", "rhs"] {
-                for i in 0..=16u8 {
-                    b = b.replace(
-                        &format!("mem_read_u8({ptr}+%{i}u16)"),
-                        &format!("{ptr}[{i}u8]"),
-                    );
-                    b = b.replace(
-                        &format!("mem_read_u8({ptr} +% {i}u16)"),
-                        &format!("{ptr}[{i}u8]"),
-                    );
-                }
-            }
-            let mut rewritten = String::with_capacity(b.len());
-            for line in b.lines() {
-                let t = line.trim();
-                let mut handled = false;
-                if let Some(rest) = t.strip_prefix("mem_write_u8(")
-                    && let Some(inner) = rest.strip_suffix(");")
-                    && let Some((lhs_part, val_part)) = inner.split_once(',')
-                    && let Some((ptr_part, idx_part)) = lhs_part.split_once("+%")
-                    && let Some(idx_str) = idx_part.trim().strip_suffix("u16")
-                {
-                    let ptr_name = ptr_part.trim();
-                    rewritten.push_str(&format!("{ptr_name}[{idx_str}u8]={val_part};\n"));
-                    handled = true;
-                }
-                if !handled {
-                    rewritten.push_str(line);
-                    rewritten.push('\n');
-                }
-            }
-            (p, rewritten)
-        } else if ptr_bytes == 4 {
-            let p = params
-                .replace("out:u16", "out:u32")
-                .replace("lhs:u16", "lhs:u32")
-                .replace("rhs:u16", "rhs:u32");
-            let mut b = body.to_string();
-            for i in 0..=16u8 {
-                b = b.replace(&format!("+%{i}u16"), &format!("+%{i}u32"));
-            }
-            (p, b)
-        } else {
-            (params.to_string(), body.to_string())
-        };
-        let text =
-            format!("#[inline(never)] fn {name}({eff_params})->{ret}{{ unsafe {{ {eff_body} }} }}");
-        let file = match Parser::parse_str(u16::MAX, &text) {
-            Ok(f) => f,
-            Err(e) => {
-                self.error(
-                    format!("internal BCD helper parse error: {e:?}\n{text}"),
-                    span,
-                );
-                return None;
-            }
-        };
-        let Item::Fn(f) = &file.items[0] else {
-            return None;
-        };
-        let id = self.register_fn_decl(&name, f);
-        let mut lowerer = FnLowerer::new(self, id as usize, None);
-        lowerer.lower_fn(f);
-        Some(id)
+        let param_tys: Vec<IrType> = params.iter().map(|(_, ty)| ty.clone()).collect();
+        let param_ranges = vec![None; param_tys.len()];
+        self.fn_sigs.insert(
+            name.clone(),
+            FnSig {
+                id,
+                is_extern: false,
+                is_unsafe: false,
+                params: param_tys,
+                param_ranges,
+                ret_ty: ret_ty.clone(),
+                ret_range: None,
+            },
+        );
+        let mut builder = BcdMirBuilder::new(id, name, params, ret_ty, ptr_bytes);
+        build(&mut builder);
+        self.program.functions.push(builder.finish());
+        id
     }
 }
 
@@ -356,12 +504,8 @@ impl FnLowerer<'_> {
             self.checker.error("BCD supports +, -, decimal shifts and comparisons; bitwise, multiplication and division are not supported",span);
             return None;
         }
-        let mut body = String::new();
-        read_bytes(&mut body, "l", "lhs", digits);
-        if !shift {
-            read_bytes(&mut body, "r", "rhs", digits);
-        }
         let n = digits.div_ceil(2);
+        let n_u32 = u32::from(n);
         let opname = match op {
             BinOp::Add => "add",
             BinOp::Sub => "sub",
@@ -399,6 +543,9 @@ impl FnLowerer<'_> {
         let o = self.bcd_pointer(out, IrType::Bcd { digits });
         let l = self.bcd_pointer(lhs, IrType::Bcd { digits });
         let site = self.bcd_site(span);
+        let ptr_bytes = self.checker.program.data_layout().pointer_bytes;
+        let out_ty = BcdMirBuilder::ptr_param_ty(ptr_bytes, true, n_u32);
+        let in_ty = BcdMirBuilder::ptr_param_ty(ptr_bytes, false, n_u32);
         if shift {
             if op == BinOp::Shr
                 && let Some(amount) =
@@ -431,130 +578,228 @@ impl FnLowerer<'_> {
                     }
                     _ => None,
                 });
-            if let Some(count) = constant {
-                if op == BinOp::Shl && count > 0 {
-                    let mut lost = Vec::new();
-                    for d in digits - count..digits {
-                        let i = d / 2;
-                        lost.push(if d % 2 == 0 {
-                            format!("(l{i}&15u8)!=0u8")
-                        } else {
-                            format!("(l{i}>>4u8)!=0u8")
-                        });
-                    }
-                    writeln!(body, "__aun_bcd_overflow(!({}),site);", lost.join(" || ")).unwrap();
-                }
-                let offset = count / 2;
-                if count % 2 == 1 {
-                    body.push_str("let mut carry:u8=0u8;");
-                }
-                // Inputs are already snapshotted. Write and rotate each output byte
-                // together so addresses do not stay live across the whole value.
-                let indices: Vec<u8> = if op == BinOp::Shl {
-                    (0..n).collect()
-                } else {
-                    (0..n).rev().collect()
-                };
-                for i in indices {
-                    let source = if op == BinOp::Shl {
-                        i.checked_sub(offset)
-                    } else {
-                        i.checked_add(offset).filter(|v| *v < n)
-                    };
-                    put(
-                        &mut body,
-                        "out",
-                        i,
-                        &source
-                            .map(|j| format!("l{j}"))
-                            .unwrap_or_else(|| "0u8".into()),
-                    );
-                    if count % 2 == 1 {
-                        writeln!(
-                            body,
-                            "carry=__aun_bcd_shift_{}(out+%{i}u16,carry);",
-                            if op == BinOp::Shl { "left" } else { "right" }
-                        )
-                        .unwrap();
-                    }
-                }
-                if op == BinOp::Shl {
-                    mask_top(&mut body, digits);
-                }
-            } else {
-                for i in 0..n {
-                    put(&mut body, "out", i, &format!("l{i}"));
-                }
-                writeln!(body,"let mut count:u8=if amount>{digits}u8{{{digits}u8}}else{{amount}}; #[max_iters({digits})] while count>0u8{{ let mut carry:u8=0u8;").unwrap();
-                let indices: Vec<u8> = if op == BinOp::Shl {
-                    (0..n).collect()
-                } else {
-                    (0..n).rev().collect()
-                };
-                for i in indices {
-                    writeln!(
-                        body,
-                        "carry=__aun_bcd_shift_{}(out+%{i}u16,carry);",
-                        if op == BinOp::Shl { "left" } else { "right" }
-                    )
-                    .unwrap();
-                }
-                if op == BinOp::Shl {
-                    let lost = if digits % 2 == 1 {
-                        format!("carry!=0u8 || (mem_read_u8(out+%{}u16)&240u8)!=0u8", n - 1)
-                    } else {
-                        "carry!=0u8".into()
-                    };
-                    writeln!(body, "__aun_bcd_overflow(!({lost}),site);").unwrap();
-                    mask_top(&mut body, digits);
-                }
-                body.push_str("count=count-%1u8; }");
-            }
+            let is_left = op == BinOp::Shl;
             let suffix = constant
-                .map(|n| n.to_string())
+                .map(|c| c.to_string())
                 .unwrap_or_else(|| "dynamic".into());
-            let id = self.checker.bcd_helper(
+            let id = self.checker.synthesize_bcd_helper(
                 &format!("{opname}_{digits}_{suffix}"),
-                "out:u16,lhs:u16,amount:u8,site:u16",
-                "()",
-                &body,
-                span,
-            )?;
+                vec![
+                    ("out", out_ty),
+                    ("lhs", in_ty),
+                    ("amount", IrType::Int(IntType::U8)),
+                    ("site", IrType::Int(IntType::U16)),
+                ],
+                IrType::Unit,
+                |b| {
+                    let u8t = IrType::Int(IntType::U8);
+                    let p_out = b.load(0);
+                    let p_lhs = b.load(1);
+                    let p_amt = b.load(2);
+                    let p_site = b.load(3);
+                    let lbytes = b.read_bytes(p_lhs, digits);
+                    let indices: Vec<u8> = if is_left {
+                        (0..n).collect()
+                    } else {
+                        (0..n).rev().collect()
+                    };
+                    if let Some(count) = constant {
+                        if is_left && count > 0 {
+                            let mut any_lost: Option<ValueId> = None;
+                            for d in (digits - count)..digits {
+                                let nib = b.nibble(lbytes[usize::from(d / 2)], d % 2 == 1);
+                                any_lost = Some(match any_lost {
+                                    None => nib,
+                                    Some(acc) => b.bin(IrBinOp::BitOr, u8t.clone(), acc, nib),
+                                });
+                            }
+                            if let Some(lost_bits) = any_lost {
+                                let z = b.cu8(0);
+                                let ok = b.bin(IrBinOp::Eq, u8t.clone(), lost_bits, z);
+                                b.emit(IrInst::Check {
+                                    cond: ok,
+                                    site: p_site,
+                                    code: PanicCode::Overflow,
+                                    kind: Some(CheckKind::Overflow),
+                                });
+                            }
+                        }
+                        let offset = count / 2;
+                        let odd_shift = count % 2 == 1;
+                        let mut carry = if odd_shift { Some(b.cu8(0)) } else { None };
+                        for i in indices {
+                            let source = if is_left {
+                                i.checked_sub(offset)
+                            } else {
+                                i.checked_add(offset).filter(|v| *v < n)
+                            };
+                            let val = source
+                                .map(|j| lbytes[usize::from(j)])
+                                .unwrap_or_else(|| b.cu8(0));
+                            b.write_byte(p_out, i, val);
+                            if let Some(c) = carry {
+                                let addr = b.byte_addr(p_out, i);
+                                let next_c = b.val();
+                                b.emit(IrInst::BcdShiftByte {
+                                    dst: next_c,
+                                    addr,
+                                    carry: c,
+                                    left: is_left,
+                                });
+                                carry = Some(next_c);
+                            }
+                        }
+                        if is_left {
+                            b.mask_top_nibble(p_out, digits);
+                        }
+                        b.term(Terminator::Return(None));
+                    } else {
+                        for i in 0..n {
+                            b.write_byte(p_out, i, lbytes[usize::from(i)]);
+                        }
+                        let count_slot = b.local("count", u8t.clone());
+                        b.store(count_slot, p_amt);
+                        let c_dig = b.cu8(digits);
+                        let too_big = b.bin(IrBinOp::Gt, u8t.clone(), p_amt, c_dig);
+                        let clamp_bb = b.bb();
+                        let cond_bb = b.bb();
+                        let body_bb = b.bb();
+                        let exit_bb = b.bb();
+                        b.func.loop_bounds.insert(cond_bb, u32::from(digits));
+                        b.term(Terminator::Branch {
+                            cond: too_big,
+                            then_bb: clamp_bb,
+                            else_bb: cond_bb,
+                        });
+
+                        b.switch(clamp_bb);
+                        let c_dig_clamped = b.cu8(digits);
+                        b.store(count_slot, c_dig_clamped);
+                        b.term(Terminator::Goto(cond_bb));
+
+                        b.switch(cond_bb);
+                        let cur = b.load(count_slot);
+                        let z = b.cu8(0);
+                        let more = b.bin(IrBinOp::Gt, u8t.clone(), cur, z);
+                        b.term(Terminator::Branch {
+                            cond: more,
+                            then_bb: body_bb,
+                            else_bb: exit_bb,
+                        });
+
+                        b.switch(body_bb);
+                        let mut carry = b.cu8(0);
+                        for i in indices {
+                            let addr = b.byte_addr(p_out, i);
+                            let next_c = b.val();
+                            b.emit(IrInst::BcdShiftByte {
+                                dst: next_c,
+                                addr,
+                                carry,
+                                left: is_left,
+                            });
+                            carry = next_c;
+                        }
+                        if is_left {
+                            let lost = if digits % 2 == 1 {
+                                let top = b.read_byte(p_out, n - 1);
+                                let hi_mask = b.cu8(0xF0);
+                                let top_hi = b.bin(IrBinOp::BitAnd, u8t.clone(), top, hi_mask);
+                                b.bin(IrBinOp::BitOr, u8t.clone(), carry, top_hi)
+                            } else {
+                                carry
+                            };
+                            let z2 = b.cu8(0);
+                            let ok = b.bin(IrBinOp::Eq, u8t.clone(), lost, z2);
+                            b.emit(IrInst::Check {
+                                cond: ok,
+                                site: p_site,
+                                code: PanicCode::Overflow,
+                                kind: Some(CheckKind::Overflow),
+                            });
+                            b.mask_top_nibble(p_out, digits);
+                        }
+                        let one = b.cu8(1);
+                        let next_cnt = b.bin(IrBinOp::Sub, u8t, cur, one);
+                        b.store(count_slot, next_cnt);
+                        b.term(Terminator::Goto(cond_bb));
+
+                        b.switch(exit_bb);
+                        b.term(Terminator::Return(None));
+                    }
+                },
+            );
             self.bcd_invoke(id, vec![o, l, rhs, site], IrType::Unit);
         } else {
-            writeln!(
-                body,
-                "let carry:u8=__aun_bcd_chain_{opname}(out,lhs,rhs,{digits}u8);"
-            )
-            .unwrap();
-            let lost = "carry!=0u8";
-            match mode {
-                ArithMode::Checked => {
-                    writeln!(body, "__aun_bcd_overflow(!({lost}),site);").unwrap();
-                }
-                ArithMode::Saturating => {
-                    writeln!(body, "if {lost}{{").unwrap();
-                    for i in 0..n {
-                        let v = if op == BinOp::Sub {
-                            0
-                        } else if digits % 2 == 1 && i == n - 1 {
-                            9
-                        } else {
-                            153
-                        };
-                        put(&mut body, "out", i, &format!("{v}u8"));
-                    }
-                    body.push('}');
-                }
-                _ => {}
-            }
-            let id = self.checker.bcd_helper(
+            let subtract = op == BinOp::Sub;
+            let id = self.checker.synthesize_bcd_helper(
                 &format!("{opname}_{digits}_{}", mode_name(mode)),
-                "out:u16,lhs:u16,rhs:u16,site:u16",
-                "()",
-                &body,
-                span,
-            )?;
+                vec![
+                    ("out", out_ty),
+                    ("lhs", in_ty.clone()),
+                    ("rhs", in_ty),
+                    ("site", IrType::Int(IntType::U16)),
+                ],
+                IrType::Unit,
+                |b| {
+                    let u8t = IrType::Int(IntType::U8);
+                    let p_out = b.load(0);
+                    let p_lhs = b.load(1);
+                    let p_rhs = b.load(2);
+                    let p_site = b.load(3);
+                    let carry = b.val();
+                    b.emit(IrInst::BcdChain {
+                        dst: carry,
+                        out: p_out,
+                        lhs: p_lhs,
+                        rhs: p_rhs,
+                        digits,
+                        subtract,
+                    });
+                    match mode {
+                        ArithMode::Checked => {
+                            let z = b.cu8(0);
+                            let ok = b.bin(IrBinOp::Eq, u8t, carry, z);
+                            b.emit(IrInst::Check {
+                                cond: ok,
+                                site: p_site,
+                                code: PanicCode::Overflow,
+                                kind: Some(CheckKind::Overflow),
+                            });
+                            b.term(Terminator::Return(None));
+                        }
+                        ArithMode::Saturating => {
+                            let z = b.cu8(0);
+                            let lost = b.bin(IrBinOp::Ne, u8t, carry, z);
+                            let sat_bb = b.bb();
+                            let done_bb = b.bb();
+                            b.term(Terminator::Branch {
+                                cond: lost,
+                                then_bb: sat_bb,
+                                else_bb: done_bb,
+                            });
+                            b.switch(sat_bb);
+                            for i in 0..n {
+                                let v = if subtract {
+                                    0u8
+                                } else if digits % 2 == 1 && i == n - 1 {
+                                    9u8
+                                } else {
+                                    0x99u8
+                                };
+                                let cv = b.cu8(v);
+                                b.write_byte(p_out, i, cv);
+                            }
+                            b.term(Terminator::Goto(done_bb));
+                            b.switch(done_bb);
+                            b.term(Terminator::Return(None));
+                        }
+                        ArithMode::Wrapping => {
+                            b.term(Terminator::Return(None));
+                        }
+                    }
+                },
+            );
             let r = self.bcd_pointer(rhs, rty);
             self.bcd_invoke(id, vec![o, l, r, site], IrType::Unit);
         }
@@ -567,7 +812,7 @@ impl FnLowerer<'_> {
         to: IrType,
         span: Span,
     ) -> Option<(ValueId, IrType)> {
-        let mut body = String::new();
+        let ptr_bytes = self.checker.program.data_layout().pointer_bytes;
         match (&from, &to) {
             (IrType::Int(int), IrType::Bcd { digits }) => {
                 let out = self.bcd_out(*digits);
@@ -580,35 +825,56 @@ impl FnLowerer<'_> {
                 Some((out, to))
             }
             (IrType::Bcd { digits }, IrType::Int(int)) => {
-                read_bytes(&mut body, "l", "lhs", *digits);
-                let u = unsigned(*int);
-                writeln!(body, "let mut result:{u}=0{u};").unwrap();
-                for d in (0..*digits).rev() {
-                    let i = d / 2;
-                    let digit = if d % 2 == 0 {
-                        format!("l{i}&15u8")
-                    } else {
-                        format!("l{i}>>4u8")
-                    };
-                    writeln!(
-                        body,
-                        "result=(result<<3{u})+%(result<<1{u})+%(({digit}) as {u});"
-                    )
-                    .unwrap();
-                }
-                writeln!(body, "result as {int}").unwrap();
-                let id = self.checker.bcd_helper(
+                let digits = *digits;
+                let int = *int;
+                let u = unsigned(int);
+                let in_ty =
+                    BcdMirBuilder::ptr_param_ty(ptr_bytes, false, u32::from(digits.div_ceil(2)));
+                let id = self.checker.synthesize_bcd_helper(
                     &format!("to_{digits}_{int}"),
-                    "lhs:u16,site:u16",
-                    &int_name(*int),
-                    &body,
-                    span,
-                )?;
+                    vec![("lhs", in_ty), ("site", IrType::Int(IntType::U16))],
+                    IrType::Int(int),
+                    |b| {
+                        let p_lhs = b.load(0);
+                        let lbytes = b.read_bytes(p_lhs, digits);
+                        let uty = IrType::Int(u);
+                        let u8t = IrType::Int(IntType::U8);
+                        let mut res: Option<ValueId> = None;
+                        for d in (0..digits).rev() {
+                            let dig = b.nibble(lbytes[usize::from(d / 2)], d % 2 == 1);
+                            let dig_u = if u == IntType::U8 {
+                                dig
+                            } else {
+                                b.cast(dig, u8t.clone(), uty.clone())
+                            };
+                            res = Some(match res {
+                                None => dig_u,
+                                Some(acc) => {
+                                    let c3 = b.cint(u, 3);
+                                    let c1 = b.cint(u, 1);
+                                    let mul8 = b.bin(IrBinOp::Shl, uty.clone(), acc, c3);
+                                    let mul2 = b.bin(IrBinOp::Shl, uty.clone(), acc, c1);
+                                    let mul10 = b.bin(IrBinOp::Add, uty.clone(), mul8, mul2);
+                                    b.bin(IrBinOp::Add, uty.clone(), mul10, dig_u)
+                                }
+                            });
+                        }
+                        let acc = res.unwrap_or_else(|| b.cint(u, 0));
+                        let out_v = if int == u {
+                            acc
+                        } else {
+                            b.cast(acc, uty, IrType::Int(int))
+                        };
+                        b.term(Terminator::Return(Some(out_v)));
+                    },
+                );
                 let ptr = self.bcd_pointer(val, from);
                 let site = self.bcd_site(span);
                 Some((self.bcd_invoke(id, vec![ptr, site], to.clone()), to))
             }
             (IrType::Bcd { digits }, IrType::Bcd { digits: dest }) => {
+                let digits = *digits;
+                let dest = *dest;
                 if dest >= digits && dest.div_ceil(2) == digits.div_ceil(2) {
                     let dst = self.fresh_val();
                     self.emit(IrInst::Cast {
@@ -626,28 +892,39 @@ impl FnLowerer<'_> {
                     return Some((dst, to));
                 }
 
-                read_bytes(&mut body, "l", "lhs", *digits);
-                for i in 0..dest.div_ceil(2) {
-                    put(
-                        &mut body,
-                        "out",
-                        i,
-                        &if i < digits.div_ceil(2) {
-                            format!("l{i}")
-                        } else {
-                            "0u8".into()
-                        },
-                    );
-                }
-                mask_top(&mut body, *dest);
-                let id = self.checker.bcd_helper(
+                let out_ty =
+                    BcdMirBuilder::ptr_param_ty(ptr_bytes, true, u32::from(dest.div_ceil(2)));
+                let in_ty =
+                    BcdMirBuilder::ptr_param_ty(ptr_bytes, false, u32::from(digits.div_ceil(2)));
+                let id = self.checker.synthesize_bcd_helper(
                     &format!("resize_{digits}_{dest}"),
-                    "out:u16,lhs:u16,site:u16",
-                    "()",
-                    &body,
-                    span,
-                )?;
-                let out = self.bcd_out(*dest);
+                    vec![
+                        ("out", out_ty),
+                        ("lhs", in_ty),
+                        ("site", IrType::Int(IntType::U16)),
+                    ],
+                    IrType::Unit,
+                    |b| {
+                        let p_out = b.load(0);
+                        let p_lhs = b.load(1);
+                        let lbytes = b.read_bytes(p_lhs, digits);
+                        let src_n = digits.div_ceil(2);
+                        let dst_n = dest.div_ceil(2);
+                        for i in 0..dst_n {
+                            let mut v = if i < src_n {
+                                lbytes[usize::from(i)]
+                            } else {
+                                b.cu8(0)
+                            };
+                            if dest % 2 == 1 && i == dest / 2 {
+                                v = b.nibble(v, false);
+                            }
+                            b.write_byte(p_out, i, v);
+                        }
+                        b.term(Terminator::Return(None));
+                    },
+                );
+                let out = self.bcd_out(dest);
                 let o = self.bcd_pointer(out, to.clone());
                 let l = self.bcd_pointer(val, from);
                 let site = self.bcd_site(span);
@@ -879,38 +1156,57 @@ impl FnLowerer<'_> {
             return Some((dst, u8_ty));
         }
         let addr = self.bcd_snapshot(addr, digits);
-        let mut body = String::new();
-        read_bytes(&mut body, "l", "lhs", digits);
-        let (arg, params, ret) = match method {
+        let ptr_bytes = self.checker.program.data_layout().pointer_bytes;
+        let in_ty = BcdMirBuilder::ptr_param_ty(ptr_bytes, false, u32::from(digits.div_ceil(2)));
+        let (arg, id, ret) = match method {
             "digit" => {
-                for d in 0..digits {
-                    let i = d / 2;
-                    let v = if d % 2 == 0 {
-                        format!("l{i}&15u8")
-                    } else {
-                        format!("l{i}>>4u8")
-                    };
-                    writeln!(body, "if index=={d}u8{{return {v};}}").unwrap();
-                }
-                body.push_str("0u8");
                 let (v, t) = self.lower_expr(&args[0], Some(&IrType::Int(IntType::U8)))?;
                 if t != IrType::Int(IntType::U8) {
                     self.checker.error("digit index must be u8", span);
                     return None;
                 }
-                (
-                    v,
-                    "lhs:u16,index:u8,site:u16".to_string(),
+                let id = self.checker.synthesize_bcd_helper(
+                    &format!("digit_{digits}"),
+                    vec![
+                        ("lhs", in_ty),
+                        ("index", IrType::Int(IntType::U8)),
+                        ("site", IrType::Int(IntType::U16)),
+                    ],
                     IrType::Int(IntType::U8),
-                )
+                    |b| {
+                        let u8t = IrType::Int(IntType::U8);
+                        let p_lhs = b.load(0);
+                        let p_idx = b.load(1);
+                        let lbytes = b.read_bytes(p_lhs, digits);
+                        for d in 0..digits {
+                            let c_d = b.cu8(d);
+                            let eq = b.bin(IrBinOp::Eq, u8t.clone(), p_idx, c_d);
+                            let hit_bb = b.bb();
+                            let next_bb = b.bb();
+                            b.term(Terminator::Branch {
+                                cond: eq,
+                                then_bb: hit_bb,
+                                else_bb: next_bb,
+                            });
+                            b.switch(hit_bb);
+                            let nib = b.nibble(lbytes[usize::from(d / 2)], d % 2 == 1);
+                            b.term(Terminator::Return(Some(nib)));
+                            b.switch(next_bb);
+                        }
+                        let z = b.cu8(0);
+                        b.term(Terminator::Return(Some(z)));
+                    },
+                );
+                (v, id, IrType::Int(IntType::U8))
             }
             "to_ascii" => {
+                let arr_ty = IrType::Array {
+                    elem: Box::new(IrType::Int(IntType::U8)),
+                    len: u32::from(digits),
+                };
                 let ty = IrType::Ref {
                     mutable: true,
-                    inner: Box::new(IrType::Array {
-                        elem: Box::new(IrType::Int(IntType::U8)),
-                        len: u32::from(digits),
-                    }),
+                    inner: Box::new(arr_ty.clone()),
                 };
                 let (v, t) = self.lower_expr(&args[0], Some(&ty))?;
                 if t != ty {
@@ -918,24 +1214,32 @@ impl FnLowerer<'_> {
                         .error("to_ascii requires &mut [u8; digits]", span);
                     return None;
                 }
-                for d in 0..digits {
-                    let p = digits - 1 - d;
-                    let i = p / 2;
-                    let value = if p.is_multiple_of(2) {
-                        format!("l{i}&15u8")
-                    } else {
-                        format!("l{i}>>4u8")
-                    };
-                    put(&mut body, "out", d, &format!("({value})+%48u8"));
-                }
-                let ptr = self.fresh_val();
-                self.emit(IrInst::Cast {
-                    dst: ptr,
-                    val: v,
-                    from_ty: ty,
-                    to_ty: IrType::Int(IntType::U16),
-                });
-                (ptr, "lhs:u16,out:u16,site:u16".to_string(), IrType::Unit)
+                let out_ty = BcdMirBuilder::ptr_param_ty(ptr_bytes, true, u32::from(digits));
+                let id = self.checker.synthesize_bcd_helper(
+                    &format!("to_ascii_{digits}"),
+                    vec![
+                        ("lhs", in_ty),
+                        ("out", out_ty),
+                        ("site", IrType::Int(IntType::U16)),
+                    ],
+                    IrType::Unit,
+                    |b| {
+                        let u8t = IrType::Int(IntType::U8);
+                        let p_lhs = b.load(0);
+                        let p_out = b.load(1);
+                        let lbytes = b.read_bytes(p_lhs, digits);
+                        for d in 0..digits {
+                            let p = digits - 1 - d;
+                            let nib = b.nibble(lbytes[usize::from(p / 2)], p % 2 == 1);
+                            let ascii0 = b.cu8(b'0');
+                            let ch = b.bin(IrBinOp::Add, u8t.clone(), nib, ascii0);
+                            b.write_byte(p_out, d, ch);
+                        }
+                        b.term(Terminator::Return(None));
+                    },
+                );
+                let ptr = self.bcd_pointer(v, arr_ty);
+                (ptr, id, IrType::Unit)
             }
             _ => {
                 self.checker
@@ -943,14 +1247,6 @@ impl FnLowerer<'_> {
                 return None;
             }
         };
-        let retname = if ret == IrType::Unit { "()" } else { "u8" };
-        let id = self.checker.bcd_helper(
-            &format!("{method}_{digits}"),
-            &params,
-            retname,
-            &body,
-            span,
-        )?;
         let l = self.bcd_pointer(addr, IrType::Bcd { digits });
         let site = self.bcd_site(span);
         Some((self.bcd_invoke(id, vec![l, arg, site], ret.clone()), ret))
@@ -1090,26 +1386,54 @@ impl FnLowerer<'_> {
         let length = if padded {
             self.emit_u8_const(i64::from(digits))
         } else {
-            let mut body = String::new();
-            read_bytes(&mut body, "l", "lhs", digits);
-            for i in (0..digits.div_ceil(2)).rev() {
-                if i * 2 + 1 < digits {
-                    writeln!(body, "if l{i}>=16u8{{return {}u8;}}", i * 2 + 2).unwrap();
-                }
-                if i > 0 {
-                    writeln!(body, "if l{i}!=0u8{{return {}u8;}}", i * 2 + 1).unwrap();
-                }
-            }
-            body.push_str("1u8");
-            let Some(fid) = self.checker.bcd_helper(
+            let ptr_bytes = self.checker.program.data_layout().pointer_bytes;
+            let in_ty =
+                BcdMirBuilder::ptr_param_ty(ptr_bytes, false, u32::from(digits.div_ceil(2)));
+            let fid = self.checker.synthesize_bcd_helper(
                 &format!("digit_count_{digits}"),
-                "lhs:u16",
-                "u8",
-                &body,
-                span,
-            ) else {
-                return;
-            };
+                vec![("lhs", in_ty)],
+                IrType::Int(IntType::U8),
+                |b| {
+                    let u8t = IrType::Int(IntType::U8);
+                    let p_lhs = b.load(0);
+                    let lbytes = b.read_bytes(p_lhs, digits);
+                    for i in (0..digits.div_ceil(2)).rev() {
+                        let byte_v = lbytes[usize::from(i)];
+                        if i * 2 + 1 < digits {
+                            let c16 = b.cu8(16);
+                            let ge16 = b.bin(IrBinOp::Ge, u8t.clone(), byte_v, c16);
+                            let hit_bb = b.bb();
+                            let next_bb = b.bb();
+                            b.term(Terminator::Branch {
+                                cond: ge16,
+                                then_bb: hit_bb,
+                                else_bb: next_bb,
+                            });
+                            b.switch(hit_bb);
+                            let rv = b.cu8(i * 2 + 2);
+                            b.term(Terminator::Return(Some(rv)));
+                            b.switch(next_bb);
+                        }
+                        if i > 0 {
+                            let z = b.cu8(0);
+                            let nz = b.bin(IrBinOp::Ne, u8t.clone(), byte_v, z);
+                            let hit_bb = b.bb();
+                            let next_bb = b.bb();
+                            b.term(Terminator::Branch {
+                                cond: nz,
+                                then_bb: hit_bb,
+                                else_bb: next_bb,
+                            });
+                            b.switch(hit_bb);
+                            let rv = b.cu8(i * 2 + 1);
+                            b.term(Terminator::Return(Some(rv)));
+                            b.switch(next_bb);
+                        }
+                    }
+                    let one = b.cu8(1);
+                    b.term(Terminator::Return(Some(one)));
+                },
+            );
             self.bcd_invoke(fid, vec![ptr], IrType::Int(IntType::U8))
         };
         let site_id = self.checker.program.intern_site(span);
@@ -1248,23 +1572,40 @@ impl FnLowerer<'_> {
         self.emit_aggregate_copy_to_addr(snapshot, src, &raw_ty);
         let ptr = self.bcd_pointer(snapshot, raw_ty.clone());
         let site = self.bcd_site(span);
-        let mut body = String::new();
-        read_bytes(&mut body, "l", "lhs", digits);
-        for i in 0..digits.div_ceil(2) {
-            let valid = if digits % 2 == 1 && i == digits / 2 {
-                format!("l{i}<=9u8")
-            } else {
-                format!("(l{i}&15u8)<=9u8 && (l{i}>>4u8)<=9u8")
-            };
-            writeln!(body, "__aun_bcd_valid({valid},site);").unwrap();
-        }
-        let fid = self.checker.bcd_helper(
+        let ptr_bytes = self.checker.program.data_layout().pointer_bytes;
+        let in_ty = BcdMirBuilder::ptr_param_ty(ptr_bytes, false, u32::from(digits.div_ceil(2)));
+        let fid = self.checker.synthesize_bcd_helper(
             &format!("from_packed_{digits}"),
-            "lhs:u16,site:u16",
-            "()",
-            &body,
-            span,
-        )?;
+            vec![("lhs", in_ty), ("site", IrType::Int(IntType::U16))],
+            IrType::Unit,
+            |b| {
+                let u8t = IrType::Int(IntType::U8);
+                let p_lhs = b.load(0);
+                let p_site = b.load(1);
+                let lbytes = b.read_bytes(p_lhs, digits);
+                let n = digits.div_ceil(2);
+                for i in 0..n {
+                    let lv = lbytes[usize::from(i)];
+                    let nine = b.cu8(9);
+                    let valid = if digits % 2 == 1 && i == digits / 2 {
+                        b.bin(IrBinOp::Le, u8t.clone(), lv, nine)
+                    } else {
+                        let lo = b.nibble(lv, false);
+                        let hi = b.nibble(lv, true);
+                        let lo_ok = b.bin(IrBinOp::Le, u8t.clone(), lo, nine);
+                        let hi_ok = b.bin(IrBinOp::Le, u8t.clone(), hi, nine);
+                        b.bin(IrBinOp::BitAnd, IrType::Bool, lo_ok, hi_ok)
+                    };
+                    b.emit(IrInst::Check {
+                        cond: valid,
+                        site: p_site,
+                        code: PanicCode::InvalidBcd,
+                        kind: None,
+                    });
+                }
+                b.term(Terminator::Return(None));
+            },
+        );
         self.bcd_invoke(fid, vec![ptr, site], IrType::Unit);
         let out = self.bcd_out(digits);
         self.emit_aggregate_copy_to_addr(out, snapshot, &raw_ty);
