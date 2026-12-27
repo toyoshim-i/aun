@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::buffer::LineBuffer;
-use super::hal_cleanups::{is_private_ram, rewrite_inst_unit_to_hl};
+use super::hal_cleanups::rewrite_inst_unit_to_hl;
 use super::index_copy::{collect_fn_spans, is_dead_at, known_runtime_call_abi};
 use super::{RuleKind, rule_view};
 use crate::lir::{
@@ -737,17 +737,18 @@ pub(super) fn is_dead_714(
 
 pub(super) fn cleanup_hal_714_patterns(
     lines: &[LirLine],
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
     no_bc_fns: &HashSet<String>,
     size_mode: bool,
 ) -> LineBuffer {
+    let uchiguri_base = super::detect_uchiguri_base(lines);
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let fn_spans = collect_fn_spans(lines, &kinds);
     let module_summaries = MODULE_CALLEE_SUMMARIES.with(|c| c.borrow().clone());
     let mut fn_clobbers = compute_lir_fn_clobbers(lines, &kinds, &fn_spans);
     let mut fn_kills_a = compute_fn_kills_a_on_entry(lines, &fn_spans);
     let mut fn_no_hl_input = compute_fn_no_hl_input(lines, &fn_spans);
-    let empty_priv: HashMap<String, Vec<(u16, u16)>> = HashMap::new();
-    let mut fn_no_mem_write = compute_fn_no_mem_write(lines, &kinds, &fn_spans, &empty_priv);
+    let mut fn_no_mem_write = compute_fn_no_mem_write(lines, &kinds, &fn_spans, fn_private_ranges);
     if let Some(ref ms) = module_summaries {
         for (k, &v) in &ms.fn_clobbers {
             fn_clobbers.entry(k.as_str()).or_insert(v);
@@ -981,7 +982,13 @@ pub(super) fn cleanup_hal_714_patterns(
             else {
                 continue;
             };
-            if !is_private_ram(mem_addr) {
+            let priv_ranges: &[(u16, u16)] = match &kinds[start] {
+                RuleKind::Label(lbl) => {
+                    fn_private_ranges.get(lbl).map(Vec::as_slice).unwrap_or(&[])
+                }
+                _ => &[],
+            };
+            if !super::is_private_ram_span(mem_addr, 1, uchiguri_base, priv_ranges, None) {
                 continue;
             }
             let arg = match &fn_lines[k2 - start].item {
@@ -1438,6 +1445,7 @@ pub(super) fn cleanup_hal_714_patterns(
     );
     let out = super::hal_cleanups_742::hoist_invariant_ram_byte_in_call_loop(
         &out,
+        fn_private_ranges,
         &fn_clobbers,
         &fn_kills_a,
         &fn_no_hl_input,
@@ -1445,12 +1453,13 @@ pub(super) fn cleanup_hal_714_patterns(
     );
     let out = super::hal_cleanups_742::keep_outer_loop_idx_cursor_via_push_pop(
         &out,
+        fn_private_ranges,
         &fn_clobbers,
         &fn_kills_a,
         &fn_no_hl_input,
         &fn_no_mem_write,
     );
-    super::hal_cleanups_742::eliminate_leaf_ram_word_spills(&out, no_bc_fns)
+    super::hal_cleanups_742::eliminate_leaf_ram_word_spills(&out, fn_private_ranges, no_bc_fns)
 }
 
 /// Issue #721: sinks a redundant `ld (M), hl` store after a zero-guarded `u16` decrement
@@ -1656,9 +1665,13 @@ pub(super) fn is_ldir_stride_slot_eq_u8_w(
     m_w: &SymExpr,
     m_src: &SymExpr,
     m_dst: &SymExpr,
+    uchiguri_base: Option<u16>,
+    priv_ranges: &[(u16, u16)],
 ) -> bool {
-    let is_private_aun_ram = |sym: &SymExpr| matches!(sym, SymExpr::SymOffset(s, _) | SymExpr::Sym(s) if s == "__aun_ram");
-    if !is_private_aun_ram(m_s) || m_s == m_src || m_s == m_dst {
+    if !super::is_private_ram_span(m_s, 2, uchiguri_base, priv_ranges, None)
+        || m_s == m_src
+        || m_s == m_dst
+    {
         return false;
     }
     let overlaps_word_addr = |addr: &SymExpr| -> bool {

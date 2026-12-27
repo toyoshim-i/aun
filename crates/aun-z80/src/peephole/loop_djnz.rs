@@ -124,7 +124,11 @@ pub(super) fn hoist_scan_stride(lines: &[LirLine]) -> LineBuffer {
 /// outer loop when each inner loop advances `HL` by `count * inc_hl_per_iter`, every intermediate
 /// `ld hl, (M) [+ off]` reloads the exact address `HL` already holds, and the outer step
 /// `ld hl, (M); ld de, stride; add hl, de; ld (M), hl` matches the total advance (#690, #691).
-pub(super) fn continue_hl_across_djnz_loops(lines: &[LirLine]) -> LineBuffer {
+pub(super) fn continue_hl_across_djnz_loops(
+    lines: &[LirLine],
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+) -> LineBuffer {
+    let uchiguri_base = super::detect_uchiguri_base(lines);
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let fn_spans = collect_fn_spans(lines, &kinds);
     let mut out = LineBuffer::with_capacity(lines.len());
@@ -146,6 +150,10 @@ pub(super) fn continue_hl_across_djnz_loops(lines: &[LirLine]) -> LineBuffer {
     };
 
     for (start, end) in fn_spans {
+        let priv_ranges: &[(u16, u16)] = match &kinds[start] {
+            RuleKind::Label(lbl) => fn_private_ranges.get(lbl).map(Vec::as_slice).unwrap_or(&[]),
+            _ => &[],
+        };
         let mut label_pos: HashMap<&str, usize> = HashMap::new();
         for (idx, kind) in kinds.iter().enumerate().take(end).skip(start) {
             if let RuleKind::Label(lbl) = kind {
@@ -264,7 +272,7 @@ pub(super) fn continue_hl_across_djnz_loops(lines: &[LirLine]) -> LineBuffer {
                                 src: Reg16::HL,
                             },
                         ..
-                    } if super::loop_ldir::is_private_aun_ram(m_sym) => {
+                    } if super::is_private_ram_span(m_sym, 2, uchiguri_base, priv_ranges, None) => {
                         let mut q = p;
                         while q > start {
                             q -= 1;

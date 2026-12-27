@@ -8,8 +8,8 @@ use super::buffer::LineBuffer;
 use super::index_copy::{collect_fn_spans, is_dead_at};
 use super::{RuleKind, rule_view};
 use crate::lir::{
-    AluOp8, Cond, ControlFlow, FlagSet, IndexReg, LirInst, LirItem, LirLine, LirRegion, Op8, Reg8,
-    Reg16, RegSet, ShiftOp, SymExpr,
+    AluOp8, Cond, ControlFlow, FlagSet, IndexReg, LirInst, LirLine, LirRegion, Op8, Reg8, Reg16,
+    RegSet, ShiftOp, SymExpr,
 };
 
 fn is_non_volatile_barrier(line: &LirLine) -> bool {
@@ -368,10 +368,14 @@ pub(super) fn fuse_msb_lsb_test_and_shift(lines: &[LirLine]) -> LineBuffer {
 /// spilled to RAM (`ld hl, (M_p); ld d, (hl); ld a, (ix + 0); xor d; ld (ix + 0), a; inc hl;
 /// ld (M_p), hl`) so the strided pointer stays in `HL`, the constant stride `K` is hoisted
 /// into `DE`, and the secondary pointer stays in `IX` with zero RAM spills (#837).
-pub(super) fn promote_ix_strided_rmw_and_spill_ptr_loop(lines: &[LirLine]) -> LineBuffer {
+pub(super) fn promote_ix_strided_rmw_and_spill_ptr_loop(
+    lines: &[LirLine],
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+) -> LineBuffer {
     let mut cur = LineBuffer::from(lines.to_vec());
     for _ in 0..8 {
-        let (next, changed) = promote_ix_strided_rmw_and_spill_ptr_loop_once(&cur);
+        let (next, changed) =
+            promote_ix_strided_rmw_and_spill_ptr_loop_once(&cur, fn_private_ranges);
         cur = next;
         if !changed {
             break;
@@ -380,37 +384,25 @@ pub(super) fn promote_ix_strided_rmw_and_spill_ptr_loop(lines: &[LirLine]) -> Li
     cur
 }
 
-fn promote_ix_strided_rmw_and_spill_ptr_loop_once(lines: &[LirLine]) -> (LineBuffer, bool) {
+fn promote_ix_strided_rmw_and_spill_ptr_loop_once(
+    lines: &[LirLine],
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+) -> (LineBuffer, bool) {
+    let uchiguri_base = super::detect_uchiguri_base(lines);
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let fn_spans = collect_fn_spans(lines, &kinds);
     let mut out = LineBuffer::with_capacity(lines.len());
     let mut any_applied = false;
 
-    let is_private_aun_ram = |sym: &SymExpr| matches!(sym, SymExpr::SymOffset(s, _) | SymExpr::Sym(s) if s == "__aun_ram");
     let sym_overlaps_word = |line: &LirLine, sym: &SymExpr| -> bool {
-        let LirItem::Inst(inst) = &line.item else {
-            return false;
-        };
-        let exact = sym.format_zilog();
-        if line.contains(&exact) {
-            return true;
-        }
-        if let SymExpr::SymOffset(s, off) = sym {
-            let plus1 = SymExpr::SymOffset(s.clone(), off + 1).format_zilog();
-            if line.contains(&plus1) {
-                return true;
-            }
-            if *off > 0 && matches!(inst, LirInst::Ld16Mem { .. } | LirInst::St16Mem { .. }) {
-                let minus1 = SymExpr::SymOffset(s.clone(), off - 1).format_zilog();
-                if line.contains(&minus1) {
-                    return true;
-                }
-            }
-        }
-        false
+        super::line_overlaps_ram_span(line, sym, 2, uchiguri_base)
     };
 
     for (start, end) in fn_spans {
+        let priv_ranges: &[(u16, u16)] = match &kinds[start] {
+            RuleKind::Label(lbl) => fn_private_ranges.get(lbl).map(Vec::as_slice).unwrap_or(&[]),
+            _ => &[],
+        };
         let mut label_pos: HashMap<&str, usize> = HashMap::new();
         for (idx, kind) in kinds.iter().enumerate().take(end).skip(start) {
             if let RuleKind::Label(lbl) = kind {
@@ -577,7 +569,7 @@ fn promote_ix_strided_rmw_and_spill_ptr_loop_once(lines: &[LirLine]) -> (LineBuf
                     else {
                         continue;
                     };
-                    if !is_private_aun_ram(m_p) {
+                    if !super::is_private_ram_span(m_p, 2, uchiguri_base, priv_ranges, None) {
                         continue;
                     }
                     let RuleKind::Inst {
@@ -736,7 +728,7 @@ fn promote_ix_strided_rmw_and_spill_ptr_loop_once(lines: &[LirLine]) -> (LineBuf
                     else {
                         continue;
                     };
-                    if !is_private_aun_ram(m_p) {
+                    if !super::is_private_ram_span(m_p, 2, uchiguri_base, priv_ranges, None) {
                         continue;
                     }
                     let RuleKind::Inst {

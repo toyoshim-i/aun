@@ -20,13 +20,21 @@ use crate::lir::{
 };
 use std::collections::HashMap;
 
-pub(super) fn keep_ldir_row_cursor_in_hl(lines: &[LirLine]) -> LineBuffer {
+pub(super) fn keep_ldir_row_cursor_in_hl(
+    lines: &[LirLine],
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+) -> LineBuffer {
+    let uchiguri_base = super::detect_uchiguri_base(lines);
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let fn_spans = collect_fn_spans(lines, &kinds);
     let mut out = LineBuffer::with_capacity(lines.len());
     let hl_mask = RegSet::r16(Reg16::HL);
     let c_mask = RegSet::r8(Reg8::C);
     for (start, end) in fn_spans {
+        let priv_ranges: &[(u16, u16)] = match &kinds[start] {
+            RuleKind::Label(lbl) => fn_private_ranges.get(lbl).map(Vec::as_slice).unwrap_or(&[]),
+            _ => &[],
+        };
         let mut label_pos: HashMap<&str, usize> = HashMap::new();
         for (idx, kind) in kinds.iter().enumerate().take(end).skip(start) {
             if let RuleKind::Label(lbl) = kind {
@@ -128,7 +136,7 @@ pub(super) fn keep_ldir_row_cursor_in_hl(lines: &[LirLine]) -> LineBuffer {
                         },
                     ..
                 } = &kinds[p]
-                    && is_private_aun_ram(addr)
+                    && super::is_private_ram_span(addr, 2, uchiguri_base, priv_ranges, None)
                 {
                     pre_store_abs = Some((p, addr.clone()));
                 }
@@ -183,7 +191,9 @@ pub(super) fn keep_ldir_row_cursor_in_hl(lines: &[LirLine]) -> LineBuffer {
                     else {
                         return Err(());
                     };
-                    if !is_private_aun_ram(m_tmp) || *m_tmp == m_dp {
+                    if !super::is_private_ram_span(m_tmp, 2, uchiguri_base, priv_ranges, None)
+                        || *m_tmp == m_dp
+                    {
                         return Err(());
                     }
                     let stride = match &lines[body_idxs[2]].item {
@@ -216,7 +226,13 @@ pub(super) fn keep_ldir_row_cursor_in_hl(lines: &[LirLine]) -> LineBuffer {
                             addr: dead_addr,
                             src: Reg16::HL,
                         }) = &lines[body_idxs[4]].item
-                        && is_private_aun_ram(dead_addr)
+                        && super::is_private_ram_span(
+                            dead_addr,
+                            2,
+                            uchiguri_base,
+                            priv_ranges,
+                            None,
+                        )
                         && *dead_addr != m_dp
                         && *dead_addr != *m_tmp
                         && matches!(
@@ -721,31 +737,8 @@ enum Stride2D {
     Const(u16),
 }
 
-pub(super) fn is_private_aun_ram(sym: &SymExpr) -> bool {
-    matches!(sym, SymExpr::SymOffset(s, _) | SymExpr::Sym(s) if s == "__aun_ram")
-}
-
 pub(super) fn sym_overlaps_word(line: &LirLine, sym: &SymExpr) -> bool {
-    let LirItem::Inst(inst) = &line.item else {
-        return false;
-    };
-    let exact = sym.format_zilog();
-    if line.contains(&exact) {
-        return true;
-    }
-    if let SymExpr::SymOffset(s, off) = sym {
-        let plus1 = SymExpr::SymOffset(s.clone(), off + 1).format_zilog();
-        if line.contains(&plus1) {
-            return true;
-        }
-        if *off > 0 && matches!(inst, LirInst::Ld16Mem { .. } | LirInst::St16Mem { .. }) {
-            let minus1 = SymExpr::SymOffset(s.clone(), off - 1).format_zilog();
-            if line.contains(&minus1) {
-                return true;
-            }
-        }
-    }
-    false
+    super::line_overlaps_ram_span(line, sym, 2, None)
 }
 
 /// Scans backward from `ldir_pos` within the same basic block to identify the `src` (`HL`),
@@ -1433,12 +1426,20 @@ pub(super) fn reuse_post_ldir_ptrs(lines: &[LirLine]) -> LineBuffer {
 /// Keeps both `src` (`HL`) and `dst` (`DE`) pointers (and `u8` row width `C`) live across a
 /// single-block 2D rectangular `djnz` + `ldir` loop, adding only `stride - width` after `ldir`
 /// while `BC` is free between `ldir` and `pop bc` (#836).
-pub(super) fn keep_2d_ldir_ptrs_in_hl_de(lines: &[LirLine]) -> LineBuffer {
+pub(super) fn keep_2d_ldir_ptrs_in_hl_de(
+    lines: &[LirLine],
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+) -> LineBuffer {
+    let uchiguri_base = super::detect_uchiguri_base(lines);
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let fn_spans = collect_fn_spans(lines, &kinds);
     let mut out = LineBuffer::with_capacity(lines.len());
 
     for (start, end) in fn_spans {
+        let priv_ranges: &[(u16, u16)] = match &kinds[start] {
+            RuleKind::Label(lbl) => fn_private_ranges.get(lbl).map(Vec::as_slice).unwrap_or(&[]),
+            _ => &[],
+        };
         let mut label_pos: HashMap<&str, usize> = HashMap::new();
         for (idx, kind) in kinds.iter().enumerate().take(end).skip(start) {
             if let RuleKind::Label(lbl) = kind {
@@ -1575,7 +1576,10 @@ pub(super) fn keep_2d_ldir_ptrs_in_hl_de(lines: &[LirLine]) -> LineBuffer {
             else {
                 continue;
             };
-            if m_src == m_dst || !is_private_aun_ram(&m_src) || !is_private_aun_ram(&m_dst) {
+            if m_src == m_dst
+                || !super::is_private_ram_span(&m_src, 2, uchiguri_base, priv_ranges, None)
+                || !super::is_private_ram_span(&m_dst, 2, uchiguri_base, priv_ranges, None)
+            {
                 continue;
             }
             // Require `setup_first` to be `push bc`, and any instructions between `hdr_abs` and
@@ -1658,7 +1662,11 @@ pub(super) fn keep_2d_ldir_ptrs_in_hl_de(lines: &[LirLine]) -> LineBuffer {
 
             // Validate width & stride slots.
             let u8_w_mem = match &len_spec {
-                LdirLenSpec::U8Mem(m_w) if is_private_aun_ram(m_w) => Some(m_w.clone()),
+                LdirLenSpec::U8Mem(m_w)
+                    if super::is_private_ram_span(m_w, 1, uchiguri_base, priv_ranges, None) =>
+                {
+                    Some(m_w.clone())
+                }
                 _ => None,
             };
             let const_w = match &len_spec {
@@ -1677,7 +1685,17 @@ pub(super) fn keep_2d_ldir_ptrs_in_hl_de(lines: &[LirLine]) -> LineBuffer {
             if let Some(ref m_w) = u8_w_mem {
                 if let Stride2D::Slot(ref m_s) = src_stride
                     && is_ldir_stride_slot_eq_u8_w(
-                        &kinds, start, end, hdr_abs, be_abs, m_s, m_w, &m_src, &m_dst,
+                        &kinds,
+                        start,
+                        end,
+                        hdr_abs,
+                        be_abs,
+                        m_s,
+                        m_w,
+                        &m_src,
+                        &m_dst,
+                        uchiguri_base,
+                        priv_ranges,
                     )
                 {
                     if !((be_abs + 1)..end).any(|k| sym_overlaps_word(&lines[k], m_s)) {
@@ -1687,7 +1705,17 @@ pub(super) fn keep_2d_ldir_ptrs_in_hl_de(lines: &[LirLine]) -> LineBuffer {
                 }
                 if let Stride2D::Slot(ref m_s) = dst_stride
                     && is_ldir_stride_slot_eq_u8_w(
-                        &kinds, start, end, hdr_abs, be_abs, m_s, m_w, &m_src, &m_dst,
+                        &kinds,
+                        start,
+                        end,
+                        hdr_abs,
+                        be_abs,
+                        m_s,
+                        m_w,
+                        &m_src,
+                        &m_dst,
+                        uchiguri_base,
+                        priv_ranges,
                     )
                 {
                     if freed_eq_w_slot.is_none()
@@ -1706,7 +1734,10 @@ pub(super) fn keep_2d_ldir_ptrs_in_hl_de(lines: &[LirLine]) -> LineBuffer {
                 let Stride2D::Slot(m_s) = st else {
                     return true;
                 };
-                if !is_private_aun_ram(m_s) || *m_s == m_src || *m_s == m_dst {
+                if !super::is_private_ram_span(m_s, 2, uchiguri_base, priv_ranges, None)
+                    || *m_s == m_src
+                    || *m_s == m_dst
+                {
                     return false;
                 }
                 if let Some(m_w) = &u8_w_mem

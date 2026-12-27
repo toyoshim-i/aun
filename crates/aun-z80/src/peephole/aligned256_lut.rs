@@ -89,20 +89,11 @@ fn sym_plus_one(addr: &SymExpr) -> Option<SymExpr> {
 
 fn is_private_ram_word(
     addr: &SymExpr,
+    uchiguri_base: Option<u16>,
     priv_ranges: &[(u16, u16)],
     sb_range: Option<(u16, u16)>,
 ) -> bool {
-    match addr {
-        SymExpr::Sym(s) | SymExpr::SymOffset(s, _) if s == "__aun_ram" => true,
-        SymExpr::Addr(a) => {
-            let byte_private = |b: u16| {
-                priv_ranges.iter().any(|&(lo, hi)| b >= lo && b < hi)
-                    || sb_range.is_some_and(|(lo, hi)| b >= lo && b < hi)
-            };
-            byte_private(*a) && a.checked_add(1).is_some_and(byte_private)
-        }
-        _ => false,
-    }
+    super::is_private_ram_span(addr, 2, uchiguri_base, priv_ranges, sb_range)
 }
 
 /// Returns `true` if `line` touches the 2-byte word at `word_addr` (`word_addr` or `word_addr + 1`).
@@ -187,6 +178,7 @@ pub(super) fn optimize_aligned256_lut_pairs(
     }
 
     // Pass 2: fold paired `(hl)` lo/hi byte spills into `ld a, (hl); <step H>; ld h, (hl); ld l, a`.
+    let uchiguri_base = super::detect_uchiguri_base(lines);
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let spans = collect_fn_spans(lines, &kinds);
     let mut edits: Vec<(usize, usize, Vec<LirLine>)> = Vec::new();
@@ -237,7 +229,7 @@ pub(super) fn optimize_aligned256_lut_pairs(
                 i += 1;
                 continue;
             };
-            if !is_private_ram_word(m_lo, priv_ranges, sb_range) {
+            if !is_private_ram_word(m_lo, uchiguri_base, priv_ranges, sb_range) {
                 i += 1;
                 continue;
             }
@@ -861,5 +853,43 @@ fn optimize_rot_carry_after_spill(lines: &mut Vec<LirLine>) {
         for idx in to_remove.into_iter().rev() {
             lines.remove(idx);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_private_ram_word_rejects_non_private_aun_ram_globals() {
+        let priv_ranges = [(0xC010u16, 0xC020u16)];
+        let global_slot = SymExpr::SymOffset("__aun_ram".into(), 0);
+        let private_slot = SymExpr::SymOffset("__aun_ram".into(), 16);
+        let straddling_slot = SymExpr::SymOffset("__aun_ram".into(), 31);
+
+        assert!(!is_private_ram_word(
+            &global_slot,
+            Some(0xC000),
+            &priv_ranges,
+            None
+        ));
+        assert!(is_private_ram_word(
+            &private_slot,
+            Some(0xC000),
+            &priv_ranges,
+            None
+        ));
+        assert!(!is_private_ram_word(
+            &straddling_slot,
+            Some(0xC000),
+            &priv_ranges,
+            None
+        ));
+        assert!(!is_private_ram_word(
+            &private_slot,
+            None,
+            &priv_ranges,
+            None
+        ));
     }
 }

@@ -12,7 +12,6 @@
 use std::collections::{HashMap, HashSet};
 
 use super::buffer::LineBuffer;
-use super::hal_cleanups::is_private_ram;
 use super::hal_cleanups_ext::{all_gpr_mask, is_dead_714};
 use super::index_copy::{collect_fn_spans, is_dead_at, known_runtime_call_abi};
 use super::{RuleKind, rule_view};
@@ -495,11 +494,13 @@ pub(super) fn demote_sequential_ix_reads_to_hl(
 /// by the loop's callees and dead on loop exit.
 pub(super) fn hoist_invariant_ram_byte_in_call_loop(
     lines: &[LirLine],
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
     fn_clobbers: &HashMap<&str, RegSet>,
     fn_kills_a: &HashSet<&str>,
     fn_no_hl_input: &HashSet<&str>,
     fn_no_mem_write: &HashSet<&str>,
 ) -> LineBuffer {
+    let uchiguri_base = super::detect_uchiguri_base(lines);
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let fn_spans = collect_fn_spans(lines, &kinds);
     let all_regs = all_gpr_mask();
@@ -507,6 +508,10 @@ pub(super) fn hoist_invariant_ram_byte_in_call_loop(
     let mut cursor = 0usize;
 
     for (start, end) in fn_spans {
+        let priv_ranges: &[(u16, u16)] = match &kinds[start] {
+            RuleKind::Label(lbl) => fn_private_ranges.get(lbl).map(Vec::as_slice).unwrap_or(&[]),
+            _ => &[],
+        };
         while cursor < start {
             out.push(lines[cursor].clone());
             cursor += 1;
@@ -566,7 +571,13 @@ pub(super) fn hoist_invariant_ram_byte_in_call_loop(
                         }
                     }
                     LirItem::Inst(LirInst::LdMem8 { dst: Reg8::A, addr })
-                        if is_private_ram(addr) =>
+                        if super::is_private_ram_span(
+                            addr,
+                            1,
+                            uchiguri_base,
+                            priv_ranges,
+                            None,
+                        ) =>
                     {
                         *load_counts.entry(addr.clone()).or_insert(0) += 1;
                         used_regs |= RegSet::r8(Reg8::A);
@@ -736,6 +747,7 @@ pub(super) fn hoist_invariant_ram_byte_in_call_loop(
 /// `ld hl, (M); push hl; pop idx` on every outer iteration.
 pub(super) fn keep_outer_loop_idx_cursor_via_push_pop(
     lines: &[LirLine],
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
     fn_clobbers: &HashMap<&str, RegSet>,
     fn_kills_a: &HashSet<&str>,
     fn_no_hl_input: &HashSet<&str>,
@@ -746,6 +758,7 @@ pub(super) fn keep_outer_loop_idx_cursor_via_push_pop(
         cur = keep_one_outer_loop_idx_cursor(
             &cur,
             r16,
+            fn_private_ranges,
             fn_clobbers,
             fn_kills_a,
             fn_no_hl_input,
@@ -756,14 +769,17 @@ pub(super) fn keep_outer_loop_idx_cursor_via_push_pop(
     cur.into()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn keep_one_outer_loop_idx_cursor(
     lines: &[LirLine],
     r16: Reg16,
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
     fn_clobbers: &HashMap<&str, RegSet>,
     fn_kills_a: &HashSet<&str>,
     fn_no_hl_input: &HashSet<&str>,
     fn_no_mem_write: &HashSet<&str>,
 ) -> LineBuffer {
+    let uchiguri_base = super::detect_uchiguri_base(lines);
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let fn_spans = collect_fn_spans(lines, &kinds);
     let idx_mask = RegSet::r16(r16);
@@ -773,6 +789,10 @@ fn keep_one_outer_loop_idx_cursor(
     let mut cursor = 0usize;
 
     for (start, end) in fn_spans {
+        let priv_ranges: &[(u16, u16)] = match &kinds[start] {
+            RuleKind::Label(lbl) => fn_private_ranges.get(lbl).map(Vec::as_slice).unwrap_or(&[]),
+            _ => &[],
+        };
         while cursor < start {
             out.push(lines[cursor].clone());
             cursor += 1;
@@ -801,7 +821,8 @@ fn keep_one_outer_loop_idx_cursor(
                 LirItem::Blank | LirItem::Comment(_) => {}
                 LirItem::Label(_) => break,
                 LirItem::Inst(LirInst::St16Mem { addr, src })
-                    if is_private_ram(addr) && matches!(src, Reg16::HL | Reg16::DE | Reg16::BC) =>
+                    if super::is_private_ram_span(addr, 2, uchiguri_base, priv_ranges, None)
+                        && matches!(src, Reg16::HL | Reg16::DE | Reg16::BC) =>
                 {
                     entry_stores.push((idx, addr.clone(), *src));
                 }
@@ -1068,40 +1089,15 @@ fn keep_one_outer_loop_idx_cursor(
 ///    for the copied value instead of `__aun_ram`.
 pub(super) fn eliminate_leaf_ram_word_spills(
     lines: &[LirLine],
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
     no_bc_fns: &HashSet<String>,
 ) -> LineBuffer {
-    let out = fold_leaf_ptr_rmw_inc_without_reload(lines);
-    promote_leaf_bc_param_spill_to_stack_and_bc(&out, no_bc_fns)
+    let out = fold_leaf_ptr_rmw_inc_without_reload(lines, fn_private_ranges);
+    promote_leaf_bc_param_spill_to_stack_and_bc(&out, fn_private_ranges, no_bc_fns)
 }
 
-fn sym_overlaps_word(addr: &SymExpr, slot: &SymExpr) -> bool {
-    if addr == slot {
-        return true;
-    }
-    fn to_off(s: &SymExpr) -> Option<(&str, i32)> {
-        match s {
-            SymExpr::Sym(n) => Some((n.as_str(), 0)),
-            SymExpr::SymOffset(n, o) => Some((n.as_str(), i32::from(*o))),
-            _ => None,
-        }
-    }
-    if let (Some((n1, o1)), Some((n2, o2))) = (to_off(addr), to_off(slot)) {
-        return n1 == n2 && (o1 - o2).abs() <= 1;
-    }
-    false
-}
-
-fn line_touches_word_slot(line: &LirLine, slot: &SymExpr) -> bool {
-    match &line.item {
-        LirItem::Inst(
-            LirInst::Ld16Mem { addr, .. }
-            | LirInst::St16Mem { addr, .. }
-            | LirInst::LdMem8 { addr, .. }
-            | LirInst::StMem8 { addr, .. }
-            | LirInst::Ld16Imm { val: addr, .. },
-        ) => sym_overlaps_word(addr, slot),
-        _ => false,
-    }
+fn line_touches_word_slot(line: &LirLine, slot: &SymExpr, uchiguri_base: Option<u16>) -> bool {
+    super::line_overlaps_ram_span(line, slot, 2, uchiguri_base)
 }
 
 fn is_call_free_leaf(lines: &[LirLine], start: usize, end: usize) -> bool {
@@ -1120,7 +1116,11 @@ fn is_call_free_leaf(lines: &[LirLine], start: usize, end: usize) -> bool {
     true
 }
 
-fn fold_leaf_ptr_rmw_inc_without_reload(lines: &[LirLine]) -> LineBuffer {
+fn fold_leaf_ptr_rmw_inc_without_reload(
+    lines: &[LirLine],
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+) -> LineBuffer {
+    let uchiguri_base = super::detect_uchiguri_base(lines);
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let fn_spans = collect_fn_spans(lines, &kinds);
     let hl_mask = RegSet::r16(Reg16::HL);
@@ -1128,6 +1128,10 @@ fn fold_leaf_ptr_rmw_inc_without_reload(lines: &[LirLine]) -> LineBuffer {
     let mut cursor = 0usize;
 
     for (start, end) in fn_spans {
+        let priv_ranges: &[(u16, u16)] = match &kinds[start] {
+            RuleKind::Label(lbl) => fn_private_ranges.get(lbl).map(Vec::as_slice).unwrap_or(&[]),
+            _ => &[],
+        };
         while cursor < start {
             out.push(lines[cursor].clone());
             cursor += 1;
@@ -1166,7 +1170,7 @@ fn fold_leaf_ptr_rmw_inc_without_reload(lines: &[LirLine]) -> LineBuffer {
             else {
                 continue;
             };
-            if !is_private_ram(slot) {
+            if !super::is_private_ram_span(slot, 2, uchiguri_base, priv_ranges, None) {
                 continue;
             }
             let Some(i1) = next_inst(i0 + 1) else {
@@ -1258,8 +1262,9 @@ fn fold_leaf_ptr_rmw_inc_without_reload(lines: &[LirLine]) -> LineBuffer {
                 continue;
             }
             // Verify `slot` is touched nowhere else in the function and `HL` is dead after `i_st_d`.
-            let slot_only_here = ((start + 1)..end)
-                .all(|k| k == i0 || k == i_reload || !line_touches_word_slot(&lines[k], slot));
+            let slot_only_here = ((start + 1)..end).all(|k| {
+                k == i0 || k == i_reload || !line_touches_word_slot(&lines[k], slot, uchiguri_base)
+            });
             if slot_only_here
                 && is_dead_at(
                     lines,
@@ -1309,8 +1314,10 @@ fn fold_leaf_ptr_rmw_inc_without_reload(lines: &[LirLine]) -> LineBuffer {
 
 fn promote_leaf_bc_param_spill_to_stack_and_bc(
     lines: &[LirLine],
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
     no_bc_fns: &HashSet<String>,
 ) -> LineBuffer {
+    let uchiguri_base = super::detect_uchiguri_base(lines);
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let fn_spans = collect_fn_spans(lines, &kinds);
     let bc_mask = RegSet::r16(Reg16::BC);
@@ -1319,6 +1326,10 @@ fn promote_leaf_bc_param_spill_to_stack_and_bc(
     let mut cursor = 0usize;
 
     for (start, end) in fn_spans {
+        let priv_ranges: &[(u16, u16)] = match &kinds[start] {
+            RuleKind::Label(lbl) => fn_private_ranges.get(lbl).map(Vec::as_slice).unwrap_or(&[]),
+            _ => &[],
+        };
         while cursor < start {
             out.push(lines[cursor].clone());
             cursor += 1;
@@ -1369,7 +1380,7 @@ fn promote_leaf_bc_param_spill_to_stack_and_bc(
             out.extend_from_slice(&lines[start..end]);
             continue;
         };
-        if !is_private_ram(slot) {
+        if !super::is_private_ram_span(slot, 2, uchiguri_base, priv_ranges, None) {
             out.extend_from_slice(&lines[start..end]);
             continue;
         }
@@ -1378,7 +1389,7 @@ fn promote_leaf_bc_param_spill_to_stack_and_bc(
         let mut slot_reads: Vec<usize> = Vec::new();
         let mut bad_slot = false;
         for (k, lk) in lines.iter().enumerate().take(end).skip(start + 1) {
-            if k == entry_st || !line_touches_word_slot(lk, slot) {
+            if k == entry_st || !line_touches_word_slot(lk, slot, uchiguri_base) {
                 continue;
             }
             if matches!(

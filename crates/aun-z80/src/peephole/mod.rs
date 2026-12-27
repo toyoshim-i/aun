@@ -842,7 +842,7 @@ fn optimize_chunk_inter(
     lines = hal_cleanups::elide_redundant_reg_copies(&lines);
     lines = loop_hl::demote_single_field_ix_loop_to_biased_hl(&lines);
     lines = loop_shift_ptr::fuse_msb_lsb_test_and_shift(&lines);
-    lines = loop_shift_ptr::promote_ix_strided_rmw_and_spill_ptr_loop(&lines);
+    lines = loop_shift_ptr::promote_ix_strided_rmw_and_spill_ptr_loop(&lines, fn_private_ranges);
     lines = hal_cleanups::promote_three_cursor_strided_loop(&lines, fn_private_ranges);
     lines = late_peep::fold_dec_b_nz_to_djnz(&lines);
     lines = loop_hl::keep_djnz_acc_in_a(&lines);
@@ -851,10 +851,10 @@ fn optimize_chunk_inter(
     lines = loop_bresenham::avoid_post_rot_mask_spill_via_push_de(&lines, fn_private_ranges);
     lines = loop_bresenham_ix::optimize_xmajor_bresenham_de_sy_ix(&lines, fn_private_ranges);
     lines = loop_bresenham_ix::optimize_ymajor_bresenham_de_sy_ix(&lines, fn_private_ranges);
-    lines = loop_ldir::keep_ldir_row_cursor_in_hl(&lines);
-    lines = loop_ldir::keep_2d_ldir_ptrs_in_hl_de(&lines);
+    lines = loop_ldir::keep_ldir_row_cursor_in_hl(&lines, fn_private_ranges);
+    lines = loop_ldir::keep_2d_ldir_ptrs_in_hl_de(&lines, fn_private_ranges);
     lines = loop_ldir::reuse_post_ldir_ptrs(&lines);
-    lines = loop_djnz::continue_hl_across_djnz_loops(&lines);
+    lines = loop_djnz::continue_hl_across_djnz_loops(&lines, fn_private_ranges);
     lines = hal_cleanups::cleanup_hal_leftovers(&lines, fn_private_ranges, no_bc_fns, size_mode);
     lines = hal_cleanups::fuse_zero_tests_and_const_sub16(&lines);
     lines = loop_u8_spill::promote_djnz_u8_spills_to_regs(&lines, fn_private_ranges, no_bc_fns);
@@ -924,6 +924,96 @@ pub(super) fn detect_uchiguri_base(lines: &[LirLine]) -> Option<u16> {
         LirItem::Equ(name, value) if name == "__aun_ram" => Some(*value),
         _ => None,
     })
+}
+
+/// Resolves a fixed or `__aun_ram`-relative [`SymExpr`] to an absolute 16-bit RAM address.
+pub(super) fn resolve_ram_addr(
+    addr: &crate::lir::SymExpr,
+    uchiguri_base: Option<u16>,
+) -> Option<u16> {
+    use crate::lir::SymExpr;
+    match addr {
+        SymExpr::Addr(a) => Some(*a),
+        SymExpr::Sym(s) if s == "__aun_ram" => uchiguri_base,
+        SymExpr::SymOffset(s, off) if s == "__aun_ram" => {
+            uchiguri_base.and_then(|b| b.checked_add_signed(*off))
+        }
+        _ => None,
+    }
+}
+
+/// Returns `true` iff every byte in `[addr, addr + width)` lies within a verified function-private
+/// Uchiguri range (`priv_ranges`) or state-buffer range (`sb_range`).
+///
+/// Non-banked `static mut` globals also live under `__aun_ram + offset` outside `priv_ranges`, so
+/// `__aun_ram` expressions are never treated as private without an explicit range match.
+pub(super) fn is_private_ram_span(
+    addr: &crate::lir::SymExpr,
+    width: u16,
+    uchiguri_base: Option<u16>,
+    priv_ranges: &[(u16, u16)],
+    sb_range: Option<(u16, u16)>,
+) -> bool {
+    if width == 0 || (priv_ranges.is_empty() && sb_range.is_none()) {
+        return false;
+    }
+    let Some(start) = resolve_ram_addr(addr, uchiguri_base) else {
+        return false;
+    };
+    let Some(end) = start.checked_add(width) else {
+        return false;
+    };
+    priv_ranges.iter().any(|&(lo, hi)| start >= lo && end <= hi)
+        || sb_range.is_some_and(|(lo, hi)| start >= lo && end <= hi)
+}
+
+/// Typed RAM overlap check between `line` and `[sym, sym + width)`.
+///
+/// Treats `Ld16Imm` / `Ld8SymHi` loads of a RAM base as overlapping the full signed 8-bit indexed
+/// displacement window `[base - 128, base + 128)` so `(ix/iy + d)` accesses are never missed.
+pub(super) fn line_overlaps_ram_span(
+    line: &LirLine,
+    sym: &crate::lir::SymExpr,
+    width: i32,
+    uchiguri_base: Option<u16>,
+) -> bool {
+    use crate::lir::SymExpr;
+    let LirItem::Inst(inst) = &line.item else {
+        return false;
+    };
+    fn sym_base_off(e: &crate::lir::SymExpr) -> Option<(&str, i32)> {
+        match e {
+            crate::lir::SymExpr::Sym(s) => Some((s.as_str(), 0)),
+            crate::lir::SymExpr::SymOffset(s, o) => Some((s.as_str(), i32::from(*o))),
+            _ => None,
+        }
+    }
+    let ranges_overlap = |a: &SymExpr, a_lo_delta: i32, a_hi_delta: i32| -> bool {
+        if let (Some(aa), Some(sa)) = (
+            resolve_ram_addr(a, uchiguri_base),
+            resolve_ram_addr(sym, uchiguri_base),
+        ) {
+            let a0 = i32::from(aa);
+            let s0 = i32::from(sa);
+            return a0 + a_lo_delta < s0 + width && s0 < a0 + a_hi_delta;
+        }
+        if let (Some((ab, ao)), Some((sb, so))) = (sym_base_off(a), sym_base_off(sym)) {
+            return ab == sb && ao + a_lo_delta < so + width && so < ao + a_hi_delta;
+        }
+        false
+    };
+    match inst {
+        LirInst::LdMem8 { addr, .. } | LirInst::StMem8 { addr, .. } => ranges_overlap(addr, 0, 1),
+        LirInst::Ld16Mem { addr, .. } | LirInst::St16Mem { addr, .. } => ranges_overlap(addr, 0, 2),
+        LirInst::Ld16Imm { val, .. } | LirInst::Ld8SymHi { sym: val, .. } => {
+            ranges_overlap(val, -128, 128)
+        }
+        LirInst::Raw(s) => !matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "ldi" | "ldd" | "ldir" | "lddr"
+        ),
+        _ => false,
+    }
 }
 
 pub(super) fn uchiguri_immediate(op: &Operand) -> Option<u16> {

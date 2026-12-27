@@ -1682,7 +1682,7 @@ pub(super) fn run_late_peep_folds_with_priv(
         }
     }
     let out = super::loop_djnz::fold_port_plus_one_reload_to_inc_c(&out);
-    let out = fold_unrolled_strided_hl_chain(&out);
+    let out = fold_unrolled_strided_hl_chain(&out, fn_private_ranges);
     fold_hl_spill_to_ex_de_hl(&out, fn_private_ranges)
 }
 
@@ -1988,19 +1988,25 @@ fn fold_hl_spill_to_ex_de_hl(
 /// inside a conditional branch while never otherwise touching `HL` or `DE`, hoist `ld de, K`
 /// once before stage 0's branch and step `add hl, de` at each stage label, eliminating `m_g`
 /// and all `N - 1` RAM reloads of `g`.
-fn fold_unrolled_strided_hl_chain(lines: &[LirLine]) -> LineBuffer {
+fn fold_unrolled_strided_hl_chain(
+    lines: &[LirLine],
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+) -> LineBuffer {
     use super::index_copy::{collect_fn_spans, is_dead_at};
     use super::{RuleKind, rule_view};
     use crate::lir::{FlagSet, RegSet, SymExpr};
     use std::collections::HashSet;
 
+    let uchiguri_base = super::detect_uchiguri_base(lines);
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let fn_spans = collect_fn_spans(lines, &kinds);
     let mut out = LineBuffer::with_capacity(lines.len());
 
-    let is_private_aun_ram = |sym: &SymExpr| matches!(sym, SymExpr::SymOffset(s, _) | SymExpr::Sym(s) if s == "__aun_ram");
-
     for (fn_s, fn_e) in fn_spans {
+        let priv_ranges: &[(u16, u16)] = match &kinds[fn_s] {
+            RuleKind::Label(lbl) => fn_private_ranges.get(lbl).map(Vec::as_slice).unwrap_or(&[]),
+            _ => &[],
+        };
         let mut label_pos: HashMap<&str, usize> = HashMap::new();
         for (idx, kind) in kinds.iter().enumerate().take(fn_e).skip(fn_s) {
             if let RuleKind::Label(lbl) = kind {
@@ -2020,7 +2026,7 @@ fn fold_unrolled_strided_hl_chain(lines: &[LirLine]) -> LineBuffer {
                 i += 1;
                 continue;
             };
-            if !is_private_aun_ram(m_g) {
+            if !super::is_private_ram_span(m_g, 2, uchiguri_base, priv_ranges, None) {
                 i += 1;
                 continue;
             }

@@ -20,33 +20,8 @@ use crate::lir::{
     RegSet, SymExpr,
 };
 
-pub(super) fn is_private_ram(addr: &SymExpr) -> bool {
-    matches!(addr, SymExpr::SymOffset(s, _) | SymExpr::Sym(s) if s == "__aun_ram")
-}
-
-fn overlaps_sym(line: &LirLine, sym: &SymExpr, width: i16) -> bool {
-    let LirItem::Inst(inst) = &line.item else {
-        return false;
-    };
-    let exact = sym.format_zilog();
-    if line.contains(&exact) {
-        return true;
-    }
-    if let SymExpr::SymOffset(s, off) = sym {
-        for delta in 1..width {
-            let plus = SymExpr::SymOffset(s.clone(), off + delta).format_zilog();
-            if line.contains(&plus) {
-                return true;
-            }
-        }
-        if *off > 0 && matches!(inst, LirInst::Ld16Mem { .. } | LirInst::St16Mem { .. }) {
-            let minus1 = SymExpr::SymOffset(s.clone(), off - 1).format_zilog();
-            if line.contains(&minus1) {
-                return true;
-            }
-        }
-    }
-    false
+fn overlaps_sym(line: &LirLine, sym: &SymExpr, width: i16, uchiguri_base: Option<u16>) -> bool {
+    super::line_overlaps_ram_span(line, sym, i32::from(width), uchiguri_base)
 }
 
 fn is_call_free_local_fn(
@@ -234,10 +209,15 @@ pub(super) fn cleanup_hal_leftovers(
     size_mode: bool,
 ) -> LineBuffer {
     let lines = strip_dead_ix_iy_saves(lines);
-    let lines = simplify_ex_de_hl_and_de_spill(&lines);
+    let lines = simplify_ex_de_hl_and_de_spill(&lines, fn_private_ranges);
     let lines = promote_invariant_u8_ram_slot(&lines, fn_private_ranges);
     let lines = fold_u16_hi_lo_build_and_hl_push_pop(&lines);
-    let lines = super::hal_cleanups_ext::cleanup_hal_714_patterns(&lines, no_bc_fns, size_mode);
+    let lines = super::hal_cleanups_ext::cleanup_hal_714_patterns(
+        &lines,
+        fn_private_ranges,
+        no_bc_fns,
+        size_mode,
+    );
     reuse_known_zero_a_after_nz_branch(&lines)
 }
 
@@ -551,13 +531,21 @@ fn strip_dead_ix_iy_saves(lines: &[LirLine]) -> LineBuffer {
     out
 }
 
-fn simplify_ex_de_hl_and_de_spill(lines: &[LirLine]) -> LineBuffer {
+fn simplify_ex_de_hl_and_de_spill(
+    lines: &[LirLine],
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+) -> LineBuffer {
+    let uchiguri_base = super::detect_uchiguri_base(lines);
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let fn_spans = collect_fn_spans(lines, &kinds);
     let mut out = LineBuffer::with_capacity(lines.len());
     let hl_de_mask = RegSet::r16(Reg16::HL) | RegSet::r16(Reg16::DE);
 
     for (start, end) in fn_spans {
+        let priv_ranges: &[(u16, u16)] = match &kinds[start] {
+            RuleKind::Label(lbl) => fn_private_ranges.get(lbl).map(Vec::as_slice).unwrap_or(&[]),
+            _ => &[],
+        };
         let mut label_pos: HashMap<&str, usize> = HashMap::new();
         for (idx, kind) in kinds.iter().enumerate().take(end).skip(start) {
             if let RuleKind::Label(lbl) = kind {
@@ -677,7 +665,7 @@ fn simplify_ex_de_hl_and_de_spill(lines: &[LirLine]) -> LineBuffer {
             else {
                 continue;
             };
-            if !is_private_ram(sym) {
+            if !super::is_private_ram_span(sym, 2, uchiguri_base, priv_ranges, None) {
                 continue;
             }
             let sym = sym.clone();
@@ -729,7 +717,7 @@ fn simplify_ex_de_hl_and_de_spill(lines: &[LirLine]) -> LineBuffer {
                 idx != i
                     && idx != k_load
                     && !delete.contains(&idx)
-                    && overlaps_sym(&fn_lines[idx - start], &sym, 2)
+                    && overlaps_sym(&fn_lines[idx - start], &sym, 2, uchiguri_base)
             });
             if jumps_contained && !other_ref {
                 delete.insert(i);
@@ -824,7 +812,7 @@ fn promote_invariant_u8_ram_slot(
                                 if k == i {
                                     continue;
                                 }
-                                if !overlaps_sym(lk, addr, 1) {
+                                if !overlaps_sym(lk, addr, 1, Some(uchiguri_base)) {
                                     continue;
                                 }
                                 if k > i
@@ -1940,7 +1928,17 @@ pub(super) fn promote_three_cursor_strided_loop(
             if idx == sp_st_pos || (idx > hdr && idx <= djnz_pos) {
                 return true;
             }
-            !overlaps_sym(&lines[idx], &spill_sym, 2)
+            // The three cursor initializers (`ld iy/ix/hl, base`) are verified dead after the loop
+            // and only walk their own non-private arrays, so they cannot alias the private spill.
+            if (idx == sp_hl_pos || idx == s_init_pos || idx == u_init_pos)
+                && matches!(
+                    &lines[idx].item,
+                    LirItem::Inst(LirInst::Ld16Imm { val, .. }) if !in_priv(val)
+                )
+            {
+                return true;
+            }
+            !overlaps_sym(&lines[idx], &spill_sym, 2, Some(uchiguri_base))
         });
         if !hl_de_dead || !idx_dead_after || !spill_unused_outside {
             out.extend_from_slice(&lines[start..end]);
@@ -2049,7 +2047,7 @@ pub(super) fn promote_three_cursor_strided_loop(
                 body_ok = false;
                 break;
             }
-            if overlaps_sym(&lines[idx], &spill_sym, 2) {
+            if overlaps_sym(&lines[idx], &spill_sym, 2, Some(uchiguri_base)) {
                 body_ok = false;
                 break;
             }
@@ -2161,4 +2159,61 @@ pub(super) fn promote_three_cursor_strided_loop(
         cursor += 1;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_private_aun_ram_global_de_spill_is_not_deleted() {
+        let asm = "\
+__aun_ram = 0xC000
+foo:
+    ld (__aun_ram + 0), de
+    ld a, 1
+    ld de, (__aun_ram + 0)
+    ret ; @live=de,a
+";
+        let lines = LirLine::parse_legacy_lines(&asm.lines().map(String::from).collect::<Vec<_>>());
+        // Function's private RAM starts at 0xC010; 0xC000..0xC002 is a non-banked static mut global.
+        let priv_ranges = HashMap::from([("foo".to_string(), vec![(0xC010u16, 0xC020u16)])]);
+        let out = simplify_ex_de_hl_and_de_spill(&lines, &priv_ranges);
+        let got = LirLine::into_legacy_lines(out.into_vec()).join("\n");
+        assert!(
+            got.contains("ld (__aun_ram + 0), de"),
+            "non-private global store at __aun_ram + 0 must be preserved:\n{got}"
+        );
+
+        // Conversely, when 0xC000..0xC002 IS inside private ranges, the dead roundtrip IS removed.
+        let priv_hit = HashMap::from([("foo".to_string(), vec![(0xC000u16, 0xC020u16)])]);
+        let out2 = simplify_ex_de_hl_and_de_spill(&lines, &priv_hit);
+        let got2 = LirLine::into_legacy_lines(out2.into_vec()).join("\n");
+        assert!(
+            !got2.contains("ld (__aun_ram + 0), de"),
+            "private spill roundtrip should still be elided:\n{got2}"
+        );
+    }
+
+    #[test]
+    fn overlaps_sym_is_typed_and_avoids_prefix_false_matches() {
+        let line_10 = LirLine::from(LirInst::LdMem8 {
+            dst: Reg8::A,
+            addr: SymExpr::SymOffset("__aun_ram".into(), 10),
+        });
+        let sym_1 = SymExpr::SymOffset("__aun_ram".into(), 1);
+        assert!(
+            !overlaps_sym(&line_10, &sym_1, 1, Some(0xC000)),
+            "__aun_ram + 10 must not falsely overlap __aun_ram + 1"
+        );
+        let ld_ix = LirLine::from(LirInst::Ld16Imm {
+            dst: Reg16::IX,
+            val: SymExpr::SymOffset("__aun_ram".into(), 6),
+        });
+        let sym_5 = SymExpr::SymOffset("__aun_ram".into(), 5);
+        assert!(
+            overlaps_sym(&ld_ix, &sym_5, 1, Some(0xC000)),
+            "ld ix, __aun_ram + 6 must overlap __aun_ram + 5 via negative index displacement"
+        );
+    }
 }
