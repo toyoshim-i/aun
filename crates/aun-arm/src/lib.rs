@@ -19,6 +19,7 @@ pub mod asm;
 pub mod backend;
 pub mod codegen;
 pub mod layout;
+pub(crate) mod lir;
 mod overlay;
 mod peephole;
 mod peephole_cfg;
