@@ -5,7 +5,7 @@
 //! newly added ones — runs through the full shared MIR optimization, check-lowering, loop-opt,
 //! ISR-splitting, and verification pipeline.
 //!
-//! **IR-First Policy (see `CONTRIBUTING.md`)**: Target-independent optimizations belong here in
+//! **IR-First Policy (see `AGENTS.md`)**: Target-independent optimizations belong here in
 //! `aun-ir` (parameterized via [`TargetOptProfile`] with portable fallback lowering when needed),
 //! not in backend `peephole*.rs` passes.
 

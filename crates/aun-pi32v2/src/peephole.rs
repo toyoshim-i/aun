@@ -1,6 +1,6 @@
 //! Post-codegen peephole optimizer for `pi32v2` assembly listings.
 //!
-//! **IR-First Policy (see `CONTRIBUTING.md`)**: Keep this pass strictly local to `pi32v2` encoding
+//! **IR-First Policy (see `AGENTS.md`)**: Keep this pass strictly local to `pi32v2` encoding
 //! cleanups. Put CFG/loop/range/algebraic optimizations in `aun-ir`, not here.
 
 use std::collections::{HashMap, HashSet};

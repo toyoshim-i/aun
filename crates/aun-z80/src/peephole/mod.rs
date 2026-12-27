@@ -3,7 +3,7 @@
 //! Transformations are strictly local within basic blocks (never crossing labels
 //! or directives) and preserve Z80 flag semantics.
 //!
-//! **IR-First Policy (see `CONTRIBUTING.md`)**: Keep this pass strictly local to Z80 instruction
+//! **IR-First Policy (see `AGENTS.md`)**: Keep this pass strictly local to Z80 instruction
 //! cleanups. Put target-independent CFG/loop/range/algebraic optimizations in `aun-ir`, not here.
 
 use crate::lir::builder as b;

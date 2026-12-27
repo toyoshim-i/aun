@@ -1,14 +1,43 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# 1. Format check on staged Rust files.
+# 1. Checks on staged Rust files.
 staged_rs=()
 while IFS= read -r -d '' file; do
     staged_rs+=("$file")
 done < <(git diff --cached --name-only -z --diff-filter=ACM -- '*.rs')
 
+added_rs=()
+while IFS= read -r -d '' file; do
+    added_rs+=("$file")
+done < <(git diff --cached --name-only -z --diff-filter=A -- '*.rs')
+
+if ((${#added_rs[@]} > 0)); then
+    # 1a. Reject newly added mechanical overflow / issue-numbered filenames.
+    bad_names=()
+    for file in "${added_rs[@]}"; do
+        base="${file##*/}"
+        # Allow legitimate ISA-numbered suffixes (e.g. encode_6502.rs).
+        if [[ "$base" =~ _(6502|65816|8086|8051|68000)(_tests)?\.rs$ ]]; then
+            continue
+        fi
+        if [[ "$base" =~ ^part[0-9]+\.rs$ ]] \
+            || [[ "$base" =~ (_ext[0-9]*|_part[0-9]*|_extra[0-9]*|_more[0-9]*)(_tests)?\.rs$ ]] \
+            || [[ "$base" =~ (^|_)issue[0-9]+.*\.rs$ ]] \
+            || [[ "$base" =~ _[0-9]+(_tests)?\.rs$ ]]; then
+            bad_names+=("$file")
+        fi
+    done
+    if ((${#bad_names[@]} > 0)); then
+        echo "pre-commit: forbidden overflow/numbered Rust filename(s) added:" >&2
+        printf '  %s\n' "${bad_names[@]}" >&2
+        echo "Read AGENTS.md (Section 4) and refactor into cohesive domain-named submodules instead." >&2
+        exit 1
+    fi
+fi
+
 if ((${#staged_rs[@]} > 0)); then
-    # 1a. Line-count check on staged Rust files (max 2500 lines).
+    # 1b. Line-count check on staged Rust files (max 2500 lines).
     max_lines=2500
     oversized=()
     for file in "${staged_rs[@]}"; do
@@ -20,7 +49,7 @@ if ((${#staged_rs[@]} > 0)); then
     if ((${#oversized[@]} > 0)); then
         echo "pre-commit: Rust file line-count limit ($max_lines) exceeded:" >&2
         printf '  %s\n' "${oversized[@]}" >&2
-        echo "Split oversized modules before committing." >&2
+        echo "Read AGENTS.md (Section 4) before refactoring. Do NOT create *_ext.rs / numbered overflow files or park helpers in unrelated files." >&2
         exit 1
     fi
 

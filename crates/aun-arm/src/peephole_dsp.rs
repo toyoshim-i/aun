@@ -6,7 +6,7 @@
 //! - `uxth rA, rN` + `orr rD, rA, rM, lsl #16` -> `pkhbt rD, rN, rM, lsl #16`.
 //! - `lsl/lsr/asr rT, rM, #k` + `sub rD, rT, rN` -> `rsb rD, rN, rM, lsl/lsr/asr #k`.
 //!
-//! **IR-First Policy (see `CONTRIBUTING.md`)**: Keep this pass scoped to Cortex-M33 DSP instruction
+//! **IR-First Policy (see `AGENTS.md`)**: Keep this pass scoped to Cortex-M33 DSP instruction
 //! fusions; put target-independent optimizations in `aun-ir`.
 
 #[path = "dual_mul.rs"]
