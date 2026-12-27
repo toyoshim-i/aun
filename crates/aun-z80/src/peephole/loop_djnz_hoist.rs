@@ -33,22 +33,7 @@ fn is_in_ranges(addr: u16, ranges: &[(u16, u16)]) -> bool {
 }
 
 fn sym_overlaps_abs(inst: &LirInst, abs: u16, width: u16, base: u16) -> bool {
-    let (addr, lo_delta, hi_delta) = match inst {
-        LirInst::Ld16Mem { addr, .. } | LirInst::St16Mem { addr, .. } => (addr, 0i32, 2i32),
-        LirInst::LdMem8 { addr, .. } | LirInst::StMem8 { addr, .. } => (addr, 0i32, 1i32),
-        // `ld ix/iy/hl, __aun_ram + k` can reach `[k - 128, k + 128)` via signed 8-bit
-        // indexed displacements `(ix/iy + d)`.
-        LirInst::Ld16Imm { val, .. } | LirInst::Ld8SymHi { sym: val, .. } => (val, -128i32, 128i32),
-        LirInst::Raw(_) => return true,
-        _ => return false,
-    };
-    let Some(a) = sym_to_abs(addr, base) else {
-        return false;
-    };
-    let a0 = i32::from(a);
-    let s_lo = i32::from(abs);
-    let s_hi = s_lo + i32::from(width);
-    a0 + lo_delta < s_hi && s_lo < a0 + hi_delta
+    super::inst_overlaps_ram_span(inst, &SymExpr::Addr(abs), i32::from(width), Some(base))
 }
 
 fn has_fallthrough_into(kinds: &[RuleKind], start: usize, hdr: usize) -> bool {
@@ -1564,7 +1549,11 @@ mod tests {
     }
 
     fn format_lines(lines: &[LirLine]) -> String {
-        lines.iter().map(|l| &**l).collect::<Vec<_>>().join("\n")
+        lines
+            .iter()
+            .map(LirLine::render_zilog)
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     #[test]

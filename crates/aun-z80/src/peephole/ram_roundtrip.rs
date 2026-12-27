@@ -28,30 +28,10 @@ fn sym_base_off(sym: &SymExpr) -> Option<(&str, i32)> {
 }
 
 fn sym_overlaps_range(line: &LirLine, sym: &SymExpr, width: i32) -> bool {
-    let Some((s_base, s_off)) = sym_base_off(sym) else {
+    if sym_base_off(sym).is_none() {
         return true;
-    };
-    let LirItem::Inst(inst) = &line.item else {
-        return false;
-    };
-    let (addr, iw) = match inst {
-        LirInst::Ld16Mem { addr, .. } | LirInst::St16Mem { addr, .. } => (addr, 2i32),
-        LirInst::LdMem8 { addr, .. } | LirInst::StMem8 { addr, .. } => (addr, 1i32),
-        LirInst::Ld16Imm { val, .. } => {
-            if let Some((a_base, a_off)) = sym_base_off(val) {
-                // `ld ix/iy/hl, __aun_ram + k` can address any byte in `[k - 128, k + 128)` via
-                // indexed `(ix/iy + d)` displacements (e.g. `ld ix, __aun_ram + 6; add a, (ix - 1)`).
-                return a_base == s_base && a_off - 128 < s_off + width && s_off < a_off + 128;
-            }
-            return false;
-        }
-        LirInst::Raw(_) => return true,
-        _ => return false,
-    };
-    let Some((a_base, a_off)) = sym_base_off(addr) else {
-        return false;
-    };
-    a_base == s_base && a_off < s_off + width && s_off < a_off + iw
+    }
+    super::line_overlaps_ram_span(line, sym, width, None)
 }
 
 fn next_code_in_bb(kinds: &[RuleKind], mut idx: usize, end: usize) -> Option<usize> {
@@ -66,15 +46,7 @@ fn next_code_in_bb(kinds: &[RuleKind], mut idx: usize, end: usize) -> Option<usi
 }
 
 fn sym_is_in_priv_ranges(sym: &SymExpr, uchiguri_base: u16, priv_ranges: &[(u16, u16)]) -> bool {
-    let Some((base, off)) = sym_base_off(sym) else {
-        return false;
-    };
-    if base != "__aun_ram" {
-        return false;
-    }
-    uchiguri_base
-        .checked_add_signed(off as i16)
-        .is_some_and(|abs| priv_ranges.iter().any(|&(lo, hi)| abs >= lo && abs < hi))
+    super::is_private_ram_span(sym, 1, Some(uchiguri_base), priv_ranges, None)
 }
 
 /// Returns `true` if the 1-byte `__aun_ram` slot `sym` is not address-taken outside `skip_range`
@@ -1621,7 +1593,11 @@ mod tests {
     }
 
     fn format_lines(lines: &[LirLine]) -> String {
-        lines.iter().map(|l| &**l).collect::<Vec<_>>().join("\n")
+        lines
+            .iter()
+            .map(LirLine::render_zilog)
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     #[test]

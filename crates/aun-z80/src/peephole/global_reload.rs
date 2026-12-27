@@ -1998,7 +1998,11 @@ render_vfx_bb2:
         let (out, changed) =
             rematerialize_u8_indexed_and_static_spills(&lines, &priv_r, &HashMap::new(), None);
         assert!(changed);
-        let got = out.iter().map(|l| &**l).collect::<Vec<_>>().join("\n");
+        let got = out
+            .iter()
+            .map(LirLine::render_zilog)
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
             got.contains("ld e, (ix + 5)")
                 && !got.contains("__aun_ram + 566")
@@ -2039,7 +2043,11 @@ render_boss_bb2:
         let (out2, changed2) =
             rematerialize_u8_indexed_and_static_spills(&lines2, &priv2, &HashMap::new(), None);
         assert!(changed2);
-        let got2 = out2.iter().map(|l| &**l).collect::<Vec<_>>().join("\n");
+        let got2 = out2
+            .iter()
+            .map(LirLine::render_zilog)
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
             !got2.contains("__aun_ram + 787")
                 && got2.contains("ld a, (0xEF62)\n    ld (0xC020), a"),
@@ -2088,7 +2096,11 @@ render_vfx_bb58:
         let (out_m, changed_m) =
             rematerialize_u8_indexed_and_static_spills(&lines_m, &priv_m, &HashMap::new(), None);
         assert!(changed_m);
-        let got_m = out_m.iter().map(|l| &**l).collect::<Vec<_>>().join("\n");
+        let got_m = out_m
+            .iter()
+            .map(LirLine::render_zilog)
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
             got_m.contains("render_vfx_bb57:\n    ld a, (ix + 0)")
                 && got_m.contains("ld a, (ix + 4)\n    ld (0xC011), a"),
@@ -2137,7 +2149,11 @@ s5b_draw_star_idx:
             Some(&info),
         );
         assert!(changed_r);
-        let got_r = out_r.iter().map(|l| &**l).collect::<Vec<_>>().join("\n");
+        let got_r = out_r
+            .iter()
+            .map(LirLine::render_zilog)
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
             !got_r.contains("__aun_ram + 753")
                 && got_r.contains(
@@ -2196,7 +2212,11 @@ render_boss_anim:
             Some(&info),
         );
         assert!(changed_s);
-        let got_s = out_s.iter().map(|l| &**l).collect::<Vec<_>>().join("\n");
+        let got_s = out_s
+            .iter()
+            .map(LirLine::render_zilog)
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
             !got_s.contains("__aun_ram + 785")
                 && got_s.contains(

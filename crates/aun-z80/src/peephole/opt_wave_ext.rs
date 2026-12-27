@@ -1185,7 +1185,11 @@ mod tests {
             LirLine::parse_legacy_lines(&asm.lines().map(str::to_string).collect::<Vec<_>>());
         let no_bc_set: HashSet<String> = no_bc.iter().map(|s| (*s).to_string()).collect();
         let (out, changed) = eliminate_push_pop_af_via_hl_or_reg(&lines, &no_bc_set);
-        let text = out.iter().map(|l| &**l).collect::<Vec<_>>().join("\n");
+        let text = out
+            .iter()
+            .map(LirLine::render_zilog)
+            .collect::<Vec<_>>()
+            .join("\n");
         (text, changed)
     }
 
@@ -1338,7 +1342,11 @@ guarded_fn:
             LirLine::parse_legacy_lines(&asm.lines().map(str::to_string).collect::<Vec<_>>());
         let (out, changed) = sink_entry_param_spills_past_early_return(&lines, &priv_r);
         assert!(changed);
-        let got = out.iter().map(|l| &**l).collect::<Vec<_>>().join("\n");
+        let got = out
+            .iter()
+            .map(LirLine::render_zilog)
+            .collect::<Vec<_>>()
+            .join("\n");
         let fn_pos = got.find("guarded_fn:").unwrap();
         let ret_pos = got.find("ret nc").unwrap();
         assert!(
@@ -1447,7 +1455,11 @@ sum4:
             let lines =
                 LirLine::parse_legacy_lines(&asm.lines().map(str::to_string).collect::<Vec<_>>());
             let (out, changed) = fold_mem_inc_dec_to_hl(&lines);
-            let text = out.iter().map(|l| &**l).collect::<Vec<_>>().join("\n");
+            let text = out
+                .iter()
+                .map(LirLine::render_zilog)
+                .collect::<Vec<_>>()
+                .join("\n");
             (text, changed)
         };
 

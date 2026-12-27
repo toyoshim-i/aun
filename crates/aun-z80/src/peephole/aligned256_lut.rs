@@ -98,45 +98,7 @@ fn is_private_ram_word(
 
 /// Returns `true` if `line` touches the 2-byte word at `word_addr` (`word_addr` or `word_addr + 1`).
 fn line_touches_ram_word(line: &LirLine, word_addr: &SymExpr) -> bool {
-    let LirItem::Inst(inst) = &line.item else {
-        return false;
-    };
-    let overlaps = |addr: &SymExpr, width: i32| -> bool {
-        match (addr, word_addr) {
-            (SymExpr::Addr(a), SymExpr::Addr(b)) => {
-                let a0 = i32::from(*a);
-                let b0 = i32::from(*b);
-                a0 < b0 + 2 && b0 < a0 + width
-            }
-            (SymExpr::Sym(sa), SymExpr::Sym(sb)) if sa == sb => true,
-            (SymExpr::Sym(sa), SymExpr::SymOffset(sb, ob)) if sa == sb => {
-                let b0 = i32::from(*ob);
-                0 < b0 + 2 && b0 < width
-            }
-            (SymExpr::SymOffset(sa, oa), SymExpr::Sym(sb)) if sa == sb => {
-                let a0 = i32::from(*oa);
-                a0 < 2 && 0 < a0 + width
-            }
-            (SymExpr::SymOffset(sa, oa), SymExpr::SymOffset(sb, ob)) if sa == sb => {
-                let a0 = i32::from(*oa);
-                let b0 = i32::from(*ob);
-                a0 < b0 + 2 && b0 < a0 + width
-            }
-            _ => false,
-        }
-    };
-    match inst {
-        LirInst::LdMem8 { addr, .. } | LirInst::StMem8 { addr, .. } => overlaps(addr, 1),
-        LirInst::Ld16Mem { addr, .. } | LirInst::St16Mem { addr, .. } => overlaps(addr, 2),
-        LirInst::Ld16Imm { val, .. } | LirInst::Ld8SymHi { sym: val, .. } => {
-            matches!(
-                (val, word_addr),
-                (SymExpr::Sym(s) | SymExpr::SymOffset(s, _), _) if s == "__aun_ram"
-            ) || overlaps(val, 2)
-        }
-        LirInst::Raw(s) => s.contains("__aun_ram"),
-        _ => false,
-    }
+    super::line_overlaps_ram_span(line, word_addr, 2, None)
 }
 
 pub(super) fn optimize_aligned256_lut_pairs(

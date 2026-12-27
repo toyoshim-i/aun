@@ -1,4 +1,5 @@
 use super::*;
+use crate::lir::LirItem;
 use crate::lir::{LirLine, Reg8};
 
 fn parse_lines(src: &str) -> Vec<LirLine> {
@@ -6,7 +7,11 @@ fn parse_lines(src: &str) -> Vec<LirLine> {
 }
 
 fn format_lines(lines: &[LirLine]) -> String {
-    lines.iter().map(|l| &**l).collect::<Vec<_>>().join("\n")
+    lines
+        .iter()
+        .map(LirLine::render_zilog)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[test]

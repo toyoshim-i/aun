@@ -179,6 +179,13 @@ pub enum SymExpr {
 }
 
 impl SymExpr {
+    pub fn symbol(&self) -> Option<&str> {
+        match self {
+            SymExpr::Addr(_) => None,
+            SymExpr::Sym(s) | SymExpr::SymOffset(s, _) => Some(s.as_str()),
+        }
+    }
+
     pub fn format_zilog(&self) -> String {
         match self {
             SymExpr::Addr(a) => format!("0x{a:04X}"),
@@ -782,6 +789,62 @@ impl LirItem {
             LirItem::DataWords(v) => v.len() * 2,
             LirItem::Inst(inst) => inst.byte_len(),
         }
+    }
+
+    /// Visits every symbol identifier referenced by this item (excluding comments and label defs).
+    pub fn for_each_sym_ref(&self, mut f: impl FnMut(&str)) {
+        let mut visit_expr = |expr: &SymExpr| {
+            if let Some(sym) = expr.symbol() {
+                f(sym);
+            }
+        };
+        match self {
+            LirItem::Blank
+            | LirItem::Comment(_)
+            | LirItem::Region(_)
+            | LirItem::Org(_)
+            | LirItem::Bndry(_)
+            | LirItem::Equ(_, _)
+            | LirItem::Label(_)
+            | LirItem::DataBytes(_) => {}
+            LirItem::DataWords(words) => {
+                for expr in words {
+                    visit_expr(expr);
+                }
+            }
+            LirItem::Inst(inst) => match inst {
+                LirInst::Ld8SymHi { sym: expr, .. }
+                | LirInst::LdMem8 { addr: expr, .. }
+                | LirInst::StMem8 { addr: expr, .. }
+                | LirInst::Ld16Imm { val: expr, .. }
+                | LirInst::Ld16Mem { addr: expr, .. }
+                | LirInst::St16Mem { addr: expr, .. } => visit_expr(expr),
+                LirInst::Jp { target, .. }
+                | LirInst::Jr { target, .. }
+                | LirInst::Djnz(target)
+                | LirInst::Call { target, .. } => f(target.as_str()),
+                LirInst::Raw(text) => {
+                    let code = text.split(';').next().unwrap_or(text);
+                    for tok in code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+                        if !tok.is_empty() {
+                            f(tok);
+                        }
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+
+    /// Returns `true` iff this item references symbol `name` (exact token match, never substring).
+    pub fn references_sym(&self, name: &str) -> bool {
+        let mut found = false;
+        self.for_each_sym_ref(|tok| {
+            if tok == name {
+                found = true;
+            }
+        });
+        found
     }
 }
 

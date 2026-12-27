@@ -1298,7 +1298,7 @@ fn coalesces_duplicate_private_spills_eliminates_ix_reloads_and_promotes_ex_de_h
     let mut sb_ranges = HashMap::new();
     sb_ranges.insert("fn_a".to_string(), (0xC000u16, 0xC020u16));
     let opt = super::optimize_asm_full(
-        &dup_asm.join("\n"),
+        &LirLine::into_legacy_lines(dup_asm).join("\n"),
         &priv_ranges,
         &sb_ranges,
         &HashSet::new(),
@@ -1329,7 +1329,7 @@ fn coalesces_duplicate_private_spills_eliminates_ix_reloads_and_promotes_ex_de_h
         "    ret".into(),
     ];
     let ix_opt = super::optimize_asm_full(
-        &ix_asm.join("\n"),
+        &LirLine::into_legacy_lines(ix_asm).join("\n"),
         &HashMap::new(),
         &HashMap::new(),
         &HashSet::new(),

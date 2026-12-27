@@ -1878,7 +1878,10 @@ mod tests {
         let lines =
             LirLine::parse_legacy_lines(&asm.lines().map(ToString::to_string).collect::<Vec<_>>());
         let (out, _) = optimize_pair_copies(&lines);
-        out.iter().map(|l| &**l).collect::<Vec<_>>().join("\n")
+        out.iter()
+            .map(LirLine::render_zilog)
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     #[test]

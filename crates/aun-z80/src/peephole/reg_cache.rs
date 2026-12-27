@@ -2251,7 +2251,11 @@ nudge_bb42:
             None,
         );
         assert!(changed);
-        let text = out.iter().map(|l| &**l).collect::<Vec<_>>().join("\n");
+        let text = out
+            .iter()
+            .map(LirLine::render_zilog)
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
             text.contains("ld b, h\n    ld c, l")
                 && text.contains("ld h, b\n    ld l, c")
@@ -2270,7 +2274,7 @@ nudge_bb42:
         );
         let text_no_bc = out_no_bc
             .iter()
-            .map(|l| &**l)
+            .map(LirLine::render_zilog)
             .collect::<Vec<_>>()
             .join("\n");
         assert!(!text_no_bc.contains("ld b, h"), "{text_no_bc}");

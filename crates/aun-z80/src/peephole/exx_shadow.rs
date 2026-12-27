@@ -16,20 +16,9 @@
 //! on every loop iteration.
 
 use super::index_copy::{collect_fn_spans, is_dead_at};
-use super::{RuleKind, rule_view};
+use super::{RuleKind, resolve_ram_addr, rule_view};
 use crate::lir::{ControlFlow, FlagSet, LirInst, LirItem, LirLine, Reg16, RegSet, SymExpr};
 use std::collections::{HashMap, HashSet};
-
-fn resolve_ram_addr(addr: &SymExpr, aun_ram_base: Option<u16>) -> Option<u16> {
-    match addr {
-        SymExpr::Addr(a) => Some(*a),
-        SymExpr::Sym(s) if s == "__aun_ram" => aun_ram_base,
-        SymExpr::SymOffset(s, off) if s == "__aun_ram" && *off >= 0 => {
-            aun_ram_base.map(|b| b.wrapping_add(*off as u16))
-        }
-        _ => None,
-    }
-}
 
 fn is_private_word_addr(
     addr: &SymExpr,
@@ -37,39 +26,14 @@ fn is_private_word_addr(
     priv_ranges: &[(u16, u16)],
     sb_range: Option<(u16, u16)>,
 ) -> Option<u16> {
-    let a = resolve_ram_addr(addr, aun_ram_base)?;
-    let in_priv = priv_ranges
-        .iter()
-        .any(|&(lo, hi)| a >= lo && a.saturating_add(1) < hi)
-        || sb_range.is_some_and(|(lo, hi)| a >= lo && a.saturating_add(1) < hi);
-    in_priv.then_some(a)
+    if !super::is_private_ram_span(addr, 2, aun_ram_base, priv_ranges, sb_range) {
+        return None;
+    }
+    super::resolve_ram_addr(addr, aun_ram_base)
 }
 
 fn inst_touches_word(inst: &LirInst, word_addr: u16, aun_ram_base: Option<u16>) -> bool {
-    let overlaps = |addr: &SymExpr, width: i32| -> bool {
-        if let Some(a) = resolve_ram_addr(addr, aun_ram_base) {
-            let a0 = i32::from(a);
-            let b0 = i32::from(word_addr);
-            a0 < b0 + 2 && b0 < a0 + width
-        } else {
-            false
-        }
-    };
-    match inst {
-        LirInst::LdMem8 { addr, .. } | LirInst::StMem8 { addr, .. } => overlaps(addr, 1),
-        LirInst::Ld16Mem { addr, .. } | LirInst::St16Mem { addr, .. } => overlaps(addr, 2),
-        LirInst::Ld16Imm { val, .. } | LirInst::Ld8SymHi { sym: val, .. } => {
-            if let Some(a) = resolve_ram_addr(val, aun_ram_base) {
-                let a0 = i32::from(a);
-                let b0 = i32::from(word_addr);
-                a0 - 128 < b0 + 2 && b0 < a0 + 128
-            } else {
-                false
-            }
-        }
-        LirInst::Raw(_) => true,
-        _ => false,
-    }
+    super::inst_overlaps_ram_span(inst, &SymExpr::Addr(word_addr), 2, aun_ram_base)
 }
 
 /// Checks whether a straight-line slice of instructions can execute inside `exx ... exx`

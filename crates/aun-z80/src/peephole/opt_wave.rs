@@ -1066,7 +1066,11 @@ lookup:
             LirLine::parse_legacy_lines(&asm.lines().map(str::to_string).collect::<Vec<_>>());
         let (out, changed) = reorder_u8_table_idx_de_first(&lines);
         assert!(changed);
-        let got = out.iter().map(|l| &**l).collect::<Vec<_>>().join("\n");
+        let got = out
+            .iter()
+            .map(LirLine::render_zilog)
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
             got.contains(
                 "ld de, TBL_A\n    ld l, a\n    ld h, 0x00\n    add hl, de\n    ld a, (hl)"
@@ -1102,7 +1106,11 @@ s5b_tele_lerp:
             LirLine::parse_legacy_lines(&ex1.lines().map(str::to_string).collect::<Vec<_>>());
         let (out, changed) = eliminate_ram_pair_bounces(&lines, &priv_r, &HashMap::new());
         assert!(changed);
-        let got = out.iter().map(|l| &**l).collect::<Vec<_>>().join("\n");
+        let got = out
+            .iter()
+            .map(LirLine::render_zilog)
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
             got.contains("ex de, hl") && !got.contains("ld de, (__aun_ram + 557)"),
             "issue #620 Example 1: expected ex de, hl replacing ld de, (__aun_ram + 557):\n{got}"
@@ -1115,7 +1123,11 @@ s5b_tele_lerp:
         let (out_live, changed_live) =
             eliminate_ram_pair_bounces(&lines_live, &priv_r, &HashMap::new());
         assert!(changed_live);
-        let got_live = out_live.iter().map(|l| &**l).collect::<Vec<_>>().join("\n");
+        let got_live = out_live
+            .iter()
+            .map(LirLine::render_zilog)
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
             got_live.contains("ld d, h\n    ld e, l") && !got_live.contains("ex de, hl"),
             "issue #620 soundness: live HL after reload must use ld d, h; ld e, l:\n{got_live}"
@@ -1182,7 +1194,11 @@ s5b_tele_lerp_pair:
         let (out_dl, changed_dl) =
             eliminate_ram_pair_bounces(&lines_dl, &priv_lerp, &HashMap::new());
         assert!(changed_dl);
-        let got_dl = out_dl.iter().map(|l| &**l).collect::<Vec<_>>().join("\n");
+        let got_dl = out_dl
+            .iter()
+            .map(LirLine::render_zilog)
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
             got_dl.contains("ex de, hl")
                 && !got_dl.contains("ld de, (__aun_ram + 557)")
@@ -1214,7 +1230,11 @@ compute_pair:
         );
         let (out_cp, changed_cp) = eliminate_ram_pair_bounces(&lines_cp, &priv_cp, &HashMap::new());
         assert!(changed_cp);
-        let got_cp = out_cp.iter().map(|l| &**l).collect::<Vec<_>>().join("\n");
+        let got_cp = out_cp
+            .iter()
+            .map(LirLine::render_zilog)
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
             got_cp.contains("ld (__aun_ram + 557), hl\n    ex de, hl\n    ld a, (0xEF00)")
                 && !got_cp.contains("ld de, (__aun_ram + 557)"),
@@ -1227,7 +1247,11 @@ compute_pair:
             LirLine::parse_legacy_lines(&hl_read.lines().map(str::to_string).collect::<Vec<_>>());
         let (out_hr, changed_hr) = eliminate_ram_pair_bounces(&lines_hr, &priv_r, &HashMap::new());
         assert!(changed_hr);
-        let got_hr = out_hr.iter().map(|l| &**l).collect::<Vec<_>>().join("\n");
+        let got_hr = out_hr
+            .iter()
+            .map(LirLine::render_zilog)
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
             got_hr.contains("ld (__aun_ram + 557), hl\n    ld d, h\n    ld e, l\n    inc hl")
                 && !got_hr.contains("ex de, hl"),
@@ -1262,7 +1286,11 @@ s5b_tele_xor_dash:
             LirLine::parse_legacy_lines(&ex1.lines().map(str::to_string).collect::<Vec<_>>());
         let (out, changed) = sink_a_past_push_pop_af(&lines);
         assert!(changed);
-        let got = out.iter().map(|l| &**l).collect::<Vec<_>>().join("\n");
+        let got = out
+            .iter()
+            .map(LirLine::render_zilog)
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
             got.contains(
                 "ld a, (__aun_ram + 732)\n    ld d, a\n    ld a, (__aun_ram + 730)\n    ld b, a\n    ld a, (ix + 4)\n    and 0x07\n    call _gfx_xor_line_reg"
@@ -1321,7 +1349,11 @@ s5b_tele_xor_dash:
             LirLine::parse_legacy_lines(&ex1.lines().map(str::to_string).collect::<Vec<_>>());
         let (out, changed) = walk_ram_arg_loads_via_hl(&lines);
         assert!(changed);
-        let got = out.iter().map(|l| &**l).collect::<Vec<_>>().join("\n");
+        let got = out
+            .iter()
+            .map(LirLine::render_zilog)
+            .collect::<Vec<_>>()
+            .join("\n");
         let expected = "\
     ld hl, __aun_ram + 731
     ld b, (hl)
@@ -1350,7 +1382,11 @@ s5b_tele_xor_dash:
             LirLine::parse_legacy_lines(&a_live.lines().map(str::to_string).collect::<Vec<_>>());
         let (out_a, changed_a) = walk_ram_arg_loads_via_hl(&lines_a);
         assert!(changed_a);
-        let got_a = out_a.iter().map(|l| &**l).collect::<Vec<_>>().join("\n");
+        let got_a = out_a
+            .iter()
+            .map(LirLine::render_zilog)
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
             got_a.contains("ld e, (hl)\n    ld a, (hl)")
                 || got_a.contains("ld a, (hl)\n    ld e, (hl)"),
@@ -1397,7 +1433,11 @@ s5b_tele_xor_dash_bb12:
             LirLine::parse_legacy_lines(&asm_site.lines().map(str::to_string).collect::<Vec<_>>());
         let (out_asm, changed_asm) = walk_ram_arg_loads_via_hl(&lines_asm);
         assert!(changed_asm);
-        let got_asm = out_asm.iter().map(|l| &**l).collect::<Vec<_>>().join("\n");
+        let got_asm = out_asm
+            .iter()
+            .map(LirLine::render_zilog)
+            .collect::<Vec<_>>()
+            .join("\n");
         let expected_asm = "\
     ld c, d
     ld hl, __aun_ram + 731
@@ -1438,7 +1478,11 @@ post_move_dep:
             LirLine::parse_legacy_lines(&post_dep.lines().map(str::to_string).collect::<Vec<_>>());
         let (out_pd, changed_pd) = walk_ram_arg_loads_via_hl(&lines_pd);
         assert!(changed_pd);
-        let got_pd = out_pd.iter().map(|l| &**l).collect::<Vec<_>>().join("\n");
+        let got_pd = out_pd
+            .iter()
+            .map(LirLine::render_zilog)
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
             got_pd.contains("ld e, (hl)\n    ld c, b"),
             "issue #623 soundness: `ld c, b` must sink after HL walk:\n{got_pd}"

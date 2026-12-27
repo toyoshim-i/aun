@@ -916,7 +916,7 @@ pub(super) fn try_fold_cmp_swap_or_page_add(
         )
         && let Some(st2_idx) = next_inst_idx(lines, kinds, ld2_idx + 1, fn_e)
         && let Some(LirInst::StMem8 {
-            addr: m2 @ SymExpr::SymOffset(s2, off2),
+            addr: SymExpr::SymOffset(s2, off2),
             src: Reg8::A,
         }) = inst_of(&lines[st2_idx])
         && s2 == "__aun_ram"
@@ -925,8 +925,6 @@ pub(super) fn try_fold_cmp_swap_or_page_add(
     {
         // Scan up to 8 straight-line instructions after `st2_idx` that don't touch `BC`, `SP`,
         // or `m1`/`m2`, looking for `push bc; ld hl, m1; ld c, (hl); inc hl; ld b, (hl)`.
-        let m1_s = m1.format_zilog();
-        let m2_s = m2.format_zilog();
         let mut cur = st2_idx + 1;
         let mut mid_ok = true;
         let mut push_bc_idx: Option<usize> = None;
@@ -955,8 +953,7 @@ pub(super) fn try_fold_cmp_swap_or_page_add(
                         || eff.flow != crate::lir::ControlFlow::Next
                         || eff.stack != crate::lir::StackEffect::Adjust(0)
                         || (eff.reads | eff.writes).intersects(RegSet::r16(Reg16::BC))
-                        || lines[cur].contains(&m1_s)
-                        || lines[cur].contains(&m2_s)
+                        || super::line_overlaps_ram_span(&lines[cur], m1, 2, None)
                     {
                         mid_ok = false;
                         break;
@@ -1001,7 +998,7 @@ pub(super) fn try_fold_cmp_swap_or_page_add(
                 RegSet::r16(Reg16::HL) | RegSet::r8(Reg8::A),
                 FlagSet::NONE,
             )
-            && !((ldb_idx + 1)..fn_e).any(|k| lines[k].contains(&m1_s) || lines[k].contains(&m2_s))
+            && !((ldb_idx + 1)..fn_e).any(|k| super::line_overlaps_ram_span(&lines[k], m1, 2, None))
         {
             out.push(LirLine::from(LirInst::Push(Reg16::BC)));
             out.push(LirLine::from(LirInst::Ld8 {
@@ -2268,12 +2265,11 @@ fn fold_unrolled_strided_hl_chain(
             if stage_labels.len() >= 3
                 && let (Some(k_val), Some(end_lbl_idx)) = (stride_k, end_lbl_idx_opt)
             {
-                let m_g_str = m_g.format_zilog();
                 let m_g_used_outside = (fn_s..fn_e).any(|x| {
                     if x == i || stage_dels.contains(&x) {
                         return false;
                     }
-                    lines[x].contains(&m_g_str)
+                    super::line_overlaps_ram_span(&lines[x], m_g, 2, None)
                 });
                 let hl_de_dead_after = is_dead_at(
                     lines,

@@ -919,10 +919,7 @@ pub(super) fn opt_lines_is_dead_at(
     }
     let fn_lines: Vec<LirLine> = lines[fn_s..fn_e]
         .iter()
-        .map(|slot| {
-            slot.clone()
-                .unwrap_or_else(|| LirLine::from_cached_spelling(String::new(), false))
-        })
+        .map(|slot| slot.clone().unwrap_or_else(LirLine::blank))
         .collect();
     let kinds: Vec<RuleKind> = fn_lines.iter().map(super::rule_view).collect();
     let label_pos = build_label_pos(&kinds, 0, fn_lines.len());

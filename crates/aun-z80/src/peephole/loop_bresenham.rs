@@ -15,8 +15,8 @@ use super::index_copy::{collect_fn_spans, is_dead_at};
 use super::loop_hl::is_regpair_dead_from;
 use super::{RuleKind, rule_view};
 use crate::lir::{
-    AluOp8, Cond, ControlFlow, FlagSet, LirInst, LirItem, LirLine, LirRegion, Op8, Reg8, Reg16,
-    RegSet, SymExpr,
+    AluOp8, Cond, ControlFlow, FlagSet, LirInst, LirLine, LirRegion, Op8, Reg8, Reg16, RegSet,
+    SymExpr,
 };
 
 fn is_non_volatile_barrier(line: &LirLine) -> bool {
@@ -40,37 +40,11 @@ fn next_code_in_block(kinds: &[RuleKind], from: usize, end_incl: usize) -> Optio
 }
 
 fn is_private_aun_ram(addr: &SymExpr, uchiguri_base: u16, priv_ranges: &[(u16, u16)]) -> bool {
-    let abs = match addr {
-        SymExpr::Sym(s) if s == "__aun_ram" => Some(uchiguri_base),
-        SymExpr::SymOffset(s, off) if s == "__aun_ram" && *off >= 0 => {
-            Some(uchiguri_base.wrapping_add(*off as u16))
-        }
-        _ => None,
-    };
-    abs.is_some_and(|a| priv_ranges.iter().any(|&(lo, hi)| a >= lo && a < hi))
+    super::is_private_ram_span(addr, 1, Some(uchiguri_base), priv_ranges, None)
 }
 
 fn sym_overlaps_word(line: &LirLine, sym: &SymExpr) -> bool {
-    let LirItem::Inst(inst) = &line.item else {
-        return false;
-    };
-    let exact = sym.format_zilog();
-    if line.contains(&exact) {
-        return true;
-    }
-    if let SymExpr::SymOffset(s, off) = sym {
-        let plus1 = SymExpr::SymOffset(s.clone(), off + 1).format_zilog();
-        if line.contains(&plus1) {
-            return true;
-        }
-        if *off > 0 && matches!(inst, LirInst::Ld16Mem { .. } | LirInst::St16Mem { .. }) {
-            let minus1 = SymExpr::SymOffset(s.clone(), off - 1).format_zilog();
-            if line.contains(&minus1) {
-                return true;
-            }
-        }
-    }
-    false
+    super::line_overlaps_ram_span(line, sym, 2, None)
 }
 
 /// Pass 1: CSE `if err < dy { err = (err -% dy) +% dx; ... } else { err = err -% dy; }` into
@@ -1085,9 +1059,9 @@ pub(super) fn avoid_post_rot_mask_spill_via_push_de(
             };
 
             // Verify `m_mask` is NOT referenced anywhere outside `hdr..=be`.
-            let mask_str = m_mask.format_zilog();
-            let mask_used_outside =
-                (start..end).any(|k| (k < hdr || k > be) && lines[k].contains(&mask_str));
+            let mask_used_outside = (start..end).any(|k| {
+                (k < hdr || k > be) && super::line_overlaps_ram_span(&lines[k], &m_mask, 1, None)
+            });
             if mask_used_outside {
                 continue;
             }
@@ -1107,7 +1081,7 @@ pub(super) fn avoid_post_rot_mask_spill_via_push_de(
                         break;
                     }
                     st_mask_idx = Some(k);
-                } else if lines[k].contains(&mask_str) {
+                } else if super::line_overlaps_ram_span(&lines[k], &m_mask, 1, None) {
                     multi_mask = true;
                     break;
                 }

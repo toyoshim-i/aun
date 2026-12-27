@@ -67,7 +67,7 @@ fn hash_ix_base_info(h: &mut Sha256, ix: &FnIxBaseInfo) {
     }
 }
 
-fn collect_ident_tokens<'a>(text: &'a str, out: &mut BTreeSet<&'a str>) {
+fn collect_ident_tokens(text: &str, out: &mut BTreeSet<String>) {
     let code = text.split(';').next().unwrap_or(text);
     let bytes = code.as_bytes();
     let mut i = 0;
@@ -81,7 +81,7 @@ fn collect_ident_tokens<'a>(text: &'a str, out: &mut BTreeSet<&'a str>) {
             }
             let tok = &code[start..i];
             if tok.len() >= 2 {
-                out.insert(tok);
+                out.insert(tok.to_string());
             }
         } else {
             i += 1;
@@ -108,21 +108,22 @@ pub(super) fn compute_z80_fn_key(
     h.update_bool(size_mode);
     if let Some(eq) = uchiguri_equ {
         h.update_bool(true);
-        h.update_str(eq.spelling());
+        h.update_str(&eq.render_zilog());
     } else {
         h.update_bool(false);
     }
 
     let mut defined_labels: BTreeSet<&str> = BTreeSet::new();
-    let mut referenced_tokens: BTreeSet<&str> = BTreeSet::new();
+    let mut referenced_tokens: BTreeSet<String> = BTreeSet::new();
     h.update_u32(chunk.len() as u32);
     for line in chunk {
         h.update_bool(line.inline_asm);
-        h.update_str(line.spelling());
+        let rendered = line.render_zilog();
+        h.update_str(&rendered);
         if let LirItem::Label(lbl) = &line.item {
             defined_labels.insert(lbl.as_str());
         }
-        collect_ident_tokens(line.spelling(), &mut referenced_tokens);
+        collect_ident_tokens(&rendered, &mut referenced_tokens);
     }
 
     // Per-function metadata for labels defined in this chunk.
@@ -159,16 +160,17 @@ pub(super) fn compute_z80_fn_key(
 
     // Callee and referenced-symbol metadata (only for tokens appearing in this chunk).
     for tok in &referenced_tokens {
-        let in_multi = multi_fn_ram_syms.contains(*tok);
-        let clob = hal_callee_summaries.fn_clobbers.get(*tok);
-        let kills_a = hal_callee_summaries.fn_kills_a.contains(*tok);
-        let pres = hal_callee_summaries.fn_preserves_regs.get(*tok);
-        let no_hl = hal_callee_summaries.fn_no_hl_input.contains(*tok);
-        let no_mw = hal_callee_summaries.fn_no_mem_write.contains(*tok);
-        let dead = callee_dead_regs.get(*tok);
-        let ri_rom = remat_info.is_some_and(|ri| ri.rom_const_syms.contains(*tok));
-        let ri_vol = remat_info.is_some_and(|ri| ri.volatile_or_irq_syms.contains(*tok));
-        let ri_wr = remat_info.and_then(|ri| ri.fn_writes.get(*tok));
+        let tok = tok.as_str();
+        let in_multi = multi_fn_ram_syms.contains(tok);
+        let clob = hal_callee_summaries.fn_clobbers.get(tok);
+        let kills_a = hal_callee_summaries.fn_kills_a.contains(tok);
+        let pres = hal_callee_summaries.fn_preserves_regs.get(tok);
+        let no_hl = hal_callee_summaries.fn_no_hl_input.contains(tok);
+        let no_mw = hal_callee_summaries.fn_no_mem_write.contains(tok);
+        let dead = callee_dead_regs.get(tok);
+        let ri_rom = remat_info.is_some_and(|ri| ri.rom_const_syms.contains(tok));
+        let ri_vol = remat_info.is_some_and(|ri| ri.volatile_or_irq_syms.contains(tok));
+        let ri_wr = remat_info.and_then(|ri| ri.fn_writes.get(tok));
         if in_multi
             || clob.is_some()
             || kills_a
@@ -221,13 +223,13 @@ pub(super) fn compute_z80_fn_key(
 }
 
 pub(super) fn encode_lir_lines(lines: &[LirLine]) -> Vec<u8> {
-    let est: usize = 9 + lines.iter().map(|l| 5 + l.spelling().len()).sum::<usize>();
-    let mut out = Vec::with_capacity(est);
+    let mut out = Vec::with_capacity(9 + lines.len() * 24);
     out.extend_from_slice(CACHE_MAGIC);
     out.extend_from_slice(&(lines.len() as u32).to_le_bytes());
     for line in lines {
         out.push(u8::from(line.inline_asm));
-        let b = line.spelling().as_bytes();
+        let rendered = line.render_zilog();
+        let b = rendered.as_bytes();
         out.extend_from_slice(&(b.len() as u32).to_le_bytes());
         out.extend_from_slice(b);
     }

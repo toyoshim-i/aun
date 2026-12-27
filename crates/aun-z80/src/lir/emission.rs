@@ -4,6 +4,7 @@
 //! used by explicit assembly ingress and compatibility text APIs.
 
 use super::{LirInst, LirItem, Reg8, parse_line};
+use std::borrow::Cow;
 use std::fmt::{self, Write};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,23 +93,85 @@ impl LirAnnotations {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct LirLine {
     pub item: LirItem,
     pub annotations: LirAnnotations,
     /// Includes target-defined interrupt-controller snippets, which have no
     /// textual region markers in the legacy output.
     pub inline_asm: bool,
-    spelling: String,
+    /// Optional verbatim line text (without trailing newline) preserved ONLY
+    /// for compatibility text ingress (`parse_legacy_lines` / `emit_text`).
+    /// Typed LIR construction leaves this `None` and renders lazily on demand.
+    raw_spelling: Option<String>,
+}
+
+impl PartialEq for LirLine {
+    fn eq(&self, other: &Self) -> bool {
+        self.item == other.item
+            && self.annotations == other.annotations
+            && self.inline_asm == other.inline_asm
+    }
+}
+impl Eq for LirLine {}
+
+fn push_reg_list(out: &mut String, regs: &[Reg8]) {
+    if regs.is_empty() {
+        out.push('-');
+    } else {
+        for (idx, r) in regs.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push_str(r.as_str());
+        }
+    }
 }
 
 impl LirLine {
     fn parse(spelling: String) -> Self {
+        let trimmed = spelling.trim_end_matches(['\r', '\n']);
+        let raw_spelling = if trimmed.len() == spelling.len() {
+            spelling
+        } else {
+            trimmed.to_string()
+        };
         Self {
-            item: parse_line(spelling.trim_end_matches(['\r', '\n'])),
-            annotations: LirAnnotations::parse(&spelling),
+            item: parse_line(&raw_spelling),
+            annotations: LirAnnotations::parse(&raw_spelling),
             inline_asm: false,
-            spelling,
+            raw_spelling: Some(raw_spelling),
+        }
+    }
+
+    pub(crate) fn blank() -> Self {
+        Self {
+            item: LirItem::Blank,
+            annotations: LirAnnotations::default(),
+            inline_asm: false,
+            raw_spelling: None,
+        }
+    }
+
+    pub(crate) fn label(label: impl Into<String>) -> Self {
+        Self {
+            item: LirItem::Label(label.into()),
+            annotations: LirAnnotations::default(),
+            inline_asm: false,
+            raw_spelling: None,
+        }
+    }
+
+    pub(crate) fn region(region: LirRegion) -> Self {
+        Self {
+            item: LirItem::Region(region),
+            annotations: LirAnnotations {
+                region: Some(region),
+                barrier: true,
+                ..LirAnnotations::default()
+            },
+            inline_asm: false,
+            raw_spelling: None,
         }
     }
 
@@ -136,19 +199,26 @@ impl LirLine {
         uses: Option<Vec<Reg8>>,
         live: Option<Vec<Reg8>>,
     ) -> Self {
-        let mut emission = LirEmission::new();
-        emission.emit_annotated(inst, uses, live).unwrap();
-        emission.into_lines().pop().unwrap()
+        Self {
+            item: LirItem::Inst(inst),
+            annotations: LirAnnotations {
+                uses,
+                live,
+                ..LirAnnotations::default()
+            },
+            inline_asm: false,
+            raw_spelling: None,
+        }
     }
 
     /// Replacements use canonical indentation and drop attached comments.
     /// Assembly provenance is retained.
     pub(crate) fn rewrite_instruction(&self, inst: LirInst) -> Self {
         Self {
-            spelling: format!("    {}", inst.format_zilog()),
             item: LirItem::Inst(inst),
             annotations: LirAnnotations::default(),
             inline_asm: self.inline_asm,
+            raw_spelling: None,
         }
     }
 
@@ -157,28 +227,14 @@ impl LirLine {
         inst: LirInst,
         live: Option<Vec<Reg8>>,
     ) -> Self {
-        let mut spelling = format!("    {}", inst.format_zilog());
-        if let Some(ref regs) = live {
-            spelling.push_str(" ; @live=");
-            if regs.is_empty() {
-                spelling.push('-');
-            } else {
-                for (idx, r) in regs.iter().enumerate() {
-                    if idx > 0 {
-                        spelling.push(',');
-                    }
-                    spelling.push_str(r.as_str());
-                }
-            }
-        }
         Self {
-            spelling,
             item: LirItem::Inst(inst),
             annotations: LirAnnotations {
                 live,
                 ..LirAnnotations::default()
             },
             inline_asm: self.inline_asm,
+            raw_spelling: None,
         }
     }
 
@@ -187,37 +243,58 @@ impl LirLine {
         inst: LirInst,
         uses: Option<Vec<Reg8>>,
     ) -> Self {
-        let mut spelling = format!("    {}", inst.format_zilog());
-        if let Some(ref regs) = uses {
-            spelling.push_str(" ; @uses=");
-            if regs.is_empty() {
-                spelling.push('-');
-            } else {
-                for (idx, r) in regs.iter().enumerate() {
-                    if idx > 0 {
-                        spelling.push(',');
-                    }
-                    spelling.push_str(r.as_str());
-                }
-            }
-        }
         Self {
-            spelling,
             item: LirItem::Inst(inst),
             annotations: LirAnnotations {
                 uses,
                 ..LirAnnotations::default()
             },
             inline_asm: self.inline_asm,
+            raw_spelling: None,
         }
     }
 
-    pub(crate) fn into_legacy_lines(lines: Vec<Self>) -> Vec<String> {
-        lines.into_iter().map(|line| line.spelling).collect()
+    /// Renders this line to Zilog assembly (without trailing newline).
+    /// Only used at text emission, legacy API, and disk-cache boundaries.
+    pub(crate) fn render_zilog(&self) -> Cow<'_, str> {
+        if let Some(ref raw) = self.raw_spelling {
+            return Cow::Borrowed(raw.as_str());
+        }
+        let mut out = super::format_zilog_lir(std::slice::from_ref(&self.item));
+        if out.ends_with('\n') {
+            out.pop();
+        }
+        if self.annotations.region == Some(LirRegion::AsmBegin) {
+            if let Some(ref uses) = self.annotations.uses {
+                out.push_str(" @uses=");
+                push_reg_list(&mut out, uses);
+            }
+            if let Some(ref clobbers) = self.annotations.clobbers {
+                out.push_str(" @clobbers=");
+                push_reg_list(&mut out, clobbers);
+            }
+        } else if self.annotations.uses.is_some() || self.annotations.live.is_some() {
+            out.push_str(" ;");
+            if let Some(ref uses) = self.annotations.uses {
+                out.push_str(" @uses=");
+                push_reg_list(&mut out, uses);
+            }
+            if let Some(ref live) = self.annotations.live {
+                out.push_str(" @live=");
+                push_reg_list(&mut out, live);
+            }
+        }
+        Cow::Owned(out)
     }
 
-    pub(crate) fn spelling(&self) -> &str {
-        &self.spelling
+    pub(crate) fn into_legacy_lines(lines: Vec<Self>) -> Vec<String> {
+        lines
+            .into_iter()
+            .map(|line| match line.raw_spelling {
+                Some(raw) => raw,
+                None => line.render_zilog().into_owned(),
+            })
+            .collect()
     }
 
     pub(crate) fn from_cached_spelling(spelling: String, inline_asm: bool) -> Self {
@@ -228,10 +305,10 @@ impl LirLine {
 
     pub(crate) fn insert_label(&self, label: String) -> Self {
         Self {
-            spelling: format!("{label}:"),
             item: LirItem::Label(label),
             annotations: LirAnnotations::default(),
             inline_asm: self.inline_asm,
+            raw_spelling: None,
         }
     }
 
@@ -248,7 +325,7 @@ impl LirLine {
         {
             self.annotations.uses = None;
             self.annotations.clobbers = None;
-            self.spelling = LirRegion::AsmBegin.as_comment().to_string();
+            self.raw_spelling = None;
         }
     }
 
@@ -263,24 +340,13 @@ impl LirLine {
     }
 }
 
-impl std::ops::Deref for LirLine {
-    type Target = str;
-    fn deref(&self) -> &str {
-        &self.spelling
-    }
-}
-impl std::borrow::Borrow<str> for LirLine {
-    fn borrow(&self) -> &str {
-        &self.spelling
-    }
-}
 impl From<LirInst> for LirLine {
     fn from(inst: LirInst) -> Self {
         Self {
-            spelling: format!("    {}", inst.format_zilog()),
             item: LirItem::Inst(inst),
             annotations: LirAnnotations::default(),
             inline_asm: false,
+            raw_spelling: None,
         }
     }
 }
@@ -312,12 +378,11 @@ impl LirEmission {
         self.lines.len()
     }
     pub(crate) fn emit_item(&mut self, item: LirItem) -> fmt::Result {
-        let spelling = super::format_zilog_lir(std::slice::from_ref(&item));
         self.lines.push(LirLine {
             item,
             annotations: LirAnnotations::default(),
             inline_asm: self.in_asm,
-            spelling,
+            raw_spelling: None,
         });
         Ok(())
     }
@@ -334,28 +399,6 @@ impl LirEmission {
         let line = self.lines.last_mut().unwrap();
         line.annotations.uses = uses;
         line.annotations.live = live;
-        let mut comment = String::new();
-        for (key, regs) in [
-            ("@uses=", &line.annotations.uses),
-            ("@live=", &line.annotations.live),
-        ] {
-            if let Some(regs) = regs {
-                let names: Vec<_> = regs.iter().map(|r| r.as_str()).collect();
-                if !comment.is_empty() {
-                    comment.push(' ');
-                }
-                comment.push_str(key);
-                comment.push_str(&if names.is_empty() {
-                    "-".into()
-                } else {
-                    names.join(",")
-                });
-            }
-        }
-        if !comment.is_empty() {
-            line.spelling =
-                line.spelling.trim_end_matches('\n').to_string() + " ; " + &comment + "\n";
-        }
         Ok(())
     }
     pub(crate) fn emit_region(&mut self, region: LirRegion) -> fmt::Result {
@@ -380,50 +423,16 @@ impl LirEmission {
         let line = self.lines.last_mut().unwrap();
         line.annotations.uses = uses;
         line.annotations.clobbers = clobbers;
-        let mut suffix = String::new();
-        for (key, regs) in [
-            (" @uses=", &line.annotations.uses),
-            (" @clobbers=", &line.annotations.clobbers),
-        ] {
-            if let Some(regs) = regs {
-                suffix.push_str(key);
-                if regs.is_empty() {
-                    suffix.push('-');
-                } else {
-                    for (idx, r) in regs.iter().enumerate() {
-                        if idx > 0 {
-                            suffix.push(',');
-                        }
-                        suffix.push_str(r.as_str());
-                    }
-                }
-            }
-        }
-        if !suffix.is_empty() {
-            line.spelling = line.spelling.trim_end_matches('\n').to_string() + &suffix + "\n";
-        }
         Ok(())
     }
 
     pub(crate) fn into_lines(self) -> Vec<LirLine> {
         assert!(!self.in_asm, "unfinished inline assembly");
         self.lines
-            .into_iter()
-            .map(|mut line| {
-                line.spelling = line.spelling.trim_end_matches(['\r', '\n']).to_string();
-                line
-            })
-            .collect()
     }
     pub(crate) fn from_lines(lines: Vec<LirLine>) -> Self {
         Self {
-            lines: lines
-                .into_iter()
-                .map(|mut line| {
-                    line.spelling.push('\n');
-                    line
-                })
-                .collect(),
+            lines,
             in_asm: false,
         }
     }
@@ -487,11 +496,16 @@ impl LirEmission {
         self.lines.append(&mut other.lines);
     }
 
-    /// Listing adapter for compatibility text APIs. Do not canonicalize here:
-    /// those passes still depend on original comments and instruction spelling.
+    /// Listing adapter for compatibility text APIs. Renders each line on demand
+    /// while preserving original comments and spelling for text-parsed lines.
     pub fn into_text(self) -> String {
         assert!(!self.in_asm, "unfinished inline assembly");
-        self.lines.into_iter().map(|line| line.spelling).collect()
+        let mut out = String::new();
+        for line in &self.lines {
+            out.push_str(&line.render_zilog());
+            out.push('\n');
+        }
+        out
     }
 }
 

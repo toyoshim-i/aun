@@ -1839,14 +1839,20 @@ mod tests {
         let lines =
             LirLine::parse_legacy_lines(&asm.lines().map(ToString::to_string).collect::<Vec<_>>());
         let (out, _) = rewrite_live_ix_ram_reloads(&lines);
-        out.iter().map(|l| &**l).collect::<Vec<_>>().join("\n")
+        out.iter()
+            .map(LirLine::render_zilog)
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     fn run_fuse_bool(asm: &str) -> String {
         let lines =
             LirLine::parse_legacy_lines(&asm.lines().map(ToString::to_string).collect::<Vec<_>>());
         let (out, _) = fuse_bool_materialization_branches(&lines);
-        out.iter().map(|l| &**l).collect::<Vec<_>>().join("\n")
+        out.iter()
+            .map(LirLine::render_zilog)
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     #[test]
@@ -1999,7 +2005,11 @@ f_live_de:
             LirLine::parse_legacy_lines(&src.lines().map(ToString::to_string).collect::<Vec<_>>());
         let (out, changed) = fold_bc_to_de_hl_arith(&lines);
         assert!(changed);
-        let text = out.iter().map(|l| &**l).collect::<Vec<_>>().join("\n");
+        let text = out
+            .iter()
+            .map(LirLine::render_zilog)
+            .collect::<Vec<_>>()
+            .join("\n");
         let (f1, f2) = text.split_once("f_live_de:").expect("both functions");
         assert!(
             f1.contains("sbc hl, bc") && !f1.contains("ld d, b") && !f1.contains("ld e, c"),

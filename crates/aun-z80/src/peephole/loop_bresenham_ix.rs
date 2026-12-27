@@ -10,8 +10,8 @@ use super::index_copy::{collect_fn_spans, is_dead_at};
 use super::loop_hl::is_regpair_dead_from;
 use super::{RuleKind, rule_view};
 use crate::lir::{
-    AluOp8, Cond, FlagSet, IndexReg, LirInst, LirItem, LirLine, LirRegion, Op8, Reg8, Reg16,
-    RegSet, ShiftOp, SymExpr,
+    AluOp8, Cond, FlagSet, IndexReg, LirInst, LirLine, LirRegion, Op8, Reg8, Reg16, RegSet,
+    ShiftOp, SymExpr,
 };
 
 fn is_non_volatile_barrier(line: &LirLine) -> bool {
@@ -23,37 +23,11 @@ fn is_non_volatile_barrier(line: &LirLine) -> bool {
 }
 
 fn is_private_aun_ram(addr: &SymExpr, uchiguri_base: u16, priv_ranges: &[(u16, u16)]) -> bool {
-    let abs = match addr {
-        SymExpr::Sym(s) if s == "__aun_ram" => Some(uchiguri_base),
-        SymExpr::SymOffset(s, off) if s == "__aun_ram" && *off >= 0 => {
-            Some(uchiguri_base.wrapping_add(*off as u16))
-        }
-        _ => None,
-    };
-    abs.is_some_and(|a| priv_ranges.iter().any(|&(lo, hi)| a >= lo && a < hi))
+    super::is_private_ram_span(addr, 1, Some(uchiguri_base), priv_ranges, None)
 }
 
 fn sym_overlaps_word(line: &LirLine, sym: &SymExpr) -> bool {
-    let LirItem::Inst(inst) = &line.item else {
-        return false;
-    };
-    let exact = sym.format_zilog();
-    if line.contains(&exact) {
-        return true;
-    }
-    if let SymExpr::SymOffset(s, off) = sym {
-        let plus1 = SymExpr::SymOffset(s.clone(), off + 1).format_zilog();
-        if line.contains(&plus1) {
-            return true;
-        }
-        if *off > 0 && matches!(inst, LirInst::Ld16Mem { .. } | LirInst::St16Mem { .. }) {
-            let minus1 = SymExpr::SymOffset(s.clone(), off - 1).format_zilog();
-            if line.contains(&minus1) {
-                return true;
-            }
-        }
-    }
-    false
+    super::line_overlaps_ram_span(line, sym, 2, None)
 }
 
 fn sym_offset_delta(base: &SymExpr, other: &SymExpr) -> Option<i8> {
@@ -104,15 +78,11 @@ fn has_external_entry(
 }
 
 fn volatile_begin_line() -> LirLine {
-    let mut line = LirLine::from_cached_spelling("; @aun:volatile_begin".to_string(), false);
-    line.annotations.region = Some(LirRegion::VolatileBegin);
-    line
+    LirLine::region(LirRegion::VolatileBegin)
 }
 
 fn volatile_end_line() -> LirLine {
-    let mut line = LirLine::from_cached_spelling("; @aun:volatile_end".to_string(), false);
-    line.annotations.region = Some(LirRegion::VolatileEnd);
-    line
+    LirLine::region(LirRegion::VolatileEnd)
 }
 
 enum DashSource {
@@ -919,11 +889,11 @@ pub(super) fn optimize_xmajor_bresenham_de_sy_ix(
             let Some(delta_dx) = sym_offset_delta(&m_dy, &m_dx) else {
                 continue;
             };
-            if let Some(ref m_mask) = mask_mem {
-                let mask_str = m_mask.format_zilog();
-                if ((be + 1)..end).any(|k| lines[k].contains(&mask_str)) {
-                    continue;
-                }
+            if let Some(ref m_mask) = mask_mem
+                && ((be + 1)..end)
+                    .any(|k| super::line_overlaps_ram_span(&lines[k], m_mask, 1, None))
+            {
+                continue;
             }
 
             let exit_regs = RegSet::r8(Reg8::A)
@@ -1736,11 +1706,11 @@ pub(super) fn optimize_ymajor_bresenham_de_sy_ix(
                 }
                 _ => None,
             };
-            let mask_str = m_mask.format_zilog();
             let m_off_read_after = m_off
                 .as_ref()
                 .is_some_and(|off| ((be + 1)..end).any(|k| sym_overlaps_word(&lines[k], off)));
-            let m_mask_read_after = ((be + 1)..end).any(|k| lines[k].contains(&mask_str));
+            let m_mask_read_after =
+                ((be + 1)..end).any(|k| super::line_overlaps_ram_span(&lines[k], &m_mask, 1, None));
             if m_off_read_after || m_mask_read_after {
                 continue;
             }

@@ -243,8 +243,9 @@ pub(super) fn optimize_bcd_direct_branch(lines: &LineBuffer) -> (LineBuffer, boo
             {
                 return false;
             }
-            slot.as_ref()
-                .is_some_and(|l| l.contains(&diff_lbl_s) || l.contains(&done_lbl_s))
+            slot.as_ref().is_some_and(|l| {
+                l.item.references_sym(&diff_lbl_s) || l.item.references_sym(&done_lbl_s)
+            })
         });
         if other_refs {
             i += 1;
@@ -568,7 +569,9 @@ pub(super) fn optimize_z80_size_peepholes(lines: &LineBuffer) -> (LineBuffer, bo
         {
             let lbl_s = lbl_def.clone();
             let other_lbl_refs = out.iter().enumerate().any(|(idx, slot)| {
-                idx != i + 1 && idx != i + 3 && slot.as_ref().is_some_and(|l| l.contains(&lbl_s))
+                idx != i + 1
+                    && idx != i + 3
+                    && slot.as_ref().is_some_and(|l| l.item.references_sym(&lbl_s))
             });
             if !other_lbl_refs && is_reg8_dead_lir(&out, i + 5, r1, true) {
                 out[i] = Some(LirLine::from(LirInst::Ld8 {

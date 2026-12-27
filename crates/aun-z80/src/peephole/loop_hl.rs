@@ -1968,18 +1968,8 @@ fn drop_noop_entry_de_spill(fn_lines: &mut Vec<LirLine>) {
             continue;
         }
         // Ensure `target_addr` (and its adjacent byte offsets) are not touched anywhere else.
-        let mut watch_syms = vec![target_addr.format_zilog()];
-        if let SymExpr::SymOffset(s, off) = &target_addr {
-            watch_syms.push(SymExpr::SymOffset(s.clone(), off + 1).format_zilog());
-            if *off > 0 {
-                watch_syms.push(SymExpr::SymOffset(s.clone(), off - 1).format_zilog());
-            }
-        }
         let other_touch = fn_lines.iter().enumerate().any(|(k, l)| {
-            k != i
-                && k != r_idx
-                && matches!(l.item, LirItem::Inst(_))
-                && watch_syms.iter().any(|s| l.contains(s))
+            k != i && k != r_idx && super::line_overlaps_ram_span(l, &target_addr, 2, None)
         });
         if !other_touch {
             fn_lines.remove(r_idx);

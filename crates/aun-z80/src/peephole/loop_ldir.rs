@@ -709,10 +709,7 @@ fn skip_redundant_unbias_before_rebias_label(fn_lines: Vec<LirLine>) -> Vec<LirL
             for line in &fn_lines[i3..=i5] {
                 out.push(line.clone());
             }
-            out.push(LirLine::from_cached_spelling(
-                format!("{biased_lbl}:"),
-                false,
-            ));
+            out.push(LirLine::label(biased_lbl));
             i = i5 + 1;
             continue;
         }

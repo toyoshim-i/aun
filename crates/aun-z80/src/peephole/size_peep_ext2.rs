@@ -913,7 +913,9 @@ fn fold_loop_counter_spill(
                 }
                 break;
             }
-            if inst_touches_reg8(&lines[cur], r) || lines[cur].contains(&slot_key) {
+            if inst_touches_reg8(&lines[cur], r)
+                || super::line_overlaps_ram_span(&lines[cur], &slot, 1, None)
+            {
                 break;
             }
             k = cur + 1;
@@ -1572,7 +1574,6 @@ fn fold_hoist_ptr_inc_across_gap(lines: &mut Vec<LirLine>) -> bool {
             )
         {
             let mem = mem.clone();
-            let mem_str = mem.format_zilog();
             let mut k = i1 + 1;
             let mut steps = 0usize;
             let mut found = None;
@@ -1601,7 +1602,7 @@ fn fold_hoist_ptr_inc_across_gap(lines: &mut Vec<LirLine>) -> bool {
                 }
                 if inst_writes_hl(&lines[cur])
                     || inst_reads_hl(&lines[cur])
-                    || lines[cur].contains(&mem_str)
+                    || super::line_overlaps_ram_span(&lines[cur], &mem, 2, None)
                 {
                     break;
                 }

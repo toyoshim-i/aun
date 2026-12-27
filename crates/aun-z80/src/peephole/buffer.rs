@@ -20,6 +20,14 @@ impl LineBuffer {
     pub fn into_vec(self) -> Vec<LirLine> {
         self.0
     }
+    #[cfg(test)]
+    pub fn join(&self, sep: &str) -> String {
+        self.0
+            .iter()
+            .map(|l| l.render_zilog())
+            .collect::<Vec<_>>()
+            .join(sep)
+    }
 }
 impl std::ops::Deref for LineBuffer {
     type Target = [LirLine];

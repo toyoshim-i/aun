@@ -1461,7 +1461,7 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
                             dst: Reg8::B,
                             src: Op8::Imm(count as u8),
                         }),
-                        LirLine::from_cached_spelling(format!("{lbl}:"), false),
+                        LirLine::label(lbl.clone()),
                         LirLine::from(LirInst::StHlInd8 {
                             src: Op8::Reg(Reg8::A),
                         }),
@@ -2038,8 +2038,8 @@ fn outline_countdown_to_zero_helpers(
         }
         if !has_dec16 {
             appended_helpers.extend([
-                LirLine::from_cached_spelling(String::new(), false),
-                LirLine::from_cached_spelling("__aun_dec16_z:".to_string(), false),
+                LirLine::blank(),
+                LirLine::label("__aun_dec16_z"),
                 LirLine::from(LirInst::Ld8 {
                     dst: Reg8::E,
                     src: Op8::HlInd,
@@ -2078,7 +2078,7 @@ fn outline_countdown_to_zero_helpers(
                     src: Op8::Reg(Reg8::E),
                 }),
                 LirLine::from(LirInst::Ret(None)),
-                LirLine::from_cached_spelling("__aun_dec16_nz:".to_string(), false),
+                LirLine::label("__aun_dec16_nz"),
                 LirLine::from(LirInst::Inc8(Op8::Reg(Reg8::A))),
                 LirLine::from(LirInst::Ret(None)),
             ]);
@@ -2107,8 +2107,8 @@ fn outline_countdown_to_zero_helpers(
         }
         if !has_dec8 {
             appended_helpers.extend([
-                LirLine::from_cached_spelling(String::new(), false),
-                LirLine::from_cached_spelling("__aun_dec8_z:".to_string(), false),
+                LirLine::blank(),
+                LirLine::label("__aun_dec8_z"),
                 LirLine::from(LirInst::Ld8 {
                     dst: Reg8::A,
                     src: Op8::HlInd,
@@ -2123,7 +2123,7 @@ fn outline_countdown_to_zero_helpers(
                 }),
                 LirLine::from(LirInst::Dec8(Op8::HlInd)),
                 LirLine::from(LirInst::Ret(None)),
-                LirLine::from_cached_spelling("__aun_dec8_nz:".to_string(), false),
+                LirLine::label("__aun_dec8_nz"),
                 LirLine::from(LirInst::Inc8(Op8::Reg(Reg8::A))),
                 LirLine::from(LirInst::Ret(None)),
             ]);
@@ -2219,7 +2219,19 @@ fn promote_late_dead_reg_u8_reads(
                             break;
                         }
                     }
-                    if idx >= pulled && line.contains("__aun_asm_") {
+                    let has_asm_lbl = match &line.item {
+                        LirItem::Label(l) => l.contains("__aun_asm_"),
+                        _ => {
+                            let mut found = false;
+                            line.item.for_each_sym_ref(|tok| {
+                                if tok.contains("__aun_asm_") {
+                                    found = true;
+                                }
+                            });
+                            found
+                        }
+                    };
+                    if idx >= pulled && has_asm_lbl {
                         cfg_ok = false;
                         break;
                     }
@@ -2240,19 +2252,13 @@ fn promote_late_dead_reg_u8_reads(
                         return false;
                     };
                     match &line.item {
-                        LirItem::Inst(LirInst::Ld16Imm { val, .. }) if val == &mem => true,
-                        LirItem::Inst(
-                            LirInst::StMem8 { addr, .. } | LirInst::St16Mem { addr, .. },
-                        ) if idx >= cache_pos && addr == &mem => true,
                         LirItem::Inst(
                             LirInst::LdMem8 { addr, .. } | LirInst::Ld16Mem { addr, .. },
                         ) if addr == &mem => false,
-                        _ => {
-                            let raw = mem.format_zilog();
-                            let paren = format!("({raw})");
-                            let code = line.split(';').next().unwrap_or("");
-                            code.contains(&raw) && !code.contains(&paren)
+                        LirItem::Inst(LirInst::StMem8 { .. } | LirInst::St16Mem { .. }) => {
+                            idx >= cache_pos && super::line_overlaps_ram_span(line, &mem, 1, None)
                         }
+                        _ => super::line_overlaps_ram_span(line, &mem, 1, None),
                     }
                 });
             if mem_modified_or_escaped {

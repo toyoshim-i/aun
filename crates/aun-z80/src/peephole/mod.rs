@@ -227,12 +227,27 @@ fn is_uncond_term_line(line: &LirLine) -> bool {
 fn collect_ram_keys_in_chunk(lines: &[LirLine]) -> HashSet<String> {
     let mut keys = HashSet::new();
     for line in lines {
-        let raw: &str = line;
-        let code = raw.split(';').next().unwrap_or(raw);
-        if let Some(idx) = code.find("(__aun_ram")
-            && let Some(end) = code[idx..].find(')')
-        {
-            keys.insert(code[idx + 1..idx + end].trim().to_string());
+        let LirItem::Inst(inst) = &line.item else {
+            continue;
+        };
+        match inst {
+            LirInst::LdMem8 { addr, .. }
+            | LirInst::StMem8 { addr, .. }
+            | LirInst::Ld16Mem { addr, .. }
+            | LirInst::St16Mem { addr, .. } => {
+                if addr.symbol() == Some("__aun_ram") {
+                    keys.insert(addr.format_zilog());
+                }
+            }
+            LirInst::Raw(raw) => {
+                let code = raw.split(';').next().unwrap_or(raw);
+                if let Some(idx) = code.find("(__aun_ram")
+                    && let Some(end) = code[idx..].find(')')
+                {
+                    keys.insert(code[idx + 1..idx + end].trim().to_string());
+                }
+            }
+            _ => {}
         }
     }
     keys
@@ -536,13 +551,11 @@ fn bypass_single_jp_thunks(
         if is_plain_call_or_jp {
             continue;
         }
-        let text: &str = line;
-        let code = text.split(';').next().unwrap_or(text);
-        for tok in code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+        line.item.for_each_sym_ref(|tok| {
             if raw_thunks.contains_key(tok) {
                 non_call_jp_refs.insert(tok.to_string());
             }
-        }
+        });
     }
     raw_thunks.retain(|name, _| !non_call_jp_refs.contains(name));
     if raw_thunks.is_empty() {
@@ -619,13 +632,11 @@ fn bypass_single_jp_thunks(
         if thunk_line[idx] {
             continue;
         }
-        let text: &str = line;
-        let code = text.split(';').next().unwrap_or(text);
-        for tok in code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+        line.item.for_each_sym_ref(|tok| {
             if resolved.contains_key(tok) {
                 referenced.insert(tok.to_string());
             }
-        }
+        });
     }
 
     let mut drop_line = vec![false; lines.len()];
@@ -992,20 +1003,17 @@ pub(super) fn is_private_ram_span(
         || sb_range.is_some_and(|(lo, hi)| start >= lo && end <= hi)
 }
 
-/// Typed RAM overlap check between `line` and `[sym, sym + width)`.
+/// Typed RAM overlap check between `inst` and `[sym, sym + width)`.
 ///
 /// Treats `Ld16Imm` / `Ld8SymHi` loads of a RAM base as overlapping the full signed 8-bit indexed
 /// displacement window `[base - 128, base + 128)` so `(ix/iy + d)` accesses are never missed.
-pub(super) fn line_overlaps_ram_span(
-    line: &LirLine,
+pub(super) fn inst_overlaps_ram_span(
+    inst: &LirInst,
     sym: &crate::lir::SymExpr,
     width: i32,
     uchiguri_base: Option<u16>,
 ) -> bool {
     use crate::lir::SymExpr;
-    let LirItem::Inst(inst) = &line.item else {
-        return false;
-    };
     fn sym_base_off(e: &crate::lir::SymExpr) -> Option<(&str, i32)> {
         match e {
             crate::lir::SymExpr::Sym(s) => Some((s.as_str(), 0)),
@@ -1036,6 +1044,19 @@ pub(super) fn line_overlaps_ram_span(
         LirInst::Raw(_) => true,
         _ => false,
     }
+}
+
+/// Typed RAM overlap check between `line` and `[sym, sym + width)`.
+pub(super) fn line_overlaps_ram_span(
+    line: &LirLine,
+    sym: &crate::lir::SymExpr,
+    width: i32,
+    uchiguri_base: Option<u16>,
+) -> bool {
+    let LirItem::Inst(inst) = &line.item else {
+        return false;
+    };
+    inst_overlaps_ram_span(inst, sym, width, uchiguri_base)
 }
 
 pub(super) fn uchiguri_immediate(op: &Operand) -> Option<u16> {
