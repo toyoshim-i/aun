@@ -334,12 +334,14 @@ impl Checker {
             .program
             .target
             .as_ref()
-            .and_then(|t| t.resolved_arch().ok());
-        let is_wide = matches!(
-            arch,
-            Some(TargetArch::M68k | TargetArch::I8086 | TargetArch::Arm)
-        );
-        let addr_ty = IrType::Int(if is_wide { IntType::U32 } else { IntType::U16 });
+            .and_then(|t| t.resolved_arch().ok())
+            .unwrap_or(TargetArch::Z80);
+        let max_addr = super::max_target_addr(arch);
+        let addr_ty = IrType::Int(if max_addr > 0xFFFF {
+            IntType::U32
+        } else {
+            IntType::U16
+        });
         let Some(v) = self.eval_const_expr(expr, &addr_ty) else {
             self.error(
                 format!("expected compile-time constant integer address after `@` for {what}"),
@@ -347,35 +349,16 @@ impl Checker {
             );
             return None;
         };
-        if matches!(arch, Some(TargetArch::M68k | TargetArch::Arm)) {
-            if let Ok(addr) = u32::try_from(v) {
-                Some(addr)
-            } else {
-                self.error(
-                    format!("fixed {what} address `{v}` out of 32-bit range (0..=0xFFFFFFFF)"),
-                    expr.span,
-                );
-                None
-            }
-        } else if matches!(arch, Some(TargetArch::I8086)) {
-            if let Ok(addr) = u32::try_from(v)
-                && addr <= 0x000F_FFFF
-            {
-                Some(addr)
-            } else {
-                self.error(
-                    format!(
-                        "fixed {what} address `{v}` out of 20-bit 8086 physical range (0..=0xFFFFF)"
-                    ),
-                    expr.span,
-                );
-                None
-            }
-        } else if let Ok(addr) = u16::try_from(v) {
-            Some(addr as u32)
+        if let Ok(addr) = u32::try_from(v)
+            && addr <= max_addr
+        {
+            Some(addr)
         } else {
             self.error(
-                format!("fixed {what} address `{v}` out of 16-bit range (0..=0xFFFF)"),
+                format!(
+                    "fixed {what} address `{v}` out of range for `{}` (0..=0x{max_addr:X})",
+                    arch.canonical_name()
+                ),
                 expr.span,
             );
             None

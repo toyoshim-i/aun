@@ -5,6 +5,22 @@ mod types;
 use super::*;
 use std::collections::HashSet;
 
+/// Returns the maximum valid physical address for `arch` across `space`, `stack`, and `@`
+/// fixed-address declarations. Exhaustive so newly added architectures cannot silently fall back
+/// to 16-bit truncation.
+pub(super) const fn max_target_addr(arch: TargetArch) -> u32 {
+    match arch {
+        TargetArch::M68k
+        | TargetArch::Arm
+        | TargetArch::Aarch64
+        | TargetArch::Pi32v2
+        | TargetArch::Wasm32 => u32::MAX,
+        TargetArch::Wdc65816 => 0x00FF_FFFF,
+        TargetArch::I8086 => 0x000F_FFFF,
+        TargetArch::Z80 | TargetArch::Mcs51 | TargetArch::Mos6502 | TargetArch::Spc700 => 0xFFFF,
+    }
+}
+
 impl Checker {
     pub(super) fn collect_items(&mut self, file: &File) {
         // Pass 0: collect target hardware definition if present and reject duplicate top-level items (#789).
@@ -121,24 +137,8 @@ impl Checker {
                         TargetArch::Z80
                     }
                 };
-                let allow_wide_addr = matches!(
-                    resolved_arch,
-                    TargetArch::M68k
-                        | TargetArch::Arm
-                        | TargetArch::Pi32v2
-                        | TargetArch::Wasm32
-                        | TargetArch::I8086
-                        | TargetArch::Wdc65816
-                );
-                let max_space_addr: u32 = match resolved_arch {
-                    TargetArch::M68k
-                    | TargetArch::Arm
-                    | TargetArch::Pi32v2
-                    | TargetArch::Wasm32 => u32::MAX,
-                    TargetArch::Wdc65816 => 0x00FF_FFFF,
-                    TargetArch::I8086 => 0x000F_FFFF,
-                    _ => 0xFFFF,
-                };
+                let max_space_addr = max_target_addr(resolved_arch);
+                let allow_wide_addr = max_space_addr > 0xFFFF;
                 for (n, _, s, e, sp) in &t.spaces {
                     if *s > max_space_addr || *e > max_space_addr {
                         self.error(

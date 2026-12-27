@@ -1038,7 +1038,7 @@ impl<'a> FnLowerer<'a> {
                             "WebAssembly (`wasm32`) does not support register-bound `asm!` operands"
                                 .to_string(),
                         ),
-                        _ => {
+                        aun_ir::TargetArch::Z80 => {
                             let rw = match r {
                                 "a" | "b" | "c" | "d" | "e" | "h" | "l" => Some(1),
                                 "bc" | "de" | "hl" | "ix" | "iy" => Some(2),
@@ -1053,6 +1053,31 @@ impl<'a> FnLowerer<'a> {
                                 Some(_) => Ok(()),
                             }
                         }
+                        aun_ir::TargetArch::Mcs51 => {
+                            let rw = match r {
+                                "a" | "acc" | "b" | "r0" | "r1" | "r2" | "r3" | "r4" | "r5"
+                                | "r6" | "r7" => Some(1),
+                                "dptr" => Some(2),
+                                _ => None,
+                            };
+                            match rw {
+                                None => Err(format!(
+                                    "unsupported MCS-51 `asm!` register `{r}` (use `a`/`acc`, `b`, `r0`..`r7`, or `dptr`)"
+                                )),
+                                Some(w) if w != tsz => Err(format!(
+                                    "`asm!` MCS-51 register `{r}` is {w} byte(s), but operand has size {tsz} byte(s)"
+                                )),
+                                Some(_) => Ok(()),
+                            }
+                        }
+                        aun_ir::TargetArch::Mos6502
+                        | aun_ir::TargetArch::Wdc65816
+                        | aun_ir::TargetArch::Spc700
+                        | aun_ir::TargetArch::M68k
+                        | aun_ir::TargetArch::I8086 => Err(format!(
+                            "register-bound `asm!` operands are not yet supported on `{}`",
+                            target_arch.canonical_name()
+                        )),
                     }
                 };
                 let mut seen_in_regs = std::collections::HashSet::new();

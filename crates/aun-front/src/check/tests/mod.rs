@@ -2059,3 +2059,73 @@ pub fn main() {}
         "expected slot range diagnostic, got: {errs_bs:?}"
     );
 }
+
+#[test]
+fn target_address_widths_and_inline_asm_regs_cover_all_arches() {
+    // AArch64, pi32v2, wasm32 accept 32-bit space and fixed `@` addresses.
+    for (arch, addr) in [
+        ("aarch64", "0x4000_1000"),
+        ("pi32v2", "0x0100_2000"),
+        ("wasm32", "0x0010_0000"),
+    ] {
+        let src = format!(
+            "target t : {arch} {{ space Ram @ 0x0001_0000..0x4FFF_FFFF; }}\n\
+             volatile static mut REG: u32 @ {addr};\n\
+             pub fn main() -> u32 {{ REG }}\n"
+        );
+        let f = Parser::parse_str(0, &src).expect("parse");
+        let prog = Checker::check_and_lower(&f)
+            .unwrap_or_else(|e| panic!("expected 32-bit addr ok on {arch}: {e:?}"));
+        assert_eq!(
+            prog.globals[0].fixed_addr,
+            Some(u32::from_str_radix(&addr[2..].replace('_', ""), 16).unwrap())
+        );
+    }
+
+    // WDC 65816 accepts 24-bit fixed addresses and rejects >24-bit.
+    let ok_65816 = "target sfc : wdc65816 { space Work @ 0x7E0000..0x7FFFFF; }\n\
+                    volatile static mut W: u8 @ 0x7E1234;\n\
+                    pub fn main() -> u8 { W }\n";
+    let f = Parser::parse_str(0, ok_65816).unwrap();
+    let prog = Checker::check_and_lower(&f).expect("24-bit 65816 fixed addr");
+    assert_eq!(prog.globals[0].fixed_addr, Some(0x7E_1234));
+
+    let bad_65816 = "target sfc : wdc65816 { }\n\
+                     volatile static mut W: u8 @ 0x0100_0000;\n\
+                     pub fn main() -> u8 { W }\n";
+    let f = Parser::parse_str(0, bad_65816).unwrap();
+    let errs = Checker::check_and_lower(&f).unwrap_err();
+    assert!(
+        errs.iter().any(|d| d.message.contains("0xFFFFFF")),
+        "expected 24-bit range error for wdc65816, got: {errs:?}"
+    );
+
+    // MCS-51 accepts its native inline asm registers (`dptr`, `r0`, `a`) and rejects Z80 `hl`.
+    let ok_mcs51 = "target ch : mcs51 { }\n\
+                    pub fn main(p: u16) { unsafe { asm!(\"nop\", in(\"dptr\") p); } }\n";
+    let f = Parser::parse_str(0, ok_mcs51).unwrap();
+    Checker::check_and_lower(&f).expect("mcs51 dptr inline asm should succeed");
+
+    let bad_mcs51 = "target ch : mcs51 { }\n\
+                     pub fn main(p: u16) { unsafe { asm!(\"nop\", in(\"hl\") p); } }\n";
+    let f = Parser::parse_str(0, bad_mcs51).unwrap();
+    let errs = Checker::check_and_lower(&f).unwrap_err();
+    assert!(
+        errs.iter().any(|d| d.message.contains("MCS-51")),
+        "expected MCS-51 register error, got: {errs:?}"
+    );
+
+    // Targets without register-bound inline asm (e.g. m68k, mos6502) must not fall back to Z80 regs.
+    for arch in ["m68k", "mos6502", "wdc65816", "spc700", "i8086"] {
+        let src = format!(
+            "target t : {arch} {{ }}\n\
+             pub fn main(p: u16) {{ unsafe {{ asm!(\"nop\", in(\"hl\") p); }} }}\n"
+        );
+        let f = Parser::parse_str(0, &src).unwrap();
+        let errs = Checker::check_and_lower(&f).unwrap_err();
+        assert!(
+            errs.iter().any(|d| d.message.contains("not yet supported")),
+            "expected explicit unsupported asm! reg error on {arch}, got: {errs:?}"
+        );
+    }
+}
