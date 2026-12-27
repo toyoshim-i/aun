@@ -512,32 +512,6 @@ impl Codegen<'_> {
 pub(crate) const INLINE_ASM_BEGIN_PREFIX: &str = "// __AUN_INLINE_ASM_BEGIN__";
 pub(crate) const INLINE_ASM_END_PREFIX: &str = "// __AUN_INLINE_ASM_END__";
 
-/// Updates an `in_asm` state flag when visiting `line` and returns `true` if `line` is
-/// inside (or delimits) an inline `asm!` block (#633).
-pub(crate) fn step_inline_asm_state(line: &str, in_asm: &mut bool) -> bool {
-    let t = line.trim();
-    if t.starts_with(INLINE_ASM_BEGIN_PREFIX) {
-        *in_asm = true;
-        return true;
-    }
-    if t.starts_with(INLINE_ASM_END_PREFIX) {
-        *in_asm = false;
-        return true;
-    }
-    *in_asm
-}
-
-/// Computes a per-line boolean mask where `true` marks lines inside or delimiting an inline
-/// `asm!` block (#633).
-pub(crate) fn inline_asm_line_mask(lines: &[String]) -> Vec<bool> {
-    let mut mask = vec![false; lines.len()];
-    let mut in_asm = false;
-    for (i, line) in lines.iter().enumerate() {
-        mask[i] = step_inline_asm_state(line, &mut in_asm);
-    }
-    mask
-}
-
 /// Snapshots the verbatim contents of every inline `asm!` block delimited by
 /// `INLINE_ASM_BEGIN_PREFIX` / `INLINE_ASM_END_PREFIX`, tagging each block with a unique ID
 /// so passes can inspect `asm!` read-only (for liveness/extension tracking) without modifying

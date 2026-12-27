@@ -5,9 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::lir::{
-    ArmAddr, ArmInst, ArmReg, DpOp, DpRhs, MovSrc, ShiftSpec, parse_stream, render_stream,
-};
+use crate::lir::{ArmAddr, ArmInst, ArmReg, DpOp, DpRhs, MovSrc, ShiftSpec};
 use crate::lir_cfg::{
     ArmFnCfg, addr_base_reg, as_mov_rr, as_sat_foldable_shift, as_zero_offset_mem, branch_target,
     is_bb_barrier, next_insn_in_bb, nonflags_single_dst_reg, prev_insn_in_bb,
@@ -482,20 +480,6 @@ pub(crate) fn run_cfg_cleanup_lir(insts: &mut Vec<ArmInst>) {
     super::const_cse::hoist_loop_movw_movt(insts);
     super::tbb::lower_match_chains_to_tbb(insts);
     hoist_phi_join_mov(insts);
-}
-
-/// Transitional line-slice bridge used by `peephole_cfg::run_cfg_post_opts` until Phase 4.3.2d
-/// runs the entire ARM peephole pipeline on a single typed `Vec<ArmInst>` stream.
-pub(crate) fn run_cfg_cleanup_lines(lines: Vec<String>) -> Vec<String> {
-    let text = lines.join("\n");
-    let mut insts = parse_stream(&text);
-    run_cfg_cleanup_lir(&mut insts);
-    let rendered = render_stream(&insts, false);
-    rendered
-        .lines()
-        .filter(|l| !l.is_empty())
-        .map(str::to_string)
-        .collect()
 }
 
 pub(crate) fn retain_not_deleted(insts: &mut Vec<ArmInst>, delete: &[bool]) {

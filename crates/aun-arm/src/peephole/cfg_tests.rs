@@ -1,4 +1,4 @@
-use super::*;
+use super::cfg_liveness::run_cfg_post_opts;
 
 #[test]
 fn issue502_remats_spill_interleaved_with_another_spill_pair() {
@@ -1013,16 +1013,16 @@ itttt_live:
     mov r0, r4
     bx lr
 ";
-    let lines: Vec<String> = asm.lines().map(str::to_string).collect();
-    let (_live_in, live_out) = crate::peephole_cfg::compute_fn_liveness(&lines, 0, lines.len());
+    let insts = crate::lir::parse_stream(asm);
+    let cfg = crate::lir_cfg::ArmFnCfg::build(&insts);
     // Line 2 (`mov r4, #7`) defines r4; line 8 (`moveq r4, #1`, 4th IT slot) must NOT kill r4,
     // so r4 must still be live right after line 2.
     assert_ne!(
-        live_out[2] & crate::peephole_cfg::reg_mask("r4"),
+        cfg.live_after[2] & crate::lir::ArmReg(4).mask(),
         0,
         "4th slot of `itttt eq` is predicated and must keep r4 live across the IT block"
     );
-    let out = crate::peephole_cfg::run_cfg_post_opts(asm);
+    let out = run_cfg_post_opts(asm);
     assert!(
         out.contains("mov r4, #7"),
         "4th slot of `itttt eq` is predicated and must not cause DCE of `mov r4, #7`:\n{out}"

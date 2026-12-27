@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use crate::lir::{
     ArmAddr, ArmCond, ArmInst, ArmMemOp, ArmReg, DpOp, DpRhs, ExtOp, MovSrc, ShiftAmt, ShiftOp,
-    ShiftSpec, parse_stream, render_stream,
+    ShiftSpec,
 };
 use crate::lir_cfg::{
     as_cmp_imm, as_mov_rr, as_movw_movt_imm, as_r9_mem, as_zero_offset_mem, branch_target,
@@ -918,31 +918,4 @@ pub(crate) fn fold_post_inc_and_subs_bne_lir(insts: &mut Vec<ArmInst>) {
         i += 1;
     }
     *insts = out;
-}
-
-/// Transitional wrappers used by `peephole/mod.rs` until Phase 4.3.2g unifies all passes onto
-/// one single `Vec<ArmInst>` stream per function.
-pub(crate) fn run_pass1_and_pass2(asm: &str) -> String {
-    let mut insts = parse_stream(asm);
-    pass1_local_store_reload_and_mov_lir(&mut insts);
-    pass2_const_cse_ext_and_shift_fusion_lir(&mut insts);
-    render_stream(&insts, true)
-}
-
-pub(crate) fn fold_in_place_phi_add_sub(asm: &str) -> String {
-    let mut insts = parse_stream(asm);
-    fold_in_place_phi_add_sub_lir(&mut insts);
-    render_stream(&insts, true)
-}
-
-pub(crate) fn rotate_countdown_loops_arm(asm: &str) -> String {
-    let mut insts = parse_stream(asm);
-    rotate_countdown_loops_arm_lir(&mut insts);
-    render_stream(&insts, true)
-}
-
-pub(crate) fn fold_post_inc_and_subs_bne(asm: &str) -> String {
-    let mut insts = parse_stream(asm);
-    fold_post_inc_and_subs_bne_lir(&mut insts);
-    render_stream(&insts, true)
 }

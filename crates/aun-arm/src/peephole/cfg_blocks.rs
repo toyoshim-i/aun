@@ -5,9 +5,7 @@ use std::collections::HashMap;
 
 use aun_ir::lir_opt::LabelIndex;
 
-use crate::lir::{
-    ArmCond, ArmInst, ArmReg, DpOp, DpRhs, Mov16Imm, MovSrc, parse_stream, render_stream,
-};
+use crate::lir::{ArmCond, ArmInst, ArmReg, DpOp, DpRhs, Mov16Imm, MovSrc};
 use crate::lir_cfg::{
     as_cmp_imm, as_mov_rr, branch_target, collect_label_refs, compute_in_asm_mask, is_non_code,
     is_uncond_term,
@@ -535,25 +533,4 @@ pub(crate) fn thread_trampolines_and_invert_fallthrough_lir(insts: &mut Vec<ArmI
             break;
         }
     }
-}
-
-/// Text bridge until Phase 4.3.2g unifies `peephole_arm` onto a single typed LIR pipeline.
-pub(crate) fn merge_single_pred_blocks(asm: &str) -> String {
-    let mut insts = parse_stream(asm);
-    merge_single_pred_blocks_lir(&mut insts);
-    render_stream(&insts, asm.ends_with('\n'))
-}
-
-/// Text bridge until Phase 4.3.2g unifies `peephole_arm` onto a single typed LIR pipeline.
-pub(crate) fn rotate_countup_loops_arm(asm: &str) -> String {
-    let mut insts = parse_stream(asm);
-    rotate_countup_loops_arm_lir(&mut insts);
-    render_stream(&insts, asm.ends_with('\n'))
-}
-
-/// Text bridge until Phase 4.3.2g unifies `peephole_arm` onto a single typed LIR pipeline.
-pub(crate) fn thread_trampolines_and_invert_fallthrough(asm: &str) -> String {
-    let mut insts = parse_stream(asm);
-    thread_trampolines_and_invert_fallthrough_lir(&mut insts);
-    render_stream(&insts, asm.ends_with('\n'))
 }

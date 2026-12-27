@@ -9,7 +9,6 @@ use aun_ir::lir_opt::LabelIndex;
 
 use crate::lir::{
     ArmCond, ArmInst, ArmReg, DpOp, DpRhs, ExtOp, Mov16Imm, MovSrc, ShiftAmt, ShiftOp, ShiftSpec,
-    parse_stream, render_stream, split_fn_units,
 };
 use crate::lir_cfg::{
     ArmFnCfg, are_flags_dead_after_in_bb, as_cmp_imm, as_mov_rr, branch_target, is_bb_barrier,
@@ -26,16 +25,17 @@ pub(crate) fn optimize_arm_loops_lir(insts: &mut Vec<ArmInst>) {
     eliminate_redundant_mov_imm_lir(insts);
 }
 
-/// Text wrapper for `peephole/mod.rs` and unit tests.
+/// Text wrapper for unit tests.
+#[cfg(test)]
 pub(crate) fn optimize_arm_loops(asm: &str) -> String {
-    let units = split_fn_units(parse_stream(asm));
+    let units = crate::lir::split_fn_units(crate::lir::parse_stream(asm));
     let mut out = Vec::new();
     for unit in units {
         let mut body = unit.items;
         optimize_arm_loops_lir(&mut body);
         out.extend(body);
     }
-    render_stream(&out, asm.ends_with('\n'))
+    crate::lir::render_stream(&out, asm.ends_with('\n'))
 }
 
 /// Folds `mov ra, rb; [0..=3 independent insts]; adc|sbc dst, srcs(ra)` -> `adc|sbc dst, srcs(rb)`

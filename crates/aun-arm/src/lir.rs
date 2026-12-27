@@ -1477,6 +1477,7 @@ pub(crate) fn render_stream(insts: &[ArmInst], trailing_newline: bool) -> String
 
 /// Partition an [`ArmInst`] stream into per-function [`aun_ir::lir_opt::FnUnit`] chunks
 /// split at [`ArmInst::FnHeader`] boundaries.
+#[cfg(test)]
 pub(crate) fn split_fn_units(insts: Vec<ArmInst>) -> Vec<aun_ir::lir_opt::FnUnit<ArmInst>> {
     let mut units = Vec::new();
     let mut cur = Vec::new();

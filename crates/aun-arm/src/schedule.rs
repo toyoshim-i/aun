@@ -14,7 +14,7 @@
 //! stack/special ops, inline `asm!`, and unknown instructions. A region is reordered *only*
 //! when the scheduled order strictly reduces simulated RP2350 execution cycles.
 
-use crate::lir::{self, ArmAddr, ArmInst, ArmReg, BfOp};
+use crate::lir::{ArmAddr, ArmInst, ArmReg, BfOp};
 use std::cmp::Reverse;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -647,26 +647,27 @@ pub(crate) fn schedule_function_lir(fn_insts: Vec<ArmInst>) -> Vec<ArmInst> {
 }
 
 /// Runs the Cortex-M33 RP2350 latency-aware scheduler on a typed [`ArmInst`] stream in parallel.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn schedule_cortex_m33_lir(insts: Vec<ArmInst>) -> Vec<ArmInst> {
-    let units = lir::split_fn_units(insts);
+    let units = crate::lir::split_fn_units(insts);
     aun_ir::lir_opt::run_parallel_fn_peephole("arm::schedule", units, schedule_function_lir)
 }
 
 /// Runs the Cortex-M33 RP2350 latency-aware scheduler on an assembly text listing (#632).
+#[cfg(test)]
 pub(crate) fn schedule_cortex_m33_loops(asm: &str) -> String {
     if asm.is_empty() {
         return String::new();
     }
-    let insts = lir::parse_stream(asm);
+    let insts = crate::lir::parse_stream(asm);
     let scheduled = schedule_cortex_m33_lir(insts);
-    lir::render_stream(&scheduled, asm.ends_with('\n'))
+    crate::lir::render_stream(&scheduled, asm.ends_with('\n'))
 }
 
 /// Counts RP2350 stall cycles in a straight-line instruction sequence (for tests/diagnostics).
 #[cfg(test)]
 pub(crate) fn count_region_stalls(asm_snippet: &str) -> u32 {
-    let parsed: Vec<SchedInsn> = lir::parse_stream(asm_snippet)
+    let parsed: Vec<SchedInsn> = crate::lir::parse_stream(asm_snippet)
         .iter()
         .filter_map(classify_sched_insn)
         .collect();

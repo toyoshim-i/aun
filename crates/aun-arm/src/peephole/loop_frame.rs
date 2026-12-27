@@ -6,9 +6,7 @@
 
 use std::collections::HashMap;
 
-use crate::lir::{
-    ArmAddr, ArmInst, ArmMemOp, ArmReg, DpOp, DpRhs, MovSrc, ShiftOp, parse_stream, render_stream,
-};
+use crate::lir::{ArmAddr, ArmInst, ArmMemOp, ArmReg, DpOp, DpRhs, MovSrc, ShiftOp};
 use crate::lir_cfg::{
     ArmFnCfg, as_r9_mem, branch_target, collect_label_refs, is_bb_barrier, is_non_code,
     next_insn_in_bb, reg_list_mask_from_push, rename_reg,
@@ -702,44 +700,4 @@ pub(crate) fn forward_entry_invariant_reg_frame_spills_lir(insts: &mut Vec<ArmIn
         }
     }
     retain_not_deleted(insts, &delete);
-}
-
-// Transitional line-slice bridges for `peephole_cfg::run_cfg_post_opts` until Phase 4.3.2f
-// runs the entire ARM peephole pipeline on a single typed `Vec<ArmInst>` stream.
-
-pub(crate) fn fold_in_place_sat_temp_lines(lines: Vec<String>) -> Vec<String> {
-    let text = lines.join("\n");
-    let mut insts = parse_stream(&text);
-    fold_in_place_sat_temp_lir(&mut insts);
-    render_stream(&insts, false)
-        .lines()
-        .filter(|l| !l.is_empty())
-        .map(str::to_string)
-        .collect()
-}
-
-pub(crate) fn forward_entry_invariant_reg_frame_spills_lines(lines: Vec<String>) -> Vec<String> {
-    let text = lines.join("\n");
-    let mut insts = parse_stream(&text);
-    forward_entry_invariant_reg_frame_spills_lir(&mut insts);
-    render_stream(&insts, false)
-        .lines()
-        .filter(|l| !l.is_empty())
-        .map(str::to_string)
-        .collect()
-}
-
-pub(crate) fn retarget_multi_r9_reload_reg_lines(lines: Vec<String>) -> (Vec<String>, bool) {
-    let text = lines.join("\n");
-    let mut insts = parse_stream(&text);
-    let changed = retarget_multi_r9_reload_reg_lir(&mut insts);
-    if !changed {
-        return (lines, false);
-    }
-    let out = render_stream(&insts, false)
-        .lines()
-        .filter(|l| !l.is_empty())
-        .map(str::to_string)
-        .collect();
-    (out, true)
 }

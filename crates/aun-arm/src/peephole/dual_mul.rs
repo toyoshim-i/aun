@@ -3,7 +3,7 @@
 
 use crate::lir::{
     ArmAddr, ArmInst, ArmMemOp, ArmReg, DpOp, DpRhs, ExtOp, Mul3Op, Mul4Op, ShiftAmt, ShiftOp,
-    ShiftSpec, parse_stream, reg_list_mask, render_stream,
+    ShiftSpec, reg_list_mask,
 };
 use crate::lir_cfg::compute_in_asm_mask;
 
@@ -326,11 +326,11 @@ pub(crate) fn fuse_lir(insts: &mut Vec<ArmInst>) {
     *insts = out;
 }
 
-/// Text bridge until Phase 4.3.2g unifies `peephole_arm` onto a single typed LIR pipeline.
+#[cfg(test)]
 pub(crate) fn fuse(asm: &str) -> String {
-    let mut insts = parse_stream(asm);
+    let mut insts = crate::lir::parse_stream(asm);
     fuse_lir(&mut insts);
-    render_stream(&insts, true)
+    crate::lir::render_stream(&insts, true)
 }
 
 #[cfg(test)]

@@ -13,7 +13,7 @@
 
 use crate::lir::{
     ArmAddr, ArmCond, ArmInst, ArmReg, BfOp, CmpOp, DpOp, DpRhs, ExtOp, Mov16Imm, MovSrc, Mul3Op,
-    Mul4Op, ShiftAmt, ShiftOp, ShiftSpec, parse_stream, reg_list_mask, render_stream,
+    Mul4Op, ShiftAmt, ShiftOp, ShiftSpec, reg_list_mask,
 };
 use crate::lir_cfg::{
     as_mov_rr, as_sat_foldable_shift, compute_in_asm_mask, is_bb_barrier, is_non_code,
@@ -1473,11 +1473,4 @@ fn elide_ping_pong_and_dead_movs_lir(insts: &mut Vec<ArmInst>) {
             break;
         }
     }
-}
-
-/// Text bridge for `peephole/mod.rs` until Phase 4.3.2g completes the single-parse pipeline.
-pub(crate) fn fuse_cortex_m33_dsp(asm: &str) -> String {
-    let mut insts = parse_stream(asm);
-    fuse_cortex_m33_dsp_lir(&mut insts);
-    render_stream(&insts, asm.ends_with('\n'))
 }

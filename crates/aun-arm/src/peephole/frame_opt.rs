@@ -3,9 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::lir::{
-    ArmAddr, ArmInst, ArmMemOp, ArmReg, MovSrc, parse_stream, render_stream, split_fn_units,
-};
+use crate::lir::{ArmAddr, ArmInst, ArmMemOp, ArmReg, MovSrc};
 use crate::lir_cfg::{as_r9_mem, branch_target, collect_label_refs, is_non_code, is_uncond_term};
 
 use super::dsp::is_reg_dead_after_lir;
@@ -519,24 +517,24 @@ pub(crate) fn eliminate_dead_frame_stores_cfg_lir(insts: &mut Vec<ArmInst>) {
     *insts = out;
 }
 
-/// Text bridge until Phase 4.3.2g unifies `peephole_arm` onto a single typed LIR pipeline.
+#[cfg(test)]
 pub(crate) fn cse_frame_loads(asm: &str) -> String {
-    let units = split_fn_units(parse_stream(asm));
+    let units = crate::lir::split_fn_units(crate::lir::parse_stream(asm));
     let mut out = Vec::new();
     for mut unit in units {
         cse_frame_loads_lir(&mut unit.items);
         out.extend(unit.items);
     }
-    render_stream(&out, true)
+    crate::lir::render_stream(&out, true)
 }
 
-/// Text bridge until Phase 4.3.2g unifies `peephole_arm` onto a single typed LIR pipeline.
+#[cfg(test)]
 pub(crate) fn eliminate_dead_frame_stores_cfg(asm: &str) -> String {
-    let units = split_fn_units(parse_stream(asm));
+    let units = crate::lir::split_fn_units(crate::lir::parse_stream(asm));
     let mut out = Vec::new();
     for mut unit in units {
         eliminate_dead_frame_stores_cfg_lir(&mut unit.items);
         out.extend(unit.items);
     }
-    render_stream(&out, true)
+    crate::lir::render_stream(&out, true)
 }

@@ -101,7 +101,7 @@ __svf_hpf__bb4:
         "issue #769: expected rsb/ssat folded in place into r4 freeing r2:\n{folded}"
     );
 
-    let full = crate::peephole_cfg::run_cfg_post_opts(asm);
+    let full = super::cfg_liveness::run_cfg_post_opts(asm);
     let loop_body = full
         .split("__svf_hpf__bb39:")
         .nth(1)
@@ -158,7 +158,7 @@ __core__render_voice_mix_ramp_87__bb16:
 __core__render_voice_mix_ramp_87__bb17:
     pop {r4, r5, r6, r7, r8, r10, r11, pc}
 ";
-    let full = crate::peephole_cfg::run_cfg_post_opts(asm);
+    let full = super::cfg_liveness::run_cfg_post_opts(asm);
     let loop_body = full
         .split("__core__render_voice_mix_ramp_87__bb16:")
         .nth(1)
@@ -198,7 +198,7 @@ __fds_loop_0__bb1:
     blo __fds_loop_0__bb1
     pop {r4, r5, r6, r7, r8, r10, r11, pc}
 ";
-    let opt = crate::peephole_cfg::run_cfg_post_opts(asm);
+    let opt = super::cfg_liveness::run_cfg_post_opts(asm);
     let cleaned = super::frame_opt::eliminate_dead_frame_stores_cfg(&opt);
     assert!(
         cleaned.contains("ldr r3, [r4, r11, lsl #2]"),

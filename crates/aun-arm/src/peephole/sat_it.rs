@@ -8,10 +8,7 @@ use std::collections::HashMap;
 
 use aun_ir::lir_opt::LabelIndex;
 
-use crate::lir::{
-    ArmAddr, ArmCond, ArmInst, ArmMemOp, ArmReg, CmpOp, DpRhs, Mov16Imm, MovSrc, parse_stream,
-    render_stream,
-};
+use crate::lir::{ArmAddr, ArmCond, ArmInst, ArmMemOp, ArmReg, CmpOp, DpRhs, Mov16Imm, MovSrc};
 use crate::lir_cfg::{as_cmp_imm, as_mov_rr, as_movw_movt_imm, as_r9_mem, branch_target};
 
 fn is_arm_return(inst: &ArmInst) -> bool {
@@ -1204,26 +1201,25 @@ pub(crate) fn if_convert_out_of_line_clamps_lir(insts: &mut Vec<ArmInst>) {
     }
 }
 
-/// Transitional wrappers until Phase 4.3.2g runs the whole pipeline on a single typed stream.
-pub(crate) fn collapse_sat_clamps_stage(asm: &str) -> String {
-    let mut insts = parse_stream(asm);
-    collapse_power_of_2_sat_clamps_lir(&mut insts);
-    collapse_out_of_order_sat_clamps_lir(&mut insts);
-    super::post::collapse_fallthrough_out_of_line_sat_clamps_lir(&mut insts);
-    render_stream(&insts, true)
+/// Runs power-of-2, out-of-order, and fallthrough out-of-line `ssat`/`usat` clamp collapse
+/// directly on a typed [`ArmInst`] stream.
+pub(crate) fn collapse_sat_clamps_lir(insts: &mut Vec<ArmInst>) {
+    collapse_power_of_2_sat_clamps_lir(insts);
+    collapse_out_of_order_sat_clamps_lir(insts);
+    super::post::collapse_fallthrough_out_of_line_sat_clamps_lir(insts);
 }
 
-pub(crate) fn if_convert_clamps_and_sat(asm: &str) -> String {
-    let mut insts = parse_stream(asm);
-    if_convert_it_clamps_lir(&mut insts);
-    if_convert_out_of_line_clamps_lir(&mut insts);
-    super::loop_opt::collapse_it_sat_clamps_lir(&mut insts);
-    render_stream(&insts, true)
+/// Runs IT clamp if-conversion, out-of-line clamp if-conversion, and IT-to-`ssat`/`usat`
+/// collapse directly on a typed [`ArmInst`] stream.
+pub(crate) fn if_convert_clamps_and_sat_lir(insts: &mut Vec<ArmInst>) {
+    if_convert_it_clamps_lir(insts);
+    if_convert_out_of_line_clamps_lir(insts);
+    super::loop_opt::collapse_it_sat_clamps_lir(insts);
 }
 
 #[cfg(test)]
 pub(crate) fn if_convert_out_of_line_clamps(asm: &str) -> String {
-    let mut insts = parse_stream(asm);
+    let mut insts = crate::lir::parse_stream(asm);
     if_convert_out_of_line_clamps_lir(&mut insts);
-    render_stream(&insts, asm.ends_with('\n'))
+    crate::lir::render_stream(&insts, asm.ends_with('\n'))
 }

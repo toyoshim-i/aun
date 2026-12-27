@@ -9,7 +9,7 @@ use aun_ir::lir_opt::LabelIndex;
 
 use crate::lir::{
     ArmAddr, ArmCond, ArmInst, ArmMemOp, ArmReg, CmpOp, DpOp, DpRhs, ExtOp, Mov16Imm, MovSrc,
-    Mul3Op, Mul4Op, ShiftAmt, ShiftOp, parse_stream, render_stream, split_fn_units,
+    Mul3Op, Mul4Op, ShiftAmt, ShiftOp,
 };
 use crate::lir_cfg::{
     ArmFnCfg, addr_base_reg, as_mov_rr, as_zero_offset_mem, branch_target, is_bb_barrier,
@@ -136,10 +136,11 @@ pub(crate) fn fold_mov_before_store_and_alu_lir(insts: &mut Vec<ArmInst>) {
     retain_not_deleted(insts, &delete);
 }
 
+#[cfg(test)]
 pub(crate) fn fold_mov_before_store_and_alu(asm: &str) -> String {
-    let mut insts = parse_stream(asm);
+    let mut insts = crate::lir::parse_stream(asm);
     fold_mov_before_store_and_alu_lir(&mut insts);
-    render_stream(&insts, true)
+    crate::lir::render_stream(&insts, true)
 }
 
 /// Parses `add rD, rA, rB` (non-flag, unpredicated, 3 GP regs).
@@ -935,10 +936,11 @@ pub(crate) fn fuse_interleaved_smul_add_lir(insts: &mut Vec<ArmInst>) {
     retain_not_deleted(insts, &delete);
 }
 
+#[cfg(test)]
 pub(crate) fn fuse_interleaved_smul_add(asm: &str) -> String {
-    let mut insts = parse_stream(asm);
+    let mut insts = crate::lir::parse_stream(asm);
     fuse_interleaved_smul_add_lir(&mut insts);
-    render_stream(&insts, true)
+    crate::lir::render_stream(&insts, true)
 }
 
 /// Collapses fallthrough-arm1 + out-of-line-arm2 power-of-2 signed/unsigned clamps (including
@@ -1250,53 +1252,61 @@ pub(crate) fn collapse_fallthrough_out_of_line_sat_clamps_lir(insts: &mut Vec<Ar
     retain_not_deleted(insts, &delete);
 }
 
-/// Runs post-SAT / post-DSP cleanups on typed `Vec<ArmInst>` per function chunk, bridging
-/// cleanly with `peephole_cfg` and `peephole_dsp` until Phase 4.3.2d completes the unified
-/// single-parse typed LIR pipeline.
-pub(crate) fn post_dsp_cleanups(asm: &str) -> String {
-    let units = split_fn_units(parse_stream(asm));
-    let mut out_insts = Vec::new();
-    for unit in units {
-        let mut f = unit.items;
-        collapse_add_with_carry_lir(&mut f);
-        fold_mov_before_store_and_alu_lir(&mut f);
-        elide_sxth_fold_shifts_and_cse_lsl_lir(&mut f);
-        fold_add_imm_base_zero_mem_lir(&mut f);
-        promote_bb_local_frame_spills_lir(&mut f);
-        out_insts.extend(f);
-    }
-    let pass4 = render_stream(&out_insts, true);
-    let pass5 = crate::peephole_cfg::run_cfg_post_opts(&pass4);
-    let mut pass5_insts = parse_stream(&pass5);
-    let units5 = split_fn_units(pass5_insts);
-    pass5_insts = Vec::new();
-    for unit in units5 {
-        let mut f = unit.items;
-        fuse_interleaved_smul_add_lir(&mut f);
-        pass5_insts.extend(f);
-    }
-    let pass5 = render_stream(&pass5_insts, true);
-    if pass5 != pass4 {
-        let pass6 = super::frame_opt::cse_frame_loads(&pass5);
-        let pass7 = super::frame_opt::eliminate_dead_frame_stores_cfg(&pass6);
-        fold_mov_before_store_and_alu(&pass7)
-    } else {
-        pass5
+/// Runs post-SAT / post-DSP cleanups and CFG-liveness / loop-hoist passes on a single
+/// function's typed `Vec<ArmInst>`.
+pub(crate) fn post_dsp_cleanups_lir(insts: &mut Vec<ArmInst>) {
+    collapse_add_with_carry_lir(insts);
+    fold_mov_before_store_and_alu_lir(insts);
+    elide_sxth_fold_shifts_and_cse_lsl_lir(insts);
+    fold_add_imm_base_zero_mem_lir(insts);
+    promote_bb_local_frame_spills_lir(insts);
+    let before_cfg = insts.clone();
+    super::cfg_liveness::run_cfg_post_opts_lir(insts);
+    fuse_interleaved_smul_add_lir(insts);
+    if *insts != before_cfg {
+        super::frame_opt::cse_frame_loads_lir(insts);
+        super::frame_opt::eliminate_dead_frame_stores_cfg_lir(insts);
+        fold_mov_before_store_and_alu_lir(insts);
     }
 }
 
-/// Runs loop scheduling, dual-multiply fusion, and post-scheduling cleanups (#723, #725, #727).
+/// Runs loop scheduling, dual-multiply fusion, and post-scheduling cleanups directly on a
+/// single function's typed `Vec<ArmInst>` (#723, #725, #727).
+pub(crate) fn schedule_and_post_cleanup_lir(insts: &mut Vec<ArmInst>) {
+    if insts.iter().any(|i| matches!(i, ArmInst::FnHeader(_))) {
+        let taken = std::mem::take(insts);
+        *insts = crate::schedule::schedule_function_lir(taken);
+    }
+    super::dual_mul::fuse_lir(insts);
+    fuse_interleaved_smul_add_lir(insts);
+    let before_cse = insts.clone();
+    super::frame_opt::cse_frame_loads_lir(insts);
+    if *insts != before_cse {
+        super::frame_opt::eliminate_dead_frame_stores_cfg_lir(insts);
+    }
+    super::narrow::narrow_dead_flag_thumb_ops_lir(insts);
+}
+
+#[cfg(test)]
+pub(crate) fn post_dsp_cleanups(asm: &str) -> String {
+    let units = crate::lir::split_fn_units(crate::lir::parse_stream(asm));
+    let mut out_insts = Vec::new();
+    for mut unit in units {
+        post_dsp_cleanups_lir(&mut unit.items);
+        out_insts.extend(unit.items);
+    }
+    crate::lir::render_stream(&out_insts, true)
+}
+
+#[cfg(test)]
 pub(crate) fn schedule_and_post_cleanup(asm: &str) -> String {
-    let scheduled = crate::schedule::schedule_cortex_m33_loops(asm);
-    let fused = super::dual_mul::fuse(&scheduled);
-    let fused = fuse_interleaved_smul_add(&fused);
-    let cse = super::frame_opt::cse_frame_loads(&fused);
-    let cleaned = if cse != fused {
-        super::frame_opt::eliminate_dead_frame_stores_cfg(&cse)
-    } else {
-        cse
-    };
-    super::narrow::narrow_dead_flag_thumb_ops(&cleaned)
+    let units = crate::lir::split_fn_units(crate::lir::parse_stream(asm));
+    let mut out_insts = Vec::new();
+    for mut unit in units {
+        schedule_and_post_cleanup_lir(&mut unit.items);
+        out_insts.extend(unit.items);
+    }
+    crate::lir::render_stream(&out_insts, true)
 }
 
 /// Splits ARM assembly on `// fn ` markers and runs `opt_chunk` in parallel per function

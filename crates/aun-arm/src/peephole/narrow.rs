@@ -1,9 +1,6 @@
 //! Typed LIR 16-bit Thumb narrowing pass when NZCV flags are provably dead (#725).
 
-use crate::lir::{
-    ArmInst, ArmReg, CmpOp, DpOp, DpRhs, MovSrc, Mul3Op, ShiftAmt, ShiftOp, parse_stream,
-    render_stream,
-};
+use crate::lir::{ArmInst, ArmReg, CmpOp, DpOp, DpRhs, MovSrc, Mul3Op, ShiftAmt, ShiftOp};
 use crate::lir_cfg::{ArmFnCfg, is_non_code};
 
 /// Narrows eligible low-register (`r0..=r7`) 32-bit Thumb-2 ALU/shift/mov instructions to
@@ -183,9 +180,10 @@ pub(crate) fn narrow_dead_flag_thumb_ops_lir(insts: &mut [ArmInst]) {
     }
 }
 
-/// Text wrapper for unit tests and transitional callers.
+/// Text wrapper for unit tests.
+#[cfg(test)]
 pub(crate) fn narrow_dead_flag_thumb_ops(asm: &str) -> String {
-    let mut insts = parse_stream(asm);
+    let mut insts = crate::lir::parse_stream(asm);
     narrow_dead_flag_thumb_ops_lir(&mut insts);
-    render_stream(&insts, asm.ends_with('\n'))
+    crate::lir::render_stream(&insts, asm.ends_with('\n'))
 }
