@@ -138,23 +138,11 @@ fn arith_raw_bounds(op: IrBinOp, l: Interval, r: Interval) -> Option<(i128, i128
     }
 }
 
-fn eval_inst_interval(
-    inst: &IrInst,
-    env: &HashMap<ValueId, Interval>,
-    locals: &[crate::LocalSlot],
-) -> Option<Interval> {
+fn eval_inst_interval(inst: &IrInst, env: &HashMap<ValueId, Interval>) -> Option<Interval> {
     let get = |v: ValueId| env.get(&v).copied();
     match inst {
         IrInst::ConstInt { val, .. } => Some(Interval::const_val(*val)),
         IrInst::ConstBool { val, .. } => Some(Interval::const_val(i64::from(*val))),
-        IrInst::LoadLocal { slot, ty, .. } => {
-            let tb = type_bounds(ty)?;
-            if let Some((lo, hi)) = locals.get(*slot as usize).and_then(|l| l.range) {
-                tb.intersect(Interval { lo, hi }).or(Some(tb))
-            } else {
-                Some(tb)
-            }
-        }
         IrInst::Cast {
             from_ty,
             to_ty,
@@ -641,7 +629,7 @@ pub fn vrp_with_options(
                 let Some(dst) = inst.dst() else {
                     continue;
                 };
-                if let Some(iv) = eval_inst_interval(inst, &cur_env, &func.locals)
+                if let Some(iv) = eval_inst_interval(inst, &cur_env)
                     .or_else(|| inst_result_type(inst).and_then(|t| type_bounds(&t)))
                 {
                     let widened = if iter >= 4
@@ -796,7 +784,7 @@ pub fn vrp_with_options(
             refine_after_assert(&inst, assertions_enabled, &cmp_defs, &mut env);
             if !matches!(inst, IrInst::Phi { .. })
                 && let Some(dst) = inst.dst()
-                && let Some(iv) = eval_inst_interval(&inst, &env, &func.locals)
+                && let Some(iv) = eval_inst_interval(&inst, &env)
                     .or_else(|| inst_result_type(&inst).and_then(|t| type_bounds(&t)))
             {
                 env.insert(dst, iv);
@@ -1810,14 +1798,14 @@ mod tests {
     #[test]
     fn issue970_vrp_folds_one_shl_01_and_skips_wider_ranges() {
         let u8t = IrType::Int(IntType::U8);
-        let make_shift = |hi: i64| {
-            let mut f = IrFunction {
-                id: 0,
-                name: "shl01".into(),
-                param_count: 1,
-                locals: vec![LocalSlot::new(0, "x".into(), u8t.clone(), false)],
-                ret_ty: u8t.clone(),
-                blocks: vec![BasicBlock {
+        let make_shift = |hi: i64| IrFunction {
+            id: 0,
+            name: "shl01".into(),
+            param_count: 1,
+            locals: vec![LocalSlot::new(0, "x".into(), u8t.clone(), false)],
+            ret_ty: u8t.clone(),
+            blocks: vec![
+                BasicBlock {
                     id: 0,
                     insts: vec![
                         IrInst::LoadLocal {
@@ -1828,37 +1816,68 @@ mod tests {
                         IrInst::ConstInt {
                             dst: 1,
                             ty: u8t.clone(),
-                            val: 1,
+                            val: hi,
                         },
                         IrInst::BinOp {
                             dst: 2,
+                            op: IrBinOp::Le,
+                            mode: ArithMode::Wrapping,
+                            ty: u8t.clone(),
+                            lhs: 0,
+                            rhs: 1,
+                            site_id: 0,
+                        },
+                    ],
+                    term: Terminator::Branch {
+                        cond: 2,
+                        then_bb: 1,
+                        else_bb: 2,
+                    },
+                },
+                BasicBlock {
+                    id: 1,
+                    insts: vec![
+                        IrInst::ConstInt {
+                            dst: 3,
+                            ty: u8t.clone(),
+                            val: 1,
+                        },
+                        IrInst::BinOp {
+                            dst: 4,
                             op: IrBinOp::Shl,
                             mode: ArithMode::Wrapping,
                             ty: u8t.clone(),
-                            lhs: 1,
+                            lhs: 3,
                             rhs: 0,
                             site_id: 0,
                         },
                     ],
-                    term: Terminator::Return(Some(2)),
-                }],
-                next_val: 3,
-                ..Default::default()
-            };
-            f.locals[0].range = Some((0, hi));
-            f
+                    term: Terminator::Return(Some(4)),
+                },
+                BasicBlock {
+                    id: 2,
+                    insts: vec![IrInst::ConstInt {
+                        dst: 5,
+                        ty: u8t.clone(),
+                        val: 0,
+                    }],
+                    term: Terminator::Return(Some(5)),
+                },
+            ],
+            next_val: 6,
+            ..Default::default()
         };
 
         let mut f01 = make_shift(1);
         assert!(vrp(&mut f01));
-        assert!(f01.blocks[0].insts.iter().any(|i| matches!(
+        assert!(f01.blocks[1].insts.iter().any(|i| matches!(
             i,
             IrInst::BinOp {
-                dst: 2,
+                dst: 4,
                 op: IrBinOp::Add,
                 mode: ArithMode::Wrapping,
                 lhs: 0,
-                rhs: 1,
+                rhs: 3,
                 ..
             }
         )));
