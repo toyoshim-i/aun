@@ -295,6 +295,35 @@ impl Checker {
                         i64::from(l || r)
                     });
                 }
+                if matches!(op, BinOp::Eq | BinOp::Ne) {
+                    let bits_sid = match &lhs.kind {
+                        ExprKind::StructLit { name, .. } => {
+                            let resolved = self.resolve_self_name(name);
+                            self.struct_ids
+                                .get(resolved)
+                                .copied()
+                                .filter(|sid| self.bit_structs.contains_key(sid))
+                        }
+                        ExprKind::Ident(name) => {
+                            self.aggregate_consts
+                                .get(name)
+                                .and_then(|(ty, _)| match ty {
+                                    IrType::Struct(sid) if self.bit_structs.contains_key(sid) => {
+                                        Some(*sid)
+                                    }
+                                    _ => None,
+                                })
+                        }
+                        _ => None,
+                    };
+                    if let Some(sid) = bits_sid {
+                        let ty = IrType::Struct(sid);
+                        let lb = self.eval_const_bytes(lhs, &ty)?;
+                        let rb = self.eval_const_bytes(rhs, &ty)?;
+                        let eq = lb == rb;
+                        return Some(i64::from(if *op == BinOp::Eq { eq } else { !eq }));
+                    }
+                }
                 let cmp_ty = if matches!(
                     op,
                     BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
@@ -443,9 +472,13 @@ impl Checker {
                 }
             }
             IrType::Struct(sid) => {
-                let ExprKind::StructLit { fields, rest, .. } = &expr.kind else {
+                let ExprKind::StructLit { name, fields, rest } = &expr.kind else {
                     return None;
                 };
+                let resolved = self.resolve_self_name(name);
+                if self.struct_ids.get(resolved) != Some(sid) {
+                    return None;
+                }
                 if let Some(bfields) = self.bit_structs.get(sid).cloned() {
                     let mut out = match rest {
                         StructLitRest::None => vec![0u8; total_size],

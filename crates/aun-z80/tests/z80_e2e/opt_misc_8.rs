@@ -2383,3 +2383,104 @@ pub fn main() -> u8 {
     cpu.call(&mut hal, out.symbols["__aun_start"], 0, 100_000);
     assert_eq!(cpu.a, 51u8, "issue #962 runtime mismatch");
 }
+
+#[test]
+fn issue962_bits_struct_equality_unmasked_z80_codegen_and_runtime() {
+    let src = r#"
+#[bits]
+struct Vis {
+    tidx: u8 in 0..=15,
+    blink: bool,
+    active: bool,
+}
+
+#[bits]
+struct WideBits {
+    lo: u8 in 0..=7,
+    flag: bool,
+    hi: u8,
+    tail: bool,
+}
+
+static mut CUR: Vis;
+static mut OLD: Vis;
+static mut W_A: WideBits;
+static mut W_B: WideBits;
+
+#[inline(never)]
+pub fn same_vis(a: Vis, b: Vis) -> bool {
+    a == b
+}
+
+#[inline(never)]
+pub fn vis_changed() -> u8 {
+    if CUR != OLD { 1u8 } else { 0u8 }
+}
+
+#[inline(never)]
+pub fn same_wide(a: WideBits, b: WideBits) -> bool {
+    a == b
+}
+
+pub fn main() -> u8 {
+    let mut acc: u8 = 0u8;
+    CUR = Vis { tidx: 5u8, blink: true, active: false };
+    OLD = Vis { tidx: 5u8, blink: true, active: false };
+    if same_vis(CUR, OLD) { acc = acc +% 1u8; }
+    if vis_changed() == 0u8 { acc = acc +% 2u8; }
+    CUR.active = true;
+    if !same_vis(CUR, OLD) { acc = acc +% 4u8; }
+    if vis_changed() == 1u8 { acc = acc +% 8u8; }
+    if CUR == (Vis { tidx: 5u8, blink: true, active: true }) { acc = acc +% 16u8; }
+
+    W_A = WideBits { lo: 3u8, flag: true, hi: 0xA5u8, tail: false };
+    W_B = WideBits { lo: 3u8, flag: true, hi: 0xA5u8, tail: false };
+    if same_wide(W_A, W_B) { acc = acc +% 32u8; }
+    W_B.tail = true;
+    if !same_wide(W_A, W_B) { acc = acc +% 64u8; }
+
+    let arr1: [Vis; 2] = [OLD, CUR];
+    let arr2: [Vis; 2] = [OLD, CUR];
+    if arr1 == arr2 { acc = acc +% 128u8; }
+    acc
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #962 bits eq");
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x8000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #962 bits eq");
+
+    let section = |name: &str| -> &str {
+        let marker = format!("\n{name}:\n");
+        let after = out
+            .asm_listing
+            .split(&marker)
+            .nth(1)
+            .unwrap_or_else(|| panic!("missing {name} in asm:\n{}", out.asm_listing));
+        after.split("\n\n").next().unwrap_or(after)
+    };
+    let vc = section("vis_changed");
+    assert!(
+        vc.contains("cp ") && !vc.contains("and "),
+        "issue #962: expected unmasked byte cp in vis_changed:\n{vc}"
+    );
+    let sv = section("same_vis");
+    assert!(
+        sv.contains("cp ") && !sv.contains("and "),
+        "issue #962: expected unmasked byte cp in same_vis:\n{sv}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 100_000);
+    assert_eq!(cpu.a, 255u8, "issue #962 bits eq runtime mismatch");
+}

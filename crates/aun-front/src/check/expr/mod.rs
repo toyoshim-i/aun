@@ -934,17 +934,30 @@ impl<'a> FnLowerer<'a> {
                     return self.finish_binary_expr(left, right, *op, *mode, expr.span);
                 }
                 let left = self.lower_expr(lhs, operand_expected)?;
-                if matches!(op, BinOp::Eq | BinOp::Ne)
-                    && let IrType::Array { elem, len } = left.1.clone()
-                {
-                    return self.lower_array_eq_value_from_lhs(
-                        left.0,
-                        &elem,
-                        len,
-                        rhs,
-                        *op == BinOp::Ne,
-                        expr.span,
-                    );
+                if matches!(op, BinOp::Eq | BinOp::Ne) {
+                    if let IrType::Array { elem, len } = left.1.clone() {
+                        return self.lower_array_eq_value_from_lhs(
+                            left.0,
+                            &elem,
+                            len,
+                            rhs,
+                            *op == BinOp::Ne,
+                            expr.span,
+                        );
+                    }
+                    if let IrType::Struct(sid) = left.1
+                        && self.checker.bit_structs.contains_key(&sid)
+                    {
+                        let lvol = self.expr_is_volatile_place(lhs);
+                        return self.lower_bits_eq_value_from_lhs(
+                            left.0,
+                            lvol,
+                            sid,
+                            rhs,
+                            *op == BinOp::Ne,
+                            expr.span,
+                        );
+                    }
                 }
                 let shift_ty = IrType::Int(IntType::U8);
                 let rhs_expected = if matches!(left.1, IrType::Bcd { .. })
@@ -997,6 +1010,13 @@ impl<'a> FnLowerer<'a> {
                 {
                     self.checker
                         .error("enum casts require integer or enum types", expr.span);
+                    return None;
+                }
+                if from_ty.is_aggregate() || to_ty.is_aggregate() {
+                    self.checker.error(
+                        format!("cannot cast between `{from_ty:?}` and `{to_ty:?}`"),
+                        expr.span,
+                    );
                     return None;
                 }
                 let in_range = self.val_range(val, &from_ty);

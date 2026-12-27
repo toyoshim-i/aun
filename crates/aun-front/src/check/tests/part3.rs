@@ -1224,3 +1224,99 @@ fn step5_field_level_align_pads_offset_and_propagates_to_globals() {
         .expect_err("whole-struct ref on #[layout(soa)] array must fail");
     assert!(errs.iter().any(|e| e.message.contains("whole-struct")));
 }
+
+#[test]
+fn issue962_bits_struct_equality_const_eval_and_rejections() {
+    let ok_src = r#"
+        #[bits]
+        struct Vis {
+            tidx: u8 in 0..=15,
+            blink: bool,
+            active: bool,
+        }
+
+        #[bits]
+        struct WideBits {
+            a: u8 in 0..=7,
+            b: bool,
+            c: u8,
+            d: bool,
+        }
+
+        const V0: Vis = Vis { tidx: 3u8, blink: true, active: false };
+        const V1: Vis = Vis { tidx: 3u8, blink: true, active: false };
+        const V2: Vis = Vis { tidx: 3u8, blink: false, active: false };
+
+        pub fn same_vis(a: Vis, b: Vis) -> bool {
+            const_assert!(V0 == V1);
+            const_assert!(V0 != V2);
+            const_assert!(V0 == Vis { tidx: 3u8, blink: true, active: false });
+            a == b
+        }
+
+        pub fn diff_vis_branch(a: Vis, b: Vis) -> u8 {
+            if a != b { 1u8 } else { 0u8 }
+        }
+
+        pub fn same_wide(a: WideBits, b: WideBits) -> bool {
+            a == b
+        }
+
+        pub fn same_arr(a: [Vis; 2], b: [Vis; 2]) -> bool {
+            a == b
+        }
+    "#;
+    let prog = crate::compile_str(0, ok_src).expect("#[bits] equality should compile");
+    aun_ir::verify::verify_program(&prog).expect("#[bits] equality IR must verify");
+
+    // 1-byte #[bits] equality must lower to a single unmasked u8 Eq with zero BitAnd masking.
+    let same_fn = prog
+        .functions
+        .iter()
+        .find(|f| f.name == "same_vis")
+        .expect("same_vis");
+    assert_eq!(same_fn.blocks.len(), 1, "1-byte #[bits] == must stay 1 BB");
+    assert!(
+        !same_fn.blocks[0].insts.iter().any(|i| matches!(
+            i,
+            aun_ir::IrInst::BinOp {
+                op: aun_ir::IrBinOp::BitAnd,
+                ..
+            }
+        )),
+        "1-byte #[bits] == must not emit padding-bit BitAnd masks"
+    );
+
+    // Rejections: regular structs, ordering ops, mismatched types, and aggregate `as` casts.
+    for (label, bad_src) in [
+        (
+            "regular struct ==",
+            "struct Plain { a: u8 } fn f(x: Plain, y: Plain) -> bool { x == y }",
+        ),
+        (
+            "#[bits] ordering <",
+            "#[bits] struct B { a: bool } fn f(x: B, y: B) -> bool { x < y }",
+        ),
+        (
+            "mismatched #[bits] types",
+            "#[bits] struct A { a: bool } #[bits] struct B { a: bool } fn f(x: A, y: B) -> bool { x == y }",
+        ),
+        (
+            "u8 as #[bits] cast",
+            "#[bits] struct B { a: bool } fn f(x: u8) -> B { x as B }",
+        ),
+        (
+            "#[bits] as u8 cast",
+            "#[bits] struct B { a: bool } fn f(x: B) -> u8 { x as u8 }",
+        ),
+        (
+            "failing const_assert! on #[bits]",
+            "#[bits] struct B { a: bool } fn f() { const_assert!(B { a: true } == B { a: false }); }",
+        ),
+    ] {
+        assert!(
+            crate::compile_str(0, bad_src).is_err(),
+            "expected compile error for `{label}`"
+        );
+    }
+}

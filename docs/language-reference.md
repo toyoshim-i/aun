@@ -158,7 +158,8 @@ struct ChFlags {
 ```
 
 - **Supported field types**: `bool` (1 bit), `u8` (8 bits, or `ceil(log2(max + 1))` bits when range-annotated `u8 in 0..=max`), `u16 in 0..=max` (with `max <= 255`), and `enum` types whose variants are all in `0..=255`.
-- **Operations**: Fields are read, written (including compound assignments), initialized in struct literals, `const`/`static` items, and accessed inside `impl` methods just like ordinary struct fields. Taking `&s.field` or `&mut s.field` on a bitfield is a compile-time error.
+- **Operations**: Fields are read, written (including compound assignments), initialized in struct literals, `const`/`static` items, and accessed inside `impl` methods just like ordinary struct fields. Taking `&s.field` or `&mut s.field` on a bitfield is a compile-time error. Values of the same `#[bits]` struct type (and arrays thereof) support `==` and `!=` equality (including in `const` / `const_assert!` expressions), lowering directly to unmasked backing-byte comparison.
+- **Zero-padding validity invariant**: Safe Aun initializes and maintains all unused (padding) bits in a `#[bits]` struct as `0` (and rejects raw `as` casts to/from aggregate types). Any code introducing a `#[bits]` value across an `unsafe` boundary (MMIO fixed addresses, external assembly, or FFI) is responsible for preserving this invariant, matching the validity contract of `bool` and `enum`.
 - **Range guarantees**: Reading a bitfield automatically yields its packed range to frontend range inference and SSA VRP; writing a range-annotated bitfield enforces the same narrowing rules as regular range-annotated fields.
 
 ### 2.7 Default Values, Struct Field Defaults, and Struct Update Syntax

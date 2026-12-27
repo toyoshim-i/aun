@@ -643,4 +643,438 @@ impl<'a> FnLowerer<'a> {
             volatile: is_vol,
         });
     }
+
+    pub(in crate::check) fn expr_is_volatile_place(&self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Ident(name) => {
+                if self.lookup_var(name).is_some() {
+                    return false;
+                }
+                if let Some((gid, _, _)) = self
+                    .lookup_state_global(name)
+                    .or_else(|| self.checker.global_ids.get(name).cloned())
+                {
+                    return self.checker.program.globals[gid as usize].volatile;
+                }
+                false
+            }
+            ExprKind::Field { base, .. } | ExprKind::Index { base, .. } => {
+                if let ExprKind::Ident(name) = &base.kind
+                    && let Some(v) = self.lookup_var(name)
+                {
+                    return matches!(v.ty, IrType::VolatileRef { .. });
+                }
+                self.expr_is_volatile_place(base)
+            }
+            ExprKind::Deref(inner) => {
+                if let ExprKind::Ident(name) = &inner.kind
+                    && let Some(v) = self.lookup_var(name)
+                {
+                    return matches!(v.ty, IrType::VolatileRef { .. });
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Lowers `lhs == rhs` / `lhs != rhs` on a `#[bits]` struct into a branch condition.
+    ///
+    /// Safe Aun maintains a zero-padding validity invariant on `#[bits]` backing bytes,
+    /// so equality compares the packed backing bytes directly without runtime masking.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::check) fn lower_bits_eq_cond_from_lhs(
+        &mut self,
+        laddr: ValueId,
+        lvol: bool,
+        sid: u32,
+        rhs: &Expr,
+        is_ne: bool,
+        (then_bb, else_bb): (BlockId, BlockId),
+        hint: Option<BranchHint>,
+        span: Span,
+    ) {
+        let expected_ty = IrType::Struct(sid);
+        let Some((raddr, rty)) = self.lower_expr(rhs, Some(&expected_ty)) else {
+            return;
+        };
+        if rty != expected_ty {
+            self.checker.error(
+                format!(
+                    "strict type mismatch in binary op: `{expected_ty:?}` vs `{rty:?}` (use explicit `as` cast)"
+                ),
+                span,
+            );
+            return;
+        }
+        let rvol = self.expr_is_volatile_place(rhs);
+        let num_bytes = self.checker.program.structs[sid as usize].size;
+        if num_bytes == 1 {
+            let u8_ty = IrType::Int(IntType::U8);
+            let site_id = self.checker.program.intern_site(span);
+            let lv = self.fresh_val();
+            self.emit(IrInst::LoadPtr {
+                dst: lv,
+                addr: laddr,
+                ty: u8_ty.clone(),
+                volatile: lvol,
+            });
+            let rv = self.fresh_val();
+            self.emit(IrInst::LoadPtr {
+                dst: rv,
+                addr: raddr,
+                ty: u8_ty.clone(),
+                volatile: rvol,
+            });
+            let cmp = self.fresh_val();
+            self.emit(IrInst::BinOp {
+                dst: cmp,
+                op: if is_ne { IrBinOp::Ne } else { IrBinOp::Eq },
+                mode: ArithMode::Wrapping,
+                ty: u8_ty,
+                lhs: lv,
+                rhs: rv,
+                site_id,
+            });
+            if let Some(h) = hint {
+                let cur = self.cur_bb;
+                self.func_mut().branch_hints.insert(cur, h);
+            }
+            self.set_term(Terminator::Branch {
+                cond: cmp,
+                then_bb,
+                else_bb,
+            });
+            return;
+        }
+        self.emit_bits_bytes_eq_cond(
+            (laddr, raddr),
+            (lvol, rvol),
+            num_bytes,
+            is_ne,
+            (then_bb, else_bb),
+            span,
+        );
+    }
+
+    pub(in crate::check) fn emit_bits_bytes_eq_cond(
+        &mut self,
+        (laddr, raddr): (ValueId, ValueId),
+        (lvol, rvol): (bool, bool),
+        num_bytes: u16,
+        is_ne: bool,
+        (then_bb, else_bb): (BlockId, BlockId),
+        span: Span,
+    ) {
+        let eq_bb = if is_ne { else_bb } else { then_bb };
+        let ne_bb = if is_ne { then_bb } else { else_bb };
+        if num_bytes == 0 {
+            self.set_term(Terminator::Goto(eq_bb));
+            return;
+        }
+        let u8_ty = IrType::Int(IntType::U8);
+        let site_id = self.checker.program.intern_site(span);
+        if num_bytes <= 8 {
+            for i in 0..num_bytes {
+                let la = if i == 0 {
+                    laddr
+                } else {
+                    let a = self.fresh_val();
+                    self.emit(IrInst::FieldAddr {
+                        dst: a,
+                        base: laddr,
+                        byte_offset: i,
+                    });
+                    a
+                };
+                let ra = if i == 0 {
+                    raddr
+                } else {
+                    let a = self.fresh_val();
+                    self.emit(IrInst::FieldAddr {
+                        dst: a,
+                        base: raddr,
+                        byte_offset: i,
+                    });
+                    a
+                };
+                let lv = self.fresh_val();
+                self.emit(IrInst::LoadPtr {
+                    dst: lv,
+                    addr: la,
+                    ty: u8_ty.clone(),
+                    volatile: lvol,
+                });
+                let rv = self.fresh_val();
+                self.emit(IrInst::LoadPtr {
+                    dst: rv,
+                    addr: ra,
+                    ty: u8_ty.clone(),
+                    volatile: rvol,
+                });
+                let cmp = self.fresh_val();
+                self.emit(IrInst::BinOp {
+                    dst: cmp,
+                    op: IrBinOp::Eq,
+                    mode: ArithMode::Wrapping,
+                    ty: u8_ty.clone(),
+                    lhs: lv,
+                    rhs: rv,
+                    site_id,
+                });
+                let next_eq_bb = if i + 1 < num_bytes {
+                    self.new_block()
+                } else {
+                    eq_bb
+                };
+                self.set_term(Terminator::Branch {
+                    cond: cmp,
+                    then_bb: next_eq_bb,
+                    else_bb: ne_bb,
+                });
+                if i + 1 < num_bytes {
+                    self.cur_bb = next_eq_bb;
+                }
+            }
+            return;
+        }
+        let len = u32::from(num_bytes);
+        let idx_int = if num_bytes <= 255 {
+            IntType::U8
+        } else {
+            IntType::U16
+        };
+        let idx_ty = IrType::Int(idx_int);
+        let idx_slot = self.alloc_local("__bits_eq_i".into(), idx_ty.clone(), true);
+        let zero = self.fresh_val();
+        self.emit(IrInst::ConstInt {
+            dst: zero,
+            ty: idx_ty.clone(),
+            val: 0,
+        });
+        self.emit(IrInst::StoreLocal {
+            slot: idx_slot,
+            val: zero,
+            ty: idx_ty.clone(),
+        });
+        let hdr_bb = self.new_block();
+        let body_bb = self.new_block();
+        let latch_bb = self.new_block();
+        self.set_term(Terminator::Goto(hdr_bb));
+
+        self.cur_bb = hdr_bb;
+        let cur_i = self.fresh_val();
+        self.emit(IrInst::LoadLocal {
+            dst: cur_i,
+            slot: idx_slot,
+            ty: idx_ty.clone(),
+        });
+        let bound = self.fresh_val();
+        self.emit(IrInst::ConstInt {
+            dst: bound,
+            ty: idx_ty.clone(),
+            val: i64::from(num_bytes),
+        });
+        let in_bounds = self.fresh_val();
+        self.emit(IrInst::BinOp {
+            dst: in_bounds,
+            op: IrBinOp::Lt,
+            mode: ArithMode::Wrapping,
+            ty: idx_ty.clone(),
+            lhs: cur_i,
+            rhs: bound,
+            site_id,
+        });
+        self.set_term(Terminator::Branch {
+            cond: in_bounds,
+            then_bb: body_bb,
+            else_bb: eq_bb,
+        });
+
+        self.cur_bb = body_bb;
+        let bi = self.fresh_val();
+        self.emit(IrInst::LoadLocal {
+            dst: bi,
+            slot: idx_slot,
+            ty: idx_ty.clone(),
+        });
+        let la = self.fresh_val();
+        self.emit(IrInst::IndexAddr {
+            dst: la,
+            base: laddr,
+            index: bi,
+            elem_size: 1,
+            len,
+            site_id,
+        });
+        let ra = self.fresh_val();
+        self.emit(IrInst::IndexAddr {
+            dst: ra,
+            base: raddr,
+            index: bi,
+            elem_size: 1,
+            len,
+            site_id,
+        });
+        let lv = self.fresh_val();
+        self.emit(IrInst::LoadPtr {
+            dst: lv,
+            addr: la,
+            ty: u8_ty.clone(),
+            volatile: lvol,
+        });
+        let rv = self.fresh_val();
+        self.emit(IrInst::LoadPtr {
+            dst: rv,
+            addr: ra,
+            ty: u8_ty.clone(),
+            volatile: rvol,
+        });
+        let cmp = self.fresh_val();
+        self.emit(IrInst::BinOp {
+            dst: cmp,
+            op: IrBinOp::Eq,
+            mode: ArithMode::Wrapping,
+            ty: u8_ty,
+            lhs: lv,
+            rhs: rv,
+            site_id,
+        });
+        self.set_term(Terminator::Branch {
+            cond: cmp,
+            then_bb: latch_bb,
+            else_bb: ne_bb,
+        });
+
+        self.cur_bb = latch_bb;
+        let li = self.fresh_val();
+        self.emit(IrInst::LoadLocal {
+            dst: li,
+            slot: idx_slot,
+            ty: idx_ty.clone(),
+        });
+        let one = self.fresh_val();
+        self.emit(IrInst::ConstInt {
+            dst: one,
+            ty: idx_ty.clone(),
+            val: 1,
+        });
+        let next_i = self.fresh_val();
+        self.emit(IrInst::BinOp {
+            dst: next_i,
+            op: IrBinOp::Add,
+            mode: ArithMode::Wrapping,
+            ty: idx_ty.clone(),
+            lhs: li,
+            rhs: one,
+            site_id,
+        });
+        self.emit(IrInst::StoreLocal {
+            slot: idx_slot,
+            val: next_i,
+            ty: idx_ty,
+        });
+        self.set_term(Terminator::Goto(hdr_bb));
+    }
+
+    pub(in crate::check) fn lower_bits_eq_value_from_lhs(
+        &mut self,
+        laddr: ValueId,
+        lvol: bool,
+        sid: u32,
+        rhs: &Expr,
+        is_ne: bool,
+        span: Span,
+    ) -> Option<(ValueId, IrType)> {
+        let expected_ty = IrType::Struct(sid);
+        let (raddr, rty) = self.lower_expr(rhs, Some(&expected_ty))?;
+        if rty != expected_ty {
+            self.checker.error(
+                format!(
+                    "strict type mismatch in binary op: `{expected_ty:?}` vs `{rty:?}` (use explicit `as` cast)"
+                ),
+                span,
+            );
+            return None;
+        }
+        let rvol = self.expr_is_volatile_place(rhs);
+        let num_bytes = self.checker.program.structs[sid as usize].size;
+        if num_bytes == 1 {
+            let u8_ty = IrType::Int(IntType::U8);
+            let site_id = self.checker.program.intern_site(span);
+            let lv = self.fresh_val();
+            self.emit(IrInst::LoadPtr {
+                dst: lv,
+                addr: laddr,
+                ty: u8_ty.clone(),
+                volatile: lvol,
+            });
+            let rv = self.fresh_val();
+            self.emit(IrInst::LoadPtr {
+                dst: rv,
+                addr: raddr,
+                ty: u8_ty.clone(),
+                volatile: rvol,
+            });
+            let cmp = self.fresh_val();
+            self.emit(IrInst::BinOp {
+                dst: cmp,
+                op: if is_ne { IrBinOp::Ne } else { IrBinOp::Eq },
+                mode: ArithMode::Wrapping,
+                ty: u8_ty,
+                lhs: lv,
+                rhs: rv,
+                site_id,
+            });
+            return Some((cmp, IrType::Bool));
+        }
+
+        let res_slot = self.alloc_local("__bits_eq_res".into(), IrType::Bool, true);
+        let then_bb = self.new_block();
+        let else_bb = self.new_block();
+        let join_bb = self.new_block();
+        self.emit_bits_bytes_eq_cond(
+            (laddr, raddr),
+            (lvol, rvol),
+            num_bytes,
+            is_ne,
+            (then_bb, else_bb),
+            span,
+        );
+
+        self.cur_bb = then_bb;
+        let tval = self.fresh_val();
+        self.emit(IrInst::ConstBool {
+            dst: tval,
+            val: true,
+        });
+        self.emit(IrInst::StoreLocal {
+            slot: res_slot,
+            val: tval,
+            ty: IrType::Bool,
+        });
+        self.set_term(Terminator::Goto(join_bb));
+
+        self.cur_bb = else_bb;
+        let fval = self.fresh_val();
+        self.emit(IrInst::ConstBool {
+            dst: fval,
+            val: false,
+        });
+        self.emit(IrInst::StoreLocal {
+            slot: res_slot,
+            val: fval,
+            ty: IrType::Bool,
+        });
+        self.set_term(Terminator::Goto(join_bb));
+
+        self.cur_bb = join_bb;
+        let dst = self.fresh_val();
+        self.emit(IrInst::LoadLocal {
+            dst,
+            slot: res_slot,
+            ty: IrType::Bool,
+        });
+        Some((dst, IrType::Bool))
+    }
 }

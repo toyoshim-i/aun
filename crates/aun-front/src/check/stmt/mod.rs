@@ -2406,6 +2406,20 @@ impl<'a> FnLowerer<'a> {
                             (then_bb, else_bb),
                             expr.span,
                         );
+                    } else if let IrType::Struct(sid) = left.1
+                        && self.checker.bit_structs.contains_key(&sid)
+                    {
+                        let lvol = self.expr_is_volatile_place(lhs);
+                        self.lower_bits_eq_cond_from_lhs(
+                            left.0,
+                            lvol,
+                            sid,
+                            rhs,
+                            *op == BinOp::Ne,
+                            (then_bb, else_bb),
+                            hint,
+                            expr.span,
+                        );
                     } else if let Some(right) = self.lower_expr(rhs, Some(&left.1))
                         && let Some((cval, cty)) =
                             self.finish_binary_expr(left, right, *op, *mode, expr.span)

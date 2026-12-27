@@ -1674,15 +1674,19 @@ impl<'a> FnLowerer<'a> {
         )
     }
 
-    fn is_array_eq_comparable(ty: &IrType) -> bool {
+    fn is_array_eq_comparable(&self, ty: &IrType) -> bool {
         Self::is_eq_scalar(ty)
-            || matches!(ty, IrType::Array { elem, .. } if Self::is_array_eq_comparable(elem))
+            || matches!(ty, IrType::Struct(sid) if self.checker.bit_structs.contains_key(sid))
+            || matches!(ty, IrType::Array { elem, .. } if self.is_array_eq_comparable(elem))
     }
 
-    fn array_leaf_count(ty: &IrType) -> usize {
+    fn array_leaf_count(&self, ty: &IrType) -> usize {
         match ty {
             IrType::Array { elem, len } => {
-                (*len as usize).saturating_mul(Self::array_leaf_count(elem))
+                (*len as usize).saturating_mul(self.array_leaf_count(elem))
+            }
+            IrType::Struct(sid) if self.checker.bit_structs.contains_key(sid) => {
+                self.checker.program.structs[*sid as usize].size as usize
             }
             _ => 1,
         }
@@ -1831,7 +1835,7 @@ impl<'a> FnLowerer<'a> {
             elem: Box::new(elem.clone()),
             len,
         };
-        if !Self::is_array_eq_comparable(elem) {
+        if !self.is_array_eq_comparable(elem) {
             self.checker.error(
                 format!(
                     "cannot compare array of non-comparable element type `{elem:?}` with `==` / `!=`"
@@ -1944,7 +1948,7 @@ impl<'a> FnLowerer<'a> {
         }
         let elem_size = self.checker.program.type_size(elem);
         let site_id = self.checker.program.intern_site(span);
-        if len <= 8 && Self::array_leaf_count(elem).saturating_mul(len as usize) <= 8 {
+        if len <= 8 && self.array_leaf_count(elem).saturating_mul(len as usize) <= 8 {
             for i in 0..len {
                 let la = if i == 0 {
                     laddr
@@ -1977,6 +1981,18 @@ impl<'a> FnLowerer<'a> {
                     self.emit_array_eq_cond(
                         (la, ra),
                         (inner, *inner_len),
+                        false,
+                        (next_eq_bb, ne_bb),
+                        span,
+                    );
+                } else if let IrType::Struct(sid) = elem
+                    && self.checker.bit_structs.contains_key(sid)
+                {
+                    let num_bytes = self.checker.program.structs[*sid as usize].size;
+                    self.emit_bits_bytes_eq_cond(
+                        (la, ra),
+                        (false, false),
+                        num_bytes,
                         false,
                         (next_eq_bb, ne_bb),
                         span,
@@ -2104,6 +2120,18 @@ impl<'a> FnLowerer<'a> {
             self.emit_array_eq_cond(
                 (la, ra),
                 (inner, *inner_len),
+                false,
+                (latch_bb, ne_bb),
+                span,
+            );
+        } else if let IrType::Struct(sid) = elem
+            && self.checker.bit_structs.contains_key(sid)
+        {
+            let num_bytes = self.checker.program.structs[*sid as usize].size;
+            self.emit_bits_bytes_eq_cond(
+                (la, ra),
+                (false, false),
+                num_bytes,
                 false,
                 (latch_bb, ne_bb),
                 span,
