@@ -151,182 +151,6 @@ pub fn reentrant_stack_args(program: &IrProgram, fid: u32) -> (u32, Vec<(usize, 
     (align_up(cur, 8), args)
 }
 
-fn validate_arm_isr_reachability(
-    program: &IrProgram,
-    callees: &[Vec<usize>],
-    main_roots: &[usize],
-    isr_roots: &[usize],
-    fn_sp_frame_size: &[Option<u32>],
-) -> Result<(), String> {
-    let n = program.functions.len();
-    if n == 0 || isr_roots.is_empty() {
-        return Ok(());
-    }
-    let mut main_reach = vec![false; n];
-    for &r in main_roots {
-        if r < n {
-            aun_ir::call_graph::mark_reachable(r, callees, &mut main_reach);
-        }
-    }
-    let mut isr_reaches: Vec<Vec<bool>> = Vec::with_capacity(isr_roots.len());
-    for &r in isr_roots {
-        let mut flags = vec![false; n];
-        if r < n {
-            aun_ir::call_graph::mark_reachable(r, callees, &mut flags);
-        }
-        isr_reaches.push(flags);
-    }
-    for i in 0..n {
-        let f = &program.functions[i];
-        if f.is_test || f.blocks.is_empty() {
-            continue;
-        }
-        // A hardware-SP `#[reentrant]` function with no static aggregate return buffer and no
-        // non-atomic depth-counter global is safe to share across `main` and ISRs (#533).
-        let rsz = type_size(program, &f.ret_ty);
-        let uses_static_ret_buf = rsz == 3 || rsz > 4;
-        let has_depth_global = f.reentrant_budget.is_some();
-        if fn_sp_frame_size[i].is_some() && !uses_static_ret_buf && !has_depth_global {
-            continue;
-        }
-        let isr_count = isr_reaches.iter().filter(|flags| flags[i]).count();
-        if main_reach[i] && isr_count > 0 {
-            return Err(format!(
-                "re-entrancy hazard: function `{}` is reachable from both `main` and an ISR (mark non-recursive helpers `#[reentrant]` so they can be cloned)",
-                f.name
-            ));
-        }
-        if isr_count >= 2 {
-            return Err(format!(
-                "re-entrancy hazard: function `{}` is reachable from multiple ISRs",
-                f.name
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Cycle-aware ARM call-tree placement (#533):
-/// - Non-reentrant functions receive static `r9`-pinned *Uchiguri* frames (`fn_ram_base`).
-/// - `#[reentrant]` functions allocate hardware SP frames (`fn_sp_frame_size`), consuming 0 bytes
-///   of static `r9` SRAM and allowing recursion when every function in a cycle is `#[reentrant]`.
-/// - Returns `(worst_case_stack_bytes, unresolved_outer_cycle_backedges)`.
-#[allow(clippy::too_many_arguments)]
-fn place_arm_call_tree(
-    fn_idx: usize,
-    is_isr_root: bool,
-    program: &IrProgram,
-    callees: &[Vec<usize>],
-    fn_ram_size: &[u32],
-    fn_sp_frame_size: &[Option<u32>],
-    fn_stack_args_size: &[u32],
-    cur_ram: u32,
-    ram_limit: u32,
-    fn_ram_base: &mut [Option<u32>],
-    ram_peak: &mut u32,
-    visit_stack: &mut Vec<usize>,
-) -> Result<(u32, Vec<(usize, u32)>), String> {
-    if let Some(pos) = visit_stack.iter().position(|&w| w == fn_idx) {
-        let cycle = &visit_stack[pos..];
-        for &w in cycle {
-            if fn_sp_frame_size[w].is_none() {
-                return Err(format!(
-                    "recursive call detected without #[reentrant] on ARM (function `{}`)",
-                    program.functions[w].name
-                ));
-            }
-        }
-        let cycle_per_iter_stack: u32 = cycle.iter().fold(0u32, |acc, &w| {
-            acc.saturating_add(32)
-                .saturating_add(fn_sp_frame_size[w].unwrap_or(0))
-                .saturating_add(fn_stack_args_size[w])
-        });
-        let enforced_min = cycle
-            .iter()
-            .filter_map(|&w| program.functions[w].reentrant_budget)
-            .filter(|b| b.enforced)
-            .map(|b| u32::from(b.max_depth))
-            .min();
-        let any_min = cycle
-            .iter()
-            .filter_map(|&w| program.functions[w].reentrant_budget)
-            .map(|b| u32::from(b.max_depth))
-            .min();
-        let depth_mult = enforced_min.or(any_min).unwrap_or(1);
-        return Ok((
-            0,
-            vec![(pos, depth_mult.saturating_mul(cycle_per_iter_stack))],
-        ));
-    }
-
-    let eff_end = if fn_sp_frame_size[fn_idx].is_some() {
-        cur_ram
-    } else {
-        let actual_base = align_up(cur_ram, 4);
-        let eff = fn_ram_base[fn_idx].map_or(actual_base, |p| p.max(actual_base));
-        let end = eff
-            .checked_add(fn_ram_size[fn_idx])
-            .ok_or_else(|| "RAM address overflow during ARM Uchiguri placement".to_string())?;
-        let limit_excl = u64::from(ram_limit) + 1;
-        if u64::from(end) > limit_excl {
-            return Err(format!(
-                "RAM overflow during ARM Uchiguri placement (need 0x{end:06X}, limit 0x{ram_limit:06X})"
-            ));
-        }
-        fn_ram_base[fn_idx] = Some(eff);
-        if end > *ram_peak {
-            *ram_peak = end;
-        }
-        end
-    };
-
-    let my_pos = visit_stack.len();
-    visit_stack.push(fn_idx);
-    let mut max_child_stack = 0u32;
-    let mut self_cycle_extra = 0u32;
-    let mut outer_backedges = Vec::new();
-    for &child in &callees[fn_idx] {
-        let arg_bytes = if fn_sp_frame_size[child].is_some() {
-            fn_stack_args_size[child]
-        } else {
-            0
-        };
-        let (child_stk, child_backedges) = place_arm_call_tree(
-            child,
-            false,
-            program,
-            callees,
-            fn_ram_size,
-            fn_sp_frame_size,
-            fn_stack_args_size,
-            eff_end,
-            ram_limit,
-            fn_ram_base,
-            ram_peak,
-            visit_stack,
-        )?;
-        max_child_stack = max_child_stack.max(arg_bytes.saturating_add(child_stk));
-        for (anc_pos, extra) in child_backedges {
-            if anc_pos == my_pos {
-                self_cycle_extra = self_cycle_extra.max(extra);
-            } else {
-                outer_backedges.push((anc_pos, extra));
-            }
-        }
-    }
-    visit_stack.pop();
-
-    let self_frame_stack = if is_isr_root {
-        0
-    } else {
-        32u32.saturating_add(fn_sp_frame_size[fn_idx].unwrap_or(0))
-    };
-    let total = self_frame_stack
-        .saturating_add(self_cycle_extra)
-        .saturating_add(max_child_stack);
-    Ok((total, outer_backedges))
-}
-
 fn eval_init_bytes_le(program: &IrProgram, g: &IrGlobal) -> Vec<u8> {
     let sz = program.type_size_u32(&g.ty) as usize;
     let mut raw = vec![0u8; sz];
@@ -710,12 +534,18 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
     {
         main_roots.push(pi);
     }
-    validate_arm_isr_reachability(
+    aun_ir::call_graph::validate_disjoint_isr_reachability_with_filter(
         program,
         &callees,
         &main_roots,
         &isr_roots,
-        &fn_sp_frame_size,
+        |i| {
+            let f = &program.functions[i];
+            let rsz = type_size(program, &f.ret_ty);
+            let uses_static_ret_buf = rsz == 3 || rsz > 4;
+            let has_depth_global = f.reentrant_budget.is_some();
+            fn_sp_frame_size[i].is_some() && !uses_static_ret_buf && !has_depth_global
+        },
     )?;
 
     // Partition functions into contexts (0 = main/default, 1 + i = isr_roots[i]) so each
@@ -759,20 +589,26 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
     let mut fn_ram_base: Vec<Option<u32>> = vec![None; program.functions.len()];
     let mut frame_peak = frame_cur;
     let mut visit_stack = Vec::new();
+    let tree_cfg = aun_ir::call_graph::SpFrameTreeConfig {
+        program,
+        callees: &callees,
+        fn_ram_size: &fn_ram_size,
+        fn_sp_frame_size: &fn_sp_frame_size,
+        fn_stack_args_size: &fn_stack_args_size,
+        ram_limit: frame_region_limit,
+        align: 4,
+        call_frame_stack_bytes: 32,
+        arch_label: "ARM",
+    };
 
     // Each non-ISR call pushes `{used r4..r8,r10..r11, lr}` (up to 32 bytes) onto MSP,
     // plus any SP-relative frame & outgoing stack args for `#[reentrant]` functions (#533).
     let mut max_main_stack = if let Some(m) = main_idx {
-        place_arm_call_tree(
+        aun_ir::call_graph::place_single_space_tree_with_sp_frames(
             m,
             false,
-            program,
-            &callees,
-            &fn_ram_size,
-            &fn_sp_frame_size,
-            &fn_stack_args_size,
+            &tree_cfg,
             frame_cur,
-            frame_region_limit,
             &mut fn_ram_base,
             &mut frame_peak,
             &mut visit_stack,
@@ -782,16 +618,11 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
         0
     };
     if let Some(pi) = pre_init_idx {
-        let pi_stack = place_arm_call_tree(
+        let pi_stack = aun_ir::call_graph::place_single_space_tree_with_sp_frames(
             pi,
             false,
-            program,
-            &callees,
-            &fn_ram_size,
-            &fn_sp_frame_size,
-            &fn_stack_args_size,
+            &tree_cfg,
             frame_cur,
-            frame_region_limit,
             &mut fn_ram_base,
             &mut frame_peak,
             &mut visit_stack,
@@ -816,16 +647,11 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
             isr_start = end;
             frame_peak = frame_peak.max(end);
         }
-        let depth = place_arm_call_tree(
+        let depth = aun_ir::call_graph::place_single_space_tree_with_sp_frames(
             isr_root,
             true,
-            program,
-            &callees,
-            &fn_ram_size,
-            &fn_sp_frame_size,
-            &fn_stack_args_size,
+            &tree_cfg,
             isr_start,
-            frame_region_limit,
             &mut fn_ram_base,
             &mut frame_peak,
             &mut visit_stack,

@@ -1,7 +1,7 @@
 //! Big-endian, even-aligned 32-bit *Uchiguri* RAM layout and static stack depth proof
 //! for Motorola 68000 (`m68k`).
 
-use aun_ir::{IrGlobal, IrInst, IrProgram, IrType, M68kVariant, TargetCpu, ValueId};
+use aun_ir::{IrGlobal, IrProgram, IrType, M68kVariant, TargetCpu, ValueId};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -306,35 +306,17 @@ pub fn compute_layout(
         0
     };
 
-    // Compute per-function RAM frame demands (all >= 2B values even-aligned).
-    let mut fn_slot_rel: Vec<Vec<u32>> = vec![Vec::new(); program.functions.len()];
-    let mut fn_val_rel: Vec<Vec<(ValueId, u16, u32)>> = vec![Vec::new(); program.functions.len()];
-    let mut fn_ram_size: Vec<u32> = vec![0; program.functions.len()];
+    // Compute per-function RAM frame demands via shared liveness-colored Uchiguri frame allocation
+    // (all >= 2B values even-aligned for 68000).
+    let mut fn_slot_rel: Vec<Vec<u32>> = Vec::with_capacity(program.functions.len());
+    let mut fn_val_rel: Vec<Vec<(ValueId, u16, u32)>> = Vec::with_capacity(program.functions.len());
+    let mut fn_ram_size: Vec<u32> = Vec::with_capacity(program.functions.len());
 
-    for (idx, f) in program.functions.iter().enumerate() {
-        let mut f_ram = 0u32;
-        for slot in &f.locals {
-            let sz = type_size(program, &slot.ty).max(1) as u32;
-            let align = if sz >= 2 { 2 } else { 1 };
-            f_ram = align_up(f_ram, align);
-            fn_slot_rel[idx].push(f_ram);
-            f_ram += sz;
-        }
-        let mut seen_vals = HashSet::new();
-        for bb in &f.blocks {
-            for inst in &bb.insts {
-                if let Some((vid, sz)) = inst_dst_and_size(program, inst)
-                    && seen_vals.insert(vid)
-                {
-                    let bsz = sz.max(1) as u32;
-                    let align = if bsz >= 2 { 2 } else { 1 };
-                    f_ram = align_up(f_ram, align);
-                    fn_val_rel[idx].push((vid, sz.max(1), f_ram));
-                    f_ram += bsz;
-                }
-            }
-        }
-        fn_ram_size[idx] = align_up(f_ram, 2);
+    for f in &program.functions {
+        let fl = aun_ir::frame_alloc::layout_function_frame(program, f, 2, 2);
+        fn_ram_size.push(fl.frame_size);
+        fn_slot_rel.push(fl.slot_offs);
+        fn_val_rel.push(fl.val_offs);
     }
 
     let mut fn_ram_base: Vec<Option<u32>> = vec![None; program.functions.len()];
@@ -436,10 +418,4 @@ pub fn compute_layout(
         irq_levels,
         ret_buf_addr,
     })
-}
-
-fn inst_dst_and_size(program: &IrProgram, inst: &IrInst) -> Option<(ValueId, u16)> {
-    program
-        .inst_dst_and_size(inst)
-        .map(|(d, sz)| (d, sz.max(1)))
 }

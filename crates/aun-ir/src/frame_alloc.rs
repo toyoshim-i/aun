@@ -18,6 +18,24 @@ pub struct FunctionFrameLayout {
     pub val_offs: Vec<(ValueId, u16, u32)>,
 }
 
+/// Address-space placement of a local slot or SSA temporary inside a dual-space frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DualSpaceSlot {
+    /// Short-addressable fast space (e.g. Direct Page / Zero Page).
+    Fast(u32),
+    /// General RAM spill space (e.g. WRAM / ARAM).
+    Main(u32),
+}
+
+/// Computed intra-function relative offsets for a dual-space (Fast DP/ZP + Main RAM) *Uchiguri* frame.
+#[derive(Debug, Clone)]
+pub struct DualSpaceFrameLayout {
+    pub fast_size: u32,
+    pub main_size: u32,
+    pub slot_offs: Vec<DualSpaceSlot>,
+    pub val_offs: Vec<(ValueId, u16, DualSpaceSlot)>,
+}
+
 fn align_up(addr: u32, align: u32) -> u32 {
     if align <= 1 {
         return addr;
@@ -173,7 +191,284 @@ pub fn layout_function_frame_with_byte_priority(
         };
     }
 
-    // 3. Build CFG successor/predecessor maps and Phi-edge copy tables.
+    let interfere = build_interference_graph(func, num_objs, &slot_to_obj, &val_to_obj);
+
+    // Greedy first-fit offset packing (largest alignment & size first to reduce fragmentation).
+    // When `byte_first` is enabled (e.g. pi32v2 where b[r15+imm] <= 255, h[r15+imm] <= 510,
+    // [r15+imm] <= 1020), prioritize 1-byte slots first and 2-byte halfword slots second (#919).
+    let mut order: Vec<usize> = (0..num_objs).collect();
+    let narrow_tier = |sz: u32| -> u8 {
+        if !byte_first {
+            2
+        } else if sz == 1 {
+            0
+        } else if sz == 2 {
+            1
+        } else {
+            2
+        }
+    };
+    order.sort_unstable_by(|&a, &b| {
+        narrow_tier(obj_sizes[a])
+            .cmp(&narrow_tier(obj_sizes[b]))
+            .then_with(|| obj_aligns[b].cmp(&obj_aligns[a]))
+            .then_with(|| obj_sizes[b].cmp(&obj_sizes[a]))
+            .then_with(|| a.cmp(&b))
+    });
+
+    let (obj_offs, max_end) =
+        pack_colored_pool(&order, pinned_cur, &obj_sizes, &obj_aligns, &interfere);
+
+    for (si, opt_obj) in slot_to_obj.iter().enumerate() {
+        if let Some(obj) = opt_obj {
+            slot_offs[si] = obj_offs[*obj].unwrap_or(pinned_cur);
+        }
+    }
+    let val_offs: Vec<(ValueId, u16, u32)> = val_defs
+        .into_iter()
+        .map(|(vid, sz, obj)| (vid, sz, obj_offs[obj].unwrap_or(pinned_cur)))
+        .collect();
+
+    FunctionFrameLayout {
+        frame_size: align_up(max_end, frame_align),
+        slot_offs,
+        val_offs,
+    }
+}
+
+/// Computes a liveness-colored dual-space *Uchiguri* frame layout for targets with a
+/// small fast page (Direct Page / Zero Page) backed by general RAM (`65816`, `spc700`).
+///
+/// - Parameter slots and `AddrLocal`-escaped locals are pinned in their assigned pool.
+/// - Non-pinned locals in each pool are liveness-colored via exact backward CFG liveness.
+/// - Small (`<= 4B`) SSA temporaries are liveness-colored as a contiguous unit and placed
+///   in the fast pool when the span fits `fast_total_budget`, preventing multi-byte values
+///   from straddling the fast/main boundary; larger (`> 4B`) SSA temporaries are liveness-
+///   colored directly in the main RAM pool.
+pub fn layout_dual_space_function_frame(
+    program: &IrProgram,
+    func: &IrFunction,
+    fast_local_budget: u32,
+    fast_total_budget: u32,
+    is_explicit_fast: impl Fn(Option<&str>) -> bool,
+    is_explicit_main: impl Fn(Option<&str>) -> bool,
+    is_fast_preferred: impl Fn(&crate::IrType) -> bool,
+) -> DualSpaceFrameLayout {
+    let mut escaped_slots: HashSet<SlotId> = HashSet::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let IrInst::AddrLocal { slot, .. } = inst {
+                escaped_slots.insert(*slot);
+            }
+        }
+    }
+
+    let mut slot_offs = vec![DualSpaceSlot::Main(0); func.locals.len()];
+    let mut fast_pinned_cur = 0u32;
+    let mut main_pinned_cur = 0u32;
+
+    let mut slot_to_obj: Vec<Option<usize>> = vec![None; func.locals.len()];
+    let mut obj_sizes: Vec<u32> = Vec::new();
+    let mut obj_aligns: Vec<u32> = Vec::new();
+    let mut fast_local_objs: Vec<(usize, bool /* explicit */)> = Vec::new();
+    let mut main_local_objs: Vec<usize> = Vec::new();
+
+    for (si, loc) in func.locals.iter().enumerate() {
+        let sz = program.type_size_u32(&loc.ty).max(1);
+        let sp = loc.space.as_deref();
+        let explicit_fast = is_explicit_fast(sp);
+        let explicit_main = is_explicit_main(sp);
+        let wants_fast = explicit_fast || (!explicit_main && is_fast_preferred(&loc.ty));
+        let is_pinned = si < func.param_count || escaped_slots.contains(&(si as SlotId));
+
+        if is_pinned {
+            if explicit_fast || (wants_fast && fast_pinned_cur + sz <= fast_local_budget) {
+                slot_offs[si] = DualSpaceSlot::Fast(fast_pinned_cur);
+                fast_pinned_cur += sz;
+            } else {
+                slot_offs[si] = DualSpaceSlot::Main(main_pinned_cur);
+                main_pinned_cur += sz;
+            }
+        } else {
+            let obj = obj_sizes.len();
+            slot_to_obj[si] = Some(obj);
+            obj_sizes.push(sz);
+            obj_aligns.push(1);
+            if wants_fast {
+                fast_local_objs.push((obj, explicit_fast));
+            } else {
+                main_local_objs.push(obj);
+            }
+        }
+    }
+
+    let mut val_defs: Vec<(ValueId, u16, usize)> = Vec::new();
+    let mut val_to_obj: HashMap<ValueId, usize> = HashMap::new();
+    let mut small_val_objs: Vec<usize> = Vec::new();
+    let mut large_val_objs: Vec<usize> = Vec::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let Some((dst, raw_sz)) = program.inst_dst_and_size(inst)
+                && !val_to_obj.contains_key(&dst)
+            {
+                let sz = raw_sz.max(1);
+                let obj = obj_sizes.len();
+                val_to_obj.insert(dst, obj);
+                val_defs.push((dst, sz, obj));
+                obj_sizes.push(u32::from(sz));
+                obj_aligns.push(1);
+                if sz <= 4 {
+                    small_val_objs.push(obj);
+                } else {
+                    large_val_objs.push(obj);
+                }
+            }
+        }
+    }
+
+    let num_objs = obj_sizes.len();
+    if num_objs == 0 {
+        return DualSpaceFrameLayout {
+            fast_size: fast_pinned_cur,
+            main_size: main_pinned_cur,
+            slot_offs,
+            val_offs: Vec::new(),
+        };
+    }
+
+    let interfere = build_interference_graph(func, num_objs, &slot_to_obj, &val_to_obj);
+
+    // 1. Color fast-pool locals (explicit first, then largest first); overflow non-explicit
+    //    locals into `main_local_objs` if they would exceed `fast_local_budget`.
+    fast_local_objs.sort_unstable_by(|&(a, ea), &(b, eb)| {
+        eb.cmp(&ea)
+            .then_with(|| obj_sizes[b].cmp(&obj_sizes[a]))
+            .then_with(|| a.cmp(&b))
+    });
+    let mut obj_placement: Vec<Option<DualSpaceSlot>> = vec![None; num_objs];
+    let mut fast_offs: Vec<Option<u32>> = vec![None; num_objs];
+    let mut fast_locals_end = fast_pinned_cur;
+    let mut occupied: Vec<(u32, u32)> = Vec::new();
+
+    for (u, explicit) in fast_local_objs {
+        let sz = obj_sizes[u];
+        occupied.clear();
+        interfere[u].for_each_set(|v| {
+            if let Some(vo) = fast_offs[v] {
+                occupied.push((vo, vo + obj_sizes[v]));
+            }
+        });
+        occupied.sort_unstable_by_key(|&(s, _)| s);
+        let mut cand = fast_pinned_cur;
+        for &(s, e) in &occupied {
+            if cand + sz <= s {
+                break;
+            }
+            if cand < e {
+                cand = e;
+            }
+        }
+        if !explicit && cand + sz > fast_local_budget {
+            main_local_objs.push(u);
+        } else {
+            fast_offs[u] = Some(cand);
+            obj_placement[u] = Some(DualSpaceSlot::Fast(cand));
+            fast_locals_end = fast_locals_end.max(cand + sz);
+        }
+    }
+
+    // 2. Color main-pool locals starting at `main_pinned_cur`.
+    main_local_objs
+        .sort_unstable_by(|&a, &b| obj_sizes[b].cmp(&obj_sizes[a]).then_with(|| a.cmp(&b)));
+    let (main_local_offs, main_locals_end) = pack_colored_pool(
+        &main_local_objs,
+        main_pinned_cur,
+        &obj_sizes,
+        &obj_aligns,
+        &interfere,
+    );
+    for &u in &main_local_objs {
+        if let Some(off) = main_local_offs[u] {
+            obj_placement[u] = Some(DualSpaceSlot::Main(off));
+        }
+    }
+
+    // 3. Color small (`<= 4B`) SSA values as one contiguous span; place in Fast if it fits
+    //    `fast_total_budget`, otherwise spill the whole small-SSA span to Main.
+    small_val_objs
+        .sort_unstable_by(|&a, &b| obj_sizes[b].cmp(&obj_sizes[a]).then_with(|| a.cmp(&b)));
+    let (small_rel_offs, small_span) =
+        pack_colored_pool(&small_val_objs, 0, &obj_sizes, &obj_aligns, &interfere);
+    let mut fast_size = fast_locals_end;
+    let mut main_size = main_locals_end;
+    if small_span > 0 {
+        if fast_locals_end + small_span <= fast_total_budget {
+            for &u in &small_val_objs {
+                if let Some(rel) = small_rel_offs[u] {
+                    obj_placement[u] = Some(DualSpaceSlot::Fast(fast_locals_end + rel));
+                }
+            }
+            fast_size = fast_locals_end + small_span;
+        } else {
+            for &u in &small_val_objs {
+                if let Some(rel) = small_rel_offs[u] {
+                    obj_placement[u] = Some(DualSpaceSlot::Main(main_locals_end + rel));
+                }
+            }
+            main_size = main_locals_end + small_span;
+        }
+    }
+
+    // 4. Color large (`> 4B`) SSA values directly into Main starting at `main_size`.
+    if !large_val_objs.is_empty() {
+        large_val_objs
+            .sort_unstable_by(|&a, &b| obj_sizes[b].cmp(&obj_sizes[a]).then_with(|| a.cmp(&b)));
+        let (large_offs, new_main_end) = pack_colored_pool(
+            &large_val_objs,
+            main_size,
+            &obj_sizes,
+            &obj_aligns,
+            &interfere,
+        );
+        for &u in &large_val_objs {
+            if let Some(off) = large_offs[u] {
+                obj_placement[u] = Some(DualSpaceSlot::Main(off));
+            }
+        }
+        main_size = new_main_end;
+    }
+
+    for (si, opt_obj) in slot_to_obj.iter().enumerate() {
+        if let Some(obj) = opt_obj {
+            slot_offs[si] = obj_placement[*obj].unwrap_or(DualSpaceSlot::Main(main_pinned_cur));
+        }
+    }
+    let val_offs: Vec<(ValueId, u16, DualSpaceSlot)> = val_defs
+        .into_iter()
+        .map(|(vid, sz, obj)| {
+            (
+                vid,
+                sz,
+                obj_placement[obj].unwrap_or(DualSpaceSlot::Main(main_locals_end)),
+            )
+        })
+        .collect();
+
+    DualSpaceFrameLayout {
+        fast_size,
+        main_size,
+        slot_offs,
+        val_offs,
+    }
+}
+
+fn build_interference_graph(
+    func: &IrFunction,
+    num_objs: usize,
+    slot_to_obj: &[Option<usize>],
+    val_to_obj: &HashMap<ValueId, usize>,
+) -> Vec<BitSet> {
+    // Build CFG successor/predecessor maps and Phi-edge copy tables.
     let num_blocks = func.blocks.len();
     let mut id_to_bi: HashMap<BlockId, usize> = HashMap::with_capacity(num_blocks);
     for (bi, bb) in func.blocks.iter().enumerate() {
@@ -204,8 +499,6 @@ pub fn layout_function_frame_with_byte_priority(
         }
     }
 
-    // `phi_dsts[bi]` = all Phi dst objects in block `bi`.
-    // `phi_edge_copies[(pred_bi, succ_bi)]` = `(dst_obj, src_obj)` copied on `pred_bi -> succ_bi`.
     let mut phi_dsts: Vec<Vec<usize>> = vec![Vec::new(); num_blocks];
     let mut phi_edge_copies: HashMap<(usize, usize), Vec<(usize, usize)>> = HashMap::new();
     for (bi, bb) in func.blocks.iter().enumerate() {
@@ -228,7 +521,7 @@ pub fn layout_function_frame_with_byte_priority(
         }
     }
 
-    // 4. Backward dataflow liveness fixed-point over CFG.
+    // Backward dataflow liveness fixed-point over CFG.
     let mut live_in: Vec<BitSet> = (0..num_blocks).map(|_| BitSet::new(num_objs)).collect();
     let mut live_out: Vec<BitSet> = (0..num_blocks).map(|_| BitSet::new(num_objs)).collect();
 
@@ -263,7 +556,7 @@ pub fn layout_function_frame_with_byte_priority(
                 if matches!(inst, IrInst::Phi { .. }) {
                     continue;
                 }
-                step_liveness_backward(inst, &slot_to_obj, &val_to_obj, &mut cur);
+                step_liveness_backward(inst, slot_to_obj, val_to_obj, &mut cur);
             }
 
             if live_out[bi].union_from(&out) {
@@ -278,7 +571,7 @@ pub fn layout_function_frame_with_byte_priority(
         }
     }
 
-    // 5. Build exact interference graph.
+    // Build exact interference graph.
     let mut interfere: Vec<BitSet> = (0..num_objs).map(|_| BitSet::new(num_objs)).collect();
     let add_edge = |interfere: &mut [BitSet], a: usize, b: usize| {
         if a != b {
@@ -288,8 +581,6 @@ pub fn layout_function_frame_with_byte_priority(
     };
 
     for bi in 0..num_blocks {
-        // Phi edge interference: all dsts/srcs on an edge interfere with each other and with
-        // every live-through value entering `si`, so sequential phi copies never clobber sources.
         for &si in &succs[bi] {
             if let Some(copies) = phi_edge_copies.get(&(bi, si)) {
                 let mut live_through = live_in[si].clone();
@@ -320,11 +611,7 @@ pub fn layout_function_frame_with_byte_priority(
             if matches!(inst, IrInst::Phi { .. }) {
                 continue;
             }
-            // Any defined object interferes with everything live immediately after this inst
-            // (including dead defs, since codegen still writes to the dst slot) AND with this
-            // instruction's own inputs so multi-step lowerings (e.g. MakeSlice) never clobber an
-            // input before reading it.
-            if let Some(d_obj) = inst_def_obj(inst, &slot_to_obj, &val_to_obj) {
+            if let Some(d_obj) = inst_def_obj(inst, slot_to_obj, val_to_obj) {
                 cur.for_each_set(|v| add_edge(&mut interfere, d_obj, v));
                 if let IrInst::LoadLocal { slot, .. } = inst
                     && let Some(Some(o)) = slot_to_obj.get(*slot as usize)
@@ -338,38 +625,25 @@ pub fn layout_function_frame_with_byte_priority(
                 });
                 cur.remove(d_obj);
             }
-            inst_add_use_objs(inst, &slot_to_obj, &val_to_obj, &mut cur);
+            inst_add_use_objs(inst, slot_to_obj, val_to_obj, &mut cur);
         }
     }
 
-    // 6. Greedy first-fit offset packing (largest alignment & size first to reduce fragmentation).
-    // When `byte_first` is enabled (e.g. pi32v2 where b[r15+imm] <= 255, h[r15+imm] <= 510,
-    // [r15+imm] <= 1020), prioritize 1-byte slots first and 2-byte halfword slots second (#919).
-    let mut order: Vec<usize> = (0..num_objs).collect();
-    let narrow_tier = |sz: u32| -> u8 {
-        if !byte_first {
-            2
-        } else if sz == 1 {
-            0
-        } else if sz == 2 {
-            1
-        } else {
-            2
-        }
-    };
-    order.sort_unstable_by(|&a, &b| {
-        narrow_tier(obj_sizes[a])
-            .cmp(&narrow_tier(obj_sizes[b]))
-            .then_with(|| obj_aligns[b].cmp(&obj_aligns[a]))
-            .then_with(|| obj_sizes[b].cmp(&obj_sizes[a]))
-            .then_with(|| a.cmp(&b))
-    });
+    interfere
+}
 
-    let mut obj_offs: Vec<Option<u32>> = vec![None; num_objs];
-    let mut max_end = pinned_cur;
+fn pack_colored_pool(
+    order: &[usize],
+    base_off: u32,
+    obj_sizes: &[u32],
+    obj_aligns: &[u32],
+    interfere: &[BitSet],
+) -> (Vec<Option<u32>>, u32) {
+    let mut obj_offs: Vec<Option<u32>> = vec![None; obj_sizes.len()];
+    let mut max_end = base_off;
     let mut occupied: Vec<(u32, u32)> = Vec::new();
 
-    for u in order {
+    for &u in order {
         let sz = obj_sizes[u];
         let align = obj_aligns[u];
         occupied.clear();
@@ -380,7 +654,7 @@ pub fn layout_function_frame_with_byte_priority(
         });
         occupied.sort_unstable_by_key(|&(s, _)| s);
 
-        let mut cand = align_up(pinned_cur, align);
+        let mut cand = align_up(base_off, align);
         for &(s, e) in &occupied {
             if cand + sz <= s {
                 break;
@@ -393,21 +667,7 @@ pub fn layout_function_frame_with_byte_priority(
         max_end = max_end.max(cand + sz);
     }
 
-    for (si, opt_obj) in slot_to_obj.iter().enumerate() {
-        if let Some(obj) = opt_obj {
-            slot_offs[si] = obj_offs[*obj].unwrap_or(pinned_cur);
-        }
-    }
-    let val_offs: Vec<(ValueId, u16, u32)> = val_defs
-        .into_iter()
-        .map(|(vid, sz, obj)| (vid, sz, obj_offs[obj].unwrap_or(pinned_cur)))
-        .collect();
-
-    FunctionFrameLayout {
-        frame_size: align_up(max_end, frame_align),
-        slot_offs,
-        val_offs,
-    }
+    (obj_offs, max_end)
 }
 
 fn inst_def_obj(
@@ -620,5 +880,78 @@ mod tests {
         for &(_, _, off) in &fl.val_offs {
             assert!(off >= 8);
         }
+    }
+
+    #[test]
+    fn dual_space_colors_non_overlapping_small_ssa_in_fast_pool_and_spills_aggregates() {
+        let mut prog = IrProgram::default();
+        let u16t = IrType::Int(IntType::U16);
+        let arr16 = IrType::Array {
+            elem: Box::new(IrType::Int(IntType::U8)),
+            len: 16,
+        };
+        let func = make_fn(
+            "dual_space",
+            1,
+            vec![
+                LocalSlot::new(0, "p".to_string(), u16t.clone(), false),
+                LocalSlot::new(1, "buf".to_string(), arr16.clone(), true),
+            ],
+            vec![BasicBlock {
+                id: 0,
+                insts: vec![
+                    IrInst::ConstInt {
+                        dst: 0,
+                        val: 1,
+                        ty: u16t.clone(),
+                    },
+                    IrInst::BinOp {
+                        dst: 1,
+                        op: IrBinOp::Add,
+                        mode: ArithMode::Wrapping,
+                        ty: u16t.clone(),
+                        lhs: 0,
+                        rhs: 0,
+                        site_id: 0,
+                    },
+                    IrInst::BinOp {
+                        dst: 2,
+                        op: IrBinOp::Add,
+                        mode: ArithMode::Wrapping,
+                        ty: u16t.clone(),
+                        lhs: 1,
+                        rhs: 1,
+                        site_id: 0,
+                    },
+                    IrInst::LoadLocal {
+                        dst: 3,
+                        slot: 1,
+                        ty: arr16.clone(),
+                    },
+                ],
+                term: Terminator::Return(Some(2)),
+            }],
+            4,
+        );
+        prog.functions.push(func);
+        let fl = layout_dual_space_function_frame(
+            &prog,
+            &prog.functions[0],
+            48,
+            64,
+            |_| false,
+            |_| false,
+            |ty| matches!(ty, IrType::Int(_)),
+        );
+        // Param `p` (2B) pinned in Fast(0); large array `buf` (16B) placed in Main(0).
+        assert_eq!(fl.slot_offs[0], DualSpaceSlot::Fast(0));
+        assert_eq!(fl.slot_offs[1], DualSpaceSlot::Main(0));
+        // 3 sequential u16 SSA values color into 4B (not 6B) in Fast starting at 2 -> fast_size == 6.
+        assert_eq!(fl.fast_size, 6);
+        let find_val = |vid: ValueId| fl.val_offs.iter().find(|v| v.0 == vid).unwrap().2;
+        assert_eq!(find_val(0), find_val(2));
+        assert!(matches!(find_val(0), DualSpaceSlot::Fast(_)));
+        // 16B aggregate SSA value spills to Main.
+        assert!(matches!(find_val(3), DualSpaceSlot::Main(_)));
     }
 }

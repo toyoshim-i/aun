@@ -1,7 +1,8 @@
 //! Unified Direct Page (`$00..=$EF`) / ARAM memory model, call-graph *Uchiguri* layout,
 //! and compile-time 256-byte hardware stack depth proof for Sony SPC700.
 
-use aun_ir::{IrGlobal, IrInst, IrProgram, IrType, Spc700Variant, TargetCpu, ValueId};
+use aun_ir::frame_alloc::DualSpaceSlot;
+use aun_ir::{IrGlobal, IrProgram, IrType, Spc700Variant, TargetCpu, ValueId};
 use std::collections::{HashMap, HashSet};
 
 /// Compiler-reserved Direct Page scratch (`$00..=$0F`; `$F0..=$FF` are S-SMP MMIO registers).
@@ -239,61 +240,26 @@ pub fn compute_layout(
         0
     };
 
-    #[derive(Clone, Copy)]
-    enum SlotRegion {
-        Dp(u16),
-        Ram(u16),
-    }
-    let mut fn_slot_rel: Vec<Vec<SlotRegion>> = vec![Vec::new(); program.functions.len()];
-    let mut fn_val_rel: Vec<Vec<(ValueId, u16, SlotRegion)>> =
-        vec![Vec::new(); program.functions.len()];
-    let mut fn_dp_size: Vec<u16> = vec![0; program.functions.len()];
-    let mut fn_ram_size: Vec<u16> = vec![0; program.functions.len()];
+    let mut fn_slot_rel: Vec<Vec<DualSpaceSlot>> = Vec::with_capacity(program.functions.len());
+    let mut fn_val_rel: Vec<Vec<(ValueId, u16, DualSpaceSlot)>> =
+        Vec::with_capacity(program.functions.len());
+    let mut fn_dp_size: Vec<u16> = Vec::with_capacity(program.functions.len());
+    let mut fn_ram_size: Vec<u16> = Vec::with_capacity(program.functions.len());
 
-    for (idx, f) in program.functions.iter().enumerate() {
-        let mut f_dp = 0u16;
-        let mut f_ram = 0u16;
-        let mut rels = Vec::with_capacity(f.locals.len());
-        for loc in &f.locals {
-            let sz = type_size(program, &loc.ty).max(1);
-            let local_sp = loc.space.as_deref();
-            let explicit_dp = matches!(
-                local_sp,
-                Some("DirectPage") | Some("ZeroPage") | Some("DP") | Some("ZP")
-            );
-            let explicit_ram = matches!(local_sp, Some("ARam") | Some("Ram") | Some("WorkRam"));
-            if explicit_dp
-                || (!explicit_ram && is_dp_preferred_ty(program, &loc.ty) && f_dp + sz <= 48)
-            {
-                rels.push(SlotRegion::Dp(f_dp));
-                f_dp += sz;
-            } else {
-                rels.push(SlotRegion::Ram(f_ram));
-                f_ram += sz;
-            }
-        }
-        let mut seen_vals = HashSet::new();
-        let mut vrels = Vec::new();
-        for bb in &f.blocks {
-            for inst in &bb.insts {
-                if let Some((vid, sz)) = inst_dst_and_size(program, inst)
-                    && seen_vals.insert(vid)
-                {
-                    let sz = sz.max(1);
-                    if sz <= 4 && f_dp + sz <= 64 {
-                        vrels.push((vid, sz, SlotRegion::Dp(f_dp)));
-                        f_dp += sz;
-                    } else {
-                        vrels.push((vid, sz, SlotRegion::Ram(f_ram)));
-                        f_ram += sz;
-                    }
-                }
-            }
-        }
-        fn_slot_rel[idx] = rels;
-        fn_val_rel[idx] = vrels;
-        fn_dp_size[idx] = f_dp;
-        fn_ram_size[idx] = f_ram;
+    for f in &program.functions {
+        let fl = aun_ir::frame_alloc::layout_dual_space_function_frame(
+            program,
+            f,
+            48,
+            64,
+            |sp| matches!(sp, Some("DirectPage" | "ZeroPage" | "DP" | "ZP")),
+            |sp| matches!(sp, Some("ARam" | "Ram" | "WorkRam")),
+            |ty| is_dp_preferred_ty(program, ty),
+        );
+        fn_slot_rel.push(fl.slot_offs);
+        fn_val_rel.push(fl.val_offs);
+        fn_dp_size.push(fl.fast_size as u16);
+        fn_ram_size.push(fl.main_size as u16);
     }
 
     let mut fn_dp_base: Vec<Option<u16>> = vec![None; program.functions.len()];
@@ -364,15 +330,15 @@ pub fn compute_layout(
         let mut addrs = Vec::with_capacity(fn_slot_rel[idx].len());
         for rel in &fn_slot_rel[idx] {
             match *rel {
-                SlotRegion::Dp(off) => addrs.push(db + off),
-                SlotRegion::Ram(off) => addrs.push(rb + off),
+                DualSpaceSlot::Fast(off) => addrs.push(db + off as u16),
+                DualSpaceSlot::Main(off) => addrs.push(rb + off as u16),
             }
         }
         slot_addrs.push(addrs);
         for &(vid, sz, rel) in &fn_val_rel[idx] {
             let a = match rel {
-                SlotRegion::Dp(off) => db + off,
-                SlotRegion::Ram(off) => rb + off,
+                DualSpaceSlot::Fast(off) => db + off as u16,
+                DualSpaceSlot::Main(off) => rb + off as u16,
             };
             val_addrs.insert((idx as u32, vid), a);
             val_sizes.insert((idx as u32, vid), sz);
@@ -406,10 +372,4 @@ fn align_up(addr: u16, align: u16) -> u16 {
     }
     let rem = addr % align;
     if rem == 0 { addr } else { addr + (align - rem) }
-}
-
-fn inst_dst_and_size(program: &IrProgram, inst: &IrInst) -> Option<(ValueId, u16)> {
-    program
-        .inst_dst_and_size(inst)
-        .map(|(d, sz)| (d, sz.max(1)))
 }

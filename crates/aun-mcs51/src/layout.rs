@@ -112,108 +112,6 @@ impl Mcs51Layout {
     }
 }
 
-fn build_callees(program: &IrProgram) -> Vec<Vec<usize>> {
-    let n = program.functions.len();
-    let mut addr_taken_fns = Vec::new();
-    let mut seen_taken = HashSet::new();
-    for f in &program.functions {
-        for bb in &f.blocks {
-            for inst in &bb.insts {
-                if let IrInst::AddrFn {
-                    target: IrFnTarget::Fn(fid),
-                    ..
-                } = inst
-                {
-                    let c = *fid as usize;
-                    if c < n && seen_taken.insert(c) {
-                        addr_taken_fns.push(c);
-                    }
-                }
-            }
-        }
-    }
-    let mut callees = vec![Vec::new(); n];
-    for (i, f) in program.functions.iter().enumerate() {
-        let mut seen = HashSet::new();
-        for bb in &f.blocks {
-            for inst in &bb.insts {
-                match inst {
-                    IrInst::Call { func, .. } => {
-                        let c = *func as usize;
-                        if c < n && seen.insert(c) {
-                            callees[i].push(c);
-                        }
-                    }
-                    IrInst::CallIndirect { .. } => {
-                        for &c in &addr_taken_fns {
-                            if c != i && seen.insert(c) {
-                                callees[i].push(c);
-                            }
-                        }
-                    }
-                    IrInst::StateTransition {
-                        machine_id,
-                        from_state,
-                        to_state,
-                        ..
-                    } => {
-                        let mdef = &program.machines[*machine_id as usize];
-                        for anc in mdef.ancestors(*to_state) {
-                            let below = from_state.is_none_or(|from| {
-                                let lca = mdef.lca(from, *to_state);
-                                lca.is_none_or(|l| anc != l && mdef.is_ancestor(l, anc))
-                            });
-                            if below && let Some(enter_fn) = mdef.states[anc as usize].on_enter {
-                                let c = enter_fn as usize;
-                                if c < n && seen.insert(c) {
-                                    callees[i].push(c);
-                                }
-                            }
-                        }
-                        if let Some(from) = from_state {
-                            let lca = mdef.lca(*from, *to_state);
-                            for anc in mdef.ancestors(*from) {
-                                let below =
-                                    lca.is_none_or(|l| anc != l && mdef.is_ancestor(l, anc));
-                                if below && let Some(exit_fn) = mdef.states[anc as usize].on_exit {
-                                    let c = exit_fn as usize;
-                                    if c < n && seen.insert(c) {
-                                        callees[i].push(c);
-                                    }
-                                }
-                            }
-                        } else {
-                            for st in &mdef.states {
-                                if let Some(exit_fn) = st.on_exit {
-                                    let c = exit_fn as usize;
-                                    if c < n && seen.insert(c) {
-                                        callees[i].push(c);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    IrInst::StateDispatch {
-                        machine_id, method, ..
-                    } => {
-                        let mdef = &program.machines[*machine_id as usize];
-                        for st in &mdef.states {
-                            if let Some(&cid) = st.methods.get(method) {
-                                let c = cid as usize;
-                                if c < n && seen.insert(c) {
-                                    callees[i].push(c);
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    callees
-}
-
 fn collect_reachable(roots: &[usize], callees: &[Vec<usize>]) -> HashSet<usize> {
     let mut visited = HashSet::new();
     let mut stack: Vec<usize> = roots.to_vec();
@@ -1542,8 +1440,8 @@ pub fn compute_layout(
         }
     }
 
-    // Build call trees: Main tree + separate ISR trees.
-    let fn_callees = build_callees(program);
+    // Build call trees: Main tree + separate ISR trees via shared `aun_ir::call_graph`.
+    let fn_callees = aun_ir::call_graph::build_call_graph(program);
     let mut main_roots = Vec::new();
     let mut isr_roots = Vec::new();
     for f in &program.functions {

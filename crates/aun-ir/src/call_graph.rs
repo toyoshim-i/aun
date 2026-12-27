@@ -868,7 +868,7 @@ pub fn split_isr_shared_reentrant_fns(program: &mut IrProgram) {
     }
 }
 
-/// Validates that no function is reachable from both `main_roots` and any ISR root,
+/// Validates that no static-frame function is reachable from both `main_roots` and any ISR root,
 /// or from two distinct ISR roots, after [`split_isr_shared_reentrant_fns`] has run.
 ///
 /// Static-frame (*Uchiguri*) backends must call this before laying out frames so
@@ -878,6 +878,20 @@ pub fn validate_disjoint_isr_reachability(
     callees: &[Vec<usize>],
     main_roots: &[usize],
     isr_roots: &[usize],
+) -> Result<(), String> {
+    validate_disjoint_isr_reachability_with_filter(program, callees, main_roots, isr_roots, |_| {
+        false
+    })
+}
+
+/// Variant of [`validate_disjoint_isr_reachability`] allowing targets with hardware-SP
+/// `#[reentrant]` frames to exempt functions for which `is_reentrant_safe(fn_idx)` returns `true`.
+pub fn validate_disjoint_isr_reachability_with_filter(
+    program: &IrProgram,
+    callees: &[Vec<usize>],
+    main_roots: &[usize],
+    isr_roots: &[usize],
+    is_reentrant_safe: impl Fn(usize) -> bool,
 ) -> Result<(), String> {
     let n = program.functions.len();
     if n == 0 || isr_roots.is_empty() {
@@ -901,6 +915,9 @@ pub fn validate_disjoint_isr_reachability(
         if program.functions[i].is_test || program.functions[i].blocks.is_empty() {
             continue;
         }
+        if is_reentrant_safe(i) {
+            continue;
+        }
         let isr_count = isr_reaches.iter().filter(|f| f[i]).count();
         if main_reach[i] && isr_count > 0 {
             return Err(format!(
@@ -916,6 +933,147 @@ pub fn validate_disjoint_isr_reachability(
         }
     }
     Ok(())
+}
+
+/// Target configuration for [`place_single_space_tree_with_sp_frames`].
+pub struct SpFrameTreeConfig<'a> {
+    pub program: &'a IrProgram,
+    pub callees: &'a [Vec<usize>],
+    pub fn_ram_size: &'a [u32],
+    /// `Some(bytes)` for `#[reentrant]` functions allocated on hardware SP instead of static RAM.
+    pub fn_sp_frame_size: &'a [Option<u32>],
+    /// Outgoing hardware-stack argument bytes pushed by callers when invoking `#[reentrant]` callees.
+    pub fn_stack_args_size: &'a [u32],
+    pub ram_limit: u32,
+    pub align: u32,
+    /// Fixed per-call hardware stack overhead (e.g. saved callee-save registers + `lr`).
+    pub call_frame_stack_bytes: u32,
+    pub arch_label: &'a str,
+}
+
+/// Cycle-aware single-space *Uchiguri* call-tree placement supporting hardware-SP `#[reentrant]`
+/// frames (`arm` and future SP-frame targets):
+/// - Non-reentrant functions receive static *Uchiguri* frames (`fn_ram_base`).
+/// - `#[reentrant]` functions (`fn_sp_frame_size[i].is_some()`) consume 0 static RAM and allow
+///   cycles when every function on the cycle uses an SP frame, bounded by `reentrant_budget`.
+/// - Returns `(worst_case_stack_bytes, unresolved_outer_cycle_backedges)`.
+pub fn place_single_space_tree_with_sp_frames(
+    fn_idx: usize,
+    is_isr_root: bool,
+    cfg: &SpFrameTreeConfig<'_>,
+    cur_ram: u32,
+    fn_ram_base: &mut [Option<u32>],
+    ram_peak: &mut u32,
+    visit_stack: &mut Vec<usize>,
+) -> Result<(u32, Vec<(usize, u32)>), String> {
+    if let Some(pos) = visit_stack.iter().position(|&w| w == fn_idx) {
+        let cycle = &visit_stack[pos..];
+        for &w in cycle {
+            if cfg.fn_sp_frame_size[w].is_none() {
+                return Err(format!(
+                    "recursive call detected without #[reentrant] on {} (function `{}`)",
+                    cfg.arch_label, cfg.program.functions[w].name
+                ));
+            }
+        }
+        let cycle_per_iter_stack: u32 = cycle.iter().fold(0u32, |acc, &w| {
+            acc.saturating_add(cfg.call_frame_stack_bytes)
+                .saturating_add(cfg.fn_sp_frame_size[w].unwrap_or(0))
+                .saturating_add(cfg.fn_stack_args_size[w])
+        });
+        let enforced_min = cycle
+            .iter()
+            .filter_map(|&w| cfg.program.functions[w].reentrant_budget)
+            .filter(|b| b.enforced)
+            .map(|b| u32::from(b.max_depth))
+            .min();
+        let any_min = cycle
+            .iter()
+            .filter_map(|&w| cfg.program.functions[w].reentrant_budget)
+            .map(|b| u32::from(b.max_depth))
+            .min();
+        let depth_mult = enforced_min.or(any_min).unwrap_or(1);
+        return Ok((
+            0,
+            vec![(pos, depth_mult.saturating_mul(cycle_per_iter_stack))],
+        ));
+    }
+
+    let align_up = |a: u32| -> u32 {
+        if cfg.align <= 1 {
+            a
+        } else {
+            let rem = a % cfg.align;
+            if rem == 0 { a } else { a + (cfg.align - rem) }
+        }
+    };
+
+    let eff_end = if cfg.fn_sp_frame_size[fn_idx].is_some() {
+        cur_ram
+    } else {
+        let actual_base = align_up(cur_ram);
+        let eff = fn_ram_base[fn_idx].map_or(actual_base, |p| p.max(actual_base));
+        let end = eff.checked_add(cfg.fn_ram_size[fn_idx]).ok_or_else(|| {
+            format!(
+                "RAM address overflow during {} Uchiguri placement",
+                cfg.arch_label
+            )
+        })?;
+        let limit_excl = u64::from(cfg.ram_limit) + 1;
+        if u64::from(end) > limit_excl {
+            return Err(format!(
+                "RAM overflow during {} Uchiguri placement (need 0x{end:06X}, limit 0x{:06X})",
+                cfg.arch_label, cfg.ram_limit
+            ));
+        }
+        fn_ram_base[fn_idx] = Some(eff);
+        if end > *ram_peak {
+            *ram_peak = end;
+        }
+        end
+    };
+
+    let my_pos = visit_stack.len();
+    visit_stack.push(fn_idx);
+    let mut max_child_stack = 0u32;
+    let mut self_cycle_extra = 0u32;
+    let mut outer_backedges = Vec::new();
+    for &child in &cfg.callees[fn_idx] {
+        let arg_bytes = if cfg.fn_sp_frame_size[child].is_some() {
+            cfg.fn_stack_args_size[child]
+        } else {
+            0
+        };
+        let (child_stk, child_backedges) = place_single_space_tree_with_sp_frames(
+            child,
+            false,
+            cfg,
+            eff_end,
+            fn_ram_base,
+            ram_peak,
+            visit_stack,
+        )?;
+        max_child_stack = max_child_stack.max(arg_bytes.saturating_add(child_stk));
+        for (anc_pos, extra) in child_backedges {
+            if anc_pos == my_pos {
+                self_cycle_extra = self_cycle_extra.max(extra);
+            } else {
+                outer_backedges.push((anc_pos, extra));
+            }
+        }
+    }
+    visit_stack.pop();
+
+    let self_frame_stack = if is_isr_root {
+        0
+    } else {
+        cfg.call_frame_stack_bytes
+            .saturating_add(cfg.fn_sp_frame_size[fn_idx].unwrap_or(0))
+    };
+    let total = self_frame_stack
+        .saturating_add(self_cycle_extra)
+        .saturating_add(max_child_stack);
+    Ok((total, outer_backedges))
 }
 
 /// Sound DAG-aware single-space *Uchiguri* call-tree frame placement (`m68k`, `i8086`).

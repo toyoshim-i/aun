@@ -187,34 +187,23 @@ pub fn compute_layout(
         0
     };
 
-    // Compute per-function RAM frame demands.
-    let mut fn_slot_rel: Vec<Vec<u16>> = vec![Vec::new(); program.functions.len()];
-    let mut fn_val_rel: Vec<Vec<(ValueId, u16, u16)>> = vec![Vec::new(); program.functions.len()];
-    let mut fn_ram_size: Vec<u16> = vec![0; program.functions.len()];
+    // Compute per-function RAM frame demands via shared liveness-colored Uchiguri frame allocation.
+    let mut fn_slot_rel: Vec<Vec<u16>> = Vec::with_capacity(program.functions.len());
+    let mut fn_val_rel: Vec<Vec<(ValueId, u16, u16)>> = Vec::with_capacity(program.functions.len());
+    let mut fn_ram_size_u32: Vec<u32> = Vec::with_capacity(program.functions.len());
 
-    for (idx, f) in program.functions.iter().enumerate() {
-        let mut f_ram = 0u16;
-        for slot in &f.locals {
-            let sz = type_size(program, &slot.ty).max(1);
-            fn_slot_rel[idx].push(f_ram);
-            f_ram = f_ram.saturating_add(sz);
-        }
-        let mut seen = HashSet::new();
-        for bb in &f.blocks {
-            for inst in &bb.insts {
-                if let Some((vid, sz)) = inst_dst_and_size(program, inst)
-                    && seen.insert(vid)
-                {
-                    let bsz = sz.max(1);
-                    fn_val_rel[idx].push((vid, bsz, f_ram));
-                    f_ram = f_ram.saturating_add(bsz);
-                }
-            }
-        }
-        fn_ram_size[idx] = f_ram;
+    for f in &program.functions {
+        let fl = aun_ir::frame_alloc::layout_function_frame(program, f, 1, 1);
+        fn_ram_size_u32.push(fl.frame_size);
+        fn_slot_rel.push(fl.slot_offs.into_iter().map(|o| o as u16).collect());
+        fn_val_rel.push(
+            fl.val_offs
+                .into_iter()
+                .map(|(vid, sz, o)| (vid, sz, o as u16))
+                .collect(),
+        );
     }
 
-    let fn_ram_size_u32: Vec<u32> = fn_ram_size.iter().map(|&s| u32::from(s)).collect();
     let mut fn_ram_base_u32: Vec<Option<u32>> = vec![None; program.functions.len()];
     let mut ram_peak_u32 = u32::from(ram_cur);
 
@@ -425,10 +414,4 @@ pub fn compute_layout(
         val_segs,
         ret_buf_addr,
     })
-}
-
-fn inst_dst_and_size(program: &IrProgram, inst: &IrInst) -> Option<(ValueId, u16)> {
-    program
-        .inst_dst_and_size(inst)
-        .map(|(d, sz)| (d, sz.max(1)))
 }
