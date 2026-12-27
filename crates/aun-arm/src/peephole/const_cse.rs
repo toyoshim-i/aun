@@ -110,9 +110,9 @@ pub(crate) fn cse_movw_movt_after_cfg(insts: &mut Vec<ArmInst>) {
                     .map(|(r, base, _)| (r, base))
                 {
                     let (op, diff) = if full >= base {
-                        (DpOp::Add, (full - base) as i32)
+                        (DpOp::Add, i64::from(full - base))
                     } else {
-                        (DpOp::Sub, (base - full) as i32)
+                        (DpOp::Sub, i64::from(base - full))
                     };
                     insts[i] = ArmInst::Dp {
                         op,

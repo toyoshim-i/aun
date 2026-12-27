@@ -327,7 +327,7 @@ pub(crate) fn fold_add_imm_zero_mem(insts: &mut Vec<ArmInst>) {
                     if let ArmInst::Mem { addr, .. } = &mut insts[k] {
                         *addr = ArmAddr::BaseImm {
                             base: rbase,
-                            off: imm,
+                            off: imm as i32,
                             explicit_zero: imm == 0,
                         };
                     }

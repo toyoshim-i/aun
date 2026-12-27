@@ -540,7 +540,7 @@ render_voice_svf__bb39:
 render_voice_svf__bb46:
     pop {r4, r5, r6, r7, r8, r10, r11, pc}
 ";
-    let out = crate::peephole_post::post_dsp_cleanups(asm);
+    let out = crate::peephole::post::post_dsp_cleanups(asm);
     assert!(
         !out.contains("[r9, #240]") && !out.contains("[r9, #216]"),
         "issue #613: expected [r9, #240] and [r9, #216] spills/reloads eliminated:\n{out}"
@@ -554,7 +554,7 @@ render_voice_svf__bb46:
         "    mov r3, r12\n",
         "    add r2, r9, r10\n    str r7, [r2, #0]\n    mov r3, r12\n",
     );
-    let out_esc = crate::peephole_post::post_dsp_cleanups(&escaped);
+    let out_esc = crate::peephole::post::post_dsp_cleanups(&escaped);
     assert!(
         out_esc.contains("ldr r3, [r9, #216]"),
         "issue #613 soundness: escaped r9 must preserve reload of [r9, #216]:\n{out_esc}"
@@ -601,7 +601,7 @@ osc_run16__bb2:
     blo osc_run16__bb2
     pop {r4, r5, r6, r7, r8, r10, r11, pc}
 ";
-    let out = crate::peephole_post::post_dsp_cleanups(asm);
+    let out = crate::peephole::post::post_dsp_cleanups(asm);
     assert!(
         out.contains("    sub r0, r3, r11\n")
             && out.contains("    smlawb r3, r3, r2, r0\n")
@@ -615,7 +615,7 @@ osc_run16__bb2:
         "    smlawb r0, r3, r2, r12\n    ssat r3, #16, r0\n",
         "    smlawb r1, r3, r2, r12\n    ssat r3, #16, r1\n",
     );
-    let out_live = crate::peephole_post::post_dsp_cleanups(&live_r0);
+    let out_live = crate::peephole::post::post_dsp_cleanups(&live_r0);
     assert!(
         out_live.contains("[r9, #472]") && !out_live.contains("sub r0, r3, r11"),
         "issue #615 soundness: live-out r0 must not be clobbered:\n{out_live}"
@@ -825,7 +825,7 @@ osc_fm_w_sched:
     sub r4, r3, r4
     bx lr
 ";
-    let post = crate::peephole_post::schedule_and_post_cleanup(sched_asm);
+    let post = crate::peephole::post::schedule_and_post_cleanup(sched_asm);
     assert!(
         !post.contains("ldr r4, [r9, #384]"),
         "issue #723: post-schedule CSE must turn duplicate ldr r4, [r9, #384] into mov r4, r0:\n{post}"
@@ -850,7 +850,7 @@ render_voice_mix_ramp:
     str r2, [r4, #128]
     bx lr
 ";
-    let out = crate::peephole_post::fuse_interleaved_smul_add(asm);
+    let out = crate::peephole::post::fuse_interleaved_smul_add(asm);
     assert!(
         out.contains("smlawb r2, r10, r3, r2\n    asr r10, r7, #5\n"),
         "issue #727: expected smlawb placed at smulwb site before asr r10, r7, #5:\n{out}"
@@ -869,7 +869,7 @@ unsafe_interleave:
     add r2, r2, r12
     bx lr
 ";
-    let out_unsafe = crate::peephole_post::fuse_interleaved_smul_add(unsafe_asm);
+    let out_unsafe = crate::peephole::post::fuse_interleaved_smul_add(unsafe_asm);
     assert!(
         out_unsafe.contains("smulwb r12, r10, r3"),
         "issue #727 soundness: must NOT fuse when intervening insn reads rd and writes rn:\n{out_unsafe}"
@@ -894,7 +894,7 @@ hot_loop:
 hot_loop__end:
     bx lr
 ";
-    let narrowed = crate::peephole_post::narrow_dead_flag_thumb_ops(asm);
+    let narrowed = crate::peephole::narrow::narrow_dead_flag_thumb_ops(asm);
     assert!(
         narrowed.contains("lsls r3, r5, #1")
             && narrowed.contains("adds r7, r0, r3")
@@ -926,7 +926,7 @@ live_flags:
 live_flags__done:
     bx lr
 ";
-    let out_live = crate::peephole_post::narrow_dead_flag_thumb_ops(live_flags);
+    let out_live = crate::peephole::narrow::narrow_dead_flag_thumb_ops(live_flags);
     assert!(
         out_live.contains("add r2, r3, #1") && !out_live.contains("adds r2, r3, #1"),
         "issue #725 soundness: must NOT narrow add while flags are live:\n{out_live}"
@@ -989,7 +989,7 @@ __bb11:
     bne __bb11
     pop {r4, r5, r6, r7, pc}
 ";
-    let out = crate::peephole_post::fuse_interleaved_smul_add(asm);
+    let out = crate::peephole::post::fuse_interleaved_smul_add(asm);
     assert!(
         out.contains("smlawb r2, r10, r3, r2") && !out.contains("smulwb r12"),
         "issue #735: expected smulwb r12 + 2-op add r2, r12 to fuse into smlawb across loop backedge:\n{out}"

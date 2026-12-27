@@ -5,10 +5,14 @@
 
 pub(crate) mod cfg_cleanup;
 pub(crate) mod const_cse;
+pub(crate) mod narrow;
+pub(crate) mod post;
 pub(crate) mod tbb;
 
 #[cfg(test)]
 mod cfg_cleanup_tests;
+#[cfg(test)]
+mod post_tests;
 
 fn parse_arm_reg_idx(reg: &str) -> Option<usize> {
     reg.trim()
@@ -99,7 +103,7 @@ fn parse_two_reg_op<'a>(
 /// Peephole optimizer (#267, #275, #281):
 /// Per-function ARM Thumb-2 peephole pipeline (parallelized across `// fn ` chunks).
 pub(crate) fn peephole_arm(asm: &str) -> String {
-    crate::peephole_post::run_peephole_arm_parallel(asm, peephole_arm_chunk)
+    post::run_peephole_arm_parallel(asm, peephole_arm_chunk)
 }
 fn peephole_arm_chunk(asm: &str) -> String {
     let (tagged, inline_asm_blocks) = crate::codegen::inline_asm::snapshot_inline_asm_blocks(asm);
@@ -636,9 +640,8 @@ fn peephole_arm_chunk(asm: &str) -> String {
     // Pass 3: collapse power-of-2 range clamps to single-cycle `ssat`/`usat` (#292, #296, #297),
     // Collapse sat clamps, IT if-conversion, frame CSE/DSE, loop rotation, and DSP fusion.
     let sat = collapse_power_of_2_sat_clamps(&out);
-    let sat_ooo = crate::peephole_post::collapse_fallthrough_out_of_line_sat_clamps(
-        &collapse_out_of_order_sat_clamps(&sat),
-    );
+    let sat_ooo =
+        post::collapse_fallthrough_out_of_line_sat_clamps(&collapse_out_of_order_sat_clamps(&sat));
     let merged = crate::peephole_dsp::merge_single_pred_blocks(&sat_ooo);
     let it = crate::peephole_dsp::if_convert_out_of_line_clamps(&if_convert_it_clamps(&merged));
     let sat2 = crate::peephole_loop::collapse_it_sat_clamps(&it);
@@ -658,8 +661,8 @@ fn peephole_arm_chunk(asm: &str) -> String {
     } else {
         sat3
     };
-    let post = crate::peephole_post::post_dsp_cleanups(&final_dsp);
-    let scheduled = crate::peephole_post::schedule_and_post_cleanup(&post);
+    let post = post::post_dsp_cleanups(&final_dsp);
+    let scheduled = post::schedule_and_post_cleanup(&post);
     let looped = crate::peephole_loop::optimize_arm_loops(&scheduled);
     crate::codegen::inline_asm::strip_and_verify_inline_asm_blocks(&looped, &inline_asm_blocks)
 }

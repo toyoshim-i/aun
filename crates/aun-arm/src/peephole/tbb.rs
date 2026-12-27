@@ -717,7 +717,7 @@ fn lower_unguarded_dense_match_to_tbb(insts: &mut Vec<ArmInst>) {
                     op: CmpOp::Cmp,
                     lhs: rf,
                     rhs: DpRhs::Imm {
-                        val: max_val as i32,
+                        val: i64::from(max_val),
                         hex: false,
                     },
                     cond: None,

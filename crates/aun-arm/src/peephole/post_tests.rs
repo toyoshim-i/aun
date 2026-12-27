@@ -1,4 +1,4 @@
-use super::*;
+use super::post::*;
 
 #[test]
 fn issue502_reg_dead_after_looks_through_ite() {

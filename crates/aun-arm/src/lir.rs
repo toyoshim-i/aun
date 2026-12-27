@@ -428,7 +428,7 @@ impl fmt::Display for Mov16Imm {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum MovSrc {
     Reg(ArmReg),
-    Imm { val: i32, hex: bool },
+    Imm { val: i64, hex: bool },
 }
 
 impl MovSrc {
@@ -453,7 +453,7 @@ impl fmt::Display for MovSrc {
 /// Right-hand operand for 3-operand data processing / `cmp` / `mvn`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum DpRhs {
-    Imm { val: i32, hex: bool },
+    Imm { val: i64, hex: bool },
     Reg(ArmReg, Option<ShiftSpec>),
 }
 
@@ -554,6 +554,7 @@ impl DpOp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Mul3Op {
     Mul,
+    Muls,
     Sdiv,
     Udiv,
     Smmul,
@@ -577,6 +578,7 @@ impl Mul3Op {
     pub(crate) const fn prod_extra_latency(self) -> u8 {
         match self {
             Self::Mul
+            | Self::Muls
             | Self::Smmul
             | Self::Smulwb
             | Self::Smulwt
@@ -614,6 +616,7 @@ impl Mul3Op {
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Mul => "mul",
+            Self::Muls => "muls",
             Self::Sdiv => "sdiv",
             Self::Udiv => "udiv",
             Self::Smmul => "smmul",
@@ -637,6 +640,7 @@ impl Mul3Op {
     pub(crate) fn parse(mn: &str) -> Option<Self> {
         match mn {
             "mul" => Some(Self::Mul),
+            "muls" => Some(Self::Muls),
             "sdiv" => Some(Self::Sdiv),
             "udiv" => Some(Self::Udiv),
             "smmul" => Some(Self::Smmul),
@@ -1510,12 +1514,17 @@ pub(crate) fn parse_imm_i32(tok: &str) -> Option<i32> {
     }
 }
 
-fn parse_imm_with_hex(tok: &str) -> Option<(i32, bool)> {
+fn parse_imm_with_hex(tok: &str) -> Option<(i64, bool)> {
     let s = tok.trim().strip_prefix('#')?;
     if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        u32::from_str_radix(hex, 16).ok().map(|v| (v as i32, true))
+        u32::from_str_radix(hex, 16)
+            .ok()
+            .map(|v| (i64::from(v), true))
     } else {
-        s.parse::<i32>().ok().map(|v| (v, false))
+        s.parse::<i64>()
+            .ok()
+            .filter(|&v| v >= i64::from(i32::MIN) && v <= i64::from(u32::MAX))
+            .map(|v| (v, false))
     }
 }
 
@@ -1760,7 +1769,7 @@ fn parse_non_branch_with_cond(mn: &str, cond: Option<ArmCond>, ops: &[&str]) -> 
     if matches!(mn, "movw" | "movt") && ops.len() == 2 {
         let dst = ArmReg::parse(ops[0])?;
         let imm = if let Some((val, hex)) = parse_imm_with_hex(ops[1])
-            && val >= 0
+            && (0..=0xFFFF).contains(&val)
         {
             Mov16Imm::Imm {
                 val: val as u32,
@@ -1778,13 +1787,16 @@ fn parse_non_branch_with_cond(mn: &str, cond: Option<ArmCond>, ops: &[&str]) -> 
         });
     }
 
-    // 3-operand data processing: `add`/`sub`/`adc`/`sbc`/`rsb`/`and`/`orr`/`eor`/`bic`/`orn`
+    // 2- or 3-operand data processing: `add`/`sub`/`adc`/`sbc`/`rsb`/`and`/`orr`/`eor`/`bic`/`orn`
     if let Some((op, set_flags)) = DpOp::parse(mn)
-        && (3..=4).contains(&ops.len())
+        && (2..=4).contains(&ops.len())
     {
         let dst = ArmReg::parse(ops[0])?;
-        let lhs = ArmReg::parse(ops[1])?;
-        let rhs = parse_dp_rhs(&ops[2..])?;
+        let (lhs, rhs) = if ops.len() == 2 {
+            (dst, parse_dp_rhs(&ops[1..])?)
+        } else {
+            (ArmReg::parse(ops[1])?, parse_dp_rhs(&ops[2..])?)
+        };
         return Some(ArmInst::Dp {
             op,
             dst,

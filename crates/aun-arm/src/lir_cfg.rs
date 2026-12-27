@@ -236,6 +236,15 @@ pub(crate) fn prev_insn_in_bb(insts: &[ArmInst], mut before: usize) -> Option<us
     None
 }
 
+/// Returns the register bitmask of a `Push(...)` instruction, if `inst` is a push.
+#[inline]
+pub(crate) fn reg_list_mask_from_push(inst: &ArmInst) -> Option<u16> {
+    match inst {
+        ArmInst::Push(list) => Some(reg_list_mask(list)),
+        _ => None,
+    }
+}
+
 /// Parses an ARM register list (`{r4, r5, r6, lr}` or `{r4-r11, pc}`) into individual [`ArmReg`]s.
 pub(crate) fn parse_reg_list_regs(list: &str) -> Option<Vec<ArmReg>> {
     let inner = list.trim().strip_prefix('{')?.strip_suffix('}')?;
