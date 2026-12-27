@@ -34,6 +34,8 @@ impl<'a> Codegen<'a> {
         let mut const_vals: HashMap<ValueId, i64> = HashMap::new();
         let mut const_global: HashMap<ValueId, u32> = HashMap::new();
         let mut local_ptr_slot: HashMap<ValueId, SlotId> = HashMap::new();
+        let mut u32_zext_vals: std::collections::HashSet<ValueId> =
+            std::collections::HashSet::new();
         let mut use_counts: HashMap<ValueId, u32> = HashMap::new();
         let direct_call_loads = crate::layout::collect_direct_call_load_locals(self.program, func);
         for bb in &func.blocks {
@@ -50,6 +52,14 @@ impl<'a> Codegen<'a> {
                     }
                     IrInst::AddrLocal { dst, slot } => {
                         local_ptr_slot.insert(*dst, *slot);
+                    }
+                    IrInst::Cast {
+                        dst,
+                        from_ty: IrType::Int(IntType::U8 | IntType::U16),
+                        to_ty: IrType::Int(IntType::U32 | IntType::I32),
+                        ..
+                    } => {
+                        u32_zext_vals.insert(*dst);
                     }
                     _ => {}
                 }
@@ -1889,6 +1899,7 @@ impl<'a> Codegen<'a> {
                     &const_global,
                     &local_ptr_slot,
                     &const_field_addr,
+                    &u32_zext_vals,
                     &const_slices,
                     &direct_call_loads,
                 )?;

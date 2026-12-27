@@ -17,6 +17,7 @@ impl<'a> Codegen<'a> {
         const_global: &HashMap<ValueId, u32>,
         local_ptr_slot: &HashMap<ValueId, SlotId>,
         const_field_addr: &HashMap<ValueId, u16>,
+        u32_zext_vals: &std::collections::HashSet<ValueId>,
         const_slices: &HashMap<ValueId, (ValueId, ValueId)>,
         direct_call_loads: &HashMap<ValueId, SlotId>,
     ) -> Result<(), String> {
@@ -683,7 +684,17 @@ impl<'a> Codegen<'a> {
                 rhs,
                 ..
             } => {
-                self.emit_binop(fid, *dst, *op, *mode, ty, *lhs, *rhs, const_vals)?;
+                self.emit_binop(
+                    fid,
+                    *dst,
+                    *op,
+                    *mode,
+                    ty,
+                    *lhs,
+                    *rhs,
+                    const_vals,
+                    u32_zext_vals,
+                )?;
             }
             IrInst::CriticalEnter => {
                 let dis = self

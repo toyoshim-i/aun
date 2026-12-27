@@ -889,3 +889,71 @@ fn issue956_mcs51_return_store_cjne_and_xdata_offset_folding() {
         }
     }
 }
+
+#[test]
+fn issue967_mcs51_mul32_and_widening_mul16x16_use_hardware_mul_ab() {
+    let src = r#"
+        target ch559 : mcs51 {
+            space Data  : data  @ 0x08..0x7F;
+            space IData : idata @ 0x80..0xFF;
+            space XData : xdata @ 0x0000..0x17FF;
+            stack IStack @ 0x80..0xFF;
+        }
+
+        #[space(XData)]
+        static mut OUT_U32: [u32; 8] @ 0x0140;
+
+        #[inline(never)]
+        pub fn mul32_full(a: u32, b: u32) -> u32 {
+            a *% b
+        }
+
+        #[inline(never)]
+        pub fn mul_widen(x: u16, scale: u16) -> u32 {
+            (x as u32) *% (scale as u32)
+        }
+
+        pub fn main() {
+            OUT_U32[0] = mul32_full(0xFFFF_FFFFu32, 0xFFFF_FFFFu32);
+            OUT_U32[1] = mul32_full(0x1234_5678u32, 0x9ABC_DEF0u32);
+            OUT_U32[2] = mul32_full(0x00FF_00FFu32, 0x00FF_00FFu32);
+            OUT_U32[3] = mul32_full(0x8000_0001u32, 0x0001_0003u32);
+            OUT_U32[4] = mul_widen(0xFFFFu16, 0xFFFFu16);
+            OUT_U32[5] = mul_widen(0x01FFu16, 0x01FFu16);
+            OUT_U32[6] = mul_widen(12345u16, 54321u16);
+            OUT_U32[7] = mul_widen(0u16, 0xFFFFu16);
+        }
+    "#;
+
+    let expected: [u32; 8] = [
+        0xFFFF_FFFFu32.wrapping_mul(0xFFFF_FFFFu32),
+        0x1234_5678u32.wrapping_mul(0x9ABC_DEF0u32),
+        0x00FF_00FFu32.wrapping_mul(0x00FF_00FFu32),
+        0x8000_0001u32.wrapping_mul(0x0001_0003u32),
+        0xFFFFu32 * 0xFFFFu32,
+        0x01FFu32 * 0x01FFu32,
+        12345u32 * 54321u32,
+        0u32,
+    ];
+
+    for release in [false, true] {
+        let (out, sim) = compile_and_run_ch559(src, 100_000, release);
+        for (i, &exp) in expected.iter().enumerate() {
+            let base = 0x0140 + i * 4;
+            let got = u32::from_le_bytes([
+                sim.memory.xram[base],
+                sim.memory.xram[base + 1],
+                sim.memory.xram[base + 2],
+                sim.memory.xram[base + 3],
+            ]);
+            assert_eq!(got, exp, "OUT_U32[{i}] mismatch (release={release})");
+        }
+        assert!(
+            out.asm_listing.contains("__aun_mul32:")
+                && out.asm_listing.contains("__aun_mul16x16_u32:")
+                && !out.asm_listing.contains("__m32_lp:"),
+            "expected hardware MUL AB helpers without shift-and-add loop:\n{}",
+            out.asm_listing
+        );
+    }
+}

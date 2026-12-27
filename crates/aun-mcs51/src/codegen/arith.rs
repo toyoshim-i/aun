@@ -308,6 +308,7 @@ impl<'a> Codegen<'a> {
         lhs: ValueId,
         rhs: ValueId,
         const_vals: &HashMap<ValueId, i64>,
+        u32_zext_vals: &std::collections::HashSet<ValueId>,
     ) -> Result<(), String> {
         let sz = self.program.type_size(ty);
         let signed = is_signed_ty(ty);
@@ -854,14 +855,40 @@ impl<'a> Codegen<'a> {
                     }
                 }
                 4 => {
-                    self.emit_load_region_n_to_regs(lloc, 4, R2);
-                    for i in 0..4 {
-                        self.emit_load_region_byte_a(rloc, i);
-                        writeln!(self.asm, "    push acc").unwrap();
+                    let l_fits_u16 = u32_zext_vals.contains(&lhs)
+                        || lconst.is_some_and(|c| (0..=0xFFFF).contains(&c));
+                    let r_fits_u16 = u32_zext_vals.contains(&rhs)
+                        || rconst.is_some_and(|c| (0..=0xFFFF).contains(&c));
+                    if l_fits_u16 && r_fits_u16 {
+                        // Fast 16x16->32 widening multiply via 4 hardware `MUL AB` partial products
+                        // with operands in R2:R3 and R4:R5 (no stack pushes) (#967).
+                        if let Some(c) = lconst {
+                            writeln!(self.asm, "    mov r2, #0x{:02X}", (c & 0xFF) as u8).unwrap();
+                            writeln!(self.asm, "    mov r3, #0x{:02X}", ((c >> 8) & 0xFF) as u8)
+                                .unwrap();
+                        } else {
+                            self.emit_load_region_u16(lloc, R2, R3);
+                        }
+                        if let Some(c) = rconst {
+                            writeln!(self.asm, "    mov r4, #0x{:02X}", (c & 0xFF) as u8).unwrap();
+                            writeln!(self.asm, "    mov r5, #0x{:02X}", ((c >> 8) & 0xFF) as u8)
+                                .unwrap();
+                        } else {
+                            self.emit_load_region_u16(rloc, R4, R5);
+                        }
+                        self.used_helpers.insert("__aun_mul16x16_u32");
+                        writeln!(self.asm, "    lcall __aun_mul16x16_u32").unwrap();
+                        self.emit_store_region_n_from_regs(dloc, 4, R2);
+                    } else {
+                        self.emit_load_region_n_to_regs(lloc, 4, R2);
+                        for i in 0..4 {
+                            self.emit_load_region_byte_a(rloc, i);
+                            writeln!(self.asm, "    push acc").unwrap();
+                        }
+                        self.used_helpers.insert("__aun_mul32");
+                        writeln!(self.asm, "    lcall __aun_mul32").unwrap();
+                        self.emit_store_region_n_from_regs(dloc, 4, R2);
                     }
-                    self.used_helpers.insert("__aun_mul32");
-                    writeln!(self.asm, "    lcall __aun_mul32").unwrap();
-                    self.emit_store_region_n_from_regs(dloc, 4, R2);
                 }
                 _ => return Err(format!("unsupported mul width {sz}")),
             },
@@ -1556,90 +1583,143 @@ impl<'a> Codegen<'a> {
             )
             .unwrap();
         }
+        // Bank-independent 16x16->32 widening multiply via 4 hardware `MUL AB` instructions (#967).
+        // Calling convention: lhs u16 in R2:R3, rhs u16 in R4:R5; returns u32 in R2:R3:R4:R5.
+        if self.used_helpers.contains("__aun_mul16x16_u32") {
+            writeln!(
+                self.asm,
+                "\n__aun_mul16x16_u32:\n\
+                 mov a, r2\n\
+                 mov b, r4\n\
+                 mul ab\n\
+                 mov r6, a\n\
+                 mov r7, b\n\
+                 mov a, r3\n\
+                 mov b, r4\n\
+                 mul ab\n\
+                 add a, r7\n\
+                 mov r7, a\n\
+                 clr a\n\
+                 addc a, b\n\
+                 mov r0, a\n\
+                 mov a, r2\n\
+                 mov b, r5\n\
+                 mul ab\n\
+                 add a, r7\n\
+                 mov r7, a\n\
+                 mov a, r0\n\
+                 addc a, b\n\
+                 mov r0, a\n\
+                 clr a\n\
+                 rlc a\n\
+                 mov r1, a\n\
+                 mov a, r3\n\
+                 mov b, r5\n\
+                 mul ab\n\
+                 add a, r0\n\
+                 mov r4, a\n\
+                 mov a, r1\n\
+                 addc a, b\n\
+                 mov r5, a\n\
+                 mov a, r6\n\
+                 mov r2, a\n\
+                 mov a, r7\n\
+                 mov r3, a\n\
+                 ret"
+            )
+            .unwrap();
+        }
         // Bank-independent 32-bit multiply/divide/remainder helpers.
         // Calling convention: lhs in R2:R3:R4:R5 (LSB..MSB), rhs pushed onto IStack (rhs0..rhs3).
         // Callee pops the 4 rhs bytes and returns result in R2:R3:R4:R5.
+        // Uses 10 hardware `MUL AB` partial products instead of a 32-bit shift-and-add loop (#967).
         if self.used_helpers.contains("__aun_mul32") {
             writeln!(
                 self.asm,
                 "\n__aun_mul32:\n\
-                 mov a, r2\n\
-                 push acc\n\
-                 mov a, r3\n\
-                 push acc\n\
-                 mov a, r4\n\
-                 push acc\n\
-                 mov a, r5\n\
-                 push acc\n\
-                 mov r2, #0x00\n\
-                 mov r3, #0x00\n\
-                 mov r4, #0x00\n\
-                 mov r5, #0x00\n\
-                 mov r6, #0x20\n\
-                 __m32_lp:\n\
                  mov a, sp\n\
-                 add a, #0xFA\n\
+                 add a, #0xFB\n\
                  mov r0, a\n\
-                 clr c\n\
                  mov a, @r0\n\
-                 rrc a\n\
-                 mov @r0, a\n\
-                 dec r0\n\
-                 mov a, @r0\n\
-                 rrc a\n\
-                 mov @r0, a\n\
-                 dec r0\n\
-                 mov a, @r0\n\
-                 rrc a\n\
-                 mov @r0, a\n\
-                 dec r0\n\
-                 mov a, @r0\n\
-                 rrc a\n\
-                 mov @r0, a\n\
-                 jnc __m32_sk\n\
-                 mov a, sp\n\
-                 add a, #0xFD\n\
                  mov r1, a\n\
-                 mov a, r2\n\
-                 add a, @r1\n\
-                 mov r2, a\n\
-                 inc r1\n\
+                 mov b, r2\n\
+                 mul ab\n\
+                 mov r6, a\n\
+                 mov r7, b\n\
                  mov a, r3\n\
-                 addc a, @r1\n\
-                 mov r3, a\n\
-                 inc r1\n\
+                 mov b, r1\n\
+                 mul ab\n\
+                 add a, r7\n\
+                 mov r7, a\n\
+                 clr a\n\
+                 addc a, b\n\
+                 mov dpl, a\n\
                  mov a, r4\n\
-                 addc a, @r1\n\
-                 mov r4, a\n\
-                 inc r1\n\
+                 mov b, r1\n\
+                 mul ab\n\
+                 add a, dpl\n\
+                 mov dpl, a\n\
+                 clr a\n\
+                 addc a, b\n\
+                 mov dph, a\n\
                  mov a, r5\n\
-                 addc a, @r1\n\
-                 mov r5, a\n\
-                 __m32_sk:\n\
-                 mov a, sp\n\
-                 add a, #0xFD\n\
+                 mov b, r1\n\
+                 mul ab\n\
+                 add a, dph\n\
+                 mov dph, a\n\
+                 inc r0\n\
+                 mov a, @r0\n\
                  mov r1, a\n\
-                 clr c\n\
-                 mov a, @r1\n\
-                 rlc a\n\
-                 mov @r1, a\n\
-                 inc r1\n\
-                 mov a, @r1\n\
-                 rlc a\n\
-                 mov @r1, a\n\
-                 inc r1\n\
-                 mov a, @r1\n\
-                 rlc a\n\
-                 mov @r1, a\n\
-                 inc r1\n\
-                 mov a, @r1\n\
-                 rlc a\n\
-                 mov @r1, a\n\
-                 djnz r6, __m32_lp\n\
-                 dec sp\n\
-                 dec sp\n\
-                 dec sp\n\
-                 dec sp\n\
+                 mov b, r2\n\
+                 mul ab\n\
+                 add a, r7\n\
+                 mov r7, a\n\
+                 mov a, dpl\n\
+                 addc a, b\n\
+                 mov dpl, a\n\
+                 clr a\n\
+                 addc a, dph\n\
+                 mov dph, a\n\
+                 mov a, r3\n\
+                 mov b, r1\n\
+                 mul ab\n\
+                 add a, dpl\n\
+                 mov dpl, a\n\
+                 mov a, dph\n\
+                 addc a, b\n\
+                 mov dph, a\n\
+                 mov a, r4\n\
+                 mov b, r1\n\
+                 mul ab\n\
+                 add a, dph\n\
+                 mov dph, a\n\
+                 inc r0\n\
+                 mov a, @r0\n\
+                 mov r1, a\n\
+                 mov b, r2\n\
+                 mul ab\n\
+                 add a, dpl\n\
+                 mov dpl, a\n\
+                 mov a, dph\n\
+                 addc a, b\n\
+                 mov dph, a\n\
+                 mov a, r3\n\
+                 mov b, r1\n\
+                 mul ab\n\
+                 add a, dph\n\
+                 mov dph, a\n\
+                 inc r0\n\
+                 mov a, @r0\n\
+                 mov b, r2\n\
+                 mul ab\n\
+                 add a, dph\n\
+                 mov dph, a\n\
+                 mov a, r6\n\
+                 mov r2, a\n\
+                 mov a, r7\n\
+                 mov r3, a\n\
+                 mov r4, dpl\n\
+                 mov r5, dph\n\
                  pop dph\n\
                  pop dpl\n\
                  dec sp\n\
