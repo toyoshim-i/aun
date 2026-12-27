@@ -1,6 +1,12 @@
 //! Host IR interpreter (`aun-interp`) for `aun test`.
+//!
+//! Executes [`IrProgram`] directly according to the program's target [`DataLayout`],
+//! endianness, and address width (16-bit, 32-bit, or 64-bit) over a paged sparse memory.
+
+mod memory;
 
 use aun_ir::*;
+use memory::{FnTable, SparseMemory, TargetMemConfig, Val, alloc_low};
 use std::collections::HashMap;
 
 /// Outcome of executing a single `#[test]` function in `aun-interp`.
@@ -17,24 +23,12 @@ pub struct Trap {
     pub message: String,
 }
 
-fn alloc_low(
-    cursor: &mut usize,
-    fixed_ranges: &[(usize, usize)],
-    size: usize,
-    align: usize,
-) -> usize {
-    let align = align.max(1);
-    let sz = size.max(1);
-    let mut cand = (*cursor).div_ceil(align) * align;
-    loop {
-        let end = cand + sz;
-        if let Some(&(_, fend)) = fixed_ranges.iter().find(|&&(fs, fe)| cand < fe && end > fs) {
-            cand = fend.div_ceil(align) * align;
-        } else {
-            *cursor = end;
-            return cand;
-        }
-    }
+struct ExecEnv<'a> {
+    program: &'a IrProgram,
+    mem: &'a mut SparseMemory,
+    global_addrs: &'a [u64],
+    extern_targets: &'a [Option<u32>],
+    fn_table: &'a FnTable,
 }
 
 /// Host execution engine for `aun-ir`.
@@ -52,8 +46,8 @@ pub struct Interpreter {
     pub observed_max_recursion_depth: std::collections::BTreeMap<String, usize>,
     active_call_depth: HashMap<u32, usize>,
     caller_site_stack: Vec<Option<u16>>,
-    frame_cursor: usize,
-    fixed_ranges: Vec<(usize, usize)>,
+    frame_cursor: u64,
+    fixed_ranges: Vec<(u64, u64)>,
 }
 
 impl Interpreter {
@@ -108,65 +102,69 @@ impl Interpreter {
         func_id: u32,
         args: &[i64],
     ) -> Result<Option<i64>, Trap> {
-        let mut mem = Vec::new();
-        let mut global_addrs = vec![0u32; program.globals.len()];
-        let mut fixed_ranges: Vec<(usize, usize)> = Vec::new();
+        let cfg = TargetMemConfig::from_program(program);
+        let mut mem = SparseMemory::new(cfg);
+        let mut global_addrs = vec![0u64; program.globals.len()];
+        let mut fixed_ranges: Vec<(u64, u64)> = Vec::new();
 
         // 1. Place fixed_addr globals first and record their occupied ranges so low-RAM
-        //    allocations skip over them instead of being pushed past 0xFFFF (#157).
+        //    allocations skip over them instead of colliding or allocating gap pages (#157).
         for (gid, g) in program.globals.iter().enumerate() {
-            let sz = program.type_size(&g.ty) as usize;
+            let sz = program.type_size_u32(&g.ty) as usize;
             if let Some(fa) = g.fixed_addr {
-                let start = fa as usize;
-                let end = start + sz.max(1);
-                if mem.len() < end {
-                    mem.resize(end, 0);
+                let start = fa as u64;
+                let span = (sz as u64).max(1);
+                mem.check_range(start, span as usize, 0)?;
+                if g.init.len() == sz && g.init.iter().any(|&b| b != 0) {
+                    let encoded =
+                        aun_ir::backend::encode_target_init_bytes(program, &g.ty, &g.init);
+                    mem.write_bytes(start, &encoded, 0)?;
                 }
-                if g.init.len() == sz {
-                    mem[start..start + sz].copy_from_slice(&g.init);
-                }
-                global_addrs[gid] = fa;
-                fixed_ranges.push((start, end));
+                global_addrs[gid] = start;
+                fixed_ranges.push((start, start.saturating_add(span)));
             }
         }
 
+        // 1b. Reserve a dedicated non-colliding function handle table before placing RAM globals.
+        let fn_table = FnTable::build(program, cfg, &mut fixed_ranges)?;
+
         // Low allocation cursor (start at 0x0010 to avoid null-like 0x0000).
-        let mut alloc_cursor: usize = 0x0010;
+        let mut alloc_cursor: u64 = 0x0010;
 
         // 2. Overlay mutually exclusive sibling state_buffers per machine so multi-stage
-        //    state buffers don't exhaust the 64 KB address space (#157).
+        //    state buffers don't exhaust address space (#157).
         for (mid, mdef) in program.machines.iter().enumerate() {
             let mut by_state: HashMap<u8, Vec<usize>> = HashMap::new();
-            let mut max_align = 1usize;
+            let mut max_align = 1u64;
             for (gid, g) in program.globals.iter().enumerate() {
                 if g.fixed_addr.is_none()
-                    && g.owner_state == Some((mid as u32, g.owner_state.map_or(0, |x| x.1)))
+                    && let Some((owner_mid, sid)) = g.owner_state
+                    && owner_mid == mid as u32
                 {
-                    let (_, sid) = g.owner_state.unwrap();
                     by_state.entry(sid).or_default().push(gid);
-                    max_align = max_align.max(g.align.max(1) as usize);
+                    max_align = max_align.max(g.align.max(1) as u64);
                 }
             }
             if by_state.is_empty() {
                 continue;
             }
-            let mut rel_offs: HashMap<usize, usize> = HashMap::new();
+            let mut rel_offs: HashMap<usize, u64> = HashMap::new();
             fn layout_state_tree(
                 program: &IrProgram,
                 mdef: &MachineDef,
                 sid: u8,
-                base_off: usize,
+                base_off: u64,
                 by_state: &HashMap<u8, Vec<usize>>,
-                rel_offs: &mut HashMap<usize, usize>,
-            ) -> usize {
+                rel_offs: &mut HashMap<usize, u64>,
+            ) -> u64 {
                 let mut cur = base_off;
                 if let Some(gids) = by_state.get(&sid) {
                     for &gid in gids {
                         let g = &program.globals[gid];
-                        let align = g.align.max(1) as usize;
+                        let align = g.align.max(1) as u64;
                         cur = cur.div_ceil(align) * align;
                         rel_offs.insert(gid, cur);
-                        cur += (program.type_size(&g.ty) as usize).max(1);
+                        cur += (program.type_size_u32(&g.ty) as u64).max(1);
                     }
                 }
                 let mut max_end = cur;
@@ -179,7 +177,7 @@ impl Interpreter {
                 }
                 max_end
             }
-            let mut total_size = 0usize;
+            let mut total_size = 0u64;
             for st in &mdef.states {
                 if st.parent.is_none() {
                     let branch_end =
@@ -188,22 +186,17 @@ impl Interpreter {
                 }
             }
             if total_size > 0 {
-                let base = alloc_low(&mut alloc_cursor, &fixed_ranges, total_size, max_align);
-                let end = base + total_size;
-                if end > 0x1_0000 {
-                    return Err(Trap {
-                        code: PanicCode::Bounds,
-                        site_id: 0,
-                        message: format!(
-                            "interpreter address space exhausted placing state buffers at 0x{base:X}..0x{end:X}"
-                        ),
-                    });
-                }
-                if mem.len() < end {
-                    mem.resize(end, 0);
-                }
+                let base =
+                    alloc_low(&mut alloc_cursor, &fixed_ranges, total_size, max_align, cfg.max_addr)
+                        .ok_or_else(|| Trap {
+                            code: PanicCode::Bounds,
+                            site_id: 0,
+                            message: format!(
+                                "interpreter address space exhausted placing {total_size}-byte state buffers"
+                            ),
+                        })?;
                 for (gid, rel) in rel_offs {
-                    global_addrs[gid] = (base + rel) as u32;
+                    global_addrs[gid] = base + rel;
                 }
             }
         }
@@ -213,27 +206,28 @@ impl Interpreter {
             if g.fixed_addr.is_some() || g.owner_state.is_some() {
                 continue;
             }
-            let sz = program.type_size(&g.ty) as usize;
-            let align = g.align.max(1) as usize;
-            let addr = alloc_low(&mut alloc_cursor, &fixed_ranges, sz.max(1), align);
-            let end = addr + sz.max(1);
-            if end > 0x1_0000 {
-                return Err(Trap {
-                    code: PanicCode::Bounds,
-                    site_id: 0,
-                    message: format!(
-                        "interpreter address space exhausted placing global `{}` at 0x{addr:X}..0x{end:X}",
-                        g.name
-                    ),
-                });
+            let sz = program.type_size_u32(&g.ty) as usize;
+            let align = g.align.max(1) as u64;
+            let addr = alloc_low(
+                &mut alloc_cursor,
+                &fixed_ranges,
+                (sz as u64).max(1),
+                align,
+                cfg.max_addr,
+            )
+            .ok_or_else(|| Trap {
+                code: PanicCode::Bounds,
+                site_id: 0,
+                message: format!(
+                    "interpreter address space exhausted placing global `{}` ({sz} bytes)",
+                    g.name
+                ),
+            })?;
+            if g.init.len() == sz && g.init.iter().any(|&b| b != 0) {
+                let encoded = aun_ir::backend::encode_target_init_bytes(program, &g.ty, &g.init);
+                mem.write_bytes(addr, &encoded, 0)?;
             }
-            if mem.len() < end {
-                mem.resize(end, 0);
-            }
-            if g.init.len() == sz {
-                mem[addr..addr + sz].copy_from_slice(&g.init);
-            }
-            global_addrs[gid] = addr as u32;
+            global_addrs[gid] = addr;
         }
 
         for (g_idx, g) in program.globals.iter().enumerate() {
@@ -250,30 +244,29 @@ impl Interpreter {
             .collect();
         self.frame_cursor = alloc_cursor;
         self.fixed_ranges = fixed_ranges;
-        self.exec_frame(
+        let val_args: Vec<Val> = args.iter().copied().map(Val::Int).collect();
+        let mut env = ExecEnv {
             program,
-            &mut mem,
-            &global_addrs,
-            &extern_targets,
-            func_id,
-            args,
-        )
+            mem: &mut mem,
+            global_addrs: &global_addrs,
+            extern_targets: &extern_targets,
+            fn_table: &fn_table,
+        };
+        let res = self.exec_frame(&mut env, func_id, &val_args)?;
+        Ok(res.map(Val::as_i64))
     }
 
     fn exec_frame(
         &mut self,
-        program: &IrProgram,
-        mem: &mut Vec<u8>,
-        global_addrs: &[u32],
-        extern_targets: &[Option<u32>],
+        env: &mut ExecEnv<'_>,
         func_id: u32,
-        args: &[i64],
-    ) -> Result<Option<i64>, Trap> {
+        args: &[Val],
+    ) -> Result<Option<Val>, Trap> {
         let depth_entry = self.active_call_depth.entry(func_id).or_insert(0);
         *depth_entry += 1;
         let cur_depth = *depth_entry;
         if cur_depth >= 2 {
-            let name = &program.functions[func_id as usize].name;
+            let name = &env.program.functions[func_id as usize].name;
             let peak = self
                 .observed_max_recursion_depth
                 .entry(name.clone())
@@ -283,7 +276,7 @@ impl Interpreter {
             }
         }
         let saved_cursor = self.frame_cursor;
-        let res = self.exec_frame_inner(program, mem, global_addrs, extern_targets, func_id, args);
+        let res = self.exec_frame_inner(env, func_id, args);
         self.frame_cursor = saved_cursor;
         if let Some(d) = self.active_call_depth.get_mut(&func_id) {
             *d = d.saturating_sub(1);
@@ -293,41 +286,39 @@ impl Interpreter {
 
     fn exec_frame_inner(
         &mut self,
-        program: &IrProgram,
-        mem: &mut Vec<u8>,
-        global_addrs: &[u32],
-        extern_targets: &[Option<u32>],
+        env: &mut ExecEnv<'_>,
         func_id: u32,
-        args: &[i64],
-    ) -> Result<Option<i64>, Trap> {
+        args: &[Val],
+    ) -> Result<Option<Val>, Trap> {
+        let program = env.program;
+        let cfg = env.mem.config();
         let func = &program.functions[func_id as usize];
         let mut slot_addrs = Vec::with_capacity(func.locals.len());
         for slot in &func.locals {
-            let sz = (program.type_size(&slot.ty) as usize).max(1);
-            let addr = alloc_low(&mut self.frame_cursor, &self.fixed_ranges, sz, 1);
-            let end = addr + sz;
-            if end > 0x1_0000 {
-                return Err(Trap {
-                    code: PanicCode::Bounds,
-                    site_id: 0,
-                    message: format!(
-                        "interpreter address space exhausted placing local `{}` in `{}` at 0x{addr:X}..0x{end:X}",
-                        slot.name, func.name
-                    ),
-                });
-            }
-            if mem.len() < end {
-                mem.resize(end, 0);
-            } else {
-                mem[addr..end].fill(0);
-            }
-            slot_addrs.push(addr as u32);
+            let sz = (program.type_size_u32(&slot.ty) as u64).max(1);
+            let addr = alloc_low(
+                &mut self.frame_cursor,
+                &self.fixed_ranges,
+                sz,
+                1,
+                cfg.max_addr,
+            )
+            .ok_or_else(|| Trap {
+                code: PanicCode::Bounds,
+                site_id: 0,
+                message: format!(
+                    "interpreter address space exhausted placing local `{}` in `{}` ({sz} bytes)",
+                    slot.name, func.name
+                ),
+            })?;
+            env.mem.fill_zero(addr, sz as usize, 0)?;
+            slot_addrs.push(addr);
         }
 
         // Write arguments into parameter slots
         for (i, &arg_val) in args.iter().enumerate() {
             if let Some(slot) = func.locals.get(i) {
-                write_scalar(mem, slot_addrs[i], &slot.ty, arg_val);
+                env.mem.write_val(slot_addrs[i], &slot.ty, arg_val, 0)?;
             }
         }
 
@@ -337,7 +328,7 @@ impl Interpreter {
             .enumerate()
             .map(|(i, b)| (b.id, i))
             .collect();
-        let mut vals: Vec<i64> = vec![0; func.next_val as usize];
+        let mut vals: Vec<Val> = vec![Val::default(); func.next_val as usize];
         let mut cur_bb: BlockId = 0;
         let mut prev_bb: Option<BlockId> = None;
 
@@ -346,7 +337,7 @@ impl Interpreter {
 
             // Evaluate all leading Phi nodes simultaneously using values from
             // before block entry.
-            let mut phi_updates: Vec<(ValueId, i64)> = Vec::new();
+            let mut phi_updates: Vec<(ValueId, Val)> = Vec::new();
             let mut inst_start = 0usize;
             for inst in &bb.insts {
                 match inst {
@@ -385,17 +376,19 @@ impl Interpreter {
                         op,
                     } => {
                         let n = usize::from(*digits).div_ceil(2);
-                        let l = vals[*lhs as usize] as usize;
-                        let r = vals[*rhs as usize] as usize;
-                        let ord = mem[l..l + n].iter().rev().cmp(mem[r..r + n].iter().rev());
-                        vals[*dst as usize] = i64::from(match op {
+                        let l = cfg.addr_from_val(vals[*lhs as usize], 0)?;
+                        let r = cfg.addr_from_val(vals[*rhs as usize], 0)?;
+                        let lb = env.mem.read_bytes(l, n, 0)?;
+                        let rb = env.mem.read_bytes(r, n, 0)?;
+                        let ord = lb.iter().rev().cmp(rb.iter().rev());
+                        vals[*dst as usize] = Val::Int(i64::from(match op {
                             IrBinOp::Eq => ord.is_eq(),
                             IrBinOp::Ne => !ord.is_eq(),
                             IrBinOp::Lt => ord.is_lt(),
                             IrBinOp::Le => !ord.is_gt(),
                             IrBinOp::Gt => ord.is_gt(),
                             _ => !ord.is_lt(),
-                        });
+                        }));
                     }
                     IrInst::BcdRight {
                         out,
@@ -403,13 +396,14 @@ impl Interpreter {
                         digits,
                         amount,
                     } => {
-                        let src = vals[*val as usize] as usize;
-                        let dst = vals[*out as usize] as usize;
+                        let src = cfg.addr_from_val(vals[*val as usize], 0)?;
+                        let dst = cfg.addr_from_val(vals[*out as usize], 0)?;
                         let n = usize::from(*digits).div_ceil(2);
-                        let bytes = mem[src..src + n].to_vec();
-                        for i in 0..n {
+                        let bytes = env.mem.read_bytes(src, n, 0)?;
+                        let mut out_bytes = vec![0u8; n];
+                        for (i, slot) in out_bytes.iter_mut().enumerate() {
                             let offset = i + usize::from(*amount) / 2;
-                            mem[dst + i] = if *amount >= *digits {
+                            *slot = if *amount >= *digits {
                                 0
                             } else if amount % 2 == 0 {
                                 bytes.get(offset).copied().unwrap_or(0)
@@ -418,6 +412,7 @@ impl Interpreter {
                                     | (bytes.get(offset + 1).copied().unwrap_or(0) << 4)
                             };
                         }
+                        env.mem.write_bytes(dst, &out_bytes, 0)?;
                     }
                     IrInst::BcdFromInt {
                         out,
@@ -425,7 +420,7 @@ impl Interpreter {
                         int,
                         digits,
                     } => {
-                        let v = vals[*val as usize];
+                        let v = vals[*val as usize].as_i64();
                         let v = match int {
                             IntType::I8 => v as i8 as i64,
                             IntType::U8 => v as u8 as i64,
@@ -435,8 +430,8 @@ impl Interpreter {
                             IntType::U32 => v as u32 as i64,
                         };
                         let bytes = aun_ir::bcd::pack(v, *digits);
-                        let addr = vals[*out as usize] as usize;
-                        mem[addr..addr + bytes.len()].copy_from_slice(&bytes);
+                        let addr = cfg.addr_from_val(vals[*out as usize], 0)?;
+                        env.mem.write_bytes(addr, &bytes, 0)?;
                     }
                     IrInst::BcdChain {
                         dst,
@@ -446,34 +441,30 @@ impl Interpreter {
                         digits,
                         subtract,
                     } => {
-                        let (o, l, r) = (
-                            vals[*out as usize] as usize,
-                            vals[*lhs as usize] as usize,
-                            vals[*rhs as usize] as usize,
-                        );
+                        let o = cfg.addr_from_val(vals[*out as usize], 0)?;
+                        let l = cfg.addr_from_val(vals[*lhs as usize], 0)?;
+                        let r = cfg.addr_from_val(vals[*rhs as usize], 0)?;
                         let mut carry = 0u8;
                         for i in 0..usize::from(*digits).div_ceil(2) {
-                            let value = aun_ir::bcd::byte_arithmetic(
-                                mem[l + i],
-                                mem[r + i],
-                                carry,
-                                *subtract,
-                            )
-                            .ok_or_else(|| Trap {
-                                code: PanicCode::InvalidBcd,
-                                site_id: 0,
-                                message: "invalid decimal byte in chain".into(),
-                            })?;
+                            let lb = env.mem.read_byte(l + i as u64, 0)?;
+                            let rb = env.mem.read_byte(r + i as u64, 0)?;
+                            let value = aun_ir::bcd::byte_arithmetic(lb, rb, carry, *subtract)
+                                .ok_or_else(|| Trap {
+                                    code: PanicCode::InvalidBcd,
+                                    site_id: 0,
+                                    message: "invalid decimal byte in chain".into(),
+                                })?;
                             let byte = value as u8;
                             carry = (value >> 8) as u8;
-                            if *digits % 2 == 1 && i == usize::from(*digits) / 2 {
+                            let written = if *digits % 2 == 1 && i == usize::from(*digits) / 2 {
                                 carry = u8::from(carry != 0 || byte & 0xf0 != 0);
-                                mem[o + i] = byte & 15;
+                                byte & 15
                             } else {
-                                mem[o + i] = byte;
-                            }
+                                byte
+                            };
+                            env.mem.write_byte(o + i as u64, written, 0)?;
                         }
-                        vals[*dst as usize] = i64::from(carry);
+                        vals[*dst as usize] = Val::Int(i64::from(carry));
                     }
                     IrInst::BcdChainConst {
                         dst,
@@ -484,28 +475,30 @@ impl Interpreter {
                         subtract,
                         ..
                     } => {
-                        let (o, l) = (vals[*out as usize] as usize, vals[*lhs as usize] as usize);
+                        let o = cfg.addr_from_val(vals[*out as usize], 0)?;
+                        let l = cfg.addr_from_val(vals[*lhs as usize], 0)?;
                         let mut carry = 0u8;
                         for i in 0..usize::from(*digits).div_ceil(2) {
+                            let lb = env.mem.read_byte(l + i as u64, 0)?;
                             let r_byte = if i == 0 { *imm0 } else { 0 };
-                            let value =
-                                aun_ir::bcd::byte_arithmetic(mem[l + i], r_byte, carry, *subtract)
-                                    .ok_or_else(|| Trap {
-                                        code: PanicCode::InvalidBcd,
-                                        site_id: 0,
-                                        message: "invalid decimal byte in constant chain".into(),
-                                    })?;
+                            let value = aun_ir::bcd::byte_arithmetic(lb, r_byte, carry, *subtract)
+                                .ok_or_else(|| Trap {
+                                    code: PanicCode::InvalidBcd,
+                                    site_id: 0,
+                                    message: "invalid decimal byte in constant chain".into(),
+                                })?;
                             let byte = value as u8;
                             carry = (value >> 8) as u8;
-                            if *digits % 2 == 1 && i == usize::from(*digits) / 2 {
+                            let written = if *digits % 2 == 1 && i == usize::from(*digits) / 2 {
                                 carry = u8::from(carry != 0 || byte & 0xf0 != 0);
-                                mem[o + i] = byte & 15;
+                                byte & 15
                             } else {
-                                mem[o + i] = byte;
-                            }
+                                byte
+                            };
+                            env.mem.write_byte(o + i as u64, written, 0)?;
                         }
                         if let Some(d) = dst {
-                            vals[*d as usize] = i64::from(carry);
+                            vals[*d as usize] = Val::Int(i64::from(carry));
                         }
                     }
                     IrInst::BcdByte {
@@ -515,17 +508,19 @@ impl Interpreter {
                         carry,
                         subtract,
                     } => {
-                        vals[*dst as usize] = aun_ir::bcd::byte_arithmetic(
-                            vals[*lhs as usize] as u8,
-                            vals[*rhs as usize] as u8,
-                            vals[*carry as usize] as u8,
-                            *subtract,
-                        )
-                        .ok_or_else(|| Trap {
-                            code: PanicCode::InvalidBcd,
-                            site_id: 0,
-                            message: "invalid decimal byte".into(),
-                        })? as i64;
+                        vals[*dst as usize] = Val::Int(
+                            aun_ir::bcd::byte_arithmetic(
+                                vals[*lhs as usize].as_i64() as u8,
+                                vals[*rhs as usize].as_i64() as u8,
+                                vals[*carry as usize].as_i64() as u8,
+                                *subtract,
+                            )
+                            .ok_or_else(|| Trap {
+                                code: PanicCode::InvalidBcd,
+                                site_id: 0,
+                                message: "invalid decimal byte".into(),
+                            })? as i64,
+                        );
                     }
                     IrInst::BcdShiftByte {
                         dst,
@@ -533,19 +528,20 @@ impl Interpreter {
                         carry,
                         left,
                     } => {
-                        let a = vals[*addr as usize] as usize;
-                        let c = vals[*carry as usize] as u8 & 15;
-                        let byte = mem[a];
-                        vals[*dst as usize] = if *left {
+                        let a = cfg.addr_from_val(vals[*addr as usize], 0)?;
+                        let c = vals[*carry as usize].as_i64() as u8 & 15;
+                        let byte = env.mem.read_byte(a, 0)?;
+                        vals[*dst as usize] = Val::Int(if *left {
                             i64::from(byte >> 4)
                         } else {
                             i64::from(byte & 15)
-                        };
-                        mem[a] = if *left {
+                        });
+                        let next = if *left {
                             (byte << 4) | c
                         } else {
                             (c << 4) | (byte >> 4)
                         };
+                        env.mem.write_byte(a, next, 0)?;
                     }
                     IrInst::Check {
                         cond,
@@ -559,17 +555,17 @@ impl Interpreter {
                             Some(CheckKind::Transition) => self.check_transitions,
                             None | Some(CheckKind::Bank) => true,
                         };
-                        if enabled && vals[*cond as usize] == 0 {
+                        if enabled && vals[*cond as usize].as_i64() == 0 {
                             return Err(Trap {
                                 code: *code,
-                                site_id: vals[*site as usize] as u16,
+                                site_id: vals[*site as usize].as_i64() as u16,
                                 message: format!("runtime check failed: {code:?}"),
                             });
                         }
                     }
-                    IrInst::ConstInt { dst, val, .. } => vals[*dst as usize] = *val,
+                    IrInst::ConstInt { dst, val, .. } => vals[*dst as usize] = Val::Int(*val),
                     IrInst::ConstBool { dst, val } => {
-                        vals[*dst as usize] = if *val { 1 } else { 0 };
+                        vals[*dst as usize] = Val::Int(i64::from(*val));
                     }
                     IrInst::BinOp {
                         dst,
@@ -582,8 +578,22 @@ impl Interpreter {
                     } => {
                         let a = vals[*lhs as usize];
                         let b = vals[*rhs as usize];
-                        let res = self.eval_binop(*op, *mode, ty, a, b, *site_id)?;
-                        vals[*dst as usize] = res;
+                        let res = match (op, a, b) {
+                            (
+                                IrBinOp::Eq,
+                                Val::Slice { ptr: p1, len: l1 },
+                                Val::Slice { ptr: p2, len: l2 },
+                            ) => i64::from(p1 == p2 && l1 == l2),
+                            (
+                                IrBinOp::Ne,
+                                Val::Slice { ptr: p1, len: l1 },
+                                Val::Slice { ptr: p2, len: l2 },
+                            ) => i64::from(p1 != p2 || l1 != l2),
+                            _ => {
+                                self.eval_binop(*op, *mode, ty, a.as_i64(), b.as_i64(), *site_id)?
+                            }
+                        };
+                        vals[*dst as usize] = Val::Int(res);
                     }
                     IrInst::UnOp {
                         dst,
@@ -593,16 +603,10 @@ impl Interpreter {
                         val,
                         site_id,
                     } => {
-                        let v = vals[*val as usize];
+                        let v = vals[*val as usize].as_i64();
                         let res = match op {
                             IrUnOp::Not => match ty {
-                                IrType::Bool => {
-                                    if v == 0 {
-                                        1
-                                    } else {
-                                        0
-                                    }
-                                }
+                                IrType::Bool => i64::from(v == 0),
                                 IrType::Int(it) => truncate_int(!v, *it),
                                 _ => !v,
                             },
@@ -614,7 +618,7 @@ impl Interpreter {
                                 self.apply_arith_range(-v, it, *mode, *site_id)?
                             }
                         };
-                        vals[*dst as usize] = res;
+                        vals[*dst as usize] = Val::Int(res);
                     }
                     IrInst::Cast {
                         dst,
@@ -622,8 +626,8 @@ impl Interpreter {
                         from_ty,
                         to_ty,
                     } => {
-                        let v = vals[*val as usize];
-                        vals[*dst as usize] = eval_cast(v, from_ty, to_ty);
+                        let v = vals[*val as usize].as_i64();
+                        vals[*dst as usize] = Val::Int(eval_cast(v, from_ty, to_ty, cfg));
                     }
                     IrInst::FixedInt {
                         dst,
@@ -631,27 +635,45 @@ impl Interpreter {
                         base,
                         frac_bits,
                     } => {
-                        let v = vals[*val as usize];
-                        vals[*dst as usize] = truncate_int(v >> *frac_bits, *base);
+                        let v = vals[*val as usize].as_i64();
+                        vals[*dst as usize] = Val::Int(truncate_int(v >> *frac_bits, *base));
                     }
                     IrInst::LoadLocal { dst, slot, ty } => {
-                        vals[*dst as usize] = read_scalar(mem, slot_addrs[*slot as usize], ty);
+                        vals[*dst as usize] =
+                            env.mem.read_val(slot_addrs[*slot as usize], ty, 0)?;
                     }
                     IrInst::StoreLocal { slot, val, ty } => {
-                        write_scalar(mem, slot_addrs[*slot as usize], ty, vals[*val as usize]);
+                        env.mem.write_val(
+                            slot_addrs[*slot as usize],
+                            ty,
+                            vals[*val as usize],
+                            0,
+                        )?;
                     }
                     IrInst::AddrLocal { dst, slot } => {
-                        vals[*dst as usize] = slot_addrs[*slot as usize] as i64;
+                        vals[*dst as usize] = Val::Int(slot_addrs[*slot as usize] as i64);
                     }
                     IrInst::AddrGlobal { dst, global } => {
-                        vals[*dst as usize] = global_addrs[*global as usize] as i64;
+                        vals[*dst as usize] = Val::Int(env.global_addrs[*global as usize] as i64);
                     }
                     IrInst::FieldAddr {
                         dst,
                         base,
                         byte_offset,
                     } => {
-                        vals[*dst as usize] = vals[*base as usize] + (*byte_offset as i64);
+                        let base_addr = cfg.addr_from_val(vals[*base as usize], 0)?;
+                        let addr =
+                            base_addr
+                                .checked_add(*byte_offset as u64)
+                                .ok_or_else(|| Trap {
+                                    code: PanicCode::Bounds,
+                                    site_id: 0,
+                                    message: format!(
+                                        "field address overflow at 0x{base_addr:X} + 0x{:X}",
+                                        byte_offset
+                                    ),
+                                })?;
+                        vals[*dst as usize] = Val::Int(addr as i64);
                     }
                     IrInst::IndexAddr {
                         dst,
@@ -661,7 +683,7 @@ impl Interpreter {
                         len,
                         site_id,
                     } => {
-                        let idx = vals[*index as usize];
+                        let idx = vals[*index as usize].as_i64();
                         if self.check_bounds && *len > 0 && (idx < 0 || idx >= *len as i64) {
                             return Err(Trap {
                                 code: PanicCode::Bounds,
@@ -669,45 +691,58 @@ impl Interpreter {
                                 message: format!("index {idx} out of bounds for length {len}"),
                             });
                         }
-                        vals[*dst as usize] = vals[*base as usize] + idx * (*elem_size as i64);
+                        let base_addr = cfg.addr_from_val(vals[*base as usize], *site_id)?;
+                        let new_addr = (base_addr as i128) + (idx as i128) * (*elem_size as i128);
+                        if new_addr < 0 || new_addr > (u64::MAX as i128) {
+                            return Err(Trap {
+                                code: PanicCode::Bounds,
+                                site_id: *site_id,
+                                message: format!(
+                                    "indexed address overflow from 0x{base_addr:X} with index {idx}"
+                                ),
+                            });
+                        }
+                        vals[*dst as usize] = Val::Int((new_addr as u64) as i64);
                     }
                     IrInst::LoadPtr { dst, addr, ty, .. } => {
-                        vals[*dst as usize] = read_scalar(mem, vals[*addr as usize] as u32, ty);
+                        let a = cfg.addr_from_val(vals[*addr as usize], 0)?;
+                        vals[*dst as usize] = env.mem.read_val(a, ty, 0)?;
                     }
                     IrInst::StorePtr { addr, val, ty, .. } => {
-                        write_scalar(mem, vals[*addr as usize] as u32, ty, vals[*val as usize]);
+                        let a = cfg.addr_from_val(vals[*addr as usize], 0)?;
+                        env.mem.write_val(a, ty, vals[*val as usize], 0)?;
                     }
                     IrInst::MemSet { dst_addr, val, len } => {
-                        let dst = vals[*dst_addr as usize] as usize;
-                        let byte = (vals[*val as usize] & 0xFF) as u8;
-                        for i in 0..(*len as usize) {
-                            mem[dst + i] = byte;
-                        }
+                        let dst = cfg.addr_from_val(vals[*dst_addr as usize], 0)?;
+                        let byte = (vals[*val as usize].as_i64() & 0xFF) as u8;
+                        env.mem.fill_byte(dst, byte, *len as usize, 0)?;
                     }
                     IrInst::MemCopy {
                         dst_addr,
                         src_addr,
                         len,
                     } => {
-                        let dst = vals[*dst_addr as usize] as usize;
-                        let src = vals[*src_addr as usize] as usize;
-                        // Ascending byte-by-byte copy matches Z80 `ldir` (including overlapping fill).
-                        for i in 0..(*len as usize) {
-                            mem[dst + i] = mem[src + i];
-                        }
+                        let dst = cfg.addr_from_val(vals[*dst_addr as usize], 0)?;
+                        let src = cfg.addr_from_val(vals[*src_addr as usize], 0)?;
+                        env.mem.copy_ascending(dst, src, *len as usize, 0)?;
                     }
                     IrInst::MemFill {
                         dst_addr,
                         elem_size,
                         count,
                     } => {
-                        let dst = vals[*dst_addr as usize] as usize;
+                        let dst = cfg.addr_from_val(vals[*dst_addr as usize], 0)?;
                         let es = *elem_size as usize;
                         let n = *count as usize;
-                        for i in 1..n {
-                            let off = dst + i * es;
-                            for b in 0..es {
-                                mem[off + b] = mem[dst + b];
+                        if n > 1 && es > 0 {
+                            let first = env.mem.read_bytes(dst, es, 0)?;
+                            for i in 1..n {
+                                let off = dst.checked_add((i * es) as u64).ok_or_else(|| Trap {
+                                    code: PanicCode::Bounds,
+                                    site_id: 0,
+                                    message: "MemFill address overflow".into(),
+                                })?;
+                                env.mem.write_bytes(off, &first, 0)?;
                             }
                         }
                     }
@@ -718,34 +753,32 @@ impl Interpreter {
                         false_val,
                         ..
                     } => {
-                        vals[*dst as usize] = if vals[*cond as usize] != 0 {
+                        vals[*dst as usize] = if vals[*cond as usize].as_i64() != 0 {
                             vals[*true_val as usize]
                         } else {
                             vals[*false_val as usize]
                         };
                     }
                     IrInst::MakeSlice { dst, ptr, len, .. } => {
-                        let p = (vals[*ptr as usize] as u64) & 0xFFFF;
-                        let l = (vals[*len as usize] as u64) & 0xFFFF;
-                        vals[*dst as usize] = (p | (l << 16)) as i64;
+                        let p = cfg.mask_ptr(vals[*ptr as usize].as_i64() as u64);
+                        let l = cfg.mask_ptr(vals[*len as usize].as_i64() as u64);
+                        vals[*dst as usize] = Val::Slice { ptr: p, len: l };
                     }
                     IrInst::SlicePtr { dst, slice, .. } => {
-                        vals[*dst as usize] = ((vals[*slice as usize] as u64) & 0xFFFF) as i64;
+                        let (p, _) = vals[*slice as usize].as_slice();
+                        vals[*dst as usize] = Val::Int(cfg.mask_ptr(p) as i64);
                     }
                     IrInst::SliceLen { dst, slice } => {
-                        vals[*dst as usize] =
-                            (((vals[*slice as usize] as u64) >> 16) & 0xFFFF) as i64;
+                        let (_, l) = vals[*slice as usize].as_slice();
+                        vals[*dst as usize] = Val::Int(cfg.mask_ptr(l) as i64);
                     }
                     IrInst::AddrFn { dst, target } => {
-                        let ptr = match target {
-                            IrFnTarget::Fn(fid) => {
-                                0x1000u16.wrapping_add((*fid as u16).wrapping_mul(4))
-                            }
-                            IrFnTarget::Extern(eid) => {
-                                0x9000u16.wrapping_add((*eid as u16).wrapping_mul(4))
-                            }
-                        };
-                        vals[*dst as usize] = ptr as i64;
+                        let addr = env.fn_table.addr_of(*target).ok_or_else(|| Trap {
+                            code: PanicCode::InvalidHandle,
+                            site_id: 0,
+                            message: format!("unresolved function address target {target:?}"),
+                        })?;
+                        vals[*dst as usize] = Val::Int(addr as i64);
                     }
                     IrInst::StateTransition {
                         machine_addr,
@@ -755,10 +788,10 @@ impl Interpreter {
                         field_vals,
                         site_id,
                     } => {
-                        let maddr = vals[*machine_addr as usize] as u32;
+                        let maddr = cfg.addr_from_val(vals[*machine_addr as usize], *site_id)?;
                         let mdef = &program.machines[*machine_id as usize];
-                        let tag_addr = maddr + mdef.tag_offset as u32;
-                        let cur_state = mem[tag_addr as usize];
+                        let tag_addr = maddr + mdef.tag_offset as u64;
+                        let cur_state = env.mem.read_byte(tag_addr, *site_id)?;
 
                         // Dynamic transition verification when `from_state` is unknown
                         if from_state.is_none()
@@ -783,34 +816,27 @@ impl Interpreter {
 
                         // Snapshot pre-evaluated payload field values before on_exit
                         enum StagedField {
-                            Scalar { rel_off: u16, ty: IrType, val: i64 },
+                            Scalar { rel_off: u16, ty: IrType, val: Val },
                             Bytes { rel_off: u16, bytes: Vec<u8> },
                         }
-                        let staged: Vec<StagedField> = field_vals
-                            .iter()
-                            .map(|(off, vid, ty)| {
-                                if ty.is_scalar() {
-                                    StagedField::Scalar {
-                                        rel_off: *off,
-                                        ty: ty.clone(),
-                                        val: vals[*vid as usize],
-                                    }
-                                } else {
-                                    let fsz = program.type_size(ty) as usize;
-                                    let src = vals[*vid as usize] as usize;
-                                    let end = src + fsz;
-                                    let bytes = if end <= mem.len() {
-                                        mem[src..end].to_vec()
-                                    } else {
-                                        vec![0u8; fsz]
-                                    };
-                                    StagedField::Bytes {
-                                        rel_off: *off,
-                                        bytes,
-                                    }
-                                }
-                            })
-                            .collect();
+                        let mut staged = Vec::with_capacity(field_vals.len());
+                        for (off, vid, ty) in field_vals {
+                            if ty.is_scalar() {
+                                staged.push(StagedField::Scalar {
+                                    rel_off: *off,
+                                    ty: ty.clone(),
+                                    val: vals[*vid as usize],
+                                });
+                            } else {
+                                let fsz = program.type_size_u32(ty) as usize;
+                                let src = cfg.addr_from_val(vals[*vid as usize], *site_id)?;
+                                let bytes = env.mem.read_bytes(src, fsz, *site_id)?;
+                                staged.push(StagedField::Bytes {
+                                    rel_off: *off,
+                                    bytes,
+                                });
+                            }
+                        }
 
                         // 1. Compute LCA and run on_exit hooks bottom-up (from current leaf up to LCA)
                         let lca = mdef.lca(cur_state, *to_state);
@@ -824,37 +850,35 @@ impl Interpreter {
                             if let Some(exit_fn) =
                                 mdef.states.get(sid as usize).and_then(|s| s.on_exit)
                             {
-                                self.exec_frame(
-                                    program,
-                                    mem,
-                                    global_addrs,
-                                    extern_targets,
-                                    exit_fn,
-                                    &[maddr as i64],
-                                )?;
+                                self.exec_frame(env, exit_fn, &[Val::Int(maddr as i64)])?;
                             }
                         }
 
                         // 2. Write target state fields into overlaid payload region
-                        let payload_base = maddr + mdef.payload_offset as u32;
+                        let payload_base = maddr + mdef.payload_offset as u64;
                         for field in staged {
                             match field {
                                 StagedField::Scalar { rel_off, ty, val } => {
-                                    write_scalar(mem, payload_base + rel_off as u32, &ty, val);
+                                    env.mem.write_val(
+                                        payload_base + rel_off as u64,
+                                        &ty,
+                                        val,
+                                        *site_id,
+                                    )?;
                                 }
                                 StagedField::Bytes { rel_off, bytes } => {
-                                    let dst = (payload_base + rel_off as u32) as usize;
-                                    if mem.len() < dst + bytes.len() {
-                                        mem.resize(dst + bytes.len(), 0);
-                                    }
-                                    mem[dst..dst + bytes.len()].copy_from_slice(&bytes);
+                                    env.mem.write_bytes(
+                                        payload_base + rel_off as u64,
+                                        &bytes,
+                                        *site_id,
+                                    )?;
                                 }
                             }
                         }
 
                         // 3. Update state tag
-                        mem[tag_addr as usize] = *to_state;
-                        mem[tag_addr as usize + 1] = 0;
+                        env.mem.write_byte(tag_addr, *to_state, *site_id)?;
+                        env.mem.write_byte(tag_addr + 1, 0, *site_id)?;
 
                         let cur_name = mdef
                             .states
@@ -872,7 +896,7 @@ impl Interpreter {
                             .filter(|&a| lca.is_none_or(|l| a != l && mdef.is_ancestor(l, a)))
                             .collect();
                         for sid in enter_chain {
-                            let enter_gid_addrs: Vec<(u32, usize, usize)> = program
+                            let enter_gid_addrs: Vec<(u64, usize, usize)> = program
                                 .globals
                                 .iter()
                                 .enumerate()
@@ -882,37 +906,28 @@ impl Interpreter {
                                         && !g.in_rom
                                         && !g.is_extern
                                     {
-                                        global_addrs
-                                            .get(gid)
-                                            .map(|&a| (a, program.type_size(&g.ty) as usize, gid))
+                                        env.global_addrs.get(gid).map(|&a| {
+                                            (a, program.type_size_u32(&g.ty) as usize, gid)
+                                        })
                                     } else {
                                         None
                                     }
                                 })
                                 .collect();
                             for (gaddr, gsize, gid) in enter_gid_addrs {
-                                let start = gaddr as usize;
-                                let end = start.saturating_add(gsize).min(mem.len());
-                                if start < end {
-                                    mem[start..end].fill(0);
-                                    let init = &program.globals[gid].init;
-                                    if init.len() == gsize && init.iter().any(|&b| b != 0) {
-                                        let len = (end - start).min(init.len());
-                                        mem[start..start + len].copy_from_slice(&init[..len]);
-                                    }
+                                env.mem.fill_zero(gaddr, gsize, *site_id)?;
+                                let g = &program.globals[gid];
+                                if g.init.len() == gsize && g.init.iter().any(|&b| b != 0) {
+                                    let encoded = aun_ir::backend::encode_target_init_bytes(
+                                        program, &g.ty, &g.init,
+                                    );
+                                    env.mem.write_bytes(gaddr, &encoded, *site_id)?;
                                 }
                             }
                             if let Some(enter_fn) =
                                 mdef.states.get(sid as usize).and_then(|s| s.on_enter)
                             {
-                                self.exec_frame(
-                                    program,
-                                    mem,
-                                    global_addrs,
-                                    extern_targets,
-                                    enter_fn,
-                                    &[maddr as i64],
-                                )?;
+                                self.exec_frame(env, enter_fn, &[Val::Int(maddr as i64)])?;
                             }
                         }
                     }
@@ -923,25 +938,25 @@ impl Interpreter {
                         method,
                         args,
                     } => {
-                        let maddr = vals[*machine_addr as usize] as u32;
+                        let maddr = cfg.addr_from_val(vals[*machine_addr as usize], 0)?;
                         let mdef = &program.machines[*machine_id as usize];
-                        let cur_state = mem[(maddr + mdef.tag_offset as u32) as usize];
-                        if let Some(&handler_id) =
-                            mdef.states[cur_state as usize].methods.get(method)
-                        {
+                        let cur_state = env.mem.read_byte(maddr + mdef.tag_offset as u64, 0)?;
+                        let state_def =
+                            mdef.states.get(cur_state as usize).ok_or_else(|| Trap {
+                                code: PanicCode::InvalidTransition,
+                                site_id: 0,
+                                message: format!(
+                                    "invalid state tag {cur_state} in machine `{}`",
+                                    mdef.name
+                                ),
+                            })?;
+                        if let Some(&handler_id) = state_def.methods.get(method) {
                             let mut call_args = Vec::with_capacity(args.len() + 1);
-                            call_args.push(maddr as i64);
+                            call_args.push(Val::Int(maddr as i64));
                             for a in args {
                                 call_args.push(vals[*a as usize]);
                             }
-                            let ret = self.exec_frame(
-                                program,
-                                mem,
-                                global_addrs,
-                                extern_targets,
-                                handler_id,
-                                &call_args,
-                            )?;
+                            let ret = self.exec_frame(env, handler_id, &call_args)?;
                             if let (Some(d), Some(rv)) = (dst, ret) {
                                 vals[*d as usize] = rv;
                             }
@@ -952,9 +967,10 @@ impl Interpreter {
                         machine_addr,
                         machine_id,
                     } => {
-                        let maddr = vals[*machine_addr as usize] as u32;
+                        let maddr = cfg.addr_from_val(vals[*machine_addr as usize], 0)?;
                         let mdef = &program.machines[*machine_id as usize];
-                        vals[*dst as usize] = mem[(maddr + mdef.tag_offset as u32) as usize] as i64;
+                        vals[*dst as usize] =
+                            Val::Int(env.mem.read_byte(maddr + mdef.tag_offset as u64, 0)? as i64);
                     }
                     IrInst::PoolAlloc {
                         dst,
@@ -963,26 +979,25 @@ impl Interpreter {
                         elem_size,
                         capacity,
                     } => {
-                        let paddr = vals[*pool_addr as usize] as usize;
-                        let iaddr = vals[*init_addr as usize] as usize;
+                        let paddr = cfg.addr_from_val(vals[*pool_addr as usize], 0)?;
+                        let iaddr = cfg.addr_from_val(vals[*init_addr as usize], 0)?;
                         let esz = *elem_size as usize;
                         let cap = *capacity as usize;
-                        let bitmap_base = paddr + esz * cap;
+                        let bitmap_base = paddr + (esz * cap) as u64;
                         let mut found = 0xFFu8;
                         for idx in 0..cap {
-                            let byte_i = bitmap_base + (idx / 8);
+                            let byte_addr = bitmap_base + (idx / 8) as u64;
                             let bit = 1u8 << (idx % 8);
-                            if (mem[byte_i] & bit) == 0 {
-                                mem[byte_i] |= bit;
-                                let dst_elem = paddr + idx * esz;
-                                for b in 0..esz {
-                                    mem[dst_elem + b] = mem[iaddr + b];
-                                }
+                            let bm = env.mem.read_byte(byte_addr, 0)?;
+                            if (bm & bit) == 0 {
+                                env.mem.write_byte(byte_addr, bm | bit, 0)?;
+                                let dst_elem = paddr + (idx * esz) as u64;
+                                env.mem.copy_ascending(dst_elem, iaddr, esz, 0)?;
                                 found = idx as u8;
                                 break;
                             }
                         }
-                        vals[*dst as usize] = found as i64;
+                        vals[*dst as usize] = Val::Int(found as i64);
                     }
                     IrInst::PoolFree {
                         pool_addr,
@@ -991,10 +1006,11 @@ impl Interpreter {
                         capacity,
                         site_id,
                     } => {
-                        let paddr = vals[*pool_addr as usize] as usize;
-                        let h = vals[*handle as usize];
+                        let paddr = cfg.addr_from_val(vals[*pool_addr as usize], *site_id)?;
+                        let h = vals[*handle as usize].as_i64();
                         let cap = *capacity as i64;
-                        let bitmap_base = paddr + (*elem_size as usize) * (*capacity as usize);
+                        let bitmap_base =
+                            paddr + ((*elem_size as usize) * (*capacity as usize)) as u64;
                         if h < 0 || h >= cap {
                             if self.check_bounds {
                                 return Err(Trap {
@@ -1005,16 +1021,17 @@ impl Interpreter {
                             }
                         } else {
                             let idx = h as usize;
-                            let byte_i = bitmap_base + (idx / 8);
+                            let byte_addr = bitmap_base + (idx / 8) as u64;
                             let bit = 1u8 << (idx % 8);
-                            if self.check_bounds && (mem[byte_i] & bit) == 0 {
+                            let bm = env.mem.read_byte(byte_addr, *site_id)?;
+                            if self.check_bounds && (bm & bit) == 0 {
                                 return Err(Trap {
                                     code: PanicCode::InvalidHandle,
                                     site_id: *site_id,
                                     message: format!("double-free of pool handle {h}"),
                                 });
                             }
-                            mem[byte_i] &= !bit;
+                            env.mem.write_byte(byte_addr, bm & !bit, *site_id)?;
                         }
                     }
                     IrInst::PoolElemAddr {
@@ -1025,10 +1042,11 @@ impl Interpreter {
                         capacity,
                         site_id,
                     } => {
-                        let paddr = vals[*pool_addr as usize] as usize;
-                        let h = vals[*handle as usize];
+                        let paddr = cfg.addr_from_val(vals[*pool_addr as usize], *site_id)?;
+                        let h = vals[*handle as usize].as_i64();
                         let cap = *capacity as i64;
-                        let bitmap_base = paddr + (*elem_size as usize) * (*capacity as usize);
+                        let bitmap_base =
+                            paddr + ((*elem_size as usize) * (*capacity as usize)) as u64;
                         if h < 0 || h >= cap {
                             if self.check_bounds {
                                 return Err(Trap {
@@ -1039,16 +1057,18 @@ impl Interpreter {
                             }
                         } else {
                             let idx = h as usize;
-                            let byte_i = bitmap_base + (idx / 8);
+                            let byte_addr = bitmap_base + (idx / 8) as u64;
                             let bit = 1u8 << (idx % 8);
-                            if self.check_bounds && (mem[byte_i] & bit) == 0 {
+                            let bm = env.mem.read_byte(byte_addr, *site_id)?;
+                            if self.check_bounds && (bm & bit) == 0 {
                                 return Err(Trap {
                                     code: PanicCode::InvalidHandle,
                                     site_id: *site_id,
                                     message: format!("use-after-free on pool handle {h}"),
                                 });
                             }
-                            vals[*dst as usize] = (paddr + idx * (*elem_size as usize)) as i64;
+                            vals[*dst as usize] =
+                                Val::Int((paddr + (idx * (*elem_size as usize)) as u64) as i64);
                         }
                     }
                     IrInst::Call {
@@ -1057,7 +1077,7 @@ impl Interpreter {
                         args,
                         site_id,
                     } => {
-                        let arg_vals: Vec<i64> = args.iter().map(|v| vals[*v as usize]).collect();
+                        let arg_vals: Vec<Val> = args.iter().map(|v| vals[*v as usize]).collect();
                         let override_site = if program.func(*callee).is_some_and(|f| f.track_caller)
                         {
                             self.caller_site_stack
@@ -1069,14 +1089,7 @@ impl Interpreter {
                             None
                         };
                         self.caller_site_stack.push(override_site);
-                        let res = self.exec_frame(
-                            program,
-                            mem,
-                            global_addrs,
-                            extern_targets,
-                            *callee,
-                            &arg_vals,
-                        );
+                        let res = self.exec_frame(env, *callee, &arg_vals);
                         self.caller_site_stack.pop();
                         let ret = res?;
                         if let (Some(d), Some(rv)) = (dst, ret) {
@@ -1089,33 +1102,49 @@ impl Interpreter {
                         args,
                         sig: _,
                     } => {
-                        let target_u16 = (vals[*addr as usize] & 0xFFFF) as u16;
-                        let resolved_fid = (0..program.functions.len())
-                            .find(|&f| {
-                                0x1000u16.wrapping_add((f as u16).wrapping_mul(4)) == target_u16
-                            })
-                            .map(|f| f as u32)
-                            .or_else(|| {
-                                (0..program.externs.len())
-                                    .find(|&e| {
-                                        0x9000u16.wrapping_add((e as u16).wrapping_mul(4))
-                                            == target_u16
-                                    })
-                                    .and_then(|e| extern_targets.get(e).copied().flatten())
-                            });
-                        if let Some(fid) = resolved_fid {
-                            let arg_vals: Vec<i64> =
-                                args.iter().map(|&(v, _)| vals[v as usize]).collect();
-                            let ret = self.exec_frame(
-                                program,
-                                mem,
-                                global_addrs,
-                                extern_targets,
-                                fid,
-                                &arg_vals,
-                            )?;
-                            if let (Some(d), Some(rv)) = (dst, ret) {
-                                vals[*d as usize] = rv;
+                        let target_addr = cfg.addr_from_val(vals[*addr as usize], 0)?;
+                        match env.fn_table.resolve(target_addr) {
+                            Some(IrFnTarget::Fn(fid)) => {
+                                let arg_vals: Vec<Val> =
+                                    args.iter().map(|&(v, _)| vals[v as usize]).collect();
+                                let ret = self.exec_frame(env, fid, &arg_vals)?;
+                                if let (Some(d), Some(rv)) = (dst, ret) {
+                                    vals[*d as usize] = rv;
+                                }
+                            }
+                            Some(IrFnTarget::Extern(eid)) => {
+                                if let Some(fid) =
+                                    env.extern_targets.get(eid as usize).copied().flatten()
+                                {
+                                    let arg_vals: Vec<Val> =
+                                        args.iter().map(|&(v, _)| vals[v as usize]).collect();
+                                    let ret = self.exec_frame(env, fid, &arg_vals)?;
+                                    if let (Some(d), Some(rv)) = (dst, ret) {
+                                        vals[*d as usize] = rv;
+                                    }
+                                } else if self.strict_externs {
+                                    let name = program
+                                        .externs
+                                        .get(eid as usize)
+                                        .map(|ef| ef.name.as_str())
+                                        .unwrap_or("?");
+                                    return Err(Trap {
+                                        code: PanicCode::AssertionFailed,
+                                        site_id: 0,
+                                        message: format!("unmocked extern `{name}`"),
+                                    });
+                                } else if let Some(d) = dst {
+                                    vals[*d as usize] = Val::Int(0);
+                                }
+                            }
+                            None => {
+                                return Err(Trap {
+                                    code: PanicCode::InvalidHandle,
+                                    site_id: 0,
+                                    message: format!(
+                                        "invalid indirect call target 0x{target_addr:X}"
+                                    ),
+                                });
                             }
                         }
                     }
@@ -1124,19 +1153,15 @@ impl Interpreter {
                         extern_fn,
                         args,
                     } => {
-                        if let Some(fid) =
-                            extern_targets.get(*extern_fn as usize).copied().flatten()
+                        if let Some(fid) = env
+                            .extern_targets
+                            .get(*extern_fn as usize)
+                            .copied()
+                            .flatten()
                         {
-                            let arg_vals: Vec<i64> =
+                            let arg_vals: Vec<Val> =
                                 args.iter().map(|v| vals[*v as usize]).collect();
-                            let ret = self.exec_frame(
-                                program,
-                                mem,
-                                global_addrs,
-                                extern_targets,
-                                fid,
-                                &arg_vals,
-                            )?;
+                            let ret = self.exec_frame(env, fid, &arg_vals)?;
                             if let (Some(d), Some(rv)) = (dst, ret) {
                                 vals[*d as usize] = rv;
                             }
@@ -1152,23 +1177,24 @@ impl Interpreter {
                                 message: format!("unmocked extern `{name}`"),
                             });
                         } else if let Some(d) = dst {
-                            vals[*d as usize] = 0;
+                            vals[*d as usize] = Val::Int(0);
                         }
                     }
                     IrInst::PortOut { port, val } => {
-                        let p = (vals[*port as usize] & 0xFF) as u8;
-                        let v = (vals[*val as usize] & 0xFF) as u8;
+                        let p = (vals[*port as usize].as_i64() & 0xFF) as u8;
+                        let v = (vals[*val as usize].as_i64() & 0xFF) as u8;
                         self.port_out_log.push((p, v));
                     }
                     IrInst::PortIn { dst, port } => {
-                        let p = (vals[*port as usize] & 0xFF) as u8;
-                        vals[*dst as usize] = *self.port_in_values.get(&p).unwrap_or(&0) as i64;
+                        let p = (vals[*port as usize].as_i64() & 0xFF) as u8;
+                        vals[*dst as usize] =
+                            Val::Int(*self.port_in_values.get(&p).unwrap_or(&0) as i64);
                     }
                     IrInst::PortBitOut { port, bit, val } => {
-                        let p = (vals[*port as usize] & 0xFF) as u8;
-                        let b = (vals[*bit as usize] & 0x07) as u8;
+                        let p = (vals[*port as usize].as_i64() & 0xFF) as u8;
+                        let b = (vals[*bit as usize].as_i64() & 0x07) as u8;
                         let cur = *self.port_in_values.get(&p).unwrap_or(&0);
-                        let next = if vals[*val as usize] != 0 {
+                        let next = if vals[*val as usize].as_i64() != 0 {
                             cur | (1u8 << b)
                         } else {
                             cur & !(1u8 << b)
@@ -1177,13 +1203,13 @@ impl Interpreter {
                         self.port_out_log.push((p, next));
                     }
                     IrInst::PortBitIn { dst, port, bit } => {
-                        let p = (vals[*port as usize] & 0xFF) as u8;
-                        let b = (vals[*bit as usize] & 0x07) as u8;
+                        let p = (vals[*port as usize].as_i64() & 0xFF) as u8;
+                        let b = (vals[*bit as usize].as_i64() & 0x07) as u8;
                         let cur = *self.port_in_values.get(&p).unwrap_or(&0);
-                        vals[*dst as usize] = ((cur >> b) & 1) as i64;
+                        vals[*dst as usize] = Val::Int(((cur >> b) & 1) as i64);
                     }
                     IrInst::Assert { cond, site_id, .. } => {
-                        if vals[*cond as usize] == 0 {
+                        if vals[*cond as usize].as_i64() == 0 {
                             let effective = self
                                 .caller_site_stack
                                 .last()
@@ -1210,29 +1236,28 @@ impl Interpreter {
                         elem_ty,
                         capacity,
                     } => {
-                        let qaddr = vals[*queue_addr as usize] as usize;
-                        let esz = program.type_size(elem_ty) as usize;
+                        let qaddr = cfg.addr_from_val(vals[*queue_addr as usize], 0)?;
+                        let esz = program.type_size_u32(elem_ty) as usize;
                         let cap = *capacity as usize;
                         let mask = (cap - 1) as u8;
-                        let head_off = qaddr + esz * cap;
+                        let head_off = qaddr + (esz * cap) as u64;
                         let tail_off = head_off + 1;
-                        let head = mem[head_off];
-                        let tail = mem[tail_off];
+                        let head = env.mem.read_byte(head_off, 0)?;
+                        let tail = env.mem.read_byte(tail_off, 0)?;
                         let next_tail = tail.wrapping_add(1) & mask;
                         if next_tail == head {
-                            vals[*dst as usize] = 0;
+                            vals[*dst as usize] = Val::Int(0);
                         } else {
-                            let slot_addr = (qaddr + (tail as usize) * esz) as u32;
+                            let slot_addr = qaddr + ((tail as usize) * esz) as u64;
                             if elem_ty.is_scalar() {
-                                write_scalar(mem, slot_addr, elem_ty, vals[*val as usize]);
+                                env.mem
+                                    .write_val(slot_addr, elem_ty, vals[*val as usize], 0)?;
                             } else {
-                                let src_addr = vals[*val as usize] as usize;
-                                for b in 0..esz {
-                                    mem[slot_addr as usize + b] = mem[src_addr + b];
-                                }
+                                let src_addr = cfg.addr_from_val(vals[*val as usize], 0)?;
+                                env.mem.copy_ascending(slot_addr, src_addr, esz, 0)?;
                             }
-                            mem[tail_off] = next_tail;
-                            vals[*dst as usize] = 1;
+                            env.mem.write_byte(tail_off, next_tail, 0)?;
+                            vals[*dst as usize] = Val::Int(1);
                         }
                     }
                     IrInst::QueuePop {
@@ -1242,24 +1267,23 @@ impl Interpreter {
                         elem_size,
                         capacity,
                     } => {
-                        let qaddr = vals[*queue_addr as usize] as usize;
-                        let oaddr = vals[*out_addr as usize] as usize;
+                        let qaddr = cfg.addr_from_val(vals[*queue_addr as usize], 0)?;
+                        let oaddr = cfg.addr_from_val(vals[*out_addr as usize], 0)?;
                         let esz = *elem_size as usize;
                         let cap = *capacity as usize;
                         let mask = (cap - 1) as u8;
-                        let head_off = qaddr + esz * cap;
+                        let head_off = qaddr + (esz * cap) as u64;
                         let tail_off = head_off + 1;
-                        let head = mem[head_off];
-                        let tail = mem[tail_off];
+                        let head = env.mem.read_byte(head_off, 0)?;
+                        let tail = env.mem.read_byte(tail_off, 0)?;
                         if head == tail {
-                            vals[*dst as usize] = 0;
+                            vals[*dst as usize] = Val::Int(0);
                         } else {
-                            let slot_addr = qaddr + (head as usize) * esz;
-                            for b in 0..esz {
-                                mem[oaddr + b] = mem[slot_addr + b];
-                            }
-                            mem[head_off] = head.wrapping_add(1) & mask;
-                            vals[*dst as usize] = 1;
+                            let slot_addr = qaddr + ((head as usize) * esz) as u64;
+                            env.mem.copy_ascending(oaddr, slot_addr, esz, 0)?;
+                            env.mem
+                                .write_byte(head_off, head.wrapping_add(1) & mask, 0)?;
+                            vals[*dst as usize] = Val::Int(1);
                         }
                     }
                     IrInst::QueueIsEmpty {
@@ -1268,13 +1292,12 @@ impl Interpreter {
                         elem_size,
                         capacity,
                     } => {
-                        let qaddr = vals[*queue_addr as usize] as usize;
-                        let head_off = qaddr + (*elem_size as usize) * (*capacity as usize);
-                        vals[*dst as usize] = if mem[head_off] == mem[head_off + 1] {
-                            1
-                        } else {
-                            0
-                        };
+                        let qaddr = cfg.addr_from_val(vals[*queue_addr as usize], 0)?;
+                        let head_off =
+                            qaddr + ((*elem_size as usize) * (*capacity as usize)) as u64;
+                        let head = env.mem.read_byte(head_off, 0)?;
+                        let tail = env.mem.read_byte(head_off + 1, 0)?;
+                        vals[*dst as usize] = Val::Int(i64::from(head == tail));
                     }
                     IrInst::QueueLen {
                         dst,
@@ -1282,12 +1305,13 @@ impl Interpreter {
                         elem_size,
                         capacity,
                     } => {
-                        let qaddr = vals[*queue_addr as usize] as usize;
+                        let qaddr = cfg.addr_from_val(vals[*queue_addr as usize], 0)?;
                         let cap = *capacity as usize;
-                        let head_off = qaddr + (*elem_size as usize) * cap;
-                        let head = mem[head_off];
-                        let tail = mem[head_off + 1];
-                        vals[*dst as usize] = (tail.wrapping_sub(head) & ((cap - 1) as u8)) as i64;
+                        let head_off = qaddr + ((*elem_size as usize) * cap) as u64;
+                        let head = env.mem.read_byte(head_off, 0)?;
+                        let tail = env.mem.read_byte(head_off + 1, 0)?;
+                        vals[*dst as usize] =
+                            Val::Int((tail.wrapping_sub(head) & ((cap - 1) as u8)) as i64);
                     }
                     IrInst::Panic { code, site_id } => {
                         let effective = self
@@ -1324,7 +1348,7 @@ impl Interpreter {
                     else_bb,
                 } => {
                     prev_bb = Some(cur_bb);
-                    cur_bb = if vals[cond as usize] != 0 {
+                    cur_bb = if vals[cond as usize].as_i64() != 0 {
                         then_bb
                     } else {
                         else_bb
@@ -1346,17 +1370,18 @@ impl Interpreter {
     ) -> Result<i64, Trap> {
         // Comparisons
         match op {
-            IrBinOp::Eq => return Ok(if a == b { 1 } else { 0 }),
-            IrBinOp::Ne => return Ok(if a != b { 1 } else { 0 }),
-            IrBinOp::Lt => return Ok(if a < b { 1 } else { 0 }),
-            IrBinOp::Le => return Ok(if a <= b { 1 } else { 0 }),
-            IrBinOp::Gt => return Ok(if a > b { 1 } else { 0 }),
-            IrBinOp::Ge => return Ok(if a >= b { 1 } else { 0 }),
+            IrBinOp::Eq => return Ok(i64::from(a == b)),
+            IrBinOp::Ne => return Ok(i64::from(a != b)),
+            IrBinOp::Lt => return Ok(i64::from(a < b)),
+            IrBinOp::Le => return Ok(i64::from(a <= b)),
+            IrBinOp::Gt => return Ok(i64::from(a > b)),
+            IrBinOp::Ge => return Ok(i64::from(a >= b)),
             _ => {}
         }
 
         let (it, frac_bits) = match ty {
             IrType::Int(it) => (*it, 0u8),
+            IrType::Enum { repr, .. } => (*repr, 0u8),
             IrType::Fixed { base, frac_bits } => (*base, *frac_bits),
             IrType::Bool => (IntType::U8, 0),
             _ => (IntType::I16, 0),
@@ -1547,7 +1572,7 @@ fn truncate_int(val: i64, it: IntType) -> i64 {
     }
 }
 
-fn eval_cast(val: i64, from_ty: &IrType, to_ty: &IrType) -> i64 {
+fn eval_cast(val: i64, from_ty: &IrType, to_ty: &IrType, cfg: TargetMemConfig) -> i64 {
     match (from_ty, to_ty) {
         (IrType::Int(_), IrType::Fixed { base, frac_bits }) => {
             truncate_int(val << *frac_bits, *base)
@@ -1569,70 +1594,14 @@ fn eval_cast(val: i64, from_ty: &IrType, to_ty: &IrType) -> i64 {
             };
             truncate_int(shifted, *b2)
         }
-        (_, IrType::Int(to_int)) => truncate_int(val, *to_int),
-        (_, IrType::Bool) => {
-            if val != 0 {
-                1
-            } else {
-                0
-            }
+        (_, IrType::Int(to_int)) | (_, IrType::Enum { repr: to_int, .. }) => {
+            truncate_int(val, *to_int)
+        }
+        (_, IrType::Bool) => i64::from(val != 0),
+        (_, IrType::Ref { .. } | IrType::VolatileRef { .. } | IrType::FnPtr(_)) => {
+            cfg.mask_ptr(val as u64) as i64
         }
         _ => val,
-    }
-}
-
-fn read_scalar(mem: &[u8], addr: u32, ty: &IrType) -> i64 {
-    let a = addr as usize;
-    let byte = |off: usize| mem.get(a + off).copied().unwrap_or(0);
-    match ty {
-        IrType::Bool => byte(0) as i64,
-        IrType::Int(IntType::U8) | IrType::Handle(_) => byte(0) as i64,
-        IrType::Int(IntType::I8) => (byte(0) as i8) as i64,
-        IrType::Int(IntType::U16)
-        | IrType::Ref { .. }
-        | IrType::VolatileRef { .. }
-        | IrType::FnPtr(_) => u16::from_le_bytes([byte(0), byte(1)]) as i64,
-        IrType::Int(IntType::I16) => i16::from_le_bytes([byte(0), byte(1)]) as i64,
-        IrType::Int(IntType::U32) | IrType::Slice { .. } | IrType::ConstSlice(_) => {
-            u32::from_le_bytes([byte(0), byte(1), byte(2), byte(3)]) as i64
-        }
-        IrType::Int(IntType::I32) => {
-            i32::from_le_bytes([byte(0), byte(1), byte(2), byte(3)]) as i64
-        }
-        IrType::Fixed { base, .. } => read_scalar(mem, addr, &IrType::Int(*base)),
-        _ => 0,
-    }
-}
-
-fn write_scalar(mem: &mut Vec<u8>, addr: u32, ty: &IrType, val: i64) {
-    let a = addr as usize;
-    let ensure_len = |mem: &mut Vec<u8>, needed: usize| {
-        if mem.len() < a + needed {
-            mem.resize(a + needed, 0);
-        }
-    };
-    match ty {
-        IrType::Bool | IrType::Int(IntType::U8 | IntType::I8) | IrType::Handle(_) => {
-            ensure_len(mem, 1);
-            mem[a] = (val & 0xFF) as u8;
-        }
-        IrType::Int(IntType::U16 | IntType::I16)
-        | IrType::Ref { .. }
-        | IrType::VolatileRef { .. }
-        | IrType::FnPtr(_) => {
-            ensure_len(mem, 2);
-            let b = (val as u16).to_le_bytes();
-            mem[a] = b[0];
-            mem[a + 1] = b[1];
-        }
-        IrType::Int(IntType::U32 | IntType::I32) | IrType::Slice { .. } | IrType::ConstSlice(_) => {
-            ensure_len(mem, 4);
-            let b = (val as u32).to_le_bytes();
-            mem[a..a + 4].copy_from_slice(&b);
-        }
-        IrType::Fixed { base, .. } => write_scalar(mem, addr, &IrType::Int(*base), val),
-        IrType::Enum { repr, .. } => write_scalar(mem, addr, &IrType::Int(*repr), val),
-        _ => {}
     }
 }
 

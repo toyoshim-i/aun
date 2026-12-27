@@ -1777,6 +1777,7 @@ mod pool_free_hook_tests {
 }
 
 mod bcd_and_tail;
+mod multi_target;
 
 #[test]
 fn pipeline_prepare_preserves_semantics_across_all_target_arches() {

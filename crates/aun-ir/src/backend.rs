@@ -771,6 +771,100 @@ pub fn format_layout_inc(equates: &[(String, u16)]) -> String {
     out
 }
 
+/// Converts little-endian initializer bytes produced by `aun-front` into big-endian
+/// target byte order according to `ty` and `program.data_layout()`.
+///
+/// Packed BCD (`IrType::Bcd`) is always LSB-first byte-addressed in Aun IR regardless
+/// of target scalar endianness and is therefore preserved verbatim.
+pub fn to_big_endian_init_bytes(
+    program: &IrProgram,
+    ty: &crate::IrType,
+    le_bytes: &[u8],
+) -> Vec<u8> {
+    use crate::IrType;
+    let sz = program.type_size_u32(ty) as usize;
+    let mut raw = vec![0u8; sz];
+    let n = le_bytes.len().min(sz);
+    raw[..n].copy_from_slice(&le_bytes[..n]);
+    let ptr_bytes = program.data_layout().pointer_bytes as usize;
+    match ty {
+        IrType::Int(i) | IrType::Enum { repr: i, .. } | IrType::Fixed { base: i, .. } => {
+            let b = i.byte_size() as usize;
+            if b > 1 && b <= raw.len() {
+                raw[..b].reverse();
+            }
+            raw
+        }
+        IrType::Ref { .. } | IrType::VolatileRef { .. } | IrType::FnPtr(_) => {
+            if ptr_bytes > 1 && ptr_bytes <= raw.len() {
+                raw[..ptr_bytes].reverse();
+            }
+            raw
+        }
+        IrType::Slice { .. } | IrType::ConstSlice(_) => {
+            if ptr_bytes > 1 && ptr_bytes * 2 <= raw.len() {
+                raw[..ptr_bytes].reverse();
+                raw[ptr_bytes..ptr_bytes * 2].reverse();
+            }
+            raw
+        }
+        IrType::Bcd { .. } => raw,
+        IrType::Array { elem, len } => {
+            let esz = program.type_size_u32(elem) as usize;
+            if esz == 0 {
+                return raw;
+            }
+            let mut out = Vec::with_capacity(sz);
+            for i in 0..(*len as usize) {
+                let slice = raw.get(i * esz..(i + 1) * esz).unwrap_or(&[]);
+                out.extend_from_slice(&to_big_endian_init_bytes(program, elem, slice));
+            }
+            out
+        }
+        IrType::Struct(sid) => {
+            if let Some(sdef) = program.structs.get(*sid as usize) {
+                let mut out = raw.clone();
+                for (_, fty, foff) in &sdef.fields {
+                    let off = *foff as usize;
+                    let fsz = program.type_size_u32(fty) as usize;
+                    if off + fsz <= raw.len() {
+                        let converted =
+                            to_big_endian_init_bytes(program, fty, &raw[off..off + fsz]);
+                        out[off..off + fsz].copy_from_slice(&converted);
+                    }
+                }
+                out
+            } else {
+                raw
+            }
+        }
+        _ => raw,
+    }
+}
+
+/// Encodes canonical little-endian `aun-front` initializer bytes into the target's
+/// native byte order (little-endian for all targets except `TargetArch::M68k`).
+pub fn encode_target_init_bytes(
+    program: &IrProgram,
+    ty: &crate::IrType,
+    le_bytes: &[u8],
+) -> Vec<u8> {
+    let arch = program
+        .target
+        .as_ref()
+        .and_then(|t| t.resolved_arch().ok())
+        .unwrap_or(TargetArch::Z80);
+    if arch.is_big_endian() {
+        to_big_endian_init_bytes(program, ty, le_bytes)
+    } else {
+        let sz = program.type_size_u32(ty) as usize;
+        let mut raw = vec![0u8; sz];
+        let n = le_bytes.len().min(sz);
+        raw[..n].copy_from_slice(&le_bytes[..n]);
+        raw
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

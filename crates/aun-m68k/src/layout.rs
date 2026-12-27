@@ -51,52 +51,7 @@ pub fn type_size(program: &IrProgram, ty: &IrType) -> u16 {
 /// Converts little-endian scalar initializer bytes produced by `aun-front` into
 /// big-endian 68000 byte order according to `ty`.
 pub fn to_be_init_bytes(program: &IrProgram, ty: &IrType, le_bytes: &[u8]) -> Vec<u8> {
-    let sz = type_size(program, ty) as usize;
-    let mut raw = vec![0u8; sz];
-    let n = le_bytes.len().min(sz);
-    raw[..n].copy_from_slice(&le_bytes[..n]);
-    match ty {
-        IrType::Int(i) | IrType::Enum { repr: i, .. } | IrType::Fixed { base: i, .. } => {
-            match i.byte_size() {
-                2 => raw[0..2].reverse(),
-                4 => raw[0..4].reverse(),
-                _ => {}
-            }
-            raw
-        }
-        // Packed BCD is always LSB-first byte-addressed in Aun IR (byte 0 holds digits 0..1),
-        // regardless of target scalar endianness.
-        IrType::Bcd { .. } => raw,
-        IrType::Array { elem, len } => {
-            let esz = type_size(program, elem) as usize;
-            if esz == 0 {
-                return raw;
-            }
-            let mut out = Vec::with_capacity(sz);
-            for i in 0..(*len as usize) {
-                let slice = raw.get(i * esz..(i + 1) * esz).unwrap_or(&[]);
-                out.extend_from_slice(&to_be_init_bytes(program, elem, slice));
-            }
-            out
-        }
-        IrType::Struct(sid) => {
-            if let Some(sdef) = program.structs.get(*sid as usize) {
-                let mut out = raw.clone();
-                for (_, fty, foff) in &sdef.fields {
-                    let off = *foff as usize;
-                    let fsz = type_size(program, fty) as usize;
-                    if off + fsz <= raw.len() {
-                        let converted = to_be_init_bytes(program, fty, &raw[off..off + fsz]);
-                        out[off..off + fsz].copy_from_slice(&converted);
-                    }
-                }
-                out
-            } else {
-                raw
-            }
-        }
-        _ => raw,
-    }
+    aun_ir::backend::to_big_endian_init_bytes(program, ty, le_bytes)
 }
 
 fn eval_init_bytes_be(program: &IrProgram, g: &IrGlobal) -> Vec<u8> {
