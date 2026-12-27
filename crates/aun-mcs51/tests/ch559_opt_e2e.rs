@@ -767,3 +767,125 @@ fn issue925_optional_usb_hook() {
         assert_eq!(sim.memory.xram[0x0100], 20);
     }
 }
+
+#[test]
+fn issue956_mcs51_return_store_cjne_and_xdata_offset_folding() {
+    let src = r#"
+        target ch559 : mcs51 {
+            space Data  : data  @ 0x08..0x7F;
+            space IData : idata @ 0x80..0xFF;
+            space XData : xdata @ 0x0000..0x17FF;
+            stack IStack @ 0x80..0xFF;
+        }
+
+        #[space(XData)]
+        static mut RX_BUF: [u8; 16] @ 0x0101;
+        #[space(XData)]
+        static mut OUT_RES: [u8; 8] @ 0x0120;
+
+        #[inline(never)]
+        pub fn classify_and_store(cmd: u8, out_size: &mut u8) -> u8 {
+            match cmd {
+                0xF1u8 => {
+                    *out_size = 2u8;
+                    1u8
+                }
+                0x10u8 => {
+                    *out_size = 4u8;
+                    2u8
+                }
+                0x20u8 => {
+                    *out_size = 6u8;
+                    3u8
+                }
+                _ => {
+                    *out_size = 0u8;
+                    0u8
+                }
+            }
+        }
+
+        #[inline(never)]
+        pub fn read_plus_one(base: u8) -> u8 {
+            RX_BUF[(base as u16) +% 1u16]
+        }
+
+        pub fn main() {
+            RX_BUF[1] = 0x42u8;
+            RX_BUF[4] = 0x99u8;
+            OUT_RES[0] = classify_and_store(0xF1u8, &mut OUT_RES[1]);
+            OUT_RES[2] = classify_and_store(0x10u8, &mut OUT_RES[3]);
+            OUT_RES[4] = classify_and_store(0x20u8, &mut OUT_RES[5]);
+            OUT_RES[6] = read_plus_one(0u8);
+            OUT_RES[7] = read_plus_one(3u8);
+        }
+    "#;
+
+    for release in [false, true] {
+        let (out, sim) = compile_and_run_ch559(src, 100_000, release);
+        assert_eq!(sim.memory.xram[0x0120], 1, "release={release}");
+        assert_eq!(sim.memory.xram[0x0121], 2, "release={release}");
+        assert_eq!(sim.memory.xram[0x0122], 2, "release={release}");
+        assert_eq!(sim.memory.xram[0x0123], 4, "release={release}");
+        assert_eq!(sim.memory.xram[0x0124], 3, "release={release}");
+        assert_eq!(sim.memory.xram[0x0125], 6, "release={release}");
+        assert_eq!(sim.memory.xram[0x0126], 0x42, "release={release}");
+        assert_eq!(sim.memory.xram[0x0127], 0x99, "release={release}");
+
+        if release {
+            let cs_start = out
+                .asm_listing
+                .find("\n__fn_classify_and_store:\n")
+                .unwrap_or_else(|| {
+                    panic!(
+                        "__fn_classify_and_store label missing:\n{}",
+                        out.asm_listing
+                    )
+                });
+            let cs_rest = &out.asm_listing[cs_start + 1..];
+            let cs_end = cs_rest
+                .find("\n__fn_read_plus_one:\n")
+                .unwrap_or(cs_rest.len());
+            let cs_asm = &cs_rest[..cs_end];
+
+            // 1. Direct `mov a, #imm; ret` without `mov r2, ...; mov a, r2`.
+            assert!(
+                !cs_asm.contains("mov a, r2"),
+                "expected direct `mov a, #imm; ret` without `mov a, r2`:\n{cs_asm}"
+            );
+            // 2. Direct `*out_size = const` without pointer temp copy or dead immediate store.
+            assert!(
+                cs_asm.matches("mov 0x").count() <= 1,
+                "expected no redundant pointer copy or dead immediate store:\n{cs_asm}"
+            );
+            // 3. `cjne` chain loads `cmd` into A once, not before every `cjne`.
+            let cjne_count = cs_asm.matches("cjne a, #").count();
+            let mov_a_slot_count = cs_asm
+                .lines()
+                .filter(|l| l.trim().starts_with("mov a, 0x"))
+                .count();
+            assert_eq!(cjne_count, 3, "expected 3 cjne arms:\n{cs_asm}");
+            assert_eq!(
+                mov_a_slot_count, 1,
+                "expected cmd loaded into A only once across 3 cjne arms:\n{cs_asm}"
+            );
+
+            // 4. `read_plus_one`: folds +1 into static base 0x0101 -> 0x0102 directly.
+            let rp_start = out
+                .asm_listing
+                .find("\n__fn_read_plus_one:\n")
+                .expect("__fn_read_plus_one label");
+            let rp_rest = &out.asm_listing[rp_start + 1..];
+            let rp_end = rp_rest.find("\nmain:\n").unwrap_or(rp_rest.len());
+            let rp_asm = &rp_rest[..rp_end];
+            assert!(
+                rp_asm.contains("add a, #0x02") && rp_asm.contains("addc a, #0x01"),
+                "expected +1 folded into static XData base 0x0101 -> 0x0102:\n{rp_asm}"
+            );
+            assert!(
+                !rp_asm.contains("add a, #0x01\n"),
+                "expected no separate +1 add before base add:\n{rp_asm}"
+            );
+        }
+    }
+}

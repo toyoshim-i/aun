@@ -450,6 +450,7 @@ where
 
     let mut opt_config = profile.opt_config;
     opt_config.assertions_enabled = true;
+    opt_config.check_bounds = opts.check_bounds;
     opt_config.keep_test_roots = opts.keep_test_roots;
     opt_config.prove_private_globals = opts.prove_private_globals;
     opt_config.excluded_private_globals = opts.excluded_private_globals.clone();

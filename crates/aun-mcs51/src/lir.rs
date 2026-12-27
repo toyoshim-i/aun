@@ -455,6 +455,14 @@ enum AState {
     Reg(u8),
 }
 
+fn is_internal_bb_label(l: &str) -> bool {
+    l.starts_with('.')
+        || (l.starts_with("__") && !l.starts_with("__aun_"))
+        || l.ends_with("_isr_exit")
+        || l.rsplit_once("_bb")
+            .is_some_and(|(_, tail)| !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Runs basic-block peephole optimizations per function chunk in parallel via
 /// `aun_ir::lir_opt::run_parallel_fn_peephole`, preserving canonical order and determinism.
 pub fn peephole_optimize(items: &mut Vec<Mcs51Item>) {
@@ -465,8 +473,8 @@ pub fn peephole_optimize(items: &mut Vec<Mcs51Item>) {
     let mut cur: Vec<Mcs51Item> = Vec::new();
     let mut prev_ret = false;
     for item in items.drain(..) {
-        let starts_new_fn = prev_ret
-            && matches!(&item, Mcs51Item::Label(l) if !l.starts_with('.') && !l.starts_with("__jtab_"));
+        let starts_new_fn =
+            prev_ret && matches!(&item, Mcs51Item::Label(l) if !is_internal_bb_label(l));
         if starts_new_fn && !cur.is_empty() {
             let has_code = cur.iter().any(|i| matches!(i, Mcs51Item::Inst(_)));
             units.push(if has_code {
@@ -497,6 +505,71 @@ fn peephole_optimize_chunk(items: &mut Vec<Mcs51Item>) {
         let before_len = items.len();
         let mut changed = false;
 
+        // Precompute per-label branch reference counts and unsafe/entry labels so Pass A can
+        // soundly carry `known_a` across `cjne` and conditional-branch edges into labels whose
+        // predecessors all arrive before the label with the exact same `AState` (#956).
+        let mut branch_ref_count: HashMap<String, usize> = HashMap::new();
+        let mut unsafe_labels: HashSet<String> = HashSet::new();
+        for (idx, item) in items.iter().enumerate() {
+            match item {
+                Mcs51Item::Label(l) => {
+                    if idx == 0 || !is_internal_bb_label(l) {
+                        unsafe_labels.insert(l.clone());
+                    }
+                }
+                Mcs51Item::Inst(inst) => match inst {
+                    Mcs51Inst::Ljmp(t)
+                    | Mcs51Inst::Sjmp(t)
+                    | Mcs51Inst::Ajmp(t)
+                    | Mcs51Inst::CondJump(_, t)
+                    | Mcs51Inst::BitJump { target: t, .. }
+                    | Mcs51Inst::DjnzDirect { target: t, .. }
+                    | Mcs51Inst::DjnzReg { target: t, .. } => {
+                        *branch_ref_count.entry(t.clone()).or_insert(0) += 1;
+                    }
+                    Mcs51Inst::Lcall(t) | Mcs51Inst::Acall(t) => {
+                        unsafe_labels.insert(t.clone());
+                    }
+                    Mcs51Inst::MovDptrImm(expr) => {
+                        unsafe_labels.insert(expr.trim().to_string());
+                    }
+                    Mcs51Inst::Raw { mnem, ops } => {
+                        if mnem == "cjne" && ops.len() == 3 {
+                            *branch_ref_count
+                                .entry(ops[2].trim().to_string())
+                                .or_insert(0) += 1;
+                        } else {
+                            for op in ops {
+                                let t = op.trim();
+                                if !t.is_empty() && !t.starts_with('#') {
+                                    unsafe_labels.insert(t.to_string());
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                Mcs51Item::Db(_) | Mcs51Item::Dw(_) | Mcs51Item::Ds(_) | Mcs51Item::Org(_) => {}
+            }
+        }
+        // `(seen_edge_count, agreed_a_state)` for each label reached by already-visited edges.
+        let mut incoming_a: HashMap<String, (usize, Option<AState>)> = HashMap::new();
+        let record_edge_a = |map: &mut HashMap<String, (usize, Option<AState>)>,
+                             target: &str,
+                             state: &Option<AState>| {
+            match map.get_mut(target) {
+                Some((cnt, cur)) => {
+                    *cnt += 1;
+                    if cur != state {
+                        *cur = None;
+                    }
+                }
+                None => {
+                    map.insert(target.to_string(), (1, state.clone()));
+                }
+            }
+        };
+
         // Pass A: forward value tracking (`A`, `DPTR`, `R0`) + jump-to-next elimination.
         let mut out = Vec::with_capacity(items.len());
         let mut known_dptr: Option<String> = None;
@@ -506,6 +579,7 @@ fn peephole_optimize_chunk(items: &mut Vec<Mcs51Item>) {
         let mut a_matches_r0 = false;
         let mut dptr_auto_inc = false;
         let mut in_jtab = false;
+        let mut can_fallthrough = false;
 
         for idx in 0..items.len() {
             let item = &items[idx];
@@ -518,11 +592,24 @@ fn peephole_optimize_chunk(items: &mut Vec<Mcs51Item>) {
                     a_matches_r0 = false;
                     dptr_auto_inc = false;
                     in_jtab = false;
+                    can_fallthrough = false;
                     out.push(item.clone());
                 }
                 Mcs51Item::Label(l) => {
+                    let expected = branch_ref_count.get(l).copied().unwrap_or(0)
+                        + usize::from(can_fallthrough);
+                    if can_fallthrough {
+                        record_edge_a(&mut incoming_a, l, &known_a);
+                    }
                     known_dptr = None;
-                    known_a = None;
+                    known_a = if !unsafe_labels.contains(l) && expected > 0 {
+                        incoming_a
+                            .get(l)
+                            .filter(|(cnt, _)| *cnt == expected)
+                            .and_then(|(_, st)| st.clone())
+                    } else {
+                        None
+                    };
                     known_r0 = None;
                     a_matches_dptr = false;
                     a_matches_r0 = false;
@@ -530,10 +617,12 @@ fn peephole_optimize_chunk(items: &mut Vec<Mcs51Item>) {
                     in_jtab = l.starts_with("__jtab_")
                         && !l.starts_with("__jtab_chk_")
                         && !l.starts_with("__jtab_def_");
+                    can_fallthrough = true;
                     out.push(item.clone());
                 }
                 Mcs51Item::Db(_) | Mcs51Item::Dw(_) | Mcs51Item::Ds(_) => {
                     in_jtab = false;
+                    can_fallthrough = false;
                     out.push(item.clone());
                 }
                 Mcs51Item::Inst(inst) => {
@@ -545,9 +634,12 @@ fn peephole_optimize_chunk(items: &mut Vec<Mcs51Item>) {
                         && let Mcs51Inst::Ljmp(t) | Mcs51Inst::Sjmp(t) | Mcs51Inst::Ajmp(t) = inst
                         && matches!(items.get(idx + 1), Some(Mcs51Item::Label(l)) if l == t)
                     {
+                        record_edge_a(&mut incoming_a, t, &known_a);
+                        can_fallthrough = false;
                         changed = true;
                         continue;
                     }
+                    can_fallthrough = true;
 
                     match inst {
                         Mcs51Inst::MovDptrImm(expr) => {
@@ -746,13 +838,18 @@ fn peephole_optimize_chunk(items: &mut Vec<Mcs51Item>) {
                             a_matches_dptr = false;
                             out.push(item.clone());
                         }
-                        Mcs51Inst::Lcall(_)
-                        | Mcs51Inst::Acall(_)
-                        | Mcs51Inst::Ljmp(_)
-                        | Mcs51Inst::Sjmp(_)
-                        | Mcs51Inst::Ajmp(_)
-                        | Mcs51Inst::Ret
-                        | Mcs51Inst::Reti => {
+                        Mcs51Inst::Ljmp(t) | Mcs51Inst::Sjmp(t) | Mcs51Inst::Ajmp(t) => {
+                            record_edge_a(&mut incoming_a, t, &known_a);
+                            known_dptr = None;
+                            known_a = None;
+                            known_r0 = None;
+                            a_matches_dptr = false;
+                            a_matches_r0 = false;
+                            dptr_auto_inc = false;
+                            can_fallthrough = false;
+                            out.push(item.clone());
+                        }
+                        Mcs51Inst::Lcall(_) | Mcs51Inst::Acall(_) => {
                             known_dptr = None;
                             known_a = None;
                             known_r0 = None;
@@ -761,36 +858,60 @@ fn peephole_optimize_chunk(items: &mut Vec<Mcs51Item>) {
                             dptr_auto_inc = false;
                             out.push(item.clone());
                         }
-                        Mcs51Inst::CondJump(_, _)
-                        | Mcs51Inst::BitJump { .. }
-                        | Mcs51Inst::DjnzDirect { .. }
-                        | Mcs51Inst::DjnzReg { .. } => {
-                            // Branch doesn't clobber A/DPTR/R0 on fallthrough, except Djnz mutates target.
-                            if let Mcs51Inst::DjnzDirect { direct, .. } = inst {
-                                if known_a == Some(AState::Direct(*direct)) {
-                                    known_a = None;
-                                }
-                                if *direct < 0x20 {
-                                    known_r0 = None;
-                                    a_matches_r0 = false;
-                                } else if *direct < 0x80
-                                    && (known_r0.is_none() || known_r0 == Some(*direct))
-                                {
-                                    a_matches_r0 = false;
-                                }
+                        Mcs51Inst::Ret | Mcs51Inst::Reti => {
+                            known_dptr = None;
+                            known_a = None;
+                            known_r0 = None;
+                            a_matches_dptr = false;
+                            a_matches_r0 = false;
+                            dptr_auto_inc = false;
+                            can_fallthrough = false;
+                            out.push(item.clone());
+                        }
+                        Mcs51Inst::CondJump(_, t) => {
+                            record_edge_a(&mut incoming_a, t, &known_a);
+                            out.push(item.clone());
+                        }
+                        Mcs51Inst::BitJump { target, .. } => {
+                            record_edge_a(&mut incoming_a, target, &known_a);
+                            out.push(item.clone());
+                        }
+                        Mcs51Inst::DjnzDirect { direct, target } => {
+                            if known_a == Some(AState::Direct(*direct)) {
+                                known_a = None;
                             }
-                            if let Mcs51Inst::DjnzReg { reg, .. } = inst {
-                                if known_a == Some(AState::Reg(*reg)) {
-                                    known_a = None;
-                                }
-                                if *reg == 0 {
-                                    known_r0 = None;
-                                    a_matches_r0 = false;
-                                }
+                            if *direct < 0x20 {
+                                known_r0 = None;
+                                a_matches_r0 = false;
+                            } else if *direct < 0x80
+                                && (known_r0.is_none() || known_r0 == Some(*direct))
+                            {
+                                a_matches_r0 = false;
                             }
+                            record_edge_a(&mut incoming_a, target, &known_a);
+                            out.push(item.clone());
+                        }
+                        Mcs51Inst::DjnzReg { reg, target } => {
+                            if known_a == Some(AState::Reg(*reg)) {
+                                known_a = None;
+                            }
+                            if *reg == 0 {
+                                known_r0 = None;
+                                a_matches_r0 = false;
+                            }
+                            record_edge_a(&mut incoming_a, target, &known_a);
                             out.push(item.clone());
                         }
                         Mcs51Inst::Raw { mnem, ops } => {
+                            if mnem == "cjne" && ops.len() == 3 {
+                                // `cjne` only modifies CY; `A` is preserved on both taken and fallthrough (#956).
+                                record_edge_a(&mut incoming_a, ops[2].trim(), &known_a);
+                                out.push(item.clone());
+                                continue;
+                            }
+                            if mnem == "jmp" {
+                                can_fallthrough = false;
+                            }
                             // Handle `@r0` store/reload and `inc r0` / `dec r0` (#223).
                             if mnem == "mov"
                                 && ops.len() == 2

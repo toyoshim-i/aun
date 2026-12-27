@@ -75,6 +75,47 @@ impl<'a> Codegen<'a> {
         let slice_mem_needed = mat.slice_mem_needed;
         let direct_ptr_vals = mat.direct_ptr_vals;
 
+        // Resolve compile-time numeric addresses of `FieldAddr` chains rooted at non-ROM globals
+        // or local slots so `IndexAddr` and `LoadPtr`/`StorePtr` fold offsets into immediate bases (#956).
+        let mut const_field_addr: HashMap<ValueId, u16> = HashMap::new();
+        loop {
+            let mut grew = false;
+            for bb in &func.blocks {
+                for inst in &bb.insts {
+                    if let IrInst::FieldAddr {
+                        dst,
+                        base,
+                        byte_offset,
+                    } = inst
+                        && !const_field_addr.contains_key(dst)
+                    {
+                        let base_addr = const_global
+                            .get(base)
+                            .and_then(|&gid| {
+                                let ga = self.layout.global(gid);
+                                ga.rom_label.is_none().then_some(ga.addr)
+                            })
+                            .or_else(|| {
+                                local_ptr_slot
+                                    .get(base)
+                                    .map(|&s| match self.slot_loc(fid, s) {
+                                        SlotRegion::Data(a) | SlotRegion::IData(a) => a as u16,
+                                        SlotRegion::XData(a) => a,
+                                    })
+                            })
+                            .or_else(|| const_field_addr.get(base).copied());
+                        if let Some(ba) = base_addr {
+                            const_field_addr.insert(*dst, ba.wrapping_add(*byte_offset));
+                            grew = true;
+                        }
+                    }
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+
         let is_side_effect = |inst: &IrInst| {
             matches!(
                 inst,
@@ -873,6 +914,9 @@ impl<'a> Codegen<'a> {
                         SlotRegion::XData(a) => a,
                     });
                 }
+                if let Some(&fa) = const_field_addr.get(&v) {
+                    return Some(fa);
+                }
                 None
             };
             let mut fused_dptr_at: HashMap<usize, FusedDptrOp> = HashMap::new();
@@ -1009,6 +1053,31 @@ impl<'a> Codegen<'a> {
                             })
                         }
                     }
+                    IrInst::LoadLocal { slot, .. } => {
+                        // Fuse direct dereference of a pointer local/parameter (`*out_ptr = const`
+                        // or `*in_ptr`) directly from its slot without copying to an SSA temp (#956).
+                        let sreg = self.slot_loc(fid, *slot);
+                        let slot_clean = ((dj + 1)..i).all(|k| {
+                            !is_side_effect(&bb.insts[k])
+                                && !matches!(
+                                    &bb.insts[k],
+                                    IrInst::StoreLocal { slot: s, .. }
+                                        | IrInst::AddrLocal { slot: s, .. }
+                                        if s == slot
+                                )
+                        }) && !region_range_clobbered(dj, i, sreg, 2);
+                        if slot_clean {
+                            Some((
+                                None,
+                                DptrAddrSpec::Field {
+                                    base_reg: sreg,
+                                    offset: 0,
+                                },
+                            ))
+                        } else {
+                            None
+                        }
+                    }
                     IrInst::SlicePtr { .. } => {
                         if let Some(&(sp_idx, breg, _)) = direct_ptr_alias.get(&addr_v)
                             && sp_idx == dj
@@ -1068,7 +1137,8 @@ impl<'a> Codegen<'a> {
                         } else {
                             None
                         };
-                        rom_table.or_else(|| {
+                        let mut extra_skip: Option<usize> = None;
+                        let matched_idx = rom_table.or_else(|| {
                             if let Some(base_addr) = resolve_const_addr(*base) {
                                 if let Some(&c) = const_vals.get(index) {
                                     let off = (c as u16).wrapping_mul(*elem_size);
@@ -1077,22 +1147,92 @@ impl<'a> Codegen<'a> {
                                         DptrAddrSpec::ConstAddr(base_addr.wrapping_add(off)),
                                     ));
                                 }
-                                if matches!(*elem_size, 1 | 2 | 4 | 8)
-                                    && let Some(&ireg) = self.layout.val_locs.get(&(fid, *index))
-                                {
-                                    let isz = self.val_size_or(fid, *index, 1);
-                                    if (isz == 1 || isz == 2)
-                                        && !region_range_clobbered(dj, i, ireg, isz)
+                                if matches!(*elem_size, 1 | 2 | 4 | 8) {
+                                    // Fold same-block single-use wrapping `(idx +% const)` into
+                                    // the static array base address `base_addr + const * elem_size` (#956).
+                                    if use_counts.get(index).copied().unwrap_or(0) == 1
+                                        && let Some(add_j) = (0..dj)
+                                            .rev()
+                                            .find(|&k| bb.insts[k].dst() == Some(*index))
+                                        && !skip_insts[add_j]
+                                        && let IrInst::BinOp {
+                                            op: IrBinOp::Add,
+                                            mode: aun_ir::ArithMode::Wrapping,
+                                            lhs,
+                                            rhs,
+                                            ..
+                                        } = &bb.insts[add_j]
                                     {
-                                        return Some((
-                                            None,
-                                            DptrAddrSpec::ConstBaseIndex {
-                                                base_addr,
-                                                idx_reg: ireg,
-                                                idx_sz: isz,
-                                                elem_size: *elem_size,
-                                            },
-                                        ));
+                                        let var_and_c = const_vals
+                                            .get(rhs)
+                                            .map(|&c| (*lhs, c))
+                                            .or_else(|| const_vals.get(lhs).map(|&c| (*rhs, c)));
+                                        if let Some((raw_v, c_add)) = var_and_c {
+                                            let folded_base = base_addr.wrapping_add(
+                                                (c_add as u16).wrapping_mul(*elem_size),
+                                            );
+                                            // Also peel a single-use `u8 -> u16` zero-extension cast.
+                                            let (idx_v, cast_j) = if use_counts
+                                                .get(&raw_v)
+                                                .copied()
+                                                .unwrap_or(0)
+                                                == 1
+                                                && let Some(cj) = (0..add_j)
+                                                    .rev()
+                                                    .find(|&k| bb.insts[k].dst() == Some(raw_v))
+                                                && !skip_insts[cj]
+                                                && let IrInst::Cast {
+                                                    val: inner,
+                                                    from_ty: IrType::Int(IntType::U8),
+                                                    to_ty: IrType::Int(IntType::U16),
+                                                    ..
+                                                } = &bb.insts[cj]
+                                            {
+                                                (*inner, Some(cj))
+                                            } else {
+                                                (raw_v, None)
+                                            };
+                                            let isz = self.val_size_or(fid, idx_v, 1);
+                                            if (isz == 1 || isz == 2)
+                                                && let Some(&ireg) =
+                                                    self.layout.val_locs.get(&(fid, idx_v))
+                                                && !region_range_clobbered(
+                                                    cast_j.unwrap_or(add_j),
+                                                    add_j,
+                                                    ireg,
+                                                    isz,
+                                                )
+                                                && !region_range_clobbered(add_j, dj, ireg, isz)
+                                                && !region_range_clobbered(dj, i, ireg, isz)
+                                            {
+                                                extra_skip = cast_j;
+                                                return Some((
+                                                    Some(add_j),
+                                                    DptrAddrSpec::ConstBaseIndex {
+                                                        base_addr: folded_base,
+                                                        idx_reg: ireg,
+                                                        idx_sz: isz,
+                                                        elem_size: *elem_size,
+                                                    },
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    if let Some(&ireg) = self.layout.val_locs.get(&(fid, *index)) {
+                                        let isz = self.val_size_or(fid, *index, 1);
+                                        if (isz == 1 || isz == 2)
+                                            && !region_range_clobbered(dj, i, ireg, isz)
+                                        {
+                                            return Some((
+                                                None,
+                                                DptrAddrSpec::ConstBaseIndex {
+                                                    base_addr,
+                                                    idx_reg: ireg,
+                                                    idx_sz: isz,
+                                                    elem_size: *elem_size,
+                                                },
+                                            ));
+                                        }
                                     }
                                 }
                                 return None;
@@ -1128,7 +1268,11 @@ impl<'a> Codegen<'a> {
                             } else {
                                 None
                             }
-                        })
+                        });
+                        if let Some(cj) = extra_skip {
+                            skip_insts[cj] = true;
+                        }
+                        matched_idx
                     }
                     _ => None,
                 };
@@ -1744,6 +1888,7 @@ impl<'a> Codegen<'a> {
                     &slice_mem_needed,
                     &const_global,
                     &local_ptr_slot,
+                    &const_field_addr,
                     &const_slices,
                     &direct_call_loads,
                 )?;
@@ -1754,21 +1899,60 @@ impl<'a> Codegen<'a> {
                     writeln!(self.asm, "    sjmp $").unwrap();
                 }
                 Terminator::Return(val_opt) => {
-                    let ret_sz = if let Some(rv) = val_opt {
-                        let sz = self.program.type_size(&func.ret_ty);
-                        if sz > 0 && sz <= 4 {
-                            let src = self.val_loc(fid, rv);
-                            self.emit_load_region_n_to_regs(src, sz, 2);
-                        }
-                        sz
+                    let ret_sz = val_opt.map_or(0, |_| self.program.type_size(&func.ret_ty));
+                    let direct_a_ret = ret_sz == 1 && !is_isr;
+                    let ret_const_1 = if direct_a_ret
+                        && let Some(rv) = val_opt
+                        && let Some(&c) = const_vals.get(&rv)
+                    {
+                        Some(c as u8)
                     } else {
-                        0
+                        None
                     };
+                    if let Some(rv) = val_opt
+                        && ret_sz > 0
+                        && ret_sz <= 4
+                    {
+                        if direct_a_ret && !func.is_reentrant {
+                            if let Some(imm) = ret_const_1 {
+                                if imm == 0 {
+                                    writeln!(self.asm, "    clr a").unwrap();
+                                } else {
+                                    writeln!(self.asm, "    mov a, #0x{imm:02X}").unwrap();
+                                }
+                            } else {
+                                let src = self.val_loc(fid, rv);
+                                self.emit_load_region_byte_a(src, 0);
+                            }
+                        } else if ret_const_1.is_none() {
+                            if let Some(&c) = const_vals.get(&rv) {
+                                let raw = c as u64;
+                                for b in 0..ret_sz {
+                                    let byte = ((raw >> (b * 8)) & 0xFF) as u8;
+                                    writeln!(self.asm, "    mov r{}, #0x{byte:02X}", 2 + b)
+                                        .unwrap();
+                                }
+                            } else {
+                                let src = self.val_loc(fid, rv);
+                                self.emit_load_region_n_to_regs(src, ret_sz, 2);
+                            }
+                        }
+                    }
                     if func.is_reentrant {
                         writeln!(self.asm, "    ; __REENT_EPILOGUE__").unwrap();
                     }
                     if ret_sz == 1 {
-                        writeln!(self.asm, "    mov a, r2").unwrap();
+                        if let Some(imm) = ret_const_1 {
+                            if func.is_reentrant {
+                                if imm == 0 {
+                                    writeln!(self.asm, "    clr a").unwrap();
+                                } else {
+                                    writeln!(self.asm, "    mov a, #0x{imm:02X}").unwrap();
+                                }
+                            }
+                        } else if func.is_reentrant || is_isr {
+                            writeln!(self.asm, "    mov a, r2").unwrap();
+                        }
                     }
                     if is_isr {
                         if shared_isr_exit {

@@ -16,6 +16,7 @@ impl<'a> Codegen<'a> {
         slice_mem_needed: &std::collections::HashSet<ValueId>,
         const_global: &HashMap<ValueId, u32>,
         local_ptr_slot: &HashMap<ValueId, SlotId>,
+        const_field_addr: &HashMap<ValueId, u16>,
         const_slices: &HashMap<ValueId, (ValueId, ValueId)>,
         direct_call_loads: &HashMap<ValueId, SlotId>,
     ) -> Result<(), String> {
@@ -119,6 +120,9 @@ impl<'a> Codegen<'a> {
                 base,
                 byte_offset,
             } => {
+                if const_field_addr.contains_key(dst) && !addr_mem_needed.contains(dst) {
+                    return Ok(());
+                }
                 let dloc = self.val_loc(fid, *dst);
                 let const_base = const_global
                     .get(base)
@@ -133,7 +137,8 @@ impl<'a> Codegen<'a> {
                                 SlotRegion::Data(a) | SlotRegion::IData(a) => a as u16,
                                 SlotRegion::XData(a) => a,
                             })
-                    });
+                    })
+                    .or_else(|| const_field_addr.get(base).copied());
                 if let Some(base_addr) = const_base {
                     let eff = base_addr.wrapping_add(*byte_offset);
                     self.emit_store_region_imm_u64(dloc, eff as u64, 2);
@@ -189,7 +194,8 @@ impl<'a> Codegen<'a> {
                                 SlotRegion::Data(a) | SlotRegion::IData(a) => a as u16,
                                 SlotRegion::XData(a) => a,
                             })
-                    });
+                    })
+                    .or_else(|| const_field_addr.get(base).copied());
                 let dloc = self.val_loc(fid, *dst);
                 if const_base.is_none()
                     && *elem_size == 1
@@ -411,7 +417,13 @@ impl<'a> Codegen<'a> {
                     writeln!(self.asm, "    movx @dptr, a").unwrap();
                 } else {
                     self.emit_load_region_u16(aloc, R2, R3);
-                    self.emit_store_to_ptr(sp, tl, vloc, sz);
+                    if sz <= 4
+                        && let Some(&c) = const_vals.get(val)
+                    {
+                        self.emit_store_imm_to_ptr(sp, tl, c as u64, sz);
+                    } else {
+                        self.emit_store_to_ptr(sp, tl, vloc, sz);
+                    }
                 }
             }
             IrInst::MakeSlice { dst, ptr, len, .. } => {

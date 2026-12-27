@@ -1638,7 +1638,12 @@ pub fn compute_layout(
                     vsizes[v as usize] = 0;
                 }
             }
-            for v in mat.const_globals.into_iter().chain(mat.local_ptrs) {
+            for v in mat
+                .const_globals
+                .into_iter()
+                .chain(mat.local_ptrs)
+                .chain(mat.const_field_addrs)
+            {
                 if !mat.addr_mem_needed.contains(&v) && (v as usize) < vsizes.len() {
                     vsizes[v as usize] = 0;
                 }
@@ -2044,6 +2049,7 @@ pub(crate) struct MaterializationPlan {
     pub const_vals: HashSet<ValueId>,
     pub const_globals: HashSet<ValueId>,
     pub local_ptrs: HashSet<ValueId>,
+    pub const_field_addrs: HashSet<ValueId>,
     pub direct_ptr_vals: HashSet<ValueId>,
     pub const_slices: HashMap<ValueId, (ValueId, ValueId)>,
     pub const_mem_needed: HashSet<ValueId>,
@@ -2059,6 +2065,7 @@ pub(crate) fn analyze_materialization(
     let mut const_vals: HashSet<ValueId> = HashSet::new();
     let mut const_globals: HashSet<ValueId> = HashSet::new();
     let mut local_ptrs: HashSet<ValueId> = HashSet::new();
+    let mut const_field_addrs: HashSet<ValueId> = HashSet::new();
     let mut direct_ptr_vals: HashSet<ValueId> = HashSet::new();
     let mut numeric_addr_vals: HashSet<ValueId> = HashSet::new();
     for bb in &f.blocks {
@@ -2084,6 +2091,23 @@ pub(crate) fn analyze_materialization(
                 }
                 _ => {}
             }
+        }
+    }
+    loop {
+        let mut grew = false;
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                if let IrInst::FieldAddr { dst, base, .. } = inst
+                    && numeric_addr_vals.contains(base)
+                    && numeric_addr_vals.insert(*dst)
+                {
+                    const_field_addrs.insert(*dst);
+                    grew = true;
+                }
+            }
+        }
+        if !grew {
+            break;
         }
     }
     let mut const_slices: HashMap<ValueId, (ValueId, ValueId)> = HashMap::new();
@@ -2136,10 +2160,12 @@ pub(crate) fn analyze_materialization(
                     addr_mem_needed.insert(*val);
                     slice_mem_needed.insert(*val);
                 }
-                IrInst::StorePtr { addr, val, .. } => {
+                IrInst::StorePtr { addr, val, ty, .. } => {
                     if !direct_ptr_vals.contains(addr) {
                         const_mem_needed.insert(*addr);
-                        const_mem_needed.insert(*val);
+                        if program.type_size(ty) > 4 {
+                            const_mem_needed.insert(*val);
+                        }
                         addr_mem_needed.insert(*addr);
                     }
                     addr_mem_needed.insert(*val);
@@ -2217,7 +2243,15 @@ pub(crate) fn analyze_materialization(
             }
         }
         match bb.term {
-            Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+            Terminator::Return(Some(v)) => {
+                let ret_sz = program.type_size(&f.ret_ty);
+                if ret_sz == 0 || ret_sz > 4 {
+                    const_mem_needed.insert(v);
+                }
+                addr_mem_needed.insert(v);
+                slice_mem_needed.insert(v);
+            }
+            Terminator::Branch { cond: v, .. } => {
                 const_mem_needed.insert(v);
                 addr_mem_needed.insert(v);
                 slice_mem_needed.insert(v);
@@ -2235,6 +2269,7 @@ pub(crate) fn analyze_materialization(
         const_vals,
         const_globals,
         local_ptrs,
+        const_field_addrs,
         direct_ptr_vals,
         const_slices,
         const_mem_needed,

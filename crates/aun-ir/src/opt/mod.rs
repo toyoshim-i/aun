@@ -131,6 +131,9 @@ pub struct OptConfig {
     pub excluded_private_fns: Vec<u32>,
     /// Use `assert!` conditions as VRP optimization assumptions (trapping in debug/test).
     pub assertions_enabled: bool,
+    /// When `false` (e.g. `--release` with bounds checks disabled), array `IndexAddr` rewrites
+    /// may fold constant index offsets without preserving out-of-bounds traps.
+    pub check_bounds: bool,
     /// Pack multiple `bool` locals into bitmask `u8` storage (useful on tight 8-bit RAM budgets;
     /// disabled on 16/32-bit targets with ample RAM).
     pub pack_bool_locals: bool,
@@ -167,6 +170,7 @@ impl OptConfig {
             excluded_private_globals: Vec::new(),
             excluded_private_fns: Vec::new(),
             assertions_enabled: true,
+            check_bounds: true,
             pack_bool_locals: true,
             unroll_small_loops: false,
             avoid_stack_call_duplication: false,
@@ -191,6 +195,7 @@ impl OptConfig {
             excluded_private_globals: Vec::new(),
             excluded_private_fns: Vec::new(),
             assertions_enabled: true,
+            check_bounds: true,
             pack_bool_locals: true,
             unroll_small_loops: false,
             avoid_stack_call_duplication: false,
@@ -215,6 +220,7 @@ impl OptConfig {
             excluded_private_globals: Vec::new(),
             excluded_private_fns: Vec::new(),
             assertions_enabled: true,
+            check_bounds: true,
             pack_bool_locals: true,
             unroll_small_loops: false,
             avoid_stack_call_duplication: false,
@@ -239,6 +245,7 @@ impl OptConfig {
             excluded_private_globals: Vec::new(),
             excluded_private_fns: Vec::new(),
             assertions_enabled: true,
+            check_bounds: true,
             pack_bool_locals: true,
             unroll_small_loops: false,
             avoid_stack_call_duplication: false,
@@ -264,6 +271,7 @@ impl OptConfig {
             excluded_private_globals: Vec::new(),
             excluded_private_fns: Vec::new(),
             assertions_enabled: true,
+            check_bounds: true,
             pack_bool_locals: true,
             unroll_small_loops: false,
             avoid_stack_call_duplication: false,
@@ -289,6 +297,7 @@ impl OptConfig {
             excluded_private_globals: Vec::new(),
             excluded_private_fns: Vec::new(),
             assertions_enabled: true,
+            check_bounds: true,
             pack_bool_locals: false,
             unroll_small_loops: false,
             avoid_stack_call_duplication: false,
@@ -314,6 +323,7 @@ impl OptConfig {
             excluded_private_globals: Vec::new(),
             excluded_private_fns: Vec::new(),
             assertions_enabled: true,
+            check_bounds: true,
             pack_bool_locals: false,
             unroll_small_loops: false,
             avoid_stack_call_duplication: false,
@@ -339,6 +349,7 @@ impl OptConfig {
             excluded_private_globals: Vec::new(),
             excluded_private_fns: Vec::new(),
             assertions_enabled: true,
+            check_bounds: true,
             pack_bool_locals: false,
             unroll_small_loops: true,
             avoid_stack_call_duplication: false,
@@ -363,6 +374,7 @@ impl OptConfig {
             excluded_private_globals: Vec::new(),
             excluded_private_fns: Vec::new(),
             assertions_enabled: true,
+            check_bounds: true,
             pack_bool_locals: false,
             unroll_small_loops: true,
             avoid_stack_call_duplication: false,
@@ -387,6 +399,7 @@ impl OptConfig {
             excluded_private_globals: Vec::new(),
             excluded_private_fns: Vec::new(),
             assertions_enabled: true,
+            check_bounds: true,
             pack_bool_locals: false,
             unroll_small_loops: true,
             avoid_stack_call_duplication: true,
@@ -411,6 +424,7 @@ impl OptConfig {
             excluded_private_globals: Vec::new(),
             excluded_private_fns: Vec::new(),
             assertions_enabled: true,
+            check_bounds: true,
             pack_bool_locals: false,
             unroll_small_loops: false,
             avoid_stack_call_duplication: false,
@@ -683,7 +697,7 @@ fn run_cleanup_loop_with_sroa_flag(func: &mut IrFunction, cfg: &OptConfig) -> bo
         any_sroa |= did_sroa;
         changed |= did_sroa;
         changed |= fold_constants(func, cfg);
-        changed |= simplify_insts_and_branches(func);
+        changed |= simplify_insts_and_branches(func, cfg.check_bounds);
         changed |= bitwise::fold_bitwise_and_known_bits(func);
         changed |= narrow_truncating_binops(func);
         changed |= narrow_zero_extended_locals(func);

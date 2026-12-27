@@ -749,7 +749,7 @@ pub(super) fn invert_cmp_op(op: IrBinOp) -> Option<IrBinOp> {
     }
 }
 
-pub(super) fn simplify_insts_and_branches(func: &mut IrFunction) -> bool {
+pub(super) fn simplify_insts_and_branches(func: &mut IrFunction, check_bounds: bool) -> bool {
     if func.blocks.is_empty() {
         return false;
     }
@@ -763,15 +763,20 @@ pub(super) fn simplify_insts_and_branches(func: &mut IrFunction) -> bool {
     let mut const_bools: HashMap<ValueId, bool> = HashMap::new();
     let mut const_ints: HashMap<ValueId, i64> = HashMap::new();
     let mut u8_zext_vals: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut static_base_vals: HashSet<ValueId> = HashSet::new();
+    let mut u8_add_const_vals: HashMap<ValueId, (ValueId, u64)> = HashMap::new();
 
     for &bi in cfg.rpo_indices() {
         for inst in &func.blocks[bi].insts {
             match inst {
+                IrInst::AddrGlobal { dst, .. } | IrInst::AddrLocal { dst, .. } => {
+                    static_base_vals.insert(*dst);
+                }
                 IrInst::Cast {
                     dst,
                     val,
                     from_ty: IrType::Int(IntType::U8),
-                    to_ty: IrType::Int(IntType::U16),
+                    to_ty: IrType::Int(IntType::U16 | IntType::U32),
                 } => {
                     u8_zext_vals.insert(*dst, *val);
                 }
@@ -789,6 +794,9 @@ pub(super) fn simplify_insts_and_branches(func: &mut IrFunction) -> bool {
                     base,
                     byte_offset,
                 } => {
+                    if static_base_vals.contains(base) {
+                        static_base_vals.insert(*dst);
+                    }
                     if let Some(&(root, off1)) = field_addrs.get(base)
                         && let Some(sum) = off1.checked_add(*byte_offset)
                     {
@@ -817,6 +825,32 @@ pub(super) fn simplify_insts_and_branches(func: &mut IrFunction) -> bool {
                 }
                 IrInst::BinOp {
                     dst,
+                    op: IrBinOp::Add,
+                    mode: ArithMode::Wrapping | ArithMode::Checked,
+                    ty: IrType::Int(IntType::U16 | IntType::U32),
+                    lhs,
+                    rhs,
+                    ..
+                } => {
+                    // `(x_u8 as u16/u32) + c` with `0 < c <= 0xFF00` never wraps or overflows
+                    // `u16`/`u32` (max sum = 255 + 0xFF00 = 0xFFFF).
+                    let pair = u8_zext_vals
+                        .get(lhs)
+                        .and_then(|&u8_v| const_ints.get(rhs).map(|&c| (u8_v, c)))
+                        .or_else(|| {
+                            u8_zext_vals
+                                .get(rhs)
+                                .and_then(|&u8_v| const_ints.get(lhs).map(|&c| (u8_v, c)))
+                        });
+                    if let Some((u8_v, c)) = pair
+                        && c > 0
+                        && c <= 0xFF00
+                    {
+                        u8_add_const_vals.insert(*dst, (u8_v, c as u64));
+                    }
+                }
+                IrInst::BinOp {
+                    dst,
                     op,
                     mode,
                     ty,
@@ -832,9 +866,11 @@ pub(super) fn simplify_insts_and_branches(func: &mut IrFunction) -> bool {
     }
 
     let mut changed = false;
+    let mut next_val = func.next_val;
     let mut remap: HashMap<ValueId, ValueId> = HashMap::new();
     for bb in &mut func.blocks {
         let mut drop = vec![false; bb.insts.len()];
+        let mut pre_inserts: Vec<(usize, IrInst)> = Vec::new();
         for (ii, inst) in bb.insts.iter_mut().enumerate() {
             match inst {
                 IrInst::FieldAddr {
@@ -859,6 +895,56 @@ pub(super) fn simplify_insts_and_branches(func: &mut IrFunction) -> bool {
                     if let Some(&u8_v) = u8_zext_vals.get(index) {
                         *index = u8_v;
                         changed = true;
+                    } else if (*len == 0 || !check_bounds)
+                        && let Some(&(u8_v, c_add)) = u8_add_const_vals.get(index)
+                        && let Some(off) = c_add
+                            .checked_mul(*elem_size as u64)
+                            .and_then(|o| u16::try_from(o).ok())
+                    {
+                        if static_base_vals.contains(base) {
+                            let (root, total_off) = if let Some(&(r, off1)) = field_addrs.get(base)
+                                && let Some(sum) = off1.checked_add(off)
+                            {
+                                (r, sum)
+                            } else {
+                                (*base, off)
+                            };
+                            let shifted_base = next_val;
+                            next_val += 1;
+                            pre_inserts.push((
+                                ii,
+                                IrInst::FieldAddr {
+                                    dst: shifted_base,
+                                    base: root,
+                                    byte_offset: total_off,
+                                },
+                            ));
+                            *base = shifted_base;
+                            *index = u8_v;
+                            *len = 0;
+                            changed = true;
+                        } else {
+                            let indexed = next_val;
+                            next_val += 1;
+                            pre_inserts.push((
+                                ii,
+                                IrInst::IndexAddr {
+                                    dst: indexed,
+                                    base: *base,
+                                    index: u8_v,
+                                    elem_size: *elem_size,
+                                    len: 0,
+                                    site_id: 0,
+                                },
+                            ));
+                            *inst = IrInst::FieldAddr {
+                                dst: *dst,
+                                base: indexed,
+                                byte_offset: off,
+                            };
+                            changed = true;
+                            continue;
+                        }
                     }
                     if let Some(&c_idx) = const_ints.get(index)
                         && c_idx >= 0
@@ -1029,13 +1115,19 @@ pub(super) fn simplify_insts_and_branches(func: &mut IrFunction) -> bool {
                 _ => {}
             }
         }
-        if drop.iter().any(|&d| d) {
-            let mut idx = 0usize;
-            bb.insts.retain(|_| {
-                let keep = !drop[idx];
-                idx += 1;
-                keep
-            });
+        if !pre_inserts.is_empty() || drop.iter().any(|&d| d) {
+            let mut new_insts = Vec::with_capacity(bb.insts.len() + pre_inserts.len());
+            let mut pi = 0usize;
+            for (idx, inst) in std::mem::take(&mut bb.insts).into_iter().enumerate() {
+                while pi < pre_inserts.len() && pre_inserts[pi].0 == idx {
+                    new_insts.push(pre_inserts[pi].1.clone());
+                    pi += 1;
+                }
+                if !drop[idx] {
+                    new_insts.push(inst);
+                }
+            }
+            bb.insts = new_insts;
         }
         if let Terminator::Branch {
             cond,
@@ -1052,6 +1144,7 @@ pub(super) fn simplify_insts_and_branches(func: &mut IrFunction) -> bool {
             changed = true;
         }
     }
+    func.next_val = next_val;
     if !remap.is_empty() {
         apply_val_remap(func, &remap);
     }

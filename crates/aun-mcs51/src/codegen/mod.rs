@@ -711,6 +711,57 @@ impl<'a> Codegen<'a> {
         }
     }
 
+    pub(super) fn emit_store_imm_to_ptr(
+        &mut self,
+        sp: PtrSpace,
+        tag_loc: Option<SlotRegion>,
+        imm: u64,
+        sz: u16,
+    ) {
+        match sp {
+            PtrSpace::Data | PtrSpace::IData => {
+                writeln!(self.asm, "    mov a, r2").unwrap();
+                writeln!(self.asm, "    mov r0, a").unwrap();
+                for i in 0..sz {
+                    let b = ((imm >> (i * 8)) & 0xFF) as u8;
+                    writeln!(self.asm, "    mov @r0, #0x{b:02X}").unwrap();
+                    if i + 1 < sz {
+                        writeln!(self.asm, "    inc r0").unwrap();
+                    }
+                }
+            }
+            PtrSpace::XData => {
+                writeln!(self.asm, "    mov dpl, r2").unwrap();
+                writeln!(self.asm, "    mov dph, r3").unwrap();
+                for i in 0..sz {
+                    let b = ((imm >> (i * 8)) & 0xFF) as u8;
+                    if b == 0 {
+                        writeln!(self.asm, "    clr a").unwrap();
+                    } else {
+                        writeln!(self.asm, "    mov a, #0x{b:02X}").unwrap();
+                    }
+                    writeln!(self.asm, "    movx @dptr, a").unwrap();
+                    if i + 1 < sz {
+                        writeln!(self.asm, "    inc dptr").unwrap();
+                    }
+                }
+            }
+            PtrSpace::Mixed => {
+                let lbl_xdata = self.fresh_lbl("smix_xd");
+                let lbl_done = self.fresh_lbl("smix_dn");
+                let tl = tag_loc.expect("Mixed PtrSpace must have tag_loc");
+                self.emit_load_region_byte_a(tl, 0);
+                writeln!(self.asm, "    cjne a, #1, {lbl_xdata}").unwrap();
+                self.emit_store_imm_to_ptr(PtrSpace::Data, None, imm, sz);
+                writeln!(self.asm, "    ljmp {lbl_done}").unwrap();
+                writeln!(self.asm, "{lbl_xdata}:").unwrap();
+                self.emit_store_imm_to_ptr(PtrSpace::XData, None, imm, sz);
+                writeln!(self.asm, "{lbl_done}:").unwrap();
+            }
+            other => unreachable!("cannot store into {other:?}"),
+        }
+    }
+
     pub(super) fn copy_val_ptr_tag(
         &mut self,
         fid: u32,
