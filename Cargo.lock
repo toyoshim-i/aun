@@ -99,6 +99,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "aun-asm-core"
+version = "0.9.9"
+dependencies = [
+ "aun-link",
+]
+
+[[package]]
 name = "aun-cli"
 version = "0.9.9"
 dependencies = [

@@ -1,0 +1,9 @@
+[package]
+name = "aun-asm-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared lexer, expression evaluator, segment emitter, and fixed-segment linker utilities for Aun built-in assemblers"
+
+[dependencies]
+aun-link.workspace = true
