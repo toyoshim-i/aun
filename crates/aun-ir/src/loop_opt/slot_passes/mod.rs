@@ -202,12 +202,12 @@ pub fn coalesce_sibling_static_index_addrs_with_policy(
 
             let ptr_slot = next_slot;
             next_slot += 1;
-            func.locals.push(LocalSlot {
-                id: ptr_slot,
-                name: format!("__sib_ptr_{ptr_slot}"),
-                ty: u16t.clone(),
-                mutable: true,
-            });
+            func.locals.push(LocalSlot::new(
+                ptr_slot,
+                format!("__sib_ptr_{ptr_slot}"),
+                u16t.clone(),
+                true,
+            ));
             let idx_ty = func.locals[idx_slot as usize].ty.clone();
 
             for s in &csites {
@@ -636,12 +636,12 @@ pub fn coalesce_offset_index_addrs_with_policy(
             } else {
                 let ps = next_slot;
                 next_slot += 1;
-                func.locals.push(LocalSlot {
-                    id: ps,
-                    name: format!("__off_ptr_{ps}"),
-                    ty: u16t.clone(),
-                    mutable: true,
-                });
+                func.locals.push(LocalSlot::new(
+                    ps,
+                    format!("__off_ptr_{ps}"),
+                    u16t.clone(),
+                    true,
+                ));
                 Some(ps)
             };
 
@@ -1588,12 +1588,12 @@ pub fn promote_multi_use_ssa_to_slots(
                     to_promote.insert(v, (existing_slot, ty.clone(), false));
                 } else if u_list.len() >= 2 {
                     let new_slot = func.locals.len() as SlotId;
-                    func.locals.push(LocalSlot {
-                        id: new_slot,
-                        name: format!("__ssa_r{v}"),
-                        ty: ty.clone(),
-                        mutable: false,
-                    });
+                    func.locals.push(LocalSlot::new(
+                        new_slot,
+                        format!("__ssa_r{v}"),
+                        ty.clone(),
+                        false,
+                    ));
                     to_promote.insert(v, (new_slot, ty.clone(), false));
                 }
             }

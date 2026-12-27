@@ -687,20 +687,12 @@ pub fn is_slot_proven_nonzero_at(
     false
 }
 
-fn is_slot_ranged_nonzero(
-    func: &IrFunction,
-    slot: SlotId,
-    local_ranges: &HashMap<(u32, SlotId), (i64, i64)>,
-) -> bool {
-    if local_ranges.is_empty() {
-        return false;
-    }
+fn is_slot_ranged_nonzero(func: &IrFunction, slot: SlotId) -> bool {
     collect_nonzero_equivalent_slots(func, slot)
         .into_iter()
         .any(|s| {
-            local_ranges
-                .get(&(func.id, s))
-                .is_some_and(|&(lo, hi)| lo >= 1 || hi < 0)
+            func.local_range(s)
+                .is_some_and(|(lo, hi)| lo >= 1 || hi < 0)
         })
 }
 
@@ -714,14 +706,13 @@ pub(super) fn is_zero_init_lt_proven_entered(
     header: BlockId,
     hdr_insts: &[IrInst],
     rhs: ValueId,
-    local_ranges: &HashMap<(u32, SlotId), (i64, i64)>,
 ) -> bool {
     if let Some(bound_slot) = hdr_insts.iter().rev().find_map(|i| match i {
         IrInst::LoadLocal { dst, slot, .. } if *dst == rhs => Some(*slot),
         _ => None,
     }) {
         return is_slot_proven_nonzero_at(func, cfg, header, bound_slot)
-            || is_slot_ranged_nonzero(func, bound_slot, local_ranges);
+            || is_slot_ranged_nonzero(func, bound_slot);
     }
     let id_to_idx: HashMap<BlockId, usize> = func
         .blocks
@@ -735,18 +726,9 @@ pub(super) fn is_zero_init_lt_proven_entered(
 }
 
 /// Folds `Branch` terminators that test `slot == 0` / `slot != 0` / `0 < slot`
-/// when a dominating branch already proved `slot` (or its immutable source) non-zero.
-#[cfg(test)]
+/// when a dominating branch or declared parameter/local range (`LocalSlot::range`, e.g.
+/// `w: u8 in 1..=8`, #787) already proves `slot` (or its immutable source) non-zero.
 pub(super) fn fold_dominated_nonzero_guards(func: &mut IrFunction) -> bool {
-    fold_dominated_nonzero_guards_with_ranges(func, &HashMap::new())
-}
-
-/// Like [`fold_dominated_nonzero_guards`], also using declared parameter/local ranges
-/// (`local_ranges`, e.g. `w: u8 in 1..=8`) to elide redundant zero-trip guards (#787).
-pub(super) fn fold_dominated_nonzero_guards_with_ranges(
-    func: &mut IrFunction,
-    local_ranges: &HashMap<(u32, SlotId), (i64, i64)>,
-) -> bool {
     if func.blocks.len() < 2 {
         return false;
     }
@@ -772,7 +754,7 @@ pub(super) fn fold_dominated_nonzero_guards_with_ranges(
             // jumping to `bb` (e.g. a rotated loop preheader storing `cnt = w` then
             // `goto guard_bb`), forward `slot` through that store.
             let mut proven = is_slot_proven_nonzero_at(func, &cfg, bb.id, slot)
-                || is_slot_ranged_nonzero(func, slot, local_ranges);
+                || is_slot_ranged_nonzero(func, slot);
             if !proven && let Some((val, _)) = match_zero_cmp_val_in_bb(bb, cond, &consts) {
                 proven = is_val_proven_nonzero_at(
                     func,
@@ -798,7 +780,7 @@ pub(super) fn fold_dominated_nonzero_guards_with_ranges(
                 {
                     slot = src_slot;
                     proven = is_slot_proven_nonzero_at(func, &cfg, bb.id, slot)
-                        || is_slot_ranged_nonzero(func, slot, local_ranges);
+                        || is_slot_ranged_nonzero(func, slot);
                 } else if let Some((_, IrInst::StoreLocal { val: st_val, .. })) =
                     pred_bb.insts.iter().enumerate().rev().find(
                         |(_, i)| matches!(i, IrInst::StoreLocal { slot: s, .. } if *s == slot),
@@ -885,18 +867,8 @@ mod tests {
             is_hot: false,
             param_count: 1,
             locals: vec![
-                LocalSlot {
-                    id: 0,
-                    name: "w".to_string(),
-                    ty: IrType::Int(IntType::U8),
-                    mutable: false,
-                },
-                LocalSlot {
-                    id: 1,
-                    name: "n".to_string(),
-                    ty: IrType::Int(IntType::U16),
-                    mutable: false,
-                },
+                LocalSlot::new(0, "w".to_string(), IrType::Int(IntType::U8), false),
+                LocalSlot::new(1, "n".to_string(), IrType::Int(IntType::U16), false),
             ],
             ret_ty: IrType::Unit,
             is_test: false,
@@ -1033,12 +1005,12 @@ mod tests {
             inline_hint: InlineHint::default(),
             is_hot: false,
             param_count: 0,
-            locals: vec![LocalSlot {
-                id: 0,
-                name: "n".to_string(),
-                ty: IrType::Int(IntType::U8),
-                mutable: false,
-            }],
+            locals: vec![LocalSlot::new(
+                0,
+                "n".to_string(),
+                IrType::Int(IntType::U8),
+                false,
+            )],
             ret_ty: IrType::Unit,
             is_test: false,
             expected_panic: None,

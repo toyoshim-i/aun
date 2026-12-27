@@ -282,12 +282,12 @@ impl Checker {
             branch_hints: Default::default(),
             unroll_hints: Default::default(),
             param_count: 1,
-            locals: vec![LocalSlot {
-                id: 0,
-                name: "id".to_string(),
-                ty: IrType::Int(IntType::U8),
-                mutable: false,
-            }],
+            locals: vec![LocalSlot::new(
+                0,
+                "id".to_string(),
+                IrType::Int(IntType::U8),
+                false,
+            )],
             ret_ty: IrType::Unit,
             is_test: false,
             expected_panic: None,
@@ -637,13 +637,10 @@ impl<'a> FnLowerer<'a> {
         if let Some(pranges) = checker.fn_param_ranges.get(&fid).cloned() {
             for (i, r_opt) in pranges.into_iter().enumerate() {
                 if let Some(r) = r_opt
-                    && let Some(slot) = checker.program.functions[fn_idx].locals.get(i)
+                    && let Some(slot) = checker.program.functions[fn_idx].locals.get_mut(i)
                 {
                     local_ranges.insert(slot.id, r);
-                    checker
-                        .program
-                        .local_ranges
-                        .insert((fid, slot.id), (r.min, r.max));
+                    slot.range = Some((r.min, r.max));
                 }
             }
         }
@@ -1248,12 +1245,7 @@ impl<'a> FnLowerer<'a> {
     pub(super) fn alloc_local_slot(&mut self, name: String, ty: IrType, mutable: bool) -> SlotId {
         let f = self.func_mut();
         let id = f.locals.len() as SlotId;
-        f.locals.push(LocalSlot {
-            id,
-            name,
-            ty,
-            mutable,
-        });
+        f.locals.push(LocalSlot::new(id, name, ty, mutable));
         id
     }
 

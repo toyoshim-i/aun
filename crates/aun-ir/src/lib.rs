@@ -1088,11 +1088,6 @@ pub struct IrProgram {
     pub fn_opt_goals: HashMap<u32, OptGoal>,
     /// Explicit `#[specialize(param, ...)]` parameter slot indices per function (#191).
     pub specialize_params: HashMap<u32, Vec<usize>>,
-    /// Explicit local memory-space annotations (`#[space(Name)] let x: T = ...`): `(fn_id, slot_id) -> space_name` (#241).
-    pub local_spaces: HashMap<(u32, SlotId), String>,
-    /// Verified integer value-range annotations for parameters and locals (`u8 in lo..=hi`):
-    /// `(fn_id, slot_id) -> (min, max)`, preserved past release-mode assert stripping (#583, #584).
-    pub local_ranges: HashMap<(u32, SlotId), (i64, i64)>,
     /// Explicit function code-space annotations (`#[space(Name)] fn ...`): `fn_id -> space_name`.
     pub fn_spaces: HashMap<u32, String>,
     /// Functions whose `#[space(Name, recursive)]` annotation propagates transitively to callees (#263).
@@ -1131,19 +1126,11 @@ impl IrProgram {
         self.source_files.get(fid as usize).map(String::as_str)
     }
 
-    /// Clones per-function and per-slot side-table metadata from `orig_id` to `new_id`.
+    /// Clones per-function side-table metadata from `orig_id` to `new_id`.
     ///
-    /// - `slot_remap`: when `Some(map)`, remaps `local_spaces` and `local_ranges` via `map`
-    ///   (dropping eliminated slots); when `None`, copies all slot entries verbatim.
     /// - `preserve_abi`: when `true`, copies `fixed_abi_fns` and `fixed_abi_stack_params`.
     /// - `reentrant_budgets` is copied only when `new_id` remains marked `is_reentrant`.
-    pub fn clone_fn_metadata(
-        &mut self,
-        orig_id: u32,
-        new_id: u32,
-        slot_remap: Option<&HashMap<SlotId, SlotId>>,
-        preserve_abi: bool,
-    ) {
+    pub fn clone_fn_metadata(&mut self, orig_id: u32, new_id: u32, preserve_abi: bool) {
         if let Some(&sfid) = self.fn_source_files.get(&orig_id) {
             self.fn_source_files.insert(new_id, sfid);
         }
@@ -1181,37 +1168,6 @@ impl IrProgram {
                 self.fixed_abi_stack_params.insert(new_id, sp);
             }
         }
-        let cloned_spaces: Vec<((u32, SlotId), String)> = self
-            .local_spaces
-            .iter()
-            .filter_map(|(&(fid, slot), sp)| {
-                if fid != orig_id {
-                    return None;
-                }
-                let new_slot = match slot_remap {
-                    Some(map) => *map.get(&slot)?,
-                    None => slot,
-                };
-                Some(((new_id, new_slot), sp.clone()))
-            })
-            .collect();
-        self.local_spaces.extend(cloned_spaces);
-
-        let cloned_ranges: Vec<((u32, SlotId), (i64, i64))> = self
-            .local_ranges
-            .iter()
-            .filter_map(|(&(fid, slot), &rg)| {
-                if fid != orig_id {
-                    return None;
-                }
-                let new_slot = match slot_remap {
-                    Some(map) => *map.get(&slot)?,
-                    None => slot,
-                };
-                Some(((new_id, new_slot), rg))
-            })
-            .collect();
-        self.local_ranges.extend(cloned_ranges);
     }
     pub fn intern_site(&mut self, span: Span) -> u16 {
         let id = self.sites.len() as u16;
@@ -1422,6 +1378,24 @@ pub struct LocalSlot {
     pub name: String,
     pub ty: IrType,
     pub mutable: bool,
+    /// Explicit local memory-space annotation (`#[space(Name)] let x: T = ...`, #241).
+    pub space: Option<String>,
+    /// Verified integer value-range annotation (`u8 in lo..=hi`), preserved past release
+    /// assert stripping (#583, #584).
+    pub range: Option<(i64, i64)>,
+}
+
+impl LocalSlot {
+    pub fn new(id: SlotId, name: String, ty: IrType, mutable: bool) -> Self {
+        Self {
+            id,
+            name,
+            ty,
+            mutable,
+            space: None,
+            range: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1901,6 +1875,34 @@ pub enum IrInst {
 }
 
 impl IrFunction {
+    /// Looks up a local slot by its `SlotId` (`O(1)` when slots are densely indexed).
+    pub fn local_slot(&self, id: SlotId) -> Option<&LocalSlot> {
+        self.locals
+            .get(id as usize)
+            .filter(|l| l.id == id)
+            .or_else(|| self.locals.iter().find(|l| l.id == id))
+    }
+
+    /// Mutably looks up a local slot by its `SlotId`.
+    pub fn local_slot_mut(&mut self, id: SlotId) -> Option<&mut LocalSlot> {
+        let fast = self.locals.get(id as usize).is_some_and(|l| l.id == id);
+        if fast {
+            self.locals.get_mut(id as usize)
+        } else {
+            self.locals.iter_mut().find(|l| l.id == id)
+        }
+    }
+
+    /// Returns the verified integer `(min, max)` range recorded on `slot`, if any.
+    pub fn local_range(&self, id: SlotId) -> Option<(i64, i64)> {
+        self.local_slot(id).and_then(|l| l.range)
+    }
+
+    /// Returns the explicit `#[space(Name)]` annotation recorded on `slot`, if any.
+    pub fn local_space(&self, id: SlotId) -> Option<&str> {
+        self.local_slot(id).and_then(|l| l.space.as_deref())
+    }
+
     /// Returns a bit-vec marking local slots whose address escapes (i.e. `AddrLocal` value is
     /// used by anything other than direct `LoadPtr(addr)` or `StorePtr(addr, val != addr)`).
     pub fn escaped_locals(&self) -> Vec<bool> {

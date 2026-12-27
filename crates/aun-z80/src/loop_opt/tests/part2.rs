@@ -560,18 +560,8 @@ fn issue51_sink_cold_loads_and_guard_spills_respects_soundness_barriers() {
         "step_cold",
         1,
         vec![
-            LocalSlot {
-                id: 0,
-                name: "b".into(),
-                ty: ref_ball.clone(),
-                mutable: false,
-            },
-            LocalSlot {
-                id: 1,
-                name: "orig_x".into(),
-                ty: q10_6.clone(),
-                mutable: false,
-            },
+            LocalSlot::new(0, "b".into(), ref_ball.clone(), false),
+            LocalSlot::new(1, "orig_x".into(), q10_6.clone(), false),
         ],
         IrType::Int(IntType::I16),
         vec![
@@ -713,18 +703,8 @@ fn issue51_sink_cold_loads_and_guard_spills_respects_soundness_barriers() {
         "lca_sink",
         2,
         vec![
-            LocalSlot {
-                id: 0,
-                name: "b".into(),
-                ty: ref_ball.clone(),
-                mutable: false,
-            },
-            LocalSlot {
-                id: 1,
-                name: "c".into(),
-                ty: u8t.clone(),
-                mutable: false,
-            },
+            LocalSlot::new(0, "b".into(), ref_ball.clone(), false),
+            LocalSlot::new(1, "c".into(), u8t.clone(), false),
         ],
         u8t.clone(),
         vec![
@@ -897,18 +877,8 @@ fn issue51_sink_cold_loads_and_guard_spills_respects_soundness_barriers() {
             &format!("neg_{label}"),
             2,
             vec![
-                LocalSlot {
-                    id: 0,
-                    name: "b".into(),
-                    ty: ref_ball.clone(),
-                    mutable: false,
-                },
-                LocalSlot {
-                    id: 1,
-                    name: "unk".into(),
-                    ty: ptr_u8.clone(),
-                    mutable: false,
-                },
+                LocalSlot::new(0, "b".into(), ref_ball.clone(), false),
+                LocalSlot::new(1, "unk".into(), ptr_u8.clone(), false),
             ],
             u8t.clone(),
             vec![
@@ -1007,12 +977,7 @@ fn issue51_sink_cold_loads_and_guard_spills_respects_soundness_barriers() {
     let mut f_vol = make_test_fn(
         "neg_vol_self",
         1,
-        vec![LocalSlot {
-            id: 0,
-            name: "b".into(),
-            ty: ref_ball.clone(),
-            mutable: false,
-        }],
+        vec![LocalSlot::new(0, "b".into(), ref_ball.clone(), false)],
         u8t.clone(),
         vec![
             BasicBlock {
@@ -1101,12 +1066,7 @@ fn issue51_sink_cold_loads_and_guard_spills_respects_soundness_barriers() {
     let mut f_loop = make_test_fn(
         "neg_into_loop",
         1,
-        vec![LocalSlot {
-            id: 0,
-            name: "b".into(),
-            ty: ref_ball.clone(),
-            mutable: false,
-        }],
+        vec![LocalSlot::new(0, "b".into(), ref_ball.clone(), false)],
         u8t.clone(),
         vec![
             BasicBlock {
@@ -1201,12 +1161,7 @@ fn issue51_schedule_loads_near_use_reorders_independent_and_respects_aliasing() 
     let mut f_pos = make_test_fn(
         "sync_px",
         1,
-        vec![LocalSlot {
-            id: 0,
-            name: "b".into(),
-            ty: ref_ball.clone(),
-            mutable: false,
-        }],
+        vec![LocalSlot::new(0, "b".into(), ref_ball.clone(), false)],
         IrType::Unit,
         vec![BasicBlock {
             id: 0,
@@ -1317,18 +1272,8 @@ fn issue51_schedule_loads_near_use_reorders_independent_and_respects_aliasing() 
         "neg_alias_sched",
         2,
         vec![
-            LocalSlot {
-                id: 0,
-                name: "b".into(),
-                ty: ref_ball.clone(),
-                mutable: false,
-            },
-            LocalSlot {
-                id: 1,
-                name: "unk".into(),
-                ty: ptr_u8.clone(),
-                mutable: false,
-            },
+            LocalSlot::new(0, "b".into(), ref_ball.clone(), false),
+            LocalSlot::new(1, "unk".into(), ptr_u8.clone(), false),
         ],
         u8t.clone(),
         vec![BasicBlock {
@@ -1415,18 +1360,8 @@ fn schedule_loads_sinks_extern_in_a_arg_past_sibling_load() {
         "ext_sink",
         2,
         vec![
-            LocalSlot {
-                id: 0,
-                name: "off".into(),
-                ty: u8t.clone(),
-                mutable: false,
-            },
-            LocalSlot {
-                id: 1,
-                name: "vp".into(),
-                ty: u16t.clone(),
-                mutable: false,
-            },
+            LocalSlot::new(0, "off".into(), u8t.clone(), false),
+            LocalSlot::new(1, "vp".into(), u16t.clone(), false),
         ],
         IrType::Unit,
         vec![BasicBlock {
@@ -1621,12 +1556,7 @@ acc
 #[test]
 fn issue72_phi_copy_coalescing_respects_interference() {
     let u8t = IrType::Int(IntType::U8);
-    let slot = |id: u32, name: &str| LocalSlot {
-        id,
-        name: name.into(),
-        ty: u8t.clone(),
-        mutable: true,
-    };
+    let slot = |id: u32, name: &str| LocalSlot::new(id, name.into(), u8t.clone(), true);
     let konst = |dst, val| IrInst::ConstInt {
         dst,
         ty: u8t.clone(),

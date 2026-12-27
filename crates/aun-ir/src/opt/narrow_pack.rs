@@ -780,12 +780,12 @@ pub fn pack_bool_locals(func: &mut IrFunction) -> bool {
     let mut pack_inits_by_bb: HashMap<usize, Vec<u32>> = HashMap::new();
     for (gi, group) in groups.iter().enumerate() {
         let pack_slot = func.locals.len() as u32;
-        func.locals.push(LocalSlot {
-            id: pack_slot,
-            name: format!("__aun_bool_pack_{gi}"),
-            ty: u8_ty.clone(),
-            mutable: true,
-        });
+        func.locals.push(LocalSlot::new(
+            pack_slot,
+            format!("__aun_bool_pack_{gi}"),
+            u8_ty.clone(),
+            true,
+        ));
         // Place the packed byte's zero-init at the lowest common dominator of all blocks
         // touching this group (hoisted out of any natural loop so loop-carried flags aren't reset).
         let mut common_dom: Option<BlockId> = None;
@@ -999,30 +999,10 @@ mod tests {
             unroll_hints: Default::default(),
             param_count: 1,
             locals: vec![
-                LocalSlot {
-                    id: 0,
-                    name: "flag".into(),
-                    ty: IrType::Bool,
-                    mutable: false,
-                },
-                LocalSlot {
-                    id: 1,
-                    name: "if_tmp".into(),
-                    ty: ref_u8.clone(),
-                    mutable: true,
-                },
-                LocalSlot {
-                    id: 2,
-                    name: "a".into(),
-                    ty: ref_u8.clone(),
-                    mutable: false,
-                },
-                LocalSlot {
-                    id: 3,
-                    name: "px_tmp".into(),
-                    ty: u8t.clone(),
-                    mutable: true,
-                },
+                LocalSlot::new(0, "flag".into(), IrType::Bool, false),
+                LocalSlot::new(1, "if_tmp".into(), ref_u8.clone(), true),
+                LocalSlot::new(2, "a".into(), ref_u8.clone(), false),
+                LocalSlot::new(3, "px_tmp".into(), u8t.clone(), true),
             ],
             ret_ty: u8t.clone(),
             is_test: false,

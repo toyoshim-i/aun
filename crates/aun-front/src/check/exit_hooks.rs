@@ -38,12 +38,7 @@ impl ExitFnBuilder {
                 branch_hints: Default::default(),
                 unroll_hints: Default::default(),
                 param_count: 1,
-                locals: vec![LocalSlot {
-                    id: 0,
-                    name: "self".into(),
-                    ty: self_ty,
-                    mutable: false,
-                }],
+                locals: vec![LocalSlot::new(0, "self".into(), self_ty, false)],
                 ret_ty: IrType::Unit,
                 is_test: false,
                 expected_panic: None,
@@ -73,12 +68,9 @@ impl ExitFnBuilder {
 
     fn alloc_local(&mut self, name: &str, ty: IrType, mutable: bool) -> SlotId {
         let id = self.func.locals.len() as SlotId;
-        self.func.locals.push(LocalSlot {
-            id,
-            name: name.into(),
-            ty,
-            mutable,
-        });
+        self.func
+            .locals
+            .push(LocalSlot::new(id, name.into(), ty, mutable));
         id
     }
 

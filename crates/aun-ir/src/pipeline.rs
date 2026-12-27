@@ -521,18 +521,8 @@ mod tests {
             unroll_hints: Default::default(),
             param_count: 1,
             locals: vec![
-                LocalSlot {
-                    id: 0,
-                    name: "n".into(),
-                    ty: u8t.clone(),
-                    mutable: false,
-                },
-                LocalSlot {
-                    id: 1,
-                    name: "acc".into(),
-                    ty: u16t.clone(),
-                    mutable: true,
-                },
+                LocalSlot::new(0, "n".into(), u8t.clone(), false),
+                LocalSlot::new(1, "acc".into(), u16t.clone(), true),
             ],
             ret_ty: u16t.clone(),
             is_test: false,

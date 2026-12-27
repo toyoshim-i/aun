@@ -1115,12 +1115,12 @@ mod tests {
             branch_hints: Default::default(),
             unroll_hints: Default::default(),
             param_count: 1,
-            locals: vec![crate::LocalSlot {
-                id: 0,
-                name: "x".into(),
-                ty: IrType::Int(IntType::U8),
-                mutable: false,
-            }],
+            locals: vec![crate::LocalSlot::new(
+                0,
+                "x".into(),
+                IrType::Int(IntType::U8),
+                false,
+            )],
             ret_ty: IrType::Int(IntType::U8),
             is_test: false,
             expected_panic: None,
@@ -1549,18 +1549,8 @@ mod tests {
         );
         func.param_count = 2;
         func.locals = vec![
-            crate::LocalSlot {
-                id: 0,
-                name: "arr".into(),
-                ty: ref_arr_t,
-                mutable: false,
-            },
-            crate::LocalSlot {
-                id: 1,
-                name: "idx".into(),
-                ty: IrType::Int(IntType::U8),
-                mutable: false,
-            },
+            crate::LocalSlot::new(0, "arr".into(), ref_arr_t, false),
+            crate::LocalSlot::new(1, "idx".into(), IrType::Int(IntType::U8), false),
         ];
 
         let mut prog = verify_prog(func);
@@ -1702,12 +1692,7 @@ mod tests {
             14,
         );
         func.param_count = 1;
-        func.locals = vec![crate::LocalSlot {
-            id: 0,
-            name: "x".into(),
-            ty: u8t,
-            mutable: false,
-        }];
+        func.locals = vec![crate::LocalSlot::new(0, "x".into(), u8t, false)];
         let mut prog = verify_prog(func);
         assert!(gvn(&mut prog.functions[0]));
         verify_program(&prog).expect("reassociated GVN output must verify");

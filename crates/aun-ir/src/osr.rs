@@ -836,18 +836,8 @@ mod tests {
             unroll_hints: Default::default(),
             param_count: 2,
             locals: vec![
-                crate::LocalSlot {
-                    id: 0,
-                    name: "len".into(),
-                    ty: u32t.clone(),
-                    mutable: false,
-                },
-                crate::LocalSlot {
-                    id: 1,
-                    name: "delta".into(),
-                    ty: i32t.clone(),
-                    mutable: false,
-                },
+                crate::LocalSlot::new(0, "len".into(), u32t.clone(), false),
+                crate::LocalSlot::new(1, "delta".into(), i32t.clone(), false),
             ],
             ret_ty: i32t.clone(),
             is_test: false,

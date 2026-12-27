@@ -693,11 +693,7 @@ fn push_row_step(
     }
 }
 
-pub(super) fn lower_strided_ldi_loops(
-    f: &mut IrFunction,
-    is_speed: bool,
-    local_ranges: &HashMap<(u32, SlotId), (i64, i64)>,
-) {
+pub(super) fn lower_strided_ldi_loops(f: &mut IrFunction, is_speed: bool) {
     let cfg = Cfg::build(f);
     let escaped = f.escaped_locals();
     let matches: Vec<StridedLdiLoop> = f
@@ -932,7 +928,7 @@ pub(super) fn lower_strided_ldi_loops(
         let count_range = m
             .const_rows
             .map(|k| (i64::from(k), i64::from(k)))
-            .or_else(|| super::resolve_slot_range(f, local_ranges, m.count_slot));
+            .or_else(|| super::resolve_slot_range(f, m.count_slot));
         if count_range.is_some_and(|(lo, _)| lo >= 1)
             && let Some(guard_bb) = f.blocks.iter_mut().find(|b| b.id == m.guard)
             && matches!(

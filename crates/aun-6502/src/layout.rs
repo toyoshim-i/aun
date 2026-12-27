@@ -326,10 +326,7 @@ pub fn compute_layout(
         let mut rels = Vec::with_capacity(f.locals.len());
         for loc in &f.locals {
             let sz = type_size(program, &loc.ty).max(1);
-            let local_sp = program
-                .local_spaces
-                .get(&(idx as u32, loc.id))
-                .map(String::as_str);
+            let local_sp = loc.space.as_deref();
             let explicit_zp = matches!(local_sp, Some("ZeroPage") | Some("ZP"));
             let explicit_ram = matches!(local_sp, Some("Ram") | Some("WorkRam"));
             if explicit_zp

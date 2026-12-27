@@ -397,12 +397,12 @@ fn rewrite_fn(
         for c in clusters {
             let ptr_slot = next_slot;
             next_slot += 1;
-            func.locals.push(LocalSlot {
-                id: ptr_slot,
-                name: format!("__cptr_{ptr_slot}"),
-                ty: ptr_ir_ty.clone(),
-                mutable: true,
-            });
+            func.locals.push(LocalSlot::new(
+                ptr_slot,
+                format!("__cptr_{ptr_slot}"),
+                ptr_ir_ty.clone(),
+                true,
+            ));
             let g_v = alloc_val();
             func.blocks[pre_idx].insts.push(IrInst::AddrGlobal {
                 dst: g_v,
@@ -936,12 +936,7 @@ mod tests {
             branch_hints: Default::default(),
             unroll_hints: Default::default(),
             param_count: 0,
-            locals: vec![LocalSlot {
-                id: 0,
-                name: "i".into(),
-                ty: u32t.clone(),
-                mutable: true,
-            }],
+            locals: vec![LocalSlot::new(0, "i".into(), u32t.clone(), true)],
             ret_ty: IrType::Unit,
             is_test: false,
             expected_panic: None,

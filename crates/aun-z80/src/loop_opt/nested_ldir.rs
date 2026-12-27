@@ -88,7 +88,6 @@ pub(super) fn optimize_nested_ldir_row_loop(
     copy: &VolatileCopy,
     is_speed: bool,
     count_range: Option<(i64, i64)>,
-    local_ranges: &HashMap<(u32, SlotId), (i64, i64)>,
 ) -> bool {
     let cfg = Cfg::build(f);
     let escaped = f.escaped_locals();
@@ -253,7 +252,7 @@ pub(super) fn optimize_nested_ldir_row_loop(
         }
     }
     let eff_count_slot = cur_cnt;
-    let eff_range = local_ranges.get(&(f.id, eff_count_slot)).copied();
+    let eff_range = f.local_range(eff_count_slot);
     let count_range = match (count_range, eff_range) {
         (Some((lo1, hi1)), Some((lo2, hi2))) => Some((lo1.max(lo2), hi1.min(hi2))),
         (a, b) => a.or(b),
@@ -636,12 +635,12 @@ pub(super) fn optimize_nested_ldir_row_loop(
     // `d_slot` advancement on the cold `count == 0` path (`zero_count_bb`).
     let dp_slot = if d_live_after {
         let id = f.locals.len() as SlotId;
-        f.locals.push(LocalSlot {
+        f.locals.push(LocalSlot::new(
             id,
-            name: format!("__ldir_dp_{id}"),
-            ty: word.clone(),
-            mutable: true,
-        });
+            format!("__ldir_dp_{id}"),
+            word.clone(),
+            true,
+        ));
         id
     } else {
         d_slot

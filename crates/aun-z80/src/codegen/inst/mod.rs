@@ -164,7 +164,7 @@ impl<'a> EmitCtx<'a> {
             |v| self.possible_bits(v),
             |slot, ty| {
                 let mut mask = type_possible_mask(self.program, ty)?;
-                if let Some(&(lo, hi)) = self.program.local_ranges.get(&(self.func.id, slot))
+                if let Some((lo, hi)) = self.func.local_range(slot)
                     && lo >= 0
                     && hi <= 0xFFFF
                 {

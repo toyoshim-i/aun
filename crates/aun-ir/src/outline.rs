@@ -880,12 +880,7 @@ pub fn outline_semantic_mir(program: &mut IrProgram) -> usize {
 
         for (pi, ty) in key.param_tys.iter().enumerate() {
             let slot_id = pi as u32;
-            locals.push(LocalSlot {
-                id: slot_id,
-                name: format!("p{pi}"),
-                ty: ty.clone(),
-                mutable: false,
-            });
+            locals.push(LocalSlot::new(slot_id, format!("p{pi}"), ty.clone(), false));
             let dst = next_val;
             next_val += 1;
             body_insts.push(IrInst::LoadLocal {
@@ -995,18 +990,8 @@ mod tests {
                 unroll_hints: Default::default(),
                 param_count: 2,
                 locals: vec![
-                    LocalSlot {
-                        id: 0,
-                        name: "a".into(),
-                        ty: IrType::Int(IntType::U8),
-                        mutable: false,
-                    },
-                    LocalSlot {
-                        id: 1,
-                        name: "b".into(),
-                        ty: IrType::Int(IntType::U8),
-                        mutable: false,
-                    },
+                    LocalSlot::new(0, "a".into(), IrType::Int(IntType::U8), false),
+                    LocalSlot::new(1, "b".into(), IrType::Int(IntType::U8), false),
                 ],
                 ret_ty: IrType::Int(IntType::U8),
                 is_test: false,

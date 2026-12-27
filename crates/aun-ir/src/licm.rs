@@ -605,18 +605,8 @@ mod tests {
             unroll_hints: Default::default(),
             param_count: 2,
             locals: vec![
-                LocalSlot {
-                    id: 0,
-                    name: "a".into(),
-                    ty: IrType::Int(IntType::U8),
-                    mutable: false,
-                },
-                LocalSlot {
-                    id: 1,
-                    name: "b".into(),
-                    ty: IrType::Int(IntType::U8),
-                    mutable: false,
-                },
+                LocalSlot::new(0, "a".into(), IrType::Int(IntType::U8), false),
+                LocalSlot::new(1, "b".into(), IrType::Int(IntType::U8), false),
             ],
             ret_ty: IrType::Int(IntType::U8),
             is_test: false,

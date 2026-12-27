@@ -328,7 +328,7 @@ pub fn compute_fn_possible_bits(
                     },
                     |slot, ty| {
                         let mut mask = type_possible_mask(program, ty)?;
-                        if let Some(&(lo, hi)) = program.local_ranges.get(&(func.id, slot))
+                        if let Some((lo, hi)) = func.local_range(slot)
                             && lo >= 0
                             && hi <= 0xFFFF
                         {

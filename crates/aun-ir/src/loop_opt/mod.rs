@@ -189,7 +189,6 @@ pub fn optimize_mir_loops_with_policy(
     let machines = &program.machines;
     let globals = &program.globals;
     let externs = &program.externs;
-    let local_ranges = &program.local_ranges;
     let size_mode = program.opt_goal == OptGoal::Size;
     crate::parallel::par_for_each_mut_vec(&mut program.functions, |_, func| {
         if func.blocks.is_empty() {
@@ -241,7 +240,7 @@ pub fn optimize_mir_loops_with_policy(
             convert_u32_countup_to_countdown(func);
         }
         if policy.rotate_counted_loops {
-            countdown::rotate_counted_loops_with_ranges(func, size_mode, local_ranges);
+            countdown::rotate_counted_loops_with_options(func, size_mode);
         }
         shift_derived_u8_iv(func);
         split_or_accumulators(func);
@@ -261,7 +260,7 @@ pub fn optimize_mir_loops_with_policy(
             narrow_u16_countup_ivs(func);
             narrow_live_u8_ranged_u16_ivs(func);
         }
-        nonzero_guard::fold_dominated_nonzero_guards_with_ranges(func, local_ranges);
+        nonzero_guard::fold_dominated_nonzero_guards(func);
         countdown_u8_rt::simplify_zero_init_unsigned_guards(func);
         bias_global_array_index_slots(func, is_release, true);
         coalesce_phi_copies(func);

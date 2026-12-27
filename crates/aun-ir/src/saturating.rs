@@ -23,12 +23,9 @@ impl SatLower<'_> {
 
     fn alloc_slot(&mut self, ty: IrType) -> SlotId {
         let id = self.f.locals.len() as SlotId;
-        self.f.locals.push(LocalSlot {
-            id,
-            name: format!("__sat_tmp_{id}"),
-            ty,
-            mutable: true,
-        });
+        self.f
+            .locals
+            .push(LocalSlot::new(id, format!("__sat_tmp_{id}"), ty, true));
         id
     }
 

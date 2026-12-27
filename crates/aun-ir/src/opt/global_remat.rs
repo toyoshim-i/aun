@@ -1370,18 +1370,8 @@ mod tests {
 
         let mut f_main = make_fn(1, "main", IrType::Int(IntType::U8));
         f_main.locals = vec![
-            LocalSlot {
-                id: 0,
-                name: "s_force".into(),
-                ty: IrType::Int(IntType::U8),
-                mutable: false,
-            },
-            LocalSlot {
-                id: 1,
-                name: "s_mut".into(),
-                ty: IrType::Int(IntType::U8),
-                mutable: false,
-            },
+            LocalSlot::new(0, "s_force".into(), IrType::Int(IntType::U8), false),
+            LocalSlot::new(1, "s_mut".into(), IrType::Int(IntType::U8), false),
         ];
         f_main.blocks.push(BasicBlock {
             id: 0,
@@ -1487,18 +1477,8 @@ mod tests {
         let mut f = make_fn(0, "f", IrType::Int(IntType::U8));
         f.param_count = 1;
         f.locals = vec![
-            LocalSlot {
-                id: 0,
-                name: "p".into(),
-                ty: IrType::Int(IntType::U8),
-                mutable: false,
-            },
-            LocalSlot {
-                id: 1,
-                name: "s_copy".into(),
-                ty: IrType::Int(IntType::U8),
-                mutable: false,
-            },
+            LocalSlot::new(0, "p".into(), IrType::Int(IntType::U8), false),
+            LocalSlot::new(1, "s_copy".into(), IrType::Int(IntType::U8), false),
         ];
         f.blocks.push(BasicBlock {
             id: 0,
@@ -1581,18 +1561,18 @@ mod tests {
 
         let mut f = make_fn(0, "tvram_update", IrType::Int(IntType::U8));
         f.param_count = 1;
-        f.locals.push(LocalSlot {
-            id: 0,
-            name: "idx".into(),
-            ty: IrType::Int(IntType::U8),
-            mutable: false,
-        });
-        f.locals.push(LocalSlot {
-            id: 1,
-            name: "force".into(),
-            ty: IrType::Int(IntType::U8),
-            mutable: false,
-        });
+        f.locals.push(LocalSlot::new(
+            0,
+            "idx".into(),
+            IrType::Int(IntType::U8),
+            false,
+        ));
+        f.locals.push(LocalSlot::new(
+            1,
+            "force".into(),
+            IrType::Int(IntType::U8),
+            false,
+        ));
         // bb0: load G_HUD.force_all (off 0) -> slot 1, branch to bb1
         f.blocks.push(BasicBlock {
             id: 0,
@@ -1730,12 +1710,12 @@ mod tests {
         });
 
         let mut f = make_fn(0, "tvram_update", IrType::Int(IntType::U8));
-        f.locals.push(LocalSlot {
-            id: 0,
-            name: "force".into(),
-            ty: IrType::Int(IntType::U8),
-            mutable: false,
-        });
+        f.locals.push(LocalSlot::new(
+            0,
+            "force".into(),
+            IrType::Int(IntType::U8),
+            false,
+        ));
         f.blocks.push(BasicBlock {
             id: 0,
             insts: vec![
@@ -1787,15 +1767,15 @@ mod tests {
         // Callee 0: writes through a pointer parameter (like `put_str` / `tvram_flush`).
         let mut callee = make_fn(0, "put_str", IrType::Unit);
         callee.param_count = 1;
-        callee.locals.push(LocalSlot {
-            id: 0,
-            name: "dst".into(),
-            ty: IrType::Ref {
+        callee.locals.push(LocalSlot::new(
+            0,
+            "dst".into(),
+            IrType::Ref {
                 inner: Box::new(IrType::Int(IntType::U8)),
                 mutable: true,
             },
-            mutable: false,
-        });
+            false,
+        ));
         callee.blocks.push(BasicBlock {
             id: 0,
             insts: vec![
@@ -1826,18 +1806,18 @@ mod tests {
 
         // Caller 1: loads non-escaping G_HUD, calls put_str with a local buffer, then reloads slot.
         let mut caller = make_fn(1, "tvram_update", IrType::Int(IntType::U8));
-        caller.locals.push(LocalSlot {
-            id: 0,
-            name: "force".into(),
-            ty: IrType::Int(IntType::U8),
-            mutable: false,
-        });
-        caller.locals.push(LocalSlot {
-            id: 1,
-            name: "buf".into(),
-            ty: IrType::Int(IntType::U8),
-            mutable: true,
-        });
+        caller.locals.push(LocalSlot::new(
+            0,
+            "force".into(),
+            IrType::Int(IntType::U8),
+            false,
+        ));
+        caller.locals.push(LocalSlot::new(
+            1,
+            "buf".into(),
+            IrType::Int(IntType::U8),
+            true,
+        ));
         caller.blocks.push(BasicBlock {
             id: 0,
             insts: vec![
@@ -1893,15 +1873,15 @@ mod tests {
         // Pure Aun callee writing through a pointer param (e.g. hud_put_2d writing to TVRAM).
         let mut callee = make_fn(0, "hud_put_2d", IrType::Unit);
         callee.param_count = 1;
-        callee.locals.push(LocalSlot {
-            id: 0,
-            name: "dst".into(),
-            ty: IrType::Ref {
+        callee.locals.push(LocalSlot::new(
+            0,
+            "dst".into(),
+            IrType::Ref {
                 inner: Box::new(IrType::Int(IntType::U8)),
                 mutable: true,
             },
-            mutable: false,
-        });
+            false,
+        ));
         callee.blocks.push(BasicBlock {
             id: 0,
             insts: vec![
@@ -1931,18 +1911,18 @@ mod tests {
         prog.functions.push(callee);
 
         let mut caller = make_fn(1, "hud_update_time", IrType::Int(IntType::U8));
-        caller.locals.push(LocalSlot {
-            id: 0,
-            name: "t".into(),
-            ty: IrType::Int(IntType::U8),
-            mutable: false,
-        });
-        caller.locals.push(LocalSlot {
-            id: 1,
-            name: "buf".into(),
-            ty: IrType::Int(IntType::U8),
-            mutable: true,
-        });
+        caller.locals.push(LocalSlot::new(
+            0,
+            "t".into(),
+            IrType::Int(IntType::U8),
+            false,
+        ));
+        caller.locals.push(LocalSlot::new(
+            1,
+            "buf".into(),
+            IrType::Int(IntType::U8),
+            true,
+        ));
         caller.blocks.push(BasicBlock {
             id: 0,
             insts: vec![
@@ -2024,18 +2004,18 @@ mod tests {
 
         let mut f = make_fn(1, "hud_update_time", IrType::Int(IntType::U8));
         f.param_count = 1;
-        f.locals.push(LocalSlot {
-            id: 0,
-            name: "force".into(),
-            ty: IrType::Int(IntType::U8),
-            mutable: false,
-        });
-        f.locals.push(LocalSlot {
-            id: 1,
-            name: "tl".into(),
-            ty: IrType::Int(IntType::U8),
-            mutable: false,
-        });
+        f.locals.push(LocalSlot::new(
+            0,
+            "force".into(),
+            IrType::Int(IntType::U8),
+            false,
+        ));
+        f.locals.push(LocalSlot::new(
+            1,
+            "tl".into(),
+            IrType::Int(IntType::U8),
+            false,
+        ));
         // bb0: load G_TIME -> slot 1; if force != 0 -> bb3 else bb1
         f.blocks.push(BasicBlock {
             id: 0,
@@ -2194,12 +2174,12 @@ mod tests {
         prog.functions.push(clobber);
 
         let mut f = make_fn(1, "render_vfx", IrType::Int(IntType::U8));
-        f.locals.push(LocalSlot {
-            id: 0,
-            name: "tick".into(),
-            ty: IrType::Int(IntType::U8),
-            mutable: false,
-        });
+        f.locals.push(LocalSlot::new(
+            0,
+            "tick".into(),
+            IrType::Int(IntType::U8),
+            false,
+        ));
         f.blocks.push(BasicBlock {
             id: 0,
             insts: vec![
@@ -2301,18 +2281,10 @@ mod tests {
         prog.globals.push(make_u8_global("G_N"));
         let u8t = IrType::Int(IntType::U8);
         let mut f = make_fn(0, "leaf_loop", u8t.clone());
-        f.locals.push(LocalSlot {
-            id: 0,
-            name: "n".into(),
-            ty: u8t.clone(),
-            mutable: false,
-        });
-        f.locals.push(LocalSlot {
-            id: 1,
-            name: "i".into(),
-            ty: u8t.clone(),
-            mutable: true,
-        });
+        f.locals
+            .push(LocalSlot::new(0, "n".into(), u8t.clone(), false));
+        f.locals
+            .push(LocalSlot::new(1, "i".into(), u8t.clone(), true));
         f.blocks.push(BasicBlock {
             id: 0,
             insts: vec![

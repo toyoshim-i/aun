@@ -831,7 +831,7 @@ pub fn split_isr_shared_reentrant_fns(program: &mut IrProgram) {
             cloned.is_reentrant = false;
             cloned.interrupt_source = None;
             program.functions.push(cloned);
-            program.clone_fn_metadata(orig_id, clone_id, None, true);
+            program.clone_fn_metadata(orig_id, clone_id, true);
             clone_map.insert(orig_id, clone_id);
         }
         if clone_map.is_empty() {
@@ -1414,6 +1414,8 @@ mod uchiguri_tests {
             name: "x".into(),
             ty: IrType::Int(IntType::U8),
             mutable: true,
+            space: Some("XData".into()),
+            range: Some((1, 10)),
         });
         prog.functions[0].blocks[0].insts.push(IrInst::Call {
             dst: None,
@@ -1443,8 +1445,6 @@ mod uchiguri_tests {
         prog.track_caller_fns.insert(0);
         prog.fixed_abi_fns.insert(0);
         prog.fixed_abi_stack_params.insert(0, vec![0]);
-        prog.local_spaces.insert((0, 0), "XData".into());
-        prog.local_ranges.insert((0, 0), (1, 10));
         prog.reentrant_budgets.insert(
             0,
             ReentrantBudget {
@@ -1472,10 +1472,13 @@ mod uchiguri_tests {
             Some(&vec![0usize])
         );
         assert_eq!(
-            prog.local_spaces.get(&(clone_id, 0)).map(String::as_str),
+            prog.functions[clone_id as usize].local_space(0),
             Some("XData")
         );
-        assert_eq!(prog.local_ranges.get(&(clone_id, 0)), Some(&(1, 10)));
+        assert_eq!(
+            prog.functions[clone_id as usize].local_range(0),
+            Some((1, 10))
+        );
         assert!(matches!(
             prog.functions[clone_id as usize].blocks[0].insts[0],
             IrInst::Call {

@@ -295,7 +295,7 @@ pub fn specialize_call_contexts(program: &mut IrProgram, cfg: &OptConfig) -> usi
 
     // Build and optimize candidate specialized clones in parallel, then accept up to the
     // deterministic per-callee and global budgets in canonical `ordered` order.
-    let pre_opt: Vec<Option<(crate::IrFunction, HashMap<SlotId, SlotId>)>> =
+    let pre_opt: Vec<Option<crate::IrFunction>> =
         crate::parallel::par_map_indexed(&ordered, |_, ((callee_id, spec), _)| {
             let callee_id = *callee_id;
             let is_explicit = explicit_by_fn[callee_id];
@@ -356,11 +356,11 @@ pub fn specialize_call_contexts(program: &mut IrProgram, cfg: &OptConfig) -> usi
             let new_insts: usize = clone.blocks.iter().map(|bb| bb.insts.len()).sum();
             let simplified =
                 is_explicit || new_expensive < orig_expensive || new_insts * 4 <= orig_insts * 3;
-            simplified.then_some((clone, slot_remap))
+            simplified.then_some(clone)
         });
 
     for (((callee_id, spec), call_sites), opt_res) in ordered.into_iter().zip(pre_opt) {
-        let Some((mut clone, slot_remap)) = opt_res else {
+        let Some(mut clone) = opt_res else {
             continue;
         };
         let is_explicit = explicit_by_fn[callee_id];
@@ -384,7 +384,7 @@ pub fn specialize_call_contexts(program: &mut IrProgram, cfg: &OptConfig) -> usi
 
         let orig_fn_id = program.functions[callee_id].id;
         program.functions.push(clone);
-        program.clone_fn_metadata(orig_fn_id, new_id, Some(&slot_remap), false);
+        program.clone_fn_metadata(orig_fn_id, new_id, false);
 
         for (caller_fid, bi, ii) in call_sites {
             if let IrInst::Call { func, args, .. } =
@@ -426,18 +426,8 @@ mod tests {
             unroll_hints: Default::default(),
             param_count: 2,
             locals: vec![
-                LocalSlot {
-                    id: 0,
-                    name: "mode".into(),
-                    ty: u8t.clone(),
-                    mutable: false,
-                },
-                LocalSlot {
-                    id: 1,
-                    name: "x".into(),
-                    ty: u8t.clone(),
-                    mutable: false,
-                },
+                LocalSlot::new(0, "mode".into(), u8t.clone(), false),
+                LocalSlot::new(1, "x".into(), u8t.clone(), false),
             ],
             ret_ty: u8t.clone(),
             is_test: false,
@@ -549,12 +539,7 @@ mod tests {
             branch_hints: Default::default(),
             unroll_hints: Default::default(),
             param_count: 1,
-            locals: vec![LocalSlot {
-                id: 0,
-                name: "x".into(),
-                ty: u8t.clone(),
-                mutable: false,
-            }],
+            locals: vec![LocalSlot::new(0, "x".into(), u8t.clone(), false)],
             ret_ty: u8t.clone(),
             is_test: false,
             expected_panic: None,
@@ -668,9 +653,9 @@ mod tests {
         prog.enum_match_fns.insert(0);
         prog.track_caller_fns.insert(0);
         // Slot 0 is specialized away; slot 1 is remapped to slot 0 in clones.
-        prog.local_spaces.insert((0, 0), "Dropped".into());
-        prog.local_spaces.insert((0, 1), "XData".into());
-        prog.local_ranges.insert((0, 1), (0, 100));
+        prog.functions[0].locals[0].space = Some("Dropped".into());
+        prog.functions[0].locals[1].space = Some("XData".into());
+        prog.functions[0].locals[1].range = Some((0, 100));
 
         let created = specialize_call_contexts(&mut prog, &OptConfig::default());
         assert_eq!(created, 2);
@@ -685,10 +670,13 @@ mod tests {
             assert!(prog.enum_match_fns.contains(&clone_id));
             assert!(prog.track_caller_fns.contains(&clone_id));
             assert_eq!(
-                prog.local_spaces.get(&(clone_id, 0)).map(String::as_str),
+                prog.functions[clone_id as usize].local_space(0),
                 Some("XData")
             );
-            assert_eq!(prog.local_ranges.get(&(clone_id, 0)), Some(&(0, 100)));
+            assert_eq!(
+                prog.functions[clone_id as usize].local_range(0),
+                Some((0, 100))
+            );
         }
     }
 }

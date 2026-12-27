@@ -1422,12 +1422,7 @@ mod soundness_tests {
     fn forward_memory_loads_invalidates_addr_local_on_store_local() {
         let u8t = IrType::Int(IntType::U8);
         let mut func = make_fn(
-            vec![LocalSlot {
-                id: 0,
-                name: "x".into(),
-                ty: u8t.clone(),
-                mutable: true,
-            }],
+            vec![LocalSlot::new(0, "x".into(), u8t.clone(), true)],
             u8t.clone(),
             vec![BasicBlock {
                 id: 0,
@@ -1525,12 +1520,7 @@ mod soundness_tests {
         let i32t = IrType::Int(IntType::I32);
         let u32t = IrType::Int(IntType::U32);
         let mut func = make_fn(
-            vec![LocalSlot {
-                id: 0,
-                name: "idx".into(),
-                ty: u32t.clone(),
-                mutable: false,
-            }],
+            vec![LocalSlot::new(0, "idx".into(), u32t.clone(), false)],
             i32t.clone(),
             vec![BasicBlock {
                 id: 0,
@@ -1636,12 +1626,7 @@ mod soundness_tests {
                 },
             ]);
             make_fn(
-                vec![LocalSlot {
-                    id: 0,
-                    name: "sl".into(),
-                    ty: ptr_t.clone(),
-                    mutable: false,
-                }],
+                vec![LocalSlot::new(0, "sl".into(), ptr_t.clone(), false)],
                 IrType::Unit,
                 vec![BasicBlock {
                     id: 0,
@@ -1683,12 +1668,7 @@ mod soundness_tests {
         // then join at bb3 which reloads global 0 a 3rd time. All 3 loads must collapse to 1.
         let u8t = IrType::Int(IntType::U8);
         let mut func = make_fn(
-            vec![LocalSlot {
-                id: 0,
-                name: "cond".into(),
-                ty: IrType::Bool,
-                mutable: false,
-            }],
+            vec![LocalSlot::new(0, "cond".into(), IrType::Bool, false)],
             u8t.clone(),
             vec![
                 BasicBlock {

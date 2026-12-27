@@ -1315,12 +1315,12 @@ mod tests {
             branch_hints: Default::default(),
             unroll_hints: Default::default(),
             param_count: 1,
-            locals: vec![aun_ir::LocalSlot {
-                id: 0,
-                name: "x".to_string(),
-                ty: IrType::Int(aun_ir::IntType::U8),
-                mutable: false,
-            }],
+            locals: vec![aun_ir::LocalSlot::new(
+                0,
+                "x".to_string(),
+                IrType::Int(aun_ir::IntType::U8),
+                false,
+            )],
             ret_ty,
             is_test: false,
             expected_panic: None,
@@ -1814,12 +1814,12 @@ def_arm:
         let mut prog = IrProgram::default();
         let mut fetch_fn = dummy_fn("fetch_u8", IrType::Int(aun_ir::IntType::U8));
         fetch_fn.param_count = 1;
-        fetch_fn.locals.push(aun_ir::LocalSlot {
-            id: 0,
-            name: "c".into(),
-            ty: IrType::Int(aun_ir::IntType::U16),
-            mutable: false,
-        });
+        fetch_fn.locals.push(aun_ir::LocalSlot::new(
+            0,
+            "c".into(),
+            IrType::Int(aun_ir::IntType::U16),
+            false,
+        ));
         prog.functions.push(fetch_fn);
         prog.functions.push(dummy_fn("dispatch", IrType::Unit));
         prog.externs.push(aun_ir::IrExternFn {

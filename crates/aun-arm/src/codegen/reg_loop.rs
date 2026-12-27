@@ -1708,12 +1708,7 @@ fn issue926_cross_block_load_survives_frame_reuse() {
     let mut prepared = super::reg::prepare_arm_mir(&p, &super::CompileOptions::release());
     let f = &mut prepared.as_program_mut().functions[0];
     let ty = IrType::Int(IntType::U32);
-    f.locals = vec![LocalSlot {
-        id: 0,
-        name: "offset".into(),
-        ty: ty.clone(),
-        mutable: true,
-    }];
+    f.locals = vec![LocalSlot::new(0, "offset".into(), ty.clone(), true)];
     f.next_val = 3;
     f.ret_ty = ty.clone();
     f.blocks = vec![

@@ -2283,12 +2283,7 @@ mod tests {
             branch_hints: HashMap::new(),
             unroll_hints: Default::default(),
             param_count: 1,
-            locals: vec![LocalSlot {
-                id: 0,
-                name: "inv".into(),
-                ty: u32t.clone(),
-                mutable: false,
-            }],
+            locals: vec![LocalSlot::new(0, "inv".into(), u32t.clone(), false)],
             ret_ty: u32t.clone(),
             is_test: false,
             expected_panic: None,

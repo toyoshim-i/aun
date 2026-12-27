@@ -291,7 +291,6 @@ pub fn drop_unused_smc_self(program: &mut IrProgram) {
     fids_to_drop.dedup();
     for fid in fids_to_drop {
         let func = &mut program.functions[fid as usize];
-        let fn_id = func.id;
         func.locals.remove(0);
         func.param_count -= 1;
         for l in &mut func.locals {
@@ -309,14 +308,6 @@ pub fn drop_unused_smc_self(program: &mut IrProgram) {
                 }
             }
         }
-        let shifted: Vec<((u32, SlotId), (i64, i64))> = program
-            .local_ranges
-            .iter()
-            .filter(|&(&(f, s), _)| f == fn_id && s > 0)
-            .map(|(&(f, s), &r)| ((f, s - 1), r))
-            .collect();
-        program.local_ranges.retain(|&(f, _), _| f != fn_id);
-        program.local_ranges.extend(shifted);
     }
 }
 
@@ -744,12 +735,8 @@ pub fn lower_single_caller_state_dispatches(program: &mut IrProgram) -> bool {
                 && let Some(rty) = ret_ty_opt.clone()
             {
                 let sid = func.locals.len() as SlotId;
-                func.locals.push(LocalSlot {
-                    id: sid,
-                    name: format!("__disp_res_{sid}"),
-                    ty: rty,
-                    mutable: true,
-                });
+                func.locals
+                    .push(LocalSlot::new(sid, format!("__disp_res_{sid}"), rty, true));
                 Some(sid)
             } else {
                 None

@@ -18,11 +18,8 @@ impl Div64Builder {
         let locals = params
             .iter()
             .enumerate()
-            .map(|(i, (pname, ty))| LocalSlot {
-                id: i as SlotId,
-                name: (*pname).to_string(),
-                ty: ty.clone(),
-                mutable: true,
+            .map(|(i, (pname, ty))| {
+                LocalSlot::new(i as SlotId, (*pname).to_string(), ty.clone(), true)
             })
             .collect();
         Self {
@@ -65,12 +62,9 @@ impl Div64Builder {
 
     fn local(&mut self, name: &str, ty: IrType) -> SlotId {
         let id = self.func.locals.len() as SlotId;
-        self.func.locals.push(LocalSlot {
-            id,
-            name: name.to_string(),
-            ty,
-            mutable: true,
-        });
+        self.func
+            .locals
+            .push(LocalSlot::new(id, name.to_string(), ty, true));
         id
     }
 

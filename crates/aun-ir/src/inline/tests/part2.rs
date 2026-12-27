@@ -90,12 +90,7 @@ fn prioritizes_small_hot_leaves_before_large_helpers_and_caps_multisite_medium_b
             name,
             false,
             1,
-            vec![LocalSlot {
-                id: 0,
-                name: "bi".into(),
-                ty: u8t.clone(),
-                mutable: false,
-            }],
+            vec![LocalSlot::new(0, "bi".into(), u8t.clone(), false)],
             IrType::Unit,
             vec![BasicBlock {
                 id: 0,
@@ -180,12 +175,7 @@ fn prioritizes_small_hot_leaves_before_large_helpers_and_caps_multisite_medium_b
         "step_ball_substep",
         false,
         1,
-        vec![LocalSlot {
-            id: 0,
-            name: "bi".into(),
-            ty: u8t.clone(),
-            mutable: false,
-        }],
+        vec![LocalSlot::new(0, "bi".into(), u8t.clone(), false)],
         IrType::Unit,
         vec![BasicBlock {
             id: 0,
@@ -201,12 +191,7 @@ fn prioritizes_small_hot_leaves_before_large_helpers_and_caps_multisite_medium_b
         "collide_walls",
         false,
         1,
-        vec![LocalSlot {
-            id: 0,
-            name: "bi".into(),
-            ty: u8t.clone(),
-            mutable: false,
-        }],
+        vec![LocalSlot::new(0, "bi".into(), u8t.clone(), false)],
         IrType::Unit,
         vec![BasicBlock {
             id: 0,
@@ -270,12 +255,7 @@ fn prioritizes_small_hot_leaves_before_large_helpers_and_caps_multisite_medium_b
         "physics_step_frame",
         true,
         0,
-        vec![LocalSlot {
-            id: 0,
-            name: "bi".into(),
-            ty: u8t.clone(),
-            mutable: true,
-        }],
+        vec![LocalSlot::new(0, "bi".into(), u8t.clone(), true)],
         IrType::Unit,
         vec![
             BasicBlock {
@@ -545,12 +525,7 @@ fn prevents_resident_helper_inlining_into_overlays_and_respects_inline_hints() {
             name,
             false,
             1,
-            vec![LocalSlot {
-                id: 0,
-                name: "x".into(),
-                ty: u8t.clone(),
-                mutable: false,
-            }],
+            vec![LocalSlot::new(0, "x".into(), u8t.clone(), false)],
             u8t.clone(),
             vec![BasicBlock {
                 id: 0,
@@ -596,18 +571,8 @@ fn prevents_resident_helper_inlining_into_overlays_and_respects_inline_hints() {
             false,
             1,
             vec![
-                LocalSlot {
-                    id: 0,
-                    name: "x".into(),
-                    ty: u8t.clone(),
-                    mutable: false,
-                },
-                LocalSlot {
-                    id: 1,
-                    name: "i".into(),
-                    ty: u8t.clone(),
-                    mutable: true,
-                },
+                LocalSlot::new(0, "x".into(), u8t.clone(), false),
+                LocalSlot::new(1, "i".into(), u8t.clone(), true),
             ],
             u8t.clone(),
             vec![
@@ -906,18 +871,8 @@ fn issue140_multi_site_fixed_mul_helper_stays_out_of_line() {
         unroll_hints: Default::default(),
         param_count: 2,
         locals: vec![
-            LocalSlot {
-                id: 0,
-                name: "a".into(),
-                ty: q88.clone(),
-                mutable: false,
-            },
-            LocalSlot {
-                id: 1,
-                name: "b".into(),
-                ty: q88.clone(),
-                mutable: false,
-            },
+            LocalSlot::new(0, "a".into(), q88.clone(), false),
+            LocalSlot::new(1, "b".into(), q88.clone(), false),
         ],
         ret_ty: q88.clone(),
         is_test: false,
@@ -958,24 +913,9 @@ fn issue140_multi_site_fixed_mul_helper_stays_out_of_line() {
             unroll_hints: Default::default(),
             param_count: 2,
             locals: vec![
-                LocalSlot {
-                    id: 0,
-                    name: "x".into(),
-                    ty: q88.clone(),
-                    mutable: true,
-                },
-                LocalSlot {
-                    id: 1,
-                    name: "y".into(),
-                    ty: q88.clone(),
-                    mutable: false,
-                },
-                LocalSlot {
-                    id: 2,
-                    name: "i".into(),
-                    ty: u8t.clone(),
-                    mutable: true,
-                },
+                LocalSlot::new(0, "x".into(), q88.clone(), true),
+                LocalSlot::new(1, "y".into(), q88.clone(), false),
+                LocalSlot::new(2, "i".into(), u8t.clone(), true),
             ],
             ret_ty: q88.clone(),
             is_test: false,
@@ -1176,18 +1116,8 @@ fn issue156_two_site_hot_mul32_helper_inlines_in_speed_mode() {
         unroll_hints: Default::default(),
         param_count: 2,
         locals: vec![
-            LocalSlot {
-                id: 0,
-                name: "a".into(),
-                ty: i32t.clone(),
-                mutable: false,
-            },
-            LocalSlot {
-                id: 1,
-                name: "b".into(),
-                ty: i32t.clone(),
-                mutable: false,
-            },
+            LocalSlot::new(0, "a".into(), i32t.clone(), false),
+            LocalSlot::new(1, "b".into(), i32t.clone(), false),
         ],
         ret_ty: i32t.clone(),
         is_test: false,
@@ -1223,30 +1153,10 @@ fn issue156_two_site_hot_mul32_helper_inlines_in_speed_mode() {
         unroll_hints: Default::default(),
         param_count: 2,
         locals: vec![
-            LocalSlot {
-                id: 0,
-                name: "a".into(),
-                ty: i32t.clone(),
-                mutable: false,
-            },
-            LocalSlot {
-                id: 1,
-                name: "b".into(),
-                ty: i32t.clone(),
-                mutable: false,
-            },
-            LocalSlot {
-                id: 2,
-                name: "i".into(),
-                ty: u8t.clone(),
-                mutable: true,
-            },
-            LocalSlot {
-                id: 3,
-                name: "acc".into(),
-                ty: i32t.clone(),
-                mutable: true,
-            },
+            LocalSlot::new(0, "a".into(), i32t.clone(), false),
+            LocalSlot::new(1, "b".into(), i32t.clone(), false),
+            LocalSlot::new(2, "i".into(), u8t.clone(), true),
+            LocalSlot::new(3, "acc".into(), i32t.clone(), true),
         ],
         ret_ty: i32t.clone(),
         is_test: false,
@@ -1457,12 +1367,7 @@ fn issue146_size_goal_inlines_small_two_site_leaf_helper() {
         branch_hints: Default::default(),
         unroll_hints: Default::default(),
         param_count: 1,
-        locals: vec![LocalSlot {
-            id: 0,
-            name: "x".into(),
-            ty: u8t.clone(),
-            mutable: false,
-        }],
+        locals: vec![LocalSlot::new(0, "x".into(), u8t.clone(), false)],
         ret_ty: u8t.clone(),
         is_test: false,
         expected_panic: None,
@@ -1493,12 +1398,7 @@ fn issue146_size_goal_inlines_small_two_site_leaf_helper() {
         branch_hints: Default::default(),
         unroll_hints: Default::default(),
         param_count: 1,
-        locals: vec![LocalSlot {
-            id: 0,
-            name: "x".into(),
-            ty: u8t.clone(),
-            mutable: false,
-        }],
+        locals: vec![LocalSlot::new(0, "x".into(), u8t.clone(), false)],
         ret_ty: u8t.clone(),
         is_test: false,
         expected_panic: None,
@@ -1750,12 +1650,7 @@ fn issue249_inlines_same_overlay_always_and_blocks_cross_overlay() {
         "always_s1",
         false,
         1,
-        vec![LocalSlot {
-            id: 0,
-            name: "x".into(),
-            ty: u8t.clone(),
-            mutable: false,
-        }],
+        vec![LocalSlot::new(0, "x".into(), u8t.clone(), false)],
         u8t.clone(),
         vec![BasicBlock {
             id: 0,
@@ -1778,12 +1673,7 @@ fn issue249_inlines_same_overlay_always_and_blocks_cross_overlay() {
         "tiny_s1",
         false,
         1,
-        vec![LocalSlot {
-            id: 0,
-            name: "x".into(),
-            ty: u8t.clone(),
-            mutable: false,
-        }],
+        vec![LocalSlot::new(0, "x".into(), u8t.clone(), false)],
         u8t.clone(),
         vec![BasicBlock {
             id: 0,
@@ -1805,12 +1695,7 @@ fn issue249_inlines_same_overlay_always_and_blocks_cross_overlay() {
         "caller_s1",
         true,
         1,
-        vec![LocalSlot {
-            id: 0,
-            name: "x".into(),
-            ty: u8t.clone(),
-            mutable: false,
-        }],
+        vec![LocalSlot::new(0, "x".into(), u8t.clone(), false)],
         u8t.clone(),
         vec![BasicBlock {
             id: 0,
@@ -1846,12 +1731,7 @@ fn issue249_inlines_same_overlay_always_and_blocks_cross_overlay() {
         "caller_s2",
         true,
         1,
-        vec![LocalSlot {
-            id: 0,
-            name: "x".into(),
-            ty: u8t.clone(),
-            mutable: false,
-        }],
+        vec![LocalSlot::new(0, "x".into(), u8t.clone(), false)],
         u8t.clone(),
         vec![BasicBlock {
             id: 0,
@@ -1929,12 +1809,7 @@ fn issue280_inlines_pub_asm_leaf_into_hot_speed_caller_only() {
         "sat16_asm",
         true,
         1,
-        vec![LocalSlot {
-            id: 0,
-            name: "x".into(),
-            ty: i32t.clone(),
-            mutable: false,
-        }],
+        vec![LocalSlot::new(0, "x".into(), i32t.clone(), false)],
         i32t.clone(),
         vec![BasicBlock {
             id: 0,
@@ -1963,12 +1838,7 @@ fn issue280_inlines_pub_asm_leaf_into_hot_speed_caller_only() {
         "hot_caller",
         true,
         1,
-        vec![LocalSlot {
-            id: 0,
-            name: "x".into(),
-            ty: i32t.clone(),
-            mutable: false,
-        }],
+        vec![LocalSlot::new(0, "x".into(), i32t.clone(), false)],
         i32t.clone(),
         vec![BasicBlock {
             id: 0,
@@ -1997,12 +1867,7 @@ fn issue280_inlines_pub_asm_leaf_into_hot_speed_caller_only() {
         "cold_caller",
         true,
         1,
-        vec![LocalSlot {
-            id: 0,
-            name: "x".into(),
-            ty: i32t.clone(),
-            mutable: false,
-        }],
+        vec![LocalSlot::new(0, "x".into(), i32t.clone(), false)],
         i32t.clone(),
         vec![BasicBlock {
             id: 0,
@@ -2071,12 +1936,7 @@ fn issue293_does_not_auto_inline_loop_callee_into_loop_caller() {
         "decode_block",
         false,
         1,
-        vec![LocalSlot {
-            id: 0,
-            name: "n".into(),
-            ty: u32t.clone(),
-            mutable: true,
-        }],
+        vec![LocalSlot::new(0, "n".into(), u32t.clone(), true)],
         u32t.clone(),
         vec![
             BasicBlock {
@@ -2157,12 +2017,7 @@ fn issue293_does_not_auto_inline_loop_callee_into_loop_caller() {
         "render_frame",
         true,
         1,
-        vec![LocalSlot {
-            id: 0,
-            name: "k".into(),
-            ty: u32t.clone(),
-            mutable: true,
-        }],
+        vec![LocalSlot::new(0, "k".into(), u32t.clone(), true)],
         IrType::Unit,
         vec![
             BasicBlock {
@@ -2272,18 +2127,8 @@ fn inlines_tiny_leaf_even_when_caller_exceeds_size_budget() {
             is_pub,
             2,
             vec![
-                LocalSlot {
-                    id: 0,
-                    name: "a".into(),
-                    ty: i32t.clone(),
-                    mutable: false,
-                },
-                LocalSlot {
-                    id: 1,
-                    name: "b".into(),
-                    ty: i32t.clone(),
-                    mutable: false,
-                },
+                LocalSlot::new(0, "a".into(), i32t.clone(), false),
+                LocalSlot::new(1, "b".into(), i32t.clone(), false),
             ],
             i32t.clone(),
             vec![BasicBlock {
@@ -2391,18 +2236,8 @@ fn inlines_tiny_leaf_even_when_caller_exceeds_size_budget() {
         true,
         2,
         vec![
-            LocalSlot {
-                id: 0,
-                name: "x".into(),
-                ty: i32t.clone(),
-                mutable: false,
-            },
-            LocalSlot {
-                id: 1,
-                name: "y".into(),
-                ty: i32t.clone(),
-                mutable: false,
-            },
+            LocalSlot::new(0, "x".into(), i32t.clone(), false),
+            LocalSlot::new(1, "y".into(), i32t.clone(), false),
         ],
         i32t.clone(),
         vec![BasicBlock {

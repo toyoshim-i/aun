@@ -52,12 +52,12 @@ fn inlines_single_caller_multi_return_and_eliminates_callee() {
         "helper",
         false,
         1,
-        vec![LocalSlot {
-            id: 0,
-            name: "x".into(),
-            ty: IrType::Int(IntType::U8),
-            mutable: false,
-        }],
+        vec![LocalSlot::new(
+            0,
+            "x".into(),
+            IrType::Int(IntType::U8),
+            false,
+        )],
         IrType::Int(IntType::U8),
         vec![
             BasicBlock {
@@ -133,12 +133,12 @@ fn inlines_single_caller_multi_return_and_eliminates_callee() {
         "caller",
         true,
         1,
-        vec![LocalSlot {
-            id: 0,
-            name: "v".into(),
-            ty: IrType::Int(IntType::U8),
-            mutable: false,
-        }],
+        vec![LocalSlot::new(
+            0,
+            "v".into(),
+            IrType::Int(IntType::U8),
+            false,
+        )],
         IrType::Int(IntType::U8),
         vec![BasicBlock {
             id: 0,
@@ -199,12 +199,12 @@ fn preserves_public_tiny_leaf_and_inlines_tiny_private_leaf_at_multiple_sites() 
         "tiny",
         false,
         1,
-        vec![LocalSlot {
-            id: 0,
-            name: "x".into(),
-            ty: IrType::Int(IntType::U8),
-            mutable: false,
-        }],
+        vec![LocalSlot::new(
+            0,
+            "x".into(),
+            IrType::Int(IntType::U8),
+            false,
+        )],
         IrType::Int(IntType::U8),
         vec![BasicBlock {
             id: 0,
@@ -240,18 +240,8 @@ fn preserves_public_tiny_leaf_and_inlines_tiny_private_leaf_at_multiple_sites() 
         true,
         2,
         vec![
-            LocalSlot {
-                id: 0,
-                name: "a".into(),
-                ty: IrType::Int(IntType::U8),
-                mutable: false,
-            },
-            LocalSlot {
-                id: 1,
-                name: "b".into(),
-                ty: IrType::Int(IntType::U8),
-                mutable: false,
-            },
+            LocalSlot::new(0, "a".into(), IrType::Int(IntType::U8), false),
+            LocalSlot::new(1, "b".into(), IrType::Int(IntType::U8), false),
         ],
         IrType::Int(IntType::U8),
         vec![BasicBlock {
@@ -338,12 +328,12 @@ fn inlines_multi_caller_small_helper_in_loop_and_triggers_cse() {
         "helper",
         false,
         1,
-        vec![LocalSlot {
-            id: 0,
-            name: "idx".into(),
-            ty: IrType::Int(IntType::U8),
-            mutable: false,
-        }],
+        vec![LocalSlot::new(
+            0,
+            "idx".into(),
+            IrType::Int(IntType::U8),
+            false,
+        )],
         IrType::Unit,
         vec![BasicBlock {
             id: 0,
@@ -407,18 +397,8 @@ fn inlines_multi_caller_small_helper_in_loop_and_triggers_cse() {
         true,
         1,
         vec![
-            LocalSlot {
-                id: 0,
-                name: "n".into(),
-                ty: IrType::Int(IntType::U8),
-                mutable: false,
-            },
-            LocalSlot {
-                id: 1,
-                name: "i".into(),
-                ty: IrType::Int(IntType::U8),
-                mutable: true,
-            },
+            LocalSlot::new(0, "n".into(), IrType::Int(IntType::U8), false),
+            LocalSlot::new(1, "i".into(), IrType::Int(IntType::U8), true),
         ],
         IrType::Int(IntType::U16),
         vec![
@@ -543,12 +523,12 @@ fn inlines_multi_caller_small_helper_in_loop_and_triggers_cse() {
             name,
             true,
             1,
-            vec![LocalSlot {
-                id: 0,
-                name: "x".into(),
-                ty: IrType::Int(IntType::U8),
-                mutable: false,
-            }],
+            vec![LocalSlot::new(
+                0,
+                "x".into(),
+                IrType::Int(IntType::U8),
+                false,
+            )],
             IrType::Unit,
             vec![BasicBlock {
                 id: 0,
@@ -616,12 +596,12 @@ fn respects_inlining_invariants_in_hot_loops() {
         "pub_leaf",
         true,
         1,
-        vec![LocalSlot {
-            id: 0,
-            name: "x".into(),
-            ty: IrType::Int(IntType::U8),
-            mutable: false,
-        }],
+        vec![LocalSlot::new(
+            0,
+            "x".into(),
+            IrType::Int(IntType::U8),
+            false,
+        )],
         IrType::Int(IntType::U8),
         vec![BasicBlock {
             id: 0,
@@ -1033,12 +1013,12 @@ fn inlines_multi_caller_phi_helper_in_loop_and_verifies() {
         "clamp_hi",
         false,
         1,
-        vec![LocalSlot {
-            id: 0,
-            name: "x".into(),
-            ty: IrType::Int(IntType::U8),
-            mutable: false,
-        }],
+        vec![LocalSlot::new(
+            0,
+            "x".into(),
+            IrType::Int(IntType::U8),
+            false,
+        )],
         IrType::Int(IntType::U8),
         vec![
             BasicBlock {
@@ -1123,12 +1103,12 @@ fn inlines_multi_caller_phi_helper_in_loop_and_verifies() {
         "hot_loop",
         true,
         1,
-        vec![LocalSlot {
-            id: 0,
-            name: "n".into(),
-            ty: IrType::Int(IntType::U8),
-            mutable: false,
-        }],
+        vec![LocalSlot::new(
+            0,
+            "n".into(),
+            IrType::Int(IntType::U8),
+            false,
+        )],
         IrType::Int(IntType::U8),
         vec![
             BasicBlock {
@@ -1227,12 +1207,12 @@ fn inlines_multi_caller_phi_helper_in_loop_and_verifies() {
             name,
             true,
             1,
-            vec![LocalSlot {
-                id: 0,
-                name: "x".into(),
-                ty: IrType::Int(IntType::U8),
-                mutable: false,
-            }],
+            vec![LocalSlot::new(
+                0,
+                "x".into(),
+                IrType::Int(IntType::U8),
+                false,
+            )],
             IrType::Int(IntType::U8),
             vec![BasicBlock {
                 id: 0,
@@ -1258,14 +1238,7 @@ fn inlines_multi_caller_phi_helper_in_loop_and_verifies() {
     // First test direct inline_one_call_site before destruct_ssa to verify raw Phi remapping
     let mut direct_prog = prog.clone();
     let callee_snap = direct_prog.functions[0].clone();
-    inline_one_call_site(
-        &mut direct_prog.functions[1],
-        &callee_snap,
-        2,
-        0,
-        &mut direct_prog.local_ranges,
-        None,
-    );
+    inline_one_call_site(&mut direct_prog.functions[1], &callee_snap, 2, 0, None);
     verify::verify_program(&direct_prog).expect(
         "MIR with both caller and callee Phis must verify immediately after inline_one_call_site",
     );
@@ -1385,12 +1358,7 @@ fn selective_hot_caller_inlines_nine_site_helper_and_large_hot_callees_without_d
             name,
             false,
             1,
-            vec![LocalSlot {
-                id: 0,
-                name: "bi".into(),
-                ty: u8t.clone(),
-                mutable: false,
-            }],
+            vec![LocalSlot::new(0, "bi".into(), u8t.clone(), false)],
             IrType::Unit,
             vec![BasicBlock {
                 id: 0,
@@ -1478,12 +1446,7 @@ fn selective_hot_caller_inlines_nine_site_helper_and_large_hot_callees_without_d
         "step_ball_substep",
         false,
         1,
-        vec![LocalSlot {
-            id: 0,
-            name: "bi".into(),
-            ty: u8t.clone(),
-            mutable: false,
-        }],
+        vec![LocalSlot::new(0, "bi".into(), u8t.clone(), false)],
         IrType::Unit,
         vec![BasicBlock {
             id: 0,
@@ -1499,12 +1462,7 @@ fn selective_hot_caller_inlines_nine_site_helper_and_large_hot_callees_without_d
         "collide_walls",
         false,
         1,
-        vec![LocalSlot {
-            id: 0,
-            name: "bi".into(),
-            ty: u8t.clone(),
-            mutable: false,
-        }],
+        vec![LocalSlot::new(0, "bi".into(), u8t.clone(), false)],
         IrType::Unit,
         vec![BasicBlock {
             id: 0,
@@ -1538,12 +1496,7 @@ fn selective_hot_caller_inlines_nine_site_helper_and_large_hot_callees_without_d
         "collide_flipper_one",
         false,
         1,
-        vec![LocalSlot {
-            id: 0,
-            name: "bi".into(),
-            ty: u8t.clone(),
-            mutable: false,
-        }],
+        vec![LocalSlot::new(0, "bi".into(), u8t.clone(), false)],
         IrType::Unit,
         vec![BasicBlock {
             id: 0,
@@ -1571,12 +1524,7 @@ fn selective_hot_caller_inlines_nine_site_helper_and_large_hot_callees_without_d
         "physics_step_frame",
         true,
         0,
-        vec![LocalSlot {
-            id: 0,
-            name: "bi".into(),
-            ty: u8t.clone(),
-            mutable: true,
-        }],
+        vec![LocalSlot::new(0, "bi".into(), u8t.clone(), true)],
         IrType::Unit,
         vec![
             BasicBlock {
@@ -1769,12 +1717,7 @@ fn issue550_inlines_multi_arg_forwarding_wrapper_across_all_sites_in_size_mode()
     let mut wrap_locals = Vec::new();
     let mut args = Vec::new();
     for i in 0..5u32 {
-        wrap_locals.push(LocalSlot {
-            id: i,
-            name: format!("p{i}"),
-            ty: u8t.clone(),
-            mutable: false,
-        });
+        wrap_locals.push(LocalSlot::new(i, format!("p{i}"), u8t.clone(), false));
         wrap_insts.push(IrInst::LoadLocal {
             dst: i,
             slot: i,
@@ -2151,12 +2094,7 @@ fn issue692_overlay_small_leaf_inlining_governed_by_cost_model() {
             "sat16",
             true,
             1,
-            vec![LocalSlot {
-                id: 0,
-                name: "x".into(),
-                ty: i32t.clone(),
-                mutable: false,
-            }],
+            vec![LocalSlot::new(0, "x".into(), i32t.clone(), false)],
             i32t.clone(),
             vec![BasicBlock {
                 id: 0,
@@ -2186,12 +2124,7 @@ fn issue692_overlay_small_leaf_inlining_governed_by_cost_model() {
             "synth",
             true,
             1,
-            vec![LocalSlot {
-                id: 0,
-                name: "n".into(),
-                ty: i32t.clone(),
-                mutable: true,
-            }],
+            vec![LocalSlot::new(0, "n".into(), i32t.clone(), true)],
             i32t.clone(),
             vec![
                 BasicBlock {

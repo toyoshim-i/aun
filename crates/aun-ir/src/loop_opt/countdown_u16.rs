@@ -373,12 +373,8 @@ pub fn convert_u16_countup_to_countdown(func: &mut IrFunction) -> bool {
                 iv_slot
             } else {
                 let id = func.locals.len() as SlotId;
-                func.locals.push(LocalSlot {
-                    id,
-                    name: format!("__cd_{id}"),
-                    ty: u16t.clone(),
-                    mutable: true,
-                });
+                func.locals
+                    .push(LocalSlot::new(id, format!("__cd_{id}"), u16t.clone(), true));
                 id
             };
             let pre_insts = &mut func.blocks[pg_idx].insts;
@@ -735,12 +731,8 @@ pub fn convert_u16_countup_to_countdown(func: &mut IrFunction) -> bool {
             // from narrowing `trip = end -% start` to `u8` (#125).
             let cd_slot = if matches!(pg_kind, PgKind::GuardRange { .. }) {
                 let s = func.locals.iter().map(|l| l.id + 1).max().unwrap_or(0);
-                func.locals.push(LocalSlot {
-                    id: s,
-                    name: format!("__cd_{s}"),
-                    ty: u16t.clone(),
-                    mutable: true,
-                });
+                func.locals
+                    .push(LocalSlot::new(s, format!("__cd_{s}"), u16t.clone(), true));
                 s
             } else {
                 iv_slot
@@ -1252,18 +1244,18 @@ pub fn narrow_live_u8_ranged_u16_ivs(func: &mut IrFunction) -> bool {
         let next_slot = func.locals.iter().map(|l| l.id + 1).max().unwrap_or(0);
         let rem_slot = next_slot;
         let iv8_slot = next_slot + 1;
-        func.locals.push(LocalSlot {
-            id: rem_slot,
-            name: format!("__rem8_{rem_slot}"),
-            ty: u8t.clone(),
-            mutable: true,
-        });
-        func.locals.push(LocalSlot {
-            id: iv8_slot,
-            name: format!("__iv8_{iv8_slot}"),
-            ty: u8t.clone(),
-            mutable: true,
-        });
+        func.locals.push(LocalSlot::new(
+            rem_slot,
+            format!("__rem8_{rem_slot}"),
+            u8t.clone(),
+            true,
+        ));
+        func.locals.push(LocalSlot::new(
+            iv8_slot,
+            format!("__iv8_{iv8_slot}"),
+            u8t.clone(),
+            true,
+        ));
         let mut next_val = func.next_val;
         let mut alloc_val = || {
             let v = next_val;

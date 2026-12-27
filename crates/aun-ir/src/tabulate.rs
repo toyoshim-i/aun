@@ -519,12 +519,7 @@ mod tests {
             branch_hints: Default::default(),
             unroll_hints: Default::default(),
             param_count: 1,
-            locals: vec![LocalSlot {
-                id: 0,
-                name: "x".into(),
-                ty: u8t.clone(),
-                mutable: false,
-            }],
+            locals: vec![LocalSlot::new(0, "x".into(), u8t.clone(), false)],
             ret_ty: u8t.clone(),
             is_test: false,
             expected_panic: None,

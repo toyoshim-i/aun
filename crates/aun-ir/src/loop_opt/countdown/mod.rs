@@ -13,14 +13,6 @@ pub fn rotate_counted_loops(func: &mut IrFunction) -> bool {
 /// duplicating 16/32-bit header comparisons unless the pre-header guard is statically
 /// known to enter the loop (`entry_ok`, #402).
 pub fn rotate_counted_loops_with_options(func: &mut IrFunction, size_mode: bool) -> bool {
-    rotate_counted_loops_with_ranges(func, size_mode, &HashMap::new())
-}
-
-pub(super) fn rotate_counted_loops_with_ranges(
-    func: &mut IrFunction,
-    size_mode: bool,
-    local_ranges: &HashMap<(u32, SlotId), (i64, i64)>,
-) -> bool {
     if func.blocks.is_empty() {
         return false;
     }
@@ -557,12 +549,7 @@ pub(super) fn rotate_counted_loops_with_ranges(
                     && body.len() > 2
                 {
                     entry_ok = super::nonzero_guard::is_zero_init_lt_proven_entered(
-                        func,
-                        &cfg,
-                        header,
-                        hdr_insts,
-                        *rhs,
-                        local_ranges,
+                        func, &cfg, header, hdr_insts, *rhs,
                     );
                 }
             }

@@ -223,12 +223,12 @@ pub(super) fn sroa_local_arrays(func: &mut IrFunction) -> bool {
         let mut elem_slots = Vec::with_capacity(arr_len as usize);
         for k in 0..arr_len {
             let new_id = func.locals.len() as SlotId;
-            func.locals.push(LocalSlot {
-                id: new_id,
-                name: format!("{base_name}__sroa_{k}"),
-                ty: elem_ty.clone(),
-                mutable: true,
-            });
+            func.locals.push(LocalSlot::new(
+                new_id,
+                format!("{base_name}__sroa_{k}"),
+                elem_ty.clone(),
+                true,
+            ));
             elem_slots.push(new_id);
         }
         promoted_slots.insert(orig_slot, elem_slots);
@@ -498,12 +498,12 @@ pub(super) fn sroa_local_slices(func: &mut IrFunction) -> bool {
 
         let ptr_slot = if need_ptr {
             let id = func.locals.len() as SlotId;
-            func.locals.push(LocalSlot {
+            func.locals.push(LocalSlot::new(
                 id,
-                name: format!("{base_name}__ptr"),
-                ty: ptr_ty.clone(),
-                mutable: true,
-            });
+                format!("{base_name}__ptr"),
+                ptr_ty.clone(),
+                true,
+            ));
             Some(id)
         } else {
             None
@@ -511,12 +511,12 @@ pub(super) fn sroa_local_slices(func: &mut IrFunction) -> bool {
 
         let len_slot = if need_len && uniform_const_len.is_none() {
             let id = func.locals.len() as SlotId;
-            func.locals.push(LocalSlot {
+            func.locals.push(LocalSlot::new(
                 id,
-                name: format!("{base_name}__len"),
-                ty: IrType::Int(crate::IntType::U16),
-                mutable: true,
-            });
+                format!("{base_name}__len"),
+                IrType::Int(crate::IntType::U16),
+                true,
+            ));
             Some(id)
         } else {
             None

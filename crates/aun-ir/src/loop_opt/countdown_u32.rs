@@ -1162,24 +1162,9 @@ mod tests {
             param_count: 1,
             ret_ty: u32t.clone(),
             locals: vec![
-                LocalSlot {
-                    id: 0,
-                    name: "len".into(),
-                    ty: u32t.clone(),
-                    mutable: false,
-                },
-                LocalSlot {
-                    id: 1,
-                    name: "i".into(),
-                    ty: u32t.clone(),
-                    mutable: true,
-                },
-                LocalSlot {
-                    id: 2,
-                    name: "acc".into(),
-                    ty: u32t.clone(),
-                    mutable: true,
-                },
+                LocalSlot::new(0, "len".into(), u32t.clone(), false),
+                LocalSlot::new(1, "i".into(), u32t.clone(), true),
+                LocalSlot::new(2, "acc".into(), u32t.clone(), true),
             ],
             blocks: vec![
                 BasicBlock {
@@ -1361,18 +1346,8 @@ mod tests {
                 param_count: 1,
                 ret_ty: u32t.clone(),
                 locals: vec![
-                    LocalSlot {
-                        id: 0,
-                        name: "pos".into(),
-                        ty: u32t.clone(),
-                        mutable: true,
-                    },
-                    LocalSlot {
-                        id: 1,
-                        name: "k".into(),
-                        ty: u32t.clone(),
-                        mutable: true,
-                    },
+                    LocalSlot::new(0, "pos".into(), u32t.clone(), true),
+                    LocalSlot::new(1, "k".into(), u32t.clone(), true),
                 ],
                 blocks: vec![
                     BasicBlock {

@@ -1431,18 +1431,8 @@ mod tests {
             "check_zero",
             1,
             vec![
-                LocalSlot {
-                    id: 0,
-                    name: "cond".to_string(),
-                    ty: IrType::Bool,
-                    mutable: false,
-                },
-                LocalSlot {
-                    id: 1,
-                    name: "zero".to_string(),
-                    ty: bcd_ty,
-                    mutable: false,
-                },
+                LocalSlot::new(0, "cond".to_string(), IrType::Bool, false),
+                LocalSlot::new(1, "zero".to_string(), bcd_ty, false),
             ],
             vec![
                 BasicBlock {
@@ -1530,18 +1520,8 @@ mod tests {
             "loop_add",
             0,
             vec![
-                LocalSlot {
-                    id: 0,
-                    name: "min_loss".to_string(),
-                    ty: bcd_ty.clone(),
-                    mutable: true,
-                },
-                LocalSlot {
-                    id: 1,
-                    name: "__bcd_snap".to_string(),
-                    ty: bcd_ty,
-                    mutable: true,
-                },
+                LocalSlot::new(0, "min_loss".to_string(), bcd_ty.clone(), true),
+                LocalSlot::new(1, "__bcd_snap".to_string(), bcd_ty, true),
             ],
             vec![
                 // Preheader: LICM hoisted AddrLocal + Cast of min_loss, snap, and ROM const.
@@ -1640,18 +1620,8 @@ mod tests {
             "cmp_ref_clean",
             1,
             vec![
-                LocalSlot {
-                    id: 0,
-                    name: "score".to_string(),
-                    ty: ptr_ty.clone(),
-                    mutable: false,
-                },
-                LocalSlot {
-                    id: 1,
-                    name: "__bcd_snap".to_string(),
-                    ty: bcd_ty.clone(),
-                    mutable: true,
-                },
+                LocalSlot::new(0, "score".to_string(), ptr_ty.clone(), false),
+                LocalSlot::new(1, "__bcd_snap".to_string(), bcd_ty.clone(), true),
             ],
             vec![BasicBlock {
                 id: 0,
@@ -1687,18 +1657,8 @@ mod tests {
             "cmp_ref_clobbered",
             1,
             vec![
-                LocalSlot {
-                    id: 0,
-                    name: "score".to_string(),
-                    ty: ptr_ty.clone(),
-                    mutable: false,
-                },
-                LocalSlot {
-                    id: 1,
-                    name: "__bcd_snap".to_string(),
-                    ty: bcd_ty,
-                    mutable: true,
-                },
+                LocalSlot::new(0, "score".to_string(), ptr_ty.clone(), false),
+                LocalSlot::new(1, "__bcd_snap".to_string(), bcd_ty, true),
             ],
             vec![BasicBlock {
                 id: 0,

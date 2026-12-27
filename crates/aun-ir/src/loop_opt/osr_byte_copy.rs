@@ -1325,12 +1325,8 @@ pub fn osr_byte_copy_loops(func: &mut IrFunction, globals: &[IrGlobal], is_relea
         let mut alloc_slot = |prefix: &str, ty: IrType| -> SlotId {
             let id = next_slot;
             next_slot += 1;
-            func.locals.push(LocalSlot {
-                id,
-                name: format!("{prefix}_{id}"),
-                ty,
-                mutable: true,
-            });
+            func.locals
+                .push(LocalSlot::new(id, format!("{prefix}_{id}"), ty, true));
             id
         };
 

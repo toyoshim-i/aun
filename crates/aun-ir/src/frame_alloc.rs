@@ -594,18 +594,8 @@ mod tests {
             "pinned",
             1,
             vec![
-                LocalSlot {
-                    id: 0,
-                    name: "p".to_string(),
-                    ty: u32t.clone(),
-                    mutable: false,
-                },
-                LocalSlot {
-                    id: 1,
-                    name: "esc".to_string(),
-                    ty: u32t.clone(),
-                    mutable: true,
-                },
+                LocalSlot::new(0, "p".to_string(), u32t.clone(), false),
+                LocalSlot::new(1, "esc".to_string(), u32t.clone(), true),
             ],
             vec![BasicBlock {
                 id: 0,

@@ -1483,12 +1483,7 @@ mod tests {
             inline_hint: crate::InlineHint::default(),
             is_hot: true,
             param_count: 1,
-            locals: vec![LocalSlot {
-                id: 0,
-                name: "n".into(),
-                ty: u32t.clone(),
-                mutable: false,
-            }],
+            locals: vec![LocalSlot::new(0, "n".into(), u32t.clone(), false)],
             ret_ty: u32t.clone(),
             is_test: false,
             expected_panic: None,

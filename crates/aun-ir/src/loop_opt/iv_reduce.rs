@@ -1552,12 +1552,12 @@ pub(super) fn reduce_loop_index_addrs_impl(
         for g in &groups {
             let ptr_slot = next_slot;
             next_slot += 1;
-            func.locals.push(LocalSlot {
-                id: ptr_slot,
-                name: format!("__osr_ptr_{ptr_slot}"),
-                ty: u16t.clone(),
-                mutable: true,
-            });
+            func.locals.push(LocalSlot::new(
+                ptr_slot,
+                format!("__osr_ptr_{ptr_slot}"),
+                u16t.clone(),
+                true,
+            ));
 
             // If every site in this group shares a common signed displacement (e.g.
             // `G_HUD.score_digits[(j - 1) + 4]` where every access has `field_disp == +3`,

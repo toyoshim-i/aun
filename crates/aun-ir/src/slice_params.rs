@@ -275,19 +275,7 @@ pub fn split_slice_params(program: &mut IrProgram, cfg: &OptConfig) {
     // Then callee signatures and bodies.
     for (fi, f) in program.functions.iter_mut().enumerate() {
         if ptr_types.keys().any(|&(c, _)| c == fi) {
-            let new_slot = split_callee(f, fi, &ptr_types, &short);
-            let fn_id = f.id;
-            let remapped: Vec<((u32, SlotId), (i64, i64))> = program
-                .local_ranges
-                .iter()
-                .filter_map(|(&(fid, s), &r)| {
-                    (fid == fn_id)
-                        .then(|| new_slot.get(s as usize).map(|&ns| ((fid, ns), r)))
-                        .flatten()
-                })
-                .collect();
-            program.local_ranges.retain(|&(fid, _), _| fid != fn_id);
-            program.local_ranges.extend(remapped);
+            split_callee(f, fi, &ptr_types, &short);
             touched.insert(fi);
         }
     }
@@ -329,18 +317,18 @@ fn split_callee(
             IntType::U16
         });
         split.insert(s as SlotId, (ptr_ty.clone(), len_ty.clone()));
-        locals.push(LocalSlot {
+        locals.push(LocalSlot::new(
             id,
-            name: format!("{}.ptr", local.name),
-            ty: ptr_ty.clone(),
-            mutable: false,
-        });
-        locals.push(LocalSlot {
-            id: id + 1,
-            name: format!("{}.len", local.name),
-            ty: len_ty,
-            mutable: false,
-        });
+            format!("{}.ptr", local.name),
+            ptr_ty.clone(),
+            false,
+        ));
+        locals.push(LocalSlot::new(
+            id + 1,
+            format!("{}.len", local.name),
+            len_ty,
+            false,
+        ));
         f.param_count += 1;
     }
     f.locals = locals;

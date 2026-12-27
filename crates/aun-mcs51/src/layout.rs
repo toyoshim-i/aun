@@ -634,16 +634,13 @@ fn color_data_locals(
     for (si, sl) in func.locals.iter().enumerate() {
         let sz = program.type_size(&sl.ty).max(1);
         let esc = escaped.get(si).copied().unwrap_or(false);
-        let explicit_xdata = program
-            .local_spaces
-            .get(&(func.id, sl.id))
-            .is_some_and(|sp_name| {
-                program.target.as_ref().is_some_and(|t| {
-                    t.spaces
-                        .iter()
-                        .any(|sd| sd.name == *sp_name && sd.kind == IrAddrSpace::XData)
-                })
-            });
+        let explicit_xdata = sl.space.as_deref().is_some_and(|sp_name| {
+            program.target.as_ref().is_some_and(|t| {
+                t.spaces
+                    .iter()
+                    .any(|sd| sd.name == sp_name && sd.kind == IrAddrSpace::XData)
+            })
+        });
         let demoted = demote_non_scalars
             && (matches!(sl.ty, IrType::Array { .. } | IrType::Struct(_))
                 || (sz >= 4 && si >= func.param_count));

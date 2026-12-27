@@ -505,12 +505,12 @@ pub fn reduce_loop_bitmask_shifts(func: &mut IrFunction) -> bool {
         for base_c in bases {
             let sites = &cands_by_base[&base_c];
             let mask_slot = func.locals.len() as SlotId;
-            func.locals.push(LocalSlot {
-                id: mask_slot,
-                name: format!("_osr_mask_{mask_slot}"),
-                ty: u8t.clone(),
-                mutable: true,
-            });
+            func.locals.push(LocalSlot::new(
+                mask_slot,
+                format!("_osr_mask_{mask_slot}"),
+                u8t.clone(),
+                true,
+            ));
             let init_v = func.next_val;
             func.next_val += 1;
             func.blocks[pre_idx].insts.extend([
@@ -1475,24 +1475,9 @@ mod tests {
             unroll_hints: Default::default(),
             param_count: 1,
             locals: vec![
-                LocalSlot {
-                    id: 0,
-                    name: "base".to_string(),
-                    ty: u8t.clone(),
-                    mutable: false,
-                },
-                LocalSlot {
-                    id: 1,
-                    name: "i".to_string(),
-                    ty: u8t.clone(),
-                    mutable: true,
-                },
-                LocalSlot {
-                    id: 2,
-                    name: "sum".to_string(),
-                    ty: i16t.clone(),
-                    mutable: true,
-                },
+                LocalSlot::new(0, "base".to_string(), u8t.clone(), false),
+                LocalSlot::new(1, "i".to_string(), u8t.clone(), true),
+                LocalSlot::new(2, "sum".to_string(), i16t.clone(), true),
             ],
             ret_ty: i16t.clone(),
             is_test: false,

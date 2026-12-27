@@ -810,32 +810,34 @@ impl Checker {
             .iter()
             .zip(sig_params)
             .enumerate()
-            .map(|(i, (p, ty))| LocalSlot {
-                id: i as SlotId,
-                name: p.name.clone(),
-                ty: if ty.is_aggregate() {
-                    IrType::Ref {
-                        mutable: false,
-                        inner: Box::new(ty),
-                    }
-                } else {
-                    ty
-                },
-                mutable: false,
+            .map(|(i, (p, ty))| {
+                LocalSlot::new(
+                    i as SlotId,
+                    p.name.clone(),
+                    if ty.is_aggregate() {
+                        IrType::Ref {
+                            mutable: false,
+                            inner: Box::new(ty),
+                        }
+                    } else {
+                        ty
+                    },
+                    false,
+                )
             })
             .collect();
 
         let mir_ret_ty = if ret_ty.is_aggregate() {
             let sret_slot = locals.len() as SlotId;
-            locals.push(LocalSlot {
-                id: sret_slot,
-                name: "__sret".to_string(),
-                ty: IrType::Ref {
+            locals.push(LocalSlot::new(
+                sret_slot,
+                "__sret".to_string(),
+                IrType::Ref {
                     mutable: true,
                     inner: Box::new(ret_ty.clone()),
                 },
-                mutable: false,
-            });
+                false,
+            ));
             self.fn_sret.insert(id, (sret_slot, ret_ty));
             IrType::Unit
         } else {

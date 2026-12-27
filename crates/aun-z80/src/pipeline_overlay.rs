@@ -459,16 +459,16 @@ fn compute_blob_disk_key(
             env.layout.fn_outer_ix_spill_addrs.get(&f.id)
         ));
         h.update_str(&format!("{:?}", env.layout.fn_val_offsets.get(&f.id)));
-        for slot_id in 0..f.locals.len() {
+        for (slot_id, loc) in f.locals.iter().enumerate() {
             let key = (f.id, slot_id as u32);
             if let Some(&addr) = env.layout.slot_addrs.get(&key) {
                 h.update_u32(slot_id as u32);
                 h.update_u16(addr);
             }
-            if let Some(sp) = env.program.local_spaces.get(&key) {
+            if let Some(sp) = loc.space.as_deref() {
                 h.update_str(sp);
             }
-            if let Some(&(lo, hi)) = env.program.local_ranges.get(&key) {
+            if let Some((lo, hi)) = loc.range {
                 h.update_u64(lo as u64);
                 h.update_u64(hi as u64);
             }

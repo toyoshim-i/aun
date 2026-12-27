@@ -782,12 +782,10 @@ impl<'a> FnLowerer<'a> {
                 };
                 if let Some(agg_ty) = direct_agg_ty {
                     let slot = self.alloc_local_slot(name.clone(), agg_ty.clone(), *mutable);
-                    if let Some(sp) = space {
-                        let fid = self.func().id;
-                        self.checker
-                            .program
-                            .local_spaces
-                            .insert((fid, slot), sp.clone());
+                    if let Some(sp) = space
+                        && let Some(loc) = self.func_mut().local_slot_mut(slot)
+                    {
+                        loc.space = Some(sp.clone());
                     }
                     let dst_addr = self.fresh_val();
                     self.emit(IrInst::AddrLocal {
@@ -841,27 +839,21 @@ impl<'a> FnLowerer<'a> {
                     self.active_ref_borrows
                         .push((name.clone(), slot, init_borrows));
                 }
-                if let Some(sp) = space {
-                    let fid = self.func().id;
-                    self.checker
-                        .program
-                        .local_spaces
-                        .insert((fid, slot), sp.clone());
+                if let Some(sp) = space
+                    && let Some(loc) = self.func_mut().local_slot_mut(slot)
+                {
+                    loc.space = Some(sp.clone());
                 }
                 if let Some(r) = declared_range {
                     self.local_ranges.insert(slot, r);
-                    let fid = self.func().id;
-                    self.checker
-                        .program
-                        .local_ranges
-                        .insert((fid, slot), (r.min, r.max));
+                    if let Some(loc) = self.func_mut().local_slot_mut(slot) {
+                        loc.range = Some((r.min, r.max));
+                    }
                 } else if !*mutable && let Some(&r) = self.val_ranges.get(&val) {
                     self.local_ranges.insert(slot, r);
-                    let fid = self.func().id;
-                    self.checker
-                        .program
-                        .local_ranges
-                        .insert((fid, slot), (r.min, r.max));
+                    if let Some(loc) = self.func_mut().local_slot_mut(slot) {
+                        loc.range = Some((r.min, r.max));
+                    }
                 }
                 if let Some(er) = declared_elem_range {
                     self.local_elem_ranges.insert(slot, er);

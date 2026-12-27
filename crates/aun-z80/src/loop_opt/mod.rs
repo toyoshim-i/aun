@@ -54,16 +54,12 @@ pub fn optimize_z80_program(program: &mut IrProgram, is_release: bool) {
     optimize_z80_specific_mir(program, is_release);
 }
 
-/// Resolves a verified `(min, max)` range for `slot` from `local_ranges`, tracing through
+/// Resolves a verified `(min, max)` range for `slot` from `LocalSlot::range`, tracing through
 /// single-def `Cast(LoadLocal(src))` / `LoadLocal(src)` copies (e.g. `let n: u16 = w as u16;`).
-fn resolve_slot_range(
-    f: &IrFunction,
-    local_ranges: &std::collections::HashMap<(u32, SlotId), (i64, i64)>,
-    mut slot: SlotId,
-) -> Option<(i64, i64)> {
+fn resolve_slot_range(f: &IrFunction, mut slot: SlotId) -> Option<(i64, i64)> {
     let mut best: Option<(i64, i64)> = None;
     for _ in 0..4 {
-        if let Some(&(lo, hi)) = local_ranges.get(&(f.id, slot)) {
+        if let Some((lo, hi)) = f.local_range(slot) {
             best = Some(match best {
                 Some((blo, bhi)) => (blo.max(lo), bhi.min(hi)),
                 None => (lo, hi),
@@ -104,7 +100,7 @@ fn resolve_slot_range(
             break;
         }
     }
-    if let Some(&(lo, hi)) = local_ranges.get(&(f.id, slot)) {
+    if let Some((lo, hi)) = f.local_range(slot) {
         best = Some(match best {
             Some((blo, bhi)) => (blo.max(lo), bhi.min(hi)),
             None => (lo, hi),
@@ -213,7 +209,6 @@ pub(super) fn prune_dead_pure_insts_in_block(f: &mut IrFunction, block_id: Block
 
 /// Select LDIR / unrolled LDI after scheduling, leaving any needed zero-trip guard intact.
 pub(crate) fn lower_volatile_copies(program: &mut IrProgram) {
-    let local_ranges = program.local_ranges.clone();
     let fn_goals: Vec<aun_ir::OptGoal> = program
         .functions
         .iter()
@@ -475,7 +470,7 @@ pub(crate) fn lower_volatile_copies(program: &mut IrProgram) {
             let mut count_range = copy
                 .const_count
                 .map(|k| (i64::from(k), i64::from(k)))
-                .or_else(|| resolve_slot_range(f, &local_ranges, copy.count));
+                .or_else(|| resolve_slot_range(f, copy.count));
             if count_range.is_none_or(|(lo, _)| lo == 0)
                 && is_slot_proven_nonzero_by_dom(f, copy.guard, copy.count)
             {
@@ -491,13 +486,8 @@ pub(crate) fn lower_volatile_copies(program: &mut IrProgram) {
                 );
                 count_range = Some((1, hi));
             }
-            let collapsed = nested_ldir::optimize_nested_ldir_row_loop(
-                f,
-                &copy,
-                is_speed,
-                count_range,
-                &local_ranges,
-            );
+            let collapsed =
+                nested_ldir::optimize_nested_ldir_row_loop(f, &copy, is_speed, count_range);
             if !collapsed
                 && count_range.is_some_and(|(lo, _)| lo >= 1)
                 && let Some(guard_bb) = f.blocks.iter_mut().find(|b| b.id == copy.guard)
@@ -507,6 +497,6 @@ pub(crate) fn lower_volatile_copies(program: &mut IrProgram) {
                 prune_dead_pure_insts_in_block(f, copy.guard);
             }
         }
-        strided_ldi::lower_strided_ldi_loops(f, is_speed, &local_ranges);
+        strided_ldi::lower_strided_ldi_loops(f, is_speed);
     }
 }

@@ -1055,24 +1055,9 @@ mod tests {
             unroll_hints: Default::default(),
             param_count: 3,
             locals: vec![
-                LocalSlot {
-                    id: 0,
-                    name: "flag_a".into(),
-                    ty: boolt.clone(),
-                    mutable: false,
-                },
-                LocalSlot {
-                    id: 1,
-                    name: "flag_b".into(),
-                    ty: boolt.clone(),
-                    mutable: false,
-                },
-                LocalSlot {
-                    id: 2,
-                    name: "out".into(),
-                    ty: u32t.clone(),
-                    mutable: false,
-                },
+                LocalSlot::new(0, "flag_a".into(), boolt.clone(), false),
+                LocalSlot::new(1, "flag_b".into(), boolt.clone(), false),
+                LocalSlot::new(2, "out".into(), u32t.clone(), false),
             ],
             ret_ty: u32t.clone(),
             is_test: false,
@@ -1295,18 +1280,8 @@ mod tests {
             unroll_hints: Default::default(),
             param_count: 2,
             locals: vec![
-                LocalSlot {
-                    id: 0,
-                    name: "flag_a".into(),
-                    ty: boolt.clone(),
-                    mutable: false,
-                },
-                LocalSlot {
-                    id: 1,
-                    name: "flag_b".into(),
-                    ty: boolt.clone(),
-                    mutable: false,
-                },
+                LocalSlot::new(0, "flag_a".into(), boolt.clone(), false),
+                LocalSlot::new(1, "flag_b".into(), boolt.clone(), false),
             ],
             ret_ty: u32t.clone(),
             is_test: false,

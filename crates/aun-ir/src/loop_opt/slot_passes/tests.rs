@@ -39,12 +39,7 @@ fn make_fn(
 fn colocate_div_rem_invalidates_slot_across_store_local() {
     let u8t = IrType::Int(IntType::U8);
     let mut func = make_fn(
-        vec![LocalSlot {
-            id: 0,
-            name: "x".into(),
-            ty: u8t.clone(),
-            mutable: true,
-        }],
+        vec![LocalSlot::new(0, "x".into(), u8t.clone(), true)],
         u8t.clone(),
         vec![BasicBlock {
             id: 0,
@@ -135,12 +130,7 @@ fn colocate_div_rem_invalidates_slot_across_store_local() {
 fn rematerialize_cross_block_local_loads_respects_loop_backedge_store() {
     let u8t = IrType::Int(IntType::U8);
     let mut func = make_fn(
-        vec![LocalSlot {
-            id: 0,
-            name: "x".into(),
-            ty: u8t.clone(),
-            mutable: true,
-        }],
+        vec![LocalSlot::new(0, "x".into(), u8t.clone(), true)],
         u8t.clone(),
         vec![
             BasicBlock {
@@ -213,12 +203,7 @@ fn rematerialize_cross_block_local_loads_respects_loop_backedge_store() {
 fn issue577_coalesces_adjacent_const_offset_index_addrs_into_field_addrs() {
     let u8t = IrType::Int(IntType::U8);
     let mut func = make_fn(
-        vec![LocalSlot {
-            id: 0,
-            name: "base".into(),
-            ty: u8t.clone(),
-            mutable: false,
-        }],
+        vec![LocalSlot::new(0, "base".into(), u8t.clone(), false)],
         u8t.clone(),
         vec![BasicBlock {
             id: 0,
@@ -351,18 +336,8 @@ fn issue637_promote_reuses_dominated_sole_store_slot_and_rejects_loop_carried() 
     //    directly without allocating `__ssa_r` or leaving a StoreLocal copy in bb1.
     let mut f_pos = make_fn(
         vec![
-            LocalSlot {
-                id: 0,
-                name: "p".into(),
-                ty: i16t.clone(),
-                mutable: false,
-            },
-            LocalSlot {
-                id: 1,
-                name: "saved".into(),
-                ty: i16t.clone(),
-                mutable: false,
-            },
+            LocalSlot::new(0, "p".into(), i16t.clone(), false),
+            LocalSlot::new(1, "saved".into(), i16t.clone(), false),
         ],
         i16t.clone(),
         vec![

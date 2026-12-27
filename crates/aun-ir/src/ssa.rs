@@ -84,12 +84,8 @@ fn alloc_or_reuse_slot(
         pos as u32
     } else {
         let slot_id = func.locals.len() as u32;
-        func.locals.push(LocalSlot {
-            id: slot_id,
-            name: fallback_name,
-            ty: ty.clone(),
-            mutable: true,
-        });
+        func.locals
+            .push(LocalSlot::new(slot_id, fallback_name, ty.clone(), true));
         used_slots.push(true);
         slot_id
     }
@@ -1662,8 +1658,8 @@ pub(crate) fn recycle_phi_slots(program: &mut crate::IrProgram) {
         for src in f.param_count..f.locals.len() {
             if !used[src]
                 || !f.locals[src].name.starts_with("__phi_")
-                || program.local_ranges.contains_key(&(f.id, src as u32))
-                || program.local_spaces.contains_key(&(f.id, src as u32))
+                || f.locals[src].range.is_some()
+                || f.locals[src].space.is_some()
             {
                 continue;
             }
@@ -1672,9 +1668,8 @@ pub(crate) fn recycle_phi_slots(program: &mut crate::IrProgram) {
             else {
                 continue;
             };
-            let key = (f.id, dst as u32);
-            program.local_ranges.remove(&key);
-            program.local_spaces.remove(&key);
+            f.locals[dst].range = None;
+            f.locals[dst].space = None;
             f.locals.swap(src, dst);
             f.locals[dst].id = dst as u32;
             f.locals[src].id = src as u32;
@@ -1746,12 +1741,7 @@ mod tests {
     }
 
     fn u8_local(id: u32, name: &str) -> LocalSlot {
-        LocalSlot {
-            id,
-            name: name.into(),
-            ty: IrType::Int(IntType::U8),
-            mutable: true,
-        }
+        LocalSlot::new(id, name.into(), IrType::Int(IntType::U8), true)
     }
 
     #[test]
@@ -1769,10 +1759,15 @@ mod tests {
             }],
             1,
         ));
-        program.local_ranges.insert((0, 0), (0, 2));
-        program.local_spaces.insert((0, 0), "ZeroPage".into());
+        program.functions[0].locals[0].range = Some((0, 2));
+        program.functions[0].locals[0].space = Some("ZeroPage".into());
         recycle_phi_slots(&mut program);
-        assert!(program.local_ranges.is_empty() && program.local_spaces.is_empty());
+        assert!(
+            program.functions[0]
+                .locals
+                .iter()
+                .all(|l| l.range.is_none() && l.space.is_none())
+        );
         assert_eq!(program.functions[0].locals.len(), 1);
         assert!(matches!(
             program.functions[0].blocks[0].insts[0],

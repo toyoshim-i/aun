@@ -16,7 +16,7 @@ use super::{
 use crate::cluster::ClusterPlan;
 use crate::cost_model::TargetCostModel;
 use crate::opt::{self, OptConfig};
-use crate::{InlineHint, IrFunction, IrInst, IrProgram, SlotId, ValueId};
+use crate::{InlineHint, IrFunction, IrInst, IrProgram, ValueId};
 
 type PriorityKey = (
     bool,
@@ -32,7 +32,6 @@ type InlineCandidate = (PriorityKey, usize, usize, usize, usize, bool, usize);
 
 struct ClusterInlineResult {
     modified_fns: Vec<(usize, IrFunction)>,
-    new_local_ranges: Vec<((u32, SlotId), (i64, i64))>,
     inlined_callees: Vec<u32>,
     spent_dup_budget: usize,
 }
@@ -103,7 +102,6 @@ pub(super) fn run_cluster_local_inlining(
             if local_n < 2 {
                 return ClusterInlineResult {
                     modified_fns: Vec::new(),
-                    new_local_ranges: Vec::new(),
                     inlined_callees: Vec::new(),
                     spent_dup_budget: 0,
                 };
@@ -111,22 +109,10 @@ pub(super) fn run_cluster_local_inlining(
 
             let mut global_to_local: HashMap<usize, usize> = HashMap::with_capacity(local_n);
             let mut local_fns: Vec<IrFunction> = Vec::with_capacity(local_n);
-            let mut local_fn_ids: HashSet<u32> = HashSet::with_capacity(local_n);
             for (li, &g_idx) in cluster.functions.iter().enumerate() {
                 global_to_local.insert(g_idx, li);
-                let f = program.functions[g_idx].clone();
-                local_fn_ids.insert(f.id);
-                local_fns.push(f);
+                local_fns.push(program.functions[g_idx].clone());
             }
-
-            // Extract only `local_ranges` entries belonging to functions in this cluster.
-            let mut local_ranges: HashMap<(u32, SlotId), (i64, i64)> = program
-                .local_ranges
-                .iter()
-                .filter(|((fid, _), _)| local_fn_ids.contains(fid))
-                .map(|(&k, &v)| (k, v))
-                .collect();
-            let orig_range_count = local_ranges.len();
 
             let mut local_remaining_calls: Vec<usize> = cluster
                 .functions
@@ -350,7 +336,6 @@ pub(super) fn run_cluster_local_inlining(
                     callee,
                     bi,
                     ii,
-                    &mut local_ranges,
                     track_caller_site,
                 );
                 for bb in &callee.blocks {
@@ -420,18 +405,10 @@ pub(super) fn run_cluster_local_inlining(
                     modified_fns.push((cluster.functions[li], func));
                 }
             }
-            let new_local_ranges = if local_ranges.len() > orig_range_count {
-                let mut v: Vec<_> = local_ranges.into_iter().collect();
-                v.sort_unstable_by_key(|&(k, _)| k);
-                v
-            } else {
-                Vec::new()
-            };
             let mut inlined_vec: Vec<u32> = local_inlined_callees.into_iter().collect();
             inlined_vec.sort_unstable();
             ClusterInlineResult {
                 modified_fns,
-                new_local_ranges,
                 inlined_callees: inlined_vec,
                 spent_dup_budget: initial_local_budget.saturating_sub(local_budget),
             }
@@ -443,9 +420,6 @@ pub(super) fn run_cluster_local_inlining(
         total_spent = total_spent.saturating_add(res.spent_dup_budget);
         for cid_fn in res.inlined_callees {
             inlined_callees.insert(cid_fn);
-        }
-        for (k, v) in res.new_local_ranges {
-            program.local_ranges.entry(k).or_insert(v);
         }
         for (g_idx, func) in res.modified_fns {
             program.functions[g_idx] = func;
@@ -665,12 +639,7 @@ mod tests {
         // `(fn_id, bb_id, inst_idx)` coordinates for the surviving `#[track_caller]` call.
         let mut h0 = make_helper_and_caller(0, Some((0, 0))).0;
         h0.param_count = 1;
-        h0.locals = vec![crate::LocalSlot {
-            id: 0,
-            name: "p".into(),
-            ty: u8_ty.clone(),
-            mutable: false,
-        }];
+        h0.locals = vec![crate::LocalSlot::new(0, "p".into(), u8_ty.clone(), false)];
         h0.blocks = vec![
             BasicBlock {
                 id: 0,
@@ -732,12 +701,7 @@ mod tests {
         let mut c0 = make_helper_and_caller(0, Some((0, 0))).1;
         c0.id = 1;
         c0.param_count = 1;
-        c0.locals = vec![crate::LocalSlot {
-            id: 0,
-            name: "x".into(),
-            ty: u8_ty.clone(),
-            mutable: false,
-        }];
+        c0.locals = vec![crate::LocalSlot::new(0, "x".into(), u8_ty.clone(), false)];
         c0.blocks[0].insts = vec![
             IrInst::LoadLocal {
                 dst: 0,
