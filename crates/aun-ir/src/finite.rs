@@ -1174,12 +1174,16 @@ fn edge(mut env: Env, cond: ValueId, taken: bool, defs: &HashMap<ValueId, IrInst
     Some(env)
 }
 
-fn param_has_addr_taken(f: &IrFunction, slot: u32) -> bool {
-    f.blocks.iter().any(|b| {
-        b.insts
-            .iter()
-            .any(|i| matches!(i, IrInst::AddrLocal { slot: s, .. } if *s == slot))
-    })
+fn addr_taken_locals(f: &IrFunction) -> HashSet<u32> {
+    let mut taken = HashSet::new();
+    for b in &f.blocks {
+        for i in &b.insts {
+            if let IrInst::AddrLocal { slot, .. } = i {
+                taken.insert(*slot);
+            }
+        }
+    }
+    taken
 }
 
 fn analyze_function(
@@ -1194,6 +1198,7 @@ fn analyze_function(
         return Some((HashMap::new(), HashMap::new()));
     }
     let addrs = addresses_with_params(p, f, ptr_params);
+    let addr_taken = addr_taken_locals(f);
     let defs: HashMap<_, _> = f
         .blocks
         .iter()
@@ -1208,7 +1213,7 @@ fn analyze_function(
         .collect();
     let mut entry_env = Env::new();
     for (&slot, set) in entry_params {
-        if (slot as usize) < f.param_count && !param_has_addr_taken(f, slot) {
+        if (slot as usize) < f.param_count && !addr_taken.contains(&slot) {
             entry_env.insert(f.next_val + slot, set.clone());
         }
     }
@@ -1225,7 +1230,9 @@ fn analyze_function(
         let mut env = inputs[&id].clone();
         for i in &b.insts {
             if let IrInst::StoreLocal { slot, val, .. } = i {
-                if let Some(s) = env.get(val).cloned() {
+                if !addr_taken.contains(slot)
+                    && let Some(s) = env.get(val).cloned()
+                {
                     env.insert(f.next_val + slot, s);
                 } else {
                     env.remove(&(f.next_val + slot));
@@ -1413,6 +1420,7 @@ fn param_values(
                     return local_obs;
                 };
                 let addrs = addresses_with_params(p, caller, ptr_params.get(&caller.id));
+                let addr_taken = addr_taken_locals(caller);
                 let defs: HashMap<_, _> = caller
                     .blocks
                     .iter()
@@ -1438,7 +1446,9 @@ fn param_values(
                             }
                         }
                         if let IrInst::StoreLocal { slot, val, .. } = i {
-                            if let Some(s) = env.get(val).cloned() {
+                            if !addr_taken.contains(slot)
+                                && let Some(s) = env.get(val).cloned()
+                            {
                                 env.insert(caller.next_val + slot, s);
                             } else {
                                 env.remove(&(caller.next_val + slot));
@@ -1621,4 +1631,170 @@ fn fold_proven_branches_impl(
         }
     }
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn issue957_addr_taken_local_mutated_via_out_param_is_not_const_folded() {
+        let mut p = IrProgram::default();
+        // fn read_out(out: &mut u8) -> bool { *out = 2; true }
+        let mut callee = IrFunction {
+            id: 0,
+            name: "read_out".into(),
+            ret_ty: IrType::Bool,
+            param_count: 1,
+            next_val: 3,
+            ..Default::default()
+        };
+        callee.locals.push(LocalSlot {
+            id: 0,
+            name: "out".into(),
+            ty: IrType::Ref {
+                mutable: true,
+                inner: Box::new(IrType::Int(IntType::U8)),
+            },
+            mutable: false,
+            range: None,
+            space: None,
+        });
+        callee.blocks.push(BasicBlock {
+            id: 0,
+            insts: vec![
+                IrInst::LoadLocal {
+                    dst: 0,
+                    slot: 0,
+                    ty: IrType::Ref {
+                        mutable: true,
+                        inner: Box::new(IrType::Int(IntType::U8)),
+                    },
+                },
+                IrInst::ConstInt {
+                    dst: 1,
+                    ty: IrType::Int(IntType::U8),
+                    val: 2,
+                },
+                IrInst::StorePtr {
+                    addr: 0,
+                    val: 1,
+                    ty: IrType::Int(IntType::U8),
+                    volatile: false,
+                },
+                IrInst::ConstBool { dst: 2, val: true },
+            ],
+            term: Terminator::Return(Some(2)),
+        });
+
+        // fn step() -> u8 { let mut len = 0u8; read_out(&mut len); if len != 2 { 1 } else { 2 } }
+        let mut caller = IrFunction {
+            id: 1,
+            name: "step".into(),
+            ret_ty: IrType::Int(IntType::U8),
+            is_pub: true,
+            has_enum_match: true,
+            next_val: 8,
+            ..Default::default()
+        };
+        caller.locals.push(LocalSlot {
+            id: 0,
+            name: "len".into(),
+            ty: IrType::Int(IntType::U8),
+            mutable: true,
+            range: None,
+            space: None,
+        });
+        caller.blocks.push(BasicBlock {
+            id: 0,
+            insts: vec![
+                IrInst::ConstInt {
+                    dst: 0,
+                    ty: IrType::Int(IntType::U8),
+                    val: 0,
+                },
+                IrInst::StoreLocal {
+                    slot: 0,
+                    val: 0,
+                    ty: IrType::Int(IntType::U8),
+                },
+                IrInst::AddrLocal { dst: 1, slot: 0 },
+                IrInst::Call {
+                    dst: Some(2),
+                    func: 0,
+                    args: vec![1],
+                    site_id: None,
+                },
+            ],
+            term: Terminator::Goto(1),
+        });
+        caller.blocks.push(BasicBlock {
+            id: 1,
+            insts: vec![
+                IrInst::LoadLocal {
+                    dst: 3,
+                    slot: 0,
+                    ty: IrType::Int(IntType::U8),
+                },
+                IrInst::ConstInt {
+                    dst: 4,
+                    ty: IrType::Int(IntType::U8),
+                    val: 2,
+                },
+                IrInst::BinOp {
+                    dst: 5,
+                    op: IrBinOp::Ne,
+                    mode: ArithMode::Wrapping,
+                    ty: IrType::Int(IntType::U8),
+                    lhs: 3,
+                    rhs: 4,
+                    site_id: 0,
+                },
+            ],
+            term: Terminator::Branch {
+                cond: 5,
+                then_bb: 2,
+                else_bb: 3,
+            },
+        });
+        caller.blocks.push(BasicBlock {
+            id: 2,
+            insts: vec![IrInst::ConstInt {
+                dst: 6,
+                ty: IrType::Int(IntType::U8),
+                val: 1,
+            }],
+            term: Terminator::Return(Some(6)),
+        });
+        caller.blocks.push(BasicBlock {
+            id: 3,
+            insts: vec![IrInst::ConstInt {
+                dst: 7,
+                ty: IrType::Int(IntType::U8),
+                val: 2,
+            }],
+            term: Terminator::Return(Some(7)),
+        });
+
+        p.functions.push(callee);
+        p.functions.push(caller);
+
+        let changed = fold_proven_branches(&mut p, &crate::opt::OptConfig::default());
+        assert!(
+            !changed,
+            "branch on &mut out-param local must NOT be folded"
+        );
+        assert!(
+            matches!(
+                p.functions[1].blocks[1].term,
+                Terminator::Branch {
+                    then_bb: 2,
+                    else_bb: 3,
+                    ..
+                }
+            ),
+            "expected Branch preserved, got {:?}",
+            p.functions[1].blocks[1].term
+        );
+    }
 }

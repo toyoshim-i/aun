@@ -135,3 +135,100 @@ fn ch559_e2e_issue965_bss_zero_init_with_poisoned_ram() {
         );
     }
 }
+
+#[test]
+fn ch559_e2e_issue957_out_param_local_mutation_not_const_folded() {
+    let src = r#"
+        target ch559 : mcs51 {
+            space Data  : data  @ 0x08..0x7F;
+            space IData : idata @ 0x80..0xFF;
+            space XData : xdata @ 0x0000..0x17FF;
+            stack IStack @ 0x80..0xFF;
+        }
+
+        enum St : u8 { A = 0, B = 1, C = 2 }
+
+        #[space(XData)] volatile static mut IN_SEQ: [u8; 2] @ 0x0200;
+        #[space(XData)] static mut OUT_X: [u8; 4] @ 0x0100;
+        static mut IDX: u8 = 0u8;
+        static mut STATE: St = St::A;
+
+        #[inline(never)]
+        fn read_out(out: &mut u8) -> bool {
+            let i: u8 = IDX;
+            IDX = i +% 1u8;
+            let v: u8 = IN_SEQ[i];
+            if v == 0u8 {
+                return false;
+            }
+            *out = v;
+            true
+        }
+
+        pub fn marker_a(x: u8) { OUT_X[0] = x; }
+        pub fn marker_b(x: u8) { OUT_X[1] = x +% 1u8; }
+
+        fn step() {
+            let mut len: u8 = 0u8;
+            match STATE {
+                St::A => {
+                    if !read_out(&mut len) { return; }
+                    if len != 2u8 { STATE = St::C; return; }
+                    marker_a(0x42u8);
+                    STATE = St::B;
+                }
+                St::B => {
+                    if !read_out(&mut len) { return; }
+                    if len != 3u8 { STATE = St::C; return; }
+                    marker_b(0x55u8);
+                    STATE = St::A;
+                }
+                St::C => {
+                    OUT_X[2] = 0xEEu8;
+                    STATE = St::A;
+                }
+            }
+        }
+
+        pub fn main() {
+            step();
+            step();
+            OUT_X[3] = 0x99u8;
+        }
+    "#;
+
+    let prog = aun_front::compile_str(0, src).expect("front-end compile #957");
+    for release in [false, true] {
+        let opts = if release {
+            CompileOptions::release()
+        } else {
+            CompileOptions::debug()
+        };
+        let out = compile_mcs51(&prog, opts).expect("mcs51 compile #957");
+        let mut sim = Simulator::new();
+        sim.load_intel_hex(&out.intel_hex, true)
+            .expect("load intel hex into sim559");
+        sim.memory.iram.fill(0xA5);
+        sim.memory.xram[..0x1800].fill(0x5A);
+        sim.memory.xram[0x0200] = 2;
+        sim.memory.xram[0x0201] = 3;
+
+        let outcome = sim.run(RunConfig {
+            max_cycles: Some(200_000),
+            stop_on_halt: true,
+            ..Default::default()
+        });
+        assert!(
+            matches!(outcome.stop_reason, StopReason::HaltLoop { .. }),
+            "expected HaltLoop (release={release}), got {:?}\nasm:\n{}",
+            outcome.stop_reason,
+            out.asm_listing
+        );
+        assert_eq!(
+            &sim.memory.xram[0x0100..0x0104],
+            &[0x42, 0x56, 0x00, 0x99],
+            "issue #957 out-param mutation must preserve both marker_a and marker_b (release={release}):\n{}",
+            out.asm_listing
+        );
+    }
+}
