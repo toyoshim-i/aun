@@ -32,13 +32,15 @@ fn matches_scalar_type(v: ConstVal, ty: &IrType) -> bool {
 }
 
 /// Evaluates an IR instruction to a bounded finite set of constant values, consulting
-/// both full-field `globals` and per-bitmask `bit_globals` (for `#[bits]` struct fields).
+/// full-field `globals`, per-bitmask `bit_globals` (for `#[bits]` struct fields), and
+/// interprocedural `returns` summaries.
 #[allow(clippy::too_many_arguments)]
 fn eval(
     i: &IrInst,
     env: &Env,
     globals: &HashMap<(u32, u16), Set>,
     bit_globals: &BitGlobals,
+    returns: &HashMap<u32, Set>,
     addrs: &HashMap<ValueId, (u32, u16)>,
     defs: &HashMap<ValueId, IrInst>,
     machines: &[MachineDef],
@@ -173,6 +175,7 @@ fn eval(
             }
             None
         }
+        IrInst::Call { func, .. } => returns.get(func).cloned(),
         _ => None,
     }
 }
@@ -801,6 +804,182 @@ fn eval_u8_rmw_chain(
     }
 }
 
+fn is_state_ancestor(mdef: &MachineDef, anc: u8, desc: u8) -> bool {
+    let mut cur = Some(desc);
+    while let Some(s) = cur {
+        if s == anc {
+            return true;
+        }
+        cur = mdef.states.get(s as usize).and_then(|st| st.parent);
+    }
+    false
+}
+
+/// Returns `true` when `p.globals[gid]` is a mutable non-`#[zero_on_enter]` HSM state-scoped
+/// buffer whose RAM region may be overlaid with sibling state buffers or sibling `#[swap_boundary]`
+/// frames, meaning its bytes on state entry cannot be assumed to equal `global.init` / `0`.
+fn has_overlapping_sibling_state_buffer(p: &IrProgram, gid: usize) -> bool {
+    let g = &p.globals[gid];
+    if g.in_rom || g.zero_on_enter {
+        return false;
+    }
+    let Some((mid, sid)) = g.owner_state else {
+        return false;
+    };
+    let Some(mdef) = p.machines.get(mid as usize) else {
+        return true;
+    };
+    // If `sid` or any ancestor is a `#[swap_boundary]`, sibling boundaries can reuse
+    // the boundary window for code or local frames even without another state global.
+    let mut cur = Some(sid);
+    while let Some(s) = cur {
+        let Some(st) = mdef.states.get(s as usize) else {
+            return true;
+        };
+        if st.swap_boundary {
+            return true;
+        }
+        cur = st.parent;
+    }
+    p.globals.iter().enumerate().any(|(og_idx, og)| {
+        og_idx != gid
+            && !og.in_rom
+            && !og.is_extern
+            && og.fixed_addr.is_none()
+            && og.space == g.space
+            && matches!(og.owner_state, Some((omid, osid)) if omid == mid
+                && !is_state_ancestor(mdef, sid, osid)
+                && !is_state_ancestor(mdef, osid, sid))
+    })
+}
+
+/// Computes pure (global-independent) return-value finite sets for concrete scalar-returning
+/// functions. Because globals and parameters are left unconstrained (`empty`), the resulting
+/// sets are sound to consume while computing `global_values` (e.g., `S.mode = choose_mode(x)`).
+fn pure_return_values(
+    p: &IrProgram,
+    ssa_fns: &[IrFunction],
+    excluded_fns: &[u32],
+) -> HashMap<u32, Set> {
+    let eligible = eligible_return_fns(p, ssa_fns, excluded_fns);
+    if eligible.is_empty() {
+        return HashMap::new();
+    }
+    let empty_globals = HashMap::new();
+    let empty_bits = BitGlobals::new();
+    let empty_params = HashMap::new();
+    let mut current: HashMap<u32, Set> = HashMap::new();
+    let max_iters = eligible.len().clamp(1, 6);
+    for _ in 0..max_iters {
+        let mut next: HashMap<u32, Set> = HashMap::new();
+        for f in ssa_fns {
+            if !eligible.contains(&f.id) {
+                continue;
+            }
+            if let Some(set) = summarize_fn_return(
+                p,
+                f,
+                &empty_globals,
+                &empty_bits,
+                None,
+                &empty_params,
+                &current,
+            ) {
+                next.insert(f.id, set);
+            }
+        }
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    current
+}
+
+fn eligible_return_fns(
+    p: &IrProgram,
+    ssa_fns: &[IrFunction],
+    excluded_fns: &[u32],
+) -> HashSet<u32> {
+    let mocked_names: HashSet<&str> = p
+        .functions
+        .iter()
+        .filter_map(|f| f.mock_target.as_deref())
+        .collect();
+    let mut called_with_dst: HashSet<u32> = HashSet::new();
+    for f in ssa_fns {
+        for b in &f.blocks {
+            for i in &b.insts {
+                if let IrInst::Call {
+                    dst: Some(_), func, ..
+                } = i
+                {
+                    called_with_dst.insert(*func);
+                }
+            }
+        }
+    }
+    let mut eligible = HashSet::new();
+    for f in &p.functions {
+        if f.blocks.is_empty()
+            || !called_with_dst.contains(&f.id)
+            || (int_backing(&f.ret_ty).is_none() && f.ret_ty != IrType::Bool)
+            || f.mock_target.is_some()
+            || mocked_names.contains(f.name.as_str())
+            || excluded_fns.contains(&f.id)
+        {
+            continue;
+        }
+        eligible.insert(f.id);
+    }
+    eligible
+}
+
+fn summarize_fn_return(
+    p: &IrProgram,
+    f: &IrFunction,
+    globals: &HashMap<(u32, u16), Set>,
+    bit_globals: &BitGlobals,
+    ptr_params: Option<&HashMap<u32, (u32, u16)>>,
+    entry_params: &HashMap<u32, Set>,
+    returns: &HashMap<u32, Set>,
+) -> Option<Set> {
+    let (_, outputs) = analyze_function(
+        p,
+        f,
+        globals,
+        bit_globals,
+        ptr_params,
+        entry_params,
+        returns,
+    )?;
+    summarize_return_from_outputs(f, &outputs)
+}
+
+fn summarize_return_from_outputs(f: &IrFunction, outputs: &HashMap<BlockId, Env>) -> Option<Set> {
+    let mut ret_set = Set::new();
+    for b in &f.blocks {
+        let Some(out_env) = outputs.get(&b.id) else {
+            continue;
+        };
+        match b.term {
+            Terminator::Return(Some(rv)) => {
+                let vs = out_env.get(&rv)?;
+                if !vs.iter().all(|v| matches_scalar_type(*v, &f.ret_ty)) {
+                    return None;
+                }
+                ret_set.extend(vs.iter().copied());
+                if ret_set.len() > LIMIT {
+                    return None;
+                }
+            }
+            Terminator::Return(None) => return None,
+            _ => {}
+        }
+    }
+    (!ret_set.is_empty()).then_some(ret_set)
+}
+
 // Only infer invariants for private globals whose addresses are used exclusively
 // for direct, nonvolatile accesses (including array elements and private `&T`/`&mut T`
 // helpers). Invalidation is tracked per global: opaque writes (extern calls,
@@ -809,6 +988,7 @@ fn eval_u8_rmw_chain(
 fn global_values(
     p: &IrProgram,
     ssa_fns: &[IrFunction],
+    pure_returns: &HashMap<u32, Set>,
     excluded: &[u32],
     excluded_fns: &[u32],
 ) -> (HashMap<(u32, u16), Set>, BitGlobals, PtrParamMap) {
@@ -824,10 +1004,9 @@ fn global_values(
             || global.is_extern
             || global.export_name.is_some()
             || global.export_asm_layout.is_some()
-            || global.space.is_some()
-            || global.owner_state.is_some()
-            || global.zero_on_enter
             || global.owned_by_irq.is_some()
+            || has_overlapping_sibling_state_buffer(p, g)
+            || (has_isr && global.zero_on_enter && global.init.iter().any(|&b| b != 0))
         {
             continue;
         }
@@ -930,6 +1109,7 @@ fn global_values(
                             &env,
                             &HashMap::new(),
                             &empty_bits,
+                            pure_returns,
                             &addrs,
                             &defs,
                             &p.machines,
@@ -1083,6 +1263,7 @@ fn global_values(
                         &env,
                         &HashMap::new(),
                         &empty_bits,
+                        pure_returns,
                         &addrs,
                         &defs,
                         &p.machines,
@@ -1193,6 +1374,7 @@ fn analyze_function(
     bit_globals: &BitGlobals,
     ptr_params: Option<&HashMap<u32, (u32, u16)>>,
     entry_params: &HashMap<u32, Set>,
+    returns: &HashMap<u32, Set>,
 ) -> Option<(HashMap<BlockId, Env>, HashMap<BlockId, Env>)> {
     if f.blocks.is_empty() {
         return Some((HashMap::new(), HashMap::new()));
@@ -1244,6 +1426,7 @@ fn analyze_function(
                     &env,
                     globals,
                     bit_globals,
+                    returns,
                     &addrs,
                     &defs,
                     &p.machines,
@@ -1256,16 +1439,55 @@ fn analyze_function(
             }
         }
         outputs.insert(id, env.clone());
-        let edges = match b.term {
-            Terminator::Goto(to) => vec![(to, Some(env))],
+        let edges = match &b.term {
+            Terminator::Goto(to) => vec![(*to, Some(env))],
             Terminator::Branch {
                 cond,
                 then_bb,
                 else_bb,
             } => vec![
-                (then_bb, edge(env.clone(), cond, true, &defs)),
-                (else_bb, edge(env, cond, false, &defs)),
+                (*then_bb, edge(env.clone(), *cond, true, &defs)),
+                (*else_bb, edge(env, *cond, false, &defs)),
             ],
+            Terminator::Switch(sw) => {
+                let mut out = Vec::with_capacity(sw.cases.len() + 1);
+                let discr_it = int_backing(&sw.ty);
+                let discr_set = env.get(&sw.discr).cloned();
+                let mut seen_cases: HashSet<i64> = HashSet::new();
+                for &(case_val, target) in &sw.cases {
+                    let norm =
+                        discr_it.map_or(case_val, |it| crate::opt::truncate_int(case_val, it));
+                    if !seen_cases.insert(norm) {
+                        continue;
+                    }
+                    if let Some(it) = discr_it {
+                        let cv = ConstVal::Int(it, norm);
+                        if discr_set.as_ref().is_some_and(|s| !s.contains(&cv)) {
+                            continue;
+                        }
+                        let mut case_env = env.clone();
+                        case_env.insert(sw.discr, singleton(cv));
+                        out.push((target, Some(case_env)));
+                    } else {
+                        out.push((target, Some(env.clone())));
+                    }
+                }
+                if let Some(it) = discr_it
+                    && let Some(mut rem) = discr_set
+                {
+                    rem.retain(|v| {
+                        !matches!(v, ConstVal::Int(vit, x) if *vit == it && seen_cases.contains(x))
+                    });
+                    if !rem.is_empty() {
+                        let mut def_env = env;
+                        def_env.insert(sw.discr, rem);
+                        out.push((sw.default_bb, Some(def_env)));
+                    }
+                } else {
+                    out.push((sw.default_bb, Some(env)));
+                }
+                out
+            }
             _ => vec![],
         };
         for (to, e) in edges {
@@ -1308,14 +1530,14 @@ fn analyze_function(
     Some((inputs, outputs))
 }
 
-fn param_values(
+fn interprocedural_values(
     p: &IrProgram,
     ssa_fns: &[IrFunction],
     globals: &HashMap<(u32, u16), Set>,
     bit_globals: &BitGlobals,
     ptr_params: &PtrParamMap,
     excluded_fns: &[u32],
-) -> HashMap<u32, HashMap<u32, Set>> {
+) -> (HashMap<u32, HashMap<u32, Set>>, HashMap<u32, Set>) {
     let mut addr_taken_fns: HashSet<u32> = HashSet::new();
     let mut asm_idents: HashSet<String> = HashSet::new();
     for f in &p.functions {
@@ -1339,7 +1561,7 @@ fn param_values(
         }
     }
 
-    let mut eligible: HashSet<u32> = HashSet::new();
+    let mut eligible_params: HashSet<u32> = HashSet::new();
     let mut fn_param_tys: HashMap<u32, Vec<IrType>> = HashMap::new();
     for f in &p.functions {
         if f.param_count == 0
@@ -1358,100 +1580,125 @@ fn param_values(
         {
             continue;
         }
-        eligible.insert(f.id);
+        eligible_params.insert(f.id);
         let tys = (0..f.param_count)
             .map(|idx| f.locals.get(idx).map_or(IrType::Unit, |l| l.ty.clone()))
             .collect();
         fn_param_tys.insert(f.id, tys);
     }
-    if eligible.is_empty() {
-        return HashMap::new();
+
+    let eligible_returns = eligible_return_fns(p, ssa_fns, excluded_fns);
+    if eligible_params.is_empty() && eligible_returns.is_empty() {
+        return (HashMap::new(), HashMap::new());
     }
 
-    // Only analyze callers that actually contain at least one direct call to an eligible callee.
-    let callers_of_eligible: Vec<usize> = ssa_fns
+    // Analyze functions that either call an eligible-param callee or are eligible for return summary.
+    let active_fns: Vec<(usize, bool, bool)> = ssa_fns
         .iter()
         .enumerate()
-        .filter_map(|(fi, caller)| {
-            let calls_eligible = caller.blocks.iter().any(|b| {
-                b.insts
-                    .iter()
-                    .any(|i| matches!(i, IrInst::Call { func, .. } if eligible.contains(func)))
-            });
-            calls_eligible.then_some(fi)
+        .filter_map(|(fi, f)| {
+            let calls_eligible_param = !eligible_params.is_empty()
+                && f.blocks.iter().any(|b| {
+                    b.insts.iter().any(|i| {
+                        matches!(i, IrInst::Call { func, .. } if eligible_params.contains(func))
+                    })
+                });
+            let summarize_ret = eligible_returns.contains(&f.id);
+            (calls_eligible_param || summarize_ret).then_some((
+                fi,
+                calls_eligible_param,
+                summarize_ret,
+            ))
         })
         .collect();
-    if callers_of_eligible.is_empty() {
-        return HashMap::new();
+    if active_fns.is_empty() {
+        return (HashMap::new(), HashMap::new());
     }
 
     let empty_params: HashMap<u32, Set> = HashMap::new();
-    let mut current: HashMap<u32, HashMap<u32, Set>> = HashMap::new();
+    let mut current_params: HashMap<u32, HashMap<u32, Set>> = HashMap::new();
+    let mut current_returns: HashMap<u32, Set> = HashMap::new();
     let max_iters = ssa_fns.len().clamp(1, 8);
 
     for _ in 0..max_iters {
-        // Compute per-caller argument observations in parallel, then merge in canonical order.
+        // Compute per-function argument observations and return summaries in parallel, then merge.
         type ParamObs = ((u32, usize), Option<Set>);
-        let per_caller_obs: Vec<Vec<ParamObs>> =
-            crate::parallel::par_map_indexed(&callers_of_eligible, |_, &fi| {
-                let caller = &ssa_fns[fi];
-                let caller_params = current.get(&caller.id).unwrap_or(&empty_params);
+        type FnResult = (Vec<ParamObs>, Option<(u32, Set)>);
+        let per_fn_results: Vec<FnResult> =
+            crate::parallel::par_map_indexed(&active_fns, |_, &(fi, calls_param, sum_ret)| {
+                let func = &ssa_fns[fi];
+                let entry_params = current_params.get(&func.id).unwrap_or(&empty_params);
                 let mut local_obs: Vec<ParamObs> = Vec::new();
-                let Some((inputs, _)) = analyze_function(
+                let Some((inputs, outputs)) = analyze_function(
                     p,
-                    caller,
+                    func,
                     globals,
                     bit_globals,
-                    ptr_params.get(&caller.id),
-                    caller_params,
+                    ptr_params.get(&func.id),
+                    entry_params,
+                    &current_returns,
                 ) else {
                     // Unconverged caller: conservatively mark all its callees' params unknown.
-                    for b in &caller.blocks {
-                        for i in &b.insts {
-                            if let IrInst::Call { func, args, .. } = i
-                                && eligible.contains(func)
-                            {
-                                for idx in 0..args.len() {
-                                    local_obs.push(((*func, idx), None));
+                    if calls_param {
+                        for b in &func.blocks {
+                            for i in &b.insts {
+                                if let IrInst::Call {
+                                    func: callee, args, ..
+                                } = i
+                                    && eligible_params.contains(callee)
+                                {
+                                    for idx in 0..args.len() {
+                                        local_obs.push(((*callee, idx), None));
+                                    }
                                 }
                             }
                         }
                     }
-                    return local_obs;
+                    return (local_obs, None);
                 };
-                let addrs = addresses_with_params(p, caller, ptr_params.get(&caller.id));
-                let addr_taken = addr_taken_locals(caller);
-                let defs: HashMap<_, _> = caller
+                let ret_summary = if sum_ret {
+                    summarize_return_from_outputs(func, &outputs).map(|s| (func.id, s))
+                } else {
+                    None
+                };
+                if !calls_param {
+                    return (local_obs, ret_summary);
+                }
+                let addrs = addresses_with_params(p, func, ptr_params.get(&func.id));
+                let addr_taken = addr_taken_locals(func);
+                let defs: HashMap<_, _> = func
                     .blocks
                     .iter()
                     .flat_map(|b| &b.insts)
                     .filter_map(|i| i.dst().map(|v| (v, i.clone())))
                     .collect();
-                for b in &caller.blocks {
+                for b in &func.blocks {
                     let Some(mut env) = inputs.get(&b.id).cloned() else {
                         continue;
                     };
                     for i in &b.insts {
-                        if let IrInst::Call { func, args, .. } = i
-                            && eligible.contains(func)
+                        if let IrInst::Call {
+                            func: callee, args, ..
+                        } = i
+                            && eligible_params.contains(callee)
                         {
-                            let tys = &fn_param_tys[func];
+                            let tys = &fn_param_tys[callee];
                             for (idx, arg) in args.iter().enumerate() {
                                 let arg_set = env.get(arg).filter(|s| {
                                     tys.get(idx).is_some_and(|ty| {
                                         s.iter().all(|v| matches_scalar_type(*v, ty))
                                     })
                                 });
-                                local_obs.push(((*func, idx), arg_set.cloned()));
+                                local_obs.push(((*callee, idx), arg_set.cloned()));
                             }
                         }
                         if let IrInst::StoreLocal { slot, val, .. } = i {
                             if !addr_taken.contains(slot)
                                 && let Some(s) = env.get(val).cloned()
                             {
-                                env.insert(caller.next_val + slot, s);
+                                env.insert(func.next_val + slot, s);
                             } else {
-                                env.remove(&(caller.next_val + slot));
+                                env.remove(&(func.next_val + slot));
                             }
                         }
                         if let Some(dst) = i.dst() {
@@ -1460,10 +1707,11 @@ fn param_values(
                                 &env,
                                 globals,
                                 bit_globals,
+                                &current_returns,
                                 &addrs,
                                 &defs,
                                 &p.machines,
-                                caller.next_val,
+                                func.next_val,
                             ) {
                                 env.insert(dst, s);
                             } else {
@@ -1472,12 +1720,13 @@ fn param_values(
                         }
                     }
                 }
-                local_obs
+                (local_obs, ret_summary)
             });
 
         // Map (callee_id, param_idx) -> Some(union) or None (proven unknown).
         let mut observed: HashMap<(u32, usize), Option<Set>> = HashMap::new();
-        for obs_list in per_caller_obs {
+        let mut next_returns: HashMap<u32, Set> = HashMap::new();
+        for (obs_list, ret_opt) in per_fn_results {
             for (key, arg_set) in obs_list {
                 match observed.get_mut(&key) {
                     Some(None) => {}
@@ -1496,6 +1745,9 @@ fn param_values(
                     }
                 }
             }
+            if let Some((fid, ret_set)) = ret_opt {
+                next_returns.insert(fid, ret_set);
+            }
         }
         let mut next_params: HashMap<u32, HashMap<u32, Set>> = HashMap::new();
         for ((fid, idx), set_opt) in observed {
@@ -1505,12 +1757,13 @@ fn param_values(
                 next_params.entry(fid).or_default().insert(idx as u32, set);
             }
         }
-        if next_params == current {
+        if next_params == current_params && next_returns == current_returns {
             break;
         }
-        current = next_params;
+        current_params = next_params;
+        current_returns = next_returns;
     }
-    current
+    (current_params, current_returns)
 }
 
 pub fn fold_proven_branches(p: &mut IrProgram, config: &crate::opt::OptConfig) -> bool {
@@ -1559,16 +1812,18 @@ fn fold_proven_branches_impl(
         &cloned_ssa_fns
     };
     let (globals, bit_globals, ptr_params) = if config.prove_private_globals {
+        let pure_returns = pure_return_values(p, ssa_fns, &config.excluded_private_fns);
         global_values(
             p,
             ssa_fns,
+            &pure_returns,
             &config.excluded_private_globals,
             &config.excluded_private_fns,
         )
     } else {
         (HashMap::new(), HashMap::new(), HashMap::new())
     };
-    let params = param_values(
+    let (params, returns) = interprocedural_values(
         p,
         ssa_fns,
         &globals,
@@ -1594,6 +1849,7 @@ fn fold_proven_branches_impl(
                 &bit_globals,
                 ptr_params.get(&candidate.id),
                 entry_params,
+                &returns,
             )?;
             let mut function_changed = false;
             for b in &mut candidate.blocks {
@@ -1634,167 +1890,4 @@ fn fold_proven_branches_impl(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn issue957_addr_taken_local_mutated_via_out_param_is_not_const_folded() {
-        let mut p = IrProgram::default();
-        // fn read_out(out: &mut u8) -> bool { *out = 2; true }
-        let mut callee = IrFunction {
-            id: 0,
-            name: "read_out".into(),
-            ret_ty: IrType::Bool,
-            param_count: 1,
-            next_val: 3,
-            ..Default::default()
-        };
-        callee.locals.push(LocalSlot {
-            id: 0,
-            name: "out".into(),
-            ty: IrType::Ref {
-                mutable: true,
-                inner: Box::new(IrType::Int(IntType::U8)),
-            },
-            mutable: false,
-            range: None,
-            space: None,
-        });
-        callee.blocks.push(BasicBlock {
-            id: 0,
-            insts: vec![
-                IrInst::LoadLocal {
-                    dst: 0,
-                    slot: 0,
-                    ty: IrType::Ref {
-                        mutable: true,
-                        inner: Box::new(IrType::Int(IntType::U8)),
-                    },
-                },
-                IrInst::ConstInt {
-                    dst: 1,
-                    ty: IrType::Int(IntType::U8),
-                    val: 2,
-                },
-                IrInst::StorePtr {
-                    addr: 0,
-                    val: 1,
-                    ty: IrType::Int(IntType::U8),
-                    volatile: false,
-                },
-                IrInst::ConstBool { dst: 2, val: true },
-            ],
-            term: Terminator::Return(Some(2)),
-        });
-
-        // fn step() -> u8 { let mut len = 0u8; read_out(&mut len); if len != 2 { 1 } else { 2 } }
-        let mut caller = IrFunction {
-            id: 1,
-            name: "step".into(),
-            ret_ty: IrType::Int(IntType::U8),
-            is_pub: true,
-            has_enum_match: true,
-            next_val: 8,
-            ..Default::default()
-        };
-        caller.locals.push(LocalSlot {
-            id: 0,
-            name: "len".into(),
-            ty: IrType::Int(IntType::U8),
-            mutable: true,
-            range: None,
-            space: None,
-        });
-        caller.blocks.push(BasicBlock {
-            id: 0,
-            insts: vec![
-                IrInst::ConstInt {
-                    dst: 0,
-                    ty: IrType::Int(IntType::U8),
-                    val: 0,
-                },
-                IrInst::StoreLocal {
-                    slot: 0,
-                    val: 0,
-                    ty: IrType::Int(IntType::U8),
-                },
-                IrInst::AddrLocal { dst: 1, slot: 0 },
-                IrInst::Call {
-                    dst: Some(2),
-                    func: 0,
-                    args: vec![1],
-                    site_id: None,
-                },
-            ],
-            term: Terminator::Goto(1),
-        });
-        caller.blocks.push(BasicBlock {
-            id: 1,
-            insts: vec![
-                IrInst::LoadLocal {
-                    dst: 3,
-                    slot: 0,
-                    ty: IrType::Int(IntType::U8),
-                },
-                IrInst::ConstInt {
-                    dst: 4,
-                    ty: IrType::Int(IntType::U8),
-                    val: 2,
-                },
-                IrInst::BinOp {
-                    dst: 5,
-                    op: IrBinOp::Ne,
-                    mode: ArithMode::Wrapping,
-                    ty: IrType::Int(IntType::U8),
-                    lhs: 3,
-                    rhs: 4,
-                    site_id: 0,
-                },
-            ],
-            term: Terminator::Branch {
-                cond: 5,
-                then_bb: 2,
-                else_bb: 3,
-            },
-        });
-        caller.blocks.push(BasicBlock {
-            id: 2,
-            insts: vec![IrInst::ConstInt {
-                dst: 6,
-                ty: IrType::Int(IntType::U8),
-                val: 1,
-            }],
-            term: Terminator::Return(Some(6)),
-        });
-        caller.blocks.push(BasicBlock {
-            id: 3,
-            insts: vec![IrInst::ConstInt {
-                dst: 7,
-                ty: IrType::Int(IntType::U8),
-                val: 2,
-            }],
-            term: Terminator::Return(Some(7)),
-        });
-
-        p.functions.push(callee);
-        p.functions.push(caller);
-
-        let changed = fold_proven_branches(&mut p, &crate::opt::OptConfig::default());
-        assert!(
-            !changed,
-            "branch on &mut out-param local must NOT be folded"
-        );
-        assert!(
-            matches!(
-                p.functions[1].blocks[1].term,
-                Terminator::Branch {
-                    then_bb: 2,
-                    else_bb: 3,
-                    ..
-                }
-            ),
-            "expected Branch preserved, got {:?}",
-            p.functions[1].blocks[1].term
-        );
-    }
-}
+mod tests;

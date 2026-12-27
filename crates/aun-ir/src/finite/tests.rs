@@ -1,0 +1,680 @@
+use super::*;
+
+#[test]
+fn issue957_addr_taken_local_mutated_via_out_param_is_not_const_folded() {
+    let mut p = IrProgram::default();
+    // fn read_out(out: &mut u8) -> bool { *out = 2; true }
+    let mut callee = IrFunction {
+        id: 0,
+        name: "read_out".into(),
+        ret_ty: IrType::Bool,
+        param_count: 1,
+        next_val: 3,
+        ..Default::default()
+    };
+    callee.locals.push(LocalSlot {
+        id: 0,
+        name: "out".into(),
+        ty: IrType::Ref {
+            mutable: true,
+            inner: Box::new(IrType::Int(IntType::U8)),
+        },
+        mutable: false,
+        range: None,
+        space: None,
+    });
+    callee.blocks.push(BasicBlock {
+        id: 0,
+        insts: vec![
+            IrInst::LoadLocal {
+                dst: 0,
+                slot: 0,
+                ty: IrType::Ref {
+                    mutable: true,
+                    inner: Box::new(IrType::Int(IntType::U8)),
+                },
+            },
+            IrInst::ConstInt {
+                dst: 1,
+                ty: IrType::Int(IntType::U8),
+                val: 2,
+            },
+            IrInst::StorePtr {
+                addr: 0,
+                val: 1,
+                ty: IrType::Int(IntType::U8),
+                volatile: false,
+            },
+            IrInst::ConstBool { dst: 2, val: true },
+        ],
+        term: Terminator::Return(Some(2)),
+    });
+
+    // fn step() -> u8 { let mut len = 0u8; read_out(&mut len); if len != 2 { 1 } else { 2 } }
+    let mut caller = IrFunction {
+        id: 1,
+        name: "step".into(),
+        ret_ty: IrType::Int(IntType::U8),
+        is_pub: true,
+        has_enum_match: true,
+        next_val: 8,
+        ..Default::default()
+    };
+    caller.locals.push(LocalSlot {
+        id: 0,
+        name: "len".into(),
+        ty: IrType::Int(IntType::U8),
+        mutable: true,
+        range: None,
+        space: None,
+    });
+    caller.blocks.push(BasicBlock {
+        id: 0,
+        insts: vec![
+            IrInst::ConstInt {
+                dst: 0,
+                ty: IrType::Int(IntType::U8),
+                val: 0,
+            },
+            IrInst::StoreLocal {
+                slot: 0,
+                val: 0,
+                ty: IrType::Int(IntType::U8),
+            },
+            IrInst::AddrLocal { dst: 1, slot: 0 },
+            IrInst::Call {
+                dst: Some(2),
+                func: 0,
+                args: vec![1],
+                site_id: None,
+            },
+        ],
+        term: Terminator::Goto(1),
+    });
+    caller.blocks.push(BasicBlock {
+        id: 1,
+        insts: vec![
+            IrInst::LoadLocal {
+                dst: 3,
+                slot: 0,
+                ty: IrType::Int(IntType::U8),
+            },
+            IrInst::ConstInt {
+                dst: 4,
+                ty: IrType::Int(IntType::U8),
+                val: 2,
+            },
+            IrInst::BinOp {
+                dst: 5,
+                op: IrBinOp::Ne,
+                mode: ArithMode::Wrapping,
+                ty: IrType::Int(IntType::U8),
+                lhs: 3,
+                rhs: 4,
+                site_id: 0,
+            },
+        ],
+        term: Terminator::Branch {
+            cond: 5,
+            then_bb: 2,
+            else_bb: 3,
+        },
+    });
+    caller.blocks.push(BasicBlock {
+        id: 2,
+        insts: vec![IrInst::ConstInt {
+            dst: 6,
+            ty: IrType::Int(IntType::U8),
+            val: 1,
+        }],
+        term: Terminator::Return(Some(6)),
+    });
+    caller.blocks.push(BasicBlock {
+        id: 3,
+        insts: vec![IrInst::ConstInt {
+            dst: 7,
+            ty: IrType::Int(IntType::U8),
+            val: 2,
+        }],
+        term: Terminator::Return(Some(7)),
+    });
+
+    p.functions.push(callee);
+    p.functions.push(caller);
+
+    let changed = fold_proven_branches(&mut p, &crate::opt::OptConfig::default());
+    assert!(
+        !changed,
+        "branch on &mut out-param local must NOT be folded"
+    );
+    assert!(
+        matches!(
+            p.functions[1].blocks[1].term,
+            Terminator::Branch {
+                then_bb: 2,
+                else_bb: 3,
+                ..
+            }
+        ),
+        "expected Branch preserved, got {:?}",
+        p.functions[1].blocks[1].term
+    );
+}
+
+/// Builds blocks implementing `match v { 0 => 10, 1 => 20, 2 => 30, _ => InvalidEnum }`
+/// where `v` is computed by `setup_insts` into `val_id`.
+fn build_three_arm_match(
+    setup_insts: Vec<IrInst>,
+    val_id: ValueId,
+    mut next: ValueId,
+) -> (Vec<BasicBlock>, ValueId) {
+    let u8t = IrType::Int(IntType::U8);
+    let c0 = next;
+    let eq0 = next + 1;
+    let c1 = next + 2;
+    let eq1 = next + 3;
+    let c2 = next + 4;
+    let eq2 = next + 5;
+    let r0 = next + 6;
+    let r1 = next + 7;
+    let r2 = next + 8;
+    next += 9;
+    let mut bb0_insts = setup_insts;
+    bb0_insts.push(IrInst::ConstInt {
+        dst: c0,
+        ty: u8t.clone(),
+        val: 0,
+    });
+    bb0_insts.push(IrInst::BinOp {
+        dst: eq0,
+        op: IrBinOp::Eq,
+        mode: ArithMode::Wrapping,
+        ty: u8t.clone(),
+        lhs: val_id,
+        rhs: c0,
+        site_id: 0,
+    });
+    let blocks = vec![
+        BasicBlock {
+            id: 0,
+            insts: bb0_insts,
+            term: Terminator::Branch {
+                cond: eq0,
+                then_bb: 3,
+                else_bb: 1,
+            },
+        },
+        BasicBlock {
+            id: 1,
+            insts: vec![
+                IrInst::ConstInt {
+                    dst: c1,
+                    ty: u8t.clone(),
+                    val: 1,
+                },
+                IrInst::BinOp {
+                    dst: eq1,
+                    op: IrBinOp::Eq,
+                    mode: ArithMode::Wrapping,
+                    ty: u8t.clone(),
+                    lhs: val_id,
+                    rhs: c1,
+                    site_id: 0,
+                },
+            ],
+            term: Terminator::Branch {
+                cond: eq1,
+                then_bb: 4,
+                else_bb: 2,
+            },
+        },
+        BasicBlock {
+            id: 2,
+            insts: vec![
+                IrInst::ConstInt {
+                    dst: c2,
+                    ty: u8t.clone(),
+                    val: 2,
+                },
+                IrInst::BinOp {
+                    dst: eq2,
+                    op: IrBinOp::Eq,
+                    mode: ArithMode::Wrapping,
+                    ty: u8t.clone(),
+                    lhs: val_id,
+                    rhs: c2,
+                    site_id: 0,
+                },
+            ],
+            term: Terminator::Branch {
+                cond: eq2,
+                then_bb: 5,
+                else_bb: 6,
+            },
+        },
+        BasicBlock {
+            id: 3,
+            insts: vec![IrInst::ConstInt {
+                dst: r0,
+                ty: u8t.clone(),
+                val: 10,
+            }],
+            term: Terminator::Return(Some(r0)),
+        },
+        BasicBlock {
+            id: 4,
+            insts: vec![IrInst::ConstInt {
+                dst: r1,
+                ty: u8t.clone(),
+                val: 20,
+            }],
+            term: Terminator::Return(Some(r1)),
+        },
+        BasicBlock {
+            id: 5,
+            insts: vec![IrInst::ConstInt {
+                dst: r2,
+                ty: u8t,
+                val: 30,
+            }],
+            term: Terminator::Return(Some(r2)),
+        },
+        BasicBlock {
+            id: 6,
+            insts: vec![IrInst::Panic {
+                code: PanicCode::InvalidEnum,
+                site_id: 1,
+            }],
+            term: Terminator::Unreachable,
+        },
+    ];
+    (blocks, next)
+}
+
+fn make_two_sibling_state_program(zero_on_enter: bool) -> IrProgram {
+    let u8t = IrType::Int(IntType::U8);
+    let mut p = IrProgram::default();
+    let make_state = |id: u8, name: &str, parent: Option<u8>, is_leaf: bool| StateDef {
+        id,
+        name: name.into(),
+        parent,
+        is_leaf,
+        initial_child: None,
+        leaf_range: (id, id),
+        fields: vec![],
+        size: 0,
+        on_enter: None,
+        on_exit: None,
+        methods: HashMap::new(),
+        overlay_slot: None,
+        swap_boundary: false,
+        code_space: None,
+        extra_code_spaces: vec![],
+    };
+    p.machines.push(MachineDef {
+        id: 0,
+        name: "Game".into(),
+        strict_transitions: false,
+        smc: false,
+        shared_fields: vec![],
+        initial_state: 1,
+        transitions: vec![],
+        tag_offset: 0,
+        payload_offset: 2,
+        total_size: 2,
+        states: vec![
+            make_state(0, "Root", None, false),
+            make_state(1, "Play", Some(0), true),
+            make_state(2, "Title", Some(0), true),
+        ],
+    });
+    // Global 0: state-scoped mode in HighWorkRam owned by Game::Play
+    p.globals.push(IrGlobal {
+        name: "Play__MODE".into(),
+        ty: u8t.clone(),
+        mutable: true,
+        init: vec![0],
+        in_rom: false,
+        volatile: false,
+        fixed_addr: None,
+        is_pub: false,
+        is_extern: false,
+        align: 1,
+        soa: false,
+        space: Some("HighWorkRam".into()),
+        owner_state: Some((0, 1)),
+        owned_by_irq: None,
+        export_name: None,
+        export_asm_layout: None,
+        zero_on_enter,
+    });
+    // Global 1: sibling state buffer in the same space owned by Game::Title
+    p.globals.push(IrGlobal {
+        name: "Title__SCRATCH".into(),
+        ty: u8t.clone(),
+        mutable: true,
+        init: vec![0],
+        in_rom: false,
+        volatile: false,
+        fixed_addr: None,
+        is_pub: false,
+        is_extern: false,
+        align: 1,
+        soa: false,
+        space: Some("HighWorkRam".into()),
+        owner_state: Some((0, 2)),
+        owned_by_irq: None,
+        export_name: None,
+        export_asm_layout: None,
+        zero_on_enter: false,
+    });
+
+    // fn set_mode(x: u8) { Play__MODE = if x == 0 { 1 } else { 2 }; }
+    let writer = IrFunction {
+        id: 0,
+        name: "set_mode".into(),
+        ret_ty: IrType::Unit,
+        is_pub: true,
+        param_count: 1,
+        locals: vec![LocalSlot::new(0, "x".into(), u8t.clone(), false)],
+        next_val: 7,
+        blocks: vec![BasicBlock {
+            id: 0,
+            insts: vec![
+                IrInst::LoadLocal {
+                    dst: 0,
+                    slot: 0,
+                    ty: u8t.clone(),
+                },
+                IrInst::ConstInt {
+                    dst: 1,
+                    ty: u8t.clone(),
+                    val: 0,
+                },
+                IrInst::BinOp {
+                    dst: 2,
+                    op: IrBinOp::Eq,
+                    mode: ArithMode::Wrapping,
+                    ty: u8t.clone(),
+                    lhs: 0,
+                    rhs: 1,
+                    site_id: 0,
+                },
+                IrInst::ConstInt {
+                    dst: 3,
+                    ty: u8t.clone(),
+                    val: 1,
+                },
+                IrInst::ConstInt {
+                    dst: 4,
+                    ty: u8t.clone(),
+                    val: 2,
+                },
+                IrInst::Select {
+                    dst: 5,
+                    cond: 2,
+                    true_val: 3,
+                    false_val: 4,
+                    ty: u8t.clone(),
+                },
+                IrInst::AddrGlobal { dst: 6, global: 0 },
+                IrInst::StorePtr {
+                    addr: 6,
+                    val: 5,
+                    ty: u8t.clone(),
+                    volatile: false,
+                },
+            ],
+            term: Terminator::Return(None),
+        }],
+        ..Default::default()
+    };
+
+    // pub fn step() -> u8 { match Play__MODE { 0 => 10, 1 => 20, 2 => 30, _ => trap } }
+    let (blocks, next_val) = build_three_arm_match(
+        vec![
+            IrInst::AddrGlobal { dst: 0, global: 0 },
+            IrInst::LoadPtr {
+                dst: 1,
+                addr: 0,
+                ty: u8t.clone(),
+                volatile: false,
+            },
+        ],
+        1,
+        2,
+    );
+    let matcher = IrFunction {
+        id: 1,
+        name: "step".into(),
+        ret_ty: u8t,
+        is_pub: true,
+        has_enum_match: true,
+        next_val,
+        blocks,
+        ..Default::default()
+    };
+    p.functions.push(writer);
+    p.functions.push(matcher);
+    p
+}
+
+#[test]
+fn issue958_state_scoped_zero_on_enter_and_space_global_proves_enum_match() {
+    let mut p = make_two_sibling_state_program(true);
+    let cfg = crate::opt::OptConfig {
+        prove_private_globals: true,
+        ..Default::default()
+    };
+    assert!(fold_proven_branches(&mut p, &cfg));
+    assert!(
+        matches!(p.functions[1].blocks[2].term, Terminator::Goto(5)),
+        "expected final InvalidEnum branch folded to Goto(5), got {:?}",
+        p.functions[1].blocks[2].term
+    );
+}
+
+#[test]
+fn issue958_non_zero_on_enter_sibling_overlaid_state_global_is_not_folded() {
+    let mut p = make_two_sibling_state_program(false);
+    let cfg = crate::opt::OptConfig {
+        prove_private_globals: true,
+        ..Default::default()
+    };
+    assert!(
+        !fold_proven_branches(&mut p, &cfg),
+        "overlaid sibling state buffer without #[zero_on_enter] must NOT be folded"
+    );
+}
+
+#[test]
+fn issue958_private_call_return_summary_proves_caller_enum_match() {
+    let u8t = IrType::Int(IntType::U8);
+    let mut p = IrProgram::default();
+
+    // fn choose_mode(x: u8) -> u8 { if x == 0 { 0 } else if x == 1 { 1 } else { 2 } }
+    let helper = IrFunction {
+        id: 0,
+        name: "choose_mode".into(),
+        ret_ty: u8t.clone(),
+        param_count: 1,
+        locals: vec![LocalSlot::new(0, "x".into(), u8t.clone(), false)],
+        next_val: 8,
+        blocks: vec![
+            BasicBlock {
+                id: 0,
+                insts: vec![
+                    IrInst::LoadLocal {
+                        dst: 0,
+                        slot: 0,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::ConstInt {
+                        dst: 1,
+                        ty: u8t.clone(),
+                        val: 0,
+                    },
+                    IrInst::BinOp {
+                        dst: 2,
+                        op: IrBinOp::Eq,
+                        mode: ArithMode::Wrapping,
+                        ty: u8t.clone(),
+                        lhs: 0,
+                        rhs: 1,
+                        site_id: 0,
+                    },
+                ],
+                term: Terminator::Branch {
+                    cond: 2,
+                    then_bb: 1,
+                    else_bb: 2,
+                },
+            },
+            BasicBlock {
+                id: 1,
+                insts: vec![IrInst::ConstInt {
+                    dst: 3,
+                    ty: u8t.clone(),
+                    val: 0,
+                }],
+                term: Terminator::Return(Some(3)),
+            },
+            BasicBlock {
+                id: 2,
+                insts: vec![
+                    IrInst::ConstInt {
+                        dst: 4,
+                        ty: u8t.clone(),
+                        val: 1,
+                    },
+                    IrInst::ConstInt {
+                        dst: 5,
+                        ty: u8t.clone(),
+                        val: 2,
+                    },
+                    IrInst::BinOp {
+                        dst: 6,
+                        op: IrBinOp::Eq,
+                        mode: ArithMode::Wrapping,
+                        ty: u8t.clone(),
+                        lhs: 0,
+                        rhs: 4,
+                        site_id: 0,
+                    },
+                    IrInst::Select {
+                        dst: 7,
+                        cond: 6,
+                        true_val: 4,
+                        false_val: 5,
+                        ty: u8t.clone(),
+                    },
+                ],
+                term: Terminator::Return(Some(7)),
+            },
+        ],
+        ..Default::default()
+    };
+
+    // pub fn step(x: u8) -> u8 { match choose_mode(x) { 0 => 10, 1 => 20, 2 => 30, _ => trap } }
+    let (blocks, next_val) = build_three_arm_match(
+        vec![
+            IrInst::LoadLocal {
+                dst: 0,
+                slot: 0,
+                ty: u8t.clone(),
+            },
+            IrInst::Call {
+                dst: Some(1),
+                func: 0,
+                args: vec![0],
+                site_id: None,
+            },
+        ],
+        1,
+        2,
+    );
+    let caller = IrFunction {
+        id: 1,
+        name: "step".into(),
+        ret_ty: u8t.clone(),
+        is_pub: true,
+        has_enum_match: true,
+        param_count: 1,
+        locals: vec![LocalSlot::new(0, "x".into(), u8t, false)],
+        next_val,
+        blocks,
+        ..Default::default()
+    };
+    p.functions.push(helper);
+    p.functions.push(caller);
+
+    assert!(fold_proven_branches(
+        &mut p,
+        &crate::opt::OptConfig::default()
+    ));
+    assert!(
+        matches!(p.functions[1].blocks[2].term, Terminator::Goto(5)),
+        "expected final InvalidEnum branch on helper return folded to Goto(5), got {:?}",
+        p.functions[1].blocks[2].term
+    );
+}
+
+#[test]
+fn issue958_unknown_return_is_not_folded() {
+    let u8t = IrType::Int(IntType::U8);
+    let mut p = IrProgram::default();
+    let passthrough = IrFunction {
+        id: 0,
+        name: "passthrough".into(),
+        ret_ty: u8t.clone(),
+        param_count: 1,
+        locals: vec![LocalSlot::new(0, "x".into(), u8t.clone(), false)],
+        next_val: 1,
+        blocks: vec![BasicBlock {
+            id: 0,
+            insts: vec![IrInst::LoadLocal {
+                dst: 0,
+                slot: 0,
+                ty: u8t.clone(),
+            }],
+            term: Terminator::Return(Some(0)),
+        }],
+        ..Default::default()
+    };
+    let (blocks, next_val) = build_three_arm_match(
+        vec![
+            IrInst::LoadLocal {
+                dst: 0,
+                slot: 0,
+                ty: u8t.clone(),
+            },
+            IrInst::Call {
+                dst: Some(1),
+                func: 0,
+                args: vec![0],
+                site_id: None,
+            },
+        ],
+        1,
+        2,
+    );
+    let caller = IrFunction {
+        id: 1,
+        name: "step".into(),
+        ret_ty: u8t.clone(),
+        is_pub: true,
+        has_enum_match: true,
+        param_count: 1,
+        locals: vec![LocalSlot::new(0, "x".into(), u8t, false)],
+        next_val,
+        blocks,
+        ..Default::default()
+    };
+    p.functions.push(passthrough);
+    p.functions.push(caller);
+
+    assert!(
+        !fold_proven_branches(&mut p, &crate::opt::OptConfig::default()),
+        "unknown helper return must NOT fold InvalidEnum branch"
+    );
+}
