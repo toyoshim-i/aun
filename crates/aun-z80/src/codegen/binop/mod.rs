@@ -1603,6 +1603,7 @@ impl<'a> EmitCtx<'a> {
         let (then_bb, else_bb, next_bb_id) = branch;
         let signed = is_signed_ty(ty);
         let sz = self.program.type_size(ty);
+        self.last_a_val = None;
 
         let emit_branch_cc = |cc: &'static str, asm: &mut LirEmission| {
             if next_bb_id == Some(then_bb) {
@@ -2187,6 +2188,7 @@ impl<'a> EmitCtx<'a> {
                         self.emit_load_a_from(a_val);
                         emit_inst!(self.asm, Cp, b::r8(Reg8::D)).unwrap();
                     }
+                    self.last_a_val = Some(a_val);
                 } else if let Some(&c) = self.const_vals.get(&b_val) {
                     let cb = (c as u8) ^ 0x80;
                     if let Some(&ca) = self.const_vals.get(&a_val) {
@@ -2197,6 +2199,7 @@ impl<'a> EmitCtx<'a> {
                         emit_inst!(self.asm, Xor, b::imm(0x80)).unwrap();
                     }
                     emit_inst!(self.asm, Cp, b::arg(&cb)).unwrap();
+                    self.last_a_val = None;
                 } else {
                     self.emit_load_a_from(b_val);
                     emit_inst!(self.asm, Xor, b::imm(0x80)).unwrap();
@@ -2209,6 +2212,7 @@ impl<'a> EmitCtx<'a> {
                         emit_inst!(self.asm, Xor, b::imm(0x80)).unwrap();
                     }
                     emit_inst!(self.asm, Cp, b::r8(Reg8::D)).unwrap();
+                    self.last_a_val = None;
                 }
                 emit_branch_cc(cc, self.asm);
             }

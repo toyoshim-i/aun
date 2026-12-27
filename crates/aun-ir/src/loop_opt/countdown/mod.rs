@@ -13,6 +13,14 @@ pub fn rotate_counted_loops(func: &mut IrFunction) -> bool {
 /// duplicating 16/32-bit header comparisons unless the pre-header guard is statically
 /// known to enter the loop (`entry_ok`, #402).
 pub fn rotate_counted_loops_with_options(func: &mut IrFunction, size_mode: bool) -> bool {
+    rotate_counted_loops_with_ranges(func, size_mode, &HashMap::new())
+}
+
+pub(super) fn rotate_counted_loops_with_ranges(
+    func: &mut IrFunction,
+    size_mode: bool,
+    local_ranges: &HashMap<(u32, SlotId), (i64, i64)>,
+) -> bool {
     if func.blocks.is_empty() {
         return false;
     }
@@ -454,54 +462,6 @@ pub fn rotate_counted_loops_with_options(func: &mut IrFunction, size_mode: bool)
             .collect();
 
         let hdr_insts = &func.blocks[hdr_idx].insts;
-        let mut entry_ok = false;
-        if !hdr_any_used_outside {
-            let mut consts: HashMap<ValueId, i64> = HashMap::new();
-            for bb in &func.blocks {
-                for inst in &bb.insts {
-                    if let IrInst::ConstInt { dst, val, .. } = inst {
-                        consts.insert(*dst, *val);
-                    }
-                }
-            }
-            let mut hdr_loads: HashMap<ValueId, SlotId> = HashMap::new();
-            for inst in hdr_insts {
-                if let IrInst::LoadLocal { dst, slot, .. } = inst {
-                    hdr_loads.insert(*dst, *slot);
-                }
-            }
-            if let Some(IrInst::BinOp {
-                dst,
-                op: cmp_op @ (IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge | IrBinOp::Ne),
-                ty: IrType::Int(IntType::U8 | IntType::U16),
-                lhs,
-                rhs,
-                ..
-            }) = hdr_insts.last()
-                && *dst == cond
-                && let Some(&iv_slot) = hdr_loads.get(lhs)
-                && let Some(bound) = consts.get(rhs).copied()
-                && let Some(init) = find_loop_iv_init(func, &cfg, preheader_id, iv_slot, &consts)
-            {
-                entry_ok = match *cmp_op {
-                    IrBinOp::Lt => init >= 0 && init < bound,
-                    IrBinOp::Le => init >= 0 && init <= bound,
-                    IrBinOp::Gt => init >= 0 && init > bound,
-                    IrBinOp::Ge => init >= 0 && init >= bound,
-                    IrBinOp::Ne => init != bound,
-                    _ => false,
-                };
-            }
-        }
-        // Under `--opt=size` (#402), avoid duplicating 16/32-bit header comparisons when
-        // the pre-header guard cannot be statically eliminated (`!entry_ok`).
-        let is_wide_cmp = matches!(
-            hdr_insts.last(),
-            Some(IrInst::BinOp {
-                ty: IrType::Int(IntType::U16 | IntType::I16 | IntType::U32 | IntType::I32),
-                ..
-            })
-        );
         // Allow rotating larger (`body.len() <= 8`) outer `0u8..bound` loops with a runtime
         // `u8` bound ONLY when the induction variable is dead in the loop body (only loaded
         // once in `latch` for `iv +% 1`) so `countdown_u8_rt` can lower it to `dec r; jr nz`
@@ -554,6 +514,68 @@ pub fn rotate_counted_loops_with_options(func: &mut IrFunction, size_mode: bool)
         } else {
             false
         };
+        let mut entry_ok = false;
+        if !hdr_any_used_outside {
+            let mut consts: HashMap<ValueId, i64> = HashMap::new();
+            for bb in &func.blocks {
+                for inst in &bb.insts {
+                    if let IrInst::ConstInt { dst, val, .. } = inst {
+                        consts.insert(*dst, *val);
+                    }
+                }
+            }
+            let mut hdr_loads: HashMap<ValueId, SlotId> = HashMap::new();
+            for inst in hdr_insts {
+                if let IrInst::LoadLocal { dst, slot, .. } = inst {
+                    hdr_loads.insert(*dst, *slot);
+                }
+            }
+            if let Some(IrInst::BinOp {
+                dst,
+                op: cmp_op @ (IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge | IrBinOp::Ne),
+                ty: IrType::Int(IntType::U8 | IntType::U16),
+                lhs,
+                rhs,
+                ..
+            }) = hdr_insts.last()
+                && *dst == cond
+                && let Some(&iv_slot) = hdr_loads.get(lhs)
+                && let Some(init) = find_loop_iv_init(func, &cfg, preheader_id, iv_slot, &consts)
+            {
+                if let Some(bound) = consts.get(rhs).copied() {
+                    entry_ok = match *cmp_op {
+                        IrBinOp::Lt => init >= 0 && init < bound,
+                        IrBinOp::Le => init >= 0 && init <= bound,
+                        IrBinOp::Gt => init >= 0 && init > bound,
+                        IrBinOp::Ge => init >= 0 && init >= bound,
+                        IrBinOp::Ne => init != bound,
+                        _ => false,
+                    };
+                } else if *cmp_op == IrBinOp::Lt
+                    && init == 0
+                    && !is_dead_runtime_u8_lt_cmp
+                    && body.len() > 2
+                {
+                    entry_ok = super::nonzero_guard::is_zero_init_lt_proven_entered(
+                        func,
+                        &cfg,
+                        header,
+                        hdr_insts,
+                        *rhs,
+                        local_ranges,
+                    );
+                }
+            }
+        }
+        // Under `--opt=size` (#402), avoid duplicating 16/32-bit header comparisons when
+        // the pre-header guard cannot be statically eliminated (`!entry_ok`).
+        let is_wide_cmp = matches!(
+            hdr_insts.last(),
+            Some(IrInst::BinOp {
+                ty: IrType::Int(IntType::U16 | IntType::I16 | IntType::U32 | IntType::I32),
+                ..
+            })
+        );
         let is_u8_countdown_loop = super::countdown_u8_rt::is_u8_countdown_header_and_latch(
             func,
             &body,
@@ -2191,289 +2213,4 @@ pub fn hoist_dead_counted_loop_phi_ivs(func: &mut IrFunction, is_release: bool) 
 }
 
 #[cfg(test)]
-mod dead_iv_tests {
-    use super::*;
-
-    #[test]
-    fn issue370_hoists_dead_counted_loop_phi_iv_to_preheader() {
-        let u32t = IrType::Int(IntType::U32);
-        let mut func = IrFunction {
-            id: 0,
-            name: "sdm_inner".into(),
-            param_count: 1,
-            is_pub: true,
-            inline_hint: InlineHint::Auto,
-            is_hot: false,
-            branch_hints: HashMap::new(),
-            unroll_hints: Default::default(),
-            locals: vec![LocalSlot {
-                id: 0,
-                name: "pos0".into(),
-                ty: u32t.clone(),
-                mutable: false,
-            }],
-            ret_ty: u32t.clone(),
-            is_test: false,
-            expected_panic: None,
-            is_reentrant: false,
-            interrupt_source: None,
-            isr_using: None,
-            requires_banks: vec![],
-            requires_di: false,
-            cycle_budget: None,
-            export_name: None,
-            mock_target: None,
-            owner_state: None,
-            overlay_state: None,
-            loop_bounds: HashMap::new(),
-            blocks: vec![
-                // bb0 (preheader): v0 = pos0, v1 = 0
-                BasicBlock {
-                    id: 0,
-                    insts: vec![
-                        IrInst::LoadLocal {
-                            dst: 0,
-                            slot: 0,
-                            ty: u32t.clone(),
-                        },
-                        IrInst::ConstInt {
-                            dst: 1,
-                            val: 0,
-                            ty: u32t.clone(),
-                        },
-                    ],
-                    term: Terminator::Goto(1),
-                },
-                // bb1 (header): os_phi(v2) < 25, dead pos_phi(v3)
-                BasicBlock {
-                    id: 1,
-                    insts: vec![
-                        IrInst::Phi {
-                            dst: 2,
-                            ty: u32t.clone(),
-                            incoming: vec![(0, 1), (2, 7)],
-                        },
-                        IrInst::Phi {
-                            dst: 3,
-                            ty: u32t.clone(),
-                            incoming: vec![(0, 0), (2, 9)],
-                        },
-                        IrInst::ConstInt {
-                            dst: 4,
-                            val: 25,
-                            ty: u32t.clone(),
-                        },
-                        IrInst::BinOp {
-                            dst: 5,
-                            op: IrBinOp::Lt,
-                            mode: ArithMode::Checked,
-                            ty: u32t.clone(),
-                            lhs: 2,
-                            rhs: 4,
-                            site_id: 0,
-                        },
-                    ],
-                    term: Terminator::Branch {
-                        cond: 5,
-                        then_bb: 2,
-                        else_bb: 3,
-                    },
-                },
-                // bb2 (latch): os += 5, pos += 10 (pos dead inside loop!)
-                BasicBlock {
-                    id: 2,
-                    insts: vec![
-                        IrInst::ConstInt {
-                            dst: 6,
-                            val: 5,
-                            ty: u32t.clone(),
-                        },
-                        IrInst::BinOp {
-                            dst: 7,
-                            op: IrBinOp::Add,
-                            mode: ArithMode::Wrapping,
-                            ty: u32t.clone(),
-                            lhs: 2,
-                            rhs: 6,
-                            site_id: 0,
-                        },
-                        IrInst::ConstInt {
-                            dst: 8,
-                            val: 10,
-                            ty: u32t.clone(),
-                        },
-                        IrInst::BinOp {
-                            dst: 9,
-                            op: IrBinOp::Add,
-                            mode: ArithMode::Wrapping,
-                            ty: u32t.clone(),
-                            lhs: 3,
-                            rhs: 8,
-                            site_id: 0,
-                        },
-                    ],
-                    term: Terminator::Goto(1),
-                },
-                // bb3 (exit): returns pos_phi (v3)
-                BasicBlock {
-                    id: 3,
-                    insts: vec![],
-                    term: Terminator::Return(Some(3)),
-                },
-            ],
-            next_val: 10,
-        };
-
-        assert!(hoist_dead_counted_loop_phi_ivs(&mut func, true));
-        // Header should only have 1 Phi (os_phi), and preheader should compute pos0 + 50.
-        let header_phis = func.blocks[1]
-            .insts
-            .iter()
-            .filter(|i| matches!(i, IrInst::Phi { .. }))
-            .count();
-        assert_eq!(header_phis, 1, "dead pos_phi should be removed from header");
-        assert!(
-            func.blocks[0]
-                .insts
-                .iter()
-                .any(|i| matches!(i, IrInst::ConstInt { val: 50, .. })),
-            "preheader should compute stride * trip_count = 50"
-        );
-        let prog = IrProgram {
-            functions: vec![func],
-            ..Default::default()
-        };
-        crate::verify::verify_program(&prog).expect("MIR must verify");
-    }
-
-    #[test]
-    fn rotates_ssa_phi_header_loop_runtime_and_const_bound() {
-        let u32t = IrType::Int(IntType::U32);
-        // Runtime-bound loop: `while i < n { i += 1; }` in SSA form (Phi in header).
-        let mut func = IrFunction {
-            id: 0,
-            name: "ssa_rot".into(),
-            is_pub: false,
-            inline_hint: Default::default(),
-            is_hot: false,
-            branch_hints: Default::default(),
-            unroll_hints: Default::default(),
-            param_count: 1,
-            locals: vec![LocalSlot {
-                id: 0,
-                name: "n".into(),
-                ty: u32t.clone(),
-                mutable: false,
-            }],
-            ret_ty: IrType::Unit,
-            is_test: false,
-            expected_panic: None,
-            is_reentrant: false,
-            interrupt_source: None,
-            isr_using: None,
-            requires_banks: vec![],
-            requires_di: false,
-            overlay_state: None,
-            owner_state: None,
-            mock_target: None,
-            export_name: None,
-            cycle_budget: None,
-            loop_bounds: HashMap::new(),
-            blocks: vec![
-                BasicBlock {
-                    id: 0,
-                    insts: vec![
-                        IrInst::LoadLocal {
-                            dst: 0,
-                            slot: 0,
-                            ty: u32t.clone(),
-                        },
-                        IrInst::ConstInt {
-                            dst: 1,
-                            val: 0,
-                            ty: u32t.clone(),
-                        },
-                    ],
-                    term: Terminator::Goto(1),
-                },
-                BasicBlock {
-                    id: 1,
-                    insts: vec![
-                        IrInst::Phi {
-                            dst: 2,
-                            ty: u32t.clone(),
-                            incoming: vec![(0, 1), (2, 5)],
-                        },
-                        IrInst::BinOp {
-                            dst: 3,
-                            op: IrBinOp::Lt,
-                            mode: ArithMode::Wrapping,
-                            ty: u32t.clone(),
-                            lhs: 2,
-                            rhs: 0,
-                            site_id: 0,
-                        },
-                    ],
-                    term: Terminator::Branch {
-                        cond: 3,
-                        then_bb: 2,
-                        else_bb: 3,
-                    },
-                },
-                BasicBlock {
-                    id: 2,
-                    insts: vec![
-                        IrInst::ConstInt {
-                            dst: 4,
-                            val: 1,
-                            ty: u32t.clone(),
-                        },
-                        IrInst::BinOp {
-                            dst: 5,
-                            op: IrBinOp::Add,
-                            mode: ArithMode::Wrapping,
-                            ty: u32t,
-                            lhs: 2,
-                            rhs: 4,
-                            site_id: 1,
-                        },
-                    ],
-                    term: Terminator::Goto(1),
-                },
-                BasicBlock {
-                    id: 3,
-                    insts: vec![],
-                    term: Terminator::Return(None),
-                },
-            ],
-            next_val: 6,
-        };
-
-        assert!(rotate_counted_loops(&mut func));
-        // Latch bb2 must now be a bottom-tested self-branch (`then_bb: 2, else_bb: 3`).
-        assert!(matches!(
-            func.blocks.iter().find(|b| b.id == 2).unwrap().term,
-            Terminator::Branch {
-                then_bb: 2,
-                else_bb: 3,
-                ..
-            }
-        ));
-        // Entry guard bb1 should have no Phis left.
-        assert!(
-            !func
-                .blocks
-                .iter()
-                .find(|b| b.id == 1)
-                .unwrap()
-                .insts
-                .iter()
-                .any(|i| matches!(i, IrInst::Phi { .. }))
-        );
-        let prog = IrProgram {
-            functions: vec![func],
-            ..Default::default()
-        };
-        crate::verify::verify_program(&prog).expect("rotated SSA MIR must verify");
-    }
-}
+mod tests;

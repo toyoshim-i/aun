@@ -241,7 +241,7 @@ pub fn optimize_mir_loops_with_policy(
             convert_u32_countup_to_countdown(func);
         }
         if policy.rotate_counted_loops {
-            rotate_counted_loops_with_options(func, size_mode);
+            countdown::rotate_counted_loops_with_ranges(func, size_mode, local_ranges);
         }
         shift_derived_u8_iv(func);
         split_or_accumulators(func);

@@ -204,6 +204,7 @@ impl<'a> EmitCtx<'a> {
             }
         }
         let mut bb_exit_hl_ptr: HashMap<BlockId, Option<(HlBase, i32)>> = HashMap::new();
+        let mut bb_exit_a_val: HashMap<BlockId, Option<ValueId>> = HashMap::new();
 
         for (order_pos, &bb_idx) in bb_order.iter().enumerate() {
             let bb = &func.blocks[bb_idx];
@@ -484,6 +485,49 @@ impl<'a> EmitCtx<'a> {
                     self.hl_ptr = first;
                 }
             }
+            // Forward `A` across a single-predecessor fused 8-bit `cp` branch when this block's
+            // first non-const instruction consumes that exact value directly in `A` (#951).
+            if bb_idx != 0
+                && let Some(preds) = bb_preds.get(&bb.id)
+                && let [pred_id] = preds.as_slice()
+                && let Some(&Some(av)) = bb_exit_a_val.get(pred_id)
+                && !self.val_in_reg.contains_key(&av)
+                && !self.const_vals.contains_key(&av)
+            {
+                let first_non_const = bb.insts[..inst_count].iter().enumerate().find(|(ii, i)| {
+                    !self.fused_skip_insts.contains(&(bb_idx, *ii))
+                        && !matches!(i, IrInst::ConstInt { .. } | IrInst::ConstBool { .. })
+                });
+                let first_uses_av_in_a = first_non_const.is_some_and(|(_, inst)| {
+                    matches!(
+                        inst,
+                        IrInst::BinOp {
+                            op: IrBinOp::Add
+                                | IrBinOp::Sub
+                                | IrBinOp::BitAnd
+                                | IrBinOp::BitOr
+                                | IrBinOp::BitXor,
+                            ty,
+                            lhs,
+                            rhs,
+                            ..
+                        } if program.type_size(ty) == 1
+                            && *lhs == av
+                            && self.const_vals.contains_key(rhs)
+                    )
+                });
+                let used_again_later = first_non_const.is_some_and(|(fi, _)| {
+                    bb.insts[fi + 1..inst_count].iter().any(|i| i.uses_val(av))
+                        || matches!(
+                            bb.term,
+                            Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. }
+                                if v == av
+                        )
+                });
+                if first_uses_av_in_a && !used_again_later {
+                    self.entry_a_val = Some(av);
+                }
+            }
             self.iy_bb_ptr_target = fa.iy_bb_ptrs.get(&bb_idx).copied();
             let in_inner_ix_region = inner_bbs_ref.is_some_and(|inner| inner.contains(&bb.id));
             self.cur_bb_is_tail_return_none = matches!(bb.term, Terminator::Return(None))
@@ -659,6 +703,7 @@ impl<'a> EmitCtx<'a> {
                     (then_bb, else_bb, next_bb_id),
                 );
                 bb_exit_hl_ptr.insert(bb.id, self.hl_ptr);
+                bb_exit_a_val.insert(bb.id, self.last_a_val);
                 continue;
             }
             let mut term_exit_hl = None;

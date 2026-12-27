@@ -704,6 +704,36 @@ fn is_slot_ranged_nonzero(
         })
 }
 
+/// Returns `true` when `hdr_insts` checks unsigned `0 < bound` (`init == 0`, `cmp_op == Lt`,
+/// unsigned `u8`/`u16`, `rhs` loaded from a local slot or unmodified static global) and a
+/// dominating check or declared range already proves `bound != 0` at `header`, so the loop is
+/// guaranteed to execute at least once (`entry_ok`, #951).
+pub(super) fn is_zero_init_lt_proven_entered(
+    func: &IrFunction,
+    cfg: &Cfg,
+    header: BlockId,
+    hdr_insts: &[IrInst],
+    rhs: ValueId,
+    local_ranges: &HashMap<(u32, SlotId), (i64, i64)>,
+) -> bool {
+    if let Some(bound_slot) = hdr_insts.iter().rev().find_map(|i| match i {
+        IrInst::LoadLocal { dst, slot, .. } if *dst == rhs => Some(*slot),
+        _ => None,
+    }) {
+        return is_slot_proven_nonzero_at(func, cfg, header, bound_slot)
+            || is_slot_ranged_nonzero(func, bound_slot, local_ranges);
+    }
+    let id_to_idx: HashMap<BlockId, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
+    let consts = collect_func_consts(func);
+    let global_loads = collect_static_global_loads(func);
+    is_val_proven_nonzero_at(func, cfg, &id_to_idx, &consts, &global_loads, header, rhs)
+}
+
 /// Folds `Branch` terminators that test `slot == 0` / `slot != 0` / `0 < slot`
 /// when a dominating branch already proved `slot` (or its immutable source) non-zero.
 #[cfg(test)]

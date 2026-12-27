@@ -879,10 +879,29 @@ fn rematerialize_in_fn(func: &mut IrFunction, env: &GlobalRematEnv<'_>) -> bool 
 
     let cfg = crate::cfg::Cfg::build(func);
     let mut loop_depth = vec![0usize; n_bbs];
+    let mut bb_in_call_loop = vec![false; n_bbs];
     for lp in cfg.natural_loops() {
+        let loop_has_call = lp.body.iter().any(|bid| {
+            id_to_idx.get(bid).is_some_and(|&bi| {
+                func.blocks[bi].insts.iter().any(|inst| {
+                    matches!(
+                        inst,
+                        IrInst::Call { .. }
+                            | IrInst::CallIndirect { .. }
+                            | IrInst::ExternCall { .. }
+                            | IrInst::InlineAsm { .. }
+                            | IrInst::StateDispatch { .. }
+                            | IrInst::StateTransition { .. }
+                    )
+                })
+            })
+        });
         for &bid in &lp.body {
             if let Some(&bi) = id_to_idx.get(&bid) {
                 loop_depth[bi] += 1;
+                if loop_has_call {
+                    bb_in_call_loop[bi] = true;
+                }
             }
         }
     }
@@ -1013,7 +1032,11 @@ fn rematerialize_in_fn(func: &mut IrFunction, env: &GlobalRematEnv<'_>) -> bool 
 
         let all_targets: Vec<(usize, Option<usize>)> =
             reads.iter().map(|&(rb, ri)| (rb, Some(ri))).collect();
-        if is_unmodified_to(load_bb, load_ii, g, off, load_sz, &all_targets) {
+        if reads
+            .iter()
+            .all(|&(rb, _)| loop_depth[rb] <= loop_depth[load_bb] || bb_in_call_loop[rb])
+            && is_unmodified_to(load_bb, load_ii, g, off, load_sz, &all_targets)
+        {
             remat_slots.insert(slot, (g, off, load_ty.clone()));
             continue;
         }
@@ -2264,6 +2287,133 @@ mod tests {
                 .iter()
                 .any(|i| matches!(i, IrInst::LoadPtr { .. })),
             "issue #603: bb2 must not get a duplicate LoadPtr"
+        );
+    }
+
+    #[test]
+    fn issue951_skips_full_remat_into_call_free_loop() {
+        let mut prog = IrProgram::default();
+        prog.globals.push(make_u8_global("G_N"));
+        let u8t = IrType::Int(IntType::U8);
+        let mut f = make_fn(0, "leaf_loop", u8t.clone());
+        f.locals.push(LocalSlot {
+            id: 0,
+            name: "n".into(),
+            ty: u8t.clone(),
+            mutable: false,
+        });
+        f.locals.push(LocalSlot {
+            id: 1,
+            name: "i".into(),
+            ty: u8t.clone(),
+            mutable: true,
+        });
+        f.blocks.push(BasicBlock {
+            id: 0,
+            insts: vec![
+                IrInst::AddrGlobal { dst: 0, global: 0 },
+                IrInst::LoadPtr {
+                    dst: 1,
+                    addr: 0,
+                    ty: u8t.clone(),
+                    volatile: false,
+                },
+                IrInst::StoreLocal {
+                    slot: 0,
+                    val: 1,
+                    ty: u8t.clone(),
+                },
+                IrInst::ConstInt {
+                    dst: 2,
+                    ty: u8t.clone(),
+                    val: 0,
+                },
+                IrInst::StoreLocal {
+                    slot: 1,
+                    val: 2,
+                    ty: u8t.clone(),
+                },
+            ],
+            term: Terminator::Goto(1),
+        });
+        f.blocks.push(BasicBlock {
+            id: 1,
+            insts: vec![
+                IrInst::LoadLocal {
+                    dst: 3,
+                    slot: 1,
+                    ty: u8t.clone(),
+                },
+                IrInst::LoadLocal {
+                    dst: 4,
+                    slot: 0,
+                    ty: u8t.clone(),
+                },
+                IrInst::BinOp {
+                    dst: 5,
+                    op: IrBinOp::Lt,
+                    mode: ArithMode::Wrapping,
+                    ty: u8t.clone(),
+                    lhs: 3,
+                    rhs: 4,
+                    site_id: 0,
+                },
+            ],
+            term: Terminator::Branch {
+                cond: 5,
+                then_bb: 2,
+                else_bb: 3,
+            },
+        });
+        f.blocks.push(BasicBlock {
+            id: 2,
+            insts: vec![
+                IrInst::LoadLocal {
+                    dst: 6,
+                    slot: 1,
+                    ty: u8t.clone(),
+                },
+                IrInst::ConstInt {
+                    dst: 7,
+                    ty: u8t.clone(),
+                    val: 1,
+                },
+                IrInst::BinOp {
+                    dst: 8,
+                    op: IrBinOp::Add,
+                    mode: ArithMode::Wrapping,
+                    ty: u8t.clone(),
+                    lhs: 6,
+                    rhs: 7,
+                    site_id: 0,
+                },
+                IrInst::StoreLocal {
+                    slot: 1,
+                    val: 8,
+                    ty: u8t.clone(),
+                },
+            ],
+            term: Terminator::Goto(1),
+        });
+        f.blocks.push(BasicBlock {
+            id: 3,
+            insts: vec![IrInst::LoadLocal {
+                dst: 9,
+                slot: 1,
+                ty: u8t,
+            }],
+            term: Terminator::Return(Some(9)),
+        });
+        f.next_val = 10;
+        prog.functions.push(f);
+
+        assert!(!rematerialize_unmodified_global_locals(&mut prog));
+        assert!(
+            !prog.functions[0].blocks[1]
+                .insts
+                .iter()
+                .any(|i| matches!(i, IrInst::LoadPtr { .. })),
+            "issue #951: call-free loop header must not receive a rematerialized global LoadPtr"
         );
     }
 }

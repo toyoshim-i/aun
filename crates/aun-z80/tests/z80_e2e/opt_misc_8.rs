@@ -1382,3 +1382,104 @@ pub fn main() -> u8 {
     cpu.call(&mut hal, out.symbols["__aun_start"], 0, 100_000);
     assert_eq!(cpu.a, 0x3Fu8);
 }
+
+#[test]
+fn issue951_leaf_overlap_loop_keeps_bound_and_y_in_regs_and_handles_page_cross() {
+    let src = r#"
+struct RndState { n_saved: u8, pad: u8 }
+
+static mut G_RND: RndState = RndState { n_saved: 0u8, pad: 0u8 };
+static mut BALL_COL: [u8; 3] = [0u8; 3];
+static mut BALL_Y: [u8; 3] @ 0x80FE;
+
+#[inline(never)]
+fn balls_overlap_rect(col: u8, y: u8, w: u8, h: u8) -> bool {
+    let n: u8 = G_RND.n_saved;
+    if n == 0u8 {
+        return false;
+    }
+    let x1: u8 = col +% w;
+    let y1: u8 = y +% h;
+    for i in 0u8..n {
+        let bx: u8 = BALL_COL[i];
+        if bx < x1 && col < bx +% 2u8 {
+            let by: u8 = BALL_Y[i];
+            if by < y1 && y < by +% 5u8 {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+pub fn main() -> u8 {
+    let mut res: u8 = 0u8;
+    // Case 0: n == 0 -> false
+    G_RND.n_saved = 0u8;
+    if balls_overlap_rect(10u8, 20u8, 4u8, 6u8) {
+        res = res | 1u8;
+    }
+    // Populate 3 balls (BALL_Y crosses page 0x80FE..0x8100 to exercise carry indexing!)
+    G_RND.n_saved = 3u8;
+    BALL_COL[0] = 2u8;
+    BALL_Y[0] = 5u8;
+    BALL_COL[1] = 12u8;
+    BALL_Y[1] = 22u8;
+    BALL_COL[2] = 40u8;
+    BALL_Y[2] = 50u8;
+    // Case 1: overlaps ball 1 (col 12..14, y 22..27 vs rect 10..14, 20..26) -> true (+2)
+    if balls_overlap_rect(10u8, 20u8, 4u8, 6u8) {
+        res = res | 2u8;
+    }
+    // Case 2: overlaps ball 2 at BALL_Y[2] (@ 0x8100, crossed page boundary!) -> true (+4)
+    if balls_overlap_rect(41u8, 52u8, 2u8, 2u8) {
+        res = res | 4u8;
+    }
+    // Case 3: miss (x overlaps ball 1, y does not) -> false (+0)
+    if balls_overlap_rect(10u8, 30u8, 4u8, 4u8) {
+        res = res | 8u8;
+    }
+    res
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #951");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x8000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #951");
+
+    let fn_asm = out
+        .asm_listing
+        .split("\nballs_overlap_rect:\n")
+        .nth(1)
+        .unwrap()
+        .split("\nmain:\n")
+        .next()
+        .unwrap();
+    // Loop bound `n` stays in `B` (not reloaded from G_RND.n_saved inside the loop) and the
+    // loop is rotated so the latch tests `cp b; jr c` directly.
+    assert!(
+        fn_asm.contains("cp b\n    jr c, balls_overlap_rect_"),
+        "issue #951: rotated loop latch must keep bound in B (`cp b; jr c`), got:\n{fn_asm}"
+    );
+    // `y` stays in `E` across the entire loop (`ld a, e; cp d` and `ld a, e; add a, d`),
+    // and the cross-page `BALL_Y[i]` index preserves `E` via carry propagation (`adc a, 0x80; sub l`).
+    assert!(
+        fn_asm.contains("ld a, e\n    cp d") && fn_asm.contains("adc a, 0x80\n    sub l"),
+        "issue #951: `y` must stay in `E` and cross-page 1-byte static index must preserve DE:\n{fn_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 100_000);
+    assert_eq!(cpu.a, 6u8, "expected bits 1|2 (6), got {}", cpu.a);
+}

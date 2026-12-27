@@ -1463,6 +1463,34 @@ impl<'a> EmitCtx<'a> {
                         let lo = (baddr & 0xFF) as u32;
                         lo == 0 || (*len > 0 && lo + *len <= 256)
                     });
+                let preserve_de_u8_static = idx_size == 1
+                    && *elem_size == 1
+                    && self.const_addrs.contains_key(base)
+                    && self
+                        .fa
+                        .reg_alloc
+                        .slot_regs
+                        .values()
+                        .any(|r| r.mask().intersects(crate::regalloc::RegMask::DE))
+                    && !self.func.blocks.iter().any(|b| {
+                        b.insts.iter().any(|i| {
+                            matches!(
+                                i,
+                                IrInst::Call { .. }
+                                    | IrInst::CallIndirect { .. }
+                                    | IrInst::ExternCall { .. }
+                                    | IrInst::StateDispatch { .. }
+                                    | IrInst::StateTransition { .. }
+                            )
+                        })
+                    });
+                let de_clean_carry_u8_byte = !aligned256_fixed_byte
+                    && preserve_de_u8_static
+                    && !need_bounds_check
+                    && self
+                        .const_addrs
+                        .get(base)
+                        .is_some_and(|&(_, is_u)| !(is_u && self.opts.relocatable_ram));
                 let aligned256_sym_expr: Option<crate::lir::SymExpr> = if !aligned256_fixed_byte
                     && idx_size == 1
                     && *elem_size == 1
@@ -1553,6 +1581,21 @@ impl<'a> EmitCtx<'a> {
                         emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
                     }
                     emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::arg(&hi)).unwrap();
+                } else if de_clean_carry_u8_byte {
+                    let baddr = self.const_addrs[base].0;
+                    let hi = (baddr >> 8) as u8;
+                    let lo = (baddr & 0xFF) as u8;
+                    if let Some(r) = reg_idx {
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&r.reg8_name())).unwrap();
+                    } else {
+                        self.emit_load_a_from(eff_index);
+                    }
+                    emit_inst!(self.asm, Add, b::r8(Reg8::A), b::arg(&lo)).unwrap();
+                    emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
+                    emit_inst!(self.asm, Adc, b::r8(Reg8::A), b::arg(&hi)).unwrap();
+                    emit_inst!(self.asm, Sub, b::r8(Reg8::L)).unwrap();
+                    emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
+                    self.last_a_val = None;
                 } else if let Some(sym) = aligned256_sym_expr {
                     if let Some(r) = reg_idx {
                         emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::arg(&r.reg8_name())).unwrap();
@@ -1697,26 +1740,51 @@ impl<'a> EmitCtx<'a> {
 
                     // Bounds check: index < len (eliminated in Release!)
                     if need_bounds_check {
-                        self.runtime_needs.panic_stub = true;
-                        let ok_lbl = self.fresh_label("idx_ok");
-                        emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
-                        emit_inst!(self.asm, Ld, b::r16(Reg16::DE), b::arg(&len)).unwrap();
-                        emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
-                        emit_inst!(self.asm, Sbc, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
-                        emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
-                        emit_inst!(self.asm, Jr, b::r8(Reg8::C), b::arg(&ok_lbl)).unwrap();
-                        emit_inst!(
-                            self.asm,
-                            Ld,
-                            b::r8(Reg8::A),
-                            b::arg(&(PanicCode::Bounds as u8))
-                        )
-                        .unwrap();
-                        emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&site_id)).unwrap();
-                        emit_inst!(self.asm, Call, b::symbol("__aun_panic".to_string())).unwrap();
-                        self.asm
-                            .emit_item(crate::lir::LirItem::Label(ok_lbl.to_string()))
+                        if idx_size == 1 && *len >= 256 {
+                            // Any unsigned `u8` index is strictly less than `len >= 256`.
+                        } else if idx_size == 1 && *len <= 255 {
+                            self.runtime_needs.panic_stub = true;
+                            let ok_lbl = self.fresh_label("idx_ok");
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::L)).unwrap();
+                            emit_inst!(self.asm, Cp, b::arg(&(*len as u8))).unwrap();
+                            emit_inst!(self.asm, Jr, b::r8(Reg8::C), b::arg(&ok_lbl)).unwrap();
+                            emit_inst!(
+                                self.asm,
+                                Ld,
+                                b::r8(Reg8::A),
+                                b::arg(&(PanicCode::Bounds as u8))
+                            )
                             .unwrap();
+                            emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&site_id)).unwrap();
+                            emit_inst!(self.asm, Call, b::symbol("__aun_panic".to_string()))
+                                .unwrap();
+                            self.asm
+                                .emit_item(crate::lir::LirItem::Label(ok_lbl.to_string()))
+                                .unwrap();
+                        } else {
+                            self.runtime_needs.panic_stub = true;
+                            let ok_lbl = self.fresh_label("idx_ok");
+                            emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                            emit_inst!(self.asm, Ld, b::r16(Reg16::DE), b::arg(&len)).unwrap();
+                            emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
+                            emit_inst!(self.asm, Sbc, b::r16(Reg16::HL), b::r16(Reg16::DE))
+                                .unwrap();
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+                            emit_inst!(self.asm, Jr, b::r8(Reg8::C), b::arg(&ok_lbl)).unwrap();
+                            emit_inst!(
+                                self.asm,
+                                Ld,
+                                b::r8(Reg8::A),
+                                b::arg(&(PanicCode::Bounds as u8))
+                            )
+                            .unwrap();
+                            emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&site_id)).unwrap();
+                            emit_inst!(self.asm, Call, b::symbol("__aun_panic".to_string()))
+                                .unwrap();
+                            self.asm
+                                .emit_item(crate::lir::LirItem::Label(ok_lbl.to_string()))
+                                .unwrap();
+                        }
                     }
 
                     // Multiply HL by constant elem_size (use 8-bit inline for small arrays,
@@ -1736,9 +1804,10 @@ impl<'a> EmitCtx<'a> {
                     }
                 }
 
-                // Add base address (already added for `compact_ix_byte` / `aligned256_*` / `two_elem_select`)
+                // Add base address (already added for `compact_ix_byte` / `aligned256_*` / `de_clean_carry_u8_byte` / `two_elem_select`)
                 if compact_ix_byte
                     || aligned256_fixed_byte
+                    || de_clean_carry_u8_byte
                     || aligned256_sym_byte
                     || two_elem_select
                 {
@@ -1836,10 +1905,34 @@ impl<'a> EmitCtx<'a> {
                         emit_inst!(self.asm, Add, b::r8(Reg8::A), b::imm(u16::from(hi))).unwrap();
                         emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
                         self.last_a_val = None;
+                    } else if preserve_de_u8_static && !(is_u && self.opts.relocatable_ram) {
+                        let lo = (baddr & 0xFF) as u8;
+                        if lo == 0 || (*len > 0 && (lo as u32) + *len <= 256) {
+                            if lo != 0 {
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::L)).unwrap();
+                                emit_inst!(self.asm, Add, b::r8(Reg8::A), b::arg(&lo)).unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
+                            }
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::arg(&hi)).unwrap();
+                        } else {
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::L)).unwrap();
+                            emit_inst!(self.asm, Add, b::r8(Reg8::A), b::arg(&lo)).unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
+                            emit_inst!(self.asm, Adc, b::r8(Reg8::A), b::arg(&hi)).unwrap();
+                            emit_inst!(self.asm, Sub, b::r8(Reg8::L)).unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
+                        }
+                        self.last_a_val = None;
                     } else {
                         let b_imm = self.fmt_addr_imm(baddr, is_u);
+                        if preserve_de_u8_static {
+                            emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
+                        }
                         emit_inst!(self.asm, Ld, b::r16(Reg16::DE), b::arg(&b_imm)).unwrap();
                         emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
+                        if preserve_de_u8_static {
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::DE)).unwrap();
+                        }
                     }
                 } else if let Some((sym, off)) = self.rom_addrs.get(base) {
                     if *off == 0 {

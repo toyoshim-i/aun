@@ -835,6 +835,21 @@ pub fn allocate_fn_regs_full(
     // Values proven to be compile-time constant RAM addresses (`AddrLocal`/`AddrGlobal` + const
     // `FieldAddr`) so `FieldAddr` and <=2-byte non-volatile `LoadPtr`/`StorePtr` emit no `DE` clobber.
     let mut const_addr_vals: HashSet<ValueId> = HashSet::new();
+    let fn_has_calls = func.blocks.iter().any(|bb| {
+        bb.insts.iter().any(|inst| {
+            matches!(
+                inst,
+                IrInst::Call { .. }
+                    | IrInst::CallIndirect { .. }
+                    | IrInst::ExternCall { .. }
+                    | IrInst::StateDispatch { .. }
+                    | IrInst::StateTransition { .. }
+            )
+        })
+    });
+    // Values whose MIR type is 1-byte (`u8`/`i8`/`bool`), so `IndexAddr(const_addr, u8_idx, elem_size=1)`
+    // can be lowered without clobbering `DE` in call-free leaf functions (`local_addr.rs`).
+    let mut u8_vals: HashSet<ValueId> = HashSet::new();
     let mut use_sets: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); func.blocks.len()];
     let mut def_sets: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); func.blocks.len()];
 
@@ -843,8 +858,24 @@ pub fn allocate_fn_regs_full(
         let bw = bb_weight[bi];
         for inst in &bb.insts {
             match inst {
-                IrInst::ConstInt { dst, val, .. } => {
+                IrInst::ConstInt { dst, ty, val } => {
                     const_ints.insert(*dst, *val);
+                    if program.type_size(ty) == 1 {
+                        u8_vals.insert(*dst);
+                    }
+                }
+                IrInst::ConstBool { dst, .. } => {
+                    u8_vals.insert(*dst);
+                }
+                IrInst::LoadPtr { dst, ty, .. }
+                | IrInst::BinOp { dst, ty, .. }
+                | IrInst::UnOp { dst, ty, .. }
+                    if program.type_size(ty) == 1 =>
+                {
+                    u8_vals.insert(*dst);
+                }
+                IrInst::Cast { dst, to_ty, .. } if program.type_size(to_ty) == 1 => {
+                    u8_vals.insert(*dst);
                 }
                 IrInst::AddrLocal { dst, slot } => {
                     if let Some(f) = addr_taken.get_mut(*slot as usize) {
@@ -858,7 +889,10 @@ pub fn allocate_fn_regs_full(
                         const_addr_vals.insert(*dst);
                     }
                 }
-                IrInst::LoadLocal { dst, slot, .. } => {
+                IrInst::LoadLocal { dst, slot, ty } => {
+                    if program.type_size(ty) == 1 {
+                        u8_vals.insert(*dst);
+                    }
                     if ix_excluded_slots.contains(slot) || iy_stepped_slots.contains(slot) {
                         ix_vals.insert(*dst, 0);
                     }
@@ -1714,6 +1748,16 @@ pub fn allocate_fn_regs_full(
                     let ix_or_iy_de_clean = match other {
                         IrInst::FieldAddr { dst, .. } => {
                             ix_vals.contains_key(dst) || const_addr_vals.contains(dst)
+                        }
+                        IrInst::IndexAddr {
+                            base,
+                            index,
+                            elem_size: 1,
+                            ..
+                        } => {
+                            !fn_has_calls
+                                && const_addr_vals.contains(base)
+                                && u8_vals.contains(index)
                         }
                         IrInst::LoadPtr {
                             addr,
