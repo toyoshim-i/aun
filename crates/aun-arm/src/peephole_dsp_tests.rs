@@ -1,5 +1,3 @@
-use super::*;
-
 #[test]
 fn issue348_out_of_line_two_step_sdm_clamp_if_converts_to_straight_line_it() {
     let asm = "\
@@ -20,7 +18,7 @@ __bb11:
     mov r4, r0
     b __bb13
 ";
-    let out = if_convert_out_of_line_clamps(asm);
+    let out = crate::peephole::sat_it::if_convert_out_of_line_clamps(asm);
     assert!(
         out.contains("    cmp r4, #1\n    it lt\n    movlt r4, #1\n    cmp r4, #123\n    it gt\n    movgt r4, #123\n__bb13:"),
         "issue #348: expected straight-line 6-insn IT clamp:\n{out}"

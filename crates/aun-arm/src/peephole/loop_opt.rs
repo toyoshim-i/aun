@@ -702,10 +702,3 @@ pub(crate) fn collapse_it_sat_clamps_lir(insts: &mut Vec<ArmInst>) {
     }
     *insts = out;
 }
-
-/// Text wrapper for `peephole/mod.rs` until Phase 4.3.2f runs on a single typed stream.
-pub(crate) fn collapse_it_sat_clamps(asm: &str) -> String {
-    let mut insts = parse_stream(asm);
-    collapse_it_sat_clamps_lir(&mut insts);
-    render_stream(&insts, true)
-}

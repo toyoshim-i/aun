@@ -1250,12 +1250,6 @@ pub(crate) fn collapse_fallthrough_out_of_line_sat_clamps_lir(insts: &mut Vec<Ar
     retain_not_deleted(insts, &delete);
 }
 
-pub(crate) fn collapse_fallthrough_out_of_line_sat_clamps(asm: &str) -> String {
-    let mut insts = parse_stream(asm);
-    collapse_fallthrough_out_of_line_sat_clamps_lir(&mut insts);
-    render_stream(&insts, true)
-}
-
 /// Runs post-SAT / post-DSP cleanups on typed `Vec<ArmInst>` per function chunk, bridging
 /// cleanly with `peephole_cfg` and `peephole_dsp` until Phase 4.3.2d completes the unified
 /// single-parse typed LIR pipeline.
