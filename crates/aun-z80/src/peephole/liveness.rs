@@ -118,6 +118,7 @@ pub(super) fn known_runtime_call_abi(target: &str) -> Option<(RegSet, RegSet)> {
     let b = RegSet::r8(Reg8::B);
     let d = RegSet::r8(Reg8::D);
     let e = RegSet::r8(Reg8::E);
+    let l = RegSet::r8(Reg8::L);
     let bc = RegSet::r16(Reg16::BC);
     let de = RegSet::r16(Reg16::DE);
     let hl = RegSet::r16(Reg16::HL);
@@ -129,6 +130,8 @@ pub(super) fn known_runtime_call_abi(target: &str) -> Option<(RegSet, RegSet)> {
         }
         "__aun_sdiv8" | "__aun_srem8" => Some((a | e, a | bc | de)),
         "__aun_udiv8" | "__aun_urem8" | "__aun_mul8" => Some((a | e, a | b | d | e)),
+        "__aun_ctz8" | "__aun_ctz8_nz" | "__aun_clz8" | "__aun_clz8_nz" => Some((a, a | l)),
+        "__aun_ctz16" | "__aun_ctz16_nz" | "__aun_clz16" | "__aun_clz16_nz" => Some((hl, a | hl)),
         _ => None,
     }
 }

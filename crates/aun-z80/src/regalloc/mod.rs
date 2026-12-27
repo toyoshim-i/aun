@@ -242,6 +242,7 @@ fn inst_de_clobber_mask(
                 RegMask::DE
             }
         }
+        IrInst::BitCount { .. } => RegMask::NONE,
         IrInst::Cast { from_ty, to_ty, .. } => {
             let fixed_shift: i8 = match (from_ty, to_ty) {
                 (IrType::Int(_), IrType::Fixed { frac_bits, .. }) => *frac_bits as i8,
@@ -865,7 +866,7 @@ pub fn allocate_fn_regs_full(
                         u8_vals.insert(*dst);
                     }
                 }
-                IrInst::ConstBool { dst, .. } => {
+                IrInst::ConstBool { dst, .. } | IrInst::BitCount { dst, .. } => {
                     u8_vals.insert(*dst);
                 }
                 IrInst::LoadPtr { dst, ty, .. }

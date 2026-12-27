@@ -46,6 +46,7 @@ fn scalar_def_ty(inst: &IrInst) -> Option<IrType> {
             }
         }
         IrInst::UnOp { ty, .. } => ty.clone(),
+        IrInst::BitCount { .. } => IrType::Int(crate::IntType::U8),
         IrInst::Cast { to_ty, .. } => to_ty.clone(),
         IrInst::LoadPtr { ty, .. } => ty.clone(),
         IrInst::FixedInt { base, .. } => IrType::Int(*base),

@@ -1184,6 +1184,9 @@ pub fn promote_multi_use_ssa_to_slots(
                 IrInst::UnOp { dst, ty, .. } if is_promotable_scalar(ty) => {
                     defs.insert(*dst, (bi, ii, DefKind::Computed(ty.clone())));
                 }
+                IrInst::BitCount { dst, .. } => {
+                    defs.insert(*dst, (bi, ii, DefKind::Computed(IrType::Int(IntType::U8))));
+                }
                 IrInst::Cast {
                     dst, val, to_ty, ..
                 } => {

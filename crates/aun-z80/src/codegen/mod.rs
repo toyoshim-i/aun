@@ -201,6 +201,7 @@ pub(super) struct RuntimeNeeds {
     pub sdiv16: bool,
     pub udiv8: bool,
     pub sdiv8: bool,
+    pub bitcount: u8,
     pub bcd_from_int: BTreeSet<(aun_ir::IntType, u8)>,
     pub trampolines: BTreeSet<TrampolineKey>,
 }
@@ -216,6 +217,7 @@ pub(super) struct EmitGlobalEnv<'a> {
     pub use_cmp_s16_helper: bool,
     pub use_memzero_helper: bool,
     pub use_mul16_helper: bool,
+    pub size_bitcount_mask: u8,
     pub plan: &'a OverlayPlan,
     pub resolved_overlay_syms: &'a HashMap<String, u16>,
     pub pass1_placeholders: bool,
@@ -484,6 +486,7 @@ pub(super) struct EmitCtx<'a> {
     pub cmp_s16_helper_mode: binop::CmpS16HelperMode,
     pub use_memzero_helper: bool,
     pub use_mul16_helper: bool,
+    pub size_bitcount_mask: u8,
     pub tail_jumped_trampoline: bool,
     pub tail_cold_stubs: LirEmission,
     pub runtime_needs: &'a mut RuntimeNeeds,
@@ -1328,6 +1331,7 @@ pub fn emit_z80_lir_with_overlays(
     let (memzero8_sites, memzero16_sites) = count_size_memzero_sites(program, layout);
     let use_memzero_helper = memzero8_sites + memzero16_sites >= 2;
     let use_mul16_helper = count_size_mul16_sites(program, analysis) >= 2;
+    let size_bitcount_mask = runtime::count_size_bitcount_mask(program);
     let env = EmitGlobalEnv {
         program,
         analysis,
@@ -1338,6 +1342,7 @@ pub fn emit_z80_lir_with_overlays(
         use_cmp_s16_helper,
         use_memzero_helper,
         use_mul16_helper,
+        size_bitcount_mask,
         plan,
         resolved_overlay_syms,
         pass1_placeholders,
@@ -1416,64 +1421,18 @@ pub fn emit_z80_lir_with_overlays(
     } else if need_memzero {
         runtime::emit_memzero_helper(&mut asm, false);
     }
-    if runtime_needs.mul8 {
-        runtime::emit_mul8_helper(&mut asm);
-    }
-    if runtime_needs.mul16 || (use_mul16_helper && !plan.blobs.is_empty()) {
-        runtime::emit_mul16_helper(&mut asm);
-    }
-    if runtime_needs.mul16x8 || (use_mul16_helper && !plan.blobs.is_empty()) {
-        runtime::emit_mul16x8_helper(&mut asm);
-    }
-    if runtime_needs.mul32 {
-        runtime::emit_mul32_helper(&mut asm);
-    }
-    if runtime_needs.mulu16_32 || runtime_needs.muls16_32 {
-        runtime::emit_mulu16_32_helper(&mut asm);
-    }
-    if runtime_needs.muls16_32 {
-        runtime::emit_muls16_32_helper(&mut asm);
-    }
-    runtime::emit_mulfix16_helpers(&mut asm, &runtime_needs, |_| false);
-    bcd::emit_bcd_from_int_helpers(
+    runtime::emit_arith_helpers(
         &mut asm,
-        &runtime_needs.bcd_from_int,
-        |_| false,
+        &runtime_needs,
         program.opt_goal == aun_ir::OptGoal::Size,
+        use_mul16_helper && !plan.blobs.is_empty(),
+        if !plan.blobs.is_empty() {
+            size_bitcount_mask
+        } else {
+            0
+        },
+        |_| false,
     );
-    if runtime_needs.umulsat {
-        runtime::emit_umulsat_helper(&mut asm);
-    }
-    if runtime_needs.smulsat {
-        runtime::emit_smulsat_helper(&mut asm);
-    }
-    if runtime_needs.umulsat32 || runtime_needs.smulsat32 {
-        runtime::emit_umulsat32_helper(&mut asm);
-    }
-    if runtime_needs.smulsat32 {
-        runtime::emit_smulsat32_helper(&mut asm);
-    }
-    if runtime_needs.udiv32_8 {
-        runtime::emit_udiv32_8_helper(&mut asm);
-    }
-    if runtime_needs.udiv32 || runtime_needs.sdiv32 {
-        runtime::emit_udiv32_helper(&mut asm);
-    }
-    if runtime_needs.sdiv32 {
-        runtime::emit_sdiv32_helper(&mut asm);
-    }
-    if runtime_needs.udiv16 || runtime_needs.sdiv16 {
-        runtime::emit_udiv16_helper(&mut asm);
-    }
-    if runtime_needs.sdiv16 {
-        runtime::emit_sdiv16_helper(&mut asm);
-    }
-    if runtime_needs.udiv8 || runtime_needs.sdiv8 {
-        runtime::emit_udiv8_helper(&mut asm);
-    }
-    if runtime_needs.sdiv8 {
-        runtime::emit_sdiv8_helper(&mut asm);
-    }
 
     // Emit shared `__aun_mul_a_<k>` / `__aun_mul_hl_<k>` helpers (clobbers HL, DE; preserves A/BC/IX)
     for &k in &shared_muls {
@@ -1803,6 +1762,7 @@ pub fn emit_overlay_blob_body_z80_lir(
     let (memzero8_sites, memzero16_sites) = count_size_memzero_sites(program, layout);
     let use_memzero_helper = memzero8_sites + memzero16_sites >= 2;
     let use_mul16_helper = count_size_mul16_sites(program, analysis) >= 2;
+    let size_bitcount_mask = runtime::count_size_bitcount_mask(program);
     let env = EmitGlobalEnv {
         program,
         analysis,
@@ -1813,6 +1773,7 @@ pub fn emit_overlay_blob_body_z80_lir(
         use_cmp_s16_helper,
         use_memzero_helper,
         use_mul16_helper,
+        size_bitcount_mask,
         plan,
         resolved_overlay_syms: &empty_resolved,
         pass1_placeholders: false,
@@ -1910,76 +1871,14 @@ pub fn emit_overlay_blob_body_z80_lir(
     } else if runtime_needs.memzero && !available_runtime_helpers.contains("__aun_memzero") {
         runtime::emit_memzero_helper(&mut asm, false);
     }
-    if runtime_needs.mul8 && !available_runtime_helpers.contains("__aun_mul8") {
-        runtime::emit_mul8_helper(&mut asm);
-    }
-    if runtime_needs.mul16 && !available_runtime_helpers.contains("__aun_mul16") {
-        runtime::emit_mul16_helper(&mut asm);
-    }
-    if runtime_needs.mul16x8 && !available_runtime_helpers.contains("__aun_mul16x8") {
-        runtime::emit_mul16x8_helper(&mut asm);
-    }
-    if runtime_needs.mul32 && !available_runtime_helpers.contains("__aun_mul32") {
-        runtime::emit_mul32_helper(&mut asm);
-    }
-    if (runtime_needs.mulu16_32 || runtime_needs.muls16_32)
-        && !available_runtime_helpers.contains("__aun_mulu16_32")
-    {
-        runtime::emit_mulu16_32_helper(&mut asm);
-    }
-    if runtime_needs.muls16_32 && !available_runtime_helpers.contains("__aun_muls16_32") {
-        runtime::emit_muls16_32_helper(&mut asm);
-    }
-    runtime::emit_mulfix16_helpers(&mut asm, &runtime_needs, |n| {
-        available_runtime_helpers.contains(n)
-    });
-    bcd::emit_bcd_from_int_helpers(
+    runtime::emit_arith_helpers(
         &mut asm,
-        &runtime_needs.bcd_from_int,
-        |name| available_runtime_helpers.contains(name),
+        &runtime_needs,
         program.opt_goal == aun_ir::OptGoal::Size,
+        false,
+        0,
+        |name| available_runtime_helpers.contains(name),
     );
-    if runtime_needs.umulsat && !available_runtime_helpers.contains("__aun_umulsat16") {
-        runtime::emit_umulsat_helper(&mut asm);
-    }
-    if runtime_needs.smulsat && !available_runtime_helpers.contains("__aun_smulsat16") {
-        runtime::emit_smulsat_helper(&mut asm);
-    }
-    if (runtime_needs.umulsat32 || runtime_needs.smulsat32)
-        && !available_runtime_helpers.contains("__aun_umulsat32")
-    {
-        runtime::emit_umulsat32_helper(&mut asm);
-    }
-    if runtime_needs.smulsat32 && !available_runtime_helpers.contains("__aun_smulsat32") {
-        runtime::emit_smulsat32_helper(&mut asm);
-    }
-    if runtime_needs.udiv32_8 && !available_runtime_helpers.contains("__aun_udivrem32_8") {
-        runtime::emit_udiv32_8_helper(&mut asm);
-    }
-    if (runtime_needs.udiv32 || runtime_needs.sdiv32)
-        && !available_runtime_helpers.contains("__aun_udiv32")
-    {
-        runtime::emit_udiv32_helper(&mut asm);
-    }
-    if runtime_needs.sdiv32 && !available_runtime_helpers.contains("__aun_sdiv32") {
-        runtime::emit_sdiv32_helper(&mut asm);
-    }
-    if (runtime_needs.udiv16 || runtime_needs.sdiv16)
-        && !available_runtime_helpers.contains("__aun_udiv16")
-    {
-        runtime::emit_udiv16_helper(&mut asm);
-    }
-    if runtime_needs.sdiv16 && !available_runtime_helpers.contains("__aun_sdiv16") {
-        runtime::emit_sdiv16_helper(&mut asm);
-    }
-    if (runtime_needs.udiv8 || runtime_needs.sdiv8)
-        && !available_runtime_helpers.contains("__aun_udiv8")
-    {
-        runtime::emit_udiv8_helper(&mut asm);
-    }
-    if runtime_needs.sdiv8 && !available_runtime_helpers.contains("__aun_sdiv8") {
-        runtime::emit_sdiv8_helper(&mut asm);
-    }
     if runtime_needs.panic_stub && !available_runtime_helpers.contains("__aun_panic") {
         asm.emit_item(crate::lir::LirItem::Blank).unwrap();
         asm.emit_item(crate::lir::LirItem::Label("__aun_panic".to_string()))
@@ -2125,6 +2024,7 @@ pub fn emit_overlay_z80_lir(
     let (memzero8_sites, memzero16_sites) = count_size_memzero_sites(program, layout);
     let use_memzero_helper = memzero8_sites + memzero16_sites >= 2;
     let use_mul16_helper = count_size_mul16_sites(program, analysis) >= 2;
+    let size_bitcount_mask = runtime::count_size_bitcount_mask(program);
     let env = EmitGlobalEnv {
         program,
         analysis,
@@ -2135,6 +2035,7 @@ pub fn emit_overlay_z80_lir(
         use_cmp_s16_helper,
         use_memzero_helper,
         use_mul16_helper,
+        size_bitcount_mask,
         plan: &plan,
         resolved_overlay_syms: &empty_resolved,
         pass1_placeholders: false,
@@ -2154,75 +2055,14 @@ pub fn emit_overlay_z80_lir(
     } else if runtime_needs.memzero && !resident_symbols.contains_key("__aun_memzero") {
         runtime::emit_memzero_helper(&mut asm, false);
     }
-    if runtime_needs.mul8 && !resident_symbols.contains_key("__aun_mul8") {
-        runtime::emit_mul8_helper(&mut asm);
-    }
-    if runtime_needs.mul16 && !resident_symbols.contains_key("__aun_mul16") {
-        runtime::emit_mul16_helper(&mut asm);
-    }
-    if runtime_needs.mul16x8 && !resident_symbols.contains_key("__aun_mul16x8") {
-        runtime::emit_mul16x8_helper(&mut asm);
-    }
-    if runtime_needs.mul32 && !resident_symbols.contains_key("__aun_mul32") {
-        runtime::emit_mul32_helper(&mut asm);
-    }
-    if (runtime_needs.mulu16_32 || runtime_needs.muls16_32)
-        && !resident_symbols.contains_key("__aun_mulu16_32")
-    {
-        runtime::emit_mulu16_32_helper(&mut asm);
-    }
-    if runtime_needs.muls16_32 && !resident_symbols.contains_key("__aun_muls16_32") {
-        runtime::emit_muls16_32_helper(&mut asm);
-    }
-    runtime::emit_mulfix16_helpers(&mut asm, &runtime_needs, |n| {
-        resident_symbols.contains_key(n)
-    });
-    bcd::emit_bcd_from_int_helpers(
+    runtime::emit_arith_helpers(
         &mut asm,
-        &runtime_needs.bcd_from_int,
-        |name| resident_symbols.contains_key(name),
+        &runtime_needs,
         program.opt_goal == aun_ir::OptGoal::Size,
+        false,
+        0,
+        |name| resident_symbols.contains_key(name),
     );
-    if runtime_needs.umulsat && !resident_symbols.contains_key("__aun_umulsat16") {
-        runtime::emit_umulsat_helper(&mut asm);
-    }
-    if runtime_needs.smulsat && !resident_symbols.contains_key("__aun_smulsat16") {
-        runtime::emit_smulsat_helper(&mut asm);
-    }
-    if (runtime_needs.umulsat32 || runtime_needs.smulsat32)
-        && !resident_symbols.contains_key("__aun_umulsat32")
-    {
-        runtime::emit_umulsat32_helper(&mut asm);
-    }
-    if runtime_needs.smulsat32 && !resident_symbols.contains_key("__aun_smulsat32") {
-        runtime::emit_smulsat32_helper(&mut asm);
-    }
-    if runtime_needs.udiv32_8 && !resident_symbols.contains_key("__aun_udivrem32_8") {
-        runtime::emit_udiv32_8_helper(&mut asm);
-    }
-    if (runtime_needs.udiv32 || runtime_needs.sdiv32)
-        && !resident_symbols.contains_key("__aun_udiv32")
-    {
-        runtime::emit_udiv32_helper(&mut asm);
-    }
-    if runtime_needs.sdiv32 && !resident_symbols.contains_key("__aun_sdiv32") {
-        runtime::emit_sdiv32_helper(&mut asm);
-    }
-    if (runtime_needs.udiv16 || runtime_needs.sdiv16)
-        && !resident_symbols.contains_key("__aun_udiv16")
-    {
-        runtime::emit_udiv16_helper(&mut asm);
-    }
-    if runtime_needs.sdiv16 && !resident_symbols.contains_key("__aun_sdiv16") {
-        runtime::emit_sdiv16_helper(&mut asm);
-    }
-    if (runtime_needs.udiv8 || runtime_needs.sdiv8) && !resident_symbols.contains_key("__aun_udiv8")
-    {
-        runtime::emit_udiv8_helper(&mut asm);
-    }
-    if runtime_needs.sdiv8 && !resident_symbols.contains_key("__aun_sdiv8") {
-        runtime::emit_sdiv8_helper(&mut asm);
-    }
 
     Ok(asm)
 }

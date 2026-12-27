@@ -251,6 +251,37 @@ pub(super) fn emit_inst(
             }
             emit_val_write(ctx, fb, f, locs, *dst, tsz);
         }
+        IrInst::BitCount {
+            dst,
+            op,
+            src_ty,
+            val,
+            non_zero,
+        } => {
+            let sz = src_ty.byte_size();
+            let bits = i32::from(src_ty.bit_width());
+            emit_val_read(ctx, fb, f, locs, *val, sz, false);
+            match op {
+                aun_ir::BitCountOp::Ctz => {
+                    if !*non_zero && bits < 32 {
+                        fb.i32_const(1i32 << bits);
+                        fb.i32_or();
+                    }
+                    fb.i32_ctz();
+                }
+                aun_ir::BitCountOp::Clz => {
+                    fb.i32_clz();
+                    if bits < 32 {
+                        fb.i32_const(32 - bits);
+                        fb.i32_sub();
+                    }
+                }
+                aun_ir::BitCountOp::Popcnt => {
+                    fb.i32_popcnt();
+                }
+            }
+            emit_val_write(ctx, fb, f, locs, *dst, 1);
+        }
         IrInst::UnOp {
             dst, op, ty, val, ..
         } => {

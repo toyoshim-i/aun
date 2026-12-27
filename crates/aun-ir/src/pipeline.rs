@@ -39,6 +39,34 @@ pub enum ScalarScheduleMode {
     LoopShadowAndSink,
 }
 
+/// Maximum integer byte width per bit-counting intrinsic natively lowered by a backend
+/// (`0` = unsupported; `1` = `u8`; `2` = `u8`/`u16`; `4` = `u8`/`u16`/`u32`).
+/// Unsupported `(op, src_ty)` pairs are lowered to portable MIR loops in [`prepare`] (#963).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeBitCountSupport {
+    pub ctz_max_bytes: u8,
+    pub clz_max_bytes: u8,
+    pub popcnt_max_bytes: u8,
+}
+
+impl NativeBitCountSupport {
+    pub const NONE: Self = Self {
+        ctz_max_bytes: 0,
+        clz_max_bytes: 0,
+        popcnt_max_bytes: 0,
+    };
+
+    pub const fn supports(self, op: crate::BitCountOp, ty: crate::IntType) -> bool {
+        let sz = ty.byte_size() as u8;
+        let max = match op {
+            crate::BitCountOp::Ctz => self.ctz_max_bytes,
+            crate::BitCountOp::Clz => self.clz_max_bytes,
+            crate::BitCountOp::Popcnt => self.popcnt_max_bytes,
+        };
+        sz <= max
+    }
+}
+
 /// Declarative per-ISA middle-end optimization profile.
 ///
 /// Defined via an exhaustive `match` in [`TargetArch::opt_profile`] so adding a new
@@ -78,6 +106,9 @@ pub struct TargetOptProfile {
     /// Whether the backend natively lowers [`Terminator::Switch`]. When `false`, [`prepare`]
     /// runs portable fallback lowering [`crate::switch_detect::lower_switches_to_branches`].
     pub has_native_switch: bool,
+    /// Per-op maximum integer width natively lowered from [`IrInst::BitCount`] (#963).
+    /// Unsupported operations are lowered to portable MIR loops in [`prepare`].
+    pub native_bitcount: NativeBitCountSupport,
     /// Optional default target variant synthesized when preparing a target-less program.
     pub default_target_variant: Option<&'static str>,
 }
@@ -103,6 +134,11 @@ impl TargetArch {
                 select_form_mode: SelectFormMode::Basic,
                 scalar_schedule_mode: ScalarScheduleMode::None,
                 has_native_switch: false,
+                native_bitcount: NativeBitCountSupport {
+                    ctz_max_bytes: 2,
+                    clz_max_bytes: 2,
+                    popcnt_max_bytes: 0,
+                },
                 default_target_variant: None,
             },
             TargetArch::Mcs51 => TargetOptProfile {
@@ -119,6 +155,7 @@ impl TargetArch {
                 select_form_mode: SelectFormMode::Basic,
                 scalar_schedule_mode: ScalarScheduleMode::None,
                 has_native_switch: false,
+                native_bitcount: NativeBitCountSupport::NONE,
                 default_target_variant: None,
             },
             TargetArch::Mos6502 => TargetOptProfile {
@@ -139,6 +176,7 @@ impl TargetArch {
                 select_form_mode: SelectFormMode::Basic,
                 scalar_schedule_mode: ScalarScheduleMode::None,
                 has_native_switch: false,
+                native_bitcount: NativeBitCountSupport::NONE,
                 default_target_variant: None,
             },
             TargetArch::Wdc65816 => TargetOptProfile {
@@ -155,6 +193,7 @@ impl TargetArch {
                 select_form_mode: SelectFormMode::Basic,
                 scalar_schedule_mode: ScalarScheduleMode::None,
                 has_native_switch: false,
+                native_bitcount: NativeBitCountSupport::NONE,
                 default_target_variant: None,
             },
             TargetArch::Spc700 => TargetOptProfile {
@@ -171,6 +210,7 @@ impl TargetArch {
                 select_form_mode: SelectFormMode::Basic,
                 scalar_schedule_mode: ScalarScheduleMode::None,
                 has_native_switch: false,
+                native_bitcount: NativeBitCountSupport::NONE,
                 default_target_variant: None,
             },
             TargetArch::M68k => TargetOptProfile {
@@ -188,6 +228,7 @@ impl TargetArch {
                 select_form_mode: SelectFormMode::Basic,
                 scalar_schedule_mode: ScalarScheduleMode::None,
                 has_native_switch: false,
+                native_bitcount: NativeBitCountSupport::NONE,
                 default_target_variant: None,
             },
             TargetArch::I8086 => TargetOptProfile {
@@ -205,6 +246,7 @@ impl TargetArch {
                 select_form_mode: SelectFormMode::Basic,
                 scalar_schedule_mode: ScalarScheduleMode::None,
                 has_native_switch: false,
+                native_bitcount: NativeBitCountSupport::NONE,
                 default_target_variant: None,
             },
             TargetArch::Arm => TargetOptProfile {
@@ -224,6 +266,7 @@ impl TargetArch {
                 },
                 scalar_schedule_mode: ScalarScheduleMode::ProductAndButterfly,
                 has_native_switch: false,
+                native_bitcount: NativeBitCountSupport::NONE,
                 default_target_variant: None,
             },
             TargetArch::Aarch64 => TargetOptProfile {
@@ -241,6 +284,7 @@ impl TargetArch {
                 select_form_mode: SelectFormMode::Basic,
                 scalar_schedule_mode: ScalarScheduleMode::None,
                 has_native_switch: false,
+                native_bitcount: NativeBitCountSupport::NONE,
                 default_target_variant: None,
             },
             TargetArch::Pi32v2 => TargetOptProfile {
@@ -261,6 +305,7 @@ impl TargetArch {
                 },
                 scalar_schedule_mode: ScalarScheduleMode::LoopShadowAndSink,
                 has_native_switch: false,
+                native_bitcount: NativeBitCountSupport::NONE,
                 default_target_variant: Some("r3"),
             },
             TargetArch::Wasm32 => TargetOptProfile {
@@ -278,6 +323,11 @@ impl TargetArch {
                 select_form_mode: SelectFormMode::Basic,
                 scalar_schedule_mode: ScalarScheduleMode::None,
                 has_native_switch: false,
+                native_bitcount: NativeBitCountSupport {
+                    ctz_max_bytes: 4,
+                    clz_max_bytes: 4,
+                    popcnt_max_bytes: 4,
+                },
                 default_target_variant: None,
             },
         }
@@ -482,6 +532,13 @@ where
         AssertKind::Range => opts.check_range,
         AssertKind::Bounds => opts.check_bounds,
     });
+
+    if crate::bitcount::lower_portable(&mut prog, |op, ty| profile.native_bitcount.supports(op, ty))
+    {
+        crate::parallel::par_for_each_mut_vec(&mut prog.functions, |_, func| {
+            crate::opt::run_cleanup_loop(func, &opt_config);
+        });
+    }
 
     if profile.split_slice_params {
         crate::slice_params::split_slice_params(&mut prog, &opt_config);

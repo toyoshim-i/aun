@@ -119,6 +119,7 @@ fn is_speculatively_hoistable_compute(inst: &IrInst) -> bool {
         | IrInst::AddrGlobal { .. }
         | IrInst::FieldAddr { .. }
         | IrInst::Cast { .. }
+        | IrInst::BitCount { .. }
         | IrInst::FixedInt { .. }
         | IrInst::Select { .. }
         | IrInst::MakeSlice { .. }

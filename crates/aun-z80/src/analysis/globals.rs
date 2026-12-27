@@ -1310,7 +1310,9 @@ pub(crate) fn is_const_always_folded(
                         }
                     }
                 }
-                IrInst::UnOp { val: v, .. } | IrInst::Cast { val: v, .. } => *v == val,
+                IrInst::UnOp { val: v, .. }
+                | IrInst::BitCount { val: v, .. }
+                | IrInst::Cast { val: v, .. } => *v == val,
                 IrInst::IndexAddr { base, index, .. } => *index == val && *base != val,
                 IrInst::PortIn { port, .. } => *port == val,
                 IrInst::PortOut { port, val: v } => *port == val || *v == val,

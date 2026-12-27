@@ -322,6 +322,13 @@ impl<'a> EmitCtx<'a> {
             | IrInst::AddrFn { .. }
             | IrInst::FieldAddr { .. }
             | IrInst::IndexAddr { .. } => self.emit_inst_local_addr(bb_idx, inst_idx, inst)?,
+            IrInst::BitCount {
+                dst,
+                op,
+                src_ty,
+                val,
+                non_zero,
+            } => self.emit_bitcount(*dst, *op, *src_ty, *val, *non_zero),
             IrInst::LoadPtr { .. }
             | IrInst::StorePtr { .. }
             | IrInst::MemSet { .. }
@@ -723,6 +730,42 @@ fn can_defer_aligned256(
 }
 
 impl<'a> EmitCtx<'a> {
+    fn emit_bitcount(
+        &mut self,
+        dst: ValueId,
+        op: aun_ir::BitCountOp,
+        src_ty: IntType,
+        val: ValueId,
+        non_zero: bool,
+    ) {
+        if let Some(&c) = self.const_vals.get(&val) {
+            let r = aun_ir::bitcount::eval_bitcount(op, src_ty, c);
+            if r == 0 {
+                emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
+            } else {
+                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(u16::from(r))).unwrap();
+            }
+            self.emit_store_dst_a(dst);
+            return;
+        }
+        if src_ty.byte_size() == 1 {
+            self.emit_load_a_from(val);
+        } else {
+            self.emit_load_hl_from(val);
+        }
+        if let Some((flag, sym)) = super::runtime::bitcount_helper_info(op, src_ty, non_zero)
+            && (self.size_bitcount_mask & flag) != 0
+        {
+            self.runtime_needs.bitcount |= flag;
+            emit_inst!(self.asm, Call, b::symbol(sym.to_string())).unwrap();
+        } else {
+            let lp_lbl = self.fresh_label("bclp");
+            let done_lbl = self.fresh_label("bcdn");
+            super::runtime::emit_bitcount_inline(self.asm, op, src_ty, non_zero, lp_lbl, done_lbl);
+        }
+        self.emit_store_dst_a(dst);
+    }
+
     pub(super) fn emit_memcopy_body(&mut self, len: u16) {
         let fn_hot = self.func.is_hot || self.func.unroll_hints.values().any(|&p| p > 0);
         if fn_hot && len <= 16 {

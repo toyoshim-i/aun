@@ -170,6 +170,32 @@ fn eval_inst_interval(inst: &IrInst, env: &HashMap<ValueId, Interval>) -> Option
                 Some(tb)
             }
         }
+        IrInst::BitCount {
+            op,
+            src_ty,
+            val,
+            non_zero,
+            ..
+        } => {
+            let bits = i64::from(src_ty.bit_width());
+            let nz = *non_zero || get(*val).is_some_and(|iv| iv.lo > 0 || iv.hi < 0);
+            if let Some(iv) = get(*val)
+                && iv.lo == iv.hi
+            {
+                let res = i64::from(crate::bitcount::eval_bitcount(*op, *src_ty, iv.lo));
+                return Some(Interval::const_val(res));
+            }
+            match op {
+                crate::BitCountOp::Ctz | crate::BitCountOp::Clz => Some(Interval {
+                    lo: 0,
+                    hi: bits - i64::from(nz),
+                }),
+                crate::BitCountOp::Popcnt => Some(Interval {
+                    lo: i64::from(nz),
+                    hi: bits,
+                }),
+            }
+        }
         IrInst::UnOp {
             op, mode, ty, val, ..
         } => {
@@ -1172,6 +1198,31 @@ pub fn vrp_with_options(
                         let raw_hi = -(iv.lo as i128);
                         if raw_lo >= it.min_i64() as i128 && raw_hi <= it.max_i64() as i128 {
                             *mode = ArithMode::Wrapping;
+                            changed = true;
+                        }
+                    }
+                }
+                IrInst::BitCount {
+                    dst,
+                    op,
+                    src_ty,
+                    val,
+                    non_zero,
+                } => {
+                    if let Some(&iv) = env.get(val) {
+                        if iv.lo == iv.hi {
+                            let d = *dst;
+                            let res =
+                                i64::from(crate::bitcount::eval_bitcount(*op, *src_ty, iv.lo));
+                            inst = IrInst::ConstInt {
+                                dst: d,
+                                ty: IrType::Int(IntType::U8),
+                                val: res,
+                            };
+                            env.insert(d, Interval::const_val(res));
+                            changed = true;
+                        } else if !*non_zero && (iv.lo > 0 || iv.hi < 0) {
+                            *non_zero = true;
                             changed = true;
                         }
                     }

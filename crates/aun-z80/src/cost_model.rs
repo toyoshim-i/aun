@@ -116,6 +116,15 @@ impl TargetCostModel for Z80CostModel {
                     10
                 }
             }
+            IrInst::BitCount {
+                src_ty, non_zero, ..
+            } => match (src_ty.byte_size(), *non_zero) {
+                (1, true) => 7,
+                (1, false) => 12,
+                (2, true) => 14,
+                (2, false) => 19,
+                _ => 24,
+            },
             IrInst::Cast { to_ty, .. } => {
                 if Self::ty_bytes(to_ty) <= 1 {
                     2

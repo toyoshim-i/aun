@@ -499,6 +499,18 @@ impl FuncBuilder {
         self.wat_line("i32.ge_u");
     }
 
+    pub fn i32_clz(&mut self) {
+        self.code.push(0x67);
+        self.wat_line("i32.clz");
+    }
+    pub fn i32_ctz(&mut self) {
+        self.code.push(0x68);
+        self.wat_line("i32.ctz");
+    }
+    pub fn i32_popcnt(&mut self) {
+        self.code.push(0x69);
+        self.wat_line("i32.popcnt");
+    }
     pub fn i32_add(&mut self) {
         self.code.push(0x6A);
         self.wat_line("i32.add");

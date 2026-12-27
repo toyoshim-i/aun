@@ -3,7 +3,9 @@
 pub mod analysis;
 pub mod backend;
 pub mod bcd;
+pub mod bitcount;
 pub mod blob_synth;
+pub use bitcount::BitCountOp;
 pub mod c_header;
 pub mod call_graph;
 pub mod cfg;
@@ -1149,6 +1151,7 @@ impl IrProgram {
         match inst {
             IrInst::ConstInt { dst, ty, .. } => Some((*dst, self.type_size(ty))),
             IrInst::ConstBool { dst, .. } => Some((*dst, 1)),
+            IrInst::BitCount { dst, .. } => Some((*dst, 1)),
             IrInst::FixedInt { dst, base, .. } => Some((*dst, base.byte_size())),
             IrInst::LoadLocal { dst, ty, .. }
             | IrInst::LoadPtr { dst, ty, .. }
@@ -1634,6 +1637,14 @@ pub enum IrInst {
         val: ValueId,
         site_id: u16,
     },
+    /// Bit-counting intrinsic (`ctz`, `clz`, `popcnt`) on unsigned `src_ty`, producing `u8`.
+    BitCount {
+        dst: ValueId,
+        op: BitCountOp,
+        src_ty: IntType,
+        val: ValueId,
+        non_zero: bool,
+    },
     Cast {
         dst: ValueId,
         val: ValueId,
@@ -1979,6 +1990,7 @@ impl IrInst {
             | IrInst::ConstBool { dst, .. }
             | IrInst::BinOp { dst, .. }
             | IrInst::UnOp { dst, .. }
+            | IrInst::BitCount { dst, .. }
             | IrInst::Cast { dst, .. }
             | IrInst::FixedInt { dst, .. }
             | IrInst::LoadLocal { dst, .. }
@@ -2023,6 +2035,7 @@ impl IrInst {
             | IrInst::ConstBool { dst, .. }
             | IrInst::BinOp { dst, .. }
             | IrInst::UnOp { dst, .. }
+            | IrInst::BitCount { dst, .. }
             | IrInst::Cast { dst, .. }
             | IrInst::FixedInt { dst, .. }
             | IrInst::LoadLocal { dst, .. }
@@ -2096,6 +2109,7 @@ impl IrInst {
                 f(*rhs);
             }
             IrInst::UnOp { val, .. }
+            | IrInst::BitCount { val, .. }
             | IrInst::Cast { val, .. }
             | IrInst::FixedInt { val, .. }
             | IrInst::StoreLocal { val, .. }
@@ -2273,6 +2287,7 @@ impl IrInst {
                 f(rhs);
             }
             IrInst::UnOp { val, .. }
+            | IrInst::BitCount { val, .. }
             | IrInst::Cast { val, .. }
             | IrInst::FixedInt { val, .. }
             | IrInst::StoreLocal { val, .. }

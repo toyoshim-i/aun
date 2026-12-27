@@ -26,6 +26,11 @@ enum ExprKey {
         ty: IrType,
         val: ValueId,
     },
+    BitCount {
+        op: crate::BitCountOp,
+        src_ty: IntType,
+        val: ValueId,
+    },
     Cast {
         bb_id: BlockId,
         val: ValueId,
@@ -761,6 +766,22 @@ pub(crate) fn gvn_with_shifted_operands(func: &mut IrFunction, shifted_operands:
                             },
                         ));
                     }
+                }
+                IrInst::BitCount {
+                    dst,
+                    op,
+                    src_ty,
+                    val,
+                    ..
+                } => {
+                    maybe_key = Some((
+                        *dst,
+                        ExprKey::BitCount {
+                            op: *op,
+                            src_ty: *src_ty,
+                            val: *val,
+                        },
+                    ));
                 }
                 IrInst::FixedInt {
                     dst,

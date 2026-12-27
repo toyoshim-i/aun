@@ -1483,3 +1483,178 @@ pub fn main() -> u8 {
     cpu.call(&mut hal, out.symbols["__aun_start"], 0, 100_000);
     assert_eq!(cpu.a, 6u8, "expected bits 1|2 (6), got {}", cpu.a);
 }
+
+#[test]
+fn issue963_z80_native_bitcount_and_vrp_nonzero_lowering() {
+    let src = r#"
+#[inline(never)]
+fn sum_bits_u8(m0: u8) -> u8 {
+    let mut m: u8 = m0;
+    let mut acc: u8 = 0u8;
+    while m != 0u8 {
+        let bit: u8 = ctz(m);
+        acc = acc +% (bit +% 1u8);
+        m = m & (m -% 1u8);
+    }
+    acc
+}
+
+#[inline(never)]
+fn ctz8_any(x: u8) -> u8 { ctz(x) }
+#[inline(never)]
+fn clz8_any(x: u8) -> u8 { clz(x) }
+#[inline(never)]
+fn ctz16_any(x: u16) -> u8 { ctz(x) }
+#[inline(never)]
+fn clz16_any(x: u16) -> u8 { clz(x) }
+#[inline(never)]
+fn ctz16_nz(x: u16) -> u8 {
+    if x != 0u16 { ctz(x) } else { 99u8 }
+}
+#[inline(never)]
+fn clz16_nz(x: u16) -> u8 {
+    if x != 0u16 { clz(x) } else { 99u8 }
+}
+#[inline(never)]
+fn popcnt8_any(x: u8) -> u8 { popcnt(x) }
+#[inline(never)]
+fn ctz32_any(x: u32) -> u8 { ctz(x) }
+
+pub fn main() -> u8 {
+    let mut ok: u8 = 1u8;
+    // sum_bits_u8: bits of 0xA5 (0,2,5,7) -> (1+3+6+8) = 18; 0 -> 0; 0x80 -> 8
+    if sum_bits_u8(0u8) != 0u8 { ok = 0u8; }
+    if sum_bits_u8(0x01u8) != 1u8 { ok = 0u8; }
+    if sum_bits_u8(0x80u8) != 8u8 { ok = 0u8; }
+    if sum_bits_u8(0xA5u8) != 18u8 { ok = 0u8; }
+    if sum_bits_u8(0xFFu8) != 36u8 { ok = 0u8; }
+
+    // u8 ctz / clz including 0
+    if ctz8_any(0u8) != 8u8 || ctz8_any(1u8) != 0u8 || ctz8_any(0x80u8) != 7u8 || ctz8_any(0x18u8) != 3u8 { ok = 0u8; }
+    if clz8_any(0u8) != 8u8 || clz8_any(0x80u8) != 0u8 || clz8_any(1u8) != 7u8 || clz8_any(0x18u8) != 3u8 { ok = 0u8; }
+
+    // u16 ctz / clz including 0 and high/low byte boundaries
+    if ctz16_any(0u16) != 16u8 || ctz16_any(1u16) != 0u8 || ctz16_any(0x0080u16) != 7u8 { ok = 0u8; }
+    if ctz16_any(0x0100u16) != 8u8 || ctz16_any(0x8000u16) != 15u8 { ok = 0u8; }
+    if clz16_any(0u16) != 16u8 || clz16_any(0x8000u16) != 0u8 || clz16_any(0x0100u16) != 7u8 { ok = 0u8; }
+    if clz16_any(0x0080u16) != 8u8 || clz16_any(1u16) != 15u8 { ok = 0u8; }
+    if ctz16_nz(0u16) != 99u8 || ctz16_nz(0x0400u16) != 10u8 || ctz16_nz(0x0008u16) != 3u8 { ok = 0u8; }
+    if clz16_nz(0u16) != 99u8 || clz16_nz(0x0400u16) != 5u8 || clz16_nz(0x0008u16) != 12u8 { ok = 0u8; }
+
+    // Portable fallback paths (popcnt8, ctz32)
+    if popcnt8_any(0u8) != 0u8 || popcnt8_any(0xA5u8) != 4u8 || popcnt8_any(0xFFu8) != 8u8 { ok = 0u8; }
+    if ctz32_any(0u32) != 32u8 || ctz32_any(0x0001_0000u32) != 16u8 { ok = 0u8; }
+
+    ok
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #963");
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x8000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #963");
+
+    let sum_asm = out
+        .asm_listing
+        .split("\nsum_bits_u8:\n")
+        .nth(1)
+        .unwrap()
+        .split("\nctz8_any:\n")
+        .next()
+        .unwrap();
+    assert!(
+        sum_asm.contains("rrca") && !sum_asm.contains("ld l, 8"),
+        "issue #963: VRP-proven non-zero ctz(u8) must emit native rrca loop without zero guard:\n{sum_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 200_000);
+    assert_eq!(
+        cpu.a, 1u8,
+        "issue #963 runtime bitcount verification failed"
+    );
+}
+
+#[test]
+fn issue963_z80_size_mode_outlines_shared_bitcount_helpers() {
+    let src = r#"
+#[inline(never)]
+fn f1(m0: u8) -> u8 {
+    let mut m: u8 = m0;
+    let mut s: u8 = 0u8;
+    while m != 0u8 { s = s +% ctz(m); m = m & (m -% 1u8); }
+    s
+}
+#[inline(never)]
+fn f2(m0: u8) -> u8 {
+    let mut m: u8 = m0;
+    let mut s: u8 = 1u8;
+    while m != 0u8 { s = s +% ctz(m); m = m & (m -% 1u8); }
+    s
+}
+#[inline(never)]
+fn f3(m0: u8) -> u8 {
+    let mut m: u8 = m0;
+    let mut s: u8 = 2u8;
+    while m != 0u8 { s = s +% ctz(m); m = m & (m -% 1u8); }
+    s
+}
+#[inline(never)]
+fn g1(x: u16) -> u8 { ctz(x) }
+#[inline(never)]
+fn g2(x: u16) -> u8 { ctz(x) +% 1u8 }
+#[inline(never)]
+fn h1(x: u16) -> u8 { clz(x) }
+#[inline(never)]
+fn h2(x: u16) -> u8 { clz(x) +% 1u8 }
+
+pub fn main() -> u8 {
+    let mut ok: u8 = 1u8;
+    if f1(0x0Au8) != 4u8 || f2(0x0Au8) != 5u8 || f3(0x0Au8) != 6u8 { ok = 0u8; }
+    if g1(0u16) != 16u8 || g1(0x0200u16) != 9u8 || g2(0x0004u16) != 3u8 { ok = 0u8; }
+    if h1(0u16) != 16u8 || h1(0x0200u16) != 6u8 || h2(0x0004u16) != 14u8 { ok = 0u8; }
+    ok
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #963 size");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x8000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #963 size");
+
+    assert!(
+        out.asm_listing.contains("call __aun_ctz8_nz")
+            && out.asm_listing.contains("__aun_ctz8_nz:"),
+        "issue #963: size mode with 3+ non-zero ctz8 sites should outline __aun_ctz8_nz:\n{}",
+        out.asm_listing
+    );
+    assert!(
+        out.asm_listing.contains("call __aun_ctz16")
+            && out.asm_listing.contains("call __aun_clz16"),
+        "issue #963: size mode with 2+ u16 ctz/clz sites should outline __aun_ctz16/__aun_clz16:\n{}",
+        out.asm_listing
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 100_000);
+    assert_eq!(cpu.a, 1u8, "issue #963 size-mode bitcount runtime failed");
+}

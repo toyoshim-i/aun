@@ -469,6 +469,25 @@ pub fn sccp(func: &mut IrFunction) -> bool {
                 };
                 set_lat(*dst, new_lat, val_state, ssa_wl);
             }
+            IrInst::BitCount {
+                dst,
+                op,
+                src_ty,
+                val,
+                ..
+            } => {
+                let v_lat = val_state.get(*val as usize).copied().unwrap_or(Lat::Bottom);
+                let new_lat = match v_lat {
+                    Lat::Top => Lat::Top,
+                    Lat::Bottom => Lat::Bottom,
+                    Lat::Const(ConstVal::Int(_, x)) => {
+                        let res = crate::bitcount::eval_bitcount(*op, *src_ty, x);
+                        Lat::Const(ConstVal::Int(IntType::U8, i64::from(res)))
+                    }
+                    Lat::Const(_) => Lat::Bottom,
+                };
+                set_lat(*dst, new_lat, val_state, ssa_wl);
+            }
             IrInst::Cast {
                 dst,
                 val,
@@ -663,6 +682,7 @@ pub fn sccp(func: &mut IrFunction) -> bool {
                 inst,
                 IrInst::BinOp { .. }
                     | IrInst::UnOp { .. }
+                    | IrInst::BitCount { .. }
                     | IrInst::Cast { .. }
                     | IrInst::FixedInt { .. }
             );

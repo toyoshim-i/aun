@@ -620,6 +620,17 @@ impl Interpreter {
                         };
                         vals[*dst as usize] = Val::Int(res);
                     }
+                    IrInst::BitCount {
+                        dst,
+                        op,
+                        src_ty,
+                        val,
+                        ..
+                    } => {
+                        let v = vals[*val as usize].as_i64();
+                        vals[*dst as usize] =
+                            Val::Int(i64::from(aun_ir::bitcount::eval_bitcount(*op, *src_ty, v)));
+                    }
                     IrInst::Cast {
                         dst,
                         val,

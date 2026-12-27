@@ -1,7 +1,9 @@
+mod bitcount;
 mod div;
 mod mul;
 mod smc_swap;
 
+pub(super) use bitcount::*;
 pub(super) use div::*;
 pub(super) use mul::*;
 pub(crate) use smc_swap::owned_smc_table_states;
@@ -136,4 +138,75 @@ pub(super) fn emit_indirect_jump(asm: &mut LirEmission, program: &aun_ir::IrProg
     }
     asm.emit_item(LirItem::Label(base)).unwrap();
     emit_inst!(asm, Jp, b::mem(b::r16(reg))).unwrap();
+}
+
+/// Emits all requested arithmetic, BCD, and bit-counting runtime helpers not already present
+/// in `already_emitted` (shared across resident, overlay-blob, and legacy-overlay codegen).
+pub(in crate::codegen) fn emit_arith_helpers(
+    asm: &mut LirEmission,
+    needs: &crate::codegen::RuntimeNeeds,
+    size_goal: bool,
+    force_mul16: bool,
+    force_bitcount_mask: u8,
+    already_emitted: impl Fn(&str) -> bool,
+) {
+    if needs.mul8 && !already_emitted("__aun_mul8") {
+        emit_mul8_helper(asm);
+    }
+    if (needs.mul16 || force_mul16) && !already_emitted("__aun_mul16") {
+        emit_mul16_helper(asm);
+    }
+    if (needs.mul16x8 || force_mul16) && !already_emitted("__aun_mul16x8") {
+        emit_mul16x8_helper(asm);
+    }
+    if needs.mul32 && !already_emitted("__aun_mul32") {
+        emit_mul32_helper(asm);
+    }
+    if (needs.mulu16_32 || needs.muls16_32) && !already_emitted("__aun_mulu16_32") {
+        emit_mulu16_32_helper(asm);
+    }
+    if needs.muls16_32 && !already_emitted("__aun_muls16_32") {
+        emit_muls16_32_helper(asm);
+    }
+    emit_mulfix16_helpers(asm, needs, &already_emitted);
+    crate::codegen::bcd::emit_bcd_from_int_helpers(
+        asm,
+        &needs.bcd_from_int,
+        &already_emitted,
+        size_goal,
+    );
+    if needs.umulsat && !already_emitted("__aun_umulsat16") {
+        emit_umulsat_helper(asm);
+    }
+    if needs.smulsat && !already_emitted("__aun_smulsat16") {
+        emit_smulsat_helper(asm);
+    }
+    if (needs.umulsat32 || needs.smulsat32) && !already_emitted("__aun_umulsat32") {
+        emit_umulsat32_helper(asm);
+    }
+    if needs.smulsat32 && !already_emitted("__aun_smulsat32") {
+        emit_smulsat32_helper(asm);
+    }
+    if needs.udiv32_8 && !already_emitted("__aun_udivrem32_8") {
+        emit_udiv32_8_helper(asm);
+    }
+    if (needs.udiv32 || needs.sdiv32) && !already_emitted("__aun_udiv32") {
+        emit_udiv32_helper(asm);
+    }
+    if needs.sdiv32 && !already_emitted("__aun_sdiv32") {
+        emit_sdiv32_helper(asm);
+    }
+    if (needs.udiv16 || needs.sdiv16) && !already_emitted("__aun_udiv16") {
+        emit_udiv16_helper(asm);
+    }
+    if needs.sdiv16 && !already_emitted("__aun_sdiv16") {
+        emit_sdiv16_helper(asm);
+    }
+    if (needs.udiv8 || needs.sdiv8) && !already_emitted("__aun_udiv8") {
+        emit_udiv8_helper(asm);
+    }
+    if needs.sdiv8 && !already_emitted("__aun_sdiv8") {
+        emit_sdiv8_helper(asm);
+    }
+    emit_bitcount_helpers(asm, needs.bitcount | force_bitcount_mask, already_emitted);
 }

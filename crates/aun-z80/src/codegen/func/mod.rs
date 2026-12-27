@@ -2236,6 +2236,13 @@ pub(super) fn emit_function(
         use_mul16_helper: env.use_mul16_helper
             && func.cycle_budget.is_none()
             && (program.fn_opt_goal(func.id) == aun_ir::OptGoal::Size || !fa.is_loop_hot),
+        size_bitcount_mask: if program.fn_opt_goal(func.id) == aun_ir::OptGoal::Size
+            && func.cycle_budget.is_none()
+        {
+            env.size_bitcount_mask
+        } else {
+            0
+        },
         tail_jumped_trampoline: false,
         tail_cold_stubs: LirEmission::new(),
         runtime_needs,

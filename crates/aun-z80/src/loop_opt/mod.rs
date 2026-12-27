@@ -180,6 +180,7 @@ pub(super) fn prune_dead_pure_insts_in_block(f: &mut IrFunction, block_id: Block
             | IrInst::AddrGlobal { .. }
             | IrInst::LoadLocal { .. }
             | IrInst::UnOp { .. }
+            | IrInst::BitCount { .. }
             | IrInst::Cast { .. }
             | IrInst::FieldAddr { .. }
             | IrInst::IndexAddr { .. } => true,

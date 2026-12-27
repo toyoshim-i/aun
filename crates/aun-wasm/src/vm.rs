@@ -702,6 +702,15 @@ impl WasmVm {
                     let a = stack.pop().unwrap().as_i64();
                     stack.push(Val::I32(i32::from(a < b)));
                 }
+                0x67..=0x69 => {
+                    let a = stack.pop().unwrap().as_i32() as u32;
+                    let r = match op {
+                        0x67 => a.leading_zeros(),
+                        0x68 => a.trailing_zeros(),
+                        _ => a.count_ones(),
+                    };
+                    stack.push(Val::I32(r as i32));
+                }
                 0x6A..=0x76 => {
                     let b = stack.pop().unwrap().as_i32();
                     let a = stack.pop().unwrap().as_i32();

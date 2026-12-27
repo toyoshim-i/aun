@@ -33,6 +33,7 @@ impl RuntimeNeeds {
         self.sdiv16 |= other.sdiv16;
         self.udiv8 |= other.udiv8;
         self.sdiv8 |= other.sdiv8;
+        self.bitcount |= other.bitcount;
         self.bcd_from_int.extend(other.bcd_from_int);
         self.trampolines.extend(other.trampolines);
     }

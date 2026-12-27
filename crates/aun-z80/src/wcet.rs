@@ -78,6 +78,14 @@ const KNOWN_RUNTIME_SYMS: &[&str] = &[
     "__aun_srem8",
     "__aun_sdivmod8_abs",
     "__aun_udivrem32_8",
+    "__aun_ctz8",
+    "__aun_ctz8_nz",
+    "__aun_clz8",
+    "__aun_clz8_nz",
+    "__aun_ctz16",
+    "__aun_ctz16_nz",
+    "__aun_clz16",
+    "__aun_clz16_nz",
 ];
 
 /// Exact fixed loop iteration bounds for built-in Z80 arithmetic runtime helpers.
@@ -96,6 +104,10 @@ const BUILTIN_RUNTIME_LOOP_BOUNDS: &[(&str, u32)] = &[
     ("__aun_mul16_lp", 16),
     ("__aun_mul16x8_lp", 8),
     ("__aun_udivrem32_8_lp", 32),
+    ("__aun_ctz8_lp", 8),
+    ("__aun_clz8_lp", 8),
+    ("__aun_ctz16_lp", 8),
+    ("__aun_clz16_lp", 8),
 ];
 
 #[derive(Debug, Clone)]

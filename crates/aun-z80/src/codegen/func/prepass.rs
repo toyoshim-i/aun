@@ -1230,6 +1230,7 @@ pub(super) fn inst_preserves_de(
                 && program.type_size(to_ty) <= 2
         }
         IrInst::UnOp { ty, .. } => program.type_size(ty) <= 2,
+        IrInst::BitCount { .. } => true,
         IrInst::BinOp {
             dst,
             op,

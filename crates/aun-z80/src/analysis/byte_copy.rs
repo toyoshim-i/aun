@@ -609,7 +609,7 @@ pub(crate) fn can_alias_const_addr_load(
                         (1 | 2 | 4, 1 | 2 | 4)
                     )
             }
-            IrInst::UnOp { val, .. } => *val == dst,
+            IrInst::UnOp { val, .. } | IrInst::BitCount { val, .. } => *val == dst,
             IrInst::PortOut { val, port } => *val == dst && *port != dst,
             IrInst::Assert { cond, .. } => *cond == dst,
             IrInst::Call { .. } | IrInst::ExternCall { .. } | IrInst::CallIndirect { .. } => true,
@@ -782,6 +782,9 @@ pub(super) fn collect_val_sizes(program: &IrProgram, func: &IrFunction) -> HashM
                 }
                 IrInst::UnOp { dst, ty, .. } => {
                     sizes.insert(*dst, program.type_size(ty));
+                }
+                IrInst::BitCount { dst, .. } => {
+                    sizes.insert(*dst, 1);
                 }
                 IrInst::Cast { dst, to_ty, .. } | IrInst::MakeSlice { dst, ty: to_ty, .. } => {
                     sizes.insert(*dst, program.type_size(to_ty));
@@ -1053,6 +1056,7 @@ pub(super) fn collect_direct_reg_dsts(
                     }
                 }
                 IrInst::UnOp { ty, .. } => Some(program.type_size(ty)),
+                IrInst::BitCount { .. } => Some(1),
                 IrInst::Cast { to_ty, .. } => Some(program.type_size(to_ty)),
                 IrInst::LoadPtr {
                     ty,

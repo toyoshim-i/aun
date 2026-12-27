@@ -379,6 +379,17 @@ pub(super) fn fold_constants(func: &mut IrFunction, cfg: &OptConfig) -> bool {
                             val: fv,
                         })
                     }),
+                    IrInst::BitCount {
+                        dst,
+                        op,
+                        src_ty,
+                        val,
+                        ..
+                    } => const_ints.get(val).map(|&(_, v)| IrInst::ConstInt {
+                        dst: *dst,
+                        ty: IrType::Int(IntType::U8),
+                        val: i64::from(crate::bitcount::eval_bitcount(*op, *src_ty, v)),
+                    }),
                     IrInst::Cast {
                         dst,
                         from_ty,
@@ -1374,6 +1385,7 @@ pub(super) fn is_pure_inst(inst: &IrInst) -> bool {
             volatile: false, ..
         }
         | IrInst::Cast { .. }
+        | IrInst::BitCount { .. }
         | IrInst::FixedInt { .. }
         | IrInst::Select { .. }
         | IrInst::MakeSlice { .. }
