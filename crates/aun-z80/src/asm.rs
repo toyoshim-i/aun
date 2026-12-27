@@ -9,6 +9,10 @@ pub(crate) use input::{
     initializer_rom, startup_initializer_size, startup_initializer_with_im2,
 };
 
+use aun_asm_core::{
+    CommentStyle, CsvStyle, ExprConfig, eval_expr_with, parse_escaped_ascii_bytes, split_csv,
+    strip_comment as core_strip_comment,
+};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone)]
@@ -1036,100 +1040,12 @@ fn assemble_parsed(
 }
 
 fn strip_asm_comment(raw: &str) -> &str {
-    let bytes = raw.as_bytes();
-    let mut in_quotes = false;
-    let mut escaped = false;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if escaped {
-            escaped = false;
-            i += 1;
-            continue;
-        }
-        if in_quotes {
-            if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_quotes = false;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'"' => in_quotes = true,
-            b'\'' => {
-                let prev_is_ident =
-                    i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-                if !prev_is_ident {
-                    let mut j = i + 1;
-                    let mut esc = false;
-                    while j < bytes.len() {
-                        if esc {
-                            esc = false;
-                        } else if bytes[j] == b'\\' {
-                            esc = true;
-                        } else if bytes[j] == b'\'' {
-                            i = j;
-                            break;
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            b';' => return raw[..i].trim(),
-            _ => {}
-        }
-        i += 1;
-    }
-    raw.trim()
+    core_strip_comment(raw, CommentStyle::SemicolonZ80).trim()
 }
 
 fn parse_ascii_bytes(tail: &str, nul_term: bool) -> Result<Vec<String>, String> {
-    let t = tail.trim();
-    let Some(rest) = t.strip_prefix('"') else {
-        return Err(format!("expected quoted string literal, found `{tail}`"));
-    };
-    let mut bytes = Vec::new();
-    let mut chars = rest.chars();
-    let mut closed = false;
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => {
-                closed = true;
-                break;
-            }
-            '\\' => {
-                let Some(esc) = chars.next() else {
-                    return Err("unterminated escape in string literal".to_string());
-                };
-                let b = match esc {
-                    'n' => b'\n',
-                    'r' => b'\r',
-                    't' => b'\t',
-                    '0' => 0,
-                    '\\' => b'\\',
-                    '"' => b'"',
-                    '\'' => b'\'',
-                    other => other as u8,
-                };
-                bytes.push(b.to_string());
-            }
-            other => {
-                let mut buf = [0u8; 4];
-                for &b in other.encode_utf8(&mut buf).as_bytes() {
-                    bytes.push(b.to_string());
-                }
-            }
-        }
-    }
-    if !closed {
-        return Err("unterminated string literal".to_string());
-    }
-    if nul_term {
-        bytes.push("0".to_string());
-    }
-    Ok(bytes)
+    parse_escaped_ascii_bytes(tail, nul_term)
+        .map(|bytes| bytes.into_iter().map(|b| b.to_string()).collect())
 }
 
 pub(crate) fn parse_lines(src: &str) -> Result<Vec<ParsedLine>, String> {
@@ -1425,84 +1341,7 @@ fn parse_inputs(
 }
 
 fn split_operands(s: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut paren_depth = 0usize;
-    let mut in_double_quote = false;
-    let mut escaped = false;
-    let chars: Vec<char> = s.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let ch = chars[i];
-        if escaped {
-            cur.push(ch);
-            escaped = false;
-            i += 1;
-            continue;
-        }
-        if in_double_quote {
-            cur.push(ch);
-            if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double_quote = false;
-            }
-            i += 1;
-            continue;
-        }
-        match ch {
-            '"' => {
-                in_double_quote = true;
-                cur.push(ch);
-            }
-            '\'' => {
-                let prev_is_ident =
-                    i > 0 && (chars[i - 1].is_ascii_alphanumeric() || chars[i - 1] == '_');
-                if !prev_is_ident {
-                    let mut j = i + 1;
-                    let mut esc = false;
-                    let mut found_close = None;
-                    while j < chars.len() {
-                        if esc {
-                            esc = false;
-                        } else if chars[j] == '\\' {
-                            esc = true;
-                        } else if chars[j] == '\'' {
-                            found_close = Some(j);
-                            break;
-                        }
-                        j += 1;
-                    }
-                    if let Some(end) = found_close {
-                        for &c in &chars[i..=end] {
-                            cur.push(c);
-                        }
-                        i = end + 1;
-                        continue;
-                    }
-                }
-                cur.push(ch);
-            }
-            '(' => {
-                paren_depth += 1;
-                cur.push(ch);
-            }
-            ')' => {
-                paren_depth = paren_depth.saturating_sub(1);
-                cur.push(ch);
-            }
-            ',' if paren_depth == 0 => {
-                out.push(cur.trim().to_string());
-                cur.clear();
-            }
-            _ => cur.push(ch),
-        }
-        i += 1;
-    }
-    if !cur.trim().is_empty() {
-        out.push(cur.trim().to_string());
-    }
-    out
+    split_csv(s, CsvStyle::Z80)
 }
 
 pub(crate) fn parse_const_num(s: &str) -> Option<i32> {
@@ -1518,324 +1357,6 @@ pub(crate) fn parse_const_num(s: &str) -> Option<i32> {
     }
 }
 
-struct ExprParser<'a> {
-    src: &'a str,
-    bytes: &'a [u8],
-    pos: usize,
-    symbols: &'a HashMap<String, i32>,
-    scope: &'a str,
-    ext_file: Option<usize>,
-    pc: u16,
-}
-
-impl<'a> ExprParser<'a> {
-    fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
-            self.pos += 1;
-        }
-    }
-
-    fn peek(&mut self) -> Option<u8> {
-        self.skip_ws();
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn eat_str(&mut self, tok: &str) -> bool {
-        self.skip_ws();
-        if self.src[self.pos..].starts_with(tok) {
-            self.pos += tok.len();
-            true
-        } else {
-            false
-        }
-    }
-
-    fn parse_expr(&mut self) -> Result<i32, String> {
-        self.parse_bitor()
-    }
-
-    fn parse_bitor(&mut self) -> Result<i32, String> {
-        let mut lhs = self.parse_bitxor()?;
-        while self.eat_str("|") {
-            let rhs = self.parse_bitxor()?;
-            lhs |= rhs;
-        }
-        Ok(lhs)
-    }
-
-    fn parse_bitxor(&mut self) -> Result<i32, String> {
-        let mut lhs = self.parse_bitand()?;
-        while self.eat_str("^") {
-            let rhs = self.parse_bitand()?;
-            lhs ^= rhs;
-        }
-        Ok(lhs)
-    }
-
-    fn parse_bitand(&mut self) -> Result<i32, String> {
-        let mut lhs = self.parse_shift()?;
-        while self.eat_str("&") {
-            let rhs = self.parse_shift()?;
-            lhs &= rhs;
-        }
-        Ok(lhs)
-    }
-
-    fn parse_shift(&mut self) -> Result<i32, String> {
-        let mut lhs = self.parse_add()?;
-        loop {
-            if self.eat_str("<<") {
-                let rhs = self.parse_add()?;
-                if rhs < 0 {
-                    return Err(format!("negative shift count `{rhs}`"));
-                }
-                lhs = if rhs >= 32 {
-                    0
-                } else {
-                    lhs.wrapping_shl(rhs as u32)
-                };
-            } else if self.eat_str(">>") {
-                let rhs = self.parse_add()?;
-                if rhs < 0 {
-                    return Err(format!("negative shift count `{rhs}`"));
-                }
-                lhs = if rhs >= 32 {
-                    if lhs < 0 { -1 } else { 0 }
-                } else {
-                    lhs.wrapping_shr(rhs as u32)
-                };
-            } else {
-                break;
-            }
-        }
-        Ok(lhs)
-    }
-
-    fn parse_add(&mut self) -> Result<i32, String> {
-        let mut lhs = self.parse_mul()?;
-        loop {
-            if self.eat_str("+") {
-                let rhs = self.parse_mul()?;
-                lhs = lhs.wrapping_add(rhs);
-            } else if self.eat_str("-") {
-                let rhs = self.parse_mul()?;
-                lhs = lhs.wrapping_sub(rhs);
-            } else {
-                break;
-            }
-        }
-        Ok(lhs)
-    }
-
-    fn parse_mul(&mut self) -> Result<i32, String> {
-        let mut lhs = self.parse_unary()?;
-        loop {
-            if self.eat_str("*") {
-                let rhs = self.parse_unary()?;
-                lhs = lhs.wrapping_mul(rhs);
-            } else if self.eat_str("/") {
-                let rhs = self.parse_unary()?;
-                if rhs == 0 {
-                    return Err("division by zero in expression".to_string());
-                }
-                lhs = lhs.wrapping_div(rhs);
-            } else if self.eat_str("%") {
-                let rhs = self.parse_unary()?;
-                if rhs == 0 {
-                    return Err("modulo by zero in expression".to_string());
-                }
-                lhs = lhs.wrapping_rem(rhs);
-            } else {
-                break;
-            }
-        }
-        Ok(lhs)
-    }
-
-    fn parse_unary(&mut self) -> Result<i32, String> {
-        self.skip_ws();
-        if self.src[self.pos..].starts_with("<<") || self.src[self.pos..].starts_with(">>") {
-            return self.parse_primary();
-        }
-        match self.peek() {
-            Some(b'-') => {
-                self.pos += 1;
-                Ok(self.parse_unary()?.wrapping_neg())
-            }
-            Some(b'+') => {
-                self.pos += 1;
-                self.parse_unary()
-            }
-            Some(b'~') => {
-                self.pos += 1;
-                Ok(!self.parse_unary()?)
-            }
-            Some(b'<') => {
-                self.pos += 1;
-                Ok(self.parse_unary()? & 0xFF)
-            }
-            Some(b'>') => {
-                self.pos += 1;
-                Ok((self.parse_unary()? >> 8) & 0xFF)
-            }
-            _ => self.parse_primary(),
-        }
-    }
-
-    fn parse_primary(&mut self) -> Result<i32, String> {
-        let Some(b) = self.peek() else {
-            return Err(format!("unexpected end of expression `{}`", self.src));
-        };
-        match b {
-            b'(' => {
-                self.pos += 1;
-                let v = self.parse_expr()?;
-                if !self.eat_str(")") {
-                    return Err(format!("unclosed `(` in expression `{}`", self.src));
-                }
-                Ok(v)
-            }
-            b'\'' => self.parse_char_literal(),
-            b'$' => {
-                self.pos += 1;
-                let start = self.pos;
-                while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_hexdigit() {
-                    self.pos += 1;
-                }
-                if self.pos == start {
-                    return Err(format!("invalid `$` hex literal in `{}`", self.src));
-                }
-                parse_radix_i32(&self.src[start..self.pos], 16)
-            }
-            b'.' => {
-                let next_is_ident = self
-                    .bytes
-                    .get(self.pos + 1)
-                    .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'$');
-                if next_is_ident {
-                    return Err(format!(
-                        "unexpected `.` prefix in expression `{}`",
-                        &self.src[self.pos..]
-                    ));
-                }
-                self.pos += 1;
-                Ok(self.pc as i32)
-            }
-            b'0'..=b'9' => {
-                let start = self.pos;
-                while self.pos < self.bytes.len()
-                    && (self.bytes[self.pos].is_ascii_alphanumeric()
-                        || self.bytes[self.pos] == b'_'
-                        || self.bytes[self.pos] == b'$')
-                {
-                    self.pos += 1;
-                }
-                let tok = &self.src[start..self.pos];
-                if tok.ends_with('$') {
-                    let key = format!("{}::{tok}", self.scope);
-                    return self
-                        .symbols
-                        .get(&key)
-                        .copied()
-                        .ok_or_else(|| format!("undefined local label `{tok}`"));
-                }
-                parse_number_token(tok)
-            }
-            c if c.is_ascii_alphabetic() || c == b'_' => {
-                let start = self.pos;
-                while self.pos < self.bytes.len()
-                    && (self.bytes[self.pos].is_ascii_alphanumeric()
-                        || self.bytes[self.pos] == b'_'
-                        || self.bytes[self.pos] == b'$')
-                {
-                    self.pos += 1;
-                }
-                let ident = &self.src[start..self.pos];
-                if let Some(fid) = self.ext_file
-                    && let Some(&val) = self.symbols.get(&private_sym_key(fid, ident))
-                {
-                    return Ok(val);
-                }
-                self.symbols
-                    .get(ident)
-                    .copied()
-                    .ok_or_else(|| format!("undefined symbol `{ident}`"))
-            }
-            _ => Err(format!(
-                "unexpected token `{}` in expression `{}`",
-                &self.src[self.pos..],
-                self.src
-            )),
-        }
-    }
-
-    fn parse_char_literal(&mut self) -> Result<i32, String> {
-        self.pos += 1; // skip opening `'`
-        let rest = &self.src[self.pos..];
-        let mut chars = rest.char_indices();
-        let Some((_, ch)) = chars.next() else {
-            return Err(format!("unterminated character literal in `{}`", self.src));
-        };
-        let val = if ch == '\\' {
-            let Some((_, esc)) = chars.next() else {
-                return Err(format!("unterminated character escape in `{}`", self.src));
-            };
-            match esc {
-                'n' => b'\n' as i32,
-                'r' => b'\r' as i32,
-                't' => b'\t' as i32,
-                '0' => 0,
-                '\\' => b'\\' as i32,
-                '\'' => b'\'' as i32,
-                '"' => b'"' as i32,
-                other => other as i32,
-            }
-        } else {
-            ch as i32
-        };
-        let Some((close_off, '\'')) = chars.next() else {
-            return Err(format!("unterminated character literal in `{}`", self.src));
-        };
-        self.pos += close_off + 1;
-        Ok(val)
-    }
-}
-
-fn parse_radix_i32(digits: &str, radix: u32) -> Result<i32, String> {
-    if digits.is_empty() {
-        return Err("empty numeric literal".to_string());
-    }
-    if let Ok(v) = u32::from_str_radix(digits, radix) {
-        return Ok(v as i32);
-    }
-    Err(format!("invalid base-{radix} integer `{digits}`"))
-}
-
-fn parse_number_token(tok: &str) -> Result<i32, String> {
-    if let Some(hex) = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")) {
-        return parse_radix_i32(hex, 16);
-    }
-    if let Some(bin) = tok.strip_prefix("0b").or_else(|| tok.strip_prefix("0B")) {
-        return parse_radix_i32(bin, 2);
-    }
-    if let Some(hex) = tok.strip_suffix('h').or_else(|| tok.strip_suffix('H'))
-        && !hex.is_empty()
-        && hex.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        return parse_radix_i32(hex, 16);
-    }
-    tok.parse::<i64>()
-        .ok()
-        .and_then(|v| {
-            if (i32::MIN as i64..=u32::MAX as i64).contains(&v) {
-                Some(v as i32)
-            } else {
-                None
-            }
-        })
-        .ok_or_else(|| format!("invalid integer literal `{tok}`"))
-}
-
 fn eval_expr_in(
     raw: &str,
     symbols: &HashMap<String, i32>,
@@ -1843,26 +1364,27 @@ fn eval_expr_in(
     ext_file: Option<usize>,
     pc: u16,
 ) -> Result<i32, String> {
-    let trimmed = raw.trim();
-    let s = trimmed.strip_prefix('#').unwrap_or(trimmed).trim();
-    let mut parser = ExprParser {
-        src: s,
-        bytes: s.as_bytes(),
-        pos: 0,
-        symbols,
-        scope,
-        ext_file,
-        pc,
-    };
-    let val = parser.parse_expr()?;
-    parser.skip_ws();
-    if parser.pos != parser.bytes.len() {
-        return Err(format!(
-            "unexpected trailing token `{}` in expression `{raw}`",
-            &parser.src[parser.pos..]
-        ));
-    }
-    Ok(val)
+    eval_expr_with(raw, u64::from(pc), &ExprConfig::Z80, |ident| {
+        if ident.ends_with('$') && ident.as_bytes()[0].is_ascii_digit() {
+            let key = format!("{scope}::{ident}");
+            return symbols
+                .get(&key)
+                .copied()
+                .map(i64::from)
+                .ok_or_else(|| format!("undefined local label `{ident}`"));
+        }
+        if let Some(fid) = ext_file
+            && let Some(&val) = symbols.get(&private_sym_key(fid, ident))
+        {
+            return Ok(i64::from(val));
+        }
+        symbols
+            .get(ident)
+            .copied()
+            .map(i64::from)
+            .ok_or_else(|| format!("undefined symbol `{ident}`"))
+    })
+    .map(|v| v as i32)
 }
 
 mod encode;

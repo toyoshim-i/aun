@@ -95,6 +95,7 @@ dependencies = [
 name = "aun-arm"
 version = "0.9.9"
 dependencies = [
+ "aun-asm-core",
  "aun-front",
  "aun-ir",
  "aun-link",
@@ -225,6 +226,7 @@ dependencies = [
 name = "aun-z80"
 version = "0.9.9"
 dependencies = [
+ "aun-asm-core",
  "aun-front",
  "aun-ir",
  "aun-link",

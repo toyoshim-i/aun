@@ -455,20 +455,7 @@ impl<'a, F: FnMut(&str) -> Result<i64, String>> Parser<'a, F> {
                         (inner >> 8) & 0xFF
                     });
                 }
-                match (self.resolve)(ident) {
-                    Ok(val) => Ok(self.norm(val)),
-                    Err(err) => {
-                        if self.cfg.suffix_h_hex
-                            && let Some(hex) =
-                                ident.strip_suffix('h').or_else(|| ident.strip_suffix('H'))
-                            && !hex.is_empty()
-                            && hex.bytes().all(|x| x.is_ascii_hexdigit())
-                        {
-                            return parse_radix(hex, 16, self.cfg.wrap_i32);
-                        }
-                        Err(err)
-                    }
-                }
+                (self.resolve)(ident).map(|v| self.norm(v))
             }
             _ => Err(format!(
                 "unexpected token `{}` in expression `{}`",

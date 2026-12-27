@@ -4,6 +4,10 @@
 //! code sections (`VMA != LMA`), and packages output through `aun-link` into ELF32
 //! (`EM_ARM`), flat `.bin`, and optional RP2350 `.uf2`.
 
+use aun_asm_core::{
+    CommentStyle, CsvStyle, ExprConfig, align_pad, eval_expr_u32_opt, split_csv,
+    strip_comment as core_strip_comment,
+};
 use std::collections::{BTreeMap, HashMap};
 
 #[derive(Debug, Clone)]
@@ -17,44 +21,11 @@ pub struct ArmAssembled {
 }
 
 fn strip_comment(line: &str) -> &str {
-    if let Some(i) = line.find("//") {
-        &line[..i]
-    } else if let Some(i) = line.find(';') {
-        &line[..i]
-    } else {
-        line
-    }
+    core_strip_comment(line, CommentStyle::SemicolonOrSlashSlash)
 }
 
 fn split_operands(s: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut depth = 0i32;
-    for ch in s.chars() {
-        match ch {
-            '[' | '{' | '(' => {
-                depth += 1;
-                cur.push(ch);
-            }
-            ']' | '}' | ')' => {
-                depth -= 1;
-                cur.push(ch);
-            }
-            ',' if depth == 0 => {
-                let t = cur.trim();
-                if !t.is_empty() {
-                    out.push(t.to_string());
-                }
-                cur.clear();
-            }
-            _ => cur.push(ch),
-        }
-    }
-    let t = cur.trim();
-    if !t.is_empty() {
-        out.push(t.to_string());
-    }
-    out
+    split_csv(s, CsvStyle::BRACKETS)
 }
 
 fn parse_reg(tok: &str) -> Option<u16> {
@@ -105,108 +76,8 @@ fn parse_reg_list(tok: &str) -> Result<u16, String> {
     Ok(mask)
 }
 
-fn eval_atom(tok: &str, pc: u32, syms: &HashMap<String, u32>) -> Option<i64> {
-    let t = tok.trim().trim_start_matches('#');
-    if t.is_empty() {
-        return None;
-    }
-    if t == "." {
-        return Some(pc as i64);
-    }
-    if let Some(inner) = t.strip_prefix(":lower16:") {
-        return eval_expr_opt(inner, pc, syms).map(|v| (v as u32 & 0xFFFF) as i64);
-    }
-    if let Some(inner) = t.strip_prefix(":upper16:") {
-        return eval_expr_opt(inner, pc, syms).map(|v| ((v as u32 >> 16) & 0xFFFF) as i64);
-    }
-    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        return u64::from_str_radix(hex, 16).ok().map(|v| v as i64);
-    }
-    if let Some(hex) = t.strip_prefix('$') {
-        return u64::from_str_radix(hex, 16).ok().map(|v| v as i64);
-    }
-    if let Ok(n) = t.parse::<i64>() {
-        return Some(n);
-    }
-    syms.get(t).map(|&v| v as i64)
-}
-
 fn eval_expr_opt(expr: &str, pc: u32, syms: &HashMap<String, u32>) -> Option<i64> {
-    let mut e = expr.trim().trim_start_matches('#').trim();
-    if e.is_empty() {
-        return None;
-    }
-    while e.starts_with('(') && e.ends_with(')') {
-        let mut depth = 0i32;
-        let mut wraps = true;
-        for (idx, b) in e.bytes().enumerate() {
-            match b {
-                b'(' => depth += 1,
-                b')' => {
-                    depth -= 1;
-                    if depth == 0 && idx + 1 < e.len() {
-                        wraps = false;
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        if wraps && depth == 0 {
-            e = e[1..e.len() - 1].trim();
-        } else {
-            break;
-        }
-    }
-    if e.starts_with(":lower16:") || e.starts_with(":upper16:") {
-        return eval_atom(e, pc, syms);
-    }
-    if let Some(rest) = e.strip_prefix('-')
-        && let Some(v) = eval_expr_opt(rest, pc, syms)
-    {
-        return Some(-v);
-    }
-    let bytes = e.as_bytes();
-    let mut depth = 0i32;
-    for i in (1..bytes.len()).rev() {
-        match bytes[i] {
-            b')' => depth += 1,
-            b'(' => depth -= 1,
-            b'|' if depth == 0 => {
-                let l = eval_expr_opt(&e[..i], pc, syms)?;
-                let r = eval_expr_opt(&e[i + 1..], pc, syms)?;
-                return Some(l | r);
-            }
-            b'+' if depth == 0 => {
-                let l = eval_expr_opt(&e[..i], pc, syms)?;
-                let r = eval_expr_opt(&e[i + 1..], pc, syms)?;
-                return Some(l.wrapping_add(r));
-            }
-            b'-' if depth == 0 => {
-                let l = eval_expr_opt(&e[..i], pc, syms)?;
-                let r = eval_expr_opt(&e[i + 1..], pc, syms)?;
-                return Some(l.wrapping_sub(r));
-            }
-            _ => {}
-        }
-    }
-    depth = 0;
-    for i in (1..bytes.len()).rev() {
-        match bytes[i] {
-            b')' => depth += 1,
-            b'(' => depth -= 1,
-            b'/' if depth == 0 => {
-                let l = eval_expr_opt(&e[..i], pc, syms)?;
-                let r = eval_expr_opt(&e[i + 1..], pc, syms)?;
-                if r == 0 {
-                    return None;
-                }
-                return Some(l / r);
-            }
-            _ => {}
-        }
-    }
-    eval_atom(e, pc, syms)
+    eval_expr_u32_opt(expr, pc, syms, &ExprConfig::ARM)
 }
 
 fn emit_hw(out: &mut Vec<u8>, hw: u16) {
@@ -1537,17 +1408,11 @@ pub fn assemble_arm_with_sram_limits(
                 }
                 ".align" => {
                     let a = eval_expr_opt(tail, pc, &syms).unwrap_or(4) as u32;
-                    let a = a.max(1);
-                    let rem = pc % a;
-                    if rem != 0 {
-                        let pad = a - rem;
-                        for _ in 0..pad {
-                            if pass2 {
-                                cur_bytes.push(0);
-                            }
-                            pc += 1;
-                        }
+                    let pad = align_pad(pc, a);
+                    if pass2 {
+                        cur_bytes.resize(cur_bytes.len() + pad as usize, 0);
                     }
+                    pc += pad;
                 }
                 ".balign" => {
                     let ops = split_operands(tail);
@@ -1559,17 +1424,13 @@ pub fn assemble_arm_with_sram_limits(
                         .get(1)
                         .and_then(|s| eval_expr_opt(s, pc, &syms))
                         .map(|v| v as u8);
-                    let a = a.max(1);
-                    let rem = pc % a;
-                    if rem != 0 {
-                        let mut pad = a - rem;
+                    let mut pad = align_pad(pc, a);
+                    if pad > 0 {
                         if let Some(b) = fill_byte {
-                            for _ in 0..pad {
-                                if pass2 {
-                                    cur_bytes.push(b);
-                                }
-                                pc += 1;
+                            if pass2 {
+                                cur_bytes.resize(cur_bytes.len() + pad as usize, b);
                             }
+                            pc += pad;
                         } else {
                             // Code alignment (#736): pad even gaps with 16-bit Thumb NOP (0xBF00)
                             // so fall-through does not execute 0x0000 (`movs r0, r0`, which
@@ -1648,10 +1509,7 @@ pub fn assemble_arm_with_sram_limits(
                     let in_it = it_rem > 0;
                     if in_it {
                         it_rem -= 1;
-                    } else if head_lo.starts_with("it")
-                        && head_lo.len() <= 4
-                        && head_lo[1..].bytes().all(|b| b == b't' || b == b'e')
-                    {
+                    } else if is_it_mnemonic(&head_lo) {
                         it_rem = head_lo.len() - 1;
                     }
                     if !pass2 && !in_it && !head_lo.ends_with(".w") {

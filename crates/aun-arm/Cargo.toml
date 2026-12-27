@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+aun-asm-core.workspace = true
 aun-ir.workspace = true
 aun-link.workspace = true
 
