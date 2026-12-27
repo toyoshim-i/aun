@@ -141,9 +141,19 @@ impl ServerState {
             grouped.entry(hint_uri).or_default().extend(hint_diags);
         }
 
-        let symbols = symbols::SymbolIndex::build(&analyzed.parsed_files);
-        self.snapshots
-            .insert(root_key, ProjectSnapshot { analyzed, symbols });
+        let parse_incomplete = analyzed.parsed_files.len() < path_refs.len();
+        if parse_incomplete
+            && let Some(prev) = self.snapshots.get_mut(&root_key)
+            && !prev.analyzed.parsed_files.is_empty()
+        {
+            // Keep the last valid AST and SymbolIndex so outline, hover, goto-definition,
+            // and dot-completion stay functional while the user is mid-edit.
+            prev.analyzed.diagnostics = analyzed.diagnostics;
+        } else {
+            let symbols = symbols::SymbolIndex::build(&analyzed.parsed_files);
+            self.snapshots
+                .insert(root_key, ProjectSnapshot { analyzed, symbols });
+        }
 
         let mut notifications = Vec::new();
         let mut next_published = HashSet::new();
@@ -292,9 +302,25 @@ impl ServerState {
         )
     }
 
+    fn live_src_for_path<'a>(
+        &'a self,
+        snap: &'a ProjectSnapshot,
+        path: &Path,
+    ) -> Option<(u16, &'a str)> {
+        let (file_id, snap_src) = self.find_file_id_and_src(snap, path)?;
+        let canon = Self::canonical_or_raw(path);
+        let src = self
+            .open_docs
+            .get(&canon)
+            .or_else(|| self.open_docs.get(path))
+            .map(String::as_str)
+            .unwrap_or(snap_src);
+        Some((file_id, src))
+    }
+
     pub fn completion(&self, uri: &Uri, pos: lsp_types::Position) -> Option<CompletionResponse> {
         let (snap, path) = self.snapshot_for_uri(uri)?;
-        let (file_id, src) = self.find_file_id_and_src(snap, &path)?;
+        let (file_id, src) = self.live_src_for_path(snap, &path)?;
         let offset = position::position_to_byte_offset(src, pos);
         Some(completion::complete(
             &snap.analyzed.parsed_files,
@@ -307,7 +333,7 @@ impl ServerState {
 
     pub fn signature_help(&self, uri: &Uri, pos: lsp_types::Position) -> Option<SignatureHelp> {
         let (snap, path) = self.snapshot_for_uri(uri)?;
-        let (_, src) = self.find_file_id_and_src(snap, &path)?;
+        let (_, src) = self.live_src_for_path(snap, &path)?;
         let offset = position::position_to_byte_offset(src, pos);
         completion::signature_help(&snap.analyzed.parsed_files, src, offset)
     }
@@ -1015,6 +1041,75 @@ pub fn main() -> u8 {
         assert!(
             fn_h.contains("fn clamp_u<T>"),
             "expected generic fn signature in hover, got: {fn_h}"
+        );
+    }
+
+    #[test]
+    fn lsp_preserves_last_good_snapshot_and_dot_completion_on_parse_error() {
+        let uri = Uri::from_str("file:///tmp/aun_lsp_parse_recovery.aun").unwrap();
+        let valid_src = "\
+struct Point {
+    x: u8,
+    y: u8,
+}
+
+pub fn main() -> u8 {
+    let p: Point = Point { x: 1u8, y: 2u8 };
+    p.x
+}
+";
+        let mut state = ServerState::new(Box::new(MockDocs));
+        let open_diags = state.open_document(uri.clone(), valid_src.to_string());
+        assert!(
+            open_diags.iter().all(|p| p.diagnostics.is_empty()),
+            "valid file should produce no diagnostics: {open_diags:?}"
+        );
+
+        // Simulate user mid-edit typing `p.` which introduces a syntax error.
+        let broken_src = "\
+struct Point {
+    x: u8,
+    y: u8,
+}
+
+pub fn main() -> u8 {
+    let p: Point = Point { x: 1u8, y: 2u8 };
+    p.
+}
+";
+        let edit_diags = state.change_document(uri.clone(), broken_src.to_string());
+        assert!(
+            edit_diags.iter().any(|p| !p.diagnostics.is_empty()),
+            "syntax error must still publish diagnostics"
+        );
+
+        // Outline and hover must remain populated from the last good snapshot.
+        let DocumentSymbolResponse::Nested(syms) =
+            state.document_symbols(&uri).expect("document symbols")
+        else {
+            panic!("expected nested document symbols");
+        };
+        assert!(
+            syms.iter().any(|s| s.name == "Point"),
+            "outline must not vanish on parse error: {syms:?}"
+        );
+        let hover = state.hover(&uri, Position::new(0, 8));
+        assert!(
+            hover.is_some(),
+            "hover must remain available on parse error"
+        );
+
+        // Dot completion right after `p.` on line 7 col 6 must still offer `x` and `y`.
+        let comp = state
+            .completion(&uri, Position::new(7, 6))
+            .expect("completion response");
+        let labels: Vec<String> = match comp {
+            CompletionResponse::Array(items) => items.into_iter().map(|i| i.label).collect(),
+            CompletionResponse::List(list) => list.items.into_iter().map(|i| i.label).collect(),
+        };
+        assert!(
+            labels.iter().any(|l| l == "x") && labels.iter().any(|l| l == "y"),
+            "dot completion should offer Point fields across syntax error, got: {labels:?}"
         );
     }
 }
