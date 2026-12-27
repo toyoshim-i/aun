@@ -5,7 +5,7 @@
 //! constants into the clone, optimizes the clone via SCCP/VRP/CFG simplification,
 //! and rewrites matching call sites to drop the constant argument.
 
-use crate::opt::{OptConfig, optimize_function_for_goal};
+use crate::opt::{OptConfig, optimize_function_for_goal, optimize_function_in_ssa_for_goal};
 use crate::{IrBinOp, IrInst, IrProgram, IrType, OptGoal, SlotId, Terminator, ValueId};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -145,6 +145,19 @@ fn is_direct_recursive(program: &IrProgram, fid: usize) -> bool {
 /// under any `OptGoal`.
 /// Returns the number of specialized clones created.
 pub fn specialize_call_contexts(program: &mut IrProgram, cfg: &OptConfig) -> usize {
+    specialize_call_contexts_impl(program, cfg, false)
+}
+
+/// Persistent-SSA variant of [`specialize_call_contexts`] that keeps specialized clones in SSA.
+pub(crate) fn specialize_call_contexts_in_ssa(program: &mut IrProgram, cfg: &OptConfig) -> usize {
+    specialize_call_contexts_impl(program, cfg, true)
+}
+
+fn specialize_call_contexts_impl(
+    program: &mut IrProgram,
+    cfg: &OptConfig,
+    keep_ssa: bool,
+) -> usize {
     let orig_fn_count = program.functions.len();
     let per_fn_sens: Vec<(HashSet<usize>, bool)> =
         crate::parallel::par_map_indexed(&program.functions, |fid, f| {
@@ -346,7 +359,12 @@ pub fn specialize_call_contexts(program: &mut IrProgram, cfg: &OptConfig) -> usi
                 }
             }
 
-            optimize_function_for_goal(&mut clone, cfg, program.fn_opt_goal(callee_id as u32));
+            let fn_goal = program.fn_opt_goal(callee_id as u32);
+            if keep_ssa {
+                optimize_function_in_ssa_for_goal(&mut clone, cfg, fn_goal);
+            } else {
+                optimize_function_for_goal(&mut clone, cfg, fn_goal);
+            }
 
             let orig_expensive = count_expensive(&program.functions[callee_id]);
             let new_expensive = count_expensive(&clone);

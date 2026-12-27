@@ -1109,14 +1109,26 @@ pub(crate) fn simplify_cfg(func: &mut IrFunction) -> bool {
         }
     }
 
-    // 2. Thread empty `Goto` trampoline blocks (never redirect away from entry block 0)
+    // 2. Thread empty `Goto` trampoline blocks (never redirect away from entry block 0,
+    //    and never thread across an edge entering a block with leading `Phi` nodes).
     let entry_id = func.blocks[0].id;
+    let blocks_with_phi: HashSet<BlockId> = func
+        .blocks
+        .iter()
+        .filter(|bb| {
+            bb.insts
+                .first()
+                .is_some_and(|i| matches!(i, IrInst::Phi { .. }))
+        })
+        .map(|bb| bb.id)
+        .collect();
     let mut empty_goto: HashMap<BlockId, BlockId> = HashMap::new();
     for bb in &func.blocks {
         if bb.id != entry_id
             && bb.insts.is_empty()
             && let Terminator::Goto(t) = bb.term
             && t != bb.id
+            && !blocks_with_phi.contains(&t)
         {
             empty_goto.insert(bb.id, t);
         }
@@ -1183,6 +1195,34 @@ pub(crate) fn simplify_cfg(func: &mut IrFunction) -> bool {
         changed = true;
     }
 
+    // 3b. Prune stale `Phi` incoming edges whose predecessor was removed or no longer targets
+    //     the block (e.g. after constant branch folding, `finite`, or unreachable block removal),
+    //     and collapse trivial single-value Phis before attempting single-pred block merges.
+    let mut actual_preds: HashMap<BlockId, HashSet<BlockId>> = HashMap::new();
+    for bb in &func.blocks {
+        bb.term.for_each_succ(|t| {
+            actual_preds.entry(t).or_default().insert(bb.id);
+        });
+    }
+    let mut pruned_any_phi = false;
+    for bb in &mut func.blocks {
+        let preds = actual_preds.get(&bb.id);
+        for inst in &mut bb.insts {
+            let IrInst::Phi { incoming, .. } = inst else {
+                break;
+            };
+            let before = incoming.len();
+            incoming.retain(|&(pred, _)| preds.is_some_and(|ps| ps.contains(&pred)));
+            if incoming.len() != before {
+                pruned_any_phi = true;
+                changed = true;
+            }
+        }
+    }
+    if (pruned_any_phi || !blocks_with_phi.is_empty()) && crate::ssa::simplify_trivial_phis(func) {
+        changed = true;
+    }
+
     // 4. Merge single-predecessor `Goto` chains (`A -> B` where `in_deg(B) == 1 && B != entry`)
     let mut in_deg: HashMap<BlockId, usize> = HashMap::new();
     for bb in &func.blocks {
@@ -1199,12 +1239,32 @@ pub(crate) fn simplify_cfg(func: &mut IrFunction) -> bool {
                 && target != func.blocks[i].id
                 && in_deg.get(&target).copied() == Some(1)
                 && let Some(tidx) = func.blocks.iter().position(|b| b.id == target)
+                && !func.blocks[tidx]
+                    .insts
+                    .first()
+                    .is_some_and(|inst| matches!(inst, IrInst::Phi { .. }))
             {
                 let mut target_bb = func.blocks.remove(tidx);
                 let src_idx = if tidx < i { i - 1 } else { i };
                 let src_id = func.blocks[src_idx].id;
+                let mut succs = Vec::new();
+                target_bb.term.for_each_succ(|s| succs.push(s));
                 func.blocks[src_idx].insts.append(&mut target_bb.insts);
                 func.blocks[src_idx].term = target_bb.term;
+                for succ_id in succs {
+                    if let Some(succ_bb) = func.blocks.iter_mut().find(|b| b.id == succ_id) {
+                        for inst in &mut succ_bb.insts {
+                            let IrInst::Phi { incoming, .. } = inst else {
+                                break;
+                            };
+                            for (pred, _) in incoming {
+                                if *pred == target {
+                                    *pred = src_id;
+                                }
+                            }
+                        }
+                    }
+                }
                 if let Some(bound) = func.loop_bounds.remove(&target) {
                     func.loop_bounds.entry(src_id).or_insert(bound);
                 }

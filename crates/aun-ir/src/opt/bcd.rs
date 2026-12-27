@@ -64,6 +64,25 @@ fn is_readonly_ptr_tree(
                             grew = true;
                         }
                     }
+                    IrInst::Phi { dst, incoming, .. } => {
+                        if incoming.iter().any(|(_, v)| tainted_vals.contains(v))
+                            && tainted_vals.insert(*dst)
+                        {
+                            grew = true;
+                        }
+                    }
+                    IrInst::Select {
+                        dst,
+                        true_val,
+                        false_val,
+                        ..
+                    } => {
+                        if (tainted_vals.contains(true_val) || tainted_vals.contains(false_val))
+                            && tainted_vals.insert(*dst)
+                        {
+                            grew = true;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -98,6 +117,8 @@ fn is_readonly_ptr_tree(
                 | IrInst::FieldAddr { .. }
                 | IrInst::IndexAddr { .. }
                 | IrInst::StoreLocal { .. }
+                | IrInst::Phi { .. }
+                | IrInst::Select { .. }
                 | IrInst::BcdCompare { .. } => true,
                 IrInst::BinOp {
                     op:

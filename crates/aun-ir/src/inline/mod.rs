@@ -1511,6 +1511,25 @@ pub fn inline_functions_with_cost_model(
     cfg: &OptConfig,
     cost_model: &dyn TargetCostModel,
 ) -> bool {
+    inline_functions_with_cost_model_impl(program, cfg, cost_model, false)
+}
+
+/// Persistent-SSA variant of [`inline_functions_with_cost_model`]: keeps modified callers in
+/// SSA form without intermediate `destruct_ssa` / `mem2reg` round-trips.
+pub(crate) fn inline_functions_in_ssa_with_cost_model(
+    program: &mut IrProgram,
+    cfg: &OptConfig,
+    cost_model: &dyn TargetCostModel,
+) -> bool {
+    inline_functions_with_cost_model_impl(program, cfg, cost_model, true)
+}
+
+fn inline_functions_with_cost_model_impl(
+    program: &mut IrProgram,
+    cfg: &OptConfig,
+    cost_model: &dyn TargetCostModel,
+    keep_ssa: bool,
+) -> bool {
     let (addr_taken, machine_fns) = collect_addr_taken_and_machine_fns(program);
     let isr_roots: HashSet<u32> = program
         .functions
@@ -1548,6 +1567,7 @@ pub fn inline_functions_with_cost_model(
                 &isr_roots,
                 remaining_dup_budget,
                 &mut inlined_callees,
+                keep_ssa,
             );
             any_changed |= changed;
             remaining_dup_budget = remaining_dup_budget.saturating_sub(spent);
@@ -1868,7 +1888,11 @@ pub fn inline_functions_with_cost_model(
         crate::parallel::par_for_each_mut_vec(&mut program.functions, |caller_idx, func| {
             if modified_callers[caller_idx] {
                 let fn_goal = func.opt_goal.unwrap_or(goal);
-                opt::optimize_function_for_goal(func, cfg, fn_goal);
+                if keep_ssa {
+                    opt::optimize_function_in_ssa_for_goal(func, cfg, fn_goal);
+                } else {
+                    opt::optimize_function_for_goal(func, cfg, fn_goal);
+                }
             }
         });
 

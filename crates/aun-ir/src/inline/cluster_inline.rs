@@ -49,6 +49,7 @@ pub(super) fn run_cluster_local_inlining(
     isr_roots: &HashSet<u32>,
     remaining_dup_budget: usize,
     inlined_callees: &mut HashSet<u32>,
+    keep_ssa: bool,
 ) -> (bool, usize) {
     let _t = crate::timings::phase("ir::inline_cluster_local");
     let policy = &cfg.inline_policy;
@@ -400,7 +401,11 @@ pub(super) fn run_cluster_local_inlining(
             for (li, mut func) in local_fns.into_iter().enumerate() {
                 if modified_local[li] {
                     let goal = program.fn_opt_goal(func.id);
-                    opt::optimize_function_for_goal(&mut func, cfg, goal);
+                    if keep_ssa {
+                        opt::optimize_function_in_ssa_for_goal(&mut func, cfg, goal);
+                    } else {
+                        opt::optimize_function_for_goal(&mut func, cfg, goal);
+                    }
                     modified_fns.push((cluster.functions[li], func));
                 }
             }

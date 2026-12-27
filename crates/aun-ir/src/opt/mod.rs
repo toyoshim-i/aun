@@ -489,22 +489,22 @@ pub fn optimize_program_with_cost_model(
     // demote `Cast(snapshot_addr as u16)` across loop boundaries (#545).
     elide_bcd_operand_snapshots(program);
     let goal = program.opt_goal;
+    // Keep all functions in persistent SSA across initial optimization, inlining, specialization,
+    // LUT tabulation, finite-domain branch folding, correlated-branch threading, and loop
+    // unswitching, then destruct SSA exactly once before post-destruction layout/loop passes.
     crate::parallel::par_for_each_mut_vec(&mut program.functions, |_, func| {
         let fn_goal = func.opt_goal.unwrap_or(goal);
-        optimize_function_for_goal(func, cfg, fn_goal);
+        optimize_function_in_ssa_for_goal(func, cfg, fn_goal);
     });
-    if cfg.recycle_phi_slots {
-        crate::ssa::recycle_phi_slots(program);
-    }
     fold_const_rom_loads(program, cfg);
     elide_bcd_operand_snapshots(program);
     optimize_bcd_chains(program);
-    crate::inline::inline_functions_with_cost_model(program, cfg, cost_model);
+    crate::inline::inline_functions_in_ssa_with_cost_model(program, cfg, cost_model);
     fold_const_rom_loads(program, cfg);
-    crate::specialize::specialize_call_contexts(program, cfg);
+    crate::specialize::specialize_call_contexts_in_ssa(program, cfg);
     if crate::tabulate::tabulate_pure_functions(program) > 0 {
         // Re-run inlining so tiny tabulated ROM lookup wrappers can inline into callers.
-        crate::inline::inline_functions_with_cost_model(program, cfg, cost_model);
+        crate::inline::inline_functions_in_ssa_with_cost_model(program, cfg, cost_model);
         fold_const_rom_loads(program, cfg);
     }
     if elide_bcd_operand_snapshots(program) | optimize_bcd_chains(program) {
@@ -515,7 +515,7 @@ pub fn optimize_program_with_cost_model(
     // Drop unreachable private functions before finite value-set analysis so dead callers'
     // stores do not pollute reachable globals' proven value sets (#708).
     eliminate_unreachable_functions_with_options(program, cfg.keep_test_roots);
-    if crate::finite::fold_proven_branches(program, cfg) {
+    if crate::finite::fold_proven_branches_in_ssa(program, cfg) {
         crate::parallel::par_for_each_mut_vec(&mut program.functions, |_, func| {
             run_cleanup_loop(func, cfg);
         });
@@ -542,6 +542,13 @@ pub fn optimize_program_with_cost_model(
             }
         }
     });
+    // Single SSA destruction point for the whole optimization pipeline.
+    crate::parallel::par_for_each_mut_vec(&mut program.functions, |_, func| {
+        destruct_ssa_for_config(func, cfg);
+    });
+    if cfg.recycle_phi_slots {
+        crate::ssa::recycle_phi_slots(program);
+    }
     if cfg.rematerialize_local_loads
         && global_remat::rematerialize_unmodified_global_locals(program)
     {
@@ -617,21 +624,48 @@ pub fn optimize_function_with_config(func: &mut IrFunction, cfg: &OptConfig) {
     optimize_function_for_goal(func, cfg, OptGoal::default());
 }
 
-pub(crate) fn optimize_function_for_goal(func: &mut IrFunction, cfg: &OptConfig, goal: OptGoal) {
+pub(crate) fn optimize_function_in_ssa_for_goal(
+    func: &mut IrFunction,
+    cfg: &OptConfig,
+    goal: OptGoal,
+) {
     if func.blocks.is_empty() || func.blocks.iter().all(|b| b.insts.is_empty()) {
         return;
     }
     run_cleanup_loop(func, cfg);
-    optimize_ssa_for_goal(func, cfg, goal);
-    if run_cleanup_loop_with_sroa_flag(func, cfg) {
+    optimize_ssa_in_ssa_for_goal(func, cfg, goal);
+    if sroa::sroa_local_arrays(func) | sroa::sroa_local_slices(func) {
         // Re-promote newly SROA'd local-array elements (e.g. FDN `h[0..8]` after full unroll)
         // into SSA registers and fold away dead array zero-initializations (#523).
-        optimize_ssa_for_goal(func, cfg, goal);
         run_cleanup_loop(func, cfg);
+        optimize_ssa_in_ssa_for_goal(func, cfg, goal);
     }
+}
+
+pub(crate) fn destruct_ssa_for_config(func: &mut IrFunction, cfg: &OptConfig) {
+    if func.blocks.is_empty() || func.blocks.iter().all(|b| b.insts.is_empty()) {
+        return;
+    }
+    if !cfg.demote_cross_block_ssa {
+        sink::sink_pure_defs(func, true);
+    }
+    let _ = crate::ssa::destruct_ssa_with_options(
+        func,
+        cfg.rematerialize_local_loads,
+        cfg.demote_cross_block_ssa,
+    );
+    if !cfg.demote_cross_block_ssa {
+        sink::sink_unused_header_load_locals(func);
+    }
+    run_cleanup_loop(func, cfg);
     if cfg.pack_bool_locals && pack_bool_locals(func) {
         run_cleanup_loop(func, cfg);
     }
+}
+
+pub(crate) fn optimize_function_for_goal(func: &mut IrFunction, cfg: &OptConfig, goal: OptGoal) {
+    optimize_function_in_ssa_for_goal(func, cfg, goal);
+    destruct_ssa_for_config(func, cfg);
 }
 
 pub(crate) fn run_cleanup_loop(func: &mut IrFunction, cfg: &OptConfig) {
@@ -1286,6 +1320,24 @@ fn optimize_ssa_for_goal(func: &mut IrFunction, cfg: &OptConfig, goal: OptGoal) 
     if func.blocks.is_empty() || func.blocks.iter().all(|b| b.insts.is_empty()) {
         return;
     }
+    optimize_ssa_in_ssa_for_goal(func, cfg, goal);
+    if !cfg.demote_cross_block_ssa {
+        sink::sink_pure_defs(func, true);
+    }
+    crate::ssa::destruct_ssa_with_options(
+        func,
+        cfg.rematerialize_local_loads,
+        cfg.demote_cross_block_ssa,
+    );
+    if !cfg.demote_cross_block_ssa {
+        sink::sink_unused_header_load_locals(func);
+    }
+}
+
+fn optimize_ssa_in_ssa_for_goal(func: &mut IrFunction, cfg: &OptConfig, goal: OptGoal) {
+    if func.blocks.is_empty() || func.blocks.iter().all(|b| b.insts.is_empty()) {
+        return;
+    }
     crate::ssa::mem2reg(func);
     let mut unswitch_done = std::collections::HashSet::new();
     let mut split_once = std::collections::HashSet::new();
@@ -1344,16 +1396,5 @@ fn optimize_ssa_for_goal(func: &mut IrFunction, cfg: &OptConfig, goal: OptGoal) 
             let _ = crate::gvn::gvn_with_shifted_operands(func, cfg.shifted_operands);
             let _ = dce(func);
         }
-    }
-    if !cfg.demote_cross_block_ssa {
-        sink::sink_pure_defs(func, true);
-    }
-    crate::ssa::destruct_ssa_with_options(
-        func,
-        cfg.rematerialize_local_loads,
-        cfg.demote_cross_block_ssa,
-    );
-    if !cfg.demote_cross_block_ssa {
-        sink::sink_unused_header_load_locals(func);
     }
 }

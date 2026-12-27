@@ -1504,6 +1504,24 @@ fn param_values(
 }
 
 pub fn fold_proven_branches(p: &mut IrProgram, config: &crate::opt::OptConfig) -> bool {
+    fold_proven_branches_impl(p, config, false)
+}
+
+/// Persistent-SSA variant of [`fold_proven_branches`]: assumes functions in `p` are already in
+/// SSA form (avoiding a full-program clone + `mem2reg` + `destruct_ssa` round-trip) and leaves
+/// modified functions in SSA form.
+pub(crate) fn fold_proven_branches_in_ssa(
+    p: &mut IrProgram,
+    config: &crate::opt::OptConfig,
+) -> bool {
+    fold_proven_branches_impl(p, config, true)
+}
+
+fn fold_proven_branches_impl(
+    p: &mut IrProgram,
+    config: &crate::opt::OptConfig,
+    already_in_ssa: bool,
+) -> bool {
     let has_target = |f: &IrFunction| {
         f.has_enum_match
             || f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
@@ -1519,15 +1537,21 @@ pub fn fold_proven_branches(p: &mut IrProgram, config: &crate::opt::OptConfig) -
     if !p.functions.iter().any(has_target) {
         return false;
     }
-    let ssa_fns: Vec<IrFunction> = crate::parallel::par_map_indexed(&p.functions, |_, f| {
-        let mut c = f.clone();
-        crate::ssa::mem2reg(&mut c);
-        c
-    });
+    let cloned_ssa_fns: Vec<IrFunction>;
+    let ssa_fns: &[IrFunction] = if already_in_ssa {
+        &p.functions
+    } else {
+        cloned_ssa_fns = crate::parallel::par_map_indexed(&p.functions, |_, f| {
+            let mut c = f.clone();
+            crate::ssa::mem2reg(&mut c);
+            c
+        });
+        &cloned_ssa_fns
+    };
     let (globals, bit_globals, ptr_params) = if config.prove_private_globals {
         global_values(
             p,
-            &ssa_fns,
+            ssa_fns,
             &config.excluded_private_globals,
             &config.excluded_private_fns,
         )
@@ -1536,7 +1560,7 @@ pub fn fold_proven_branches(p: &mut IrProgram, config: &crate::opt::OptConfig) -
     };
     let params = param_values(
         p,
-        &ssa_fns,
+        ssa_fns,
         &globals,
         &bit_globals,
         &ptr_params,
@@ -1544,7 +1568,7 @@ pub fn fold_proven_branches(p: &mut IrProgram, config: &crate::opt::OptConfig) -
     );
     let empty_params: HashMap<u32, Set> = HashMap::new();
     let updated: Vec<Option<IrFunction>> =
-        crate::parallel::par_map_indexed(&ssa_fns, |fi, ssa_f| {
+        crate::parallel::par_map_indexed(ssa_fns, |fi, ssa_f| {
             if !has_target(&p.functions[fi]) || ssa_f.blocks.is_empty() {
                 return None;
             }
@@ -1577,11 +1601,13 @@ pub fn fold_proven_branches(p: &mut IrProgram, config: &crate::opt::OptConfig) -
                 }
             }
             if function_changed {
-                crate::ssa::destruct_ssa_with_options(
-                    &mut candidate,
-                    config.rematerialize_local_loads,
-                    config.demote_cross_block_ssa,
-                );
+                if !already_in_ssa {
+                    crate::ssa::destruct_ssa_with_options(
+                        &mut candidate,
+                        config.rematerialize_local_loads,
+                        config.demote_cross_block_ssa,
+                    );
+                }
                 Some(candidate)
             } else {
                 None
