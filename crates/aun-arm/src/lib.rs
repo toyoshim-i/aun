@@ -16,6 +16,7 @@
 //!   and optional `.uf2` (RP2350 ARM-S family `0xE48BFF59`).
 
 pub mod asm;
+pub mod backend;
 pub mod codegen;
 pub mod layout;
 mod overlay;
@@ -28,5 +29,6 @@ mod peephole_post;
 mod schedule;
 
 pub use asm::{ArmAssembled, assemble_arm};
+pub use backend::ArmBackend;
 pub use codegen::{ArmOutput, CompileOptions, compile_arm};
 pub use layout::{CodeSpace, GlobalLoc, LayoutArm, compute_layout};

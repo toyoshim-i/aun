@@ -19,6 +19,7 @@
 //! - **AC79 `mul64` erratum mitigation**: the final listing separates wide multiplies
 //!   from preceding loads and waits for the product before subsequent loads.
 
+pub mod backend;
 pub mod codegen;
 mod const_div;
 pub mod header;
@@ -27,6 +28,8 @@ mod peephole;
 mod phi_copy;
 mod regalloc;
 mod select_fuse;
+
+pub use backend::Pi32v2Backend;
 
 pub use codegen::{CompileOptions, Pi32v2Output, StateModel, compile_pi32v2};
 pub use layout::{CodeSpace, GlobalLoc, LayoutPi32v2, compute_layout};

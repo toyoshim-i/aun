@@ -1,10 +1,13 @@
 //! MOS 6502 / Ricoh RP2A03 (Famicom / NES) / Hudson HuC6280 (PC Engine) backend for Aun.
 
 pub mod asm;
+pub mod backend;
 pub mod codegen;
 mod counter;
 pub mod layout;
 mod peephole;
+
+pub use backend::Mos6502Backend;
 
 use aun_ir::{IrProgram, Mos6502Variant};
 use std::collections::HashMap;

@@ -17,11 +17,14 @@
 //!   Mach-O `_` prefix & `@PAGE`/`@PAGEOFF`) or [`AsmDialect::Elf`] (`--format elf-s`,
 //!   Linux ELF `:lo12:`). Also generates a matching C99/C11 header (`.h`).
 
+pub mod backend;
 pub mod codegen;
 pub mod header;
 pub mod layout;
 mod peephole;
 mod util;
+
+pub use backend::Aarch64Backend;
 
 pub use codegen::{Aarch64Output, AsmDialect, CompileOptions, StateModel, compile_aarch64};
 pub use layout::{GlobalLoc, LayoutAarch64, compute_layout};

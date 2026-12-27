@@ -17,6 +17,7 @@
 //! - **Native 64-bit fixed-point arithmetic**: `fixed<i32, N>` multiply/divide lowers directly
 //!   to Wasm `i64.mul` / `i64.shr_s` / `i64.shr_u` / `i64.div_s`.
 
+pub mod backend;
 pub mod bindings;
 pub(crate) mod cfg_struct;
 pub mod codegen;
@@ -25,6 +26,8 @@ pub(crate) mod locals;
 pub(crate) mod simd;
 pub mod vm;
 pub mod wasm_enc;
+
+pub use backend::WasmBackend;
 
 pub use codegen::{CompileOptions, StateModel, WasmOutput, WasmOutputFormat, compile_wasm};
 pub use layout::{GlobalLoc, LayoutWasm, compute_layout};

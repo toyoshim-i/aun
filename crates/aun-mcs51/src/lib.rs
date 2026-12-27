@@ -1,8 +1,11 @@
 pub mod asm;
+pub mod backend;
 pub mod codegen;
 pub mod layout;
 pub mod lir;
 pub mod timing;
+
+pub use backend::Mcs51Backend;
 
 use aun_ir::IrProgram;
 use std::collections::HashMap;

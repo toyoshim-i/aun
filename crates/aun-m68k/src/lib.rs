@@ -1,8 +1,11 @@
 //! Motorola 68000 (`m68k`) backend for Aun.
 
 pub mod asm;
+pub mod backend;
 pub mod codegen;
 pub mod layout;
+
+pub use backend::M68kBackend;
 
 use aun_ir::{IrProgram, M68kVariant};
 use std::collections::HashMap;

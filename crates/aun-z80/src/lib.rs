@@ -3,6 +3,7 @@
 
 pub mod analysis;
 pub mod asm;
+pub mod backend;
 pub mod codegen;
 pub mod cost_model;
 pub mod jumptable;
@@ -25,6 +26,8 @@ mod pipeline_overlay;
 
 #[cfg(test)]
 mod tests;
+
+pub use backend::Z80Backend;
 
 pub use mem_report::{
     MemoryReport, OptGoalCandidate, OverlayBudgetEntry, OverlaySpillDecision, SymbolSizeEntry,

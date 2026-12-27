@@ -1,8 +1,11 @@
 //! Sony SPC700 (SNES S-SMP audio CPU) backend for Aun.
 
 pub mod asm;
+pub mod backend;
 pub mod codegen;
 pub mod layout;
+
+pub use backend::Spc700Backend;
 
 use aun_ir::{IrProgram, Spc700Variant};
 use std::collections::HashMap;

@@ -1,8 +1,11 @@
 //! WDC 65C816 / Ricoh 5A22 (Super Famicom / SNES) backend for Aun.
 
 pub mod asm;
+pub mod backend;
 pub mod codegen;
 pub mod layout;
+
+pub use backend::Wdc65816Backend;
 
 use aun_ir::{IrProgram, Wdc65816Variant};
 use std::collections::HashMap;

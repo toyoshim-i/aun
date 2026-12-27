@@ -1,8 +1,11 @@
 //! Intel 8086 (16-bit real mode, Tiny model + automatic `ES` far-segment access) backend for Aun.
 
 pub mod asm;
+pub mod backend;
 pub mod codegen;
 pub mod layout;
+
+pub use backend::I8086Backend;
 
 use aun_ir::{I8086Variant, IrProgram};
 use std::collections::HashMap;
