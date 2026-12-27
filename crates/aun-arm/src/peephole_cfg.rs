@@ -323,7 +323,7 @@ pub(crate) fn compute_fn_liveness(
                     continue;
                 }
                 if mn.starts_with("it")
-                    && mn.len() <= 4
+                    && mn.len() <= 5
                     && mn[1..].bytes().all(|b| b == b't' || b == b'e')
                 {
                     it_rem = mn.len() - 1;
@@ -1496,7 +1496,7 @@ fn hoist_loop_r9_loads_cfg(lines: &mut [String], fn_start: usize, fn_end: usize,
                     continue;
                 }
                 if mn.starts_with("it")
-                    && mn.len() <= 4
+                    && mn.len() <= 5
                     && mn[1..].bytes().all(|b| b == b't' || b == b'e')
                 {
                     it_rem = mn.len() - 1;
@@ -1741,7 +1741,7 @@ fn optimize_fn_chunk(lines: &mut [String], fn_start: usize, fn_end: usize) {
                 continue;
             }
             if mn.starts_with("it")
-                && mn.len() <= 4
+                && mn.len() <= 5
                 && mn[1..].bytes().all(|b| b == b't' || b == b'e')
             {
                 it_rem = mn.len() - 1;
@@ -2057,7 +2057,7 @@ fn optimize_fn_chunk(lines: &mut [String], fn_start: usize, fn_end: usize) {
                 continue;
             }
             if mn.starts_with("it")
-                && mn.len() <= 4
+                && mn.len() <= 5
                 && mn[1..].bytes().all(|b| b == b't' || b == b'e')
             {
                 it_rem_1b = mn.len() - 1;

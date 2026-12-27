@@ -1657,7 +1657,7 @@ pub(crate) fn cse_frame_loads(asm: &str) -> String {
             }
             if let Some(mn) = t.split_whitespace().next()
                 && mn.starts_with("it")
-                && mn.len() <= 4
+                && mn.len() <= 5
                 && mn[1..].bytes().all(|b| b == b't' || b == b'e')
             {
                 it_skip = mn.len() - 1;

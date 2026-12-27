@@ -419,7 +419,7 @@ fn fold_add_imm_zero_mem_cfg(lines: &mut [String], fn_start: usize, fn_end: usiz
                 continue;
             }
             if mn.starts_with("it")
-                && mn.len() <= 4
+                && mn.len() <= 5
                 && mn[1..].bytes().all(|b| b == b't' || b == b'e')
             {
                 it_rem = mn.len() - 1;
@@ -456,7 +456,7 @@ fn fold_add_imm_zero_mem_cfg(lines: &mut [String], fn_start: usize, fn_end: usiz
                         };
                         if is_bb_barrier_insn(kmn)
                             || (kmn.starts_with("it")
-                                && kmn.len() <= 4
+                                && kmn.len() <= 5
                                 && kmn[1..].bytes().all(|b| b == b't' || b == b'e'))
                         {
                             break;
