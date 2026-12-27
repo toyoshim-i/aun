@@ -33,21 +33,22 @@ fn is_in_ranges(addr: u16, ranges: &[(u16, u16)]) -> bool {
 }
 
 fn sym_overlaps_abs(inst: &LirInst, abs: u16, width: u16, base: u16) -> bool {
-    let (addr, iw) = match inst {
-        LirInst::Ld16Mem { addr, .. } | LirInst::St16Mem { addr, .. } => (addr, 2u16),
-        LirInst::LdMem8 { addr, .. } | LirInst::StMem8 { addr, .. } => (addr, 1u16),
-        LirInst::Ld16Imm { val, .. } => (val, 2u16),
+    let (addr, lo_delta, hi_delta) = match inst {
+        LirInst::Ld16Mem { addr, .. } | LirInst::St16Mem { addr, .. } => (addr, 0i32, 2i32),
+        LirInst::LdMem8 { addr, .. } | LirInst::StMem8 { addr, .. } => (addr, 0i32, 1i32),
+        // `ld ix/iy/hl, __aun_ram + k` can reach `[k - 128, k + 128)` via signed 8-bit
+        // indexed displacements `(ix/iy + d)`.
+        LirInst::Ld16Imm { val, .. } | LirInst::Ld8SymHi { sym: val, .. } => (val, -128i32, 128i32),
         LirInst::Raw(_) => return true,
         _ => return false,
     };
     let Some(a) = sym_to_abs(addr, base) else {
         return false;
     };
-    let a_lo = u32::from(a);
-    let a_hi = a_lo + u32::from(iw);
-    let s_lo = u32::from(abs);
-    let s_hi = s_lo + u32::from(width);
-    a_lo < s_hi && s_lo < a_hi
+    let a0 = i32::from(a);
+    let s_lo = i32::from(abs);
+    let s_hi = s_lo + i32::from(width);
+    a0 + lo_delta < s_hi && s_lo < a0 + hi_delta
 }
 
 fn has_fallthrough_into(kinds: &[RuleKind], start: usize, hdr: usize) -> bool {
@@ -1949,5 +1950,17 @@ s4_step_ambient_bb31:
             !bb57.contains("ld de, 0x0003") && !bb57.contains("__aun_ram + 102"),
             "issue #946 reopen bb57: expected stride and invariant u8 load hoisted out of djnz:\n{got}"
         );
+    }
+
+    #[test]
+    fn ld16imm_overlaps_full_signed_8bit_indexed_window() {
+        let base = 0xC000u16;
+        let ld_ix = LirInst::Ld16Imm {
+            dst: Reg16::IX,
+            val: SymExpr::SymOffset("__aun_ram".into(), 6),
+        };
+        assert!(sym_overlaps_abs(&ld_ix, base + 5, 1, base));
+        assert!(sym_overlaps_abs(&ld_ix, base + 6 + 127, 1, base));
+        assert!(!sym_overlaps_abs(&ld_ix, base + 6 + 128, 1, base));
     }
 }

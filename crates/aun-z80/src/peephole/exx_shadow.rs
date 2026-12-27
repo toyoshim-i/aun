@@ -58,7 +58,15 @@ fn inst_touches_word(inst: &LirInst, word_addr: u16, aun_ram_base: Option<u16>) 
     match inst {
         LirInst::LdMem8 { addr, .. } | LirInst::StMem8 { addr, .. } => overlaps(addr, 1),
         LirInst::Ld16Mem { addr, .. } | LirInst::St16Mem { addr, .. } => overlaps(addr, 2),
-        LirInst::Ld16Imm { val, .. } | LirInst::Ld8SymHi { sym: val, .. } => overlaps(val, 2),
+        LirInst::Ld16Imm { val, .. } | LirInst::Ld8SymHi { sym: val, .. } => {
+            if let Some(a) = resolve_ram_addr(val, aun_ram_base) {
+                let a0 = i32::from(a);
+                let b0 = i32::from(word_addr);
+                a0 - 128 < b0 + 2 && b0 < a0 + 128
+            } else {
+                false
+            }
+        }
         LirInst::Raw(_) => true,
         _ => false,
     }
@@ -448,5 +456,23 @@ pub(crate) fn promote_di_leaf_spills_to_exx(
         crate::lir::LirEmission::from_lines(lines)
     } else {
         asm
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ld16imm_touches_word_across_signed_8bit_indexed_range() {
+        let base = Some(0xC000u16);
+        let ld_ix = LirInst::Ld16Imm {
+            dst: Reg16::IX,
+            val: SymExpr::SymOffset("__aun_ram".into(), 6),
+        };
+        assert!(inst_touches_word(&ld_ix, 0xC004, base));
+        assert!(inst_touches_word(&ld_ix, 0xC005, base));
+        assert!(inst_touches_word(&ld_ix, 0xC006 + 127, base));
+        assert!(!inst_touches_word(&ld_ix, 0xC006 + 128, base));
     }
 }
