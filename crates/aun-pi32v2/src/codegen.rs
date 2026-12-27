@@ -898,8 +898,11 @@ impl<'a> CodegenPi32v2<'a> {
         );
         self.cur_val_ext = crate::regalloc::collect_known_val_exts(self.program, f);
         self.cur_canon_slots = canonical_narrow_slots(self.program, f);
-        self.cur_trunc_store_only =
-            crate::regalloc::collect_trunc_store_only_casts(self.program, f, &self.cur_canon_slots);
+        self.cur_trunc_store_only = aun_ir::regalloc::collect_trunc_store_only_casts(
+            self.program,
+            f,
+            &self.cur_canon_slots,
+        );
         // #434: Allocate intra-block SSA temporaries to `r3` (zero prologue cost) and any
         // unused callee-saved registers in `avail_pool` so hot loops avoid `[r15]` spill/reload.
         let used_cross_regs: std::collections::HashSet<u8> = self
@@ -959,7 +962,7 @@ impl<'a> CodegenPi32v2<'a> {
             .max(loop_plan.max_reg);
         self.cur_num_callee_regs = max_saved_reg.saturating_sub(3);
         let phi_copies = crate::select_fuse::collect_phi_copies(self.program, f);
-        let total_uses = crate::regalloc::collect_fn_total_uses(f);
+        let total_uses = aun_ir::regalloc::collect_fn_use_summary(f, false).total_uses;
 
         self.emit_section_for_space(space);
         let _ = writeln!(self.asm, "\t.p2align\t1");

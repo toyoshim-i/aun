@@ -550,95 +550,45 @@ impl<'a> Codegen<'a> {
         let is_isr = self.program.is_isr_root(func);
         let label = fn_label(self.program, fid);
 
-        let mut phi_copies: PhiCopyMap = HashMap::new();
-        let mut phi_vals: std::collections::HashSet<ValueId> = std::collections::HashSet::new();
-        let mut total_uses: HashMap<ValueId, usize> = HashMap::new();
-        let mut must_be_in_ram: std::collections::HashSet<ValueId> =
-            std::collections::HashSet::new();
+        let phi_copies = aun_ir::codegen_util::collect_phi_copies(self.program, func);
+        let summary = aun_ir::regalloc::collect_fn_use_summary(func, false);
+        let phi_vals = summary.phi_vals;
+        let total_uses = summary.total_uses;
+        let must_be_in_ram = summary.must_be_in_ram;
 
         let mut asm_clob_mask: u8 = 0;
         self.fn_proven_i16 = Self::compute_proven_i16(func);
 
         for blk in &func.blocks {
             for inst in &blk.insts {
-                if let IrInst::Phi { dst, ty, incoming } = inst {
-                    let sz = type_size(self.program, ty);
-                    phi_vals.insert(*dst);
-                    for &(pred, val) in incoming {
-                        phi_vals.insert(val);
-                        *total_uses.entry(val).or_default() += 1;
-                        phi_copies
-                            .entry((pred, blk.id))
-                            .or_default()
-                            .push((*dst, val, sz));
-                    }
-                    continue;
-                }
-                match inst {
-                    IrInst::StateTransition {
-                        machine_addr,
-                        field_vals,
-                        ..
-                    } => {
-                        must_be_in_ram.insert(*machine_addr);
-                        for &(_, fv, _) in field_vals {
-                            must_be_in_ram.insert(fv);
-                        }
-                    }
-                    IrInst::StateDispatch {
+                if let IrInst::InlineAsm(asm) = inst {
+                    let aun_ir::InlineAsmInst {
+                        inputs,
+                        outputs,
                         dst,
-                        machine_addr,
-                        args,
+                        clobbers,
                         ..
-                    } => {
-                        if let Some(d) = dst {
-                            must_be_in_ram.insert(*d);
-                        }
-                        must_be_in_ram.insert(*machine_addr);
-                        for &arg in args {
-                            must_be_in_ram.insert(arg);
-                        }
-                    }
-                    IrInst::InlineAsm(asm) => {
-                        let aun_ir::InlineAsmInst {
-                            inputs,
-                            outputs,
-                            dst,
-                            clobbers,
-                            ..
-                        } = asm.as_ref();
-                        // Inputs can be read directly from callee-saved `fn_val_regs` (since
-                        // `asm_clob_mask` excludes all asm-touched regs from `fn_val_regs`, #299).
-                        // Only output address values stay in RAM so they survive the asm block.
-                        for &(_, v, _) in outputs {
-                            must_be_in_ram.insert(v);
-                        }
-                        if let Some(cs) = clobbers {
-                            for r in inputs
+                    } = asm.as_ref();
+                    if let Some(cs) = clobbers {
+                        for r in inputs
+                            .iter()
+                            .map(|(r, _, _)| r.as_str())
+                            .chain(outputs.iter().map(|(r, _, _)| r.as_str()))
+                            .chain(dst.iter().map(|(r, _, _)| r.as_str()))
+                            .chain(cs.iter().map(String::as_str))
+                        {
+                            if let Some(idx) = ARM_REG_POOL[..ARM_CALLEE_SAVED_COUNT]
                                 .iter()
-                                .map(|(r, _, _)| r.as_str())
-                                .chain(outputs.iter().map(|(r, _, _)| r.as_str()))
-                                .chain(dst.iter().map(|(r, _, _)| r.as_str()))
-                                .chain(cs.iter().map(String::as_str))
+                                .position(|&p| p == r)
                             {
-                                if let Some(idx) = ARM_REG_POOL[..ARM_CALLEE_SAVED_COUNT]
-                                    .iter()
-                                    .position(|&p| p == r)
-                                {
-                                    asm_clob_mask |= 1 << idx;
-                                }
+                                asm_clob_mask |= 1 << idx;
                             }
-                        } else {
-                            asm_clob_mask = 0x7F;
                         }
+                    } else {
+                        asm_clob_mask = 0x7F;
                     }
-                    _ => {}
                 }
-                inst.for_each_use(|v| *total_uses.entry(v).or_default() += 1);
             }
-            blk.term.for_each_use(|v| {
-                *total_uses.entry(v).or_default() += 1;
-            });
         }
 
         // Emit body into a temporary buffer so we only push/pop pool registers actually used.
@@ -761,50 +711,18 @@ impl<'a> Codegen<'a> {
                 }
                 self.reg.r12_intra_avail = all_frame_in_r9 && self.bb_ram_global_addrs.len() < 2;
             }
-            for (inst_i, inst) in blk.insts.iter().enumerate() {
-                if matches!(inst, IrInst::Phi { .. }) {
-                    continue;
-                }
-                inst.for_each_use(|v| {
-                    *self.reg.bb_uses.entry(v).or_default() += 1;
-                    self.reg.val_use_pos.entry(v).or_default().push(inst_i);
-                });
-            }
-            let term_pos = blk.insts.len();
-            blk.term.for_each_use(|v| {
-                *self.reg.bb_uses.entry(v).or_default() += 1;
-                self.reg.val_use_pos.entry(v).or_default().push(term_pos);
-            });
-            if let Terminator::Goto(target) = blk.term
-                && let Some(copies) = phi_copies.get(&(blk.id, target))
-            {
-                for &(_, src_v, _) in copies {
-                    *self.reg.bb_uses.entry(src_v).or_default() += 1;
-                    self.reg
-                        .val_use_pos
-                        .entry(src_v)
-                        .or_default()
-                        .push(term_pos);
-                }
-            }
-            for inst in &blk.insts {
-                if matches!(inst, IrInst::Phi { .. }) {
-                    continue;
-                }
-                if let Some(dst) = inst.dst() {
-                    let sz = self.val_size(fid, dst);
-                    let bb_u = self.reg.bb_uses.get(&dst).copied().unwrap_or(0);
-                    let tot_u = total_uses.get(&dst).copied().unwrap_or(0);
-                    if matches!(sz, 1 | 2 | 4)
-                        && bb_u > 0
-                        && bb_u == tot_u
-                        && !phi_vals.contains(&dst)
-                        && !must_be_in_ram.contains(&dst)
-                    {
-                        self.reg.local_rem.insert(dst, bb_u);
-                    }
-                }
-            }
+            let bb_info = aun_ir::regalloc::collect_bb_local_uses(
+                blk,
+                Some(&phi_copies),
+                &total_uses,
+                &phi_vals,
+                &must_be_in_ram,
+                4,
+                |v| self.val_size(fid, v),
+            );
+            self.reg.bb_uses = bb_info.bb_uses;
+            self.reg.val_use_pos = bb_info.val_use_pos;
+            self.reg.local_rem = bb_info.local_rem;
 
             // Fuse trailing comparison BinOp directly into `Terminator::Branch` (#265).
             let (fused_cmp, emit_end) = self.branch_plan(blk, &total_uses);

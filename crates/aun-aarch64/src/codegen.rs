@@ -1031,62 +1031,10 @@ impl<'a> Codegen<'a> {
         let lbl = internal_fn_label(self.program, fid);
 
         let phi_copies = collect_phi_copies(self.program, fid);
-        let mut phi_vals: std::collections::HashSet<ValueId> = std::collections::HashSet::new();
-        let mut total_uses: HashMap<ValueId, usize> = HashMap::new();
-        let mut must_be_in_ram: std::collections::HashSet<ValueId> =
-            std::collections::HashSet::new();
-
-        for bb in &f.blocks {
-            for inst in &bb.insts {
-                if let IrInst::Phi { dst, incoming, .. } = inst {
-                    phi_vals.insert(*dst);
-                    for &(_, val) in incoming {
-                        phi_vals.insert(val);
-                        *total_uses.entry(val).or_default() += 1;
-                    }
-                    continue;
-                }
-                match inst {
-                    IrInst::StateTransition {
-                        machine_addr,
-                        field_vals,
-                        ..
-                    } => {
-                        must_be_in_ram.insert(*machine_addr);
-                        for &(_, fv, _) in field_vals {
-                            must_be_in_ram.insert(fv);
-                        }
-                    }
-                    IrInst::StateDispatch {
-                        dst,
-                        machine_addr,
-                        args,
-                        ..
-                    } => {
-                        if let Some(d) = dst {
-                            must_be_in_ram.insert(*d);
-                        }
-                        must_be_in_ram.insert(*machine_addr);
-                        for &arg in args {
-                            must_be_in_ram.insert(arg);
-                        }
-                    }
-                    IrInst::InlineAsm(asm) => {
-                        for &(_, v, _) in &asm.inputs {
-                            must_be_in_ram.insert(v);
-                        }
-                        for &(_, v, _) in &asm.outputs {
-                            must_be_in_ram.insert(v);
-                        }
-                    }
-                    _ => {}
-                }
-                inst.for_each_use(|v| *total_uses.entry(v).or_default() += 1);
-            }
-            bb.term.for_each_use(|v| {
-                *total_uses.entry(v).or_default() += 1;
-            });
-        }
+        let summary = aun_ir::regalloc::collect_fn_use_summary(f, true);
+        let phi_vals = summary.phi_vals;
+        let total_uses = summary.total_uses;
+        let must_be_in_ram = summary.must_be_in_ram;
 
         // Function-wide cross-block register allocation into callee-saved `x20..x28` (#270).
         let mut fn_val_sizes: HashMap<ValueId, u16> = HashMap::new();
@@ -1164,33 +1112,17 @@ impl<'a> Codegen<'a> {
             let bb = &f.blocks[bi];
             let next_bb = emit_order.get(pos + 1).map(|&nbi| f.blocks[nbi].id);
             self.reg.reset_block();
-            for inst in &bb.insts {
-                if matches!(inst, IrInst::Phi { .. }) {
-                    continue;
-                }
-                inst.for_each_use(|v| *self.reg.bb_uses.entry(v).or_default() += 1);
-            }
-            bb.term.for_each_use(|v| {
-                *self.reg.bb_uses.entry(v).or_default() += 1;
-            });
-            for inst in &bb.insts {
-                if matches!(inst, IrInst::Phi { .. }) {
-                    continue;
-                }
-                if let Some(dst) = inst.dst() {
-                    let sz = self.val_size(fid, dst);
-                    let bb_u = self.reg.bb_uses.get(&dst).copied().unwrap_or(0);
-                    let tot_u = total_uses.get(&dst).copied().unwrap_or(0);
-                    if matches!(sz, 1 | 2 | 4 | 8)
-                        && bb_u > 0
-                        && bb_u == tot_u
-                        && !phi_vals.contains(&dst)
-                        && !must_be_in_ram.contains(&dst)
-                    {
-                        self.reg.local_rem.insert(dst, bb_u);
-                    }
-                }
-            }
+            let bb_info = aun_ir::regalloc::collect_bb_local_uses(
+                bb,
+                None,
+                &total_uses,
+                &phi_vals,
+                &must_be_in_ram,
+                8,
+                |v| self.val_size(fid, v),
+            );
+            self.reg.bb_uses = bb_info.bb_uses;
+            self.reg.local_rem = bb_info.local_rem;
 
             // Fuse trailing comparison BinOp directly into `Terminator::Branch` (#265).
             let fused_cmp = aun_ir::regalloc::detect_fused_cmp_branch(bb, &total_uses);

@@ -186,83 +186,6 @@ pub(crate) fn inst_clobbers_r2(program: &IrProgram, inst: &IrInst) -> bool {
         || matches!(inst, IrInst::LoadPtr { ty, .. } if type_size(program, ty) > 4)
 }
 
-/// Collects narrowing `Cast` values (`to_sz` in `1|2`, non-`Bool`, `to_sz < from_sz`) whose
-/// every use in `f` is a sub-word `StorePtr` (or non-canonical `StoreLocal`) of width `<= to_sz`.
-/// Because those stores only write the low `to_sz` bytes, sign/zero extension on the cast result
-/// is unobservable and can be skipped (#917).
-pub(crate) fn collect_trunc_store_only_casts(
-    program: &IrProgram,
-    f: &IrFunction,
-    canon_slots: &HashSet<SlotId>,
-) -> HashSet<ValueId> {
-    let mut cands: HashMap<ValueId, u16> = HashMap::new();
-    for bb in &f.blocks {
-        for inst in &bb.insts {
-            if let IrInst::Cast {
-                dst,
-                from_ty,
-                to_ty,
-                ..
-            } = inst
-                && !matches!(to_ty, IrType::Bool)
-            {
-                let from_sz = type_size(program, from_ty);
-                let to_sz = type_size(program, to_ty);
-                if matches!(to_sz, 1 | 2) && to_sz < from_sz {
-                    cands.insert(*dst, to_sz);
-                }
-            }
-        }
-    }
-    if cands.is_empty() {
-        return HashSet::new();
-    }
-    let mut has_valid_use: HashSet<ValueId> = HashSet::new();
-    for bb in &f.blocks {
-        for inst in &bb.insts {
-            match inst {
-                IrInst::StorePtr { addr, val, ty, .. } => {
-                    cands.remove(addr);
-                    if let Some(&to_sz) = cands.get(val) {
-                        if type_size(program, ty) <= to_sz {
-                            has_valid_use.insert(*val);
-                        } else {
-                            cands.remove(val);
-                        }
-                    }
-                }
-                IrInst::StoreLocal { slot, val, ty } => {
-                    if let Some(&to_sz) = cands.get(val) {
-                        if type_size(program, ty) <= to_sz && !canon_slots.contains(slot) {
-                            has_valid_use.insert(*val);
-                        } else {
-                            cands.remove(val);
-                        }
-                    }
-                }
-                _ => {
-                    inst.for_each_use(|u| {
-                        cands.remove(&u);
-                    });
-                }
-            }
-        }
-        match &bb.term {
-            aun_ir::Terminator::Branch { cond, .. } => {
-                cands.remove(cond);
-            }
-            aun_ir::Terminator::Return(Some(v)) => {
-                cands.remove(v);
-            }
-            _ => {}
-        }
-    }
-    cands
-        .into_keys()
-        .filter(|v| has_valid_use.contains(v))
-        .collect()
-}
-
 /// Collects SSA values whose defining instruction is guaranteed to leave the value
 /// already sign- or zero-extended to 32 bits for its `(byte_size, signed)` type (#455, #456).
 pub(crate) fn collect_known_val_exts(
@@ -419,46 +342,14 @@ pub(crate) fn allocate_intra_block_regs(
     cur_consts: &HashMap<ValueId, (u64, u16)>,
 ) -> (Vec<HashMap<ValueId, u8>>, u8, IntraRealloc) {
     let r14_info = R14LayoutInfo::build(program, layout, fid, f);
-    // Identify all values used in >1 block (or in any Phi). Those are cross-block and excluded.
-    let mut def_block: HashMap<ValueId, usize> = HashMap::new();
-    for (bi, bb) in f.blocks.iter().enumerate() {
-        for inst in &bb.insts {
-            if let Some(d) = inst.dst() {
-                def_block.insert(d, bi);
-            }
-        }
-    }
-    let mut cross_block_vals: HashSet<ValueId> = HashSet::new();
-    for (bi, bb) in f.blocks.iter().enumerate() {
-        for inst in &bb.insts {
-            if let IrInst::Phi { dst, incoming, .. } = inst {
-                cross_block_vals.insert(*dst);
-                for &(_, v) in incoming {
-                    cross_block_vals.insert(v);
-                }
-                continue;
-            }
-            inst.for_each_use(|v| {
-                if def_block.get(&v).copied() != Some(bi) {
-                    cross_block_vals.insert(v);
-                }
-            });
-        }
-        match bb.term {
-            Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
-                if def_block.get(&v).copied() != Some(bi) {
-                    cross_block_vals.insert(v);
-                }
-            }
-            _ => {}
-        }
-    }
+    let cross_block_vals = aun_ir::regalloc::collect_fn_use_summary(f, false).cross_block_vals;
 
     // #448 / #520: Compute per-BB cross-block register liveness (`live_in`, `live_out`, `touched`)
     // so compute-dense blocks reuse both completely-free callee-saved registers AND dead holes
     // of cross-block registers (e.g. before a block's Phi stores or after a block's last use).
+    let cb_live = aun_ir::regalloc::compute_cross_reg_liveness(f, cross_slot_regs, cross_val_regs);
     let (live_in_cross, live_out_cross, touch_cross) =
-        compute_cross_reg_liveness(f, cross_slot_regs, cross_val_regs);
+        (cb_live.live_in, cb_live.live_out, cb_live.touched);
 
     let mut per_bb_regs: Vec<HashMap<ValueId, u8>> = Vec::with_capacity(f.blocks.len());
     let mut per_bb_free: Vec<Vec<u8>> = Vec::with_capacity(f.blocks.len());
@@ -524,116 +415,6 @@ pub(crate) struct IntraRealloc {
     per_bb_hole_pool: Vec<Vec<u8>>,
     live_out_cross: Vec<u16>,
     r14_info: R14LayoutInfo,
-}
-
-/// Computes per-block bitmasks `(live_in, live_out, touched)` of cross-block registers
-/// (`cross_slot_regs` and `cross_val_regs`).
-fn compute_cross_reg_liveness(
-    f: &IrFunction,
-    cross_slot_regs: &HashMap<SlotId, u8>,
-    cross_val_regs: &HashMap<ValueId, u8>,
-) -> (Vec<u16>, Vec<u16>, Vec<u16>) {
-    let nb = f.blocks.len();
-    let id_to_idx: HashMap<BlockId, usize> = f
-        .blocks
-        .iter()
-        .enumerate()
-        .map(|(i, b)| (b.id, i))
-        .collect();
-
-    let mut use_m = vec![0u16; nb];
-    let mut def_m = vec![0u16; nb];
-    let mut touch_m = vec![0u16; nb];
-    let mut phi_edge_use = vec![0u16; nb];
-    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); nb];
-
-    for (bi, bb) in f.blocks.iter().enumerate() {
-        let mark_use = |r: u8, um: &mut u16, dm: u16, tm: &mut u16| {
-            let bit = 1u16 << r;
-            *tm |= bit;
-            if (dm & bit) == 0 {
-                *um |= bit;
-            }
-        };
-        let mark_def = |r: u8, dm: &mut u16, tm: &mut u16| {
-            let bit = 1u16 << r;
-            *tm |= bit;
-            *dm |= bit;
-        };
-
-        for inst in &bb.insts {
-            if let IrInst::Phi { dst, incoming, .. } = inst {
-                if let Some(&dr) = cross_val_regs.get(dst) {
-                    mark_def(dr, &mut def_m[bi], &mut touch_m[bi]);
-                }
-                for &(pred_id, v) in incoming {
-                    if let Some(&pi) = id_to_idx.get(&pred_id) {
-                        if let Some(&vr) = cross_val_regs.get(&v) {
-                            phi_edge_use[pi] |= 1u16 << vr;
-                            touch_m[pi] |= 1u16 << vr;
-                        }
-                        if let Some(&dr) = cross_val_regs.get(dst) {
-                            touch_m[pi] |= 1u16 << dr;
-                        }
-                    }
-                }
-                continue;
-            }
-            if let IrInst::LoadLocal { slot, .. } = inst
-                && let Some(&sr) = cross_slot_regs.get(slot)
-            {
-                mark_use(sr, &mut use_m[bi], def_m[bi], &mut touch_m[bi]);
-            }
-            inst.for_each_use(|v| {
-                if let Some(&vr) = cross_val_regs.get(&v) {
-                    mark_use(vr, &mut use_m[bi], def_m[bi], &mut touch_m[bi]);
-                }
-            });
-            if let IrInst::StoreLocal { slot, .. } = inst
-                && let Some(&sr) = cross_slot_regs.get(slot)
-            {
-                mark_def(sr, &mut def_m[bi], &mut touch_m[bi]);
-            }
-            if let Some(d) = inst.dst()
-                && let Some(&dr) = cross_val_regs.get(&d)
-            {
-                mark_def(dr, &mut def_m[bi], &mut touch_m[bi]);
-            }
-        }
-        bb.term.for_each_use(|v| {
-            if let Some(&vr) = cross_val_regs.get(&v) {
-                mark_use(vr, &mut use_m[bi], def_m[bi], &mut touch_m[bi]);
-            }
-        });
-        bb.term.for_each_succ(|t| {
-            if let Some(&ti) = id_to_idx.get(&t)
-                && !succs[bi].contains(&ti)
-            {
-                succs[bi].push(ti);
-            }
-        });
-    }
-
-    let mut live_in = vec![0u16; nb];
-    let mut live_out = vec![0u16; nb];
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for bi in (0..nb).rev() {
-            let mut out = phi_edge_use[bi];
-            for &si in &succs[bi] {
-                out |= live_in[si];
-            }
-            let lin = use_m[bi] | (out & !def_m[bi]);
-            if out != live_out[bi] || lin != live_in[bi] {
-                live_out[bi] = out;
-                live_in[bi] = lin;
-                changed = true;
-            }
-        }
-    }
-
-    (live_in, live_out, touch_m)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1758,22 +1539,6 @@ impl PerLoopSpillPlan {
             }
         }
     }
-}
-
-pub(crate) fn collect_fn_total_uses(f: &IrFunction) -> HashMap<ValueId, usize> {
-    let mut total_uses: HashMap<ValueId, usize> = HashMap::new();
-    for bb in &f.blocks {
-        for inst in &bb.insts {
-            inst.for_each_use(|v| *total_uses.entry(v).or_default() += 1);
-        }
-        match bb.term {
-            Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
-                *total_uses.entry(v).or_default() += 1;
-            }
-            _ => {}
-        }
-    }
-    total_uses
 }
 
 /// #497: Hoists loop-invariant spilled reads (`LoadLocal` / outside-loop `ValueId`) into
