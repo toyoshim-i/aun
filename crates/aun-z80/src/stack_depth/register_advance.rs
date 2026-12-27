@@ -89,7 +89,9 @@ impl StackDepths<'_> {
                         _ => match inst {
                             LirInst::Inc16(r) if *r == reg => delta = delta.checked_add(1)?,
                             LirInst::Dec16(r) if *r == reg => delta = delta.checked_sub(1)?,
-                            _ if effects.unknown || effects.writes.intersects(RegSet::r16(reg)) => {
+                            _ if effects.is_reg_opaque()
+                                || effects.writes.intersects(RegSet::r16(reg)) =>
+                            {
                                 return None;
                             }
                             _ => {}

@@ -978,7 +978,7 @@ pub(super) fn optimize_z80_size_peepholes(lines: &LineBuffer) -> (LineBuffer, bo
                     LirItem::Inst(inst) => {
                         let eff = inst.effects();
                         if lk.inline_asm
-                            || eff.unknown
+                            || eff.is_reg_opaque()
                             || eff.flow != ControlFlow::Next
                             || matches!(inst, LirInst::Push(_) | LirInst::Pop(_))
                             || (eff.reads | eff.writes).intersects(RegSet::r16(Reg16::SP))
@@ -1001,7 +1001,7 @@ pub(super) fn optimize_z80_size_peepholes(lines: &LineBuffer) -> (LineBuffer, bo
                         LirItem::Blank | LirItem::Comment(_) => false,
                         LirItem::Inst(inst) => {
                             let eff = inst.effects();
-                            eff.unknown || (eff.reads | eff.writes).intersects(touch_mask)
+                            eff.is_reg_opaque() || (eff.reads | eff.writes).intersects(touch_mask)
                         }
                         _ => true,
                     }
@@ -1162,14 +1162,17 @@ pub(super) fn optimize_z80_size_peepholes(lines: &LineBuffer) -> (LineBuffer, bo
         };
         let eff = inst.effects();
         if line.inline_asm
-            || eff.unknown
+            || eff.is_reg_opaque()
             || eff.flow != ControlFlow::Next
             || matches!(
                 inst,
                 LirInst::ExDeHl
                     | LirInst::ExSpHl
                     | LirInst::ExSpIndex(_)
+                    | LirInst::ExAf
                     | LirInst::Exx
+                    | LirInst::Ldi
+                    | LirInst::Ldd
                     | LirInst::Ldir
                     | LirInst::Lddr
                     | LirInst::Pop(_)
@@ -1558,7 +1561,7 @@ fn lir_touches_hl_or_barrier(line: &LirLine) -> bool {
         LirItem::Blank | LirItem::Comment(_) => false,
         LirItem::Inst(inst) => {
             let eff = inst.effects();
-            eff.unknown
+            eff.is_reg_opaque()
                 || eff.flow != ControlFlow::Next
                 || (eff.reads | eff.writes).intersects(RegSet::r16(Reg16::HL))
         }

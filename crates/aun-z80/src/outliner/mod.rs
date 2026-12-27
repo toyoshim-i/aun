@@ -62,6 +62,8 @@ fn is_outlinable(inst: &LirInst, forbidden_calls: &HashSet<String>) -> bool {
         | LirInst::OutCA
         | LirInst::ExSpIndex(_)
         | LirInst::ExSpHl
+        | LirInst::ExAf
+        | LirInst::Exx
         | LirInst::Raw(_) => false,
         LirInst::Call { cond: Some(_), .. } => false,
         LirInst::Call { cond: None, target } => {
@@ -98,7 +100,7 @@ fn fp_index_reg(reg: IndexReg) -> u16 {
 /// Conservative `(uses, defs)` register footprint from shared effects, plus memory barrier flags.
 fn inst_reg_mem_info(inst: &LirInst) -> (u16, u16, bool, bool) {
     let effects = inst.effects();
-    if effects.unknown
+    if effects.is_reg_opaque()
         || effects.io
         || effects.changes_interrupts
         || effects.flow != ControlFlow::Next

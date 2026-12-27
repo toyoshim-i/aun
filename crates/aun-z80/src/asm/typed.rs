@@ -258,6 +258,7 @@ pub(crate) fn encode_lir(
             cb(base | (*bit << 3), *target, matches!(inst, Bit { .. }))?
         }
         ExDeHl => (vec![0xeb], 4),
+        ExAf => (vec![0x08], 4),
         Exx => (vec![0xd9], 4),
         ExSpHl => (vec![0xe3], 19),
         ExSpIndex(r) => (vec![prefix(*r), 0xe3], 23),
@@ -322,6 +323,8 @@ pub(crate) fn encode_lir(
         Rld => (vec![0xed, 0x6f], 18),
         Rrd => (vec![0xed, 0x67], 18),
         Neg => (vec![0xed, 0x44], 8),
+        Ldi => (vec![0xed, 0xa0], 16),
+        Ldd => (vec![0xed, 0xa8], 16),
         Ldir => (vec![0xed, 0xb0], 21),
         Lddr => (vec![0xed, 0xb8], 21),
         Reti => (vec![0xed, 0x4d], 14),
@@ -512,8 +515,11 @@ mod tests {
             LirInst::Rld,
             LirInst::Rrd,
             LirInst::Neg,
+            LirInst::Ldi,
+            LirInst::Ldd,
             LirInst::Ldir,
             LirInst::Lddr,
+            LirInst::ExAf,
             LirInst::Reti,
             LirInst::Retn,
         ]);

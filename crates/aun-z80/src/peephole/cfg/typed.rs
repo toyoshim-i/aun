@@ -1323,7 +1323,8 @@ pub(super) fn hoist_identical_branch_prefixes(lines: &[LirLine]) -> (Vec<LirLine
             return false;
         }
         let eff = inst.effects();
-        if eff.flow != ControlFlow::Next || eff.unknown || eff.io || eff.changes_interrupts {
+        if eff.flow != ControlFlow::Next || eff.is_reg_opaque() || eff.io || eff.changes_interrupts
+        {
             return false;
         }
         if matches!(

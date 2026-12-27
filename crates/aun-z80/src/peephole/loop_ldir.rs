@@ -313,8 +313,7 @@ pub(super) fn keep_ldir_row_cursor_in_hl(
             // or an unrolled / computed-entry `ldi` run (wrapped in `AsmBegin`/`AsmEnd`).
             let is_ldi_run_item = |item: &LirItem| -> bool {
                 match item {
-                    LirItem::Inst(LirInst::Ldir | LirInst::JpInd(Reg16::IY)) => true,
-                    LirItem::Inst(LirInst::Raw(s)) => s.trim() == "ldi",
+                    LirItem::Inst(LirInst::Ldi | LirInst::Ldir | LirInst::JpInd(Reg16::IY)) => true,
                     LirItem::Label(l) => l.starts_with("__aun_ldi_run_"),
                     _ => false,
                 }
@@ -348,7 +347,7 @@ pub(super) fn keep_ldir_row_cursor_in_hl(
                     break;
                 };
                 let eff = inst.effects();
-                if eff.unknown
+                if eff.is_reg_opaque()
                     || eff.flow != ControlFlow::Next
                     || eff.reads.intersects(hl_mask | RegSet::r16(Reg16::DE))
                     || eff.writes.intersects(hl_mask | RegSet::r16(Reg16::DE))
@@ -781,7 +780,7 @@ fn analyze_ldir_setup(
             RuleKind::Label(_) | RuleKind::Directive => break,
             RuleKind::Inst { inst, .. } => {
                 let eff = inst.effects();
-                if eff.flow != ControlFlow::Next || eff.unknown {
+                if eff.flow != ControlFlow::Next || eff.is_reg_opaque() {
                     break;
                 }
                 match inst {

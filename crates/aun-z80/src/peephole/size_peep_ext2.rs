@@ -101,7 +101,7 @@ pub(super) fn fold_adjacent_hl_sym_addrs_final(buf: &LineBuffer) -> LineBuffer {
                         ..
                     }
                 );
-                if eff.unknown
+                if eff.is_reg_opaque()
                     || (!cond_br && eff.flow != ControlFlow::Next)
                     || eff.writes.intersects(RegSet::r16(Reg16::HL))
                 {
@@ -211,7 +211,7 @@ pub(super) fn coalesce_pop_push_pairs(buf: &LineBuffer) -> (LineBuffer, bool) {
                             break;
                         }
                         let eff = inst.effects();
-                        if eff.unknown || eff.flow != ControlFlow::Next {
+                        if eff.is_reg_opaque() || eff.flow != ControlFlow::Next {
                             break;
                         }
                         if eff.reads.intersects(reg_bits) || eff.writes.intersects(reg_bits) {
@@ -274,7 +274,7 @@ pub(super) fn coalesce_pop_push_pairs(buf: &LineBuffer) -> (LineBuffer, bool) {
                         }
                         LirItem::Inst(inst) => {
                             let eff = inst.effects();
-                            if eff.unknown || eff.flow != ControlFlow::Next {
+                            if eff.is_reg_opaque() || eff.flow != ControlFlow::Next {
                                 break;
                             }
                             if eff.reads.intersects(need) {
@@ -453,7 +453,7 @@ fn inst_reads_hl(line: &LirLine) -> bool {
     match &line.item {
         LirItem::Inst(inst) => {
             let eff = inst.effects();
-            eff.unknown
+            eff.is_reg_opaque()
                 || matches!(
                     eff.flow,
                     ControlFlow::Call { .. } | ControlFlow::Unknown | ControlFlow::Indirect { .. }
@@ -468,7 +468,7 @@ fn inst_touches_reg8(line: &LirLine, reg: Reg8) -> bool {
     match &line.item {
         LirItem::Inst(inst) => {
             let eff = inst.effects();
-            eff.unknown
+            eff.is_reg_opaque()
                 || eff.flow != ControlFlow::Next
                 || (eff.reads | eff.writes).intersects(RegSet::r8(reg))
         }
@@ -480,7 +480,7 @@ fn inst_writes_hl(line: &LirLine) -> bool {
     match &line.item {
         LirItem::Inst(inst) => {
             let eff = inst.effects();
-            eff.unknown
+            eff.is_reg_opaque()
                 || eff.flow != ControlFlow::Next
                 || eff.writes.intersects(RegSet::r16(Reg16::HL))
         }
@@ -2130,8 +2130,8 @@ pub(super) fn forward_spilled_reg_reloads(lines: &mut Vec<LirLine>) -> bool {
             _ => {
                 let eff = inst.effects();
                 if eff.flow != ControlFlow::Next
-                    || eff.unknown
-                    || matches!(inst, LirInst::Exx)
+                    || eff.is_reg_opaque()
+                    || matches!(inst, LirInst::ExAf | LirInst::Exx)
                     || eff
                         .memory
                         .iter()

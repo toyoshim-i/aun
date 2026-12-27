@@ -8,7 +8,7 @@ fn update_sp_state(kind: &RuleKind, sp_depth: &mut isize, sp_unknown: &mut bool)
         return;
     };
     let effects = inst.effects();
-    if effects.unknown {
+    if effects.is_reg_opaque() {
         *sp_unknown = true;
         return;
     }
@@ -58,7 +58,7 @@ pub(super) fn match_redundant_ex_de_hl(lines: &[LirLine], i: usize, limit: usize
                             .any(|r| matches!(r, Reg8::D | Reg8::E | Reg8::H | Reg8::L))
                     });
                 let flow_ok = matches!(eff.flow, crate::lir::ControlFlow::Next) || ret_cc_clean;
-                if eff.unknown
+                if eff.is_reg_opaque()
                     || !flow_ok
                     || eff.reads.intersects(dehl)
                     || eff.writes.intersects(dehl)
@@ -1521,7 +1521,7 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                             } => {
                                 scanned += 1;
                                 let eff = next_inst.effects();
-                                if eff.unknown || (eff.reads.bits() & r_bit.bits()) != 0 {
+                                if eff.is_reg_opaque() || (eff.reads.bits() & r_bit.bits()) != 0 {
                                     break;
                                 }
                                 match eff.flow {

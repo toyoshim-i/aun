@@ -296,7 +296,7 @@ pub(super) fn continue_hl_across_djnz_loops(
                     }
                     RuleKind::Inst { inst, .. } => {
                         let eff = inst.effects();
-                        if eff.unknown
+                        if eff.is_reg_opaque()
                             || eff.flow != ControlFlow::Next
                             || eff.reads.intersects(hl_mask)
                             || eff.writes.intersects(hl_mask)
@@ -456,7 +456,7 @@ pub(super) fn continue_hl_across_djnz_loops(
                             break;
                         };
                         let eff = inst.effects();
-                        if eff.unknown
+                        if eff.is_reg_opaque()
                             || eff.flow != ControlFlow::Next
                             || eff.writes.intersects(hl_mask)
                         {
@@ -582,7 +582,7 @@ pub(super) fn find_pushed_dst_before_ldir(
             RuleKind::Label(_) | RuleKind::Directive => return None,
             RuleKind::Inst { inst, .. } => {
                 let eff = inst.effects();
-                if eff.flow != ControlFlow::Next || eff.unknown {
+                if eff.flow != ControlFlow::Next || eff.is_reg_opaque() {
                     return None;
                 }
                 if matches!(inst, LirInst::ExDeHl) {
@@ -628,7 +628,7 @@ pub(super) fn find_a_u8_mem_before_ldir(
             RuleKind::Label(_) | RuleKind::Directive => return None,
             RuleKind::Inst { inst, .. } => {
                 let eff = inst.effects();
-                if eff.unknown
+                if eff.is_reg_opaque()
                     || !matches!(
                         eff.flow,
                         ControlFlow::Next
@@ -1280,7 +1280,7 @@ pub(super) fn demote_whole_fn_disp0_ix_to_hl(lines: &[LirLine]) -> LineBuffer {
                     if let RuleKind::Inst { inst, .. } = &kinds[idx] {
                         let eff = inst.effects();
                         if matches!(inst, LirInst::Call { .. })
-                            || eff.unknown
+                            || eff.is_reg_opaque()
                             || !matches!(eff.flow, ControlFlow::Next | ControlFlow::Branch { .. })
                             || eff.writes.intersects(hl_mask)
                         {
@@ -1521,7 +1521,7 @@ pub(crate) fn expand_hot_ldir_to_ldi8(
         em.emit_instruction(LirInst::JpInd(Reg16::IY)).unwrap();
         em.emit_item(LirItem::Label(lbl.to_string())).unwrap();
         for _ in 0..8 {
-            em.emit_instruction(LirInst::Raw("ldi".into())).unwrap();
+            em.emit_instruction(LirInst::Ldi).unwrap();
         }
         em.emit_instruction(LirInst::Jp {
             cond: Some(Cond::PE),
@@ -1682,6 +1682,7 @@ pub(crate) fn expand_hot_ldir_to_ldi8(
                                 | LirInst::Reti
                                 | LirInst::Retn
                                 | LirInst::JpInd(_)
+                                | LirInst::ExAf
                                 | LirInst::Exx
                         ) {
                             body_ok = false;

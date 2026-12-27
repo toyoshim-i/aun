@@ -182,7 +182,7 @@ pub(super) fn fuse_msb_lsb_test_and_shift(lines: &[LirLine]) -> LineBuffer {
                     }
                     RuleKind::Inst { inst, .. } => {
                         let eff = inst.effects();
-                        if eff.unknown
+                        if eff.is_reg_opaque()
                             || eff.flow != ControlFlow::Next
                             || eff.reads.intersects(r_mask)
                             || eff.writes.intersects(r_mask)
@@ -266,7 +266,7 @@ pub(super) fn fuse_msb_lsb_test_and_shift(lines: &[LirLine]) -> LineBuffer {
                             break;
                         }
                         let eff = inst.effects();
-                        if eff.unknown
+                        if eff.is_reg_opaque()
                             || eff.flow != ControlFlow::Next
                             || eff.reads.intersects(r_mask)
                             || eff.writes.intersects(r_mask)
@@ -524,7 +524,7 @@ fn promote_ix_strided_rmw_and_spill_ptr_loop_once(
                             break;
                         }
                         let eff = inst.effects();
-                        if eff.unknown || eff.flow != ControlFlow::Next {
+                        if eff.is_reg_opaque() || eff.flow != ControlFlow::Next {
                             scan_ok = false;
                             break;
                         }
@@ -685,7 +685,7 @@ fn promote_ix_strided_rmw_and_spill_ptr_loop_once(
                             return false;
                         };
                         let eff = inst.effects();
-                        !eff.unknown
+                        !eff.is_reg_opaque()
                             && eff.flow == ControlFlow::Next
                             && !eff.reads.intersects(hl_de_ix)
                             && !eff.writes.intersects(hl_de_ix)
@@ -848,7 +848,7 @@ fn promote_ix_strided_rmw_and_spill_ptr_loop_once(
                             return false;
                         };
                         let eff = inst.effects();
-                        !eff.unknown
+                        !eff.is_reg_opaque()
                             && eff.flow == ControlFlow::Next
                             && !eff.reads.intersects(hl_de_ix)
                             && !eff.writes.intersects(hl_de_ix)
@@ -974,7 +974,7 @@ fn promote_ix_strided_rmw_and_spill_ptr_loop_once(
                             }
                         }
                         let eff = inst.effects();
-                        if eff.unknown || eff.flow != ControlFlow::Next {
+                        if eff.is_reg_opaque() || eff.flow != ControlFlow::Next {
                             break;
                         }
                         if eff.reads.intersects(RegSet::r16(Reg16::HL)) {

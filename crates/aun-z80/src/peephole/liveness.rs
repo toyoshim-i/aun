@@ -76,7 +76,7 @@ fn match_caller_save_push_pop(
                     }
                     _ => {
                         let eff = inst.effects();
-                        if eff.unknown
+                        if eff.is_reg_opaque()
                             || eff.flow != ControlFlow::Next
                             || eff.reads.intersects(inner_live)
                         {
@@ -296,10 +296,10 @@ pub(super) fn is_regpair_dead_from(
 }
 
 fn is_block_xfer_raw(inst: &LirInst) -> bool {
-    matches!(inst, LirInst::Raw(s) if matches!(
-        s.trim().to_ascii_lowercase().as_str(),
-        "ldi" | "ldd" | "ldir" | "lddr"
-    ))
+    matches!(
+        inst,
+        LirInst::Ldi | LirInst::Ldd | LirInst::Ldir | LirInst::Lddr
+    )
 }
 
 fn swap_de_hl_bits(regs: RegSet) -> RegSet {
@@ -821,7 +821,7 @@ pub(super) fn flags_dead_in_block(kinds: &[RuleKind], start: usize) -> bool {
             RuleKind::Label(_) | RuleKind::Directive => return false,
             RuleKind::Inst { inst, .. } => {
                 let eff = inst.effects();
-                if eff.unknown {
+                if eff.is_reg_opaque() {
                     return false;
                 }
                 if eff.flags_read != FlagSet::NONE {

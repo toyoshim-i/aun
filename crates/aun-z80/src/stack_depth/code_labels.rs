@@ -271,7 +271,7 @@ impl StackDepths<'_> {
                     let e = inst.effects();
                     let neutral = e.flow == ControlFlow::Next
                         && matches!(e.stack, StackEffect::Adjust(0))
-                        && !e.unknown
+                        && !e.is_reg_opaque()
                         && !self.patched.contains(&k);
                     if !neutral {
                         break;

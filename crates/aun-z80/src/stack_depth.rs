@@ -920,7 +920,7 @@ impl<'a> StackDepths<'a> {
                 let regs_before = code_regs.clone();
                 // A call keeps only labels the callee provably preserves (unknown code: none).
                 let shape_effects = shape.effects();
-                if shape_effects.unknown || self.patched.contains(&i) {
+                if shape_effects.is_reg_opaque() || self.patched.contains(&i) {
                     code_regs.clear();
                 } else if let ControlFlow::Call { target, .. } = shape_effects.flow {
                     let target = self.resolve_target(target);

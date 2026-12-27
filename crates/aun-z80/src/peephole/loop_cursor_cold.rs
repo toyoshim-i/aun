@@ -1064,7 +1064,7 @@ pub(super) fn keep_djnz_scan_ptr_in_hl_with_cold_arm(
                         let eff = inst.effects();
                         if fn_lines[k].inline_asm
                             || touches_word(&fn_lines[k], &m_ptr)
-                            || eff.unknown
+                            || eff.is_reg_opaque()
                             || eff.flow != crate::lir::ControlFlow::Next
                             || eff.reads.intersects(RegSet::r16(Reg16::HL))
                             || eff.writes.intersects(RegSet::r16(Reg16::HL))

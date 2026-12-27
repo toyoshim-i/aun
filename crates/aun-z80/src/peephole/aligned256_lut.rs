@@ -166,7 +166,7 @@ pub(super) fn optimize_aligned256_lut_pairs(
                     continue;
                 }
                 let eff = inst.effects();
-                if eff.unknown
+                if eff.is_reg_opaque()
                     || eff.flow != crate::lir::ControlFlow::Next
                     || eff.writes.intersects(RegSet::r8(Reg8::H))
                 {
@@ -343,7 +343,7 @@ pub(super) fn optimize_aligned256_lut_pairs(
                 };
                 let eff = inst.effects();
                 let forbidden = RegSet::r8(Reg8::A) | RegSet::r16(Reg16::HL);
-                if eff.unknown
+                if eff.is_reg_opaque()
                     || eff.flow != crate::lir::ControlFlow::Next
                     || eff.reads.intersects(forbidden)
                     || eff.writes.intersects(forbidden)
@@ -755,7 +755,7 @@ fn optimize_rot_carry_after_spill(lines: &mut Vec<LirLine>) {
                     }
                     LirItem::Inst(inst) => {
                         let eff = inst.effects();
-                        if eff.unknown
+                        if eff.is_reg_opaque()
                             || eff.flow != crate::lir::ControlFlow::Next
                             || eff.flags_written.contains(FlagSet::C)
                             || eff.writes.contains(RegSet::r8(Reg8::A))

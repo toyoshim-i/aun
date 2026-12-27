@@ -443,9 +443,12 @@ pub enum LirInst {
     Di,
     Ei,
     Halt,
+    Ldi,
+    Ldd,
     Ldir,
     Lddr,
     ExDeHl,
+    ExAf,
     Exx,
     /// `ex (sp), ix` / `ex (sp), iy`.
     ExSpIndex(IndexReg),
@@ -551,6 +554,8 @@ impl LirInst {
             LirInst::Reti | LirInst::Retn => 2,
             LirInst::Rld | LirInst::Rrd => 2,
             LirInst::Neg
+            | LirInst::Ldi
+            | LirInst::Ldd
             | LirInst::Ldir
             | LirInst::Lddr
             | LirInst::InAImm(_)
@@ -570,6 +575,7 @@ impl LirInst {
             | LirInst::Ei
             | LirInst::Halt
             | LirInst::ExDeHl
+            | LirInst::ExAf
             | LirInst::Exx => 1,
             LirInst::ExSpIndex(_) => 2,
             LirInst::ExSpHl => 1,
@@ -642,9 +648,12 @@ impl LirInst {
             LirInst::Di => "di".to_string(),
             LirInst::Ei => "ei".to_string(),
             LirInst::Halt => "halt".to_string(),
+            LirInst::Ldi => "ldi".to_string(),
+            LirInst::Ldd => "ldd".to_string(),
             LirInst::Ldir => "ldir".to_string(),
             LirInst::Lddr => "lddr".to_string(),
             LirInst::ExDeHl => "ex de, hl".to_string(),
+            LirInst::ExAf => "ex af, af'".to_string(),
             LirInst::Exx => "exx".to_string(),
             LirInst::ExSpIndex(r) => format!("ex (sp), {}", r.as_str()),
             LirInst::ExSpHl => "ex (sp), hl".to_string(),
@@ -1033,7 +1042,7 @@ fn szhpvn_dead_from(
             LirItem::Inst(inst) => {
                 steps += 1;
                 let eff = inst.effects();
-                if eff.unknown {
+                if eff.is_reg_opaque() {
                     return false;
                 }
                 if eff.flags_read.intersects(szhpvn) {
@@ -1178,6 +1187,8 @@ fn parse_inst(code: &str) -> LirInst {
         ("ei", []) => LirInst::Ei,
         ("halt", []) => LirInst::Halt,
         ("exx", []) => LirInst::Exx,
+        ("ldi", []) => LirInst::Ldi,
+        ("ldd", []) => LirInst::Ldd,
         ("ldir", []) => LirInst::Ldir,
         ("lddr", []) => LirInst::Lddr,
         ("reti", []) => LirInst::Reti,
@@ -1192,6 +1203,9 @@ fn parse_inst(code: &str) -> LirInst {
         }
         ("ex", [a, b]) if a.eq_ignore_ascii_case("de") && b.eq_ignore_ascii_case("hl") => {
             LirInst::ExDeHl
+        }
+        ("ex", [a, b]) if a.eq_ignore_ascii_case("af") && b.eq_ignore_ascii_case("af'") => {
+            LirInst::ExAf
         }
         ("ex", [a, b]) if a.eq_ignore_ascii_case("(sp)") && b.eq_ignore_ascii_case("hl") => {
             LirInst::ExSpHl

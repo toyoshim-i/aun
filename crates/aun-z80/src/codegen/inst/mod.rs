@@ -387,7 +387,7 @@ impl<'a> EmitCtx<'a> {
                     LirItem::Comment(_) | LirItem::Blank | LirItem::Label(_) => {}
                     LirItem::Inst(li) => {
                         let eff = li.effects();
-                        if eff.unknown
+                        if eff.is_reg_opaque()
                             || matches!(
                                 li,
                                 LirInst::Call { .. }
@@ -730,9 +730,7 @@ impl<'a> EmitCtx<'a> {
                 .emit_region(crate::lir::LirRegion::AsmBegin)
                 .unwrap();
             for _ in 0..len {
-                self.asm
-                    .emit_instruction(crate::lir::LirInst::Raw("ldi".into()))
-                    .unwrap();
+                self.asm.emit_instruction(crate::lir::LirInst::Ldi).unwrap();
             }
             self.asm.emit_region(crate::lir::LirRegion::AsmEnd).unwrap();
         } else if fn_hot && len > 16 {
@@ -742,20 +740,19 @@ impl<'a> EmitCtx<'a> {
                 .emit_region(crate::lir::LirRegion::AsmBegin)
                 .unwrap();
             for _ in 0..(len % 8) {
-                self.asm
-                    .emit_instruction(crate::lir::LirInst::Raw("ldi".into()))
-                    .unwrap();
+                self.asm.emit_instruction(crate::lir::LirInst::Ldi).unwrap();
             }
             self.asm
                 .emit_item(crate::lir::LirItem::Label(lp.clone()))
                 .unwrap();
             for _ in 0..8 {
-                self.asm
-                    .emit_instruction(crate::lir::LirInst::Raw("ldi".into()))
-                    .unwrap();
+                self.asm.emit_instruction(crate::lir::LirInst::Ldi).unwrap();
             }
             self.asm
-                .emit_instruction(crate::lir::LirInst::Raw(format!("jp pe, {lp}")))
+                .emit_instruction(crate::lir::LirInst::Jp {
+                    cond: Some(crate::lir::Cond::PE),
+                    target: lp,
+                })
                 .unwrap();
             self.asm.emit_region(crate::lir::LirRegion::AsmEnd).unwrap();
         } else {

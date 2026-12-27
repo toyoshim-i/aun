@@ -1420,7 +1420,7 @@ pub(super) fn hoist_zero_reg_b(
                 ops,
                 inst,
             } => {
-                if matches!(inst, LirInst::Raw(_)) {
+                if inst.effects().is_reg_opaque() {
                     return true;
                 }
                 if matches!(

@@ -412,7 +412,7 @@ pub(super) fn promote_de_stride_loop_to_hl(lines: &[LirLine]) -> LineBuffer {
                         break;
                     }
                     RuleKind::Inst { mnemonic, inst, .. } => {
-                        if matches!(inst, LirInst::Raw(_))
+                        if inst.effects().is_reg_opaque()
                             || matches!(
                                 mnemonic.as_str(),
                                 "call"
@@ -983,7 +983,7 @@ pub(super) fn demote_single_field_ix_loop_to_biased_hl(lines: &[LirLine]) -> Lin
                             continue;
                         }
                         let eff = inst.effects();
-                        if eff.unknown
+                        if eff.is_reg_opaque()
                             || !matches!(eff.flow, ControlFlow::Next | ControlFlow::Branch { .. })
                             || eff.reads.intersects(mask)
                             || eff.writes.intersects(mask)
@@ -1107,7 +1107,7 @@ pub(super) fn demote_single_field_ix_loop_to_biased_hl(lines: &[LirLine]) -> Lin
                             continue;
                         }
                         let eff = inst.effects();
-                        if eff.unknown
+                        if eff.is_reg_opaque()
                             || !matches!(eff.flow, ControlFlow::Next | ControlFlow::Branch { .. })
                             || eff.reads.intersects(hl_mask)
                             || eff.writes.intersects(hl_mask)
@@ -1486,7 +1486,7 @@ pub(super) fn demote_single_field_ix_loop_to_biased_hl(lines: &[LirLine]) -> Lin
                             break;
                         }
                         let eff = inst.effects();
-                        if eff.unknown
+                        if eff.is_reg_opaque()
                             || eff.flow != ControlFlow::Next
                             || eff.reads.intersects(hl_mask)
                             || eff.writes.intersects(hl_mask)
@@ -1835,7 +1835,7 @@ fn fold_ex_de_hl_ld_a_hl_pair(fn_lines: &mut Vec<LirLine>) {
                 }
                 LirItem::Inst(inst) => {
                     let eff = inst.effects();
-                    if eff.unknown
+                    if eff.is_reg_opaque()
                         || eff.flow != ControlFlow::Next
                         || eff.reads.intersects(hlde)
                         || eff.writes.intersects(hlde)
@@ -1912,7 +1912,7 @@ fn drop_noop_entry_de_spill(fn_lines: &mut Vec<LirLine>) {
                 }
                 LirItem::Inst(inst) => {
                     let eff = inst.effects();
-                    if eff.unknown
+                    if eff.is_reg_opaque()
                         || !matches!(
                             eff.flow,
                             ControlFlow::Next
@@ -1942,7 +1942,7 @@ fn drop_noop_entry_de_spill(fn_lines: &mut Vec<LirLine>) {
                 return false;
             };
             let eff = inst.effects();
-            if eff.unknown
+            if eff.is_reg_opaque()
                 || !matches!(
                     eff.flow,
                     ControlFlow::Next
@@ -2074,7 +2074,7 @@ pub(super) fn keep_djnz_acc_in_a(lines: &[LirLine]) -> LineBuffer {
                     }
                     RuleKind::Inst { inst, .. } => {
                         let eff = inst.effects();
-                        if eff.unknown || eff.flow != ControlFlow::Next {
+                        if eff.is_reg_opaque() || eff.flow != ControlFlow::Next {
                             body_ok = false;
                             break;
                         }
@@ -2183,7 +2183,7 @@ pub(super) fn keep_djnz_acc_in_a(lines: &[LirLine]) -> LineBuffer {
                     RuleKind::Label(_) | RuleKind::Directive => break,
                     RuleKind::Inst { inst, .. } => {
                         let eff = inst.effects();
-                        if eff.unknown || eff.flow != ControlFlow::Next {
+                        if eff.is_reg_opaque() || eff.flow != ControlFlow::Next {
                             break;
                         }
                         if let LirInst::Ld8 {

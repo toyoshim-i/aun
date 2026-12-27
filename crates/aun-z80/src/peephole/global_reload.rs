@@ -342,7 +342,7 @@ pub(super) fn cache_duplicate_ld_a_mem(
                         }
 
                         let eff = inst.effects();
-                        if eff.unknown
+                        if eff.is_reg_opaque()
                             || eff.io
                             || eff.changes_interrupts
                             || matches!(
@@ -632,7 +632,7 @@ pub(super) fn fn_iy_is_rom(
             RuleKind::Directive => return false,
             RuleKind::Inst { inst, .. } => {
                 let eff = inst.effects();
-                if eff.unknown {
+                if eff.is_reg_opaque() {
                     return false;
                 }
                 if !entry_loaded_rom
@@ -754,7 +754,7 @@ fn pop_idx_is_rom_derived(
             }
             _ => {
                 let eff = inst.effects();
-                if eff.flow != ControlFlow::Next || eff.unknown {
+                if eff.flow != ControlFlow::Next || eff.is_reg_opaque() {
                     return false;
                 }
                 if eff.writes.intersects(tracked) {
@@ -1327,7 +1327,7 @@ pub(super) fn rematerialize_u8_indexed_and_static_spills(
                     if matches!(
                         eff.flow,
                         ControlFlow::Indirect { .. } | ControlFlow::Unknown
-                    ) || eff.unknown
+                    ) || eff.is_reg_opaque()
                         || eff.io
                         || eff.changes_interrupts
                     {
@@ -1800,7 +1800,7 @@ pub(super) fn rematerialize_u8_indexed_and_static_spills(
                     if matches!(
                         eff.flow,
                         ControlFlow::Indirect { .. } | ControlFlow::Unknown
-                    ) || eff.unknown
+                    ) || eff.is_reg_opaque()
                         || eff.io
                         || eff.changes_interrupts
                     {

@@ -59,6 +59,7 @@ pub(crate) enum OperandValue {
     PortImm(u8),
     PortC,
     Bit(u8),
+    ShadowAf,
 }
 
 #[derive(Clone, Debug)]
@@ -139,6 +140,7 @@ fn format_operand_value(value: &OperandValue) -> Cow<'static, str> {
             7 => Cow::Borrowed("7"),
             _ => Cow::Owned(n.to_string()),
         },
+        OperandValue::ShadowAf => Cow::Borrowed("af'"),
     }
 }
 
@@ -212,6 +214,7 @@ impl Operand {
             .eq_ignore_ascii_case(other),
             OperandValue::Condition(c) => c.as_str().eq_ignore_ascii_case(other),
             OperandValue::PortC => "(c)".eq_ignore_ascii_case(other),
+            OperandValue::ShadowAf => "af'".eq_ignore_ascii_case(other),
             OperandValue::Target(s) => s.eq_ignore_ascii_case(other),
             OperandValue::Memory(_) | OperandValue::PortImm(_) => {
                 if !other.starts_with('(') {
@@ -486,7 +489,16 @@ pub(crate) fn instruction_view(inst: &LirInst) -> (&'static str, Ops) {
         LirInst::Di => ("di", Ops::Zero),
         LirInst::Ei => ("ei", Ops::Zero),
         LirInst::Halt => ("halt", Ops::Zero),
+        LirInst::ExAf => (
+            "ex",
+            Ops::Two([
+                Operand::r16(Reg16::AF),
+                Operand::new(OperandValue::ShadowAf),
+            ]),
+        ),
         LirInst::Exx => ("exx", Ops::Zero),
+        LirInst::Ldi => ("ldi", Ops::Zero),
+        LirInst::Ldd => ("ldd", Ops::Zero),
         LirInst::Ldir => ("ldir", Ops::Zero),
         LirInst::Lddr => ("lddr", Ops::Zero),
         LirInst::Reti => ("reti", Ops::Zero),
@@ -512,6 +524,7 @@ impl crate::lir::builder::ToArg for Operand {
             OperandValue::PortImm(n) => b::mem(b::imm((*n).into())),
             OperandValue::PortC => Arg::PortC,
             OperandValue::Bit(n) => b::imm((*n).into()),
+            OperandValue::ShadowAf => Arg::Name("af'".into()),
         }
     }
 }

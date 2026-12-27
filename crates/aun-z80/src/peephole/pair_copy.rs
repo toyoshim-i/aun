@@ -555,7 +555,7 @@ fn plan_pair_pred_to_hl(
             }
         }
 
-        if eff1.unknown
+        if eff1.is_reg_opaque()
             || eff1.flow != ControlFlow::Next
             || eff1.writes.intersects(hl_set | pair_set)
         {
@@ -1236,7 +1236,7 @@ fn fold_srl_bit0_extract(lines: &[LirLine]) -> (LineBuffer, bool) {
                                 break;
                             };
                             let eff = inst.effects();
-                            if eff.unknown
+                            if eff.is_reg_opaque()
                                 || eff.flow != ControlFlow::Next
                                 || eff.flags_written != FlagSet::NONE
                                 || eff.flags_read != FlagSet::NONE
@@ -1768,7 +1768,7 @@ fn forward_stored_static_reg8(lines: &[LirLine]) -> (LineBuffer, bool) {
                 continue;
             }
 
-            if eff.unknown
+            if eff.is_reg_opaque()
                 || matches!(
                     eff.flow,
                     ControlFlow::Unknown | ControlFlow::Indirect { .. }

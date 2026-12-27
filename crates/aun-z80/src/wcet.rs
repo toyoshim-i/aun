@@ -764,7 +764,7 @@ fn clobbered_regs_of_inst(inst: &LirInst) -> Vec<char> {
     let effects = inst.effects();
     // A CPU-local call description is not a callee ABI. Preserve WCET's
     // conservative nibble-operation boundary during this migration as well.
-    let all = effects.unknown
+    let all = effects.is_reg_opaque()
         || matches!(effects.flow, ControlFlow::Call { .. })
         || matches!(inst, LirInst::Rld | LirInst::Rrd);
     [

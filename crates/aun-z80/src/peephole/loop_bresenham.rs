@@ -375,7 +375,7 @@ pub(super) fn cse_cmp_sub_carry_branch(lines: &[LirLine]) -> LineBuffer {
                             break;
                         }
                         let eff = inst.effects();
-                        if eff.unknown
+                        if eff.is_reg_opaque()
                             || eff.flow != ControlFlow::Next
                             || eff.reads.intersects(err_mask)
                             || eff.writes.intersects(err_mask)
@@ -839,7 +839,7 @@ pub(super) fn keep_multiblock_djnz_cursor_in_hl(
                             }
                             _ => {
                                 let eff = inst.effects();
-                                if eff.unknown
+                                if eff.is_reg_opaque()
                                     || eff.reads.intersects(hl_mask)
                                     || eff.writes.intersects(hl_mask)
                                 {
@@ -1163,7 +1163,7 @@ pub(super) fn avoid_post_rot_mask_spill_via_push_de(
                             continue;
                         }
                         let eff = inst.effects();
-                        if eff.unknown
+                        if eff.is_reg_opaque()
                             || eff.reads.intersects(e_mask)
                             || eff.writes.intersects(e_mask)
                         {
@@ -1582,7 +1582,7 @@ fn hoist_general_loop_hl_cursor(
                         }
                         _ => {
                             let eff = inst.effects();
-                            if eff.unknown
+                            if eff.is_reg_opaque()
                                 || eff.reads.intersects(hl_mask)
                                 || eff.writes.intersects(hl_mask)
                             {
@@ -1669,7 +1669,7 @@ fn hoist_general_loop_hl_cursor(
                                 } => true,
                                 _ => {
                                     let eff = inst.effects();
-                                    !eff.unknown
+                                    !eff.is_reg_opaque()
                                         && eff.flow == ControlFlow::Next
                                         && !eff.reads.intersects(hl_mask)
                                         && !eff.writes.intersects(hl_mask)
@@ -1783,7 +1783,7 @@ fn hoist_general_loop_hl_cursor(
                                 break;
                             }
                             let eff = inst.effects();
-                            if eff.unknown || eff.writes.intersects(hl_mask) {
+                            if eff.is_reg_opaque() || eff.writes.intersects(hl_mask) {
                                 break;
                             }
                         }
@@ -2078,7 +2078,7 @@ fn hoist_ex_de_hl_mem_stride(
                         }
                         if first_ex.is_none() {
                             let eff = inst.effects();
-                            if eff.unknown
+                            if eff.is_reg_opaque()
                                 || eff.reads.intersects(de_mask | hl_mask)
                                 || eff.writes.intersects(de_mask | hl_mask)
                             {
@@ -2089,7 +2089,7 @@ fn hoist_ex_de_hl_mem_stride(
                         }
                         if last_ex.is_some() {
                             let eff = inst.effects();
-                            if eff.unknown
+                            if eff.is_reg_opaque()
                                 || eff.reads.intersects(de_mask | hl_mask)
                                 || eff.writes.intersects(de_mask | hl_mask)
                             {
@@ -2109,7 +2109,7 @@ fn hoist_ex_de_hl_mem_stride(
                                 continue;
                             }
                             let eff = inst.effects();
-                            if eff.unknown
+                            if eff.is_reg_opaque()
                                 || eff.reads.intersects(de_mask)
                                 || eff.writes.intersects(de_mask)
                             {
@@ -2131,7 +2131,7 @@ fn hoist_ex_de_hl_mem_stride(
                             continue;
                         }
                         let eff = inst.effects();
-                        if eff.unknown || eff.writes.intersects(de_mask) {
+                        if eff.is_reg_opaque() || eff.writes.intersects(de_mask) {
                             body_ok = false;
                             break;
                         }
@@ -2289,7 +2289,7 @@ fn hoist_single_bb_invariant_ld_a_reg(lines: &[LirLine]) -> LineBuffer {
                             break;
                         }
                         let eff = inst.effects();
-                        if eff.unknown {
+                        if eff.is_reg_opaque() {
                             ok = false;
                             break;
                         }

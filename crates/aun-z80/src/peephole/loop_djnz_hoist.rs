@@ -366,6 +366,7 @@ pub(super) fn demote_ix_iy_strided_byte_copy_loops(
                                 | LirInst::Jr { .. }
                                 | LirInst::Djnz(_)
                                 | LirInst::JpInd(_)
+                                | LirInst::ExAf
                                 | LirInst::Exx
                                 | LirInst::Raw(_)
                         ) {
@@ -471,7 +472,7 @@ pub(super) fn demote_ix_iy_strided_byte_copy_loops(
                             break;
                         }
                         let eff = inst.effects();
-                        if eff.unknown {
+                        if eff.is_reg_opaque() {
                             break;
                         }
                         if eff
@@ -922,6 +923,7 @@ fn hoist_multibb_djnz_invariant_u8_reloads(
                             LirInst::Call { .. }
                                 | LirInst::Reti
                                 | LirInst::Retn
+                                | LirInst::ExAf
                                 | LirInst::Exx
                                 | LirInst::JpInd(_)
                                 | LirInst::Djnz(_)
@@ -944,7 +946,8 @@ fn hoist_multibb_djnz_invariant_u8_reloads(
                             }
                         }
                         let eff = inst.effects();
-                        if eff.unknown || eff.io || matches!(eff.flow, ControlFlow::Unknown) {
+                        if eff.is_reg_opaque() || eff.io || matches!(eff.flow, ControlFlow::Unknown)
+                        {
                             body_ok = false;
                             break;
                         }
@@ -1308,6 +1311,7 @@ fn promote_spilled_second_djnz_ptr_to_ix(
                             LirInst::Call { .. }
                                 | LirInst::Reti
                                 | LirInst::Retn
+                                | LirInst::ExAf
                                 | LirInst::Exx
                                 | LirInst::JpInd(_)
                                 | LirInst::Djnz(_)
@@ -1330,7 +1334,7 @@ fn promote_spilled_second_djnz_ptr_to_ix(
                             }
                         }
                         let eff = inst.effects();
-                        if eff.unknown
+                        if eff.is_reg_opaque()
                             || eff.reads.intersects(ix_mask)
                             || eff.writes.intersects(ix_mask)
                         {

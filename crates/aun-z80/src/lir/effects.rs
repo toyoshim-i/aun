@@ -228,6 +228,17 @@ pub enum ControlFlow<'a> {
     Unknown,
 }
 
+/// Z80 shadow register bank swap performed by an instruction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BankSwitch {
+    #[default]
+    None,
+    /// `ex af, af'` (exchanges `A`/`F` with `A'`/`F'`).
+    Af,
+    /// `exx` (exchanges `BC`/`DE`/`HL` with `BC'`/`DE'`/`HL'`).
+    Gpr,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InstEffects<'a> {
     pub reads: RegSet,
@@ -238,6 +249,7 @@ pub struct InstEffects<'a> {
     pub memory: [Option<MemoryAccess<'a>>; 2],
     pub stack: StackEffect,
     pub flow: ControlFlow<'a>,
+    pub bank_switch: BankSwitch,
     pub io: bool,
     pub changes_interrupts: bool,
     pub unknown: bool,
@@ -253,6 +265,7 @@ impl Default for InstEffects<'_> {
             memory: [None, None],
             stack: StackEffect::Adjust(0),
             flow: ControlFlow::Next,
+            bank_switch: BankSwitch::None,
             io: false,
             changes_interrupts: false,
             unknown: false,
@@ -261,6 +274,18 @@ impl Default for InstEffects<'_> {
 }
 
 impl<'a> InstEffects<'a> {
+    /// Returns `true` if this instruction switches between main and shadow Z80 register banks.
+    #[inline]
+    pub const fn is_bank_switch(self) -> bool {
+        !matches!(self.bank_switch, BankSwitch::None)
+    }
+
+    /// Returns `true` if single-bank register/flag analyses must treat this instruction as an
+    /// opaque barrier (either truly unknown `Raw` semantics or a main↔shadow bank swap).
+    #[inline]
+    pub const fn is_reg_opaque(self) -> bool {
+        self.unknown || self.is_bank_switch()
+    }
     fn memory(&mut self, address: MemoryAddress<'a>, size: MemorySize, kind: MemoryKind) {
         *self
             .memory
@@ -501,6 +526,14 @@ impl LirInst {
             Self::Nop => {}
             Self::Di | Self::Ei => e.changes_interrupts = true,
             Self::Halt => e.flow = ControlFlow::Halt,
+            Self::Ldi | Self::Ldd => {
+                let r = R::r16(Reg16::BC) | R::r16(Reg16::DE) | R::r16(Reg16::HL);
+                e.reads |= r;
+                e.writes |= r;
+                e.flags_written = F::H | F::PV | F::N;
+                e.indirect(Reg16::HL, 0, 1, Read);
+                e.indirect(Reg16::DE, 0, 1, Write);
+            }
             Self::Ldir | Self::Lddr => {
                 let r = R::r16(Reg16::BC) | R::r16(Reg16::DE) | R::r16(Reg16::HL);
                 e.reads |= r;
@@ -522,11 +555,19 @@ impl LirInst {
                 e.reads |= r;
                 e.writes |= r;
             }
+            Self::ExAf => {
+                let r = R::r8(Reg8::A);
+                e.reads |= r;
+                e.writes |= r;
+                e.flags_read = F::ALL;
+                e.flags_written = F::ALL;
+                e.bank_switch = BankSwitch::Af;
+            }
             Self::Exx => {
                 let r = R::r16(Reg16::BC) | R::r16(Reg16::DE) | R::r16(Reg16::HL);
                 e.reads |= r;
                 e.writes |= r;
-                e.unknown = true;
+                e.bank_switch = BankSwitch::Gpr;
             }
             Self::ExSpHl | Self::ExSpIndex(_) => {
                 let reg = match self {
@@ -774,8 +815,68 @@ mod tests {
         let raw = LirInst::Raw("custom".into());
         let unknown = raw.effects();
         assert!(unknown.unknown);
+        assert!(unknown.is_reg_opaque());
         assert_eq!(unknown.stack, StackEffect::Unknown);
         assert_eq!(unknown.flow, ControlFlow::Unknown);
         assert_eq!(unknown.memory[0].unwrap().kind, MemoryKind::ReadWrite);
+    }
+
+    #[test]
+    fn bank_switches_and_block_steps_are_modeled_without_unknown() {
+        let exx_inst = inst("exx");
+        let exx = exx_inst.effects();
+        assert!(!exx.unknown);
+        assert_eq!(exx.bank_switch, BankSwitch::Gpr);
+        assert!(exx.is_bank_switch());
+        assert!(exx.is_reg_opaque());
+        assert_eq!(exx.stack, StackEffect::Adjust(0));
+        assert_eq!(exx.flow, ControlFlow::Next);
+
+        let ex_af_inst = inst("ex af, af'");
+        let ex_af = ex_af_inst.effects();
+        assert!(!ex_af.unknown);
+        assert_eq!(ex_af.bank_switch, BankSwitch::Af);
+        assert!(ex_af.is_bank_switch());
+        assert!(ex_af.is_reg_opaque());
+        assert_eq!(ex_af.reads, RegSet::r8(Reg8::A));
+        assert_eq!(ex_af.writes, RegSet::r8(Reg8::A));
+        assert_eq!(ex_af.flags_read, FlagSet::ALL);
+        assert_eq!(ex_af.flags_written, FlagSet::ALL);
+        assert_eq!(ex_af.stack, StackEffect::Adjust(0));
+
+        for text in ["ldi", "ldd"] {
+            let block_inst = inst(text);
+            let e = block_inst.effects();
+            assert!(!e.unknown);
+            assert!(!e.is_bank_switch());
+            assert!(!e.is_reg_opaque());
+            assert_eq!(
+                e.reads,
+                RegSet::r16(Reg16::BC) | RegSet::r16(Reg16::DE) | RegSet::r16(Reg16::HL)
+            );
+            assert_eq!(e.writes, e.reads);
+            assert_eq!(e.flags_written, FlagSet::H | FlagSet::PV | FlagSet::N);
+            assert!(matches!(
+                e.memory,
+                [
+                    Some(MemoryAccess {
+                        address: MemoryAddress::Indirect {
+                            base: Reg16::HL,
+                            displacement: 0
+                        },
+                        size: MemorySize::Bytes(1),
+                        kind: MemoryKind::Read
+                    }),
+                    Some(MemoryAccess {
+                        address: MemoryAddress::Indirect {
+                            base: Reg16::DE,
+                            displacement: 0
+                        },
+                        size: MemorySize::Bytes(1),
+                        kind: MemoryKind::Write
+                    }),
+                ]
+            ));
+        }
     }
 }

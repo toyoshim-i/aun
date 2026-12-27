@@ -221,31 +221,53 @@ impl<'a> EmitCtx<'a> {
                         self.asm
                             .emit_region(crate::lir::LirRegion::AsmBegin)
                             .unwrap();
-                        for raw in [
-                            "push de", "ld a, c", "neg", "and 7", "add a, a", "ld e, a", "ld d, 0",
+                        for inst in [
+                            crate::lir::LirInst::Push(Reg16::DE),
+                            crate::lir::LirInst::Ld8 {
+                                dst: Reg8::A,
+                                src: crate::lir::Op8::Reg(Reg8::C),
+                            },
+                            crate::lir::LirInst::Neg,
+                            crate::lir::LirInst::Alu8 {
+                                op: crate::lir::AluOp8::And,
+                                src: crate::lir::Op8::Imm(7),
+                            },
+                            crate::lir::LirInst::Alu8 {
+                                op: crate::lir::AluOp8::Add,
+                                src: crate::lir::Op8::Reg(Reg8::A),
+                            },
+                            crate::lir::LirInst::Ld8 {
+                                dst: Reg8::E,
+                                src: crate::lir::Op8::Reg(Reg8::A),
+                            },
+                            crate::lir::LirInst::Ld8 {
+                                dst: Reg8::D,
+                                src: crate::lir::Op8::Imm(0),
+                            },
+                            crate::lir::LirInst::Ld16Imm {
+                                dst: Reg16::IY,
+                                val: crate::lir::SymExpr::Sym(lbl.clone()),
+                            },
+                            crate::lir::LirInst::Add16 {
+                                dst: Reg16::IY,
+                                src: Reg16::DE,
+                            },
+                            crate::lir::LirInst::Pop(Reg16::DE),
+                            crate::lir::LirInst::JpInd(Reg16::IY),
                         ] {
-                            self.asm
-                                .emit_instruction(crate::lir::LirInst::Raw(raw.into()))
-                                .unwrap();
-                        }
-                        self.asm
-                            .emit_instruction(crate::lir::LirInst::Raw(format!("ld iy, {lbl}")))
-                            .unwrap();
-                        for raw in ["add iy, de", "pop de", "jp (iy)"] {
-                            self.asm
-                                .emit_instruction(crate::lir::LirInst::Raw(raw.into()))
-                                .unwrap();
+                            self.asm.emit_instruction(inst).unwrap();
                         }
                         self.asm
                             .emit_item(crate::lir::LirItem::Label(lbl.clone()))
                             .unwrap();
                         for _ in 0..8 {
-                            self.asm
-                                .emit_instruction(crate::lir::LirInst::Raw("ldi".into()))
-                                .unwrap();
+                            self.asm.emit_instruction(crate::lir::LirInst::Ldi).unwrap();
                         }
                         self.asm
-                            .emit_instruction(crate::lir::LirInst::Raw(format!("jp pe, {lbl}")))
+                            .emit_instruction(crate::lir::LirInst::Jp {
+                                cond: Some(crate::lir::Cond::PE),
+                                target: lbl,
+                            })
                             .unwrap();
                         self.asm.emit_region(crate::lir::LirRegion::AsmEnd).unwrap();
                     } else {

@@ -460,7 +460,7 @@ fn uses_defs(inst: &LirInst) -> (u16, u16) {
     let effects = inst.effects();
     // Preserve this pass's historical conservative boundaries during migration.
     // A CPU-local call description is not a callee ABI summary.
-    if effects.unknown
+    if effects.is_reg_opaque()
         || effects.io
         || effects.changes_interrupts
         || !matches!(effects.flow, ControlFlow::Next | ControlFlow::Branch { .. })

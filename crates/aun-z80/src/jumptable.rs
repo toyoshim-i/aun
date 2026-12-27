@@ -126,7 +126,7 @@ impl RegState {
 
     fn apply_effects(&mut self, inst: &LirInst) -> bool {
         let effects = inst.effects();
-        if effects.unknown || self.reads_flags(effects.flags_read) {
+        if effects.is_reg_opaque() || self.reads_flags(effects.flags_read) {
             return false;
         }
         // Value-sensitive identity retained from this pass: XOR A / SUB A
@@ -518,8 +518,12 @@ fn check_dead_dfs(
                 LirInst::Daa
                 | LirInst::Rld
                 | LirInst::Rrd
+                | LirInst::Ldi
+                | LirInst::Ldd
                 | LirInst::Ldir
                 | LirInst::Lddr
+                | LirInst::ExAf
+                | LirInst::Exx
                 | LirInst::Halt
                 | LirInst::Djnz(_)
                 | LirInst::JpInd(_)

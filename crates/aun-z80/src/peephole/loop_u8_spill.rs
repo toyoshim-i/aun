@@ -309,7 +309,7 @@ pub(super) fn promote_djnz_u8_spills_to_regs(
                             continue;
                         }
                         let eff = inst.effects();
-                        if eff.unknown {
+                        if eff.is_reg_opaque() {
                             body_ok = false;
                             break;
                         }
@@ -568,7 +568,7 @@ pub(super) fn promote_djnz_u8_spills_to_regs(
                             RuleKind::EmptyOrComment => true,
                             RuleKind::Inst { inst: ki, .. } => {
                                 let eff = ki.effects();
-                                !eff.unknown
+                                !eff.is_reg_opaque()
                                     && !eff.memory.iter().flatten().any(|m| {
                                         matches!(
                                             m.kind,

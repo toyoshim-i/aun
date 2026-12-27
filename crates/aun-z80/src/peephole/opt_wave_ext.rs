@@ -259,13 +259,18 @@ pub(super) fn eliminate_push_pop_af_via_hl_or_reg(
                 }
                 if let Some(inst) = inst_of(&lines[j]) {
                     let eff = inst.effects();
-                    if eff.unknown
+                    if eff.is_reg_opaque()
                         || eff.flow != ControlFlow::Next
                         || eff.writes.contains(RegSet::r8(Reg8::A))
                         || eff.stack != crate::lir::StackEffect::Adjust(0)
                         || matches!(
                             inst,
-                            LirInst::Push(_) | LirInst::Pop(_) | LirInst::Ldir | LirInst::Lddr
+                            LirInst::Push(_)
+                                | LirInst::Pop(_)
+                                | LirInst::Ldi
+                                | LirInst::Ldd
+                                | LirInst::Ldir
+                                | LirInst::Lddr
                         )
                     {
                         mid_preserves_a = false;
@@ -617,7 +622,7 @@ pub(super) fn sink_entry_param_spills_past_early_return(
             }
             let eff = inst.effects();
             if eff.flow != ControlFlow::Next
-                || eff.unknown
+                || eff.is_reg_opaque()
                 || eff.io
                 || eff.changes_interrupts
                 || eff.writes.intersects(spill_regs)
@@ -697,7 +702,7 @@ pub(super) fn sink_entry_param_spills_past_early_return(
             };
             let eff = inst.effects();
             if eff.flow != ControlFlow::Next
-                || eff.unknown
+                || eff.is_reg_opaque()
                 || eff.io
                 || eff.changes_interrupts
                 || eff.writes.intersects(spill_regs)

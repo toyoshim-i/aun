@@ -171,7 +171,9 @@ pub(super) fn compute_module_callee_summaries(
                             break;
                         }
                         let eff = inst.effects();
-                        if eff.unknown || eff.reads.intersects(mask) || eff.writes.intersects(mask)
+                        if eff.is_reg_opaque()
+                            || eff.reads.intersects(mask)
+                            || eff.writes.intersects(mask)
                         {
                             ok = false;
                             break;
@@ -489,7 +491,7 @@ fn compute_fn_no_hl_input<'a>(
                         break;
                     }
                     let eff = inst.effects();
-                    if eff.unknown {
+                    if eff.is_reg_opaque() {
                         break;
                     }
                     if (!killed_h && eff.reads.intersects(h_mask))
@@ -543,7 +545,7 @@ fn compute_fn_no_hl_input<'a>(
                     }
                     LirItem::Inst(inst) => {
                         let eff = inst.effects();
-                        if eff.unknown || eff.reads.intersects(h_mask | l_mask) {
+                        if eff.is_reg_opaque() || eff.reads.intersects(h_mask | l_mask) {
                             never_reads_hl = false;
                             break;
                         }
@@ -639,7 +641,7 @@ fn compute_fn_no_mem_write<'a>(
                     LirInst::JpInd(_) => w = true,
                     _ => {
                         let eff = inst.effects();
-                        if eff.unknown {
+                        if eff.is_reg_opaque() {
                             w = true;
                         }
                         for mem in eff.memory.into_iter().flatten() {

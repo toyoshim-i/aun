@@ -326,7 +326,7 @@ pub(super) fn eliminate_ram_pair_bounces(
                     }
                     _ => {
                         let beff = binst.effects();
-                        if beff.flow != ControlFlow::Next || beff.unknown {
+                        if beff.flow != ControlFlow::Next || beff.is_reg_opaque() {
                             break;
                         }
                         if beff.writes.intersects(RegSet::r8(src_hi)) {
@@ -464,7 +464,10 @@ pub(super) fn eliminate_ram_pair_bounces(
                 }
 
                 let eff = jinst.effects();
-                if eff.flow != ControlFlow::Next || eff.unknown || eff.io || eff.changes_interrupts
+                if eff.flow != ControlFlow::Next
+                    || eff.is_reg_opaque()
+                    || eff.io
+                    || eff.changes_interrupts
                 {
                     break;
                 }
@@ -552,7 +555,7 @@ pub(super) fn summarize_straight_line_slice(
         let inst = inst_of(&lines[idx])?;
         let eff = inst.effects();
         if eff.flow != ControlFlow::Next
-            || eff.unknown
+            || eff.is_reg_opaque()
             || eff.io
             || eff.changes_interrupts
             || eff.stack != StackEffect::Adjust(0)

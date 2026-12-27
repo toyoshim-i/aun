@@ -1857,7 +1857,7 @@ fn coalesce_cross_bb_private_slot_copies(
                             return true;
                         }
                         let eff = inst.effects();
-                        if eff.unknown {
+                        if eff.is_reg_opaque() {
                             return false;
                         }
                         let has_indirect_write = eff.memory.iter().flatten().any(|m| {

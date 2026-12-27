@@ -2057,7 +2057,7 @@ pub(super) fn hoist_invariant_de_stride_in_loop(
                         }
                         _ => {
                             let eff = inst.effects();
-                            if eff.unknown || eff.writes.intersects(de_mask) {
+                            if eff.is_reg_opaque() || eff.writes.intersects(de_mask) {
                                 body_ok = false;
                                 break;
                             }

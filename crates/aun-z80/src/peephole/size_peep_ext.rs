@@ -1761,7 +1761,7 @@ fn inst_touches_reg_e_or_d_lir(line: &LirLine, r: Reg8) -> bool {
             .is_some_and(|regs| regs.contains(&r)),
         LirItem::Inst(inst) => {
             let eff = inst.effects();
-            eff.unknown
+            eff.is_reg_opaque()
                 || matches!(inst, LirInst::Djnz(_))
                 || matches!(
                     eff.flow,

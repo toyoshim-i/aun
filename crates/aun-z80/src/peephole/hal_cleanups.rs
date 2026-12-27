@@ -35,7 +35,7 @@ fn is_call_free_local_fn(
             continue;
         };
         let eff = inst.effects();
-        if eff.unknown
+        if eff.is_reg_opaque()
             || matches!(
                 eff.flow,
                 ControlFlow::Call { .. } | ControlFlow::Indirect { .. }
@@ -116,7 +116,7 @@ pub(super) fn elide_redundant_reg_copies(lines: &[LirLine]) -> LineBuffer {
                             break;
                         }
                         let eff = inst.effects();
-                        if eff.unknown
+                        if eff.is_reg_opaque()
                             || eff.flow != ControlFlow::Next
                             || eff.reads.intersects(tmp_mask)
                             || eff.writes.intersects(tmp_mask | src_mask)
@@ -325,7 +325,7 @@ fn reuse_known_zero_a_after_nz_branch(lines: &[LirLine]) -> LineBuffer {
                     }
                     LirItem::Inst(inst) => {
                         let eff = inst.effects();
-                        if eff.unknown
+                        if eff.is_reg_opaque()
                             || eff.flow != ControlFlow::Next
                             || eff.writes.intersects(a_mask)
                         {
@@ -365,27 +365,20 @@ pub(super) fn strip_unused_index_save_restore(
             label_pos.insert(lbl.as_str(), idx);
         }
     }
-    let is_block_xfer_raw = |inst: &LirInst| -> bool {
-        matches!(inst, LirInst::Raw(s) if matches!(
-            s.trim().to_ascii_lowercase().as_str(),
-            "ldi" | "ldd" | "ldir" | "lddr"
-        ))
-    };
     let is_safe_region_or_ldi = |idx: usize| -> bool {
         matches!(
             &fn_lines[idx].item,
-            LirItem::Inst(LirInst::Ldir)
+            LirItem::Inst(LirInst::Ldi | LirInst::Ldd | LirInst::Ldir | LirInst::Lddr)
                 | LirItem::Region(
                     crate::lir::LirRegion::AsmBegin
                         | crate::lir::LirRegion::AsmEnd
                         | crate::lir::LirRegion::VolatileBegin
                         | crate::lir::LirRegion::VolatileEnd
                 )
-        ) || matches!(&fn_lines[idx].item, LirItem::Inst(inst) if is_block_xfer_raw(inst)
-            || (!matches!(inst, LirInst::Raw(_))
-                && !inst.effects().unknown
-                && inst.effects().flow == ControlFlow::Next
-                && inst.effects().stack == crate::lir::StackEffect::Adjust(0)))
+        ) || matches!(&fn_lines[idx].item, LirItem::Inst(inst) if !matches!(inst, LirInst::Raw(_))
+            && !inst.effects().is_reg_opaque()
+            && inst.effects().flow == ControlFlow::Next
+            && inst.effects().stack == crate::lir::StackEffect::Adjust(0))
     };
     let fn_has_unsafe_barrier = (0..fn_lines.len()).any(|idx| {
         ((fn_lines[idx].is_barrier() || fn_lines[idx].inline_asm) && !is_safe_region_or_ldi(idx))
@@ -422,11 +415,12 @@ pub(super) fn strip_unused_index_save_restore(
                         return;
                     }
                     seen_branch_or_label = true;
-                } else if is_block_xfer_raw(inst) {
-                    // `ldi`/`ldd`/`ldir`/`lddr` never touch `IX`/`IY` or control flow.
                 } else {
                     let eff = inst.effects();
-                    if eff.unknown || eff.reads.intersects(mask) || eff.writes.intersects(mask) {
+                    if eff.is_reg_opaque()
+                        || eff.reads.intersects(mask)
+                        || eff.writes.intersects(mask)
+                    {
                         return;
                     }
                     if eff.flow != ControlFlow::Next {
@@ -602,7 +596,7 @@ fn simplify_ex_de_hl_and_de_spill(
                             break;
                         }
                         let eff = inst.effects();
-                        if eff.unknown
+                        if eff.is_reg_opaque()
                             || matches!(
                                 eff.flow,
                                 ControlFlow::Call { .. }
@@ -688,7 +682,7 @@ fn simplify_ex_de_hl_and_de_spill(
                             break;
                         }
                         let eff = inst.effects();
-                        if eff.unknown
+                        if eff.is_reg_opaque()
                             || matches!(
                                 eff.flow,
                                 ControlFlow::Call { .. }

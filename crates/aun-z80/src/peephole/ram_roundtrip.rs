@@ -45,12 +45,7 @@ fn sym_overlaps_range(line: &LirLine, sym: &SymExpr, width: i32) -> bool {
             }
             return false;
         }
-        LirInst::Raw(s) => {
-            return !matches!(
-                s.trim().to_ascii_lowercase().as_str(),
-                "ldi" | "ldd" | "ldir" | "lddr"
-            );
-        }
+        LirInst::Raw(_) => return true,
         _ => return false,
     };
     let Some((a_base, a_off)) = sym_base_off(addr) else {
@@ -399,7 +394,7 @@ fn fold_dead_reg_swap_ram_roundtrips(
                                         }
                                         let g2_eff = g2_inst.effects();
                                         let a_mask = RegSet::r8(Reg8::A);
-                                        if g2_eff.unknown
+                                        if g2_eff.is_reg_opaque()
                                             || g2_eff.flow != ControlFlow::Next
                                             || sym_overlaps_range(&lines[g2], m1, 1)
                                             || sym_overlaps_range(&lines[g2], m2, 1)
@@ -423,7 +418,7 @@ fn fold_dead_reg_swap_ram_roundtrips(
                             }
                         }
                         let eff = inst.effects();
-                        if eff.unknown
+                        if eff.is_reg_opaque()
                             || eff.flow != ControlFlow::Next
                             || sym_overlaps_range(&lines[scan], m1, 1)
                         {
@@ -878,7 +873,7 @@ fn fold_single_dead_byte_ram_roundtrip(
                             break;
                         }
                         let eff = inst.effects();
-                        if eff.unknown
+                        if eff.is_reg_opaque()
                             || eff.flow != ControlFlow::Next
                             || sym_overlaps_range(&lines[scan], m, 1)
                         {
@@ -1084,7 +1079,7 @@ fn fold_push_ex_store_de_and_forward(lines: &[LirLine]) -> LineBuffer {
                         RuleKind::Inst { inst, .. } => {
                             steps += 1;
                             let eff = inst.effects();
-                            if eff.unknown
+                            if eff.is_reg_opaque()
                                 || eff.flow != ControlFlow::Next
                                 || eff.reads.intersects(de_mask)
                                 || eff.writes.intersects(de_mask)
@@ -1324,7 +1319,7 @@ fn fold_push_ex_store_de_and_forward(lines: &[LirLine]) -> LineBuffer {
                                 continue;
                             }
                             let eff = inst.effects();
-                            if eff.unknown
+                            if eff.is_reg_opaque()
                                 || eff.flow != ControlFlow::Next
                                 || eff.writes.intersects(de_mask)
                             {
@@ -1569,7 +1564,7 @@ fn fold_immediate_hl_spill_reload_pairs(lines: &[LirLine]) -> LineBuffer {
                         continue;
                     }
                     let eff = inst.effects();
-                    if eff.unknown
+                    if eff.is_reg_opaque()
                         || eff.flow != ControlFlow::Next
                         || eff.writes.intersects(hl_mask)
                     {

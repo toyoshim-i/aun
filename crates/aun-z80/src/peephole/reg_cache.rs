@@ -282,7 +282,7 @@ fn format_mem_addr(addr: MemAddr) -> b::Arg {
 fn inst_touches_de(inst: &crate::lir::LirInst) -> bool {
     use crate::lir::{LirInst, Reg16, RegSet};
     let effects = inst.effects();
-    effects.unknown
+    effects.is_reg_opaque()
         || (effects.reads | effects.writes).intersects(RegSet::r16(Reg16::DE))
         || matches!(
             inst,
@@ -293,7 +293,7 @@ fn inst_touches_de(inst: &crate::lir::LirInst) -> bool {
 fn inst_writes_hl(inst: &crate::lir::LirInst) -> bool {
     use crate::lir::{LirInst, Reg16, RegSet};
     let effects = inst.effects();
-    effects.unknown
+    effects.is_reg_opaque()
         || effects.writes.intersects(RegSet::r16(Reg16::HL))
         || matches!(
             inst,
@@ -304,7 +304,7 @@ fn inst_writes_hl(inst: &crate::lir::LirInst) -> bool {
 fn inst_touches_bc(inst: &crate::lir::LirInst) -> bool {
     use crate::lir::{LirInst, Reg16, RegSet};
     let effects = inst.effects();
-    effects.unknown
+    effects.is_reg_opaque()
         || (effects.reads | effects.writes).intersects(RegSet::r16(Reg16::BC))
         || matches!(inst, LirInst::Djnz(_))
 }
@@ -342,7 +342,7 @@ fn should_save_ix_store_to_pair(
                 inst,
             } => {
                 let effects = inst.effects();
-                if effects.unknown || effects.flow != crate::lir::ControlFlow::Next {
+                if effects.is_reg_opaque() || effects.flow != crate::lir::ControlFlow::Next {
                     return false;
                 }
                 // Check for a 16-bit reload of `(ix + wd)` into `HL` or `DE`.

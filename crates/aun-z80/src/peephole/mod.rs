@@ -1033,10 +1033,7 @@ pub(super) fn line_overlaps_ram_span(
         LirInst::Ld16Imm { val, .. } | LirInst::Ld8SymHi { sym: val, .. } => {
             ranges_overlap(val, -128, 128)
         }
-        LirInst::Raw(s) => !matches!(
-            s.trim().to_ascii_lowercase().as_str(),
-            "ldi" | "ldd" | "ldir" | "lddr"
-        ),
+        LirInst::Raw(_) => true,
         _ => false,
     }
 }
@@ -1071,7 +1068,7 @@ pub(super) fn fixed_memory_accesses(
 pub(super) fn writes_nonstack_memory(inst: &LirInst) -> bool {
     use crate::lir::{MemoryAddress, MemoryKind, Reg16};
     let effects = inst.effects();
-    effects.unknown
+    effects.is_reg_opaque()
         || effects.memory.iter().flatten().any(|access| {
             access.kind != MemoryKind::Read
                 && !matches!(
@@ -1418,7 +1415,7 @@ pub(super) fn inst_reads_writes_reg8(kind: &RuleKind, reg: char) -> (bool, bool)
         RuleKind::Label(_) | RuleKind::Directive => (true, true),
         RuleKind::Inst { inst, .. } => {
             let effects = inst.effects();
-            if effects.unknown
+            if effects.is_reg_opaque()
                 || !matches!(effects.flow, ControlFlow::Next | ControlFlow::Branch { .. })
             {
                 return (true, true);

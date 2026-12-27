@@ -289,7 +289,7 @@ pub(super) fn demote_sequential_ix_reads_to_hl(
                 }
                 LirItem::Inst(inst) => {
                     let eff = inst.effects();
-                    if eff.unknown
+                    if eff.is_reg_opaque()
                         || eff.flow != ControlFlow::Next
                         || eff.reads.intersects(ix_mask | hl_mask)
                         || eff.writes.intersects(ix_mask | hl_mask)
@@ -584,7 +584,7 @@ pub(super) fn hoist_invariant_ram_byte_in_call_loop(
                     }
                     LirItem::Inst(inst) => {
                         let eff = inst.effects();
-                        if eff.unknown || eff.flow != ControlFlow::Next {
+                        if eff.is_reg_opaque() || eff.flow != ControlFlow::Next {
                             body_ok = false;
                             break;
                         }
@@ -949,7 +949,7 @@ fn keep_one_outer_loop_idx_cursor(
                     }
                     LirItem::Inst(inst) => {
                         let eff = inst.effects();
-                        !eff.unknown && eff.flow == ControlFlow::Next
+                        !eff.is_reg_opaque() && eff.flow == ControlFlow::Next
                     }
                     _ => false,
                 }
@@ -1109,7 +1109,7 @@ fn is_call_free_leaf(lines: &[LirLine], start: usize, end: usize) -> bool {
             LirItem::Inst(
                 LirInst::Call { .. } | LirInst::JpInd(_) | LirInst::Reti | LirInst::Retn,
             ) => return false,
-            LirItem::Inst(inst) if inst.effects().unknown => return false,
+            LirItem::Inst(inst) if inst.effects().is_reg_opaque() => return false,
             _ => {}
         }
     }

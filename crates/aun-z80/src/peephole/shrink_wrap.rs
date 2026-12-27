@@ -125,7 +125,7 @@ fn try_shrink_wrap_fn(
                 inst,
             } => {
                 let eff = inst.effects();
-                if eff.unknown {
+                if eff.is_reg_opaque() {
                     return None;
                 }
                 if matches!(mnemonic.as_str(), "rst" | "reti" | "retn" | "halt" | "exx") {

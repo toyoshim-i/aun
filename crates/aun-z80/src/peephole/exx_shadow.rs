@@ -97,7 +97,7 @@ fn body_is_shadow_safe(
             return None;
         }
         let eff = inst.effects();
-        if eff.unknown
+        if eff.is_reg_opaque()
             || eff.flow != ControlFlow::Next
             || eff.stack != crate::lir::StackEffect::Adjust(0)
         {
@@ -180,6 +180,7 @@ pub(crate) fn promote_di_leaf_spills_to_exx(
                 inst,
                 LirInst::Call { .. }
                     | LirInst::Ei
+                    | LirInst::ExAf
                     | LirInst::Exx
                     | LirInst::JpInd(_)
                     | LirInst::Raw(_)

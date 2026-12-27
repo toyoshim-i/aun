@@ -249,7 +249,7 @@ pub(super) fn eliminate_redundant_index_reg_copies(lines: &[LirLine]) -> (LineBu
                             }
                             continue;
                         }
-                        if effects.unknown || effects.writes.contains(dst_set) {
+                        if effects.is_reg_opaque() || effects.writes.contains(dst_set) {
                             ok = false;
                             break;
                         }
@@ -1805,7 +1805,7 @@ pub(super) fn fold_bc_to_de_hl_arith(lines: &[LirLine]) -> (LineBuffer, bool) {
                     break;
                 }
                 let eff = inst.effects();
-                if eff.unknown
+                if eff.is_reg_opaque()
                     || eff.flow != ControlFlow::Next
                     || eff.reads.intersects(de_set)
                     || eff.writes.intersects(de_set | bc_set)
