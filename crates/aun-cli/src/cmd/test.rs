@@ -64,7 +64,7 @@ pub(crate) fn cmd_test(args: &[String]) -> ExitCode {
                     let mut ignored_entry_fn = None;
                     let mut ignored_no_startup = None;
                     let mut ignored_opt = OptTomlConfig::default();
-                    let mut ignored_stack = aun_z80::stack_depth::StackContract::default();
+                    let mut ignored_stack = aun_ir::backend::StackContract::default();
                     if let Err(e) = parse_aun_toml(
                         p,
                         &mut source_paths,

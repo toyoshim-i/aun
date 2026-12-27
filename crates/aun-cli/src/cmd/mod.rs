@@ -5,7 +5,26 @@ pub mod test;
 
 use crate::docs;
 use agent_man::RenderMode;
+use aun_ir::TargetArch;
+use aun_ir::backend::TargetBackend;
 use std::process::ExitCode;
+
+/// Exhaustive dispatch table mapping each [`TargetArch`] to its [`TargetBackend`] implementation.
+pub(crate) fn backend_for(arch: TargetArch) -> &'static dyn TargetBackend {
+    match arch {
+        TargetArch::Z80 => &aun_z80::Z80Backend,
+        TargetArch::Mcs51 => &aun_mcs51::Mcs51Backend,
+        TargetArch::Mos6502 => &aun_6502::Mos6502Backend,
+        TargetArch::Wdc65816 => &aun_65816::Wdc65816Backend,
+        TargetArch::Spc700 => &aun_spc700::Spc700Backend,
+        TargetArch::M68k => &aun_m68k::M68kBackend,
+        TargetArch::I8086 => &aun_i8086::I8086Backend,
+        TargetArch::Arm => &aun_arm::ArmBackend,
+        TargetArch::Aarch64 => &aun_aarch64::Aarch64Backend,
+        TargetArch::Pi32v2 => &aun_pi32v2::Pi32v2Backend,
+        TargetArch::Wasm32 => &aun_wasm::WasmBackend,
+    }
+}
 
 pub(crate) fn cmd_guide(args: &[String]) -> ExitCode {
     let mode = docs::detect_render_mode(args);

@@ -6,7 +6,6 @@ mod config;
 mod diag;
 mod docs;
 mod help;
-mod output;
 
 #[cfg(test)]
 mod tests;

@@ -100,15 +100,3 @@ pub(crate) fn compile_files_for_test_with_fmt(
         }
     }
 }
-
-/// Converts a byte offset in `src` to 1-based `(line, col)`.
-pub(crate) fn offset_to_line_col(src: &str, byte_offset: u32) -> (usize, usize) {
-    let clamped = (byte_offset as usize).min(src.len());
-    let prefix = &src[..clamped];
-    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
-    let col = prefix
-        .rfind('\n')
-        .map(|nl| clamped - nl)
-        .unwrap_or(clamped + 1);
-    (line, col)
-}

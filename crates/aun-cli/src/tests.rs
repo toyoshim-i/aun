@@ -1,4 +1,4 @@
-use crate::cmd::{build::cmd_build, test::cmd_test};
+use crate::cmd::{build::cmd_build, inspect::cmd_inspect, test::cmd_test};
 use crate::config::{OptTomlConfig, apply_opt_config};
 use crate::diag::{compile_file, compile_files};
 use aun_interp::{Interpreter, TestOutcome};
@@ -1464,6 +1464,145 @@ fn level1_build_disk_cache_hit_invalidation_bisect_and_clean() {
     assert_eq!(aun_ir::disk_cache::cache_stats(&cache_dir).build_entries, 1);
     assert_eq!(run(&out_cl_off, &["--cluster-opt=off"]), ExitCode::SUCCESS);
     assert_eq!(aun_ir::disk_cache::cache_stats(&cache_dir).build_entries, 2);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cli_target_backend_dispatch_and_unsupported_flag_errors() {
+    let tmp = std::env::temp_dir().join(format!(
+        "aun_cli_target_flags_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&tmp).unwrap();
+
+    let z80_src = tmp.join("z80_app.aun");
+    fs::write(&z80_src, "pub fn main() -> u8 { 7u8 }\n").unwrap();
+
+    let arm_src = tmp.join("arm_app.aun");
+    fs::write(
+        &arm_src,
+        r#"
+target pico2 : arm(cortex_m33) {
+    space Flash @ 0x10000000..0x100FFFFF;
+    space Sram  @ 0x20000000..0x2003FFFF;
+    stack MainStack @ 0x2003F000..0x2003FFFF;
+}
+pub fn main() -> u32 { 42u32 }
+"#,
+    )
+    .unwrap();
+
+    let wasm_src = tmp.join("wasm_app.aun");
+    fs::write(
+        &wasm_src,
+        r#"
+target web : wasm32 {
+    space Ram @ 0x0000..0xFFFF;
+}
+pub fn add_one(x: u32) -> u32 { x +% 1u32 }
+"#,
+    )
+    .unwrap();
+
+    let pi_src = tmp.join("pi_app.aun");
+    fs::write(
+        &pi_src,
+        r#"
+target jie : pi32v2 {
+    space Flash @ 0x1E000000..0x1E0FFFFF;
+    space Sram  @ 0x00000000..0x0003FFFF;
+}
+pub fn add_two(x: u32) -> u32 { x +% 2u32 }
+"#,
+    )
+    .unwrap();
+
+    let out_ok = tmp.join("out_ok");
+    let out_bad = tmp.join("out_bad");
+
+    // 1. Default format builds succeed across multiple non-Z80 targets via TargetBackend
+    for (src, expected_file) in [
+        (&arm_src, "arm_app.bin"),
+        (&wasm_src, "wasm_app.wasm"),
+        (&pi_src, "pi_app.s"),
+    ] {
+        let args: Vec<String> = [
+            "--no-cache",
+            src.to_str().unwrap(),
+            "-o",
+            out_ok.to_str().unwrap(),
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(
+            cmd_build(&args),
+            ExitCode::SUCCESS,
+            "default build failed for {}",
+            src.display()
+        );
+        assert!(
+            out_ok.join(expected_file).is_file(),
+            "missing expected artifact `{expected_file}`"
+        );
+    }
+
+    // 2. Unsupported target-specific build flags must fail explicitly (no silent ignoring)
+    let bad_cases: &[(&Path, &[&str])] = &[
+        (&arm_src, &["--ram-base", "0xC000"]),
+        (&arm_src, &["--code-origin", "0x1000"]),
+        (&arm_src, &["--format", "sdasz80"]),
+        (&arm_src, &["--asm", "nonexistent.s"]),
+        (&arm_src, &["--sram-section", ".app_ram"]),
+        (&arm_src, &["--memory-report"]),
+        (&z80_src, &["--context"]),
+        (&z80_src, &["--sram-section", ".app_ram"]),
+        (&z80_src, &["--format", "wasm"]),
+        (&z80_src, &["--format", "sdasz80", "--memory-report"]),
+        (&wasm_src, &["--format", "bin"]),
+        (&pi_src, &["--format", "darwin-s"]),
+    ];
+    for (src, flags) in bad_cases {
+        let mut args: Vec<String> = vec!["--no-cache".into()];
+        args.extend(flags.iter().map(|s| (*s).to_string()));
+        args.push(src.to_str().unwrap().to_string());
+        args.push("-o".into());
+        args.push(out_bad.to_str().unwrap().to_string());
+        assert_eq!(
+            cmd_build(&args),
+            ExitCode::FAILURE,
+            "expected failure for {:?} on {}",
+            flags,
+            src.display()
+        );
+    }
+
+    // 3. `aun inspect`: valid on ARM/Z80, `--tstates` rejected on ARM, accepted on Z80
+    assert_eq!(
+        cmd_inspect(&[arm_src.to_str().unwrap().to_string()]),
+        ExitCode::SUCCESS
+    );
+    assert_eq!(
+        cmd_inspect(&[
+            "--tstates".into(),
+            "main".into(),
+            arm_src.to_str().unwrap().to_string(),
+        ]),
+        ExitCode::FAILURE
+    );
+    assert_eq!(
+        cmd_inspect(&[
+            "--tstates".into(),
+            "main".into(),
+            z80_src.to_str().unwrap().to_string(),
+        ]),
+        ExitCode::SUCCESS
+    );
 
     let _ = fs::remove_dir_all(&tmp);
 }

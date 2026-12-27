@@ -1,19 +1,14 @@
 use aun_ir::IrProgram;
+use aun_ir::backend::{RamBaseSetting, StackContract};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RamBaseConfig {
-    Fixed(u16),
-    Auto,
-}
-
-pub(crate) fn parse_ram_base_config(raw: &str) -> Option<RamBaseConfig> {
+pub(crate) fn parse_ram_base_config(raw: &str) -> Option<RamBaseSetting> {
     let s = raw.trim().trim_matches('"').trim_matches('\'');
     if s.eq_ignore_ascii_case("auto") {
-        Some(RamBaseConfig::Auto)
+        Some(RamBaseSetting::Auto)
     } else {
-        parse_u16_addr(s).map(RamBaseConfig::Fixed)
+        parse_u16_addr(s).map(RamBaseSetting::Fixed)
     }
 }
 
@@ -293,14 +288,14 @@ pub(crate) fn parse_aun_toml(
     asm_paths: &mut Vec<AsmInput>,
     asm_include_dirs: &mut Vec<PathBuf>,
     code_origin: &mut Option<u16>,
-    ram_base: &mut Option<RamBaseConfig>,
+    ram_base: &mut Option<RamBaseSetting>,
     overlay_load_align: &mut Option<u16>,
     overlay_main_reserve: &mut Option<usize>,
     symbol_prefix: &mut Option<String>,
     entry_fn: &mut Option<String>,
     no_startup: &mut Option<bool>,
     opt_cfg: &mut OptTomlConfig,
-    stack_contract: &mut aun_z80::stack_depth::StackContract,
+    stack_contract: &mut StackContract,
 ) -> Result<(), String> {
     let text = fs::read_to_string(manifest_path)
         .map_err(|e| format!("failed to read `{}`: {e}", manifest_path.display()))?;

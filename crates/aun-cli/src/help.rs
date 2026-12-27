@@ -37,7 +37,7 @@ pub fn command_help(cmd: &str) -> Option<&'static str> {
                --release                        Enable release optimizations and strip debug checks\n  \
                --opt <size|speed>               Set default optimization goal (overrides aun.toml)\n  \
                --checks=<list>                  Override runtime checks (e.g. none, all, bounds,overflow)\n  \
-               --format <fmt>                   Output format: bin, sdasz80, md, com, darwin-s, elf-s\n  \
+               --format <fmt>                   Output format: bin, sdasz80, md, com, darwin-s, elf-s, wasm, wasm-o\n  \
                --asm <file.s|dir>               Link external assembly file(s) or directory\n  \
                --startup-asm <file.s>           Link startup assembly placed at code origin\n  \
                -I <dir>                         Add include search directory\n  \

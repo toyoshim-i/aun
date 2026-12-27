@@ -111,7 +111,6 @@ dependencies = [
  "aun-i8086",
  "aun-interp",
  "aun-ir",
- "aun-link",
  "aun-lsp",
  "aun-m68k",
  "aun-mcs51",
