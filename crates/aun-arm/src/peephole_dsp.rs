@@ -2132,7 +2132,7 @@ pub(crate) fn eliminate_dead_frame_stores_cfg(asm: &str) -> String {
                     falls_through = false;
                     if let Some(&(ts, te)) = bb_ranges.get(bi + 1) {
                         for &tl in &chunk[ts..te] {
-                            if let Some(tgt) = crate::peephole_cfg_ext::parse_tbb_table_target(tl)
+                            if let Some(tgt) = crate::peephole::tbb::parse_tbb_table_target(tl)
                                 && let Some(&ti) = lbl_to_bb.get(tgt)
                                 && !succs[bi].contains(&ti)
                             {

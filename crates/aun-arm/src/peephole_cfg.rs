@@ -464,8 +464,7 @@ pub(crate) fn run_cfg_post_opts(asm: &str) -> String {
             crate::peephole_loop::fold_in_place_sat_temp_cfg(&mut flat, 0, n);
             hoist_loop_r9_loads_cfg(&mut flat, 0, n, true);
         }
-        crate::peephole_cfg_ext::run_cfg_ext_opts(&mut flat, 0, n);
-        let mut flat = flatten(flat);
+        flat = crate::peephole::cfg_cleanup::run_cfg_cleanup_lines(flat);
         if flat.iter().any(|l| l.contains("[r9,")) {
             let n = flat.len();
             hoist_loop_r9_loads_cfg(&mut flat, 0, n, true);

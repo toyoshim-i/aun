@@ -3,6 +3,13 @@
 //! **IR-First Policy (see `AGENTS.md`)**: Keep this pass strictly local to Thumb-2 encoding
 //! cleanups. Put CFG/loop/range/algebraic optimizations in `aun-ir`, not here.
 
+pub(crate) mod cfg_cleanup;
+pub(crate) mod const_cse;
+pub(crate) mod tbb;
+
+#[cfg(test)]
+mod cfg_cleanup_tests;
+
 fn parse_arm_reg_idx(reg: &str) -> Option<usize> {
     reg.trim()
         .strip_prefix('r')

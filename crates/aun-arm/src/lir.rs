@@ -836,7 +836,7 @@ impl CmpOp {
 }
 
 /// Structured per-function metadata (replaces comment-string `[ret: ...]` / `[r9_vals: ...]`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct ArmFnMeta {
     pub(crate) name: String,
     /// `0` for void (`[ret: none]`), `0b0001` for 32-bit (`[ret: r0]`), `0b0011` otherwise.
@@ -855,6 +855,18 @@ impl ArmFnMeta {
             0
         } else if rest.contains("[ret: r0]") {
             0b0001
+        } else if let Some(idx) = rest.find("[ret_live: ") {
+            let tail = &rest[idx + 11..];
+            tail.find(']')
+                .and_then(|end| {
+                    let s = tail[..end].trim();
+                    let s = s
+                        .strip_prefix("0x")
+                        .or_else(|| s.strip_prefix("0X"))
+                        .unwrap_or(s);
+                    u16::from_str_radix(s, 16).ok()
+                })
+                .unwrap_or(0b0011)
         } else {
             0b0011
         };
@@ -889,7 +901,7 @@ impl ArmFnMeta {
 }
 
 /// Pure typed Thumb-2 Low-level IR instruction / stream item.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum ArmInst {
     FnHeader(ArmFnMeta),
     Label(String),
@@ -1073,7 +1085,6 @@ impl ArmInst {
     }
 
     /// Returns `(uses_mask, defs_mask)` over `r0..=r15` (with `in_it` making defs conservative).
-    #[allow(dead_code)] // Consumed by Phase 4.3.2b typed CFG/liveness passes.
     pub(crate) fn use_def_masks(&self, in_it: bool) -> (u16, u16) {
         let (u, d) = match self {
             Self::FnHeader(_)
@@ -1930,8 +1941,7 @@ fn parse_shift_mn(mn: &str) -> Option<(ShiftOp, bool)> {
     }
 }
 
-#[allow(dead_code)]
-fn reg_list_mask(list: &str) -> u16 {
+pub(crate) fn reg_list_mask(list: &str) -> u16 {
     let inner = list.trim().trim_start_matches('{').trim_end_matches('}');
     let mut mask = 0u16;
     for part in inner.split(',') {
@@ -1949,8 +1959,7 @@ fn reg_list_mask(list: &str) -> u16 {
     mask
 }
 
-#[allow(dead_code)]
-fn raw_mentioned_mask(text: &str) -> u16 {
+pub(crate) fn raw_mentioned_mask(text: &str) -> u16 {
     let mut m = 0u16;
     for tok in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
         if let Some(r) = ArmReg::parse(tok) {
