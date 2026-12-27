@@ -263,7 +263,7 @@ Pass values the driver already has. A volatile register read in a call
 argument still runs even if the hook is empty. Keep diagnostic reads,
 formatting and buffer copies inside the override. To check the cost on
 your target, compare release builds with the empty hook call present and
-removed. See [Optional hooks](language-reference.md#84-optional-hooks)
+removed. See [Optional hooks](language-reference.md#8-4-optional-hooks)
 for signature and selection rules.
 
 ### Suggested Development Loop
