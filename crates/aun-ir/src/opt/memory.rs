@@ -1614,6 +1614,7 @@ mod soundness_tests {
                     dst: None,
                     func: 0,
                     args: vec![],
+                    site_id: None,
                 });
             }
             insts.extend([

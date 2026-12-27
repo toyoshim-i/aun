@@ -851,6 +851,7 @@ pub fn lower_single_caller_state_dispatches(program: &mut IrProgram) -> bool {
                         dst: Some(r),
                         func: cid,
                         args: call_args.clone(),
+                        site_id: None,
                     });
                     arm_insts.push(IrInst::StoreLocal {
                         slot: rsid,
@@ -862,6 +863,7 @@ pub fn lower_single_caller_state_dispatches(program: &mut IrProgram) -> bool {
                         dst: None,
                         func: cid,
                         args: call_args.clone(),
+                        site_id: None,
                     });
                 }
                 new_blocks.push(BasicBlock {

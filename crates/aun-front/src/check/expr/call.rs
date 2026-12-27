@@ -85,6 +85,7 @@ impl<'a> FnLowerer<'a> {
                                 dst: None,
                                 func: exit_fid,
                                 args: vec![ptr],
+                                site_id: None,
                             });
                         }
                         if name == "reset_value" {
@@ -786,6 +787,7 @@ impl<'a> FnLowerer<'a> {
                                 dst: Some(dst),
                                 func: fid,
                                 args: lowered_args,
+                                site_id: None,
                             });
                             return Some((dst, ret_ty));
                         }
@@ -991,6 +993,7 @@ impl<'a> FnLowerer<'a> {
                                     dst: None,
                                     func: enter_fn,
                                     args: vec![base_addr],
+                                    site_id: None,
                                 });
                             }
                         }
@@ -1120,6 +1123,7 @@ impl<'a> FnLowerer<'a> {
                     dst: None,
                     func: sig.id,
                     args: arg_vals,
+                    site_id: None,
                 },
                 sig.id,
                 span,
@@ -1136,6 +1140,7 @@ impl<'a> FnLowerer<'a> {
                 dst,
                 func: sig.id,
                 args: arg_vals,
+                site_id: None,
             },
             sig.id,
             span,

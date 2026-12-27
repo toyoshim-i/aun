@@ -284,6 +284,7 @@ fn codegen_phase1_edge_cases_assemble_cleanly() {
                     dst: Some(11),
                     func: 0,
                     args: vec![8, 8],
+                    site_id: None,
                 },
             ],
             term: Terminator::Return(None),

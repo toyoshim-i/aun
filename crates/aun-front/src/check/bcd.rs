@@ -311,6 +311,7 @@ impl FnLowerer<'_> {
             dst,
             func: id,
             args,
+            site_id: None,
         });
         dst.unwrap_or(0)
     }

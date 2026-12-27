@@ -375,8 +375,7 @@ impl Interpreter {
                 vals[dst as usize] = val;
             }
 
-            for (inst_off, inst) in bb.insts[inst_start..].iter().enumerate() {
-                let inst_idx = inst_start + inst_off;
+            for inst in &bb.insts[inst_start..] {
                 match inst {
                     IrInst::BcdCompare {
                         dst,
@@ -1056,6 +1055,7 @@ impl Interpreter {
                         dst,
                         func: callee,
                         args,
+                        site_id,
                     } => {
                         let arg_vals: Vec<i64> = args.iter().map(|v| vals[*v as usize]).collect();
                         let override_site = if program.track_caller_fns.contains(callee) {
@@ -1063,12 +1063,7 @@ impl Interpreter {
                                 .last()
                                 .copied()
                                 .flatten()
-                                .or_else(|| {
-                                    program
-                                        .call_site_ids
-                                        .get(&(func.id, cur_bb, inst_idx))
-                                        .copied()
-                                })
+                                .or(*site_id)
                         } else {
                             None
                         };

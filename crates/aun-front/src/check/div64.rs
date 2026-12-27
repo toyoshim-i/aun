@@ -527,6 +527,7 @@ impl Checker {
             dst: Some(q_u),
             func: udiv_fid,
             args: vec![arg_hi, arg_lo, arg_d],
+            site_id: None,
         });
         let q_i = b.cast(q_u, u32t.clone(), i32t.clone());
         let sign_chk = b.load(s_sign, i32t.clone());

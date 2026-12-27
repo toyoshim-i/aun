@@ -152,6 +152,7 @@ fn inlines_single_caller_multi_return_and_eliminates_callee() {
                     dst: Some(1),
                     func: 0,
                     args: vec![0],
+                    site_id: None,
                 },
                 IrInst::ConstInt {
                     dst: 2,
@@ -265,6 +266,7 @@ fn preserves_public_tiny_leaf_and_inlines_tiny_private_leaf_at_multiple_sites() 
                     dst: Some(1),
                     func: 0,
                     args: vec![0],
+                    site_id: None,
                 },
                 IrInst::LoadLocal {
                     dst: 2,
@@ -275,6 +277,7 @@ fn preserves_public_tiny_leaf_and_inlines_tiny_private_leaf_at_multiple_sites() 
                     dst: Some(3),
                     func: 0,
                     args: vec![2],
+                    site_id: None,
                 },
                 IrInst::BinOp {
                     dst: 4,
@@ -490,11 +493,13 @@ fn inlines_multi_caller_small_helper_in_loop_and_triggers_cse() {
                         dst: None,
                         func: 0,
                         args: vec![4],
+                        site_id: None,
                     },
                     IrInst::Call {
                         dst: None,
                         func: 0,
                         args: vec![4],
+                        site_id: None,
                     },
                     IrInst::ConstInt {
                         dst: 9,
@@ -557,6 +562,7 @@ fn inlines_multi_caller_small_helper_in_loop_and_triggers_cse() {
                         dst: None,
                         func: 0,
                         args: vec![0],
+                        site_id: None,
                     },
                 ],
                 term: Terminator::Return(None),
@@ -698,6 +704,7 @@ fn respects_inlining_invariants_in_hot_loops() {
                 dst: None,
                 func: 5,
                 args: vec![],
+                site_id: None,
             }],
             term: Terminator::Return(None),
         }],
@@ -716,6 +723,7 @@ fn respects_inlining_invariants_in_hot_loops() {
                 dst: None,
                 func: 4,
                 args: vec![],
+                site_id: None,
             }],
             term: Terminator::Return(None),
         }],
@@ -750,26 +758,31 @@ fn respects_inlining_invariants_in_hot_loops() {
                         dst: Some(1),
                         func: 0,
                         args: vec![0],
+                        site_id: None,
                     },
                     IrInst::Call {
                         dst: None,
                         func: 1,
                         args: vec![],
+                        site_id: None,
                     },
                     IrInst::Call {
                         dst: None,
                         func: 2,
                         args: vec![],
+                        site_id: None,
                     },
                     IrInst::Call {
                         dst: None,
                         func: 3,
                         args: vec![],
+                        site_id: None,
                     },
                     IrInst::Call {
                         dst: None,
                         func: 4,
                         args: vec![],
+                        site_id: None,
                     },
                     IrInst::ConstBool { dst: 2, val: true },
                 ],
@@ -856,6 +869,7 @@ fn main_event_loop_does_not_mark_cold_callees_loop_hot() {
                     dst: None,
                     func: 0,
                     args: vec![],
+                    site_id: None,
                 }],
                 term: Terminator::Goto(2),
             },
@@ -866,6 +880,7 @@ fn main_event_loop_does_not_mark_cold_callees_loop_hot() {
                         dst: None,
                         func: 1,
                         args: vec![],
+                        site_id: None,
                     },
                     IrInst::ConstBool { dst: 0, val: true },
                 ],
@@ -1168,6 +1183,7 @@ fn inlines_multi_caller_phi_helper_in_loop_and_verifies() {
                         dst: Some(5),
                         func: 0,
                         args: vec![2],
+                        site_id: None,
                     },
                     IrInst::ConstInt {
                         dst: 6,
@@ -1230,6 +1246,7 @@ fn inlines_multi_caller_phi_helper_in_loop_and_verifies() {
                         dst: Some(1),
                         func: 0,
                         args: vec![0],
+                        site_id: None,
                     },
                 ],
                 term: Terminator::Return(Some(1)),
@@ -1247,7 +1264,6 @@ fn inlines_multi_caller_phi_helper_in_loop_and_verifies() {
         2,
         0,
         &mut direct_prog.local_ranges,
-        None,
         None,
     );
     verify::verify_program(&direct_prog).expect(
@@ -1437,21 +1453,25 @@ fn selective_hot_caller_inlines_nine_site_helper_and_large_hot_callees_without_d
         dst: None,
         func: 1,
         args: vec![0],
+        site_id: None,
     });
     step_insts.push(IrInst::Call {
         dst: None,
         func: 2,
         args: vec![0],
+        site_id: None,
     });
     step_insts.push(IrInst::Call {
         dst: None,
         func: 0,
         args: vec![0],
+        site_id: None,
     });
     step_insts.push(IrInst::Call {
         dst: None,
         func: 0,
         args: vec![0],
+        site_id: None,
     });
     prog.functions.push(make_test_fn(
         3,
@@ -1498,11 +1518,13 @@ fn selective_hot_caller_inlines_nine_site_helper_and_large_hot_callees_without_d
                     dst: None,
                     func: 1,
                     args: vec![0],
+                    site_id: None,
                 },
                 IrInst::Call {
                     dst: None,
                     func: 0,
                     args: vec![0],
+                    site_id: None,
                 },
             ],
             term: Terminator::Return(None),
@@ -1535,6 +1557,7 @@ fn selective_hot_caller_inlines_nine_site_helper_and_large_hot_callees_without_d
                     dst: None,
                     func: 0,
                     args: vec![0],
+                    site_id: None,
                 },
             ],
             term: Terminator::Return(None),
@@ -1613,16 +1636,19 @@ fn selective_hot_caller_inlines_nine_site_helper_and_large_hot_callees_without_d
                         dst: None,
                         func: 3,
                         args: vec![4],
+                        site_id: None,
                     },
                     IrInst::Call {
                         dst: None,
                         func: 4,
                         args: vec![4],
+                        site_id: None,
                     },
                     IrInst::Call {
                         dst: None,
                         func: 5,
                         args: vec![4],
+                        site_id: None,
                     },
                     IrInst::ConstInt {
                         dst: 5,
@@ -1671,6 +1697,7 @@ fn selective_hot_caller_inlines_nine_site_helper_and_large_hot_callees_without_d
                 dst: None,
                 func: 0,
                 args: vec![0],
+                site_id: None,
             });
         }
         prog.functions.push(make_test_fn(
@@ -1793,6 +1820,7 @@ fn issue550_inlines_multi_arg_forwarding_wrapper_across_all_sites_in_size_mode()
             dst: None,
             func: 0,
             args: cargs,
+            site_id: None,
         });
     }
     let caller = make_test_fn(
@@ -1918,11 +1946,13 @@ fn issue553_memset_helper_not_inlined_as_tiny_leaf_under_size_or_cross_overlay()
                     dst: None,
                     func: 0,
                     args: vec![],
+                    site_id: None,
                 },
                 IrInst::Call {
                     dst: None,
                     func: 0,
                     args: vec![],
+                    site_id: None,
                 },
             ],
             term: Terminator::Return(None),
@@ -1944,6 +1974,7 @@ fn issue553_memset_helper_not_inlined_as_tiny_leaf_under_size_or_cross_overlay()
                 dst: None,
                 func: 0,
                 args: vec![],
+                site_id: None,
             }],
             term: Terminator::Return(None),
         }],
@@ -2064,11 +2095,13 @@ fn issue553_custom_target_cost_model_controls_tiny_leaf_inlining() {
                     dst: None,
                     func: 0,
                     args: vec![],
+                    site_id: None,
                 },
                 IrInst::Call {
                     dst: None,
                     func: 0,
                     args: vec![],
+                    site_id: None,
                 },
             ],
             term: Terminator::Return(None),
@@ -2202,6 +2235,7 @@ fn issue692_overlay_small_leaf_inlining_governed_by_cost_model() {
                             dst: Some(3),
                             func: 0,
                             args: vec![0],
+                            site_id: None,
                         },
                         IrInst::ConstInt {
                             dst: 4,
@@ -2310,6 +2344,7 @@ fn issue948_inlines_requires_bank_di_callee_when_caller_satisfies_requirements()
                 dst: Some(0),
                 func: 0,
                 args: vec![],
+                site_id: None,
             }],
             term: Terminator::Return(Some(0)),
         }],
@@ -2339,6 +2374,7 @@ fn issue948_inlines_requires_bank_di_callee_when_caller_satisfies_requirements()
                     dst: Some(0),
                     func: 0,
                     args: vec![],
+                    site_id: None,
                 },
                 IrInst::BankExit {
                     group: "vram".into(),
@@ -2365,6 +2401,7 @@ fn issue948_inlines_requires_bank_di_callee_when_caller_satisfies_requirements()
                 dst: Some(0),
                 func: 0,
                 args: vec![],
+                site_id: None,
             }],
             term: Terminator::Return(Some(0)),
         }],

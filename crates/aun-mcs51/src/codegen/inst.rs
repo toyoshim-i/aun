@@ -860,6 +860,7 @@ impl<'a> Codegen<'a> {
                 dst,
                 func: cid,
                 args,
+                ..
             } => {
                 let callee = &self.program.functions[*cid as usize];
                 let slot_raw_addr = |r: SlotRegion| -> u16 {

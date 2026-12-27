@@ -959,6 +959,7 @@ mod tests {
                         dst: None,
                         func: 0,
                         args: Vec::new(),
+                        site_id: None,
                     },
                     IrInst::AddrLocal { dst: 0, slot: 1 },
                     IrInst::LoadLocal {

@@ -1414,6 +1414,7 @@ mod tests {
                     dst: None,
                     func: 0,
                     args: vec![],
+                    site_id: None,
                 },
             ],
             term: Terminator::Goto(1),
@@ -1863,6 +1864,7 @@ mod tests {
                     dst: None,
                     func: 0,
                     args: vec![2],
+                    site_id: None,
                 },
                 IrInst::LoadLocal {
                     dst: 3,
@@ -1967,6 +1969,7 @@ mod tests {
                     dst: None,
                     func: 0,
                     args: vec![2],
+                    site_id: None,
                 },
                 IrInst::LoadLocal {
                     dst: 3,
@@ -2113,6 +2116,7 @@ mod tests {
                 dst: None,
                 func: 0,
                 args: vec![],
+                site_id: None,
             }],
             term: Terminator::Goto(4),
         });
@@ -2257,6 +2261,7 @@ mod tests {
                 dst: None,
                 func: 0,
                 args: vec![],
+                site_id: None,
             }],
             term: Terminator::Goto(3),
         });

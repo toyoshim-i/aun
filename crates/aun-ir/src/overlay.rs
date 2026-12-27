@@ -1063,7 +1063,7 @@ pub fn clone_overlay_helpers(program: &mut IrProgram) {
                 callers_of.push(HashSet::new());
                 callees_of.push(HashSet::new());
 
-                program.clone_fn_metadata(orig_u32, new_id, None, true, true);
+                program.clone_fn_metadata(orig_u32, new_id, None, true);
 
                 // Rewrite self-calls and record outgoing call-graph edges for the new clone.
                 let new_idx = new_id as usize;

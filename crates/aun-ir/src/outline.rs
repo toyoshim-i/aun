@@ -467,7 +467,9 @@ fn canon_inst(inst: &IrInst, vmap: &HashMap<ValueId, u32>) -> Option<CanonInst> 
             ty: ty.clone(),
             volatile: *volatile,
         },
-        IrInst::Call { dst, func, args } => CanonInst::Call {
+        IrInst::Call {
+            dst, func, args, ..
+        } => CanonInst::Call {
             has_dst: dst.is_some(),
             func: *func,
             args: args.iter().map(m).collect(),
@@ -957,6 +959,7 @@ pub fn outline_semantic_mir(program: &mut IrProgram) -> usize {
                     dst: occ.live_out,
                     func: helper_id,
                     args: occ.live_ins,
+                    site_id: None,
                 };
                 bb.insts.splice(occ.start..occ.end, std::iter::once(call));
             }

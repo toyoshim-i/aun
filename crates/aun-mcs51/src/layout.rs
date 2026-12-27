@@ -476,6 +476,7 @@ fn infer_ptr_spaces(
                             dst,
                             func: cid,
                             args,
+                            ..
                         } => {
                             for (pi, &av) in args.iter().enumerate() {
                                 if let Some(&sp) = val_sp.get(&(f.id, av)) {

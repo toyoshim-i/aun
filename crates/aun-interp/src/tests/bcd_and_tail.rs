@@ -827,12 +827,11 @@ mod bcd_fast_boundary_tests {
             assert_sites
                 .iter()
                 .all(|&sid| prog.sites[sid as usize].file_id == 0),
-            "all inlined #[track_caller] Asserts must point to user call site (file_id=0), got: {:?}, remaining call_site_ids: {:?}",
+            "all inlined #[track_caller] Asserts must point to user call site (file_id=0), got: {:?}",
             assert_sites
                 .iter()
                 .map(|&sid| (sid, prog.sites[sid as usize]))
-                .collect::<Vec<_>>(),
-            prog.call_site_ids
+                .collect::<Vec<_>>()
         );
     }
 

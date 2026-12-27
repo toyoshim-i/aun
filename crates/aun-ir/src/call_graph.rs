@@ -831,7 +831,7 @@ pub fn split_isr_shared_reentrant_fns(program: &mut IrProgram) {
             cloned.is_reentrant = false;
             cloned.interrupt_source = None;
             program.functions.push(cloned);
-            program.clone_fn_metadata(orig_id, clone_id, None, true, true);
+            program.clone_fn_metadata(orig_id, clone_id, None, true);
             clone_map.insert(orig_id, clone_id);
         }
         if clone_map.is_empty() {
@@ -1354,6 +1354,7 @@ mod uchiguri_tests {
                 dst: None,
                 func: 2,
                 args: vec![],
+                site_id: None,
             }],
         ));
         prog.functions.push(make_fn(2, "s3_bits", vec![]));
@@ -1406,7 +1407,7 @@ mod uchiguri_tests {
 
     #[test]
     fn split_isr_shared_reentrant_clones_all_fn_metadata() {
-        let mut prog = dummy_program(&["shared_helper", "main", "on_irq"]);
+        let mut prog = dummy_program(&["shared_helper", "main", "on_irq", "leaf"]);
         prog.functions[0].is_reentrant = true;
         prog.functions[0].locals.push(LocalSlot {
             id: 0,
@@ -1414,16 +1415,24 @@ mod uchiguri_tests {
             ty: IrType::Int(IntType::U8),
             mutable: true,
         });
+        prog.functions[0].blocks[0].insts.push(IrInst::Call {
+            dst: None,
+            func: 3,
+            args: Vec::new(),
+            site_id: Some(42),
+        });
         prog.functions[1].blocks[0].insts.push(IrInst::Call {
             dst: None,
             func: 0,
             args: Vec::new(),
+            site_id: None,
         });
         prog.functions[2].interrupt_source = Some("Irq0".into());
         prog.functions[2].blocks[0].insts.push(IrInst::Call {
             dst: None,
             func: 0,
             args: Vec::new(),
+            site_id: None,
         });
         prog.fn_source_files.insert(0, 3);
         prog.fn_opt_goals.insert(0, OptGoal::Size);
@@ -1436,7 +1445,6 @@ mod uchiguri_tests {
         prog.fixed_abi_stack_params.insert(0, vec![0]);
         prog.local_spaces.insert((0, 0), "XData".into());
         prog.local_ranges.insert((0, 0), (1, 10));
-        prog.call_site_ids.insert((0, 0, 0), 42);
         prog.reentrant_budgets.insert(
             0,
             ReentrantBudget {
@@ -1446,8 +1454,8 @@ mod uchiguri_tests {
         );
 
         split_isr_shared_reentrant_fns(&mut prog);
-        assert_eq!(prog.functions.len(), 4);
-        let clone_id = 3u32;
+        assert_eq!(prog.functions.len(), 5);
+        let clone_id = 4u32;
         assert_eq!(prog.fn_source_files.get(&clone_id), Some(&3));
         assert_eq!(prog.fn_opt_goals.get(&clone_id), Some(&OptGoal::Size));
         assert_eq!(
@@ -1468,7 +1476,13 @@ mod uchiguri_tests {
             Some("XData")
         );
         assert_eq!(prog.local_ranges.get(&(clone_id, 0)), Some(&(1, 10)));
-        assert_eq!(prog.call_site_ids.get(&(clone_id, 0, 0)), Some(&42));
+        assert!(matches!(
+            prog.functions[clone_id as usize].blocks[0].insts[0],
+            IrInst::Call {
+                site_id: Some(42),
+                ..
+            }
+        ));
         // Non-reentrant ISR clone should not inherit reentrant_budgets.
         assert!(!prog.reentrant_budgets.contains_key(&clone_id));
     }

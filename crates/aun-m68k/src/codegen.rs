@@ -789,7 +789,9 @@ impl<'a> Codegen<'a> {
                 self.emit_load_reg("d0", s, from_sz, is_signed_ty(from_ty));
                 self.emit_store_reg("d0", d, to_sz);
             }
-            IrInst::Call { dst, func, args } => {
+            IrInst::Call {
+                dst, func, args, ..
+            } => {
                 let callee = &self.program.functions[*func as usize];
                 for (i, &arg) in args.iter().enumerate() {
                     let p_sz = type_size(self.program, &callee.locals[i].ty);

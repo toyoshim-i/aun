@@ -839,6 +839,7 @@ fn issue51_sink_cold_loads_and_guard_spills_respects_soundness_barriers() {
                 dst: None,
                 func: 1,
                 args: vec![],
+                site_id: None,
             },
         ),
         (

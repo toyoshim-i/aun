@@ -689,7 +689,9 @@ fn emit_inst(
         } => {
             emit_binop(ctx, fb, f, locs, *dst, *op, ty, *lhs, *rhs);
         }
-        IrInst::Call { dst, func, args } => {
+        IrInst::Call {
+            dst, func, args, ..
+        } => {
             let callee = &program.functions[*func as usize];
             let ret_sz = type_size(program, &callee.ret_ty);
             let is_sret = ret_sz > 4;

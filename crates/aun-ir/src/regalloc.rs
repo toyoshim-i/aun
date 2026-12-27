@@ -1900,6 +1900,7 @@ mod tests {
                             dst: None,
                             func: 0,
                             args: vec![],
+                            site_id: None,
                         },
                         IrInst::LoadLocal {
                             dst: 6,

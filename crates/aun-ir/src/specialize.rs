@@ -384,7 +384,7 @@ pub fn specialize_call_contexts(program: &mut IrProgram, cfg: &OptConfig) -> usi
 
         let orig_fn_id = program.functions[callee_id].id;
         program.functions.push(clone);
-        program.clone_fn_metadata(orig_fn_id, new_id, Some(&slot_remap), false, false);
+        program.clone_fn_metadata(orig_fn_id, new_id, Some(&slot_remap), false);
 
         for (caller_fid, bi, ii) in call_sites {
             if let IrInst::Call { func, args, .. } =
@@ -586,6 +586,7 @@ mod tests {
                         dst: Some(2),
                         func: 0,
                         args: vec![1, 0],
+                        site_id: None,
                     },
                     IrInst::ConstInt {
                         dst: 3,
@@ -596,6 +597,7 @@ mod tests {
                         dst: Some(4),
                         func: 0,
                         args: vec![3, 2],
+                        site_id: None,
                     },
                 ],
                 term: Terminator::Return(Some(4)),

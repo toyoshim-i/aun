@@ -255,11 +255,13 @@ fn issue638_schedule_preserves_ascending_field_loads_before_call_barrier() {
                     dst: Some(7),
                     func: 1,
                     args: vec![6, 1],
+                    site_id: None,
                 },
                 IrInst::Call {
                     dst: Some(8),
                     func: 1,
                     args: vec![6, 3],
+                    site_id: None,
                 },
                 IrInst::BinOp {
                     dst: 9,

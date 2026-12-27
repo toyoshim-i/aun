@@ -1190,6 +1190,7 @@ impl<'a> FnLowerer<'a> {
             dst: None,
             func: exit_fn,
             args: vec![item],
+            site_id: None,
         });
 
         let pool_addr = self.fresh_val();

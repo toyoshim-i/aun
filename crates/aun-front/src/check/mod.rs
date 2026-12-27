@@ -1022,6 +1022,7 @@ impl<'a> FnLowerer<'a> {
                     dst: None,
                     func: switch_fid,
                     args: vec![arg],
+                    site_id: None,
                 });
                 if restore_ei {
                     self.emit(IrInst::CriticalExit);
@@ -1205,7 +1206,7 @@ impl<'a> FnLowerer<'a> {
         self.func_mut().blocks[bb].insts.push(inst);
     }
 
-    pub(super) fn emit_call(&mut self, inst: IrInst, callee_id: u32, span: Span) {
+    pub(super) fn emit_call(&mut self, mut inst: IrInst, callee_id: u32, span: Span) {
         // Argument expressions have already been evaluated and checked. Avoid
         // introducing parameter slots for an empty default during inlining.
         if matches!(inst, IrInst::Call { dst: None, .. })
@@ -1213,17 +1214,12 @@ impl<'a> FnLowerer<'a> {
         {
             return;
         }
-        let fn_id = self.func().id;
-        let bb_id = self.cur_bb;
-        let inst_idx = self.func().blocks[bb_id as usize].insts.len();
-        self.emit(inst);
-        if self.checker.program.track_caller_fns.contains(&callee_id) {
-            let site_id = self.checker.program.intern_site(span);
-            self.checker
-                .program
-                .call_site_ids
-                .insert((fn_id, bb_id, inst_idx), site_id);
+        if self.checker.program.track_caller_fns.contains(&callee_id)
+            && let IrInst::Call { site_id, .. } = &mut inst
+        {
+            *site_id = Some(self.checker.program.intern_site(span));
         }
+        self.emit(inst);
     }
 
     pub(super) fn set_term(&mut self, term: Terminator) {

@@ -2179,7 +2179,9 @@ impl<'a> Codegen<'a> {
             } => {
                 self.emit_binop(fid, *dst, *op, ty, *lhs, *rhs);
             }
-            IrInst::Call { dst, func, args } => {
+            IrInst::Call {
+                dst, func, args, ..
+            } => {
                 let callee = &self.program.functions[*func as usize];
                 let reg_n = self.reg_param_count(*func).min(args.len());
                 for (i, &arg) in args.iter().enumerate().skip(reg_n) {

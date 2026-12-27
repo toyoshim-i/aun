@@ -135,6 +135,7 @@ impl<'a> EmitCtx<'a> {
                 dst,
                 func: callee_id,
                 args,
+                ..
             } => {
                 let cidx = *callee_id as usize;
                 let callee_fa = &self.analysis.fns[cidx];

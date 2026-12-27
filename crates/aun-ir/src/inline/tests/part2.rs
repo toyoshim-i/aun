@@ -172,6 +172,7 @@ fn prioritizes_small_hot_leaves_before_large_helpers_and_caps_multisite_medium_b
             dst: None,
             func: callee_id,
             args: vec![0],
+            site_id: None,
         });
     }
     prog.functions.push(make_test_fn(
@@ -219,36 +220,43 @@ fn prioritizes_small_hot_leaves_before_large_helpers_and_caps_multisite_medium_b
                     dst: None,
                     func: 3,
                     args: vec![0],
+                    site_id: None,
                 },
                 IrInst::Call {
                     dst: None,
                     func: 3,
                     args: vec![0],
+                    site_id: None,
                 },
                 IrInst::Call {
                     dst: None,
                     func: 3,
                     args: vec![0],
+                    site_id: None,
                 },
                 IrInst::Call {
                     dst: None,
                     func: 3,
                     args: vec![0],
+                    site_id: None,
                 },
                 IrInst::Call {
                     dst: None,
                     func: 2,
                     args: vec![0],
+                    site_id: None,
                 },
                 IrInst::Call {
                     dst: None,
                     func: 1,
                     args: vec![0],
+                    site_id: None,
                 },
                 IrInst::Call {
                     dst: None,
                     func: 0,
                     args: vec![0],
+                    site_id: None,
                 },
             ],
             term: Terminator::Return(None),
@@ -327,11 +335,13 @@ fn prioritizes_small_hot_leaves_before_large_helpers_and_caps_multisite_medium_b
                         dst: None,
                         func: 5,
                         args: vec![4],
+                        site_id: None,
                     },
                     IrInst::Call {
                         dst: None,
                         func: 6,
                         args: vec![4],
+                        site_id: None,
                     },
                     IrInst::ConstInt {
                         dst: 5,
@@ -384,6 +394,7 @@ fn prioritizes_small_hot_leaves_before_large_helpers_and_caps_multisite_medium_b
                     dst: None,
                     func: 2,
                     args: vec![0],
+                    site_id: None,
                 },
             ],
             term: Terminator::Return(None),
@@ -657,16 +668,19 @@ fn prevents_resident_helper_inlining_into_overlays_and_respects_inline_hints() {
                             dst: Some(5),
                             func: 0,
                             args: vec![4],
+                            site_id: None,
                         },
                         IrInst::Call {
                             dst: Some(6),
                             func: 1,
                             args: vec![5],
+                            site_id: None,
                         },
                         IrInst::Call {
                             dst: Some(7),
                             func: 2,
                             args: vec![6],
+                            site_id: None,
                         },
                         IrInst::ConstInt {
                             dst: 8,
@@ -722,6 +736,7 @@ fn prevents_resident_helper_inlining_into_overlays_and_respects_inline_hints() {
         dst: Some(11),
         func: 7,
         args: vec![4],
+        site_id: None,
     });
     prog.functions[6].blocks[3].insts.insert(
         0,
@@ -729,6 +744,7 @@ fn prevents_resident_helper_inlining_into_overlays_and_respects_inline_hints() {
             dst: Some(12),
             func: 7,
             args: vec![0],
+            site_id: None,
         },
     );
     // Define v=0 in bb3 or load slot 0 cleanly:
@@ -744,6 +760,7 @@ fn prevents_resident_helper_inlining_into_overlays_and_respects_inline_hints() {
         dst: Some(12),
         func: 7,
         args: vec![13],
+        site_id: None,
     };
     prog.functions[6].next_val = 14;
 
@@ -762,11 +779,13 @@ fn prevents_resident_helper_inlining_into_overlays_and_respects_inline_hints() {
             dst: Some(5),
             func: 3,
             args: vec![4],
+            site_id: None,
         },
         IrInst::Call {
             dst: Some(6),
             func: 4,
             args: vec![5],
+            site_id: None,
         },
         IrInst::ConstInt {
             dst: 8,
@@ -1035,6 +1054,7 @@ fn issue140_multi_site_fixed_mul_helper_stays_out_of_line() {
                             dst: Some(6),
                             func: 0,
                             args: vec![4, 5],
+                            site_id: None,
                         },
                         IrInst::StoreLocal {
                             slot: 0,
@@ -1315,11 +1335,13 @@ fn issue156_two_site_hot_mul32_helper_inlines_in_speed_mode() {
                         dst: Some(7),
                         func: 0,
                         args: vec![5, 6],
+                        site_id: None,
                     },
                     IrInst::Call {
                         dst: Some(8),
                         func: 0,
                         args: vec![6, 5],
+                        site_id: None,
                     },
                     IrInst::BinOp {
                         dst: 9,
@@ -1503,11 +1525,13 @@ fn issue146_size_goal_inlines_small_two_site_leaf_helper() {
                     dst: Some(1),
                     func: 0,
                     args: vec![0],
+                    site_id: None,
                 },
                 IrInst::Call {
                     dst: Some(2),
                     func: 0,
                     args: vec![1],
+                    site_id: None,
                 },
             ],
             term: Terminator::Return(Some(2)),
@@ -1589,6 +1613,7 @@ fn main_event_loop_ignores_unreachable_switch_default_exit() {
                         dst: None,
                         func: 0,
                         args: vec![],
+                        site_id: None,
                     }],
                     term: Terminator::Goto(1),
                 },
@@ -1607,6 +1632,7 @@ fn main_event_loop_ignores_unreachable_switch_default_exit() {
                         dst: None,
                         func: 0,
                         args: vec![],
+                        site_id: None,
                     }],
                     term: Terminator::Goto(1),
                 },
@@ -1798,11 +1824,13 @@ fn issue249_inlines_same_overlay_always_and_blocks_cross_overlay() {
                     dst: Some(1),
                     func: 0,
                     args: vec![0],
+                    site_id: None,
                 },
                 IrInst::Call {
                     dst: Some(2),
                     func: 1,
                     args: vec![1],
+                    site_id: None,
                 },
             ],
             term: Terminator::Return(Some(2)),
@@ -1837,6 +1865,7 @@ fn issue249_inlines_same_overlay_always_and_blocks_cross_overlay() {
                     dst: Some(1),
                     func: 0,
                     args: vec![0],
+                    site_id: None,
                 },
             ],
             term: Terminator::Return(Some(1)),
@@ -1953,6 +1982,7 @@ fn issue280_inlines_pub_asm_leaf_into_hot_speed_caller_only() {
                     dst: Some(1),
                     func: 0,
                     args: vec![0],
+                    site_id: None,
                 },
             ],
             term: Terminator::Return(Some(1)),
@@ -1986,6 +2016,7 @@ fn issue280_inlines_pub_asm_leaf_into_hot_speed_caller_only() {
                     dst: Some(1),
                     func: 0,
                     args: vec![0],
+                    site_id: None,
                 },
             ],
             term: Terminator::Return(Some(1)),
@@ -2175,6 +2206,7 @@ fn issue293_does_not_auto_inline_loop_callee_into_loop_caller() {
                         dst: Some(3),
                         func: 0,
                         args: vec![0],
+                        site_id: None,
                     },
                     IrInst::ConstInt {
                         dst: 4,
@@ -2349,6 +2381,7 @@ fn inlines_tiny_leaf_even_when_caller_exceeds_size_budget() {
             dst: Some(dst),
             func: callee_id,
             args: vec![cur, 1],
+            site_id: None,
         });
         cur = dst;
     }

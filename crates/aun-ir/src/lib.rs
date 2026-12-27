@@ -1116,9 +1116,6 @@ pub struct IrProgram {
     /// Functions annotated with `#[track_caller]` whose assertion/panic traps report
     /// the caller's source location rather than the callee's internal span.
     pub track_caller_fns: std::collections::HashSet<u32>,
-    /// Call-site `site_id` recorded for direct calls to `#[track_caller]` functions:
-    /// `(caller_fn_id, bb_id, inst_idx) -> call_site_id`.
-    pub call_site_ids: HashMap<(u32, BlockId, usize), u16>,
 }
 
 impl IrProgram {
@@ -1139,8 +1136,6 @@ impl IrProgram {
     /// - `slot_remap`: when `Some(map)`, remaps `local_spaces` and `local_ranges` via `map`
     ///   (dropping eliminated slots); when `None`, copies all slot entries verbatim.
     /// - `preserve_abi`: when `true`, copies `fixed_abi_fns` and `fixed_abi_stack_params`.
-    /// - `copy_call_sites`: when `true`, copies `call_site_ids` entries for `orig_id` to `new_id`
-    ///   (valid only when block IDs and instruction indices are preserved verbatim).
     /// - `reentrant_budgets` is copied only when `new_id` remains marked `is_reentrant`.
     pub fn clone_fn_metadata(
         &mut self,
@@ -1148,7 +1143,6 @@ impl IrProgram {
         new_id: u32,
         slot_remap: Option<&HashMap<SlotId, SlotId>>,
         preserve_abi: bool,
-        copy_call_sites: bool,
     ) {
         if let Some(&sfid) = self.fn_source_files.get(&orig_id) {
             self.fn_source_files.insert(new_id, sfid);
@@ -1218,17 +1212,6 @@ impl IrProgram {
             })
             .collect();
         self.local_ranges.extend(cloned_ranges);
-
-        if copy_call_sites {
-            let cloned_sites: Vec<((u32, BlockId, usize), u16)> = self
-                .call_site_ids
-                .iter()
-                .filter_map(|(&(fid, bid, idx), &sid)| {
-                    (fid == orig_id).then_some(((new_id, bid, idx), sid))
-                })
-                .collect();
-            self.call_site_ids.extend(cloned_sites);
-        }
     }
     pub fn intern_site(&mut self, span: Span) -> u16 {
         let id = self.sites.len() as u16;
@@ -1821,6 +1804,8 @@ pub enum IrInst {
         dst: Option<ValueId>,
         func: u32,
         args: Vec<ValueId>,
+        /// Call-site source span ID attached when calling a `#[track_caller]` function.
+        site_id: Option<u16>,
     },
     ExternCall {
         dst: Option<ValueId>,

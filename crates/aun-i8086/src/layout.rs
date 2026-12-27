@@ -357,7 +357,9 @@ pub fn compute_layout(
                                 }
                             }
                         }
-                        IrInst::Call { dst, func, args } => {
+                        IrInst::Call {
+                            dst, func, args, ..
+                        } => {
                             for (ai, &av) in args.iter().enumerate() {
                                 if let Some(&st) = val_seg_state.get(&(fid, av)) {
                                     let next = join_seg(

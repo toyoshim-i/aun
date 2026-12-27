@@ -127,6 +127,7 @@ impl ExitFnBuilder {
             dst: None,
             func,
             args: vec![arg],
+            site_id: None,
         });
     }
 
@@ -553,6 +554,7 @@ impl Checker {
                 dst: None,
                 func: elem_fid,
                 args: vec![elem_ptr],
+                site_id: None,
             });
             let idx_prev = b.fresh_val();
             b.emit(IrInst::LoadLocal {

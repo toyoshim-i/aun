@@ -605,6 +605,7 @@ mod tests {
                 dst: None,
                 func: c,
                 args: Vec::new(),
+                site_id: None,
             });
         }
         for _ in 0..extra_nops {

@@ -392,6 +392,7 @@ fn issue637_promote_reuses_dominated_sole_store_slot_and_rejects_loop_carried() 
                         dst: Some(3),
                         func: 0,
                         args: vec![2],
+                        site_id: None,
                     },
                     IrInst::ConstInt {
                         dst: 4,

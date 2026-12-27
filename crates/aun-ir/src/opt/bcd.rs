@@ -986,6 +986,7 @@ pub fn optimize_bcd_chains(program: &mut IrProgram) -> bool {
                         dst: None,
                         func: cid,
                         ref args,
+                        ..
                     } = bb.insts[ci]
                     else {
                         continue;
@@ -1219,6 +1220,7 @@ pub fn optimize_bcd_chains(program: &mut IrProgram) -> bool {
                             dst: None,
                             func: cid,
                             args,
+                            ..
                         } => {
                             let Some(&(is_sub, digits, _, can_const_chain)) = bcd_helpers.get(cid)
                             else {
@@ -1583,6 +1585,7 @@ mod tests {
                             dst: None,
                             func: 0,
                             args: vec![2, 3, 5],
+                            site_id: None,
                         },
                     ],
                     term: Terminator::Return(None),
@@ -1715,6 +1718,7 @@ mod tests {
                         dst: None,
                         func: 0,
                         args: vec![],
+                        site_id: None,
                     },
                     IrInst::AddrGlobal { dst: 2, global: 0 },
                     IrInst::BcdCompare {

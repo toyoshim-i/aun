@@ -1761,7 +1761,9 @@ impl<'a> CodegenPi32v2<'a> {
             } => {
                 self.emit_binop(fid, *dst, *op, ty, *lhs, *rhs);
             }
-            IrInst::Call { dst, func, args } => {
+            IrInst::Call {
+                dst, func, args, ..
+            } => {
                 let callee = &self.program.functions[*func as usize];
                 let n_reg = crate::regalloc::internal_reg_param_count(self.program, callee);
                 // Store overflow/aggregate args (`n_reg..`) to Uchiguri slots first (r0..r3 free).
