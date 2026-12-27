@@ -183,7 +183,8 @@ pub fn optimize_mir_loops_with_policy(
         return;
     }
     specialize_smc_singleton_methods(program);
-    let pointer_bytes = program.data_layout().pointer_bytes;
+    let data_layout = program.data_layout();
+    let pointer_bytes = data_layout.pointer_bytes;
     let structs = &program.structs;
     let machines = &program.machines;
     let globals = &program.globals;
@@ -233,8 +234,8 @@ pub fn optimize_mir_loops_with_policy(
             coalesce_field_copies(func, globals, pointer_bytes, size_mode);
         }
         if policy.sink_cold_loads {
-            sink_cold_guard_spills_with_context(func, structs, machines, globals);
-            sink_cold_loads_with_context(func, structs, machines, globals);
+            sink_cold_guard_spills_with_layout(func, structs, machines, globals, data_layout);
+            sink_cold_loads_with_layout(func, structs, machines, globals, data_layout);
         }
         if policy.u32_countup_to_countdown {
             convert_u32_countup_to_countdown(func);
@@ -265,7 +266,14 @@ pub fn optimize_mir_loops_with_policy(
         bias_global_array_index_slots(func, is_release, true);
         coalesce_phi_copies(func);
         if policy.schedule_loads {
-            schedule_loads_near_use_with_context(func, structs, machines, globals, externs);
+            schedule_loads_near_use_with_layout(
+                func,
+                structs,
+                machines,
+                globals,
+                externs,
+                data_layout,
+            );
             sink_join_copies_into_preds(func);
         }
         // Loop rewrites above leave counters such as `n: u16 = len as u16` used only as bytes.

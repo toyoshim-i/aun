@@ -86,15 +86,20 @@ pub enum PtrOrigin {
     Unknown,
 }
 
-pub fn type_size_opt(ty: &IrType, structs: &[StructDef], machines: &[MachineDef]) -> Option<u16> {
+pub fn type_size_opt(
+    ty: &IrType,
+    structs: &[StructDef],
+    machines: &[MachineDef],
+    layout: DataLayout,
+) -> Option<u16> {
     match ty {
         IrType::Struct(id) if (*id as usize) >= structs.len() => None,
         IrType::Machine(id) if (*id as usize) >= machines.len() => None,
         IrType::Array { elem, .. } | IrType::Pool { elem, .. } | IrType::Queue { elem, .. } => {
-            type_size_opt(elem, structs, machines)?;
-            Some(ty.byte_size_with_machines(structs, machines))
+            type_size_opt(elem, structs, machines, layout)?;
+            Some(ty.byte_size_with_layout(structs, machines, layout))
         }
-        _ => Some(ty.byte_size_with_machines(structs, machines)),
+        _ => Some(ty.byte_size_with_layout(structs, machines, layout)),
     }
 }
 
@@ -445,6 +450,22 @@ pub fn sink_cold_guard_spills_with_context(
     machines: &[MachineDef],
     globals: &[IrGlobal],
 ) -> bool {
+    sink_cold_guard_spills_with_layout(
+        func,
+        structs,
+        machines,
+        globals,
+        TargetArch::Z80.data_layout(),
+    )
+}
+
+pub fn sink_cold_guard_spills_with_layout(
+    func: &mut IrFunction,
+    structs: &[StructDef],
+    machines: &[MachineDef],
+    globals: &[IrGlobal],
+    layout: DataLayout,
+) -> bool {
     if func.blocks.len() < 2 {
         return false;
     }
@@ -612,7 +633,7 @@ pub fn sink_cold_guard_spills_with_context(
                             ty,
                             volatile: false,
                         } => {
-                            let load_sz = type_size_opt(ty, structs, machines);
+                            let load_sz = type_size_opt(ty, structs, machines, layout);
                             only_used_in_target_dom(*dst, &kept_uses)
                                 && !has_hard_barrier_after
                                 && kept_stores_after.iter().all(|&(sa, s_sz)| {
@@ -717,7 +738,7 @@ pub fn sink_cold_guard_spills_with_context(
                                 ..
                             } => {
                                 kept_stores_after
-                                    .push((*addr, type_size_opt(ty, structs, machines)));
+                                    .push((*addr, type_size_opt(ty, structs, machines, layout)));
                             }
                             _ => {}
                         }
@@ -964,6 +985,7 @@ pub fn sink_cold_guard_spills_with_context(
 }
 
 /// Verifies that no instruction in `insts` conflicts with sinking a non-volatile `LoadPtr(addr, load_sz)`.
+#[allow(clippy::too_many_arguments)]
 pub fn insts_invariant_for_load(
     insts: &[IrInst],
     origins: &HashMap<ValueId, PtrOrigin>,
@@ -972,6 +994,7 @@ pub fn insts_invariant_for_load(
     structs: &[StructDef],
     machines: &[MachineDef],
     globals: &[IrGlobal],
+    layout: DataLayout,
 ) -> bool {
     for inst in insts {
         if is_hard_mem_barrier_for_load_sink(inst)
@@ -986,7 +1009,7 @@ pub fn insts_invariant_for_load(
                 volatile: false,
                 ..
             } => {
-                let store_sz = type_size_opt(sty, structs, machines);
+                let store_sz = type_size_opt(sty, structs, machines, layout);
                 if ptr_may_alias(origins, addr, load_sz, *sa, store_sz, globals, machines) {
                     return false;
                 }
@@ -1016,6 +1039,22 @@ pub fn sink_cold_loads_with_context(
     structs: &[StructDef],
     machines: &[MachineDef],
     globals: &[IrGlobal],
+) -> bool {
+    sink_cold_loads_with_layout(
+        func,
+        structs,
+        machines,
+        globals,
+        TargetArch::Z80.data_layout(),
+    )
+}
+
+pub fn sink_cold_loads_with_layout(
+    func: &mut IrFunction,
+    structs: &[StructDef],
+    machines: &[MachineDef],
+    globals: &[IrGlobal],
+    layout: DataLayout,
 ) -> bool {
     if func.blocks.len() < 2 {
         return false;
@@ -1071,7 +1110,10 @@ pub fn sink_cold_loads_with_context(
                         addr,
                         ty,
                         volatile: false,
-                    } => (*dst, Some((*addr, type_size_opt(ty, structs, machines)))),
+                    } => (
+                        *dst,
+                        Some((*addr, type_size_opt(ty, structs, machines, layout))),
+                    ),
                     IrInst::FieldAddr { dst, .. }
                     | IrInst::AddrGlobal { dst, .. }
                     | IrInst::AddrLocal { dst, .. } => (*dst, None),
@@ -1108,6 +1150,7 @@ pub fn sink_cold_loads_with_context(
                                 structs,
                                 machines,
                                 globals,
+                                layout,
                             );
                             if !tail_ok {
                                 false
@@ -1138,6 +1181,7 @@ pub fn sink_cold_loads_with_context(
                                         structs,
                                         machines,
                                         globals,
+                                        layout,
                                     ) {
                                         all_paths_ok = false;
                                         break;
@@ -1228,6 +1272,24 @@ pub fn schedule_loads_near_use_with_context(
     globals: &[IrGlobal],
     externs: &[IrExternFn],
 ) -> bool {
+    schedule_loads_near_use_with_layout(
+        func,
+        structs,
+        machines,
+        globals,
+        externs,
+        TargetArch::Z80.data_layout(),
+    )
+}
+
+pub fn schedule_loads_near_use_with_layout(
+    func: &mut IrFunction,
+    structs: &[StructDef],
+    machines: &[MachineDef],
+    globals: &[IrGlobal],
+    externs: &[IrExternFn],
+    layout: DataLayout,
+) -> bool {
     let escaped = collect_escaped_slots(func);
     let is_escaped = |slot: SlotId| -> bool {
         let s = slot as usize;
@@ -1281,7 +1343,7 @@ pub fn schedule_loads_near_use_with_context(
                             volatile: false,
                             ..
                         } => {
-                            let load_sz = type_size_opt(ty, structs, machines);
+                            let load_sz = type_size_opt(ty, structs, machines, layout);
                             // Do not sink a scalar LoadPtr away from a same-BB IndexAddr that
                             // produces its address: IndexAddr is not sunk alongside it, so
                             // separating them keeps a 2-byte pointer live across sibling
@@ -1484,7 +1546,7 @@ pub fn schedule_loads_near_use_with_context(
                                     volatile: false,
                                     ..
                                 } => {
-                                    let store_sz = type_size_opt(sty, structs, machines);
+                                    let store_sz = type_size_opt(sty, structs, machines, layout);
                                     ptr_may_alias(
                                         &origins, addr, load_sz, *sa, store_sz, globals, machines,
                                     )
@@ -2111,309 +2173,4 @@ pub fn sink_pure_exprs_into_branches(func: &mut IrFunction) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn mk_global(name: &str, owner_state: Option<(u32, u8)>) -> IrGlobal {
-        IrGlobal {
-            name: name.to_string(),
-            ty: IrType::Int(IntType::U8),
-            mutable: true,
-            in_rom: false,
-            volatile: false,
-            is_pub: false,
-            export_name: None,
-            is_extern: false,
-            fixed_addr: None,
-            space: None,
-            align: 1,
-            soa: false,
-            owner_state,
-            owned_by_irq: None,
-            zero_on_enter: false,
-            export_asm_layout: None,
-            init: Vec::new(),
-        }
-    }
-
-    fn mk_state(id: u8, name: &str, parent: Option<u8>) -> StateDef {
-        StateDef {
-            id,
-            name: name.to_string(),
-            parent,
-            is_leaf: parent.is_some(),
-            initial_child: None,
-            leaf_range: (id, id),
-            fields: Vec::new(),
-            size: 0,
-            on_enter: None,
-            on_exit: None,
-            methods: HashMap::new(),
-            overlay_slot: None,
-            swap_boundary: false,
-            code_space: None,
-            extra_code_spaces: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn issue595_state_owned_global_aliasing_rules() {
-        let machines = vec![MachineDef {
-            id: 0,
-            name: "Game".to_string(),
-            strict_transitions: false,
-            smc: false,
-            shared_fields: Vec::new(),
-            states: vec![
-                mk_state(0, "Play", None),
-                mk_state(1, "Stage5A", Some(0)),
-                mk_state(2, "Stage5B", Some(0)),
-            ],
-            initial_state: 1,
-            transitions: vec![0; 3],
-            tag_offset: 0,
-            payload_offset: 2,
-            total_size: 2,
-        }];
-        let globals = vec![
-            mk_global("G_RESIDENT", None),
-            mk_global("PLAY_STATE", Some((0, 0))),
-            mk_global("S5A_STATE", Some((0, 1))),
-            mk_global("S5B_STATE", Some((0, 2))),
-            mk_global("S5B_TELE_BUF", Some((0, 2))),
-            mk_global("OTHER_MACHINE_STATE", Some((1, 0))),
-        ];
-        let mut origins = HashMap::new();
-        for g in 0..6u32 {
-            origins.insert(g, PtrOrigin::Global(g, Some(0)));
-        }
-
-        // Resident vs state-owned: disjoint.
-        assert!(!ptr_may_alias(
-            &origins,
-            0,
-            Some(1),
-            3,
-            Some(1),
-            &globals,
-            &machines
-        ));
-        assert!(!ptr_may_alias(
-            &origins,
-            3,
-            Some(1),
-            0,
-            Some(1),
-            &globals,
-            &machines
-        ));
-        // Distinct globals in the same state: disjoint.
-        assert!(!ptr_may_alias(
-            &origins,
-            3,
-            Some(1),
-            4,
-            Some(1),
-            &globals,
-            &machines
-        ));
-        // Ancestor state vs child state: disjoint.
-        assert!(!ptr_may_alias(
-            &origins,
-            1,
-            Some(1),
-            3,
-            Some(1),
-            &globals,
-            &machines
-        ));
-        assert!(!ptr_may_alias(
-            &origins,
-            3,
-            Some(1),
-            1,
-            Some(1),
-            &globals,
-            &machines
-        ));
-        // Different machines: disjoint.
-        assert!(!ptr_may_alias(
-            &origins,
-            3,
-            Some(1),
-            5,
-            Some(1),
-            &globals,
-            &machines
-        ));
-        // Mutually exclusive sibling states in the same machine: may alias!
-        assert!(ptr_may_alias(
-            &origins,
-            2,
-            Some(1),
-            3,
-            Some(1),
-            &globals,
-            &machines
-        ));
-        // Same global at overlapping offset: may alias.
-        assert!(ptr_may_alias(
-            &origins,
-            3,
-            Some(1),
-            3,
-            Some(1),
-            &globals,
-            &machines
-        ));
-    }
-
-    #[test]
-    fn issue638_schedule_preserves_ascending_field_loads_before_call_barrier() {
-        let i16t = IrType::Int(IntType::I16);
-        let ref_pair = IrType::Ref {
-            mutable: false,
-            inner: Box::new(IrType::Struct(0)),
-        };
-        let structs = vec![StructDef {
-            name: "Pair".into(),
-            fields: vec![
-                ("cos_a".into(), i16t.clone(), 0),
-                ("sin_a".into(), i16t.clone(), 2),
-            ],
-            size: 4,
-            export_asm_layout: None,
-        }];
-        let mut func = IrFunction {
-            id: 0,
-            name: "pair_order".into(),
-            is_pub: false,
-            inline_hint: InlineHint::Auto,
-            is_hot: false,
-            branch_hints: HashMap::new(),
-            unroll_hints: Default::default(),
-            param_count: 2,
-            locals: vec![
-                LocalSlot {
-                    id: 0,
-                    name: "e".into(),
-                    ty: ref_pair.clone(),
-                    mutable: false,
-                },
-                LocalSlot {
-                    id: 1,
-                    name: "x".into(),
-                    ty: i16t.clone(),
-                    mutable: false,
-                },
-            ],
-            ret_ty: i16t.clone(),
-            is_test: false,
-            expected_panic: None,
-            is_reentrant: false,
-            interrupt_source: None,
-            isr_using: None,
-            requires_banks: vec![],
-            requires_di: false,
-            overlay_state: None,
-            owner_state: None,
-            mock_target: None,
-            export_name: None,
-            cycle_budget: None,
-            loop_bounds: HashMap::new(),
-            blocks: vec![BasicBlock {
-                id: 0,
-                insts: vec![
-                    IrInst::LoadLocal {
-                        dst: 0,
-                        slot: 0,
-                        ty: ref_pair,
-                    },
-                    IrInst::LoadPtr {
-                        dst: 1,
-                        addr: 0,
-                        ty: i16t.clone(),
-                        volatile: false,
-                    },
-                    IrInst::FieldAddr {
-                        dst: 2,
-                        base: 0,
-                        byte_offset: 2,
-                    },
-                    IrInst::LoadPtr {
-                        dst: 3,
-                        addr: 2,
-                        ty: i16t.clone(),
-                        volatile: false,
-                    },
-                    IrInst::LoadLocal {
-                        dst: 4,
-                        slot: 1,
-                        ty: i16t.clone(),
-                    },
-                    IrInst::ConstInt {
-                        dst: 5,
-                        ty: i16t.clone(),
-                        val: 66,
-                    },
-                    IrInst::BinOp {
-                        dst: 6,
-                        op: IrBinOp::Sub,
-                        mode: ArithMode::Wrapping,
-                        ty: i16t.clone(),
-                        lhs: 4,
-                        rhs: 5,
-                        site_id: 0,
-                    },
-                    IrInst::Call {
-                        dst: Some(7),
-                        func: 1,
-                        args: vec![6, 1],
-                    },
-                    IrInst::Call {
-                        dst: Some(8),
-                        func: 1,
-                        args: vec![6, 3],
-                    },
-                    IrInst::BinOp {
-                        dst: 9,
-                        op: IrBinOp::Add,
-                        mode: ArithMode::Wrapping,
-                        ty: i16t,
-                        lhs: 7,
-                        rhs: 8,
-                        site_id: 1,
-                    },
-                ],
-                term: Terminator::Return(Some(9)),
-            }],
-            next_val: 10,
-        };
-        schedule_loads_near_use_with_context(&mut func, &structs, &[], &[], &[]);
-        let pos_cos = func.blocks[0]
-            .insts
-            .iter()
-            .position(|i| matches!(i, IrInst::LoadPtr { dst: 1, .. }))
-            .unwrap();
-        let pos_sin = func.blocks[0]
-            .insts
-            .iter()
-            .position(|i| matches!(i, IrInst::LoadPtr { dst: 3, .. }))
-            .unwrap();
-        let pos_sub = func.blocks[0]
-            .insts
-            .iter()
-            .position(|i| matches!(i, IrInst::BinOp { dst: 6, .. }))
-            .unwrap();
-        assert!(
-            pos_cos < pos_sin,
-            "offset +0 load (cos_a) must remain before offset +2 load (sin_a): {:?}",
-            func.blocks[0].insts
-        );
-        assert!(
-            pos_sin < pos_sub,
-            "call-barrier-blocked sin_a must stay before unrelated arithmetic: {:?}",
-            func.blocks[0].insts
-        );
-    }
-}
+mod tests;
