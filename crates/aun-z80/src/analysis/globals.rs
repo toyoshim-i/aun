@@ -979,7 +979,7 @@ pub(super) fn collect_entry_direct_params(
         || func.blocks.is_empty()
         || func.param_count == 0
         || fa.ix_static_elem.is_some()
-        || program.fixed_abi_stack_params.contains_key(&func.id)
+        || !func.fixed_abi_stack_params.is_empty()
     {
         return out;
     }
@@ -1587,10 +1587,10 @@ pub(super) fn uses_reg_param1(
         || func.param_count < 2
         || func.locals.len() < func.param_count
         || func.interrupt_source.is_some()
-        || program
+        || func
             .fixed_abi_stack_params
-            .get(&func.id)
-            .is_some_and(|sp| sp.contains(&0) || sp.contains(&1))
+            .iter()
+            .any(|&p| p == 0 || p == 1)
     {
         return false;
     }
@@ -1641,7 +1641,7 @@ pub(super) fn uses_reg_param2(
         || func.interrupt_source.is_some()
         || addr_taken_fns.contains(&(func.id as usize))
         || machine_method_fns.contains(&(func.id as usize))
-        || program.fixed_abi_fns.contains(&func.id)
+        || func.is_fixed_abi
     {
         return false;
     }

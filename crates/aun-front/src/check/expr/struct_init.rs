@@ -1724,7 +1724,7 @@ impl Checker {
                     });
                     let all_fixed_abi = regular_fids
                         .iter()
-                        .all(|&fid| self.program.fixed_abi_fns.contains(&fid));
+                        .all(|&fid| self.program.functions[fid as usize].is_fixed_abi);
                     if all_zero_arg_void || all_fixed_abi {
                         return AsmInterpResult::Resolved(format!(
                             "@aun_sym({mdef_name}_disp_{method})"

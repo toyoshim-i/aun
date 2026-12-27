@@ -217,7 +217,9 @@ pub(crate) fn apply_opt_config(
 
     if let Some(forced) = cli_opt {
         program.opt_goal = forced;
-        program.fn_opt_goals.clear();
+        for f in &mut program.functions {
+            f.opt_goal = None;
+        }
         let warning = if toml_opt.size.is_some() || toml_opt.speed.is_some() {
             Some(format!(
                 "warning: `--opt={}` forces the whole build and ignores per-file `[opt]` lists in `aun.toml`",
@@ -233,7 +235,9 @@ pub(crate) fn apply_opt_config(
     }
 
     program.opt_goal = default_goal;
-    program.fn_opt_goals.clear();
+    for f in &mut program.functions {
+        f.opt_goal = None;
+    }
 
     let (override_goal, list) = match (&toml_opt.size, &toml_opt.speed) {
         (Some(paths), None) => (aun_ir::OptGoal::Size, paths),
@@ -271,9 +275,11 @@ pub(crate) fn apply_opt_config(
         }
     }
 
-    for (&fn_id, &file_id) in &program.fn_source_files {
-        if override_file_ids.contains(&file_id) {
-            program.fn_opt_goals.insert(fn_id, override_goal);
+    for f in &mut program.functions {
+        if let Some(file_id) = f.source_file
+            && override_file_ids.contains(&file_id)
+        {
+            f.opt_goal = Some(override_goal);
         }
     }
     Ok(None)

@@ -1041,6 +1041,7 @@ mod tests {
                 },
             ],
             next_val: 10,
+            ..Default::default()
         };
         IrProgram {
             functions: vec![func],

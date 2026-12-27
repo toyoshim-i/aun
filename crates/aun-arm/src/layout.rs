@@ -185,7 +185,7 @@ fn validate_arm_isr_reachability(
         // non-atomic depth-counter global is safe to share across `main` and ISRs (#533).
         let rsz = type_size(program, &f.ret_ty);
         let uses_static_ret_buf = rsz == 3 || rsz > 4;
-        let has_depth_global = program.reentrant_budgets.contains_key(&f.id);
+        let has_depth_global = f.reentrant_budget.is_some();
         if fn_sp_frame_size[i].is_some() && !uses_static_ret_buf && !has_depth_global {
             continue;
         }
@@ -243,13 +243,13 @@ fn place_arm_call_tree(
         });
         let enforced_min = cycle
             .iter()
-            .filter_map(|&w| program.reentrant_budgets.get(&program.functions[w].id))
+            .filter_map(|&w| program.functions[w].reentrant_budget)
             .filter(|b| b.enforced)
             .map(|b| u32::from(b.max_depth))
             .min();
         let any_min = cycle
             .iter()
-            .filter_map(|&w| program.reentrant_budgets.get(&program.functions[w].id))
+            .filter_map(|&w| program.functions[w].reentrant_budget)
             .map(|b| u32::from(b.max_depth))
             .min();
         let depth_mult = enforced_min.or(any_min).unwrap_or(1);
@@ -449,7 +449,7 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
     let callees = aun_ir::call_graph::build_call_graph(program);
     let mut fn_code_space = Vec::with_capacity(program.functions.len());
     for f in &program.functions {
-        let cs = if let Some(sp_name) = program.fn_spaces.get(&f.id) {
+        let cs = if let Some(ref sp_name) = f.space {
             if let Some(idx) = sram_code_spaces.iter().position(|s| s.name == *sp_name) {
                 CodeSpace::Sram(idx)
             } else if xip_space_name.as_deref() == Some(sp_name.as_str()) {
@@ -470,7 +470,7 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
 
     // Transitive propagation for `#[space(Name, recursive)]` roots (#263).
     for (root_idx, f) in program.functions.iter().enumerate() {
-        if !program.fn_spaces_recursive.contains(&f.id) {
+        if !f.space_recursive {
             continue;
         }
         let target_cs = fn_code_space[root_idx];
@@ -484,7 +484,7 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
                 }
                 let cf = &program.functions[callee_idx];
                 // Stop propagation at callees with explicit `#[space(...)]` or `#[cold]`.
-                if program.fn_spaces.contains_key(&cf.id) || program.fn_cold.contains(&cf.id) {
+                if cf.space.is_some() || cf.is_cold {
                     continue;
                 }
                 fn_code_space[callee_idx] = target_cs;

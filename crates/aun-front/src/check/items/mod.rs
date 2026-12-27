@@ -1759,7 +1759,10 @@ impl Checker {
                                 continue;
                             }
                             let fid = self.register_fn_decl(&mangled, method);
-                            if self.program.specialize_params.contains_key(&fid) {
+                            if !self.program.functions[fid as usize]
+                                .specialize_params
+                                .is_empty()
+                            {
                                 self.error(
                                     format!(
                                         "state method `{}` on `{}` cannot use `#[specialize(...)]`",
@@ -1891,7 +1894,10 @@ impl Checker {
                                     continue;
                                 }
                                 let fid = self.register_fn_decl(&mangled, method);
-                                if self.program.specialize_params.contains_key(&fid) {
+                                if !self.program.functions[fid as usize]
+                                    .specialize_params
+                                    .is_empty()
+                                {
                                     self.error(
                                         format!(
                                             "state method `{}` on `{}` cannot use `#[specialize(...)]`",
@@ -1945,7 +1951,7 @@ impl Checker {
                         }
                         if !fids
                             .iter()
-                            .any(|fid| self.program.fixed_abi_fns.contains(fid))
+                            .any(|&fid| self.program.functions[fid as usize].is_fixed_abi)
                         {
                             continue;
                         }
@@ -1959,7 +1965,7 @@ impl Checker {
                             );
                         }
                         let base_fid = fids[0];
-                        let base_all_fixed = self.program.fixed_abi_fns.contains(&base_fid);
+                        let base_all_fixed = self.program.functions[base_fid as usize].is_fixed_abi;
                         let base_params: Vec<IrType> = {
                             let bf = &self.program.functions[base_fid as usize];
                             bf.locals[..bf.param_count]
@@ -1976,7 +1982,7 @@ impl Checker {
                                     .zip(base_params.iter())
                                     .all(|(l, bt)| l.ty == *bt);
                             if !base_all_fixed
-                                || !self.program.fixed_abi_fns.contains(&fid)
+                                || !f.is_fixed_abi
                                 || !params_match
                                 || f.ret_ty != base_ret
                             {

@@ -894,6 +894,7 @@ fn issue140_multi_site_fixed_mul_helper_stays_out_of_line() {
             term: Terminator::Return(Some(cur)),
         }],
         next_val: next_v,
+        ..Default::default()
     };
     assert!(
         !is_leaf_fn(&helper),
@@ -1039,6 +1040,7 @@ fn issue140_multi_site_fixed_mul_helper_stays_out_of_line() {
                 },
             ],
             next_val: 11,
+            ..Default::default()
         });
     }
 
@@ -1139,6 +1141,7 @@ fn issue156_two_site_hot_mul32_helper_inlines_in_speed_mode() {
             term: Terminator::Return(Some(prev)),
         }],
         next_val: nv,
+        ..Default::default()
     };
     assert!(!is_leaf_fn(&helper));
     assert!(is_call_free_fn(&helper));
@@ -1305,6 +1308,7 @@ fn issue156_two_site_hot_mul32_helper_inlines_in_speed_mode() {
             },
         ],
         next_val: 14,
+        ..Default::default()
     };
 
     let mut prog = IrProgram {
@@ -1388,6 +1392,7 @@ fn issue146_size_goal_inlines_small_two_site_leaf_helper() {
             term: Terminator::Return(Some(prev)),
         }],
         next_val: nv,
+        ..Default::default()
     };
     let caller = IrFunction {
         id: 1,
@@ -1437,6 +1442,7 @@ fn issue146_size_goal_inlines_small_two_site_leaf_helper() {
             term: Terminator::Return(Some(2)),
         }],
         next_val: 3,
+        ..Default::default()
     };
     let mut prog = IrProgram {
         functions: vec![helper, caller],
@@ -1894,7 +1900,7 @@ fn issue280_inlines_pub_asm_leaf_into_hot_speed_caller_only() {
         functions: vec![sat16, hot_caller, cold_caller],
         ..Default::default()
     };
-    prog.fn_opt_goals.insert(1, OptGoal::Speed);
+    prog.functions[1].opt_goal = Some(OptGoal::Speed);
 
     inline_functions(&mut prog, &OptConfig::default());
 

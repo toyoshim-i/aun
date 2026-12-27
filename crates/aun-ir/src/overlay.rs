@@ -456,8 +456,7 @@ pub fn partition_program(
         }
         let is_hard_resident_root = f.name == "main"
             || program.entry_fn == Some(f.id)
-            || f.interrupt_source.is_some()
-            || program.isr_entries.contains_key(&f.id)
+            || f.is_isr_root()
             || swap_and_load_fns.contains(f.name.as_str())
             || addr_taken_fns.contains(&i);
         if is_hard_resident_root {
@@ -854,8 +853,7 @@ pub fn partition_program(
                 || f.name == "main"
                 || program.entry_fn == Some(f.id)
                 || f.export_name.is_some()
-                || f.interrupt_source.is_some()
-                || program.isr_entries.contains_key(&f.id)
+                || f.is_isr_root()
                 || swap_and_load_fns.contains(f.name.as_str())
             {
                 continue;
@@ -979,8 +977,7 @@ pub fn clone_overlay_helpers(program: &mut IrProgram) {
             && !f.blocks.is_empty()
             && f.owner_state.is_none()
             && f.export_name.is_none()
-            && f.interrupt_source.is_none()
-            && !prog.isr_entries.contains_key(&(fi as u32))
+            && !f.is_isr_root()
             && prog.entry_fn != Some(fi as u32)
             && !pinned.contains(&fi)
     };
@@ -1062,8 +1059,6 @@ pub fn clone_overlay_helpers(program: &mut IrProgram) {
                 fn_owner.push(OverlayOwner::Boundary(mid, sid));
                 callers_of.push(HashSet::new());
                 callees_of.push(HashSet::new());
-
-                program.clone_fn_metadata(orig_u32, new_id, true);
 
                 // Rewrite self-calls and record outgoing call-graph edges for the new clone.
                 let new_idx = new_id as usize;
@@ -1167,6 +1162,7 @@ mod tests {
             loop_bounds: HashMap::new(),
             branch_hints: HashMap::new(),
             unroll_hints: Default::default(),
+            ..Default::default()
         });
         prog.naked_bodies.insert(
             0,

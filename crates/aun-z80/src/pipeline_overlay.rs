@@ -446,11 +446,8 @@ fn compute_blob_disk_key(
         h.update_str(&format!("{sorted_unroll:?}"));
         h.update_str(&format!("{:?}", f.blocks));
         h.update_str(&format!("{:?}", env.program.fn_opt_goal(f.id)));
-        h.update_bool(env.program.fixed_abi_fns.contains(&f.id));
-        h.update_str(&format!(
-            "{:?}",
-            env.program.fixed_abi_stack_params.get(&f.id)
-        ));
+        h.update_bool(f.is_fixed_abi);
+        h.update_str(&format!("{:?}", f.fixed_abi_stack_params));
         h.update_str(effective_fn_alias(f).as_deref().unwrap_or(""));
         h.update_str(&format!("{:?}", env.layout.fn_scratch_bases.get(&f.id)));
         h.update_str(&format!("{:?}", env.layout.fn_sb_scratch_ranges.get(&f.id)));

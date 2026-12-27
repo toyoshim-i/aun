@@ -931,6 +931,7 @@ pub fn outline_semantic_mir(program: &mut IrProgram) -> usize {
                 term: Terminator::Return(ret_val),
             }],
             next_val,
+            ..Default::default()
         };
         program.functions.push(helper_fn);
 
@@ -1065,6 +1066,7 @@ mod tests {
                     term: Terminator::Return(Some(6)),
                 }],
                 next_val: 7,
+                ..Default::default()
             }
         };
 

@@ -157,7 +157,7 @@ pub fn compute_layout(
     let callees = aun_ir::call_graph::build_call_graph(program);
     let mut fn_code_space = Vec::with_capacity(program.functions.len());
     for f in &program.functions {
-        let cs = if let Some(sp_name) = program.fn_spaces.get(&f.id) {
+        let cs = if let Some(ref sp_name) = f.space {
             if sram_code_space_name.as_deref() == Some(sp_name.as_str())
                 || space_is_sram_code(sp_name)
             {
@@ -182,7 +182,7 @@ pub fn compute_layout(
 
     // Transitive propagation for `#[space(Name, recursive)]` roots (#263).
     for (root_idx, f) in program.functions.iter().enumerate() {
-        if !program.fn_spaces_recursive.contains(&f.id) {
+        if !f.space_recursive {
             continue;
         }
         let target_cs = fn_code_space[root_idx];
@@ -195,7 +195,7 @@ pub fn compute_layout(
                     continue;
                 }
                 let cf = &program.functions[callee_idx];
-                if program.fn_spaces.contains_key(&cf.id) || program.fn_cold.contains(&cf.id) {
+                if cf.space.is_some() || cf.is_cold {
                     continue;
                 }
                 fn_code_space[callee_idx] = target_cs;

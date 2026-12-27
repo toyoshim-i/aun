@@ -2360,6 +2360,7 @@ mod tests {
                 },
             ],
             next_val: 6,
+            ..Default::default()
         };
         let prog = IrProgram {
             functions: vec![f.clone()],

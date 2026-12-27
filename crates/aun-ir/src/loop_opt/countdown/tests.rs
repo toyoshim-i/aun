@@ -123,6 +123,7 @@ fn issue370_hoists_dead_counted_loop_phi_iv_to_preheader() {
             },
         ],
         next_val: 10,
+        ..Default::default()
     };
 
     assert!(hoist_dead_counted_loop_phi_ivs(&mut func, true));
@@ -243,6 +244,7 @@ fn rotates_ssa_phi_header_loop_runtime_and_const_bound() {
             },
         ],
         next_val: 6,
+        ..Default::default()
     };
 
     assert!(rotate_counted_loops(&mut func));
@@ -379,6 +381,7 @@ fn non_countdown_loop_consuming_header_load_is_not_rotated() {
             },
         ],
         next_val: 6,
+        ..Default::default()
     };
 
     assert!(

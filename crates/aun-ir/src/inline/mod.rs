@@ -1657,10 +1657,9 @@ pub fn inline_functions_with_cost_model(
                     let caller_snap = &snapshots[caller_idx];
                     // Layout runs after inlining. Preserve both the execution
                     // space and recursive placement of any remaining calls.
-                    if let Some(space) = program.fn_spaces.get(&callee.id)
-                        && (program.fn_spaces.get(&caller_snap.id) != Some(space)
-                            || (program.fn_spaces_recursive.contains(&callee.id)
-                                && !program.fn_spaces_recursive.contains(&caller_snap.id)))
+                    if let Some(ref space) = callee.space
+                        && (caller_snap.space.as_ref() != Some(space)
+                            || (callee.space_recursive && !caller_snap.space_recursive))
                     {
                         continue;
                     }
@@ -1784,7 +1783,7 @@ pub fn inline_functions_with_cost_model(
                 inlined_dup_insts[callee_idx] += callee_cost;
             }
             inlined_callees.insert(callee.id);
-            let track_caller_site = if program.track_caller_fns.contains(&callee.id) {
+            let track_caller_site = if callee.track_caller {
                 match program.functions[caller_idx].blocks[bi].insts[ii] {
                     IrInst::Call { site_id, .. } => site_id,
                     _ => None,
@@ -1865,14 +1864,10 @@ pub fn inline_functions_with_cost_model(
         }
 
         let goal = program.opt_goal;
-        let goals = &program.fn_opt_goals;
         crate::parallel::par_for_each_mut_vec(&mut program.functions, |caller_idx, func| {
             if modified_callers[caller_idx] {
-                opt::optimize_function_for_goal(
-                    func,
-                    cfg,
-                    goals.get(&func.id).copied().unwrap_or(goal),
-                );
+                let fn_goal = func.opt_goal.unwrap_or(goal);
+                opt::optimize_function_for_goal(func, cfg, fn_goal);
             }
         });
 

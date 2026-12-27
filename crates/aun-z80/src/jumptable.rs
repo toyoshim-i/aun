@@ -1337,6 +1337,7 @@ mod tests {
             loop_bounds: std::collections::HashMap::new(),
             blocks: vec![],
             next_val: 0,
+            ..Default::default()
         }
     }
 

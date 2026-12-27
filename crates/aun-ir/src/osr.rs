@@ -772,6 +772,7 @@ mod tests {
                 },
             ],
             next_val: 8,
+            ..Default::default()
         };
         verify_prog(func)
     }
@@ -942,6 +943,7 @@ mod tests {
                 },
             ],
             next_val: 9,
+            ..Default::default()
         };
         let mut prog = verify_prog(func);
         assert!(osr(&mut prog.functions[0]));

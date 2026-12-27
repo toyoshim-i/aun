@@ -192,14 +192,11 @@ fn unroll_goal_and_local_overrides() {
         let mut prog = aun_front::compile_str(0, &src).unwrap();
         prog.opt_goal = goal;
         if let Some(g) = file_goal {
-            prog.fn_opt_goals.insert(
-                prog.functions
-                    .iter()
-                    .find(|f| f.name == "shift_scope")
-                    .unwrap()
-                    .id,
-                g,
-            );
+            prog.functions
+                .iter_mut()
+                .find(|f| f.name == "shift_scope")
+                .unwrap()
+                .opt_goal = Some(g);
         }
         let out = compile_arm(&prog, CompileOptions::release()).unwrap();
         let body = out

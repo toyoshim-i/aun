@@ -148,17 +148,15 @@ pub fn specialize_call_contexts(program: &mut IrProgram, cfg: &OptConfig) -> usi
     let orig_fn_count = program.functions.len();
     let per_fn_sens: Vec<(HashSet<usize>, bool)> =
         crate::parallel::par_map_indexed(&program.functions, |fid, f| {
-            let explicit_params = program.specialize_params.get(&f.id);
-            let is_explicit = explicit_params.is_some_and(|v| !v.is_empty());
+            let is_explicit = !f.specialize_params.is_empty();
             if f.blocks.is_empty()
                 || f.is_test
                 || f.is_reentrant
                 || (!is_explicit && f.inline_hint == crate::InlineHint::Never)
                 || f.mock_target.is_some()
-                || f.interrupt_source.is_some()
-                || program.is_isr_root(f)
+                || f.is_isr_root()
                 || f.owner_state.is_some()
-                || program.fixed_abi_fns.contains(&f.id)
+                || f.is_fixed_abi
                 || f.param_count == 0
                 || (!is_explicit && program.fn_opt_goal(f.id) != OptGoal::Speed)
                 || fn_inst_count(program, fid)
@@ -171,9 +169,8 @@ pub fn specialize_call_contexts(program: &mut IrProgram, cfg: &OptConfig) -> usi
             {
                 return (HashSet::new(), false);
             }
-            if let Some(ep) = explicit_params
-                && !ep.is_empty()
-            {
+            if !f.specialize_params.is_empty() {
+                let ep = &f.specialize_params;
                 // Explicit `#[specialize(...)]`: accept every listed read-only scalar param.
                 let mut written_or_addr: HashSet<usize> = HashSet::new();
                 for bb in &f.blocks {
@@ -381,10 +378,11 @@ pub fn specialize_call_contexts(program: &mut IrProgram, cfg: &OptConfig) -> usi
         let new_id = program.functions.len() as u32;
         clone.id = new_id;
         clone.name = format!("{}__spec_{}", clone.name, *cnt);
+        clone.is_fixed_abi = false;
+        clone.fixed_abi_stack_params.clear();
+        clone.specialize_params.clear();
 
-        let orig_fn_id = program.functions[callee_id].id;
         program.functions.push(clone);
-        program.clone_fn_metadata(orig_fn_id, new_id, false);
 
         for (caller_fid, bi, ii) in call_sites {
             if let IrInst::Call { func, args, .. } =
@@ -525,6 +523,7 @@ mod tests {
                 },
             ],
             next_val: 9,
+            ..Default::default()
         }
     }
 
@@ -588,6 +587,7 @@ mod tests {
                 term: Terminator::Return(Some(4)),
             }],
             next_val: 5,
+            ..Default::default()
         }
     }
 
@@ -626,7 +626,7 @@ mod tests {
             opt_goal: OptGoal::Size,
             ..Default::default()
         };
-        prog.specialize_params.insert(0, vec![0]);
+        prog.functions[0].specialize_params = vec![0];
         let created = specialize_call_contexts(&mut prog, &OptConfig::default());
         assert_eq!(
             created, 2,
@@ -645,13 +645,13 @@ mod tests {
             opt_goal: OptGoal::Speed,
             ..Default::default()
         };
-        prog.fn_source_files.insert(0, 5);
-        prog.fn_opt_goals.insert(0, OptGoal::Speed);
-        prog.fn_spaces.insert(0, "SramCode".into());
-        prog.fn_spaces_recursive.insert(0);
-        prog.fn_cold.insert(0);
-        prog.enum_match_fns.insert(0);
-        prog.track_caller_fns.insert(0);
+        prog.functions[0].source_file = Some(5);
+        prog.functions[0].opt_goal = Some(OptGoal::Speed);
+        prog.functions[0].space = Some("SramCode".into());
+        prog.functions[0].space_recursive = true;
+        prog.functions[0].is_cold = true;
+        prog.functions[0].has_enum_match = true;
+        prog.functions[0].track_caller = true;
         // Slot 0 is specialized away; slot 1 is remapped to slot 0 in clones.
         prog.functions[0].locals[0].space = Some("Dropped".into());
         prog.functions[0].locals[1].space = Some("XData".into());
@@ -660,23 +660,15 @@ mod tests {
         let created = specialize_call_contexts(&mut prog, &OptConfig::default());
         assert_eq!(created, 2);
         for clone_id in [2u32, 3u32] {
-            assert_eq!(prog.fn_source_files.get(&clone_id), Some(&5));
-            assert_eq!(
-                prog.fn_spaces.get(&clone_id).map(String::as_str),
-                Some("SramCode")
-            );
-            assert!(prog.fn_spaces_recursive.contains(&clone_id));
-            assert!(prog.fn_cold.contains(&clone_id));
-            assert!(prog.enum_match_fns.contains(&clone_id));
-            assert!(prog.track_caller_fns.contains(&clone_id));
-            assert_eq!(
-                prog.functions[clone_id as usize].local_space(0),
-                Some("XData")
-            );
-            assert_eq!(
-                prog.functions[clone_id as usize].local_range(0),
-                Some((0, 100))
-            );
+            let c = &prog.functions[clone_id as usize];
+            assert_eq!(c.source_file, Some(5));
+            assert_eq!(c.space.as_deref(), Some("SramCode"));
+            assert!(c.space_recursive);
+            assert!(c.is_cold);
+            assert!(c.has_enum_match);
+            assert!(c.track_caller);
+            assert_eq!(c.local_space(0), Some("XData"));
+            assert_eq!(c.local_range(0), Some((0, 100)));
         }
     }
 }

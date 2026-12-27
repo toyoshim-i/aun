@@ -1694,8 +1694,11 @@ fn compute_level1_build_key(
 
     // Opt goals
     h.update_str(&format!("{:?}", program.opt_goal));
-    let mut fn_goals: Vec<(u32, aun_ir::OptGoal)> =
-        program.fn_opt_goals.iter().map(|(&k, &v)| (k, v)).collect();
+    let mut fn_goals: Vec<(u32, aun_ir::OptGoal)> = program
+        .functions
+        .iter()
+        .filter_map(|f| f.opt_goal.map(|g| (f.id, g)))
+        .collect();
     fn_goals.sort_unstable_by_key(|(k, _)| *k);
     h.update_u64(fn_goals.len() as u64);
     for (fn_id, goal) in fn_goals {

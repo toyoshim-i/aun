@@ -1338,6 +1338,7 @@ mod tests {
                 },
             ],
             next_val: 9,
+            ..Default::default()
         };
 
         assert!(vrp(&mut func));
@@ -1468,6 +1469,7 @@ mod tests {
                 },
             ],
             next_val: 8,
+            ..Default::default()
         };
 
         assert!(vrp(&mut func));
@@ -1587,6 +1589,7 @@ mod tests {
                 term: Terminator::Return(Some(9)),
             }],
             next_val: 10,
+            ..Default::default()
         };
 
         assert!(vrp(&mut func));
@@ -1681,6 +1684,7 @@ mod tests {
                 term: Terminator::Return(Some(5)),
             }],
             next_val: 6,
+            ..Default::default()
         }
     }
 

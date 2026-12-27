@@ -1495,6 +1495,7 @@ mod tests {
             loop_bounds: HashMap::new(),
             blocks: vec![],
             next_val: 0,
+            ..Default::default()
         };
         // bb0: preheader -> i = 0; sum = 0; goto bb1
         let bb0 = BasicBlock {

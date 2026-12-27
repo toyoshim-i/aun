@@ -1593,6 +1593,7 @@ mod tests {
                 },
             ],
             next_val: 10,
+            ..Default::default()
         });
         let val_sizes: HashMap<ValueId, u16> = (0..10).map(|v| (v, 4)).collect();
         let alloc = allocate_cross_block_regs(&prog, &prog.functions[0], &val_sizes, 8, 9);
@@ -1725,6 +1726,7 @@ mod tests {
                 },
             ],
             next_val: 9,
+            ..Default::default()
         });
         let val_sizes: HashMap<ValueId, u16> = (0..9).map(|v| (v, 4)).collect();
         // With only 1 register available, the inner-loop accumulator slot 0 must win over cold AddrGlobal v0.
@@ -1771,6 +1773,7 @@ mod tests {
                 term: Terminator::Return(None),
             }],
             next_val: 0,
+            ..Default::default()
         });
         prog.functions.push(IrFunction {
             id: 1,
@@ -1882,6 +1885,7 @@ mod tests {
                 },
             ],
             next_val: 7,
+            ..Default::default()
         });
         let val_sizes: HashMap<ValueId, u16> = (0..7).map(|v| (v, 4)).collect();
         let alloc = allocate_cross_block_regs_with_caller_saved(
@@ -2065,6 +2069,7 @@ mod tests {
                 },
             ],
             next_val: 12,
+            ..Default::default()
         });
         let val_sizes: HashMap<ValueId, u16> = (0..12).map(|v| (v, 4)).collect();
         // With only 1 register available, loop-carried `ram_page` (slot 1) must beat

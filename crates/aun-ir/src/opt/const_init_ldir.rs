@@ -864,6 +864,7 @@ mod tests {
                 term: Terminator::Return(None),
             }],
             next_val: nv,
+            ..Default::default()
         });
 
         assert!(outline_const_static_init_tables(&mut prog));
@@ -911,6 +912,7 @@ mod tests {
                 term: Terminator::Return(None),
             }],
             next_val: 0,
+            ..Default::default()
         });
         prog.functions.push(crate::IrFunction {
             id: 1,
@@ -972,6 +974,7 @@ mod tests {
                 term: Terminator::Return(None),
             }],
             next_val: 2,
+            ..Default::default()
         });
 
         assert!(hoist_param_stores_to_local_structs(&mut prog));
@@ -1128,6 +1131,7 @@ mod tests {
                 },
             ],
             next_val: 9,
+            ..Default::default()
         });
         assert!(hoist_diamond_temp_slot_copies(&mut prog));
         let f = &prog.functions[0];
@@ -1321,6 +1325,7 @@ mod tests {
                 },
             ],
             next_val: 10,
+            ..Default::default()
         });
         assert!(hoist_diamond_temp_slot_copies(&mut prog));
         let f = &prog.functions[0];

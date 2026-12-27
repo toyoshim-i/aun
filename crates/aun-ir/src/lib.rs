@@ -1066,12 +1066,6 @@ pub struct IrProgram {
     pub fn_stack_checks: std::collections::BTreeSet<(String, u16)>,
     pub functions: Vec<IrFunction>,
     pub sites: Vec<Span>,
-    /// Functions marked `#[isr_entry]` / `#[isr_entry(prio = N)]` (C-called ISR roots) -> priority.
-    pub isr_entries: HashMap<u32, u8>,
-    /// Explicit interrupt priority overrides for `#[interrupt(Src, prio = N)]`.
-    pub isr_priorities: HashMap<u32, u8>,
-    /// Explicit recursion depth budgets for `#[reentrant(max_depth = N)]` functions.
-    pub reentrant_budgets: HashMap<u32, ReentrantBudget>,
     /// Assembly bodies for `#[naked]` functions (`extern_id -> NakedAsmBody`) (#177).
     pub naked_bodies: HashMap<u32, NakedAsmBody>,
     /// `#[naked]` per-state method implementations: `(machine_id, method_name) -> { state_id -> extern_id }` (#177).
@@ -1080,94 +1074,46 @@ pub struct IrProgram {
     pub naked_dispatch_externs: HashMap<(u32, String), u32>,
     /// Compiled source file paths indexed by `Span::file_id`.
     pub source_files: Vec<String>,
-    /// Function ID -> defining `file_id` (index into `source_files`).
-    pub fn_source_files: HashMap<u32, u16>,
     /// Default optimization goal (`Speed` unless overridden by `aun.toml` or `--opt`).
     pub opt_goal: OptGoal,
-    /// Per-function optimization goal overrides (functions absent inherit `opt_goal`).
-    pub fn_opt_goals: HashMap<u32, OptGoal>,
-    /// Explicit `#[specialize(param, ...)]` parameter slot indices per function (#191).
-    pub specialize_params: HashMap<u32, Vec<usize>>,
-    /// Explicit function code-space annotations (`#[space(Name)] fn ...`): `fn_id -> space_name`.
-    pub fn_spaces: HashMap<u32, String>,
-    /// Functions whose `#[space(Name, recursive)]` annotation propagates transitively to callees (#263).
-    pub fn_spaces_recursive: std::collections::HashSet<u32>,
-    /// Functions explicitly marked `#[cold]` (stops transitive `#[space(..., recursive)]` propagation).
-    pub fn_cold: std::collections::HashSet<u32>,
     /// Optional binary-image entry function pinned at `code_origin` (`#[entry]` or `aun.toml` `entry_fn`).
     pub entry_fn: Option<u32>,
     /// Optional XIP-resident pre-initialization hook (`#[pre_init]`) called at startup before
     /// SRAM code copy, `.bss` zero-fill, and `.data` initializer copy (#929).
     pub pre_init_fn: Option<u32>,
-    /// Non-naked functions whose parameter/return registers are pinned via explicit `in REG`
-    /// annotations to the target's fixed standard register ABI (#543).
-    pub fixed_abi_fns: std::collections::HashSet<u32>,
-    /// Explicit `in stack` (callee-pop) parameter indices for non-naked `fixed_abi_fns` (#699).
-    /// Maps `fn_id -> Vec<usize>` (parameter indices in declaration order passed on the stack).
-    pub fixed_abi_stack_params: HashMap<u32, Vec<usize>>,
-    /// Functions that contain a `match` over an `IrType::Enum` scrutinee (including wildcard arms),
-    /// preserved across enum type erasure so `finite::fold_proven_branches` can prune dead arms (#754).
-    pub enum_match_fns: std::collections::HashSet<u32>,
-    /// Functions annotated with `#[track_caller]` whose assertion/panic traps report
-    /// the caller's source location rather than the callee's internal span.
-    pub track_caller_fns: std::collections::HashSet<u32>,
 }
 
 impl IrProgram {
+    /// Looks up a function by its `id` (`O(1)` when densely indexed).
+    pub fn func(&self, fn_id: u32) -> Option<&IrFunction> {
+        self.functions
+            .get(fn_id as usize)
+            .filter(|f| f.id == fn_id)
+            .or_else(|| self.functions.iter().find(|f| f.id == fn_id))
+    }
+
+    /// Mutably looks up a function by its `id`.
+    pub fn func_mut(&mut self, fn_id: u32) -> Option<&mut IrFunction> {
+        let fast = self
+            .functions
+            .get(fn_id as usize)
+            .is_some_and(|f| f.id == fn_id);
+        if fast {
+            self.functions.get_mut(fn_id as usize)
+        } else {
+            self.functions.iter_mut().find(|f| f.id == fn_id)
+        }
+    }
+
     pub fn fn_opt_goal(&self, fn_id: u32) -> OptGoal {
-        self.fn_opt_goals
-            .get(&fn_id)
-            .copied()
+        self.func(fn_id)
+            .and_then(|f| f.opt_goal)
             .unwrap_or(self.opt_goal)
     }
 
     pub fn fn_source_file(&self, fn_id: u32) -> Option<&str> {
-        let fid = *self.fn_source_files.get(&fn_id)?;
+        let fid = self.func(fn_id)?.source_file?;
         self.source_files.get(fid as usize).map(String::as_str)
-    }
-
-    /// Clones per-function side-table metadata from `orig_id` to `new_id`.
-    ///
-    /// - `preserve_abi`: when `true`, copies `fixed_abi_fns` and `fixed_abi_stack_params`.
-    /// - `reentrant_budgets` is copied only when `new_id` remains marked `is_reentrant`.
-    pub fn clone_fn_metadata(&mut self, orig_id: u32, new_id: u32, preserve_abi: bool) {
-        if let Some(&sfid) = self.fn_source_files.get(&orig_id) {
-            self.fn_source_files.insert(new_id, sfid);
-        }
-        if let Some(&goal) = self.fn_opt_goals.get(&orig_id) {
-            self.fn_opt_goals.insert(new_id, goal);
-        }
-        if let Some(sp) = self.fn_spaces.get(&orig_id).cloned() {
-            self.fn_spaces.insert(new_id, sp);
-        }
-        if self.fn_spaces_recursive.contains(&orig_id) {
-            self.fn_spaces_recursive.insert(new_id);
-        }
-        if self.fn_cold.contains(&orig_id) {
-            self.fn_cold.insert(new_id);
-        }
-        if self.enum_match_fns.contains(&orig_id) {
-            self.enum_match_fns.insert(new_id);
-        }
-        if self.track_caller_fns.contains(&orig_id) {
-            self.track_caller_fns.insert(new_id);
-        }
-        if self
-            .functions
-            .get(new_id as usize)
-            .is_some_and(|f| f.is_reentrant)
-            && let Some(&rb) = self.reentrant_budgets.get(&orig_id)
-        {
-            self.reentrant_budgets.insert(new_id, rb);
-        }
-        if preserve_abi {
-            if self.fixed_abi_fns.contains(&orig_id) {
-                self.fixed_abi_fns.insert(new_id);
-            }
-            if let Some(sp) = self.fixed_abi_stack_params.get(&orig_id).cloned() {
-                self.fixed_abi_stack_params.insert(new_id, sp);
-            }
-        }
     }
     pub fn intern_site(&mut self, span: Span) -> u16 {
         let id = self.sites.len() as u16;
@@ -1311,18 +1257,12 @@ impl IrProgram {
 
     /// Returns `true` if `func` is a hardware ISR (`#[interrupt]`) or C-side ISR entry (`#[isr_entry]`).
     pub fn is_isr_root(&self, func: &IrFunction) -> bool {
-        func.interrupt_source.is_some() || self.isr_entries.contains_key(&func.id)
+        func.is_isr_root()
     }
 
     /// Returns the interrupt priority level of `func` if it is an ISR root (`Some(0)` default).
     pub fn isr_priority(&self, func: &IrFunction) -> Option<u8> {
-        if let Some(&prio) = self.isr_entries.get(&func.id) {
-            Some(prio)
-        } else if func.interrupt_source.is_some() {
-            Some(self.isr_priorities.get(&func.id).copied().unwrap_or(0))
-        } else {
-            None
-        }
+        func.isr_priority()
     }
 }
 
@@ -1433,13 +1373,21 @@ pub struct IrFunction {
     pub inline_hint: InlineHint,
     /// Explicit `#[hot]` function attribute (mutually exclusive with `#[cold]`).
     pub is_hot: bool,
+    /// Explicit `#[cold]` function attribute (stops transitive `#[space(..., recursive)]` propagation).
+    pub is_cold: bool,
     pub param_count: usize,
     pub locals: Vec<LocalSlot>,
     pub ret_ty: IrType,
     pub is_test: bool,
     pub expected_panic: Option<PanicCode>,
     pub is_reentrant: bool,
+    /// Explicit recursion depth budget for `#[reentrant(max_depth = N)]` functions.
+    pub reentrant_budget: Option<ReentrantBudget>,
     pub interrupt_source: Option<String>,
+    /// Priority for C-called ISR roots marked `#[isr_entry]` / `#[isr_entry(prio = N)]`.
+    pub isr_entry: Option<u8>,
+    /// Explicit interrupt priority override for `#[interrupt(Src, prio = N)]`.
+    pub isr_priority: Option<u8>,
     pub isr_using: Option<u8>,
     pub requires_banks: Vec<String>,
     pub requires_di: bool,
@@ -1448,6 +1396,26 @@ pub struct IrFunction {
     pub mock_target: Option<String>,
     pub export_name: Option<String>,
     pub cycle_budget: Option<(Option<String>, u32)>,
+    /// Defining `file_id` (index into `IrProgram::source_files`).
+    pub source_file: Option<u16>,
+    /// Per-function optimization goal override (`None` inherits `IrProgram::opt_goal`).
+    pub opt_goal: Option<OptGoal>,
+    /// Explicit `#[specialize(param, ...)]` parameter slot indices (#191).
+    pub specialize_params: Vec<usize>,
+    /// Explicit function code-space annotation (`#[space(Name)]`).
+    pub space: Option<String>,
+    /// `true` when `#[space(Name, recursive)]` propagates transitively to callees (#263).
+    pub space_recursive: bool,
+    /// Non-naked function whose parameter/return registers are pinned via explicit `in REG`
+    /// annotations to the target's fixed standard register ABI (#543).
+    pub is_fixed_abi: bool,
+    /// Explicit `in stack` (callee-pop) parameter indices for non-naked `is_fixed_abi` functions (#699).
+    pub fixed_abi_stack_params: Vec<usize>,
+    /// `true` if this function contains a `match` over an `IrType::Enum` scrutinee,
+    /// preserved across enum erasure so `finite::fold_proven_branches` can prune dead arms (#754).
+    pub has_enum_match: bool,
+    /// `true` if annotated with `#[track_caller]`.
+    pub track_caller: bool,
     pub loop_bounds: HashMap<BlockId, u32>,
     pub branch_hints: HashMap<BlockId, BranchHint>,
     /// Optional per-loop target efficiency percentage from `#[unroll(P%)]` (`0..=100`).
@@ -1456,6 +1424,51 @@ pub struct IrFunction {
     pub unroll_hints: HashMap<BlockId, u8>,
     pub blocks: Vec<BasicBlock>,
     pub next_val: ValueId,
+}
+
+impl Default for IrFunction {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            name: String::new(),
+            is_pub: false,
+            inline_hint: InlineHint::Auto,
+            is_hot: false,
+            is_cold: false,
+            param_count: 0,
+            locals: Vec::new(),
+            ret_ty: IrType::Unit,
+            is_test: false,
+            expected_panic: None,
+            is_reentrant: false,
+            reentrant_budget: None,
+            interrupt_source: None,
+            isr_entry: None,
+            isr_priority: None,
+            isr_using: None,
+            requires_banks: Vec::new(),
+            requires_di: false,
+            overlay_state: None,
+            owner_state: None,
+            mock_target: None,
+            export_name: None,
+            cycle_budget: None,
+            source_file: None,
+            opt_goal: None,
+            specialize_params: Vec::new(),
+            space: None,
+            space_recursive: false,
+            is_fixed_abi: false,
+            fixed_abi_stack_params: Vec::new(),
+            has_enum_match: false,
+            track_caller: false,
+            loop_bounds: HashMap::new(),
+            branch_hints: HashMap::new(),
+            unroll_hints: HashMap::new(),
+            blocks: Vec::new(),
+            next_val: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1875,6 +1888,22 @@ pub enum IrInst {
 }
 
 impl IrFunction {
+    /// Returns `true` if this function is a hardware ISR (`#[interrupt]`) or C-side ISR entry (`#[isr_entry]`).
+    pub fn is_isr_root(&self) -> bool {
+        self.interrupt_source.is_some() || self.isr_entry.is_some()
+    }
+
+    /// Returns the interrupt priority level if this function is an ISR root (`Some(0)` default).
+    pub fn isr_priority(&self) -> Option<u8> {
+        if let Some(prio) = self.isr_entry {
+            Some(prio)
+        } else if self.interrupt_source.is_some() {
+            Some(self.isr_priority.unwrap_or(0))
+        } else {
+            None
+        }
+    }
+
     /// Looks up a local slot by its `SlotId` (`O(1)` when slots are densely indexed).
     pub fn local_slot(&self, id: SlotId) -> Option<&LocalSlot> {
         self.locals

@@ -32,6 +32,7 @@ fn make_fn(
         loop_bounds: HashMap::new(),
         blocks,
         next_val,
+        ..Default::default()
     }
 }
 

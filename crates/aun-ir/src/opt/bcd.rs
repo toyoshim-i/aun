@@ -1372,6 +1372,7 @@ mod tests {
             unroll_hints: Default::default(),
             blocks: Vec::new(),
             next_val: 0,
+            ..Default::default()
         }
     }
 
@@ -1409,6 +1410,7 @@ mod tests {
             unroll_hints: Default::default(),
             blocks,
             next_val,
+            ..Default::default()
         }
     }
 

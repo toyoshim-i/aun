@@ -32,8 +32,8 @@ pub fn collect_stack_cleanup_extern_syms(program: &aun_ir::IrProgram) -> HashSet
             out.insert(ef.name.clone());
         }
     }
-    for &fid in program.fixed_abi_stack_params.keys() {
-        if let Some(f) = program.functions.get(fid as usize) {
+    for f in &program.functions {
+        if !f.fixed_abi_stack_params.is_empty() {
             out.insert(crate::analysis::z80_sym(&f.name));
             if let Some(ref exp) = f.export_name {
                 out.insert(exp.clone());
@@ -918,7 +918,7 @@ pub fn outline_lir_for_program_with_catalog(
     for f in &program.functions {
         if f.is_hot
             || f.inline_hint == aun_ir::InlineHint::Always
-            || program.fn_opt_goals.get(&f.id) == Some(&aun_ir::OptGoal::Speed)
+            || f.opt_goal == Some(aun_ir::OptGoal::Speed)
             || f.cycle_budget.is_some()
         {
             protected_fns.insert(f.name.clone());

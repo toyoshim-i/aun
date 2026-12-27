@@ -1901,6 +1901,7 @@ main:
             unroll_hints: Default::default(),
             blocks: vec![aun_ir::BasicBlock::default()],
             next_val: 0,
+            ..Default::default()
         });
         let asm = "\
 _on_t0:

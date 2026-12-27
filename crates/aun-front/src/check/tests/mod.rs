@@ -1028,10 +1028,7 @@ fn issue191_explicit_specialize_attr_validation_and_lowering() {
         .iter()
         .find(|fn_| fn_.name == "write_ch")
         .unwrap();
-    assert_eq!(
-        prog.specialize_params.get(&callee.id).map(Vec::as_slice),
-        Some(&[0usize, 2usize][..])
-    );
+    assert_eq!(callee.specialize_params.as_slice(), &[0usize, 2usize][..]);
 
     // Even under OptGoal::Size, explicit #[specialize] creates specialized clones with 1 remaining param (`val`).
     prog.opt_goal = OptGoal::Size;

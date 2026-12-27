@@ -55,6 +55,7 @@ impl ExitFnBuilder {
                 loop_bounds: HashMap::new(),
                 blocks: vec![BasicBlock::default()],
                 next_val: 0,
+                ..Default::default()
             },
             cur_bb: 0,
         }

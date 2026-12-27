@@ -48,11 +48,10 @@ impl StackAnalysis {
         // Register-only signatures share the same trampoline. Stacked
         // arguments get signature-specific aliases (see stack_depth).
         let mut groups = HashMap::new();
-        let interrupts = !program.isr_entries.is_empty()
-            || program
-                .functions
-                .iter()
-                .any(|f| f.interrupt_source.is_some());
+        let interrupts = program
+            .functions
+            .iter()
+            .any(aun_ir::IrFunction::is_isr_root);
         for f in &program.functions {
             let insts = || f.blocks.iter().flat_map(|b| &b.insts);
             if !insts().any(|i| matches!(i, IrInst::CallIndirect { .. })) {

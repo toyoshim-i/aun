@@ -2093,6 +2093,7 @@ mod tests {
                 term: Terminator::Return(None),
             }],
             next_val: 1,
+            ..Default::default()
         }
     }
 

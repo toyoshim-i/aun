@@ -266,6 +266,7 @@ fn issue638_schedule_preserves_ascending_field_loads_before_call_barrier() {
             term: Terminator::Return(Some(9)),
         }],
         next_val: 10,
+        ..Default::default()
     };
     schedule_loads_near_use_with_context(&mut func, &structs, &[], &[], &[]);
     let pos_cos = func.blocks[0]
@@ -389,6 +390,7 @@ fn type_size_opt_and_schedule_respect_target_data_layout() {
             term: Terminator::Return(Some(1)),
         }],
         next_val: 5,
+        ..Default::default()
     };
 
     schedule_loads_near_use_with_layout(

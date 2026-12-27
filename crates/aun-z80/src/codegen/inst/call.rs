@@ -184,11 +184,11 @@ impl<'a> EmitCtx<'a> {
                                 .any(|inst| matches!(inst, IrInst::InlineAsm(_)))
                         })
                 };
-                let callee_stack_params = self.program.fixed_abi_stack_params.get(callee_id);
+                let callee_stack_params = &self.program.functions[cidx].fixed_abi_stack_params;
                 for (idx, &arg_val) in args.iter().enumerate().skip(ram_start) {
                     if skip_fast_idx_slot == Some(idx as SlotId)
                         || callee_fa.extra_reg_params.iter().any(|&(p, _)| p == idx)
-                        || callee_stack_params.is_some_and(|sp| sp.contains(&idx))
+                        || callee_stack_params.contains(&idx)
                     {
                         continue;
                     }
@@ -386,12 +386,12 @@ impl<'a> EmitCtx<'a> {
                         .is_some_and(|ix_arg| self.ix_addrs.get(ix_arg) != Some(&0))
                 }) && self.fa.uses_ix();
                 let bc_saved_early =
-                    need_save_bc && (!staged_regs.is_empty() || callee_stack_params.is_some());
+                    need_save_bc && (!staged_regs.is_empty() || !callee_stack_params.is_empty());
                 if bc_saved_early {
                     emit_inst!(self.asm, Push, b::r16(Reg16::BC)).unwrap();
                 }
-                if let Some(stack_params) = callee_stack_params {
-                    for &p_idx in stack_params.iter().rev() {
+                if !callee_stack_params.is_empty() {
+                    for &p_idx in callee_stack_params.iter().rev() {
                         if let Some(&arg_val) = args.get(p_idx)
                             && let Some(p) = self.program.functions[cidx].locals.get(p_idx)
                         {
@@ -506,7 +506,7 @@ impl<'a> EmitCtx<'a> {
                     });
                 if ix_reg_slot != Some(0)
                     && skip_fast_idx_slot != Some(0)
-                    && !callee_stack_params.is_some_and(|sp| sp.contains(&0))
+                    && !callee_stack_params.contains(&0)
                     && let Some(&a0) = args.first()
                 {
                     let p0_sz = self.program.functions[cidx]

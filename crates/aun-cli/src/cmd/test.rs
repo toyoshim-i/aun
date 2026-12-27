@@ -129,7 +129,7 @@ pub(crate) fn cmd_test(args: &[String]) -> ExitCode {
         println!("\nobserved recursion depth (test profile only, not a static proof):");
         for (fname, depth) in &interp.observed_max_recursion_depth {
             if let Some(f) = program.functions.iter().find(|f| f.name == *fname)
-                && let Some(budget) = program.reentrant_budgets.get(&f.id)
+                && let Some(budget) = f.reentrant_budget
             {
                 println!(
                     "  {fname}: max depth {depth} (declared max_depth = {}, {})",

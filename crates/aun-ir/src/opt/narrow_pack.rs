@@ -1158,6 +1158,7 @@ mod tests {
                 },
             ],
             next_val: 14,
+            ..Default::default()
         };
         assert!(lower_non_escaping_scalar_addr_locals(&mut func, false));
         assert!(

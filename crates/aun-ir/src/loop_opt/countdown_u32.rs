@@ -1253,6 +1253,7 @@ mod tests {
             ],
             next_val: 21,
             loop_bounds: HashMap::new(),
+            ..Default::default()
         };
         IrProgram {
             functions: vec![func],
@@ -1452,6 +1453,7 @@ mod tests {
                 ],
                 next_val: 9,
                 loop_bounds: HashMap::new(),
+                ..Default::default()
             }],
             ..IrProgram::default()
         };

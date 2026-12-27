@@ -476,9 +476,9 @@ pub fn optimize_program_with_cost_model(
     // demote `Cast(snapshot_addr as u16)` across loop boundaries (#545).
     elide_bcd_operand_snapshots(program);
     let goal = program.opt_goal;
-    let goals = &program.fn_opt_goals;
     crate::parallel::par_for_each_mut_vec(&mut program.functions, |_, func| {
-        optimize_function_for_goal(func, cfg, goals.get(&func.id).copied().unwrap_or(goal));
+        let fn_goal = func.opt_goal.unwrap_or(goal);
+        optimize_function_for_goal(func, cfg, fn_goal);
     });
     if program.target.as_ref().and_then(|t| t.resolved_arch().ok()) == Some(TargetArch::Arm) {
         crate::ssa::recycle_phi_slots(program);

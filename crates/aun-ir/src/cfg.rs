@@ -725,6 +725,7 @@ mod tests {
             loop_bounds: std::collections::HashMap::new(),
             blocks,
             next_val: 1,
+            ..Default::default()
         }
     }
 

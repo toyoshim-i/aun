@@ -140,12 +140,7 @@ impl<'a> FnLowerer<'a> {
         let mut rdepth_skip_first_stmt = false;
         if let Some(&(gid, max_depth)) = self.checker.reentrant_depth_globals.get(&fid_for_rdepth) {
             if let Some(reject_block) = extract_enforced_recursion_entry_guard(&f.body) {
-                if let Some(b) = self
-                    .checker
-                    .program
-                    .reentrant_budgets
-                    .get_mut(&fid_for_rdepth)
-                {
+                if let Some(b) = self.func_mut().reentrant_budget.as_mut() {
                     b.enforced = true;
                 }
                 let gaddr = self.fresh_val();

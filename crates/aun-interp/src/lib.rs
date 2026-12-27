@@ -1058,7 +1058,8 @@ impl Interpreter {
                         site_id,
                     } => {
                         let arg_vals: Vec<i64> = args.iter().map(|v| vals[*v as usize]).collect();
-                        let override_site = if program.track_caller_fns.contains(callee) {
+                        let override_site = if program.func(*callee).is_some_and(|f| f.track_caller)
+                        {
                             self.caller_site_stack
                                 .last()
                                 .copied()

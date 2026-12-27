@@ -829,9 +829,11 @@ pub fn split_isr_shared_reentrant_fns(program: &mut IrProgram) {
             cloned.name = format!("{}__isr_p{prio}", f.name);
             cloned.is_pub = false;
             cloned.is_reentrant = false;
+            cloned.reentrant_budget = None;
             cloned.interrupt_source = None;
+            cloned.isr_entry = None;
+            cloned.isr_priority = None;
             program.functions.push(cloned);
-            program.clone_fn_metadata(orig_id, clone_id, true);
             clone_map.insert(orig_id, clone_id);
         }
         if clone_map.is_empty() {
@@ -1135,6 +1137,7 @@ mod uchiguri_tests {
                 unroll_hints: Default::default(),
                 blocks: vec![crate::BasicBlock::default()],
                 next_val: 0,
+                ..Default::default()
             });
         }
         prog
@@ -1283,6 +1286,7 @@ mod uchiguri_tests {
                 term: Terminator::Return(None),
             }],
             next_val: 0,
+            ..Default::default()
         };
         // extern 0: #[naked] physics_step_frame -> calls Game_disp_step_ball_fast + naked_tail
         // extern 1: #[naked] naked_tail -> jp Game_disp_render_reticles + call stage5a_on_target_hit
@@ -1436,57 +1440,43 @@ mod uchiguri_tests {
             args: Vec::new(),
             site_id: None,
         });
-        prog.fn_source_files.insert(0, 3);
-        prog.fn_opt_goals.insert(0, OptGoal::Size);
-        prog.fn_spaces.insert(0, "SramCode".into());
-        prog.fn_spaces_recursive.insert(0);
-        prog.fn_cold.insert(0);
-        prog.enum_match_fns.insert(0);
-        prog.track_caller_fns.insert(0);
-        prog.fixed_abi_fns.insert(0);
-        prog.fixed_abi_stack_params.insert(0, vec![0]);
-        prog.reentrant_budgets.insert(
-            0,
-            ReentrantBudget {
-                max_depth: 4,
-                enforced: true,
-            },
-        );
+        prog.functions[0].source_file = Some(3);
+        prog.functions[0].opt_goal = Some(OptGoal::Size);
+        prog.functions[0].space = Some("SramCode".into());
+        prog.functions[0].space_recursive = true;
+        prog.functions[0].is_cold = true;
+        prog.functions[0].has_enum_match = true;
+        prog.functions[0].track_caller = true;
+        prog.functions[0].is_fixed_abi = true;
+        prog.functions[0].fixed_abi_stack_params = vec![0];
+        prog.functions[0].reentrant_budget = Some(ReentrantBudget {
+            max_depth: 4,
+            enforced: true,
+        });
 
         split_isr_shared_reentrant_fns(&mut prog);
         assert_eq!(prog.functions.len(), 5);
         let clone_id = 4u32;
-        assert_eq!(prog.fn_source_files.get(&clone_id), Some(&3));
-        assert_eq!(prog.fn_opt_goals.get(&clone_id), Some(&OptGoal::Size));
-        assert_eq!(
-            prog.fn_spaces.get(&clone_id).map(String::as_str),
-            Some("SramCode")
-        );
-        assert!(prog.fn_spaces_recursive.contains(&clone_id));
-        assert!(prog.fn_cold.contains(&clone_id));
-        assert!(prog.enum_match_fns.contains(&clone_id));
-        assert!(prog.track_caller_fns.contains(&clone_id));
-        assert!(prog.fixed_abi_fns.contains(&clone_id));
-        assert_eq!(
-            prog.fixed_abi_stack_params.get(&clone_id),
-            Some(&vec![0usize])
-        );
-        assert_eq!(
-            prog.functions[clone_id as usize].local_space(0),
-            Some("XData")
-        );
-        assert_eq!(
-            prog.functions[clone_id as usize].local_range(0),
-            Some((1, 10))
-        );
+        let cloned = &prog.functions[clone_id as usize];
+        assert_eq!(cloned.source_file, Some(3));
+        assert_eq!(cloned.opt_goal, Some(OptGoal::Size));
+        assert_eq!(cloned.space.as_deref(), Some("SramCode"));
+        assert!(cloned.space_recursive);
+        assert!(cloned.is_cold);
+        assert!(cloned.has_enum_match);
+        assert!(cloned.track_caller);
+        assert!(cloned.is_fixed_abi);
+        assert_eq!(cloned.fixed_abi_stack_params, vec![0usize]);
+        assert_eq!(cloned.local_space(0), Some("XData"));
+        assert_eq!(cloned.local_range(0), Some((1, 10)));
         assert!(matches!(
-            prog.functions[clone_id as usize].blocks[0].insts[0],
+            cloned.blocks[0].insts[0],
             IrInst::Call {
                 site_id: Some(42),
                 ..
             }
         ));
-        // Non-reentrant ISR clone should not inherit reentrant_budgets.
-        assert!(!prog.reentrant_budgets.contains_key(&clone_id));
+        // Non-reentrant ISR clone should not inherit reentrant_budget.
+        assert!(cloned.reentrant_budget.is_none());
     }
 }

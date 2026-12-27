@@ -1584,7 +1584,7 @@ fn issue130_reentrant_max_depth_validation_and_enforcement() {
     )
     .expect("valid #[reentrant(max_depth = N)] should compile");
     let f_bounded = ok.functions.iter().find(|f| f.name == "bounded").unwrap();
-    let b_bounded = ok.reentrant_budgets[&f_bounded.id];
+    let b_bounded = f_bounded.reentrant_budget.expect("bounded budget");
     assert_eq!(b_bounded.max_depth, 4);
     assert!(b_bounded.enforced, "entry guard must mark budget enforced");
 
@@ -1593,7 +1593,7 @@ fn issue130_reentrant_max_depth_validation_and_enforcement() {
         .iter()
         .find(|f| f.name == "unenforced")
         .unwrap();
-    let b_unenforced = ok.reentrant_budgets[&f_unenforced.id];
+    let b_unenforced = f_unenforced.reentrant_budget.expect("unenforced budget");
     assert_eq!(b_unenforced.max_depth, 4);
     assert!(
         !b_unenforced.enforced,

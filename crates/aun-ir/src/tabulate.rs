@@ -592,6 +592,7 @@ mod tests {
                 term: Terminator::Return(Some(6)),
             }],
             next_val: 7,
+            ..Default::default()
         }
     }
 

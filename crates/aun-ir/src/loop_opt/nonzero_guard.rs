@@ -984,6 +984,7 @@ mod tests {
                 },
             ],
             next_val: 9,
+            ..Default::default()
         };
         assert!(fold_dominated_nonzero_guards(&mut f));
         assert!(matches!(
@@ -1134,6 +1135,7 @@ mod tests {
                 },
             ],
             next_val: 10,
+            ..Default::default()
         };
         assert!(fold_dominated_nonzero_guards(&mut f));
         assert!(

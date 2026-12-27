@@ -1423,11 +1423,12 @@ fn issue564_skips_outlining_in_speed_budget_and_bcd_runtime_fns() {
             unroll_hints: Default::default(),
             blocks: Vec::new(),
             next_val: 0,
+            ..Default::default()
         }
     };
     prog.functions
         .push(make_stub(0, "Game::Play::s3_speed", false, None));
-    prog.fn_opt_goals.insert(0, aun_ir::OptGoal::Speed);
+    prog.functions[0].opt_goal = Some(aun_ir::OptGoal::Speed);
     prog.functions.push(make_stub(
         1,
         "step_spring",
@@ -1731,6 +1732,7 @@ hot_callee:
         unroll_hints: Default::default(),
         blocks: Vec::new(),
         next_val: 0,
+        ..Default::default()
     });
     let ia_asm = "\
 inline_always_fn:

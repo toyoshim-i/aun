@@ -99,7 +99,7 @@ impl Plan {
                     .images
                     .iter()
                     .position(|im| (im.machine, im.state) == key)
-                && p.fn_spaces.get(&(i as u32)).is_none_or(|sp| sp == space)
+                && p.functions[i].space.as_deref().is_none_or(|sp| sp == space)
             {
                 plan.functions[i] = Some(index);
                 placement[i] = CodeSpace::Sram(0);

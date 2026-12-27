@@ -485,13 +485,9 @@ where
             && crate::finite::fold_proven_branches(&mut prog, &opt_config)
         {
             let goal = prog.opt_goal;
-            let goals = &prog.fn_opt_goals;
             crate::parallel::par_for_each_mut_vec(&mut prog.functions, |_, func| {
-                crate::opt::optimize_function_for_goal(
-                    func,
-                    &opt_config,
-                    goals.get(&func.id).copied().unwrap_or(goal),
-                );
+                let fn_goal = func.opt_goal.unwrap_or(goal);
+                crate::opt::optimize_function_for_goal(func, &opt_config, fn_goal);
             });
             crate::opt::eliminate_dead_whole_program_bin(&mut prog, &empty_syms, None);
         }
@@ -580,6 +576,7 @@ mod tests {
                 term: Terminator::Return(Some(4)),
             }],
             next_val: 5,
+            ..Default::default()
         };
         let mut prog = IrProgram::default();
         prog.functions.push(func);

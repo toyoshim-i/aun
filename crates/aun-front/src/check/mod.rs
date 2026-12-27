@@ -304,6 +304,7 @@ impl Checker {
             loop_bounds: HashMap::new(),
             blocks: vec![BasicBlock::default()],
             next_val: 0,
+            ..Default::default()
         };
         let alloc_val = |f: &mut IrFunction| -> ValueId {
             let v = f.next_val;
@@ -1211,7 +1212,11 @@ impl<'a> FnLowerer<'a> {
         {
             return;
         }
-        if self.checker.program.track_caller_fns.contains(&callee_id)
+        if self
+            .checker
+            .program
+            .func(callee_id)
+            .is_some_and(|f| f.track_caller)
             && let IrInst::Call { site_id, .. } = &mut inst
         {
             *site_id = Some(self.checker.program.intern_site(span));

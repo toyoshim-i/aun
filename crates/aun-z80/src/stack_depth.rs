@@ -1597,9 +1597,10 @@ pub fn analyze_program_with_contract(
             }
         }
     }
-    for (&fid, stack_params) in &program.fixed_abi_stack_params {
-        if let Some(f) = program.functions.get(fid as usize) {
-            let cleanup: u16 = stack_params
+    for f in &program.functions {
+        if !f.fixed_abi_stack_params.is_empty() {
+            let cleanup: u16 = f
+                .fixed_abi_stack_params
                 .iter()
                 .filter_map(|&p| f.locals.get(p))
                 .map(|l| program.type_size(&l.ty))
@@ -1720,7 +1721,7 @@ pub fn analyze_program_with_contract(
     let mut enforced_max_depths: HashMap<String, u16> = HashMap::new();
     let mut unenforced_max_depths: HashMap<String, u16> = HashMap::new();
     for f in &program.functions {
-        if let Some(budget) = program.reentrant_budgets.get(&f.id) {
+        if let Some(budget) = f.reentrant_budget {
             let sym = z80_sym(&f.name);
             if budget.enforced {
                 enforced_max_depths.insert(sym, budget.max_depth);

@@ -140,8 +140,9 @@ pub(super) fn emit_function(
     let use_fast_entry = fa.uses_ix_static_fast_entry(env.opts.check_bounds);
     let only_fast = fa.uses_ix_static_only_fast(env.opts.check_bounds);
     let body_save_ix = if use_fast_entry { false } else { save_ix };
-    let has_fixed_stack_params = program.fixed_abi_stack_params.contains_key(&func.id);
-    if let Some(stack_params) = program.fixed_abi_stack_params.get(&func.id) {
+    let has_fixed_stack_params = !func.fixed_abi_stack_params.is_empty();
+    if has_fixed_stack_params {
+        let stack_params = &func.fixed_abi_stack_params;
         // #699: Unpack any incoming register params (`0` in A/HL/DEHL, `1` in E/DE) into their
         // Uchiguri slots first so AF/BC/DE/HL are all free to pop the callee-cleanup stack args
         // without clobbering IX or IY.

@@ -70,10 +70,7 @@ fn issue543_non_naked_register_abi_and_asm_machine_method_dispatch() {
         .iter()
         .find(|f| f.name == "free_fixed")
         .expect("free_fixed fn");
-    assert!(
-        prog.fixed_abi_fns.contains(&free_fn.id),
-        "free_fixed must be marked fixed_abi"
-    );
+    assert!(free_fn.is_fixed_abi, "free_fixed must be marked fixed_abi");
     let mdef = prog
         .machines
         .iter()
@@ -83,10 +80,9 @@ fn issue543_non_naked_register_abi_and_asm_machine_method_dispatch() {
         for mname in ["on_nudge", "calc", "wide"] {
             let fid = st.methods[mname];
             assert!(
-                prog.fixed_abi_fns.contains(&fid),
+                prog.functions[fid as usize].is_fixed_abi,
                 "state method {}::{} must be marked fixed_abi",
-                st.name,
-                mname
+                st.name, mname
             );
         }
     }

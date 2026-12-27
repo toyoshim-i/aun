@@ -1511,6 +1511,7 @@ mod tests {
                 },
             ],
             next_val: 8,
+            ..Default::default()
         };
         let mut prog = IrProgram {
             functions: vec![func],
@@ -1640,6 +1641,7 @@ mod tests {
                 },
             ],
             next_val: 8,
+            ..Default::default()
         };
         let mut prog = IrProgram {
             functions: vec![func],
@@ -1768,6 +1770,7 @@ mod tests {
                 },
             ],
             next_val: 9,
+            ..Default::default()
         };
         let mut prog = IrProgram {
             functions: vec![func],

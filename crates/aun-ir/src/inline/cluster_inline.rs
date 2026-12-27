@@ -197,10 +197,9 @@ pub(super) fn run_cluster_local_inlining(
                         };
                         let callee = &program.functions[callee_idx];
                         let caller_snap = &program.functions[caller_idx];
-                        if let Some(space) = program.fn_spaces.get(&callee.id)
-                            && (program.fn_spaces.get(&caller_snap.id) != Some(space)
-                                || (program.fn_spaces_recursive.contains(&callee.id)
-                                    && !program.fn_spaces_recursive.contains(&caller_snap.id)))
+                        if let Some(ref space) = callee.space
+                            && (caller_snap.space.as_ref() != Some(space)
+                                || (callee.space_recursive && !caller_snap.space_recursive))
                         {
                             continue;
                         }
@@ -323,7 +322,7 @@ pub(super) fn run_cluster_local_inlining(
                     local_inlined_dup_insts[callee_li] += callee_cost;
                 }
                 local_inlined_callees.insert(callee.id);
-                let track_caller_site = if program.track_caller_fns.contains(&callee.id) {
+                let track_caller_site = if callee.track_caller {
                     match local_fns[caller_li].blocks[bi].insts[ii] {
                         IrInst::Call { site_id, .. } => site_id,
                         _ => None,
@@ -522,6 +521,7 @@ mod tests {
                 term: Terminator::Return(Some(2)),
             }],
             next_val: 3,
+            ..Default::default()
         };
         let caller = IrFunction {
             id: base_id + 1,
@@ -558,6 +558,7 @@ mod tests {
                 term: Terminator::Return(Some(0)),
             }],
             next_val: 1,
+            ..Default::default()
         };
         (helper, caller)
     }
@@ -737,7 +738,7 @@ mod tests {
         let (h1, c1) = make_helper_and_caller(3, Some((0, 1)));
 
         prog.functions = vec![h0, c0, tc_callee, h1, c1];
-        prog.track_caller_fns.insert(2);
+        prog.functions[2].track_caller = true;
 
         let cost_model = DefaultCostModel {
             ptr_bytes: 2,

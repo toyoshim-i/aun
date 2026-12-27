@@ -80,6 +80,7 @@ fn mir_opt_folds_constants_forwards_locals_and_simplifies_cfg() {
             },
         ],
         next_val: 4,
+        ..Default::default()
     });
 
     optimize_program(&mut prog);
@@ -189,6 +190,7 @@ fn mir_opt_forwards_tail_returns_and_drops_dead_stores_before_return() {
             },
         ],
         next_val: 4,
+        ..Default::default()
     });
 
     optimize_program(&mut prog);
@@ -288,6 +290,7 @@ fn canonicalizes_const_lhs_binops_and_preserves_non_commutative() {
             term: Terminator::Return(Some(5)),
         }],
         next_val: 6,
+        ..Default::default()
     });
 
     optimize_program(&mut prog);
@@ -406,6 +409,7 @@ fn strength_reduces_unsigned_pow2_mul_div_rem() {
             term: Terminator::Return(Some(6)),
         }],
         next_val: 7,
+        ..Default::default()
     });
 
     optimize_program(&mut prog);
@@ -552,6 +556,7 @@ fn inverts_not_cmp_and_branch_not_and_global_local_dse() {
             },
         ],
         next_val: 7,
+        ..Default::default()
     });
 
     optimize_program(&mut prog);
@@ -688,6 +693,7 @@ fn forwards_global_memory_loads_and_preserves_const_mmio() {
             term: Terminator::Return(Some(7)),
         }],
         next_val: 9,
+        ..Default::default()
     });
 
     optimize_program(&mut prog);
@@ -825,6 +831,7 @@ fn optimize_program_runs_ssa_sccp_gvn_and_rematerializes_params() {
             },
         ],
         next_val: 8,
+        ..Default::default()
     });
 
     optimize_program(&mut prog);
@@ -964,6 +971,7 @@ fn opt_config_mcs51_preserves_u8_pow2_mul_div_and_skips_u8_osr() {
             term: Terminator::Return(Some(9)),
         }],
         next_val: 10,
+        ..Default::default()
     });
 
     optimize_program(&mut prog);
@@ -1116,6 +1124,7 @@ fn opt_config_mcs51_preserves_u8_pow2_mul_div_and_skips_u8_osr() {
             },
         ],
         next_val: 10,
+        ..Default::default()
     };
     let mut loop_mcs = loop_fn.clone();
     assert!(!crate::osr::osr_with_config(&mut loop_mcs, false));
@@ -1196,6 +1205,7 @@ fn narrows_16bit_bitwise_and_wrapping_arith_before_u8_cast() {
             term: Terminator::Return(Some(5)),
         }],
         next_val: 6,
+        ..Default::default()
     };
     optimize_function(&mut func);
     assert!(
@@ -1242,6 +1252,7 @@ fn eliminates_unreachable_private_functions_even_when_uninlined() {
             loop_bounds: HashMap::new(),
             blocks,
             next_val,
+            ..Default::default()
         };
     let dead_leaf = mk_fn(
         0,
@@ -1346,6 +1357,7 @@ fn eliminates_test_roots_and_test_only_helpers_in_nontest_builds() {
             loop_bounds: HashMap::new(),
             blocks,
             next_val: 1,
+            ..Default::default()
         };
     let test_helper = mk_fn(
         0,
@@ -1442,6 +1454,7 @@ fn whole_program_bin_dce_eliminates_unused_pub_fn_and_globals_and_remaps() {
         loop_bounds: HashMap::new(),
         blocks,
         next_val,
+        ..Default::default()
     };
     let dead_pub = mk_fn(
         0,
@@ -1675,6 +1688,7 @@ fn threads_bool_phi_directly_into_predecessor_branches() {
             },
         ],
         next_val: 9,
+        ..Default::default()
     };
     assert!(thread_phi_branches(&mut func));
     assert!(matches!(
@@ -1763,6 +1777,7 @@ fn packs_multiple_bool_flag_locals_into_one_byte() {
             term: Terminator::Return(Some(4)),
         }],
         next_val: 5,
+        ..Default::default()
     };
     assert!(pack_bool_locals(&mut func));
     assert!(
@@ -1856,6 +1871,7 @@ fn does_not_pack_disjoint_if_else_bool_locals_issue138() {
             },
         ],
         next_val: 5,
+        ..Default::default()
     };
     assert!(
         !pack_bool_locals(&mut func),
@@ -2093,6 +2109,7 @@ fn issue245_adce_eliminates_dead_loop_local_cycle() {
             },
         ],
         next_val: 12,
+        ..Default::default()
     };
 
     assert!(eliminate_dead_local_cycles(&mut func));
@@ -2268,6 +2285,7 @@ fn issue922_sroa_local_slices_splits_conditional_slice_into_ref_and_const_len() 
             },
         ],
         next_val: 13,
+        ..Default::default()
     };
 
     assert!(sroa::sroa_local_slices(&mut func));

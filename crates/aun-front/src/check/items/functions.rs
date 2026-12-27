@@ -228,8 +228,7 @@ impl Checker {
         f: &FnDecl,
         sig_params: &[IrType],
         ret_ty: &IrType,
-        id: u32,
-    ) {
+    ) -> (bool, Vec<usize>) {
         let mut ok = true;
         if self
             .program
@@ -419,7 +418,7 @@ impl Checker {
                     ),
                     f.span,
                 );
-                return;
+                return (false, Vec::new());
             };
             if !is_reg_scalar(ret_ty) {
                 self.error(
@@ -455,10 +454,9 @@ impl Checker {
             }
         }
         if ok {
-            self.program.fixed_abi_fns.insert(id);
-            if !stack_params.is_empty() {
-                self.program.fixed_abi_stack_params.insert(id, stack_params);
-            }
+            (true, stack_params)
+        } else {
+            (false, Vec::new())
         }
     }
 
@@ -551,9 +549,11 @@ impl Checker {
                 }
             }
         }
-        if has_reg_abi {
-            self.validate_non_naked_reg_abi(sig_name, f, &sig_params, &ret_ty, id);
-        }
+        let (is_fixed_abi, fixed_abi_stack_params) = if has_reg_abi {
+            self.validate_non_naked_reg_abi(sig_name, f, &sig_params, &ret_ty)
+        } else {
+            (false, Vec::new())
+        };
         if param_ranges.iter().any(|r| r.is_some()) {
             self.fn_param_ranges.insert(id, param_ranges.clone());
         }
@@ -581,6 +581,7 @@ impl Checker {
         let is_test = f.attrs.iter().any(|a| a.name == "test");
         let reentrant_attr = f.attrs.iter().find(|a| a.name == "reentrant");
         let is_reentrant = reentrant_attr.is_some();
+        let mut reentrant_budget = None;
         if let Some(attr) = reentrant_attr
             && !attr.args.is_empty()
         {
@@ -612,13 +613,10 @@ impl Checker {
                                 init: vec![0u8],
                             });
                             self.reentrant_depth_globals.insert(id, (gid, n));
-                            self.program.reentrant_budgets.insert(
-                                id,
-                                ReentrantBudget {
-                                    max_depth: n,
-                                    enforced: false,
-                                },
-                            );
+                            reentrant_budget = Some(ReentrantBudget {
+                                max_depth: n,
+                                enforced: false,
+                            });
                         }
                         _ => {
                             self.error(
@@ -645,15 +643,12 @@ impl Checker {
         };
         let interrupt_attr = f.attrs.iter().find(|a| a.name == "interrupt");
         let interrupt_source = interrupt_attr.and_then(|a| a.args.first().cloned());
-        if let Some(attr) = interrupt_attr
-            && let Some(prio) = parse_prio(&attr.args)
-        {
-            self.program.isr_priorities.insert(id, prio);
-        }
-        if let Some(isr_attr) = f.attrs.iter().find(|a| a.name == "isr_entry") {
-            let prio = parse_prio(&isr_attr.args).unwrap_or(0);
-            self.program.isr_entries.insert(id, prio);
-        }
+        let isr_priority = interrupt_attr.and_then(|attr| parse_prio(&attr.args));
+        let isr_entry = f
+            .attrs
+            .iter()
+            .find(|a| a.name == "isr_entry")
+            .map(|isr_attr| parse_prio(&isr_attr.args).unwrap_or(0));
         if let Some(entry_attr) = f.attrs.iter().find(|a| a.name == "entry") {
             if !entry_attr.args.is_empty() {
                 self.error("`#[entry]` does not take arguments", entry_attr.span);
@@ -914,6 +909,9 @@ impl Checker {
         let mut seen_cold = false;
         let mut seen_hot = false;
         let mut specialize_params: Vec<usize> = Vec::new();
+        let mut fn_space: Option<String> = None;
+        let mut fn_space_recursive = false;
+        let mut track_caller = false;
         for attr in &f.attrs {
             match attr.name.as_str() {
                 "inline" => {
@@ -945,7 +943,6 @@ impl Checker {
                     }
                     seen_cold = true;
                     seen_inline_never = true;
-                    self.program.fn_cold.insert(id);
                 }
                 "hot" => {
                     if !attr.args.is_empty() {
@@ -1029,14 +1026,14 @@ impl Checker {
                                 );
                             }
                         }
-                        self.program.fn_spaces.insert(id, sname);
+                        fn_space = Some(sname);
                         if attr.args.len() == 2 {
-                            self.program.fn_spaces_recursive.insert(id);
+                            fn_space_recursive = true;
                         }
                     }
                 }
                 "track_caller" => {
-                    self.program.track_caller_fns.insert(id);
+                    track_caller = true;
                 }
                 "test" | "should_panic" | "reentrant" | "interrupt" | "isr_entry" | "entry"
                 | "pre_init" | "mock" | "budget" | "requires" | "export_name"
@@ -1098,6 +1095,7 @@ impl Checker {
             is_pub: f.is_exported,
             inline_hint,
             is_hot: seen_hot,
+            is_cold: seen_cold,
             branch_hints: Default::default(),
             unroll_hints: Default::default(),
             param_count: locals.len(),
@@ -1106,7 +1104,10 @@ impl Checker {
             is_test,
             expected_panic,
             is_reentrant,
+            reentrant_budget,
             interrupt_source,
+            isr_entry,
+            isr_priority,
             isr_using,
             requires_banks,
             requires_di,
@@ -1115,16 +1116,19 @@ impl Checker {
             mock_target,
             export_name,
             cycle_budget,
+            source_file: (f.span.file_id != u16::MAX).then_some(f.span.file_id),
+            opt_goal: None,
+            specialize_params,
+            space: fn_space,
+            space_recursive: fn_space_recursive,
+            is_fixed_abi,
+            fixed_abi_stack_params,
+            has_enum_match: false,
+            track_caller,
             loop_bounds: HashMap::new(),
             blocks: vec![BasicBlock::default()],
             next_val: 0,
         });
-        if f.span.file_id != u16::MAX {
-            self.program.fn_source_files.insert(id, f.span.file_id);
-        }
-        if !specialize_params.is_empty() {
-            self.program.specialize_params.insert(id, specialize_params);
-        }
         id
     }
 
@@ -2254,7 +2258,7 @@ impl Checker {
             if let Some(ref src) = f.interrupt_source {
                 isr_reachers[i].insert(src.clone());
                 work.push_back(i);
-            } else if self.program.isr_entries.contains_key(&f.id) {
+            } else if f.isr_entry.is_some() {
                 isr_reachers[i].insert(format!("isr_entry:{}", f.name));
                 work.push_back(i);
             }

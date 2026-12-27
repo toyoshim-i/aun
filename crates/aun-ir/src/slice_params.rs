@@ -56,9 +56,8 @@ fn fixed_signature_fns(program: &IrProgram) -> HashSet<usize> {
             || f.mock_target.is_some()
             || mocked.contains(f.name.as_str())
             || hooks.contains(f.name.as_str())
-            || f.interrupt_source.is_some()
-            || program.is_isr_root(f)
-            || program.fixed_abi_fns.contains(&f.id)
+            || f.is_isr_root()
+            || f.is_fixed_abi
         {
             fixed.insert(i);
         }

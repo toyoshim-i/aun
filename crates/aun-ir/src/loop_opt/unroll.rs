@@ -1582,6 +1582,7 @@ mod tests {
                 },
             ],
             next_val: 9,
+            ..Default::default()
         };
 
         assert!(unroll_hot_runtime_loops_2x(&mut f));
@@ -1735,6 +1736,7 @@ mod tests {
                     },
                 ],
                 next_val: 9,
+                ..Default::default()
             }
         };
 

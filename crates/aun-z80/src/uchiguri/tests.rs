@@ -35,6 +35,7 @@ fn sibling_functions_share_static_ram() {
         loop_bounds: HashMap::new(),
         blocks: vec![BasicBlock::default()],
         next_val: 0,
+        ..Default::default()
     });
     // fn leaf_b(): 4 bytes local
     prog.functions.push(IrFunction {
@@ -68,6 +69,7 @@ fn sibling_functions_share_static_ram() {
         loop_bounds: HashMap::new(),
         blocks: vec![BasicBlock::default()],
         next_val: 0,
+        ..Default::default()
     });
     // fn main(): 2 bytes local, calls leaf_a and leaf_b
     prog.functions.push(IrFunction {
@@ -123,6 +125,7 @@ fn sibling_functions_share_static_ram() {
             term: Terminator::Return(None),
         }],
         next_val: 0,
+        ..Default::default()
     });
 
     let layout = allocate_uchiguri(&prog, 0xC000).expect("uchiguri should succeed");
@@ -192,7 +195,8 @@ fn caller_and_callee_scratch_do_not_overlap() {
             ],
             term: Terminator::Return(Some(2)),
         }],
-        next_val: 3, // 6 bytes live scratch
+        next_val: 3, // 6 bytes live scratch,
+        ..Default::default()
     });
     prog.functions.push(IrFunction {
         id: 1,
@@ -228,7 +232,8 @@ fn caller_and_callee_scratch_do_not_overlap() {
             }],
             term: Terminator::Return(None),
         }],
-        next_val: 2, // 4 bytes scratch
+        next_val: 2, // 4 bytes scratch,
+        ..Default::default()
     });
 
     let layout = allocate_uchiguri(&prog, 0xC000).expect("uchiguri should succeed");
@@ -276,6 +281,7 @@ fn rejects_non_reentrant_recursion() {
             term: Terminator::Return(None),
         }],
         next_val: 0,
+        ..Default::default()
     });
     let err = allocate_uchiguri(&prog, 0xC000).expect_err("recursion must fail");
     assert!(err.contains("recursion detected"));
@@ -391,6 +397,7 @@ fn aliased_load_local_extends_slot_liveness_across_subsequent_store() {
             term: Terminator::Return(Some(4)),
         }],
         next_val: 7,
+        ..Default::default()
     });
     let layout = allocate_uchiguri(&prog, 0xC000).expect("uchiguri should succeed");
     assert_ne!(
@@ -463,6 +470,7 @@ fn extern_callback_does_not_overlap_caller_and_pub_callee() {
             term: Terminator::Return(None),
         }],
         next_val: 2,
+        ..Default::default()
     });
     // `pub fn main()` (id = 1) with an address-taken local calling `_physics_step`
     prog.functions.push(IrFunction {
@@ -513,6 +521,7 @@ fn extern_callback_does_not_overlap_caller_and_pub_callee() {
             term: Terminator::Return(None),
         }],
         next_val: 2,
+        ..Default::default()
     });
     let layout = allocate_uchiguri(&prog, 0xC000).expect("uchiguri should succeed");
     assert_ne!(
@@ -560,6 +569,7 @@ fn library_mode_pub_fn_and_isr_entry_are_isolated_and_split_reentrant() {
         loop_bounds: HashMap::new(),
         blocks,
         next_val: 2,
+        ..Default::default()
     };
     let write_local_blk = vec![BasicBlock {
         id: 0,
@@ -615,7 +625,7 @@ fn library_mode_pub_fn_and_isr_entry_are_isolated_and_split_reentrant() {
     err_prog
         .functions
         .push(mk_fn(2, "shared", false, false, write_local_blk.clone()));
-    err_prog.isr_entries.insert(1, 0);
+    err_prog.functions[1].isr_entry = Some(0);
     assert!(allocate_uchiguri(&err_prog, 0xC000).is_err());
 
     // Marking `shared` #[reentrant] splits it cleanly into `shared` and `shared__isr_p0`.
@@ -673,12 +683,13 @@ fn multi_priority_isrs_get_disjoint_ram_and_additive_stack() {
             term: Terminator::Return(None),
         }],
         next_val: 2,
+        ..Default::default()
     };
     let mut prog = IrProgram::default();
     prog.functions.push(mk_isr(0, "irq_low"));
     prog.functions.push(mk_isr(1, "irq_high"));
-    prog.isr_priorities.insert(0, 0);
-    prog.isr_priorities.insert(1, 1);
+    prog.functions[0].isr_priority = Some(0);
+    prog.functions[1].isr_priority = Some(1);
 
     let layout = allocate_uchiguri(&prog, 0xC000).expect("multi-priority ISRs allocate");
     assert_ne!(

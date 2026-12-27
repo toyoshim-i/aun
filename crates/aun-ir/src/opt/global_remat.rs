@@ -1338,6 +1338,7 @@ mod tests {
             loop_bounds: HashMap::new(),
             blocks: Vec::new(),
             next_val: 0,
+            ..Default::default()
         }
     }
 

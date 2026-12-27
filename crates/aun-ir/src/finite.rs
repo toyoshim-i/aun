@@ -503,7 +503,7 @@ fn eligible_private_fns(p: &IrProgram, excluded_fns: &[u32]) -> HashSet<u32> {
             || excluded_fns.contains(&f.id)
             || addr_taken_fns.contains(&f.id)
             || asm_idents.contains(f.name.as_str())
-            || p.fixed_abi_fns.contains(&f.id)
+            || f.is_fixed_abi
         {
             continue;
         }
@@ -1505,7 +1505,7 @@ fn param_values(
 
 pub fn fold_proven_branches(p: &mut IrProgram, config: &crate::opt::OptConfig) -> bool {
     let has_target = |f: &IrFunction| {
-        p.enum_match_fns.contains(&f.id)
+        f.has_enum_match
             || f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
                 matches!(
                     i,

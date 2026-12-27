@@ -40,6 +40,7 @@ fn make_test_fn(
         loop_bounds: HashMap::new(),
         blocks,
         next_val,
+        ..Default::default()
     }
 }
 
@@ -1925,13 +1926,8 @@ fn issue553_memset_helper_not_inlined_as_tiny_leaf_under_size_or_cross_overlay()
     );
     ovl_caller.overlay_state = Some(("Stage".into(), "S1".into()));
 
-    let mut fn_opt_goals = HashMap::new();
-    fn_opt_goals.insert(1, OptGoal::Size);
-    fn_opt_goals.insert(2, OptGoal::Speed);
-
     let mut prog = IrProgram {
         opt_goal: OptGoal::Size,
-        fn_opt_goals,
         globals: vec![crate::IrGlobal {
             name: "G_HUD".into(),
             ty: arr_ty,
@@ -1954,6 +1950,8 @@ fn issue553_memset_helper_not_inlined_as_tiny_leaf_under_size_or_cross_overlay()
         functions: vec![helper, res_caller, ovl_caller],
         ..Default::default()
     };
+    prog.functions[1].opt_goal = Some(OptGoal::Size);
+    prog.functions[2].opt_goal = Some(OptGoal::Speed);
 
     let changed = inline_functions(&mut prog, &OptConfig::z80());
     assert!(

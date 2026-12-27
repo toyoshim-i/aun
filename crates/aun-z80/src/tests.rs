@@ -62,6 +62,7 @@ fn compile_and_link_with_external_sdasz80_ffi() {
             term: Terminator::Return(None),
         }],
         next_val: 1,
+        ..Default::default()
     });
 
     let hal_s = r#"
@@ -167,6 +168,7 @@ fn codegen_phase1_edge_cases_assemble_cleanly() {
             term: Terminator::Return(Some(2)),
         }],
         next_val: 3,
+        ..Default::default()
     });
 
     // fn main()
@@ -280,6 +282,7 @@ fn codegen_phase1_edge_cases_assemble_cleanly() {
             term: Terminator::Return(None),
         }],
         next_val: 12,
+        ..Default::default()
     });
 
     let out = compile_z80(&prog).expect("Phase 1 edge cases should compile and assemble");

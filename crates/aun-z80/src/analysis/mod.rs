@@ -476,11 +476,10 @@ impl ProgramAnalysis {
                     continue;
                 }
                 let all_fixed_abi = fids.iter().all(|&fid| {
-                    program.fixed_abi_fns.contains(&(fid as u32))
-                        && program
-                            .functions
-                            .get(fid)
-                            .is_some_and(|f| !f.blocks.is_empty())
+                    program
+                        .functions
+                        .get(fid)
+                        .is_some_and(|f| f.is_fixed_abi && !f.blocks.is_empty())
                 });
                 let dropped = if all_fixed_abi {
                     true
@@ -716,7 +715,7 @@ impl ProgramAnalysis {
                 && same_overlay_abi_ok[i]
                 && !addr_taken_fns.contains(&i)
                 && !machine_method_fns.contains(&i)
-                && !program.fixed_abi_fns.contains(&func.id);
+                && !func.is_fixed_abi;
             if let Some(pslot) = ix_param_slot {
                 let pstats = ix_param_stats(program, func, pslot, &ix_param_alias_slots);
                 let (local_score, local_in_loop) = cand_ix_local
@@ -786,7 +785,7 @@ impl ProgramAnalysis {
                     || drop_tiny_readonly_ptr
                     || drop_seq_hl_leaf_ptr
                     || drop_no_ix_benefit
-                    || program.fixed_abi_stack_params.contains_key(&func.id)
+                    || !func.fixed_abi_stack_params.is_empty()
                 {
                     ix_param_slot = None;
                     ix_param_alias_slots.clear();
@@ -913,7 +912,7 @@ impl ProgramAnalysis {
                 && same_overlay_abi_ok[i]
                 && !addr_taken_fns.contains(&i)
                 && !machine_method_fns.contains(&i)
-                && !program.fixed_abi_fns.contains(&func.id);
+                && !func.is_fixed_abi;
             let ix_local_alias_slots = if let Some(lslot) = ix_local_slot
                 && ix_inner_region.is_none()
             {
@@ -1287,7 +1286,7 @@ impl ProgramAnalysis {
                 .chain(fns[i].ix_local_slots())
                 .collect();
             if fns[i].uses_ix()
-                && !program.fixed_abi_stack_params.contains_key(&func.id)
+                && func.fixed_abi_stack_params.is_empty()
                 && let Some((iy_p, iy_aliases)) = detect_iy_param(
                     program,
                     func,
@@ -1433,7 +1432,7 @@ impl ProgramAnalysis {
                     && func.interrupt_source.is_none()
                     && !addr_taken_fns.contains(&i)
                     && !machine_method_fns.contains(&i)
-                    && !program.fixed_abi_fns.contains(&func.id);
+                    && !func.is_fixed_abi;
                 if normal_call_count[i] == 0 && is_private_direct {
                     fns[i].ix_static_only_fast = true;
                 }

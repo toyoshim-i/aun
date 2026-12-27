@@ -1247,6 +1247,7 @@ mod tests {
                 },
             ],
             next_val: 19,
+            ..Default::default()
         };
         let mut done = HashSet::new();
         assert!(unswitch_hot_invariant_loop_branches_tracking(
@@ -1447,6 +1448,7 @@ mod tests {
                 },
             ],
             next_val: 15,
+            ..Default::default()
         };
         let mut done = HashSet::new();
         let mut splits = 0usize;

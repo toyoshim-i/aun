@@ -19,7 +19,7 @@ pub fn overlay_owners(program: &IrProgram, graph: &[Vec<usize>]) -> Vec<Option<(
             || program.is_isr_root(f)
             || f.export_name.is_some()
             || Some(f.name.as_str()) == hook
-            || program.fn_cold.contains(&f.id)
+            || f.is_cold
         {
             resident.insert(f.id);
         }

@@ -80,6 +80,7 @@ fn multi_local_coloring_shares_non_overlapping_c_and_splits_overlapping_bc() {
             term: Terminator::Return(Some(2)),
         }],
         next_val: 5,
+        ..Default::default()
     };
     let prog = IrProgram {
         functions: vec![f],
@@ -128,6 +129,7 @@ fn ipra_clobber_masks_distinguish_clean_and_clobbering_callees() {
             term: Terminator::Return(Some(0)),
         }],
         next_val: 1,
+        ..Default::default()
     };
     let bc_callee = IrFunction {
         id: 1,
@@ -175,6 +177,7 @@ fn ipra_clobber_masks_distinguish_clean_and_clobbering_callees() {
             term: Terminator::Return(Some(1)),
         }],
         next_val: 2,
+        ..Default::default()
     };
     let prog = IrProgram {
         functions: vec![clean_callee, bc_callee],
@@ -280,6 +283,7 @@ fn signed_i16_shr_marks_b_clobbered_and_loop_carried_slot_saves_call_at_header()
             term: Terminator::Return(Some(1)),
         }],
         next_val: 5,
+        ..Default::default()
     };
     // Loop where bb0 is the loop header, Call at pos 0, and local slot 1 is read & written inside loop.
     let loop_fn = IrFunction {
@@ -338,6 +342,7 @@ fn signed_i16_shr_marks_b_clobbered_and_loop_carried_slot_saves_call_at_header()
             term: Terminator::Goto(0),
         }],
         next_val: 3,
+        ..Default::default()
     };
     // `can_alias_reg_load` must return false when Call lies between LoadLocal and its last use.
     let alias_fn = IrFunction {
@@ -386,6 +391,7 @@ fn signed_i16_shr_marks_b_clobbered_and_loop_carried_slot_saves_call_at_header()
             term: Terminator::Return(Some(1)),
         }],
         next_val: 2,
+        ..Default::default()
     };
     let prog = IrProgram {
         externs: vec![ext_c],
@@ -529,6 +535,7 @@ fn allocates_b_outside_fixed_clobber_point_and_rejects_spanning_or_aliasing_b() 
             term: Terminator::Return(Some(8)),
         }],
         next_val: 9,
+        ..Default::default()
     };
     // Also test `can_alias_reg_load` rejecting aliasing `B` across a B-clobbering instruction:
     let alias_b_fn = IrFunction {
@@ -591,6 +598,7 @@ fn allocates_b_outside_fixed_clobber_point_and_rejects_spanning_or_aliasing_b() 
             term: Terminator::Return(Some(2)),
         }],
         next_val: 4,
+        ..Default::default()
     };
     let prog = IrProgram {
         functions: vec![f, alias_b_fn],
@@ -691,6 +699,7 @@ fn ipra_zero_c_clobbers_allocates_c_across_b_clobbering_extern_calls() {
             term: Terminator::Return(Some(1)),
         }],
         next_val: 2,
+        ..Default::default()
     };
     let prog = IrProgram {
         externs: vec![opn_write],

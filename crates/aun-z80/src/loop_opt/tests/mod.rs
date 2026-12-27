@@ -95,6 +95,7 @@ fn colocates_u32_rem_and_div_across_intervening_store_ptr() {
             term: Terminator::Return(None),
         }],
         next_val: 7,
+        ..Default::default()
     };
 
     colocate_div_rem(&mut f);
@@ -300,6 +301,7 @@ fn osr_replaces_grouped_loop_index_addr_with_strided_ptr() {
             },
         ],
         next_val: 13,
+        ..Default::default()
     });
 
     let changed = reduce_loop_index_addrs(&mut prog.functions[0], false);
@@ -488,6 +490,7 @@ fn rotate_and_convert_counted_loop_to_countdown() {
             },
         ],
         next_val: 12,
+        ..Default::default()
     });
 
     optimize_z80_program(&mut prog, true);
@@ -687,6 +690,7 @@ fn lowers_constant_fill_and_copy_loops_to_memset_and_memcpy_and_skips_volatile_o
             },
         ],
         next_val: 12,
+        ..Default::default()
     });
     assert!(lower_memset_memcpy_loops(
         &mut fill_prog.functions[0],
@@ -840,6 +844,7 @@ fn lowers_constant_fill_and_copy_loops_to_memset_and_memcpy_and_skips_volatile_o
             },
         ],
         next_val: 12,
+        ..Default::default()
     });
     assert!(lower_memset_memcpy_loops(
         &mut copy_prog.functions[0],
@@ -996,6 +1001,7 @@ fn lowers_constant_fill_and_copy_loops_to_memset_and_memcpy_and_skips_volatile_o
             },
         ],
         next_val: 12,
+        ..Default::default()
     };
     assert!(!lower_memset_memcpy_loops(
         &mut alias_copy.functions[0],
@@ -1155,6 +1161,7 @@ fn reduces_loop_bitmask_shifts_and_coalesces_zero_field_stores() {
             },
         ],
         next_val: 12,
+        ..Default::default()
     });
     assert!(reduce_loop_bitmask_shifts(&mut mask_prog.functions[0]));
     assert!(
@@ -1305,6 +1312,7 @@ fn reduces_loop_bitmask_shifts_and_coalesces_zero_field_stores() {
             term: Terminator::Return(None),
         }],
         next_val: 9,
+        ..Default::default()
     });
     assert!(coalesce_zero_field_stores(&mut zf_prog.functions[0]));
     assert!(
