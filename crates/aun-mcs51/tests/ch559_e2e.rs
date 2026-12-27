@@ -14,6 +14,9 @@ fn compile_and_run_ch559(src: &str, max_cycles: u64, release: bool) -> (Mcs51Out
     let mut sim = Simulator::new();
     sim.load_intel_hex(&out.intel_hex, true)
         .expect("load intel hex into sim559");
+    // Poison IRAM and XRAM before boot to mirror uninitialized real CH559 RAM (#965).
+    sim.memory.iram.fill(0xA5);
+    sim.memory.xram[..0x1800].fill(0xA5);
     let outcome = sim.run(RunConfig {
         max_cycles: Some(max_cycles),
         stop_on_halt: true,
@@ -591,7 +594,7 @@ fn ch559_e2e_issue83_saturating_arithmetic() {
             space XData : xdata @ 0x0000..0x17FF;
             stack IStack @ 0x80..0xFF;
         }
-        #[space(XData)] static mut IN_X: [u8; 16] @ 0x0200;
+        #[space(XData)] volatile static mut IN_X: [u8; 16] @ 0x0200;
         #[space(XData)] static mut OUT_X: [u8; 32] @ 0x0100;
 
         pub fn main() {

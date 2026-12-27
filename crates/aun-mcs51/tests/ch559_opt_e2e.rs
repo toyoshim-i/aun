@@ -14,6 +14,9 @@ fn compile_and_run_ch559(src: &str, max_cycles: u64, release: bool) -> (Mcs51Out
     let mut sim = Simulator::new();
     sim.load_intel_hex(&out.intel_hex, true)
         .expect("load intel hex into sim559");
+    // Poison IRAM and XRAM before boot to mirror uninitialized real CH559 RAM (#965).
+    sim.memory.iram.fill(0xA5);
+    sim.memory.xram[..0x1800].fill(0xA5);
     let outcome = sim.run(RunConfig {
         max_cycles: Some(max_cycles),
         stop_on_halt: true,

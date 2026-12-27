@@ -17,6 +17,9 @@ fn run_elf_on_vm(src: &str, release: bool) -> Mcs51Vm {
     let mut vm = Mcs51Vm::new();
     vm.load_elf(&out.elf_bytes)
         .expect("load ELF32 into mcs51_vm");
+    // Poison IRAM and XRAM before boot to mirror uninitialized real CH559 RAM (#965).
+    vm.iram.fill(0xA5);
+    vm.xram[..0x1800].fill(0xA5);
     let stop = vm.run(200_000);
     assert!(
         matches!(stop, StopReason::HaltLoop(_)),

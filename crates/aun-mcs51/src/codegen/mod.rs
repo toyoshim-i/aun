@@ -779,9 +779,61 @@ impl<'a> Codegen<'a> {
         let body_start = origin.max(0x0080);
         writeln!(self.asm, ".org 0x{body_start:04X}").unwrap();
 
-        // Startup initialization: SP, non-zero Data/XData initializers, call main, halt loop.
+        // Startup initialization: SP, Data/XData BSS zero-fill, non-zero Data/XData initializers,
+        // call main, halt loop (#965).
         writeln!(self.asm, "__aun_start:").unwrap();
         writeln!(self.asm, "    mov sp, #0x{:02X}", self.layout.sp_init).unwrap();
+
+        for span in &self.layout.data_zeros {
+            if span.len <= 3 {
+                for off in 0..span.len {
+                    writeln!(
+                        self.asm,
+                        "    mov 0x{:02X}, #0x00",
+                        span.dst_addr.wrapping_add(off) as u8
+                    )
+                    .unwrap();
+                }
+            } else {
+                let lp = self.fresh_lbl("zdata");
+                writeln!(self.asm, "    mov r0, #0x{:02X}", span.dst_addr as u8).unwrap();
+                writeln!(self.asm, "    mov r7, #0x{:02X}", span.len as u8).unwrap();
+                writeln!(self.asm, "    clr a").unwrap();
+                writeln!(self.asm, "{lp}:").unwrap();
+                writeln!(self.asm, "    mov @r0, a").unwrap();
+                writeln!(self.asm, "    inc r0").unwrap();
+                writeln!(self.asm, "    djnz r7, {lp}").unwrap();
+            }
+        }
+        for span in &self.layout.xdata_zeros {
+            if span.len <= 2 {
+                writeln!(self.asm, "    mov dptr, #0x{:04X}", span.dst_addr).unwrap();
+                writeln!(self.asm, "    clr a").unwrap();
+                writeln!(self.asm, "    movx @dptr, a").unwrap();
+                if span.len == 2 {
+                    writeln!(self.asm, "    inc dptr").unwrap();
+                    writeln!(self.asm, "    movx @dptr, a").unwrap();
+                }
+            } else {
+                writeln!(
+                    self.asm,
+                    "    mov r2, #0x{:02X}",
+                    (span.dst_addr & 0xFF) as u8
+                )
+                .unwrap();
+                writeln!(
+                    self.asm,
+                    "    mov r3, #0x{:02X}",
+                    (span.dst_addr >> 8) as u8
+                )
+                .unwrap();
+                writeln!(self.asm, "    mov r4, #0x00").unwrap();
+                writeln!(self.asm, "    mov r6, #0x{:02X}", (span.len & 0xFF) as u8).unwrap();
+                writeln!(self.asm, "    mov r7, #0x{:02X}", (span.len >> 8) as u8).unwrap();
+                self.used_helpers.insert("__aun_memset_x");
+                writeln!(self.asm, "    lcall __aun_memset_x").unwrap();
+            }
+        }
 
         for (idx, span) in self.layout.data_inits.iter().enumerate() {
             let lbl = format!("__aun_init_d{idx}");

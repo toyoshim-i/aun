@@ -60,6 +60,49 @@ pub struct InitSpan {
     pub bytes: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZeroSpan {
+    pub dst_addr: u16,
+    pub len: u16,
+}
+
+/// Coalesces compiler-allocated global intervals `(start, end, needs_zero)` into minimal
+/// zero-fill spans. Contiguous globals collapse into a single span trimmed to the first and
+/// last global requiring zero-initialization so leading/trailing initialized data is skipped,
+/// interleaved BSS/initialized globals emit one bulk fill before `*_inits` copies run, and
+/// fixed-address or unallocated holes are never touched.
+fn build_zero_spans(mut intervals: Vec<(u32, u32, bool)>) -> Vec<ZeroSpan> {
+    intervals.sort_unstable_by_key(|&(s, e, _)| (s, e));
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < intervals.len() {
+        let mut cluster_end = intervals[i].1;
+        let mut first_z: Option<u32> = intervals[i].2.then_some(intervals[i].0);
+        let mut last_z: Option<u32> = intervals[i].2.then_some(intervals[i].1);
+        i += 1;
+        while i < intervals.len() && intervals[i].0 <= cluster_end {
+            let (s, e, z) = intervals[i];
+            if e > cluster_end {
+                cluster_end = e;
+            }
+            if z {
+                first_z.get_or_insert(s);
+                last_z = Some(last_z.map_or(e, |prev| prev.max(e)));
+            }
+            i += 1;
+        }
+        if let (Some(s), Some(e)) = (first_z, last_z)
+            && e > s
+        {
+            out.push(ZeroSpan {
+                dst_addr: s as u16,
+                len: (e - s) as u16,
+            });
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ReentrantFrame {
     pub data_base: u8,
@@ -86,6 +129,8 @@ pub struct Mcs51Layout {
     pub code_start: u16,
     pub code_end: u16,
     pub globals: Vec<GlobalAlloc>,
+    pub data_zeros: Vec<ZeroSpan>,
+    pub xdata_zeros: Vec<ZeroSpan>,
     pub data_inits: Vec<InitSpan>,
     pub xdata_inits: Vec<InitSpan>,
     /// `(func_id, slot_id) -> SlotRegion`
@@ -1247,6 +1292,8 @@ pub fn compute_layout(
     };
 
     let mut global_allocs: Vec<GlobalAlloc> = Vec::with_capacity(program.globals.len());
+    let mut data_global_intervals: Vec<(u32, u32, bool)> = Vec::new();
+    let mut xdata_global_intervals: Vec<(u32, u32, bool)> = Vec::new();
     let mut data_inits = Vec::new();
     let mut xdata_inits = Vec::new();
     let mut xdata_used_intervals: Vec<(u16, u16)> = Vec::new();
@@ -1293,6 +1340,8 @@ pub fn compute_layout(
             let sp = req_space.map_or(PtrSpace::XData, PtrSpace::from_addr_space);
             global_allocs[gid].space = sp;
             global_allocs[gid].addr = fa;
+            let has_nonzero_init = g.init.iter().any(|&b| b != 0);
+            let needs_zero = !has_nonzero_init || g.init.len() < size as usize;
             match sp {
                 PtrSpace::Data => {
                     for off in 0..size {
@@ -1305,7 +1354,14 @@ pub fn compute_layout(
                         }
                         data_used[a] = true;
                     }
-                    if g.init.iter().any(|&b| b != 0) {
+                    if !g.volatile {
+                        data_global_intervals.push((
+                            u32::from(fa),
+                            u32::from(fa) + u32::from(size),
+                            needs_zero,
+                        ));
+                    }
+                    if has_nonzero_init {
                         data_inits.push(InitSpan {
                             dst_addr: fa,
                             bytes: g.init.clone(),
@@ -1317,7 +1373,14 @@ pub fn compute_layout(
                     if !g.volatile && fa >= xdata_range.0 && fa <= xdata_range.1 {
                         xdata_ram_intervals.push((fa, fa.saturating_add(size)));
                     }
-                    if g.init.iter().any(|&b| b != 0) {
+                    if !g.volatile {
+                        xdata_global_intervals.push((
+                            u32::from(fa),
+                            u32::from(fa) + u32::from(size),
+                            needs_zero,
+                        ));
+                    }
+                    if has_nonzero_init {
                         xdata_inits.push(InitSpan {
                             dst_addr: fa,
                             bytes: g.init.clone(),
@@ -1404,10 +1467,17 @@ pub fn compute_layout(
                     )
             }
         };
+        let has_nonzero_init = g.init.iter().any(|&b| b != 0);
+        let needs_zero = !has_nonzero_init || g.init.len() < size as usize;
         if prefer_data && let Some(addr) = alloc_data(&mut data_used, data_range, size, g.align) {
             global_allocs[gid].space = PtrSpace::Data;
             global_allocs[gid].addr = addr as u16;
-            if g.init.iter().any(|&b| b != 0) {
+            data_global_intervals.push((
+                u32::from(addr),
+                u32::from(addr) + u32::from(size),
+                needs_zero,
+            ));
+            if has_nonzero_init {
                 data_inits.push(InitSpan {
                     dst_addr: addr as u16,
                     bytes: g.init.clone(),
@@ -1431,7 +1501,12 @@ pub fn compute_layout(
             }
             global_allocs[gid].space = PtrSpace::XData;
             global_allocs[gid].addr = addr;
-            if g.init.iter().any(|&b| b != 0) {
+            xdata_global_intervals.push((
+                u32::from(addr),
+                u32::from(addr) + u32::from(size),
+                needs_zero,
+            ));
+            if has_nonzero_init {
                 xdata_inits.push(InitSpan {
                     dst_addr: addr,
                     bytes: g.init.clone(),
@@ -1934,6 +2009,9 @@ pub fn compute_layout(
         ));
     }
 
+    let data_zeros = build_zero_spans(data_global_intervals);
+    let xdata_zeros = build_zero_spans(xdata_global_intervals);
+
     Ok(Mcs51Layout {
         data_start: data_range.0 as u8,
         data_end: highest_iram,
@@ -1944,6 +2022,8 @@ pub fn compute_layout(
         code_start: code_range.0,
         code_end: code_range.1,
         globals: global_allocs,
+        data_zeros,
+        xdata_zeros,
         data_inits,
         xdata_inits,
         slot_locs,
@@ -2160,5 +2240,48 @@ pub(crate) fn analyze_materialization(
         const_mem_needed,
         addr_mem_needed,
         slice_mem_needed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ZeroSpan, build_zero_spans};
+
+    #[test]
+    fn issue965_build_zero_spans_coalesces_trims_and_preserves_gaps() {
+        assert_eq!(build_zero_spans(vec![]), vec![]);
+        // Non-zero-only cluster emits nothing.
+        assert_eq!(
+            build_zero_spans(vec![(0x08, 0x0A, false), (0x0A, 0x0E, false)]),
+            vec![]
+        );
+        // Leading/trailing non-zero globals are trimmed while interleaved BSS collapses to 1 span.
+        assert_eq!(
+            build_zero_spans(vec![
+                (0x0000, 0x0010, false),
+                (0x0010, 0x0014, true),
+                (0x0014, 0x0018, false),
+                (0x0018, 0x0020, true),
+                (0x0020, 0x0040, false),
+            ]),
+            vec![ZeroSpan {
+                dst_addr: 0x0010,
+                len: 0x0010,
+            }]
+        );
+        // Unallocated or fixed-volatile gaps split clusters so excluded regions stay untouched.
+        assert_eq!(
+            build_zero_spans(vec![(0x0210, 0x0220, true), (0x0000, 0x0200, true),]),
+            vec![
+                ZeroSpan {
+                    dst_addr: 0x0000,
+                    len: 0x0200,
+                },
+                ZeroSpan {
+                    dst_addr: 0x0210,
+                    len: 0x0010,
+                },
+            ]
+        );
     }
 }
