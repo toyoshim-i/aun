@@ -2,7 +2,8 @@
 //! help (`textDocument/signatureHelp`) for Aun.
 
 use crate::symbols::{SymbolIndex, format_fn_sig, format_type};
-use aun_front::ast;
+use aun_front::semantic::peel_ref_type_name;
+use aun_front::{MemberKind, SemanticModel, ast};
 use lsp_types::{
     CompletionItem, CompletionItemKind, CompletionResponse, Documentation, MarkupContent,
     MarkupKind, ParameterInformation, ParameterLabel, SignatureHelp, SignatureInformation,
@@ -14,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 pub fn complete(
     files: &[ast::File],
     symbols: &SymbolIndex,
+    semantic: &SemanticModel,
     file_id: u16,
     src: &str,
     byte_offset: usize,
@@ -27,8 +29,16 @@ pub fn complete(
     }
 
     // 2. Member access context: `expr.prefix`
-    if let Some((receiver, member_prefix)) = extract_dot_context(prefix_src) {
-        let items = member_completions(files, file_id, byte_offset, receiver, member_prefix);
+    if let Some((receiver, member_prefix, dot_offset)) = extract_dot_context(prefix_src) {
+        let items = member_completions(
+            files,
+            semantic,
+            file_id,
+            byte_offset,
+            dot_offset,
+            receiver,
+            member_prefix,
+        );
         return CompletionResponse::Array(items);
     }
 
@@ -51,7 +61,19 @@ pub fn complete(
     let mut items = Vec::new();
     let mut seen = HashSet::new();
 
-    // Local variables and parameters in enclosing function.
+    // Compiler-checked locals in scope first (real inferred types + lexical shadowing).
+    for entry in semantic.locals_in_scope(file_id, byte_offset) {
+        if matches_prefix(&entry.name, typed_prefix) && seen.insert(entry.name.clone()) {
+            items.push(CompletionItem {
+                label: entry.name.clone(),
+                kind: Some(CompletionItemKind::VARIABLE),
+                detail: Some(entry.ty.clone()),
+                ..Default::default()
+            });
+        }
+    }
+
+    // Fallback AST locals for unparsed/incomplete regions.
     for (name, ty_str) in collect_enclosing_locals(files, file_id, byte_offset) {
         if matches_prefix(&name, typed_prefix) && seen.insert(name.clone()) {
             items.push(CompletionItem {
@@ -179,7 +201,7 @@ fn extract_attr_prefix(prefix_src: &str) -> Option<&str> {
     Some(after.trim_start())
 }
 
-fn extract_dot_context(prefix_src: &str) -> Option<(&str, &str)> {
+fn extract_dot_context(prefix_src: &str) -> Option<(&str, &str, usize)> {
     let member_prefix = trailing_ident(prefix_src);
     let before_member = &prefix_src[..prefix_src.len() - member_prefix.len()];
     let before_dot = before_member.strip_suffix('.')?;
@@ -187,8 +209,9 @@ fn extract_dot_context(prefix_src: &str) -> Option<(&str, &str)> {
     if before_dot.ends_with('.') {
         return None;
     }
+    let dot_offset = before_dot.trim_end().len();
     let receiver = trailing_ident(before_dot.trim_end());
-    Some((receiver, member_prefix))
+    Some((receiver, member_prefix, dot_offset))
 }
 
 fn extract_colon_context(prefix_src: &str) -> Option<(&str, &str)> {
@@ -228,26 +251,66 @@ fn extract_state_transition_prefix(prefix_src: &str) -> Option<&str> {
 
 fn member_completions(
     files: &[ast::File],
+    semantic: &SemanticModel,
     file_id: u16,
     byte_offset: usize,
+    dot_offset: usize,
     receiver: &str,
     member_prefix: &str,
 ) -> Vec<CompletionItem> {
     let mut items = Vec::new();
     let mut seen = HashSet::new();
 
-    // Resolve receiver type name if possible.
-    let resolved_ty = if receiver == "self" {
-        enclosing_self_type(files, file_id, byte_offset)
-    } else if !receiver.is_empty() {
-        resolve_var_type_name(files, file_id, byte_offset, receiver)
-    } else {
-        None
-    };
+    // Resolve receiver type via compiler-checked `SemanticModel` first (works on arbitrary
+    // expressions and unannotated `let` bindings), falling back to AST heuristics.
+    let resolved_ty = semantic
+        .expr_type_ending_at(file_id, dot_offset)
+        .map(str::to_string)
+        .or_else(|| {
+            (!receiver.is_empty())
+                .then(|| {
+                    semantic
+                        .local_type_in_scope(file_id, byte_offset, receiver)
+                        .map(str::to_string)
+                })
+                .flatten()
+        })
+        .or_else(|| {
+            if receiver == "self" {
+                enclosing_self_type(files, file_id, byte_offset)
+            } else if !receiver.is_empty() {
+                resolve_var_type_name(files, file_id, byte_offset, receiver)
+            } else {
+                None
+            }
+        });
 
-    if let Some(ty_name) = resolved_ty.as_deref() {
-        collect_members_for_type(files, ty_name, member_prefix, &mut seen, &mut items);
-        collect_builtin_type_methods(ty_name, member_prefix, &mut seen, &mut items);
+    if let Some(raw_ty) = resolved_ty.as_deref() {
+        let base_ty = peel_ref_type_name(raw_ty);
+        for m in semantic.members_of(base_ty) {
+            if matches_prefix(&m.name, member_prefix) && seen.insert(m.name.clone()) {
+                let kind = match m.kind {
+                    MemberKind::Field => CompletionItemKind::FIELD,
+                    MemberKind::Method => CompletionItemKind::METHOD,
+                    MemberKind::Variant => CompletionItemKind::ENUM_MEMBER,
+                };
+                items.push(CompletionItem {
+                    label: m.name.clone(),
+                    kind: Some(kind),
+                    detail: Some(m.detail.clone()),
+                    documentation: m.doc.as_ref().map(|d| {
+                        Documentation::MarkupContent(MarkupContent {
+                            kind: MarkupKind::Markdown,
+                            value: d.clone(),
+                        })
+                    }),
+                    ..Default::default()
+                });
+            }
+        }
+        let head_ty = base_ty.split('<').next().unwrap_or(base_ty).trim();
+        collect_members_for_type(files, head_ty, member_prefix, &mut seen, &mut items);
+        collect_builtin_type_methods(head_ty, member_prefix, &mut seen, &mut items);
         if !items.is_empty() {
             return items;
         }

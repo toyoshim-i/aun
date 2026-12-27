@@ -4,7 +4,7 @@
 use crate::position::{byte_offset_to_position, path_to_uri, span_to_range};
 use crate::symbols::{find_local_binding, format_type};
 use aun_front::{
-    SourceMap, ast,
+    DefKind, SemanticModel, SourceMap, ast,
     lexer::{Lexer, TokenKind},
 };
 use aun_ir::Span;
@@ -19,15 +19,45 @@ use std::path::Path;
 /// If `ident` resolves to a local binding (parameter, `let`, or `for` variable),
 /// results are scoped strictly to the enclosing function body. Otherwise, all
 /// files in `source_map` are searched via `aun-front`'s lexer.
+#[allow(clippy::too_many_arguments)]
 pub fn find_references(
     files: &[ast::File],
     source_map: &SourceMap,
+    semantic: &SemanticModel,
     uri: &Uri,
     file_id: u16,
     byte_offset: usize,
     ident: &str,
     include_declaration: bool,
 ) -> Vec<Location> {
+    // 1. Prefer compiler-checked `SemanticModel` reference resolution whenever available
+    //    for value/field/member/function symbols (exact scope + shadowing + field separation).
+    if let Some(def) = semantic.def_at(file_id, byte_offset)
+        && !def.is_monomorphized
+        && matches!(
+            def.kind,
+            DefKind::Local { .. }
+                | DefKind::Param
+                | DefKind::Field
+                | DefKind::Method
+                | DefKind::Function
+                | DefKind::ExternFn
+                | DefKind::Static
+                | DefKind::Const
+                | DefKind::EnumVariant
+        )
+    {
+        let spans = semantic.references_of(def.id, include_declaration);
+        let mut locs = Vec::with_capacity(spans.len());
+        for sp in spans {
+            if let Some(sf) = source_map.get(sp.file_id) {
+                let file_uri = path_to_uri(Path::new(&sf.path)).unwrap_or_else(|| uri.clone());
+                locs.push(Location::new(file_uri, span_to_range(&sf.src, sp)));
+            }
+        }
+        return locs;
+    }
+
     if let Some(local) = find_local_binding(files, file_id, byte_offset, ident) {
         let fn_span = enclosing_fn_span(files, file_id, byte_offset);
         let Some(sf) = source_map.get(file_id) else {
@@ -87,9 +117,11 @@ pub fn find_references(
 }
 
 /// Rename all references of the symbol at `(file_id, byte_offset)` to `new_name`.
+#[allow(clippy::too_many_arguments)]
 pub fn rename_symbol(
     files: &[ast::File],
     source_map: &SourceMap,
+    semantic: &SemanticModel,
     uri: &Uri,
     file_id: u16,
     byte_offset: usize,
@@ -99,7 +131,16 @@ pub fn rename_symbol(
     if !is_valid_identifier(new_name) {
         return None;
     }
-    let locs = find_references(files, source_map, uri, file_id, byte_offset, ident, true);
+    let locs = find_references(
+        files,
+        source_map,
+        semantic,
+        uri,
+        file_id,
+        byte_offset,
+        ident,
+        true,
+    );
     if locs.is_empty() {
         return None;
     }
@@ -120,7 +161,13 @@ pub fn rename_symbol(
 /// Compute Inlay Hints in `range` for `file_id`:
 /// - Inferred types on `let` bindings without explicit `: Type`
 /// - Parameter + register ABI labels on `extern "asm"` function calls
-pub fn inlay_hints(files: &[ast::File], file_id: u16, src: &str, range: Range) -> Vec<InlayHint> {
+pub fn inlay_hints(
+    files: &[ast::File],
+    semantic: &SemanticModel,
+    file_id: u16,
+    src: &str,
+    range: Range,
+) -> Vec<InlayHint> {
     // Collect `extern "asm"` parameter + register signatures and normal fn return types.
     let mut extern_params: HashMap<String, Vec<(String, String)>> = HashMap::new();
     let mut fn_returns: HashMap<String, String> = HashMap::new();
@@ -132,6 +179,7 @@ pub fn inlay_hints(files: &[ast::File], file_id: u16, src: &str, range: Range) -
     for file in files {
         collect_hints_in_items(
             &file.items,
+            semantic,
             file_id,
             src,
             range,
@@ -176,8 +224,10 @@ fn collect_sig_tables(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_hints_in_items(
     items: &[ast::Item],
+    semantic: &SemanticModel,
     file_id: u16,
     src: &str,
     range: Range,
@@ -190,6 +240,7 @@ fn collect_hints_in_items(
             ast::Item::Fn(f) if f.span.file_id == file_id => {
                 collect_hints_in_block(
                     &f.body,
+                    semantic,
                     file_id,
                     src,
                     range,
@@ -202,6 +253,7 @@ fn collect_hints_in_items(
                 for m in &im.methods {
                     collect_hints_in_block(
                         &m.body,
+                        semantic,
                         file_id,
                         src,
                         range,
@@ -215,6 +267,7 @@ fn collect_hints_in_items(
                 for meth in &m.methods {
                     collect_hints_in_block(
                         &meth.body,
+                        semantic,
                         file_id,
                         src,
                         range,
@@ -227,6 +280,7 @@ fn collect_hints_in_items(
                     for meth in &on_blk.methods {
                         collect_hints_in_block(
                             &meth.body,
+                            semantic,
                             file_id,
                             src,
                             range,
@@ -239,14 +293,25 @@ fn collect_hints_in_items(
             }
             ast::Item::Mod {
                 items: Some(inner), ..
-            } => collect_hints_in_items(inner, file_id, src, range, extern_params, fn_returns, out),
+            } => collect_hints_in_items(
+                inner,
+                semantic,
+                file_id,
+                src,
+                range,
+                extern_params,
+                fn_returns,
+                out,
+            ),
             _ => {}
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_hints_in_block(
     block: &ast::Block,
+    semantic: &SemanticModel,
     file_id: u16,
     src: &str,
     range: Range,
@@ -263,7 +328,11 @@ fn collect_hints_in_block(
                 span,
                 ..
             } if span.file_id == file_id => {
-                if let Some(inferred) = infer_expr_type(init, fn_returns) {
+                let inferred = semantic
+                    .let_inferred_type(*span)
+                    .map(str::to_string)
+                    .or_else(|| infer_expr_type(init, fn_returns));
+                if let Some(inferred) = inferred {
                     // Place hint right after the binding name inside the `let` span.
                     let start = (span.start as usize).min(src.len());
                     let end = (span.end as usize).min(src.len());
@@ -283,38 +352,57 @@ fn collect_hints_in_block(
                         }
                     }
                 }
-                collect_hints_in_expr(init, file_id, src, range, extern_params, out);
+                collect_hints_in_expr(init, semantic, file_id, src, range, extern_params, out);
             }
             ast::Stmt::Let { init, .. } => {
-                collect_hints_in_expr(init, file_id, src, range, extern_params, out);
+                collect_hints_in_expr(init, semantic, file_id, src, range, extern_params, out);
             }
             ast::Stmt::Assign { target, value, .. } => {
-                collect_hints_in_expr(target, file_id, src, range, extern_params, out);
-                collect_hints_in_expr(value, file_id, src, range, extern_params, out);
+                collect_hints_in_expr(target, semantic, file_id, src, range, extern_params, out);
+                collect_hints_in_expr(value, semantic, file_id, src, range, extern_params, out);
             }
             ast::Stmt::Expr(e) => {
-                collect_hints_in_expr(e, file_id, src, range, extern_params, out);
+                collect_hints_in_expr(e, semantic, file_id, src, range, extern_params, out);
             }
             ast::Stmt::Return(Some(e), _) => {
-                collect_hints_in_expr(e, file_id, src, range, extern_params, out);
+                collect_hints_in_expr(e, semantic, file_id, src, range, extern_params, out);
             }
             ast::Stmt::While { cond, body, .. } => {
-                collect_hints_in_expr(cond, file_id, src, range, extern_params, out);
-                collect_hints_in_block(body, file_id, src, range, extern_params, fn_returns, out);
+                collect_hints_in_expr(cond, semantic, file_id, src, range, extern_params, out);
+                collect_hints_in_block(
+                    body,
+                    semantic,
+                    file_id,
+                    src,
+                    range,
+                    extern_params,
+                    fn_returns,
+                    out,
+                );
             }
             ast::Stmt::Loop { body, .. } | ast::Stmt::For { body, .. } => {
-                collect_hints_in_block(body, file_id, src, range, extern_params, fn_returns, out);
+                collect_hints_in_block(
+                    body,
+                    semantic,
+                    file_id,
+                    src,
+                    range,
+                    extern_params,
+                    fn_returns,
+                    out,
+                );
             }
             _ => {}
         }
     }
     if let Some(tail) = &block.tail {
-        collect_hints_in_expr(tail, file_id, src, range, extern_params, out);
+        collect_hints_in_expr(tail, semantic, file_id, src, range, extern_params, out);
     }
 }
 
 fn collect_hints_in_expr(
     expr: &ast::Expr,
+    semantic: &SemanticModel,
     file_id: u16,
     src: &str,
     range: Range,
@@ -345,25 +433,26 @@ fn collect_hints_in_expr(
                 }
             }
             for a in args {
-                collect_hints_in_expr(a, file_id, src, range, extern_params, out);
+                collect_hints_in_expr(a, semantic, file_id, src, range, extern_params, out);
             }
         }
         ast::ExprKind::Binary { lhs, rhs, .. } => {
-            collect_hints_in_expr(lhs, file_id, src, range, extern_params, out);
-            collect_hints_in_expr(rhs, file_id, src, range, extern_params, out);
+            collect_hints_in_expr(lhs, semantic, file_id, src, range, extern_params, out);
+            collect_hints_in_expr(rhs, semantic, file_id, src, range, extern_params, out);
         }
         ast::ExprKind::Unary { expr: inner, .. } | ast::ExprKind::Cast { expr: inner, .. } => {
-            collect_hints_in_expr(inner, file_id, src, range, extern_params, out);
+            collect_hints_in_expr(inner, semantic, file_id, src, range, extern_params, out);
         }
         ast::ExprKind::If {
             cond,
             then_block,
             else_branch,
         } => {
-            collect_hints_in_expr(cond, file_id, src, range, extern_params, out);
+            collect_hints_in_expr(cond, semantic, file_id, src, range, extern_params, out);
             let empty_ret = HashMap::new();
             collect_hints_in_block(
                 then_block,
+                semantic,
                 file_id,
                 src,
                 range,
@@ -372,7 +461,7 @@ fn collect_hints_in_expr(
                 out,
             );
             if let Some(eb) = else_branch {
-                collect_hints_in_expr(eb, file_id, src, range, extern_params, out);
+                collect_hints_in_expr(eb, semantic, file_id, src, range, extern_params, out);
             }
         }
         ast::ExprKind::Block(b)
@@ -380,7 +469,16 @@ fn collect_hints_in_expr(
         | ast::ExprKind::WithBank { body: b, .. }
         | ast::ExprKind::Critical { body: b } => {
             let empty_ret = HashMap::new();
-            collect_hints_in_block(b, file_id, src, range, extern_params, &empty_ret, out);
+            collect_hints_in_block(
+                b,
+                semantic,
+                file_id,
+                src,
+                range,
+                extern_params,
+                &empty_ret,
+                out,
+            );
         }
         _ => {}
     }

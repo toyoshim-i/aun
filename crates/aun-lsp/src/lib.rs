@@ -47,6 +47,14 @@ use lsp_types::{
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+/// Cached `aun.toml` resolution keyed by directory path + manifest mtime.
+struct CachedManifest {
+    manifest_path: Option<PathBuf>,
+    mtime: Option<SystemTime>,
+    sources: Vec<PathBuf>,
+}
 
 /// In-memory server state for open documents and cached analysis.
 pub struct ServerState {
@@ -59,6 +67,10 @@ pub struct ServerState {
     snapshots: HashMap<PathBuf, ProjectSnapshot>,
     /// URIs that currently have non-empty diagnostics published on the client.
     published_uris: HashSet<Uri>,
+    /// Cached `aun.toml` source lists keyed by document parent directory.
+    manifest_cache: HashMap<PathBuf, CachedManifest>,
+    /// Cached on-disk contents for non-open project files keyed by canonical path + mtime.
+    disk_file_cache: HashMap<PathBuf, (SystemTime, String)>,
 }
 
 struct ProjectSnapshot {
@@ -74,11 +86,79 @@ impl ServerState {
             uri_paths: HashMap::new(),
             snapshots: HashMap::new(),
             published_uris: HashSet::new(),
+            manifest_cache: HashMap::new(),
+            disk_file_cache: HashMap::new(),
         }
     }
 
     fn canonical_or_raw(path: &Path) -> PathBuf {
         std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    }
+
+    fn file_mtime(path: &Path) -> Option<SystemTime> {
+        std::fs::metadata(path).ok()?.modified().ok()
+    }
+
+    fn resolve_project_sources_cached(&mut self, path: &Path) -> Vec<PathBuf> {
+        let dir_key = path
+            .parent()
+            .map(Self::canonical_or_raw)
+            .unwrap_or_else(|| PathBuf::from("."));
+        if let Some(entry) = self.manifest_cache.get(&dir_key) {
+            let valid = match &entry.manifest_path {
+                Some(mp) => Self::file_mtime(mp) == entry.mtime && entry.mtime.is_some(),
+                None => !dir_key.join("aun.toml").is_file(),
+            };
+            if valid {
+                if entry.manifest_path.is_some() {
+                    return entry.sources.clone();
+                }
+                return vec![path.to_path_buf()];
+            }
+        }
+        let (sources, manifest_path) = project::resolve_project_sources_with_manifest(path);
+        let mtime = manifest_path.as_deref().and_then(Self::file_mtime);
+        let cached_sources = if manifest_path.is_some() {
+            sources.clone()
+        } else {
+            Vec::new()
+        };
+        self.manifest_cache.insert(
+            dir_key,
+            CachedManifest {
+                manifest_path,
+                mtime,
+                sources: cached_sources,
+            },
+        );
+        sources
+    }
+
+    fn build_analysis_overrides(&mut self, sources: &[PathBuf]) -> HashMap<PathBuf, String> {
+        let mut overrides = self.open_docs.clone();
+        for src_path in sources {
+            let canon = Self::canonical_or_raw(src_path);
+            if overrides.contains_key(&canon) || overrides.contains_key(src_path) {
+                continue;
+            }
+            let Some(mtime) = Self::file_mtime(&canon) else {
+                continue;
+            };
+            let content = match self.disk_file_cache.get(&canon) {
+                Some((cached_mtime, text)) if *cached_mtime == mtime => text.clone(),
+                _ => {
+                    let Ok(text) = std::fs::read_to_string(&canon) else {
+                        continue;
+                    };
+                    self.disk_file_cache
+                        .insert(canon.clone(), (mtime, text.clone()));
+                    text
+                }
+            };
+            overrides.insert(canon, content.clone());
+            overrides.insert(src_path.clone(), content);
+        }
+        overrides
     }
 
     pub fn open_document(&mut self, uri: Uri, text: String) -> Vec<PublishDiagnosticsParams> {
@@ -107,6 +187,8 @@ impl ServerState {
         let Some(path) = position::uri_to_path(&uri) else {
             return Vec::new();
         };
+        let canon = Self::canonical_or_raw(&path);
+        self.disk_file_cache.remove(&canon);
         self.analyze_for_uri(&uri, &path)
     }
 
@@ -119,16 +201,17 @@ impl ServerState {
     }
 
     fn analyze_for_uri(&mut self, uri: &Uri, path: &Path) -> Vec<PublishDiagnosticsParams> {
-        let sources = project::resolve_project_sources(path);
+        let sources = self.resolve_project_sources_cached(path);
         let root_key = sources
             .first()
             .map(|p| Self::canonical_or_raw(p))
             .unwrap_or_else(|| Self::canonical_or_raw(path));
         let path_refs: Vec<&Path> = sources.iter().map(PathBuf::as_path).collect();
+        let overrides = self.build_analysis_overrides(&sources);
 
         // Analyze with `include_cfg_test = true` so `#[test]` and `#[cfg(test)]`
         // blocks also receive full diagnostics and navigation in the editor.
-        let analyzed = analyze_files_with_overrides(&path_refs, &self.open_docs, true);
+        let mut analyzed = analyze_files_with_overrides(&path_refs, &overrides, true);
         let mut grouped = diagnostics::to_lsp_diagnostics(
             &analyzed.diagnostics,
             &analyzed.source_map,
@@ -141,15 +224,22 @@ impl ServerState {
             grouped.entry(hint_uri).or_default().extend(hint_diags);
         }
 
-        let parse_incomplete = analyzed.parsed_files.len() < path_refs.len();
+        let parse_incomplete = analyzed.parsed_files.len() < path_refs.len()
+            || analyzed.parsed_files.iter().all(|f| f.items.is_empty());
         if parse_incomplete
             && let Some(prev) = self.snapshots.get_mut(&root_key)
             && !prev.analyzed.parsed_files.is_empty()
         {
-            // Keep the last valid AST and SymbolIndex so outline, hover, goto-definition,
-            // and dot-completion stay functional while the user is mid-edit.
+            // Keep the last valid AST, SymbolIndex, and SemanticModel so outline, hover,
+            // goto-definition, and dot-completion stay functional while the user is mid-edit.
             prev.analyzed.diagnostics = analyzed.diagnostics;
         } else {
+            if analyzed.semantic.is_empty()
+                && let Some(prev) = self.snapshots.get(&root_key)
+                && !prev.analyzed.semantic.is_empty()
+            {
+                analyzed.semantic = prev.analyzed.semantic.clone();
+            }
             let symbols = symbols::SymbolIndex::build(&analyzed.parsed_files);
             self.snapshots
                 .insert(root_key, ProjectSnapshot { analyzed, symbols });
@@ -194,11 +284,23 @@ impl ServerState {
 
     fn snapshot_for_uri(&self, uri: &Uri) -> Option<(&ProjectSnapshot, PathBuf)> {
         let path = position::uri_to_path(uri)?;
-        let sources = project::resolve_project_sources(&path);
-        let root_key = sources
-            .first()
-            .map(|p| Self::canonical_or_raw(p))
-            .unwrap_or_else(|| Self::canonical_or_raw(&path));
+        let dir_key = path
+            .parent()
+            .map(Self::canonical_or_raw)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let root_key = if let Some(entry) = self.manifest_cache.get(&dir_key) {
+            entry
+                .sources
+                .first()
+                .map(|p| Self::canonical_or_raw(p))
+                .unwrap_or_else(|| Self::canonical_or_raw(&path))
+        } else {
+            let sources = project::resolve_project_sources(&path);
+            sources
+                .first()
+                .map(|p| Self::canonical_or_raw(p))
+                .unwrap_or_else(|| Self::canonical_or_raw(&path))
+        };
         self.snapshots.get(&root_key).map(|s| (s, path))
     }
 
@@ -235,9 +337,22 @@ impl ServerState {
         let (snap, path) = self.snapshot_for_uri(uri)?;
         let (file_id, src) = self.find_file_id_and_src(snap, &path)?;
         let offset = position::position_to_byte_offset(src, pos);
+
+        // Prefer compiler-checked `SemanticModel` resolution (exact scopes, fields, methods, calls).
+        if let Some(def) = snap.analyzed.semantic.def_at(file_id, offset)
+            && let Some(sf) = snap.analyzed.source_map.get(def.name_span.file_id)
+        {
+            let target_uri =
+                position::path_to_uri(Path::new(&sf.path)).unwrap_or_else(|| uri.clone());
+            let range = position::span_to_range(&sf.src, def.name_span);
+            return Some(GotoDefinitionResponse::Scalar(Location::new(
+                target_uri, range,
+            )));
+        }
+
         let (ident, _, _) = position::ident_at_offset(src, offset)?;
 
-        // Prefer enclosing local variable / parameter binding when present.
+        // Fallback for unparsed/type-annotation positions.
         if let Some(local) =
             symbols::find_local_binding(&snap.analyzed.parsed_files, file_id, offset, ident)
         {
@@ -262,6 +377,30 @@ impl ServerState {
         let (snap, path) = self.snapshot_for_uri(uri)?;
         let (file_id, src) = self.find_file_id_and_src(snap, &path)?;
         let offset = position::position_to_byte_offset(src, pos);
+
+        // Prefer compiler-checked `SemanticModel` hover (real inferred types & resolved fields),
+        // deferring monomorphized generic items to `SymbolIndex` so `<T>` signatures stay intact.
+        if let Some(def) = snap.analyzed.semantic.def_at(file_id, offset)
+            && !def.is_monomorphized
+        {
+            let mut md = format!("```aun\n{}\n```", def.signature);
+            if let Some(detail) = &def.detail
+                && !detail.is_empty()
+            {
+                md.push_str("\n\n");
+                md.push_str(detail);
+            } else if def.kind.is_local() {
+                md.push_str(&format!("\n\n({})", def.kind.label()));
+            }
+            return Some(Hover {
+                contents: HoverContents::Markup(MarkupContent {
+                    kind: MarkupKind::Markdown,
+                    value: md,
+                }),
+                range: None,
+            });
+        }
+
         let (ident, _, _) = position::ident_at_offset(src, offset)?;
 
         if let Some(local) =
@@ -325,6 +464,7 @@ impl ServerState {
         Some(completion::complete(
             &snap.analyzed.parsed_files,
             &snap.symbols,
+            &snap.analyzed.semantic,
             file_id,
             src,
             offset,
@@ -358,6 +498,7 @@ impl ServerState {
         let locs = refactor::find_references(
             &snap.analyzed.parsed_files,
             &snap.analyzed.source_map,
+            &snap.analyzed.semantic,
             uri,
             file_id,
             offset,
@@ -380,6 +521,7 @@ impl ServerState {
         refactor::rename_symbol(
             &snap.analyzed.parsed_files,
             &snap.analyzed.source_map,
+            &snap.analyzed.semantic,
             uri,
             file_id,
             offset,
@@ -393,6 +535,7 @@ impl ServerState {
         let (file_id, src) = self.find_file_id_and_src(snap, &path)?;
         Some(refactor::inlay_hints(
             &snap.analyzed.parsed_files,
+            &snap.analyzed.semantic,
             file_id,
             src,
             range,
@@ -1111,5 +1254,204 @@ pub fn main() -> u8 {
             labels.iter().any(|l| l == "x") && labels.iter().any(|l| l == "y"),
             "dot completion should offer Point fields across syntax error, got: {labels:?}"
         );
+    }
+
+    #[test]
+    fn rename_and_references_use_semantic_scopes_and_ignore_struct_fields_and_shadowing() {
+        let uri = Uri::from_str("file:///tmp/aun_lsp_semantic_rename.aun").unwrap();
+        let src = "\
+struct Point {
+    x: u8,
+    y: u8,
+}
+
+fn demo(x: u8) -> u8 {
+    let mut s = Point { x: x, y: 2u8 };
+    let a = s.x +% x;
+    let x = a +% 1u8;
+    s.x = x;
+    x
+}
+";
+        let mut state = ServerState::new(Box::new(MockDocs));
+        let updates = state.open_document(uri.clone(), src.to_string());
+        assert!(
+            updates.iter().all(|u| u.diagnostics.is_empty()),
+            "unexpected diagnostics: {updates:?}"
+        );
+
+        // 1. Renaming param `x` (line 5 col 8) must ONLY touch param `x` (3 occurrences:
+        //    decl `x: u8`, value `x` in `Point { x: x }`, and `+% x`).
+        //    It must NOT touch `struct Point { x: u8 }`, field label `x:`, `s.x`, or shadowed `let x`.
+        let param_edit = state
+            .rename(&uri, Position::new(5, 8), "px")
+            .expect("rename edit for param x");
+        let param_edits = param_edit.changes.unwrap().remove(&uri).unwrap();
+        assert_eq!(param_edits.len(), 3, "param_edits: {param_edits:?}");
+        assert!(
+            param_edits
+                .iter()
+                .all(|e| e.range.start.line >= 5 && e.range.start.line <= 7),
+            "param rename leaked outside param scope: {param_edits:?}"
+        );
+
+        // 2. Renaming field `s.x` (line 7 col 14) must ONLY touch `Point.x` (4 occurrences:
+        //    decl `x: u8`, struct lit `x: x`, read `s.x`, write `s.x = x`) and NOT local/param `x`.
+        let field_edit = state
+            .rename(&uri, Position::new(7, 14), "coord_x")
+            .expect("rename edit for field x");
+        let field_edits = field_edit.changes.unwrap().remove(&uri).unwrap();
+        assert_eq!(field_edits.len(), 4, "field_edits: {field_edits:?}");
+        let field_lines: Vec<u32> = field_edits.iter().map(|e| e.range.start.line).collect();
+        assert_eq!(field_lines, vec![1, 6, 7, 9]);
+
+        // 3. Renaming shadowed local `let x` (line 8 col 8) touches ONLY lines 8, 9 (RHS), 10.
+        let shadow_edit = state
+            .rename(&uri, Position::new(8, 8), "final_x")
+            .expect("rename edit for shadowed x");
+        let shadow_edits = shadow_edit.changes.unwrap().remove(&uri).unwrap();
+        assert_eq!(shadow_edits.len(), 3, "shadow_edits: {shadow_edits:?}");
+        let shadow_lines: Vec<u32> = shadow_edits.iter().map(|e| e.range.start.line).collect();
+        assert_eq!(shadow_lines, vec![8, 9, 10]);
+    }
+
+    #[test]
+    fn inlay_hints_hover_and_dot_completion_use_compiler_inferred_types() {
+        let uri = Uri::from_str("file:///tmp/aun_lsp_semantic_types.aun").unwrap();
+        let src = "\
+struct Vec2 {
+    dx: u8,
+    dy: u8,
+}
+
+fn make_vec(v: u8) -> Vec2 {
+    Vec2 { dx: v, dy: v +% 1u8 }
+}
+
+pub fn main() -> u8 {
+    let v = make_vec(3u8);
+    let sum = v.dx +% v.dy;
+    sum
+}
+";
+        let mut state = ServerState::new(Box::new(MockDocs));
+        let updates = state.open_document(uri.clone(), src.to_string());
+        assert!(
+            updates.iter().all(|u| u.diagnostics.is_empty()),
+            "unexpected diagnostics: {updates:?}"
+        );
+
+        // Inlay hints must show compiler-inferred `: Vec2` on `let v` and `: u8` on `let sum`.
+        let hints = state
+            .inlay_hints(
+                &uri,
+                lsp_types::Range::new(Position::new(0, 0), Position::new(20, 0)),
+            )
+            .expect("inlay hints");
+        let hint_labels: Vec<String> = hints
+            .iter()
+            .filter_map(|h| match &h.label {
+                lsp_types::InlayHintLabel::String(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            hint_labels.contains(&": Vec2".to_string()),
+            "expected `: Vec2` inlay hint, got: {hint_labels:?}"
+        );
+        assert!(
+            hint_labels.contains(&": u8".to_string()),
+            "expected `: u8` inlay hint on binary expression, got: {hint_labels:?}"
+        );
+
+        // Hover on `sum` (line 12 col 5) must show real compiler-inferred `let sum: u8`.
+        let hover = state.hover(&uri, Position::new(12, 5)).expect("hover sum");
+        let HoverContents::Markup(m) = hover.contents else {
+            panic!("expected markdown hover");
+        };
+        assert!(
+            m.value.contains("let sum: u8"),
+            "expected inferred type on hover, got: {}",
+            m.value
+        );
+
+        // Mid-edit `v.` on unannotated `let v = make_vec(3u8);` must still complete `dx`/`dy`
+        // using the recovered `SemanticModel`.
+        let edited = "\
+struct Vec2 {
+    dx: u8,
+    dy: u8,
+}
+
+fn make_vec(v: u8) -> Vec2 {
+    Vec2 { dx: v, dy: v +% 1u8 }
+}
+
+pub fn main() -> u8 {
+    let v = make_vec(3u8);
+    v.
+}
+";
+        let _ = state.change_document(uri.clone(), edited.to_string());
+        let comp = state
+            .completion(&uri, Position::new(11, 6))
+            .expect("completion on v.");
+        let labels: Vec<String> = match comp {
+            CompletionResponse::Array(items) => items.into_iter().map(|i| i.label).collect(),
+            CompletionResponse::List(list) => list.items.into_iter().map(|i| i.label).collect(),
+        };
+        assert!(
+            labels.contains(&"dx".to_string()) && labels.contains(&"dy".to_string()),
+            "expected Vec2 fields for unannotated `v.`, got: {labels:?}"
+        );
+    }
+
+    #[test]
+    fn workspace_disk_and_manifest_cache_reuses_unchanged_sibling_files() {
+        let dir = std::env::temp_dir().join(format!("aun_lsp_cache_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("aun.toml"),
+            "sources = [\"src/main.aun\", \"src/helper.aun\"]\n",
+        )
+        .unwrap();
+        let main_path = dir.join("src/main.aun");
+        let helper_path = dir.join("src/helper.aun");
+        let main_src = "pub fn main() -> u8 { helper::add_one(4u8) }\n";
+        let helper_src = "pub fn add_one(x: u8) -> u8 { x +% 1u8 }\n";
+        std::fs::write(&main_path, main_src).unwrap();
+        std::fs::write(&helper_path, helper_src).unwrap();
+
+        let main_uri = position::path_to_uri(&main_path).unwrap();
+        let mut state = ServerState::new(Box::new(MockDocs));
+        let updates = state.open_document(main_uri.clone(), main_src.to_string());
+        assert!(
+            updates.iter().all(|u| u.diagnostics.is_empty()),
+            "unexpected diagnostics: {updates:?}"
+        );
+        assert!(
+            !state.manifest_cache.is_empty(),
+            "expected manifest_cache to be populated"
+        );
+        assert!(
+            !state.disk_file_cache.is_empty(),
+            "expected sibling file to be cached in disk_file_cache"
+        );
+
+        // Goto-definition on `add_one` inside `main.aun` should jump to `helper.aun`.
+        let def = state
+            .goto_definition(&main_uri, Position::new(0, 32))
+            .expect("cross-file goto definition");
+        let GotoDefinitionResponse::Scalar(loc) = def else {
+            panic!("expected scalar location");
+        };
+        assert!(
+            loc.uri.as_str().ends_with("helper.aun"),
+            "expected helper.aun URI, got: {}",
+            loc.uri.as_str()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
