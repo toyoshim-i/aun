@@ -67,6 +67,7 @@ dependencies = [
 name = "aun-6502"
 version = "0.9.9"
 dependencies = [
+ "aun-asm-core",
  "aun-front",
  "aun-ir",
  "aun-link",
@@ -76,6 +77,7 @@ dependencies = [
 name = "aun-65816"
 version = "0.9.9"
 dependencies = [
+ "aun-asm-core",
  "aun-front",
  "aun-ir",
  "aun-link",
@@ -138,6 +140,7 @@ dependencies = [
 name = "aun-i8086"
 version = "0.9.9"
 dependencies = [
+ "aun-asm-core",
  "aun-front",
  "aun-ir",
  "aun-link",
@@ -175,6 +178,7 @@ dependencies = [
 name = "aun-m68k"
 version = "0.9.9"
 dependencies = [
+ "aun-asm-core",
  "aun-front",
  "aun-ir",
  "aun-link",
@@ -184,6 +188,7 @@ dependencies = [
 name = "aun-mcs51"
 version = "0.9.9"
 dependencies = [
+ "aun-asm-core",
  "aun-front",
  "aun-ir",
  "aun-link",
@@ -202,6 +207,7 @@ dependencies = [
 name = "aun-spc700"
 version = "0.9.9"
 dependencies = [
+ "aun-asm-core",
  "aun-front",
  "aun-ir",
  "aun-link",

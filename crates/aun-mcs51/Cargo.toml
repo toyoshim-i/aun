@@ -6,6 +6,7 @@ license.workspace = true
 description = "MCS-51 / WCH CH559 (E8051) backend and built-in assembler/linker for Aun"
 
 [dependencies]
+aun-asm-core = { workspace = true }
 aun-ir = { workspace = true }
 aun-link = { workspace = true }
 

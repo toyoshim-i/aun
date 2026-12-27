@@ -6,6 +6,7 @@ license.workspace = true
 description = "Sony SPC700 (SNES S-SMP audio CPU) backend and built-in assembler for Aun"
 
 [dependencies]
+aun-asm-core = { workspace = true }
 aun-ir = { workspace = true }
 aun-link = { workspace = true }
 

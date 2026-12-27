@@ -1,6 +1,11 @@
 //! Built-in two-pass Motorola 68000 big-endian assembler emitting `aun_link::RelocObject`
 //! and linking via `aun-link`.
 
+use aun_asm_core::{
+    CommentStyle, CsvStyle, ExprConfig, FixedLinkSpec, SegmentEmitter, align_pad,
+    eval_expr_u32_opt, link_fixed_segments, split_csv as core_split_csv,
+    strip_comment as core_strip_comment, strip_labels,
+};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
@@ -97,106 +102,15 @@ impl Ea {
 }
 
 fn strip_comment(line: &str) -> &str {
-    let mut in_str = false;
-    for (i, b) in line.bytes().enumerate() {
-        if b == b'"' {
-            in_str = !in_str;
-        } else if !in_str && b == b';' {
-            return &line[..i];
-        }
-    }
-    line
+    core_strip_comment(line, CommentStyle::Semicolon)
 }
 
 fn split_csv(s: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut in_str = false;
-    let mut paren = 0i32;
-    for ch in s.chars() {
-        match ch {
-            '"' => {
-                in_str = !in_str;
-                cur.push(ch);
-            }
-            '(' if !in_str => {
-                paren += 1;
-                cur.push(ch);
-            }
-            ')' if !in_str => {
-                paren -= 1;
-                cur.push(ch);
-            }
-            ',' if !in_str && paren == 0 => {
-                let t = cur.trim();
-                if !t.is_empty() {
-                    out.push(t.to_string());
-                }
-                cur.clear();
-            }
-            _ => cur.push(ch),
-        }
-    }
-    let t = cur.trim();
-    if !t.is_empty() {
-        out.push(t.to_string());
-    }
-    out
-}
-
-fn eval_atom(tok: &str, pc: u32, syms: &HashMap<String, u32>) -> Option<i64> {
-    let t = tok.trim();
-    if t.is_empty() {
-        return None;
-    }
-    if t == "*" || t == "." {
-        return Some(pc as i64);
-    }
-    if let Some(hex) = t.strip_prefix('$') {
-        return u64::from_str_radix(hex, 16).ok().map(|v| v as i64);
-    }
-    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        return u64::from_str_radix(hex, 16).ok().map(|v| v as i64);
-    }
-    if let Some(bin) = t.strip_prefix('%') {
-        return u64::from_str_radix(bin, 2).ok().map(|v| v as i64);
-    }
-    if let Ok(n) = t.parse::<i64>() {
-        return Some(n);
-    }
-    syms.get(t).map(|&v| v as i64)
+    core_split_csv(s, CsvStyle::PARENS)
 }
 
 fn eval_expr_opt(expr: &str, pc: u32, syms: &HashMap<String, u32>) -> Option<i64> {
-    let e = expr.trim();
-    if e.is_empty() {
-        return None;
-    }
-    if let Some(rest) = e.strip_prefix('-')
-        && let Some(v) = eval_expr_opt(rest, pc, syms)
-    {
-        return Some(-v);
-    }
-    let bytes = e.as_bytes();
-    let mut depth = 0i32;
-    for i in (1..bytes.len()).rev() {
-        match bytes[i] {
-            b')' => depth += 1,
-            b'(' => depth -= 1,
-            b'+' if depth == 0 => {
-                return Some(
-                    eval_expr_opt(&e[..i], pc, syms)? + eval_expr_opt(&e[i + 1..], pc, syms)?,
-                );
-            }
-            b'-' if depth == 0 => {
-                return Some(
-                    eval_expr_opt(&e[..i], pc, syms)? - eval_expr_opt(&e[i + 1..], pc, syms)?,
-                );
-            }
-            _ => {}
-        }
-    }
-    eval_atom(e, pc, syms)
+    eval_expr_u32_opt(expr, pc, syms, &ExprConfig::M68K)
 }
 
 fn parse_dreg(s: &str) -> Option<u16> {
@@ -581,15 +495,11 @@ pub fn assemble_m68k(
         if line.is_empty() {
             continue;
         }
-        while let Some((lbl, rest)) = line.split_once(':') {
-            let l = lbl.trim();
-            if !l.is_empty() && !l.contains(char::is_whitespace) {
-                stmts.push(Stmt::Label(l.to_string()));
-                line = rest.trim();
-            } else {
-                break;
-            }
+        let (lbls, rest) = strip_labels(line, |_| false);
+        for l in lbls {
+            stmts.push(Stmt::Label(l.to_string()));
         }
+        line = rest;
         if line.is_empty() {
             continue;
         }
@@ -639,12 +549,7 @@ pub fn assemble_m68k(
                 syms.insert(name.clone(), pc);
             }
             Stmt::Org(addr) => pc = *addr,
-            Stmt::Align(a) => {
-                let rem = pc % *a;
-                if rem != 0 {
-                    pc += *a - rem;
-                }
-            }
+            Stmt::Align(a) => pc += align_pad(pc, *a),
             Stmt::Byte(items) => pc += items.len() as u32,
             Stmt::Word(items) => pc += (items.len() * 2) as u32,
             Stmt::Long(items) => pc += (items.len() * 4) as u32,
@@ -657,75 +562,46 @@ pub fn assemble_m68k(
     }
 
     // Pass 2: emit big-endian segments.
-    let mut segments: Vec<(u32, Vec<u8>)> = Vec::new();
-    let mut cur_start = code_origin;
-    let mut cur_bytes: Vec<u8> = Vec::new();
-    let flush = |start: &mut u32, bytes: &mut Vec<u8>, segs: &mut Vec<(u32, Vec<u8>)>| {
-        if !bytes.is_empty() {
-            segs.push((*start, std::mem::take(bytes)));
-        }
-    };
-
-    pc = code_origin;
+    let mut emitter = SegmentEmitter::new(code_origin);
     for st in &stmts {
         match st {
             Stmt::Label(_) => {}
-            Stmt::Org(addr) => {
-                if *addr != pc {
-                    flush(&mut cur_start, &mut cur_bytes, &mut segments);
-                    pc = *addr;
-                    cur_start = pc;
-                }
-            }
-            Stmt::Align(a) => {
-                let rem = pc % *a;
-                if rem != 0 {
-                    let pad = (*a - rem) as usize;
-                    cur_bytes.resize(cur_bytes.len() + pad, 0);
-                    pc += pad as u32;
-                }
-            }
+            Stmt::Org(addr) => emitter.org(*addr),
+            Stmt::Align(a) => emitter.align(*a, 0),
             Stmt::Byte(items) => {
                 for it in items {
-                    let v = eval_expr_opt(it, pc, &syms)
+                    let v = eval_expr_opt(it, emitter.pc(), &syms)
                         .ok_or_else(|| format!("cannot evaluate .byte `{it}`"))?
                         as u8;
-                    cur_bytes.push(v);
-                    pc += 1;
+                    emitter.push_u8(v);
                 }
             }
             Stmt::Word(items) => {
                 for it in items {
-                    let v = eval_expr_opt(it, pc, &syms)
+                    let v = eval_expr_opt(it, emitter.pc(), &syms)
                         .ok_or_else(|| format!("cannot evaluate .word `{it}`"))?
                         as u16;
-                    cur_bytes.extend_from_slice(&v.to_be_bytes());
-                    pc += 2;
+                    emitter.push_u16_be(v);
                 }
             }
             Stmt::Long(items) => {
                 for it in items {
-                    let v = eval_expr_opt(it, pc, &syms)
+                    let v = eval_expr_opt(it, emitter.pc(), &syms)
                         .ok_or_else(|| format!("cannot evaluate .long `{it}`"))?
                         as u32;
-                    cur_bytes.extend_from_slice(&v.to_be_bytes());
-                    pc += 4;
+                    emitter.push_u32_be(v);
                 }
             }
-            Stmt::Res(n) => {
-                cur_bytes.resize(cur_bytes.len() + *n, 0);
-                pc += *n as u32;
-            }
+            Stmt::Res(n) => emitter.reserve(*n, 0),
             Stmt::Inst { mnem, ops } => {
-                let words = encode_inst(mnem, ops, pc, &syms, true)?;
+                let words = encode_inst(mnem, ops, emitter.pc(), &syms, true)?;
                 for word in words {
-                    cur_bytes.extend_from_slice(&word.to_be_bytes());
-                    pc += 2;
+                    emitter.push_u16_be(word);
                 }
             }
         }
     }
-    flush(&mut cur_start, &mut cur_bytes, &mut segments);
+    let segments = emitter.finish();
 
     let min_addr = segments
         .iter()
@@ -739,31 +615,19 @@ pub fn assemble_m68k(
         .unwrap_or(code_limit)
         .max(code_limit);
 
-    let mut obj = aun_link::RelocObject::new("m68k.o", aun_link::Arch::M68k);
-    for (idx, (addr, data)) in segments.into_iter().enumerate() {
-        let mut sec = aun_link::Section::progbits(format!(".text.{idx}"), data);
-        sec.space = Some("Rom".to_string());
-        sec.fixed_addr = Some(addr);
-        obj.sections.push(sec);
-    }
-    for (name, &addr) in &syms {
-        obj.symbols.push(aun_link::Symbol {
-            name: name.clone(),
-            binding: aun_link::SymbolBinding::Global,
-            location: aun_link::SymbolLocation::Absolute(addr),
-            size: 0,
-        });
-    }
-
-    let link_cfg = aun_link::LinkConfig {
+    let linked = link_fixed_segments(FixedLinkSpec {
+        obj_name: "m68k.o",
         arch: aun_link::Arch::M68k,
-        regions: vec![aun_link::MemoryRegion::new("Rom", min_addr, max_addr)],
-        default_region: "Rom".to_string(),
+        space_name: "Rom",
+        region_start: min_addr,
+        region_end: max_addr,
+        segments,
+        extra_sections: Vec::new(),
+        symbols: syms.iter().map(|(k, &v)| (k.clone(), v)).collect(),
         entry_symbol: syms
             .contains_key("__aun_start")
             .then(|| "__aun_start".to_string()),
-    };
-    let linked = aun_link::link_objects(&[obj], &link_cfg)?;
+    })?;
     let bin = aun_link::to_flat_bin(&linked, min_addr, 0x00);
     let elf_bytes = aun_link::write_exec_elf(&linked);
     let md_rom = match md_header {

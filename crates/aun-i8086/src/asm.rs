@@ -1,6 +1,11 @@
 //! Built-in two-pass Intel 8086 (16-bit real mode) assembler emitting `aun_link::RelocObject`
 //! and linking via `aun-link` (including DOS `.COM` packaging).
 
+use aun_asm_core::{
+    CommentStyle, CsvStyle, ExprConfig, FixedLinkSpec, SegmentEmitter, eval_expr_u16_opt,
+    link_fixed_segments, split_csv as core_split_csv, strip_comment as core_strip_comment,
+    strip_labels,
+};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
@@ -22,85 +27,15 @@ enum Stmt {
 }
 
 fn strip_comment(line: &str) -> &str {
-    let mut in_str = false;
-    for (i, b) in line.bytes().enumerate() {
-        if b == b'"' {
-            in_str = !in_str;
-        } else if !in_str && b == b';' {
-            return &line[..i];
-        }
-    }
-    line
+    core_strip_comment(line, CommentStyle::Semicolon)
 }
 
 fn split_csv(s: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut in_str = false;
-    for ch in s.chars() {
-        match ch {
-            '"' => {
-                in_str = !in_str;
-                cur.push(ch);
-            }
-            ',' if !in_str => {
-                let t = cur.trim();
-                if !t.is_empty() {
-                    out.push(t.to_string());
-                }
-                cur.clear();
-            }
-            _ => cur.push(ch),
-        }
-    }
-    let t = cur.trim();
-    if !t.is_empty() {
-        out.push(t.to_string());
-    }
-    out
-}
-
-fn eval_atom(tok: &str, pc: u16, syms: &HashMap<String, u16>) -> Option<i32> {
-    let t = tok.trim();
-    if t.is_empty() {
-        return None;
-    }
-    if t == "$" || t == "." {
-        return Some(pc as i32);
-    }
-    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        return i32::from_str_radix(hex, 16).ok();
-    }
-    if let Some(hex) = t.strip_prefix('$') {
-        return i32::from_str_radix(hex, 16).ok();
-    }
-    if let Some(hex) = t.strip_suffix('h').or_else(|| t.strip_suffix('H'))
-        && !hex.is_empty()
-        && hex.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        return i32::from_str_radix(hex, 16).ok();
-    }
-    if let Ok(n) = t.parse::<i32>() {
-        return Some(n);
-    }
-    syms.get(t).map(|&v| v as i32)
+    core_split_csv(s, CsvStyle::PLAIN)
 }
 
 fn eval_expr(expr: &str, pc: u16, syms: &HashMap<String, u16>) -> Option<i32> {
-    let e = expr.trim();
-    if e.is_empty() {
-        return None;
-    }
-    let bytes = e.as_bytes();
-    for i in (1..bytes.len()).rev() {
-        if bytes[i] == b'+' {
-            return Some(eval_expr(&e[..i], pc, syms)? + eval_expr(&e[i + 1..], pc, syms)?);
-        }
-        if bytes[i] == b'-' {
-            return Some(eval_expr(&e[..i], pc, syms)? - eval_expr(&e[i + 1..], pc, syms)?);
-        }
-    }
-    eval_atom(e, pc, syms)
+    eval_expr_u16_opt(expr, pc, syms, &ExprConfig::I8086).map(|v| v as i32)
 }
 
 fn parse_reg8(s: &str) -> Option<u8> {
@@ -581,20 +516,14 @@ pub fn assemble_i8086(
         if line.is_empty() {
             continue;
         }
-        while let Some((lbl, rest)) = line.split_once(':') {
-            let l = lbl.trim();
-            // Do not treat segment overrides like `es:[bx]` as labels.
-            let lu = l.to_ascii_uppercase();
-            if !l.is_empty()
-                && !l.contains(char::is_whitespace)
-                && !matches!(lu.as_str(), "ES" | "CS" | "SS" | "DS")
-            {
-                stmts.push(Stmt::Label(l.to_string()));
-                line = rest.trim();
-            } else {
-                break;
-            }
+        // Do not treat segment overrides like `es:[bx]` as labels.
+        let (lbls, rest) = strip_labels(line, |l| {
+            matches!(l.to_ascii_uppercase().as_str(), "ES" | "CS" | "SS" | "DS")
+        });
+        for l in lbls {
+            stmts.push(Stmt::Label(l.to_string()));
         }
+        line = rest;
         if line.is_empty() {
             continue;
         }
@@ -646,86 +575,51 @@ pub fn assemble_i8086(
     }
 
     // Pass 2: emit segments.
-    let mut segments: Vec<(u16, Vec<u8>)> = Vec::new();
-    let mut cur_start = code_origin;
-    let mut cur_bytes: Vec<u8> = Vec::new();
-    let flush = |start: &mut u16, bytes: &mut Vec<u8>, segs: &mut Vec<(u16, Vec<u8>)>| {
-        if !bytes.is_empty() {
-            segs.push((*start, std::mem::take(bytes)));
-        }
-    };
-
-    pc = code_origin;
+    let mut emitter = SegmentEmitter::new(u32::from(code_origin));
     for st in &stmts {
         match st {
             Stmt::Label(_) => {}
-            Stmt::Org(addr) => {
-                if *addr != pc {
-                    flush(&mut cur_start, &mut cur_bytes, &mut segments);
-                    pc = *addr;
-                    cur_start = pc;
-                }
-            }
+            Stmt::Org(addr) => emitter.org(u32::from(*addr)),
             Stmt::Byte(items) => {
                 for it in items {
-                    let v = eval_expr(it, pc, &syms)
+                    let v = eval_expr(it, emitter.pc() as u16, &syms)
                         .ok_or_else(|| format!("cannot evaluate .byte `{it}`"))?
                         as u8;
-                    cur_bytes.push(v);
-                    pc = pc.wrapping_add(1);
+                    emitter.push_u8(v);
                 }
             }
             Stmt::Word(items) => {
                 for it in items {
-                    let v = eval_expr(it, pc, &syms)
+                    let v = eval_expr(it, emitter.pc() as u16, &syms)
                         .ok_or_else(|| format!("cannot evaluate .word `{it}`"))?
                         as u16;
-                    cur_bytes.extend_from_slice(&v.to_le_bytes());
-                    pc = pc.wrapping_add(2);
+                    emitter.push_u16_le(v);
                 }
             }
-            Stmt::Res(n) => {
-                cur_bytes.resize(cur_bytes.len() + *n, 0);
-                pc = pc.wrapping_add(*n as u16);
-            }
+            Stmt::Res(n) => emitter.reserve(*n, 0),
             Stmt::Inst { mnem, ops } => {
-                let bytes = encode_inst(mnem, ops, pc, &syms, true)?;
-                pc = pc.wrapping_add(bytes.len() as u16);
-                cur_bytes.extend_from_slice(&bytes);
+                let bytes = encode_inst(mnem, ops, emitter.pc() as u16, &syms, true)?;
+                emitter.push_bytes(&bytes);
             }
         }
     }
-    flush(&mut cur_start, &mut cur_bytes, &mut segments);
 
-    let mut obj = aun_link::RelocObject::new("i8086.o", aun_link::Arch::I8086);
-    for (idx, (addr, data)) in segments.into_iter().enumerate() {
-        let mut sec = aun_link::Section::progbits(format!(".text.{idx}"), data);
-        sec.space = Some("Code".to_string());
-        sec.fixed_addr = Some(addr as u32);
-        obj.sections.push(sec);
-    }
-    for (name, &addr) in &syms {
-        obj.symbols.push(aun_link::Symbol {
-            name: name.clone(),
-            binding: aun_link::SymbolBinding::Global,
-            location: aun_link::SymbolLocation::Absolute(addr as u32),
-            size: 0,
-        });
-    }
-
-    let link_cfg = aun_link::LinkConfig {
+    let linked = link_fixed_segments(FixedLinkSpec {
+        obj_name: "i8086.o",
         arch: aun_link::Arch::I8086,
-        regions: vec![aun_link::MemoryRegion::new(
-            "Code",
-            code_origin as u32,
-            code_limit as u32,
-        )],
-        default_region: "Code".to_string(),
+        space_name: "Code",
+        region_start: u32::from(code_origin),
+        region_end: u32::from(code_limit),
+        segments: emitter.finish(),
+        extra_sections: Vec::new(),
+        symbols: syms
+            .iter()
+            .map(|(k, &v)| (k.clone(), u32::from(v)))
+            .collect(),
         entry_symbol: syms
             .contains_key("__aun_start")
             .then(|| "__aun_start".to_string()),
-    };
-    let linked = aun_link::link_objects(&[obj], &link_cfg)?;
+    })?;
     let bin = aun_link::to_flat_bin(&linked, code_origin as u32, 0x00);
     let elf_bytes = aun_link::write_exec_elf(&linked);
     let dos_com = if emit_dos_com {

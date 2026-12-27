@@ -1,5 +1,10 @@
 //! Built-in two-pass WDC 65C816 assembler emitting `aun_link::RelocObject` and linking via `aun-link`.
 
+use aun_asm_core::{
+    CommentStyle, CsvStyle, ExprConfig, FixedLinkSpec, SegmentEmitter, eval_expr_u16,
+    eval_expr_u16_opt, link_fixed_segments, parse_quoted_string_bytes, split_csv as core_split_csv,
+    strip_comment as core_strip_comment, strip_labels,
+};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
@@ -44,121 +49,21 @@ enum Stmt {
 }
 
 fn strip_comment(line: &str) -> &str {
-    let mut in_str = false;
-    for (i, b) in line.bytes().enumerate() {
-        if b == b'"' {
-            in_str = !in_str;
-        } else if !in_str && b == b';' {
-            return &line[..i];
-        }
-    }
-    line
+    core_strip_comment(line, CommentStyle::Semicolon)
 }
 
 fn split_csv(s: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut in_str = false;
-    for ch in s.chars() {
-        match ch {
-            '"' => {
-                in_str = !in_str;
-                cur.push(ch);
-            }
-            ',' if !in_str => {
-                let t = cur.trim();
-                if !t.is_empty() {
-                    out.push(t.to_string());
-                }
-                cur.clear();
-            }
-            _ => cur.push(ch),
-        }
-    }
-    let t = cur.trim();
-    if !t.is_empty() {
-        out.push(t.to_string());
-    }
-    out
-}
-
-fn eval_atom(tok: &str, pc: u16, syms: &HashMap<String, u16>) -> Option<i32> {
-    let t = tok.trim();
-    if t.is_empty() {
-        return None;
-    }
-    if t == "*" || t == "." {
-        return Some(pc as i32);
-    }
-    if let Some(hex) = t.strip_prefix('$') {
-        return i32::from_str_radix(hex, 16).ok();
-    }
-    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        return i32::from_str_radix(hex, 16).ok();
-    }
-    if let Some(bin) = t.strip_prefix('%') {
-        return i32::from_str_radix(bin, 2).ok();
-    }
-    if let Ok(n) = t.parse::<i32>() {
-        return Some(n);
-    }
-    syms.get(t).map(|&v| v as i32)
+    core_split_csv(s, CsvStyle::PLAIN)
 }
 
 fn eval_expr_opt(expr: &str, pc: u16, syms: &HashMap<String, u16>) -> Option<i32> {
-    let e = expr.trim();
-    if e.is_empty() {
-        return None;
-    }
-    if let Some(rest) = e.strip_prefix('<') {
-        return eval_expr_opt(rest, pc, syms).map(|v| v & 0xFF);
-    }
-    if let Some(rest) = e.strip_prefix('>') {
-        return eval_expr_opt(rest, pc, syms).map(|v| (v >> 8) & 0xFF);
-    }
-    if e.starts_with('(') && e.ends_with(')') {
-        let mut depth = 0i32;
-        let mut wraps_all = true;
-        for (i, ch) in e.char_indices() {
-            if ch == '(' {
-                depth += 1;
-            } else if ch == ')' {
-                depth -= 1;
-                if depth == 0 && i + 1 < e.len() {
-                    wraps_all = false;
-                    break;
-                }
-            }
-        }
-        if wraps_all {
-            return eval_expr_opt(&e[1..e.len() - 1], pc, syms);
-        }
-    }
-    let mut depth = 0i32;
-    let bytes = e.as_bytes();
-    for i in (1..bytes.len()).rev() {
-        match bytes[i] {
-            b')' => depth += 1,
-            b'(' => depth -= 1,
-            b'+' if depth == 0 => {
-                let l = eval_expr_opt(&e[..i], pc, syms)?;
-                let r = eval_expr_opt(&e[i + 1..], pc, syms)?;
-                return Some(l + r);
-            }
-            b'-' if depth == 0 => {
-                let l = eval_expr_opt(&e[..i], pc, syms)?;
-                let r = eval_expr_opt(&e[i + 1..], pc, syms)?;
-                return Some(l - r);
-            }
-            _ => {}
-        }
-    }
-    eval_atom(e, pc, syms)
+    eval_expr_u16_opt(expr, pc, syms, &ExprConfig::MOS).map(|v| v as i32)
 }
 
 fn eval_expr(expr: &str, pc: u16, syms: &HashMap<String, u16>) -> Result<i32, String> {
-    eval_expr_opt(expr, pc, syms)
-        .ok_or_else(|| format!("cannot evaluate 65816 expression `{expr}`"))
+    eval_expr_u16(expr, pc, syms, &ExprConfig::MOS)
+        .map(|v| v as i32)
+        .map_err(|_| format!("cannot evaluate 65816 expression `{expr}`"))
 }
 
 fn is_branch(mnem: &str) -> bool {
@@ -520,15 +425,11 @@ pub fn assemble_wdc65816(
             syms.insert(name, val);
             continue;
         }
-        while let Some((lbl, rest)) = line.split_once(':') {
-            let l = lbl.trim();
-            if !l.is_empty() && !l.contains(char::is_whitespace) {
-                stmts.push(Stmt::Label(l.to_string()));
-                line = rest.trim();
-            } else {
-                break;
-            }
+        let (lbls, rest) = strip_labels(line, |_| false);
+        for l in lbls {
+            stmts.push(Stmt::Label(l.to_string()));
         }
+        line = rest;
         if line.is_empty() {
             continue;
         }
@@ -626,16 +527,7 @@ pub fn assemble_wdc65816(
     }
 
     // Pass 2: emit segments.
-    let mut segments: Vec<(u16, Vec<u8>)> = Vec::new();
-    let mut cur_start = code_origin;
-    let mut cur_bytes: Vec<u8> = Vec::new();
-    let flush = |start: &mut u16, bytes: &mut Vec<u8>, segs: &mut Vec<(u16, Vec<u8>)>| {
-        if !bytes.is_empty() {
-            segs.push((*start, std::mem::take(bytes)));
-        }
-    };
-
-    pc = code_origin;
+    let mut emitter = SegmentEmitter::new(u32::from(code_origin));
     a16 = false;
     i16 = false;
     for (idx, st) in stmts.iter().enumerate() {
@@ -643,45 +535,31 @@ pub fn assemble_wdc65816(
             Stmt::Label(_) => {}
             Stmt::SetA16(v) => a16 = *v,
             Stmt::SetI16(v) => i16 = *v,
-            Stmt::Org(addr) => {
-                if *addr != pc {
-                    flush(&mut cur_start, &mut cur_bytes, &mut segments);
-                    pc = *addr;
-                    cur_start = pc;
-                }
-            }
+            Stmt::Org(addr) => emitter.org(u32::from(*addr)),
             Stmt::Byte(items) => {
                 for it in items {
-                    let t = it.trim();
-                    if t.starts_with('"') && t.ends_with('"') && t.len() >= 2 {
-                        cur_bytes.extend_from_slice(&t.as_bytes()[1..t.len() - 1]);
-                        pc = pc.wrapping_add((t.len() - 2) as u16);
+                    if let Some(raw) = parse_quoted_string_bytes(it) {
+                        emitter.push_bytes(raw);
                     } else {
-                        let v = eval_expr(t, pc, &syms)? as u8;
-                        cur_bytes.push(v);
-                        pc = pc.wrapping_add(1);
+                        let v = eval_expr(it.trim(), emitter.pc() as u16, &syms)? as u8;
+                        emitter.push_u8(v);
                     }
                 }
             }
             Stmt::Word(items) => {
                 for it in items {
-                    let v = eval_expr(it, pc, &syms)? as u16;
-                    cur_bytes.push((v & 0xFF) as u8);
-                    cur_bytes.push((v >> 8) as u8);
-                    pc = pc.wrapping_add(2);
+                    let v = eval_expr(it, emitter.pc() as u16, &syms)? as u16;
+                    emitter.push_u16_le(v);
                 }
             }
-            Stmt::Res(n) => {
-                cur_bytes.resize(cur_bytes.len() + *n, 0);
-                pc = pc.wrapping_add(*n as u16);
-            }
+            Stmt::Res(n) => emitter.reserve(*n, 0),
             Stmt::Inst { mnem, operand } => {
+                let pc = emitter.pc() as u16;
                 let mode = inst_modes[idx].unwrap();
                 let known_dp = matches!(mode, AddrMode::Dp | AddrMode::DpX | AddrMode::DpY);
                 let (_, expr_opt) = parse_operand(mnem, operand.as_deref(), known_dp, a16, i16)?;
                 let op = opcode_for(mnem, mode).unwrap();
-                cur_bytes.push(op);
-                let sz = mode_size(mode);
+                emitter.push_u8(op);
                 match mode {
                     AddrMode::Imp | AddrMode::Acc => {}
                     AddrMode::Imm8
@@ -691,7 +569,7 @@ pub fn assemble_wdc65816(
                     | AddrMode::IndX
                     | AddrMode::IndY => {
                         let val = eval_expr(expr_opt.unwrap(), pc, &syms)?;
-                        cur_bytes.push((val & 0xFF) as u8);
+                        emitter.push_u8((val & 0xFF) as u8);
                     }
                     AddrMode::Imm16
                     | AddrMode::Abs
@@ -699,8 +577,7 @@ pub fn assemble_wdc65816(
                     | AddrMode::AbsY
                     | AddrMode::Ind => {
                         let val = eval_expr(expr_opt.unwrap(), pc, &syms)? as u16;
-                        cur_bytes.push((val & 0xFF) as u8);
-                        cur_bytes.push((val >> 8) as u8);
+                        emitter.push_u16_le(val);
                     }
                     AddrMode::Rel => {
                         let target = eval_expr(expr_opt.unwrap(), pc, &syms)?;
@@ -711,45 +588,29 @@ pub fn assemble_wdc65816(
                                 expr_opt.unwrap()
                             ));
                         }
-                        cur_bytes.push((disp as i8) as u8);
+                        emitter.push_u8((disp as i8) as u8);
                     }
                 }
-                pc = pc.wrapping_add(sz);
             }
         }
     }
-    flush(&mut cur_start, &mut cur_bytes, &mut segments);
 
-    // Build RelocObject and link via aun-link.
-    let mut obj = aun_link::RelocObject::new("wdc65816.o", aun_link::Arch::Wdc65816);
-    for (idx, (addr, data)) in segments.into_iter().enumerate() {
-        let mut sec = aun_link::Section::progbits(format!(".text.{idx}"), data);
-        sec.space = Some("PrgRom".to_string());
-        sec.fixed_addr = Some(addr as u32);
-        obj.sections.push(sec);
-    }
-    for (name, &addr) in &syms {
-        obj.symbols.push(aun_link::Symbol {
-            name: name.clone(),
-            binding: aun_link::SymbolBinding::Global,
-            location: aun_link::SymbolLocation::Absolute(addr as u32),
-            size: 0,
-        });
-    }
-
-    let link_cfg = aun_link::LinkConfig {
+    let linked = link_fixed_segments(FixedLinkSpec {
+        obj_name: "wdc65816.o",
         arch: aun_link::Arch::Wdc65816,
-        regions: vec![aun_link::MemoryRegion::new(
-            "PrgRom",
-            code_origin as u32,
-            code_limit as u32,
-        )],
-        default_region: "PrgRom".to_string(),
+        space_name: "PrgRom",
+        region_start: u32::from(code_origin),
+        region_end: u32::from(code_limit),
+        segments: emitter.finish(),
+        extra_sections: Vec::new(),
+        symbols: syms
+            .iter()
+            .map(|(k, &v)| (k.clone(), u32::from(v)))
+            .collect(),
         entry_symbol: syms
             .contains_key("__aun_reset")
             .then(|| "__aun_reset".to_string()),
-    };
-    let linked = aun_link::link_objects(&[obj], &link_cfg)?;
+    })?;
     let bin = aun_link::to_flat_bin(&linked, code_origin as u32, 0x00);
     let elf_bytes = aun_link::write_exec_elf(&linked);
     let sfc_rom = match sfc_header {

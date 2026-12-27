@@ -6,6 +6,7 @@ license.workspace = true
 description = "Intel 8086 (16-bit real mode / DOS .COM) backend, assembler, and built-in test VM for Aun"
 
 [dependencies]
+aun-asm-core.workspace = true
 aun-ir.workspace = true
 aun-link.workspace = true
 

@@ -1,5 +1,10 @@
 //! Built-in two-pass MCS-51 / WCH E8051 assembler and Intel HEX linker.
 
+use aun_asm_core::{
+    CommentStyle, CsvStyle, ExprConfig, FixedLinkSpec, SegmentEmitter, eval_expr_with,
+    link_fixed_segments, parse_quoted_string_bytes, split_csv, strip_comment as core_strip_comment,
+    strip_labels,
+};
 use std::collections::HashMap;
 use std::fmt::Write;
 
@@ -29,52 +34,11 @@ enum Stmt {
 }
 
 fn strip_comment(line: &str) -> &str {
-    let mut in_str = false;
-    let bytes = line.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b'"' {
-            in_str = !in_str;
-        } else if !in_str && b == b';' {
-            return &line[..i];
-        }
-    }
-    line
+    core_strip_comment(line, CommentStyle::Semicolon)
 }
 
 fn split_operands(s: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut depth = 0i32;
-    let mut in_str = false;
-    for ch in s.chars() {
-        match ch {
-            '"' => {
-                in_str = !in_str;
-                cur.push(ch);
-            }
-            '(' if !in_str => {
-                depth += 1;
-                cur.push(ch);
-            }
-            ')' if !in_str => {
-                depth -= 1;
-                cur.push(ch);
-            }
-            ',' if !in_str && depth == 0 => {
-                let t = cur.trim();
-                if !t.is_empty() {
-                    out.push(t.to_string());
-                }
-                cur.clear();
-            }
-            _ => cur.push(ch),
-        }
-    }
-    let t = cur.trim();
-    if !t.is_empty() {
-        out.push(t.to_string());
-    }
-    out
+    split_csv(s, CsvStyle::PARENS)
 }
 
 fn named_sfr_addr(name: &str) -> Option<u8> {
@@ -184,41 +148,20 @@ fn parse_int_lit(s: &str) -> Result<i64, String> {
 
 fn eval_expr(expr: &str, pc: u16, syms: &HashMap<String, u16>) -> Result<i64, String> {
     let s = expr.trim();
-    if s == "$" || s == "." {
-        return Ok(pc as i64);
-    }
-    if let Some(a) = named_sfr_addr(s) {
-        return Ok(a as i64);
-    }
     if let Some(b) = named_bit_addr(s) {
-        return Ok(b as i64);
+        return Ok(i64::from(b));
     }
-    if let Some(&v) = syms.get(s) {
-        return Ok(v as i64);
-    }
-    if let Some((lhs, rhs)) = s.rsplit_once('+')
-        && !lhs.is_empty()
-    {
-        return Ok(eval_expr(lhs, pc, syms)? + eval_expr(rhs, pc, syms)?);
-    }
-    if let Some((lhs, rhs)) = s.rsplit_once('-')
-        && !lhs.is_empty()
-    {
-        return Ok(eval_expr(lhs, pc, syms)? - eval_expr(rhs, pc, syms)?);
-    }
-    if let Some(inner) = s.strip_prefix("lo(").and_then(|x| x.strip_suffix(')')) {
-        return Ok(eval_expr(inner, pc, syms)? & 0xFF);
-    }
-    if let Some(inner) = s.strip_prefix("hi(").and_then(|x| x.strip_suffix(')')) {
-        return Ok((eval_expr(inner, pc, syms)? >> 8) & 0xFF);
-    }
-    if let Some(inner) = s.strip_prefix('<') {
-        return Ok(eval_expr(inner, pc, syms)? & 0xFF);
-    }
-    if let Some(inner) = s.strip_prefix('>') {
-        return Ok((eval_expr(inner, pc, syms)? >> 8) & 0xFF);
-    }
-    parse_int_lit(s).map_err(|_| format!("undefined symbol or bad expr `{s}`"))
+    eval_expr_with(s, u64::from(pc), &ExprConfig::MCS51, |ident| {
+        if let Some(a) = named_sfr_addr(ident) {
+            Ok(i64::from(a))
+        } else if let Some(b) = named_bit_addr(ident) {
+            Ok(i64::from(b))
+        } else if let Some(&v) = syms.get(ident) {
+            Ok(i64::from(v))
+        } else {
+            Err(format!("undefined symbol or bad expr `{ident}`"))
+        }
+    })
 }
 
 fn parse_imm(
@@ -345,18 +288,11 @@ fn parse_statements(src: &str) -> Result<Vec<Stmt>, String> {
         if line.is_empty() {
             continue;
         }
-        while let Some(idx) = line.find(':') {
-            let before = line[..idx].trim();
-            if before.is_empty() || before.contains(char::is_whitespace) || before.starts_with('.')
-            {
-                break;
-            }
-            stmts.push(Stmt::Label(before.to_string()));
-            line = line[idx + 1..].trim();
-            if line.is_empty() {
-                break;
-            }
+        let (lbls, rest) = strip_labels(line, |_| false);
+        for l in lbls {
+            stmts.push(Stmt::Label(l.to_string()));
         }
+        line = rest;
         if line.is_empty() {
             continue;
         }
@@ -869,97 +805,58 @@ pub fn assemble_mcs51(src: &str, code_limit: u16) -> Result<AssembledOutput, Str
     }
 
     // Pass 2: emit segments (`(addr, bytes)` merged sequentially) and flat bin.
-    let mut segments: Vec<(u16, Vec<u8>)> = Vec::new();
-    let mut cur_start = 0u16;
-    let mut cur_bytes: Vec<u8> = Vec::new();
-    let flush = |start: &mut u16, bytes: &mut Vec<u8>, segs: &mut Vec<(u16, Vec<u8>)>| {
-        if !bytes.is_empty() {
-            segs.push((*start, std::mem::take(bytes)));
-        }
-    };
-
-    pc = 0;
-    let mut max_end = 0u16;
+    let mut emitter = SegmentEmitter::new(0);
     for st in &stmts {
         match st {
             Stmt::Label(_) => {}
-            Stmt::Org(addr) => {
-                if *addr != pc {
-                    flush(&mut cur_start, &mut cur_bytes, &mut segments);
-                    pc = *addr;
-                    cur_start = pc;
-                }
-            }
+            Stmt::Org(addr) => emitter.org(u32::from(*addr)),
             Stmt::Db(items) => {
                 for it in items {
-                    let t = it.trim();
-                    if t.starts_with('"') && t.ends_with('"') && t.len() >= 2 {
-                        cur_bytes.extend_from_slice(&t.as_bytes()[1..t.len() - 1]);
-                        pc = pc.wrapping_add((t.len() - 2) as u16);
+                    if let Some(raw) = parse_quoted_string_bytes(it) {
+                        emitter.push_bytes(raw);
                     } else {
-                        let v = eval_expr(t, pc, &syms)? as u8;
-                        cur_bytes.push(v);
-                        pc = pc.wrapping_add(1);
+                        let v = eval_expr(it.trim(), emitter.pc() as u16, &syms)? as u8;
+                        emitter.push_u8(v);
                     }
                 }
-                max_end = max_end.max(pc);
             }
             Stmt::Dw(items) => {
                 for it in items {
-                    let v = eval_expr(it, pc, &syms)? as u16;
-                    cur_bytes.push((v & 0xFF) as u8);
-                    cur_bytes.push((v >> 8) as u8);
-                    pc = pc.wrapping_add(2);
+                    let v = eval_expr(it, emitter.pc() as u16, &syms)? as u16;
+                    emitter.push_u16_le(v);
                 }
-                max_end = max_end.max(pc);
             }
-            Stmt::Ds(n) => {
-                cur_bytes.resize(cur_bytes.len() + *n, 0);
-                pc = pc.wrapping_add(*n as u16);
-                max_end = max_end.max(pc);
-            }
+            Stmt::Ds(n) => emitter.reserve(*n, 0),
             Stmt::Inst { mnem, ops } => {
-                let encoded = encode_inst(mnem, ops, pc, &syms, true)?;
-                pc = pc.wrapping_add(encoded.len() as u16);
-                cur_bytes.extend_from_slice(&encoded);
-                max_end = max_end.max(pc);
+                let encoded = encode_inst(mnem, ops, emitter.pc() as u16, &syms, true)?;
+                emitter.push_bytes(&encoded);
             }
         }
     }
-    flush(&mut cur_start, &mut cur_bytes, &mut segments);
-
-    if max_end > code_limit.saturating_add(1) {
+    let max_end = emitter.max_end();
+    if max_end > u32::from(code_limit) + 1 {
         return Err(format!(
             "MCS-51 Code ROM overflow: 0x{max_end:04X} exceeds 0x{:04X}",
             code_limit
         ));
     }
 
-    let mut obj = aun_link::RelocObject::new("mcs51.o", aun_link::Arch::Mcs51);
-    for (idx, (addr, data)) in segments.into_iter().enumerate() {
-        let mut sec = aun_link::Section::progbits(format!(".text.{idx}"), data);
-        sec.space = Some("Code".to_string());
-        sec.fixed_addr = Some(addr as u32);
-        obj.sections.push(sec);
-    }
-    for (name, &addr) in &syms {
-        obj.symbols.push(aun_link::Symbol {
-            name: name.clone(),
-            binding: aun_link::SymbolBinding::Global,
-            location: aun_link::SymbolLocation::Absolute(addr as u32),
-            size: 0,
-        });
-    }
-
-    let link_cfg = aun_link::LinkConfig {
+    let linked = link_fixed_segments(FixedLinkSpec {
+        obj_name: "mcs51.o",
         arch: aun_link::Arch::Mcs51,
-        regions: vec![aun_link::MemoryRegion::new("Code", 0, code_limit as u32)],
-        default_region: "Code".to_string(),
+        space_name: "Code",
+        region_start: 0,
+        region_end: u32::from(code_limit),
+        segments: emitter.finish(),
+        extra_sections: Vec::new(),
+        symbols: syms
+            .iter()
+            .map(|(k, &v)| (k.clone(), u32::from(v)))
+            .collect(),
         entry_symbol: syms
             .contains_key("__aun_start")
             .then(|| "__aun_start".to_string()),
-    };
-    let linked = aun_link::link_objects(&[obj], &link_cfg)?;
+    })?;
     let bin = aun_link::to_flat_bin(&linked, 0, 0xFF);
     let intel_hex = aun_link::to_intel_hex(&linked);
     let elf_bytes = aun_link::write_exec_elf(&linked);

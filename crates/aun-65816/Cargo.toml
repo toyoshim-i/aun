@@ -6,6 +6,7 @@ license.workspace = true
 description = "WDC 65C816 / Ricoh 5A22 (Super Famicom / SNES) backend and built-in assembler for Aun"
 
 [dependencies]
+aun-asm-core = { workspace = true }
 aun-ir = { workspace = true }
 aun-link = { workspace = true }
 
