@@ -724,6 +724,12 @@ pub(crate) fn gvn_with_shifted_operands(func: &mut IrFunction, shifted_operands:
                             ctx.consts.insert(*dst, ConstVal::Int(*it, v));
                             v
                         }
+                        IrType::Fixed { base, frac_bits } => {
+                            let v = truncate_int(*val, *base);
+                            ctx.consts
+                                .insert(*dst, ConstVal::Fixed(*base, *frac_bits, v));
+                            v
+                        }
                         _ => *val,
                     };
                     maybe_key = Some((*dst, ExprKey::ConstInt(ty.clone(), norm_val)));
@@ -945,6 +951,9 @@ pub(crate) fn gvn_with_shifted_operands(func: &mut IrFunction, shifted_operands:
                 ctx.consts.insert(dst, cv);
                 let c_key = match cv {
                     ConstVal::Int(it, v) => ExprKey::ConstInt(IrType::Int(it), v),
+                    ConstVal::Fixed(base, frac_bits, v) => {
+                        ExprKey::ConstInt(IrType::Fixed { base, frac_bits }, v)
+                    }
                     ConstVal::Bool(b) => ExprKey::ConstBool(b),
                 };
                 if let Some(leader) = insert_expr(&mut ctx.table, &mut scope_keys, c_key, dst) {

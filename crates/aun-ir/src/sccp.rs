@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ConstVal {
     Int(IntType, i64),
+    Fixed(IntType, u8, i64),
     Bool(bool),
 }
 
@@ -17,6 +18,13 @@ impl ConstVal {
     pub(crate) fn matches_type(self, ty: &IrType) -> bool {
         match (self, ty) {
             (ConstVal::Int(it1, _), IrType::Int(it2)) => it1 == *it2,
+            (
+                ConstVal::Fixed(b1, f1, _),
+                IrType::Fixed {
+                    base: b2,
+                    frac_bits: f2,
+                },
+            ) => b1 == *b2 && f1 == *f2,
             (ConstVal::Bool(_), IrType::Bool) => true,
             _ => false,
         }
@@ -27,6 +35,11 @@ impl ConstVal {
             ConstVal::Int(it, val) => IrInst::ConstInt {
                 dst,
                 ty: IrType::Int(it),
+                val,
+            },
+            ConstVal::Fixed(base, frac_bits, val) => IrInst::ConstInt {
+                dst,
+                ty: IrType::Fixed { base, frac_bits },
                 val,
             },
             ConstVal::Bool(val) => IrInst::ConstBool { dst, val },
@@ -49,23 +62,31 @@ fn meet(a: Lat, b: Lat) -> Lat {
     }
 }
 
-fn apply_arith_const(raw: i128, it: IntType, mode: ArithMode) -> Option<ConstVal> {
+fn apply_arith_raw(raw: i128, it: IntType, mode: ArithMode) -> Option<i64> {
     let min = it.min_i64() as i128;
     let max = it.max_i64() as i128;
     match mode {
-        ArithMode::Wrapping => Some(ConstVal::Int(it, truncate_int(raw as i64, it))),
+        ArithMode::Wrapping => Some(truncate_int(raw as i64, it)),
         ArithMode::Saturating => {
             let clamped = raw.clamp(min, max) as i64;
-            Some(ConstVal::Int(it, truncate_int(clamped, it)))
+            Some(truncate_int(clamped, it))
         }
         ArithMode::Checked => {
             if raw < min || raw > max {
                 None
             } else {
-                Some(ConstVal::Int(it, truncate_int(raw as i64, it)))
+                Some(truncate_int(raw as i64, it))
             }
         }
     }
+}
+
+fn apply_arith_const(raw: i128, it: IntType, mode: ArithMode) -> Option<ConstVal> {
+    apply_arith_raw(raw, it, mode).map(|v| ConstVal::Int(it, v))
+}
+
+fn apply_arith_fixed(raw: i128, base: IntType, frac_bits: u8, mode: ArithMode) -> Option<ConstVal> {
+    apply_arith_raw(raw, base, mode).map(|v| ConstVal::Fixed(base, frac_bits, v))
 }
 
 fn eval_unop(op: IrUnOp, mode: ArithMode, ty: &IrType, v: ConstVal) -> Option<ConstVal> {
@@ -77,14 +98,61 @@ fn eval_unop(op: IrUnOp, mode: ArithMode, ty: &IrType, v: ConstVal) -> Option<Co
         (IrUnOp::Neg, IrType::Int(it), ConstVal::Int(_, x)) => {
             apply_arith_const(-(x as i128), *it, mode)
         }
+        (IrUnOp::Not, IrType::Fixed { base, frac_bits }, ConstVal::Fixed(_, _, x)) => {
+            Some(ConstVal::Fixed(*base, *frac_bits, truncate_int(!x, *base)))
+        }
+        (IrUnOp::Neg, IrType::Fixed { base, frac_bits }, ConstVal::Fixed(_, _, x)) => {
+            apply_arith_fixed(-(x as i128), *base, *frac_bits, mode)
+        }
         _ => None,
     }
 }
 
 pub(crate) fn eval_cast(from_ty: &IrType, to_ty: &IrType, v: ConstVal) -> Option<ConstVal> {
     match (from_ty, to_ty, v) {
-        (IrType::Fixed { frac_bits, .. }, IrType::Int(to_it), ConstVal::Int(_, x)) => {
+        (
+            IrType::Fixed { frac_bits, .. },
+            IrType::Int(to_it),
+            ConstVal::Fixed(_, _, x) | ConstVal::Int(_, x),
+        ) => {
+            if *frac_bits >= 64 {
+                return None;
+            }
             Some(ConstVal::Int(*to_it, truncate_int(x >> *frac_bits, *to_it)))
+        }
+        (IrType::Int(_), IrType::Fixed { base, frac_bits }, ConstVal::Int(_, x)) => {
+            if *frac_bits >= 64 {
+                return None;
+            }
+            let shifted = ((x as i128) << *frac_bits) as i64;
+            Some(ConstVal::Fixed(
+                *base,
+                *frac_bits,
+                truncate_int(shifted, *base),
+            ))
+        }
+        (
+            IrType::Fixed { frac_bits: f1, .. },
+            IrType::Fixed {
+                base: b2,
+                frac_bits: f2,
+            },
+            ConstVal::Fixed(_, _, x) | ConstVal::Int(_, x),
+        ) => {
+            let shifted = if *f2 >= *f1 {
+                let sh = u32::from(*f2 - *f1);
+                if sh >= 64 {
+                    return None;
+                }
+                ((x as i128) << sh) as i64
+            } else {
+                let sh = u32::from(*f1 - *f2);
+                if sh >= 64 {
+                    return None;
+                }
+                x >> sh
+            };
+            Some(ConstVal::Fixed(*b2, *f2, truncate_int(shifted, *b2)))
         }
         (_, IrType::Int(to_it), ConstVal::Int(_, x)) => {
             Some(ConstVal::Int(*to_it, truncate_int(x, *to_it)))
@@ -93,7 +161,9 @@ pub(crate) fn eval_cast(from_ty: &IrType, to_ty: &IrType, v: ConstVal) -> Option
             Some(ConstVal::Int(*to_it, if b { 1 } else { 0 }))
         }
         (_, IrType::Bool, ConstVal::Bool(b)) => Some(ConstVal::Bool(b)),
-        (_, IrType::Bool, ConstVal::Int(_, x)) => Some(ConstVal::Bool(x != 0)),
+        (_, IrType::Bool, ConstVal::Int(_, x) | ConstVal::Fixed(_, _, x)) => {
+            Some(ConstVal::Bool(x != 0))
+        }
         _ => None,
     }
 }
@@ -162,6 +232,97 @@ pub fn eval_binop(
                         return None;
                     }
                     apply_arith_const((a as i128) % (b as i128), it, mode)
+                }
+                _ => None,
+            }
+        }
+        (ConstVal::Fixed(lbase, lf, a), ConstVal::Fixed(rbase, rf, b)) => {
+            if lbase != rbase || lf != rf {
+                return None;
+            }
+            match op {
+                IrBinOp::Eq => return Some(ConstVal::Bool(a == b)),
+                IrBinOp::Ne => return Some(ConstVal::Bool(a != b)),
+                IrBinOp::Lt => return Some(ConstVal::Bool(a < b)),
+                IrBinOp::Le => return Some(ConstVal::Bool(a <= b)),
+                IrBinOp::Gt => return Some(ConstVal::Bool(a > b)),
+                IrBinOp::Ge => return Some(ConstVal::Bool(a >= b)),
+                _ => {}
+            }
+            let IrType::Fixed { base, frac_bits } = *ty else {
+                return None;
+            };
+            if base != lbase || frac_bits != lf || frac_bits >= 64 {
+                return None;
+            }
+            match op {
+                IrBinOp::BitAnd => {
+                    Some(ConstVal::Fixed(base, frac_bits, truncate_int(a & b, base)))
+                }
+                IrBinOp::BitOr => Some(ConstVal::Fixed(base, frac_bits, truncate_int(a | b, base))),
+                IrBinOp::BitXor => {
+                    Some(ConstVal::Fixed(base, frac_bits, truncate_int(a ^ b, base)))
+                }
+                IrBinOp::Add => apply_arith_fixed((a as i128) + (b as i128), base, frac_bits, mode),
+                IrBinOp::Sub => apply_arith_fixed((a as i128) - (b as i128), base, frac_bits, mode),
+                IrBinOp::Mul => {
+                    let scaled = ((a as i128) * (b as i128)) >> frac_bits;
+                    apply_arith_fixed(scaled, base, frac_bits, mode)
+                }
+                IrBinOp::MulFixedTrunc => {
+                    let p = (a as i128) * (b as i128);
+                    let scaled = if p < 0 {
+                        -((-p) >> frac_bits)
+                    } else {
+                        p >> frac_bits
+                    };
+                    apply_arith_fixed(scaled, base, frac_bits, mode)
+                }
+                IrBinOp::Div => {
+                    if b == 0 {
+                        return None;
+                    }
+                    let scaled = ((a as i128) << frac_bits) / (b as i128);
+                    apply_arith_fixed(scaled, base, frac_bits, mode)
+                }
+                IrBinOp::Rem => {
+                    if b == 0 {
+                        return None;
+                    }
+                    apply_arith_fixed((a as i128) % (b as i128), base, frac_bits, mode)
+                }
+                _ => None,
+            }
+        }
+        (ConstVal::Fixed(lbase, lf, a), ConstVal::Int(_, b)) => {
+            let IrType::Fixed { base, frac_bits } = *ty else {
+                return None;
+            };
+            if base != lbase || frac_bits != lf {
+                return None;
+            }
+            match op {
+                IrBinOp::Shl => {
+                    if b >= 0 && b < base.bit_width() as i64 {
+                        Some(ConstVal::Fixed(
+                            base,
+                            frac_bits,
+                            truncate_int(a << (b as u32), base),
+                        ))
+                    } else {
+                        None
+                    }
+                }
+                IrBinOp::Shr => {
+                    if b >= 0 && b < base.bit_width() as i64 {
+                        Some(ConstVal::Fixed(
+                            base,
+                            frac_bits,
+                            truncate_int(a >> (b as u32), base),
+                        ))
+                    } else {
+                        None
+                    }
                 }
                 _ => None,
             }
@@ -259,8 +420,35 @@ pub fn sccp(func: &mut IrFunction) -> bool {
                 let cv = ConstVal::Int(*it, truncate_int(*val, *it));
                 set_lat(*dst, Lat::Const(cv), val_state, ssa_wl);
             }
+            IrInst::ConstInt {
+                dst,
+                ty: IrType::Fixed { base, frac_bits },
+                val,
+            } => {
+                let cv = ConstVal::Fixed(*base, *frac_bits, truncate_int(*val, *base));
+                set_lat(*dst, Lat::Const(cv), val_state, ssa_wl);
+            }
             IrInst::ConstBool { dst, val } => {
                 set_lat(*dst, Lat::Const(ConstVal::Bool(*val)), val_state, ssa_wl);
+            }
+            IrInst::FixedInt {
+                dst,
+                val,
+                base,
+                frac_bits,
+            } => {
+                let v_lat = val_state.get(*val as usize).copied().unwrap_or(Lat::Bottom);
+                let new_lat = match v_lat {
+                    Lat::Top => Lat::Top,
+                    Lat::Bottom => Lat::Bottom,
+                    Lat::Const(ConstVal::Fixed(_, _, x) | ConstVal::Int(_, x))
+                        if *frac_bits < 64 =>
+                    {
+                        Lat::Const(ConstVal::Int(*base, truncate_int(x >> *frac_bits, *base)))
+                    }
+                    Lat::Const(_) => Lat::Bottom,
+                };
+                set_lat(*dst, new_lat, val_state, ssa_wl);
             }
             IrInst::UnOp {
                 dst,
@@ -469,11 +657,14 @@ pub fn sccp(func: &mut IrFunction) -> bool {
             }
         }
 
-        // Fold non-Phi pure expressions (BinOp, UnOp, Cast) whose result became constant.
+        // Fold non-Phi pure expressions (BinOp, UnOp, Cast, FixedInt) whose result became constant.
         for inst in &mut bb.insts[phi_end..] {
             let can_fold = matches!(
                 inst,
-                IrInst::BinOp { .. } | IrInst::UnOp { .. } | IrInst::Cast { .. }
+                IrInst::BinOp { .. }
+                    | IrInst::UnOp { .. }
+                    | IrInst::Cast { .. }
+                    | IrInst::FixedInt { .. }
             );
             if can_fold
                 && let Some(dst) = inst.dst()
@@ -743,6 +934,162 @@ mod tests {
             bb1.insts
                 .iter()
                 .any(|i| matches!(i, IrInst::ConstInt { dst: 3, val: 5, .. }))
+        );
+    }
+
+    #[test]
+    fn issue961_sccp_folds_fixed_casts_and_fixed_const_arithmetic() {
+        let dist_ty = IrType::Fixed {
+            base: IntType::U16,
+            frac_bits: 8,
+        };
+        let q8_8 = IrType::Fixed {
+            base: IntType::I16,
+            frac_bits: 8,
+        };
+        // Y0 (0x3CF0) +% (R0 (0x0334) as q8_8) +% 0x003A -> 0x405E
+        let func = make_fn(
+            vec![BasicBlock {
+                id: 0,
+                insts: vec![
+                    IrInst::ConstInt {
+                        dst: 0,
+                        ty: q8_8.clone(),
+                        val: 0x3CF0,
+                    },
+                    IrInst::ConstInt {
+                        dst: 1,
+                        ty: dist_ty.clone(),
+                        val: 0x0334,
+                    },
+                    IrInst::Cast {
+                        dst: 2,
+                        val: 1,
+                        from_ty: dist_ty,
+                        to_ty: q8_8.clone(),
+                    },
+                    IrInst::BinOp {
+                        dst: 3,
+                        op: IrBinOp::Add,
+                        mode: ArithMode::Wrapping,
+                        ty: q8_8.clone(),
+                        lhs: 0,
+                        rhs: 2,
+                        site_id: 0,
+                    },
+                    IrInst::ConstInt {
+                        dst: 4,
+                        ty: q8_8.clone(),
+                        val: 0x003A,
+                    },
+                    IrInst::BinOp {
+                        dst: 5,
+                        op: IrBinOp::Add,
+                        mode: ArithMode::Wrapping,
+                        ty: q8_8.clone(),
+                        lhs: 3,
+                        rhs: 4,
+                        site_id: 0,
+                    },
+                ],
+                term: Terminator::Return(Some(5)),
+            }],
+            6,
+        );
+        let mut func = func;
+        func.ret_ty = q8_8.clone();
+
+        let mut prog = verify_prog(func);
+        assert!(sccp(&mut prog.functions[0]));
+        verify_program(&prog).expect("SCCP fixed-point folding must verify");
+
+        let insts = &prog.functions[0].blocks[0].insts;
+        assert!(
+            insts.iter().any(|i| matches!(
+                i,
+                IrInst::ConstInt {
+                    dst: 5,
+                    ty: IrType::Fixed {
+                        base: IntType::I16,
+                        frac_bits: 8
+                    },
+                    val: 0x405E,
+                }
+            )),
+            "expected dst 5 folded to q8_8 0x405E, got {insts:#?}"
+        );
+    }
+
+    #[test]
+    fn issue961_eval_cast_and_ops_handle_fixed_rescaling_and_signedness() {
+        let q12_4 = IrType::Fixed {
+            base: IntType::I16,
+            frac_bits: 4,
+        };
+        let q8_8 = IrType::Fixed {
+            base: IntType::I16,
+            frac_bits: 8,
+        };
+        let uq8_8 = IrType::Fixed {
+            base: IntType::U16,
+            frac_bits: 8,
+        };
+        let uq12_4 = IrType::Fixed {
+            base: IntType::U16,
+            frac_bits: 4,
+        };
+
+        // 1.5 in q12_4 (0x0018) -> q8_8 (0x0180)
+        assert_eq!(
+            eval_cast(&q12_4, &q8_8, ConstVal::Fixed(IntType::I16, 4, 0x0018)),
+            Some(ConstVal::Fixed(IntType::I16, 8, 0x0180))
+        );
+        // -1.5 in q8_8 (-0x0180) -> q12_4 (-0x0018)
+        assert_eq!(
+            eval_cast(&q8_8, &q12_4, ConstVal::Fixed(IntType::I16, 8, -0x0180)),
+            Some(ConstVal::Fixed(IntType::I16, 4, -0x0018))
+        );
+        // Unsigned high-bit fixed right-shift must be logical (0xFF00 >> 4 == 0x0FF0)
+        assert_eq!(
+            eval_cast(&uq8_8, &uq12_4, ConstVal::Fixed(IntType::U16, 8, 0xFF00)),
+            Some(ConstVal::Fixed(IntType::U16, 4, 0x0FF0))
+        );
+        // Int -> Fixed (3 as q8_8 == 0x0300) and Fixed -> Int (-1.5 >> 8 == -2)
+        assert_eq!(
+            eval_cast(
+                &IrType::Int(IntType::I16),
+                &q8_8,
+                ConstVal::Int(IntType::I16, 3)
+            ),
+            Some(ConstVal::Fixed(IntType::I16, 8, 0x0300))
+        );
+        assert_eq!(
+            eval_cast(
+                &q8_8,
+                &IrType::Int(IntType::I16),
+                ConstVal::Fixed(IntType::I16, 8, -0x0180)
+            ),
+            Some(ConstVal::Int(IntType::I16, -2))
+        );
+        // Fixed Neg and Sub
+        assert_eq!(
+            eval_unop(
+                IrUnOp::Neg,
+                ArithMode::Wrapping,
+                &q8_8,
+                ConstVal::Fixed(IntType::I16, 8, 0x0180)
+            ),
+            Some(ConstVal::Fixed(IntType::I16, 8, -0x0180))
+        );
+        assert_eq!(
+            eval_binop(
+                IrBinOp::Mul,
+                ArithMode::Wrapping,
+                &q8_8,
+                ConstVal::Fixed(IntType::I16, 8, 0x0180), // 1.5
+                ConstVal::Fixed(IntType::I16, 8, 0x0200), // 2.0
+            ),
+            Some(ConstVal::Fixed(IntType::I16, 8, 0x0300)) // 3.0
         );
     }
 }

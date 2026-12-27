@@ -382,41 +382,24 @@ pub(super) fn fold_constants(func: &mut IrFunction, cfg: &OptConfig) -> bool {
                     IrInst::Cast {
                         dst,
                         from_ty,
-                        to_ty: IrType::Int(to_it),
+                        to_ty,
                         val,
-                    } if !matches!(from_ty, IrType::Fixed { .. }) => {
-                        if let Some(&(_, v)) = const_ints.get(val) {
-                            Some(IrInst::ConstInt {
-                                dst: *dst,
-                                ty: IrType::Int(*to_it),
-                                val: truncate_int(v, *to_it),
-                            })
-                        } else if *from_ty == IrType::Bool
-                            && let Some(&b) = const_bools.get(val)
-                        {
-                            Some(IrInst::ConstInt {
-                                dst: *dst,
-                                ty: IrType::Int(*to_it),
-                                val: if b { 1 } else { 0 },
-                            })
-                        } else {
-                            None
-                        }
-                    }
-                    IrInst::Cast {
-                        dst,
-                        to_ty: IrType::Bool,
-                        val,
-                        ..
                     } => {
-                        if let Some(&b) = const_bools.get(val) {
-                            Some(IrInst::ConstBool { dst: *dst, val: b })
-                        } else {
-                            const_ints.get(val).map(|&(_, v)| IrInst::ConstBool {
-                                dst: *dst,
-                                val: v != 0,
+                        let cv = const_ints
+                            .get(val)
+                            .map(|&(it, v)| crate::sccp::ConstVal::Int(it, v))
+                            .or_else(|| {
+                                const_fixed.get(val).map(|&(base, frac_bits, v)| {
+                                    crate::sccp::ConstVal::Fixed(base, frac_bits, v)
+                                })
                             })
-                        }
+                            .or_else(|| {
+                                const_bools
+                                    .get(val)
+                                    .map(|&b| crate::sccp::ConstVal::Bool(b))
+                            });
+                        cv.and_then(|c| crate::sccp::eval_cast(from_ty, to_ty, c))
+                            .map(|c| c.to_inst(*dst))
                     }
                     IrInst::BinOp {
                         dst,
@@ -427,33 +410,24 @@ pub(super) fn fold_constants(func: &mut IrFunction, cfg: &OptConfig) -> bool {
                         rhs,
                         ..
                     } => {
-                        let l_cv = const_ints
-                            .get(lhs)
-                            .map(|&(it, v)| crate::sccp::ConstVal::Int(it, v))
-                            .or_else(|| {
-                                const_bools
-                                    .get(lhs)
-                                    .map(|&b| crate::sccp::ConstVal::Bool(b))
-                            });
-                        let r_cv = const_ints
-                            .get(rhs)
-                            .map(|&(it, v)| crate::sccp::ConstVal::Int(it, v))
-                            .or_else(|| {
-                                const_bools
-                                    .get(rhs)
-                                    .map(|&b| crate::sccp::ConstVal::Bool(b))
-                            });
-                        if let (Some(lc), Some(rc)) = (l_cv, r_cv) {
-                            crate::sccp::eval_binop(*op, *mode, ty, lc, rc).map(|cv| match cv {
-                                crate::sccp::ConstVal::Int(it, val) => IrInst::ConstInt {
-                                    dst: *dst,
-                                    ty: IrType::Int(it),
-                                    val,
-                                },
-                                crate::sccp::ConstVal::Bool(val) => {
-                                    IrInst::ConstBool { dst: *dst, val }
-                                }
-                            })
+                        let lookup = |vid: &ValueId| {
+                            const_ints
+                                .get(vid)
+                                .map(|&(it, v)| crate::sccp::ConstVal::Int(it, v))
+                                .or_else(|| {
+                                    const_fixed.get(vid).map(|&(base, frac_bits, v)| {
+                                        crate::sccp::ConstVal::Fixed(base, frac_bits, v)
+                                    })
+                                })
+                                .or_else(|| {
+                                    const_bools
+                                        .get(vid)
+                                        .map(|&b| crate::sccp::ConstVal::Bool(b))
+                                })
+                        };
+                        if let (Some(lc), Some(rc)) = (lookup(lhs), lookup(rhs)) {
+                            crate::sccp::eval_binop(*op, *mode, ty, lc, rc)
+                                .map(|cv| cv.to_inst(*dst))
                         } else {
                             None
                         }
@@ -469,6 +443,13 @@ pub(super) fn fold_constants(func: &mut IrFunction, cfg: &OptConfig) -> bool {
                             val,
                         } => {
                             const_ints.insert(*dst, (*it, *val));
+                        }
+                        IrInst::ConstInt {
+                            dst,
+                            ty: IrType::Fixed { base, frac_bits },
+                            val,
+                        } => {
+                            const_fixed.insert(*dst, (*base, *frac_bits, *val));
                         }
                         IrInst::ConstBool { dst, val } => {
                             const_bools.insert(*dst, *val);
