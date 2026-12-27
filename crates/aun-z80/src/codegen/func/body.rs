@@ -122,6 +122,14 @@ impl<'a> EmitCtx<'a> {
                 clamp_forbidden.insert(func.blocks[bi].id);
             }
         }
+        let mut bb_preds_done_uses: HashMap<ValueId, usize> = HashMap::new();
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                inst.for_each_use(|v| *bb_preds_done_uses.entry(v).or_default() += 1);
+            }
+            bb.term
+                .for_each_use(|v| *bb_preds_done_uses.entry(v).or_default() += 1);
+        }
         let mut clamp16_plans =
             detect_clamp16_to_u8(program, func, fa, fn_consts, &bb_preds, &clamp_forbidden);
         // #624: Allow 16-bit-to-u8 clamps strictly inside a `scan_loops` cold_region,
@@ -548,13 +556,33 @@ impl<'a> EmitCtx<'a> {
             let scan_skip_ii = scan_by_preheader
                 .get(&bb_idx)
                 .and_then(|&si| scan_loops[si].preheader_ix_init.map(|(ii, _)| ii));
+            let mut ext_skipped: HashSet<usize> = HashSet::new();
+            if let Some(ii) = scan_skip_ii {
+                ext_skipped.insert(ii);
+            }
+            if let Some(p) = clamp16_plan {
+                ext_skipped.extend(p.skip_head_insts.iter().copied());
+            }
+            if let Some(p) = abs_diff_plan {
+                ext_skipped.extend(p.skip_head_insts.iter().copied());
+            }
+            let bit_rmw_plans = self.detect_block_bool_bit_rmws(
+                bb_idx,
+                &bb.insts[..inst_count],
+                &bb_preds_done_uses,
+                &ext_skipped,
+            );
             self.last_folded_dyn_bank = None;
             for (inst_idx, inst) in bb.insts[..inst_count].iter().enumerate() {
                 if self.fused_skip_insts.contains(&(bb_idx, inst_idx))
-                    || scan_skip_ii == Some(inst_idx)
-                    || clamp16_plan.is_some_and(|p| p.skip_head_insts.contains(&inst_idx))
-                    || abs_diff_plan.is_some_and(|p| p.skip_head_insts.contains(&inst_idx))
+                    || ext_skipped.contains(&inst_idx)
+                    || bit_rmw_plans.skip_insts.contains(&inst_idx)
                 {
+                    continue;
+                }
+                if let Some(rmw_plan) = bit_rmw_plans.emit_at_store.get(&inst_idx) {
+                    self.last_folded_dyn_bank = None;
+                    self.emit_bool_bit_rmw(rmw_plan);
                     continue;
                 }
                 if !matches!(

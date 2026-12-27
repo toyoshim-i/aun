@@ -896,6 +896,7 @@ pub(super) fn forward_memory_loads(func: &mut IrFunction, layout: DataLayout) ->
     }
 
     type MemState = HashMap<(MemBase, u16), (IrType, ValueId, u16)>;
+    type ExactFieldState = HashMap<(ValueId, u16), (IrType, ValueId)>;
     let resolve = |mut v: ValueId, remap: &HashMap<ValueId, ValueId>| -> ValueId {
         let mut hops = 0;
         while let Some(&next) = remap.get(&v) {
@@ -909,8 +910,7 @@ pub(super) fn forward_memory_loads(func: &mut IrFunction, layout: DataLayout) ->
     };
 
     let mut out_states: HashMap<BlockId, MemState> = HashMap::new();
-    let mut out_exact_states: HashMap<BlockId, HashMap<ValueId, (IrType, ValueId)>> =
-        HashMap::new();
+    let mut out_exact_states: HashMap<BlockId, ExactFieldState> = HashMap::new();
     let mut remap: HashMap<ValueId, ValueId> = HashMap::new();
     let mut drop_blocks: HashMap<usize, Vec<bool>> = HashMap::new();
     let mut changed = false;
@@ -945,7 +945,7 @@ pub(super) fn forward_memory_loads(func: &mut IrFunction, layout: DataLayout) ->
             HashMap::new()
         };
 
-        let mut exact_state: HashMap<ValueId, (IrType, ValueId)> = if preds.len() == 1
+        let mut exact_state: ExactFieldState = if preds.len() == 1
             && let Some(p_exact) = out_exact_states.get(&preds[0])
         {
             p_exact.clone()
@@ -1013,21 +1013,22 @@ pub(super) fn forward_memory_loads(func: &mut IrFunction, layout: DataLayout) ->
                             }
                         }
                     } else if sz > 0 && !is_const_val.contains(addr) {
-                        // Exact-SSA-address intra-BB store-to-load / load-to-load forwarding
-                        // for dynamic `IndexAddr` pointers (e.g. `arr[i] = x; y = arr[i]`) (#361).
+                        // Exact-field-origin intra-BB store-to-load / load-to-load forwarding
+                        // for dynamic `IndexAddr` and `FieldAddr` chains (#361, #962).
                         // Never forward raw `ConstInt` MMIO addresses.
+                        let fkey = field_origin.get(addr).copied().unwrap_or((*addr, 0));
                         if *volatile {
                             exact_state.clear();
                             pending_base.clear();
                             pending_field.clear();
-                        } else if let Some((cty, cval)) = exact_state.get(addr)
+                        } else if let Some((cty, cval)) = exact_state.get(&fkey)
                             && cty == ty
                         {
                             remap.insert(*dst, *cval);
                             drops[ii] = true;
                             changed = true;
                         } else {
-                            exact_state.insert(*addr, (ty.clone(), *dst));
+                            exact_state.insert(fkey, (ty.clone(), *dst));
                             pending_base.retain(|&(b, _), _| {
                                 matches!(
                                     b,
@@ -1035,8 +1036,7 @@ pub(super) fn forward_memory_loads(func: &mut IrFunction, layout: DataLayout) ->
                                         if !escaped_locals.get(s as usize).copied().unwrap_or(true)
                                 )
                             });
-                            let (lroot, loff) =
-                                field_origin.get(addr).copied().unwrap_or((*addr, 0));
+                            let (lroot, loff) = fkey;
                             pending_field.retain(|&(proot, poff), &mut (_, psz)| {
                                 proot == lroot && !mem_ranges_overlap(poff, psz, loff, sz)
                             });
@@ -1052,12 +1052,14 @@ pub(super) fn forward_memory_loads(func: &mut IrFunction, layout: DataLayout) ->
                     ty,
                     volatile,
                 } => {
+                    let fkey_opt = (!is_const_val.contains(addr))
+                        .then(|| field_origin.get(addr).copied().unwrap_or((*addr, 0)));
                     // #785: Drop redundant non-volatile self-copy `StorePtr(p, LoadPtr(p))`
                     // when `exact_state` still proves `*addr` holds `val` with matching `ty`.
                     if !*volatile
-                        && !is_const_val.contains(addr)
+                        && let Some(fkey) = fkey_opt
                         && exact_state
-                            .get(addr)
+                            .get(&fkey)
                             .is_some_and(|(cty, cval)| cty == ty && cval == val)
                     {
                         drops[ii] = true;
@@ -1079,8 +1081,9 @@ pub(super) fn forward_memory_loads(func: &mut IrFunction, layout: DataLayout) ->
                             changed = true;
                         }
                         pending_base.insert((base, off), (ii, sz));
-                    } else if sz > 0 && !is_const_val.contains(addr) {
-                        let fkey = field_origin.get(addr).copied().unwrap_or((*addr, 0));
+                    } else if sz > 0
+                        && let Some(fkey) = fkey_opt
+                    {
                         if let Some(&(prev_ii, prev_sz)) = pending_field.get(&fkey)
                             && prev_sz <= sz
                         {
@@ -1114,9 +1117,12 @@ pub(super) fn forward_memory_loads(func: &mut IrFunction, layout: DataLayout) ->
                                     if !escaped_locals.get(s as usize).copied().unwrap_or(true)
                             )
                         });
-                        if sz > 0 && !*volatile && !is_const_val.contains(addr) {
+                        if sz > 0
+                            && !*volatile
+                            && let Some(fkey) = fkey_opt
+                        {
                             let resolved_val = resolve(*val, &remap);
-                            exact_state.insert(*addr, (ty.clone(), resolved_val));
+                            exact_state.insert(fkey, (ty.clone(), resolved_val));
                         }
                     }
                 }
@@ -1755,5 +1761,109 @@ mod soundness_tests {
             total_loads, 1,
             "issue #603: expected branch-arm hoisting + join CSE to leave 1 LoadPtr"
         );
+    }
+
+    #[test]
+    fn issue962_forwards_distinct_field_addr_rmw_and_drops_dead_first_store() {
+        let u8t = IrType::Int(IntType::U8);
+        let ptr_t = IrType::Ref {
+            inner: Box::new(u8t.clone()),
+            mutable: true,
+        };
+        let mut func = make_fn(
+            vec![LocalSlot::new(0, "p".into(), ptr_t.clone(), false)],
+            IrType::Unit,
+            vec![BasicBlock {
+                id: 0,
+                insts: vec![
+                    IrInst::LoadLocal {
+                        dst: 0,
+                        slot: 0,
+                        ty: ptr_t,
+                    },
+                    IrInst::FieldAddr {
+                        dst: 1,
+                        base: 0,
+                        byte_offset: 1,
+                    },
+                    IrInst::LoadPtr {
+                        dst: 2,
+                        addr: 1,
+                        ty: u8t.clone(),
+                        volatile: false,
+                    },
+                    IrInst::ConstInt {
+                        dst: 3,
+                        ty: u8t.clone(),
+                        val: 0xFE,
+                    },
+                    IrInst::BinOp {
+                        dst: 4,
+                        op: IrBinOp::BitAnd,
+                        mode: ArithMode::Wrapping,
+                        ty: u8t.clone(),
+                        lhs: 2,
+                        rhs: 3,
+                        site_id: 0,
+                    },
+                    IrInst::StorePtr {
+                        addr: 1,
+                        val: 4,
+                        ty: u8t.clone(),
+                        volatile: false,
+                    },
+                    // Separate FieldAddr ValueId (5) for the same `(0, 1)` byte.
+                    IrInst::FieldAddr {
+                        dst: 5,
+                        base: 0,
+                        byte_offset: 1,
+                    },
+                    IrInst::LoadPtr {
+                        dst: 6,
+                        addr: 5,
+                        ty: u8t.clone(),
+                        volatile: false,
+                    },
+                    IrInst::ConstInt {
+                        dst: 7,
+                        ty: u8t.clone(),
+                        val: 0xFD,
+                    },
+                    IrInst::BinOp {
+                        dst: 8,
+                        op: IrBinOp::BitAnd,
+                        mode: ArithMode::Wrapping,
+                        ty: u8t.clone(),
+                        lhs: 6,
+                        rhs: 7,
+                        site_id: 0,
+                    },
+                    IrInst::StorePtr {
+                        addr: 5,
+                        val: 8,
+                        ty: u8t,
+                        volatile: false,
+                    },
+                ],
+                term: Terminator::Return(None),
+            }],
+            9,
+        );
+        assert!(forward_memory_loads(
+            &mut func,
+            TargetArch::Z80.data_layout()
+        ));
+        let loads = func.blocks[0]
+            .insts
+            .iter()
+            .filter(|i| matches!(i, IrInst::LoadPtr { .. }))
+            .count();
+        let stores = func.blocks[0]
+            .insts
+            .iter()
+            .filter(|i| matches!(i, IrInst::StorePtr { .. }))
+            .count();
+        assert_eq!(loads, 1, "expected second FieldAddr LoadPtr forwarded");
+        assert_eq!(stores, 1, "expected first dead StorePtr eliminated");
     }
 }

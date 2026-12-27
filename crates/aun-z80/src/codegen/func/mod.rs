@@ -1,3 +1,4 @@
+mod bit_rmw;
 mod body;
 mod clamp;
 mod prepass;

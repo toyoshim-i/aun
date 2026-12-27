@@ -2211,3 +2211,175 @@ pub fn main() -> u8 {
     cpu.call(&mut hal, out.symbols["__aun_start"], 0, 100_000);
     assert_eq!(cpu.a, 17u8, "issue #970 runtime mismatch");
 }
+
+#[test]
+fn issue962_bitfield_rmw_coalescing_runtime_bool_and_fixed_addr_bit_ops() {
+    let src = r#"
+target pc88 : z80 {}
+
+#[bits]
+struct Flags {
+    f0: bool,
+    f1: bool,
+    f2: bool,
+    f3: bool,
+    f4: bool,
+    f5: bool,
+}
+
+struct Work {
+    pad: u8,
+    flags: Flags,
+    count: u8,
+}
+
+static mut F: Flags;
+static mut W1: Work;
+static mut W2: Work;
+static mut OUT: u8;
+
+#[inline(never)]
+pub fn update_global_mix() {
+    F.f0 = true;
+    F.f1 = false;
+    F.f3 = true;
+}
+
+#[inline(never)]
+pub fn update_global_runtime_only(cond: bool) {
+    F.f5 = cond;
+}
+
+#[inline(never)]
+pub fn update_ref_runtime_only(w: &mut Work, cond: bool) {
+    w.flags.f5 = cond;
+}
+
+#[inline(never)]
+pub fn test_and_clear_global() {
+    if F.f0 {
+        F.f0 = false;
+        OUT = OUT +% 1u8;
+    }
+}
+
+#[inline(never)]
+pub fn update_ref_mix(w: &mut Work, cond: bool) {
+    w.flags.f0 = false;
+    w.flags.f1 = true;
+    w.flags.f5 = cond;
+}
+
+#[inline(never)]
+pub fn set_then_test_clear_global() {
+    F.f2 = true;
+    if F.f3 {
+        F.f3 = false;
+        OUT = OUT +% 10u8;
+    }
+}
+
+pub fn main() -> u8 {
+    F.f1 = true;
+    update_global_mix();                // F = 0b00_1001 (f0=1, f1=0, f3=1)
+    update_global_runtime_only(true);   // F = 0b10_1001 (f5=1)
+    test_and_clear_global();            // f0=0, OUT += 1 -> OUT=1, F=0b10_1000
+    set_then_test_clear_global();       // f2=1, f3=0, OUT += 10 -> OUT=11, F=0b10_0100
+    update_global_runtime_only(false);  // f5=0 -> F=0b00_0100 (4)
+
+    W1.flags.f0 = true;
+    update_ref_mix(&mut W1, true);      // W1.flags = 0b10_0010 (34)
+    update_ref_mix(&mut W2, false);     // W2.flags = 0b00_0010 (2)
+    update_ref_runtime_only(&mut W1, false); // W1.flags = 0b00_0010 (2)
+    update_ref_runtime_only(&mut W2, true);  // W2.flags = 0b10_0010 (34)
+
+    let mut acc: u8 = OUT; // 11
+    if F.f2 { acc = acc +% 4u8; }       // +4 = 15
+    if F.f5 { acc = acc +% 100u8; }     // false
+    if W1.flags.f1 { acc = acc +% 2u8; } // +2 = 17
+    if W1.flags.f5 { acc = acc +% 100u8; } // false
+    if W2.flags.f1 { acc = acc +% 2u8; } // +2 = 19
+    if W2.flags.f5 { acc = acc +% 32u8; } // +32 = 51
+    acc
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #962");
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x8000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #962");
+
+    let section = |name: &str| -> &str {
+        let marker = format!("\n{name}:\n");
+        let after = out
+            .asm_listing
+            .split(&marker)
+            .nth(1)
+            .unwrap_or_else(|| panic!("missing {name} in asm:\n{}", out.asm_listing));
+        after.split("\n\n").next().unwrap_or(after)
+    };
+
+    // 1. Mixed affine bitfield RMW coalesces `or 0x01; and 0xFD; or 0x08` -> `and 0xFD; or 0x09`.
+    let mix_asm = section("update_global_mix");
+    assert!(
+        mix_asm.contains("and 0xFD") && mix_asm.contains("or 0x09") && !mix_asm.contains("or 0x01"),
+        "issue #962: expected coalesced mixed affine RMW:\n{mix_asm}"
+    );
+
+    // 2. Runtime bool single-bit global store lowers to `res 5, (hl); or a; jr z; set 5, (hl)`.
+    let rt_glob = section("update_global_runtime_only");
+    assert!(
+        rt_glob.contains("res 5, (hl)")
+            && rt_glob.contains("set 5, (hl)")
+            && !rt_glob.contains("rrca"),
+        "issue #962: expected res/set branch lowering for runtime bool global store:\n{rt_glob}"
+    );
+
+    // 3. Runtime bool single-bit IX store lowers to `res 5, (ix + 1); or a; jr z; set 5, (ix + 1)`.
+    let rt_ref = section("update_ref_runtime_only");
+    assert!(
+        rt_ref.contains("res 5, (ix + 1)")
+            && rt_ref.contains("set 5, (ix + 1)")
+            && !rt_ref.contains("rrca"),
+        "issue #962: expected res/set branch lowering for runtime bool IX store:\n{rt_ref}"
+    );
+
+    // 4. Fixed-address bit-test-then-RMW (#608/#962) lowers to `ld hl, ...; bit 0, (hl); jr z; res 0, (hl)`.
+    let tac = section("test_and_clear_global");
+    assert!(
+        tac.contains("bit 0, (hl)") && tac.contains("res 0, (hl)"),
+        "issue #962: expected fixed-address bit-test-then-RMW:\n{tac}"
+    );
+
+    // 5. Mixed ref RMW drops both `and 0xDF` and redundant `and 0xE0` after `rrca` x3 on bool.
+    let ref_mix = section("update_ref_mix");
+    assert!(
+        ref_mix.contains("and 0xDE")
+            && !ref_mix.contains("and 0xDF")
+            && !ref_mix.contains("and 0xE0"),
+        "issue #962: expected affine fold + mask-free bool shift in update_ref_mix:\n{ref_mix}"
+    );
+
+    // 6. Adjacent fixed-address `set` + `bit`/`res` reuses `HL` (only one `ld hl, __aun_ram`).
+    let stc = section("set_then_test_clear_global");
+    assert!(
+        stc.contains("set 2, (hl)")
+            && stc.contains("bit 3, (hl)")
+            && stc.contains("res 3, (hl)")
+            && stc.matches("ld hl, __aun_ram\n").count() == 1,
+        "issue #962: expected shared `ld hl, __aun_ram` across set + bit + res:\n{stc}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 100_000);
+    assert_eq!(cpu.a, 51u8, "issue #962 runtime mismatch");
+}

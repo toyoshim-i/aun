@@ -26,6 +26,7 @@ mod view;
 pub(crate) use view::instruction_view;
 use view::{Operand, OperandValue};
 mod aligned256_lut;
+mod bit_ops;
 mod exx_shadow;
 pub(crate) use exx_shadow::{build_di_leaf_fns, promote_di_leaf_spills_to_exx};
 mod index_copy;
@@ -694,6 +695,8 @@ fn optimize_chunk_intra(
     for _ in 0..24 {
         iters += 1;
         let (next, changed1) = run_pass(&lines);
+        let (next, changed1_bit) = bit_ops::run_pass(&next);
+        let changed1 = changed1 || changed1_bit;
         let (next, changed1a) = eliminate_redundant_index_reg_copies(&next);
         let (next, changed1a2) = rewrite_live_ix_ram_reloads(&next);
         let (next, changed1a3) = fuse_bool_materialization_branches(&next);
@@ -822,6 +825,7 @@ fn optimize_chunk_intra(
     aun_ir::timings::note(|| format!("z80::peephole iters={iters} converged={converged}"));
     if !converged {
         let (next, _) = run_pass(&lines);
+        let (next, _) = bit_ops::run_pass(&next);
         let (next, _) = eliminate_redundant_reg_reloads_with_bc(
             &next,
             fn_private_ranges,

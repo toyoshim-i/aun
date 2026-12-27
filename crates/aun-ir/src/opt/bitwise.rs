@@ -65,13 +65,100 @@ fn fold_chained_and_distributive_bitwise(func: &mut IrFunction) -> bool {
     // folds even before local load forwarding merges the two loads.
     let mut changed = false;
     let mut next_val = func.next_val;
+    let mut val_remap: HashMap<ValueId, ValueId> = HashMap::new();
+
+    #[derive(Clone, Copy)]
+    struct BitAffine {
+        base: ValueId,
+        keep: u64,
+        set: u64,
+        depth: u32,
+        it: IntType,
+    }
 
     for bb in &mut func.blocks {
         let mut slot_latest_load: HashMap<SlotId, ValueId> = HashMap::new();
         let mut load_canon: HashMap<ValueId, ValueId> = HashMap::new();
+        let mut affine_defs: HashMap<ValueId, BitAffine> = HashMap::new();
+        let mut possible_bits: HashMap<ValueId, u64> = HashMap::new();
+        // Maps `v -> (base_x, keep_mask, or_terms, it)` for `((x & m) | t0 | t1 | ...)` chains.
+        let mut masked_or_chains: HashMap<ValueId, (ValueId, u64, Vec<ValueId>, IntType)> =
+            HashMap::new();
         let mut new_insts = Vec::with_capacity(bb.insts.len());
 
         for inst in std::mem::take(&mut bb.insts) {
+            // Update conservative `possible_bits` for intra-BB bitwise/cast/shift defs.
+            match &inst {
+                IrInst::ConstInt {
+                    dst,
+                    ty: IrType::Int(it),
+                    val,
+                } => {
+                    possible_bits.insert(*dst, (*val as u64) & int_mask(*it));
+                }
+                IrInst::Cast {
+                    dst,
+                    val,
+                    from_ty,
+                    to_ty: IrType::Int(tt),
+                } => {
+                    let bits = match from_ty {
+                        IrType::Bool => 1,
+                        IrType::Int(ft) if !ft.is_signed() => {
+                            let sb = possible_bits.get(val).copied().unwrap_or(int_mask(*ft));
+                            sb & int_mask(*ft) & int_mask(*tt)
+                        }
+                        _ => int_mask(*tt),
+                    };
+                    possible_bits.insert(*dst, bits);
+                }
+                IrInst::BinOp {
+                    dst,
+                    op,
+                    ty: IrType::Int(it),
+                    lhs,
+                    rhs,
+                    ..
+                } => {
+                    let full = int_mask(*it);
+                    let lb = possible_bits
+                        .get(lhs)
+                        .copied()
+                        .or_else(|| const_ints.get(lhs).map(|&(_, c)| c))
+                        .unwrap_or(full);
+                    let rb = possible_bits
+                        .get(rhs)
+                        .copied()
+                        .or_else(|| const_ints.get(rhs).map(|&(_, c)| c))
+                        .unwrap_or(full);
+                    let bits = match op {
+                        IrBinOp::BitAnd => (lb & rb) & full,
+                        IrBinOp::BitOr | IrBinOp::BitXor => (lb | rb) & full,
+                        IrBinOp::Shl => {
+                            if let Some(&(_, k)) = const_ints.get(rhs)
+                                && k < u64::from(it.bit_width())
+                            {
+                                (lb << k) & full
+                            } else {
+                                full
+                            }
+                        }
+                        IrBinOp::Shr if !it.is_signed() => {
+                            if let Some(&(_, k)) = const_ints.get(rhs)
+                                && k < u64::from(it.bit_width())
+                            {
+                                (lb & full) >> k
+                            } else {
+                                full
+                            }
+                        }
+                        _ => full,
+                    };
+                    possible_bits.insert(*dst, bits);
+                }
+                _ => {}
+            }
+
             match &inst {
                 IrInst::LoadLocal { dst, slot, .. } => {
                     let canon = *slot_latest_load.entry(*slot).or_insert(*dst);
@@ -212,7 +299,10 @@ fn fold_chained_and_distributive_bitwise(func: &mut IrFunction) -> bool {
             } = inst
             {
                 let canon_of = |v: ValueId| load_canon.get(&v).copied().unwrap_or(v);
-                // 1. Chained same bitwise op with constants: `(x op c1) op c2 -> x op (c1 op c2)`.
+                let full = int_mask(it);
+                // 1. Constant-mask bitwise chains (`BitAnd`/`BitOr`/`BitXor`), including mixed
+                //    affine chains `((x | c1) & c2) | c3 -> (x & m) | s` and disjoint masked-OR
+                //    chains `(((x & m1) | v) & m2) -> (x & (m1 & m2)) | v` (#962).
                 let const_pair = const_ints
                     .get(&rhs)
                     .filter(|&&(cit, _)| cit == it)
@@ -224,16 +314,276 @@ fn fold_chained_and_distributive_bitwise(func: &mut IrFunction) -> bool {
                             .map(|&(_, c)| (rhs, c))
                     });
                 if let Some((mid, c2)) = const_pair {
+                    // 1a. Non-const disjoint masked-OR chain: `((x & m1) | t0 | ...) & c2`
+                    //     -> `(x & (m1 & c2)) | t0 | ...` (or `t0 | ...` when `m1 & c2 == 0`).
+                    if op == IrBinOp::BitAnd
+                        && let Some((base_x, m1, terms, it1)) = masked_or_chains.get(&mid).cloned()
+                        && it1 == it
+                        && terms.iter().all(|t| {
+                            let tb = possible_bits
+                                .get(t)
+                                .copied()
+                                .or_else(|| const_ints.get(t).map(|&(_, c)| c))
+                                .unwrap_or(full);
+                            (tb & !c2 & full) == 0
+                        })
+                    {
+                        let comb_m = (m1 & c2) & full;
+                        let mut acc = if comb_m == 0 {
+                            terms[0]
+                        } else {
+                            let cv = next_val;
+                            next_val += 1;
+                            new_insts.push(IrInst::ConstInt {
+                                dst: cv,
+                                ty: IrType::Int(it),
+                                val: comb_m as i64,
+                            });
+                            const_ints.insert(cv, (it, comb_m));
+                            possible_bits.insert(cv, comb_m);
+                            let mv = next_val;
+                            next_val += 1;
+                            new_insts.push(IrInst::BinOp {
+                                dst: mv,
+                                op: IrBinOp::BitAnd,
+                                mode,
+                                ty: IrType::Int(it),
+                                lhs: base_x,
+                                rhs: cv,
+                                site_id,
+                            });
+                            bit_defs.insert(mv, (IrBinOp::BitAnd, base_x, comb_m, it));
+                            affine_defs.insert(
+                                mv,
+                                BitAffine {
+                                    base: base_x,
+                                    keep: comb_m,
+                                    set: 0,
+                                    depth: 1,
+                                    it,
+                                },
+                            );
+                            mv
+                        };
+                        let start_idx = if comb_m == 0 { 1 } else { 0 };
+                        if start_idx == terms.len() {
+                            val_remap.insert(dst, acc);
+                            changed = true;
+                            continue;
+                        }
+                        for (ti, &term) in terms[start_idx..].iter().enumerate() {
+                            let is_last = start_idx + ti + 1 == terms.len();
+                            let out_v = if is_last {
+                                dst
+                            } else {
+                                let nv = next_val;
+                                next_val += 1;
+                                nv
+                            };
+                            new_insts.push(IrInst::BinOp {
+                                dst: out_v,
+                                op: IrBinOp::BitOr,
+                                mode,
+                                ty: IrType::Int(it),
+                                lhs: acc,
+                                rhs: term,
+                                site_id,
+                            });
+                            acc = out_v;
+                        }
+                        if comb_m != 0 {
+                            masked_or_chains.insert(dst, (base_x, comb_m, terms, it));
+                        }
+                        changed = true;
+                        continue;
+                    }
+
+                    // 1b. Canonical affine `BitAnd`/`BitOr` composition `(base & keep) | set`.
+                    if matches!(op, IrBinOp::BitAnd | IrBinOp::BitOr) {
+                        let base_aff = affine_defs
+                            .get(&mid)
+                            .copied()
+                            .filter(|a| a.it == it)
+                            .unwrap_or(BitAffine {
+                                base: mid,
+                                keep: full,
+                                set: 0,
+                                depth: 0,
+                                it,
+                            });
+                        let (new_keep, new_set) = match op {
+                            IrBinOp::BitAnd => {
+                                (base_aff.keep & c2 & full, base_aff.set & c2 & full)
+                            }
+                            IrBinOp::BitOr => {
+                                (base_aff.keep & !c2 & full, (base_aff.set | c2) & full)
+                            }
+                            _ => unreachable!(),
+                        };
+                        let new_depth = base_aff.depth + 1;
+                        if new_keep == 0 {
+                            new_insts.push(IrInst::ConstInt {
+                                dst,
+                                ty: IrType::Int(it),
+                                val: new_set as i64,
+                            });
+                            const_ints.insert(dst, (it, new_set));
+                            possible_bits.insert(dst, new_set);
+                            changed = true;
+                            continue;
+                        }
+                        if new_set == 0 && new_keep == full && new_depth > 0 {
+                            val_remap.insert(dst, base_aff.base);
+                            changed = true;
+                            continue;
+                        }
+                        let needed_ops = if new_set == 0 || ((new_keep | new_set) & full) == full {
+                            1u32
+                        } else {
+                            2u32
+                        };
+                        if new_depth > needed_ops {
+                            if new_set == 0 {
+                                let cv = next_val;
+                                next_val += 1;
+                                new_insts.push(IrInst::ConstInt {
+                                    dst: cv,
+                                    ty: IrType::Int(it),
+                                    val: new_keep as i64,
+                                });
+                                const_ints.insert(cv, (it, new_keep));
+                                possible_bits.insert(cv, new_keep);
+                                new_insts.push(IrInst::BinOp {
+                                    dst,
+                                    op: IrBinOp::BitAnd,
+                                    mode,
+                                    ty: IrType::Int(it),
+                                    lhs: base_aff.base,
+                                    rhs: cv,
+                                    site_id,
+                                });
+                                bit_defs
+                                    .insert(dst, (IrBinOp::BitAnd, base_aff.base, new_keep, it));
+                                affine_defs.insert(
+                                    dst,
+                                    BitAffine {
+                                        base: base_aff.base,
+                                        keep: new_keep,
+                                        set: 0,
+                                        depth: 1,
+                                        it,
+                                    },
+                                );
+                            } else if ((new_keep | new_set) & full) == full {
+                                let cv = next_val;
+                                next_val += 1;
+                                new_insts.push(IrInst::ConstInt {
+                                    dst: cv,
+                                    ty: IrType::Int(it),
+                                    val: new_set as i64,
+                                });
+                                const_ints.insert(cv, (it, new_set));
+                                possible_bits.insert(cv, new_set);
+                                new_insts.push(IrInst::BinOp {
+                                    dst,
+                                    op: IrBinOp::BitOr,
+                                    mode,
+                                    ty: IrType::Int(it),
+                                    lhs: base_aff.base,
+                                    rhs: cv,
+                                    site_id,
+                                });
+                                bit_defs.insert(dst, (IrBinOp::BitOr, base_aff.base, new_set, it));
+                                affine_defs.insert(
+                                    dst,
+                                    BitAffine {
+                                        base: base_aff.base,
+                                        keep: new_keep,
+                                        set: new_set,
+                                        depth: 1,
+                                        it,
+                                    },
+                                );
+                            } else {
+                                // Emit `(base & (new_keep | new_set)) | new_set` so only the
+                                // actually cleared bits are masked off.
+                                let clear_mask = (new_keep | new_set) & full;
+                                let cv1 = next_val;
+                                next_val += 1;
+                                new_insts.push(IrInst::ConstInt {
+                                    dst: cv1,
+                                    ty: IrType::Int(it),
+                                    val: clear_mask as i64,
+                                });
+                                const_ints.insert(cv1, (it, clear_mask));
+                                possible_bits.insert(cv1, clear_mask);
+                                let mv = next_val;
+                                next_val += 1;
+                                new_insts.push(IrInst::BinOp {
+                                    dst: mv,
+                                    op: IrBinOp::BitAnd,
+                                    mode,
+                                    ty: IrType::Int(it),
+                                    lhs: base_aff.base,
+                                    rhs: cv1,
+                                    site_id,
+                                });
+                                bit_defs
+                                    .insert(mv, (IrBinOp::BitAnd, base_aff.base, clear_mask, it));
+                                let cv2 = next_val;
+                                next_val += 1;
+                                new_insts.push(IrInst::ConstInt {
+                                    dst: cv2,
+                                    ty: IrType::Int(it),
+                                    val: new_set as i64,
+                                });
+                                const_ints.insert(cv2, (it, new_set));
+                                possible_bits.insert(cv2, new_set);
+                                new_insts.push(IrInst::BinOp {
+                                    dst,
+                                    op: IrBinOp::BitOr,
+                                    mode,
+                                    ty: IrType::Int(it),
+                                    lhs: mv,
+                                    rhs: cv2,
+                                    site_id,
+                                });
+                                bit_defs.insert(dst, (IrBinOp::BitOr, mv, new_set, it));
+                                affine_defs.insert(
+                                    dst,
+                                    BitAffine {
+                                        base: base_aff.base,
+                                        keep: new_keep,
+                                        set: new_set,
+                                        depth: 2,
+                                        it,
+                                    },
+                                );
+                            }
+                            changed = true;
+                            continue;
+                        }
+                        affine_defs.insert(
+                            dst,
+                            BitAffine {
+                                base: base_aff.base,
+                                keep: new_keep,
+                                set: new_set,
+                                depth: new_depth,
+                                it,
+                            },
+                        );
+                        bit_defs.insert(dst, (op, mid, c2, it));
+                        new_insts.push(inst);
+                        continue;
+                    }
+
+                    // 1c. Chained `BitXor`: `(x ^ c1) ^ c2 -> x ^ (c1 ^ c2)`.
                     if let Some(&(op1, base, c1, it1)) = bit_defs.get(&mid)
                         && op1 == op
                         && it1 == it
                     {
-                        let comb = match op {
-                            IrBinOp::BitAnd => (c1 & c2) & int_mask(it),
-                            IrBinOp::BitOr => (c1 | c2) & int_mask(it),
-                            IrBinOp::BitXor => (c1 ^ c2) & int_mask(it),
-                            _ => unreachable!(),
-                        };
+                        let comb = (c1 ^ c2) & full;
                         let cv = next_val;
                         next_val += 1;
                         new_insts.push(IrInst::ConstInt {
@@ -269,7 +619,7 @@ fn fold_chained_and_distributive_bitwise(func: &mut IrFunction) -> bool {
                     && canon_of(b1) == canon_of(b2)
                 {
                     let base = canon_of(b1);
-                    let comb = (c1 | c2) & int_mask(it);
+                    let comb = (c1 | c2) & full;
                     let cv = next_val;
                     next_val += 1;
                     new_insts.push(IrInst::ConstInt {
@@ -291,12 +641,43 @@ fn fold_chained_and_distributive_bitwise(func: &mut IrFunction) -> bool {
                     changed = true;
                     continue;
                 }
+
+                // 3. Track non-const `(x & m) | term` chains for downstream mask coalescing (#962).
+                if op == IrBinOp::BitOr {
+                    let try_chain =
+                        |cand: ValueId,
+                         other: ValueId|
+                         -> Option<(ValueId, u64, Vec<ValueId>, IntType)> {
+                            if let Some((bx, bm, mut terms, it1)) =
+                                masked_or_chains.get(&cand).cloned()
+                                && it1 == it
+                                && terms.len() < 8
+                            {
+                                terms.push(other);
+                                return Some((bx, bm, terms, it));
+                            }
+                            if let Some(&aff) = affine_defs.get(&cand)
+                                && aff.it == it
+                                && aff.set == 0
+                                && aff.keep != full
+                            {
+                                return Some((aff.base, aff.keep, vec![other], it));
+                            }
+                            None
+                        };
+                    if let Some(chain) = try_chain(lhs, rhs).or_else(|| try_chain(rhs, lhs)) {
+                        masked_or_chains.insert(dst, chain);
+                    }
+                }
             }
             new_insts.push(inst);
         }
         bb.insts = new_insts;
     }
     func.next_val = next_val;
+    if !val_remap.is_empty() {
+        super::apply_val_remap(func, &val_remap);
+    }
     changed
 }
 
@@ -745,5 +1126,164 @@ fn inst_dst_ty_mask(inst: &IrInst) -> Option<u64> {
         IrInst::LoadPtr { ty, .. } | IrInst::UnOp { ty, .. } => ty_mask(ty),
         IrInst::PortIn { .. } => Some(0xFF),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BasicBlock, LocalSlot};
+
+    #[test]
+    fn issue962_folds_mixed_affine_and_disjoint_masked_or_chains() {
+        let u8t = IrType::Int(IntType::U8);
+        // 1. Mixed affine chain: `((x | 0x01) & 0xFD) | 0x08` -> `(x & 0xFD) | 0x09`.
+        let mut f1 = IrFunction {
+            id: 0,
+            name: "affine".into(),
+            param_count: 1,
+            locals: vec![LocalSlot::new(0, "x".into(), u8t.clone(), false)],
+            ret_ty: u8t.clone(),
+            blocks: vec![BasicBlock {
+                id: 0,
+                insts: vec![
+                    IrInst::LoadLocal {
+                        dst: 0,
+                        slot: 0,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::ConstInt {
+                        dst: 1,
+                        ty: u8t.clone(),
+                        val: 0x01,
+                    },
+                    IrInst::BinOp {
+                        dst: 2,
+                        op: IrBinOp::BitOr,
+                        mode: ArithMode::Wrapping,
+                        ty: u8t.clone(),
+                        lhs: 0,
+                        rhs: 1,
+                        site_id: 0,
+                    },
+                    IrInst::ConstInt {
+                        dst: 3,
+                        ty: u8t.clone(),
+                        val: 0xFD,
+                    },
+                    IrInst::BinOp {
+                        dst: 4,
+                        op: IrBinOp::BitAnd,
+                        mode: ArithMode::Wrapping,
+                        ty: u8t.clone(),
+                        lhs: 2,
+                        rhs: 3,
+                        site_id: 0,
+                    },
+                    IrInst::ConstInt {
+                        dst: 5,
+                        ty: u8t.clone(),
+                        val: 0x08,
+                    },
+                    IrInst::BinOp {
+                        dst: 6,
+                        op: IrBinOp::BitOr,
+                        mode: ArithMode::Wrapping,
+                        ty: u8t.clone(),
+                        lhs: 4,
+                        rhs: 5,
+                        site_id: 0,
+                    },
+                ],
+                term: Terminator::Return(Some(6)),
+            }],
+            next_val: 7,
+            ..Default::default()
+        };
+        assert!(fold_chained_and_distributive_bitwise(&mut f1));
+        assert!(
+            f1.blocks[0]
+                .insts
+                .iter()
+                .any(|i| matches!(i, IrInst::ConstInt { val: 0x09, .. }))
+        );
+
+        // 2. Disjoint runtime masked-OR: `(((x & 0xF0) | (a & 0x0F)) & 0x0F)` -> `a & 0x0F`.
+        let mut f2 = IrFunction {
+            id: 0,
+            name: "disjoint".into(),
+            param_count: 2,
+            locals: vec![
+                LocalSlot::new(0, "x".into(), u8t.clone(), false),
+                LocalSlot::new(1, "a".into(), u8t.clone(), false),
+            ],
+            ret_ty: u8t.clone(),
+            blocks: vec![BasicBlock {
+                id: 0,
+                insts: vec![
+                    IrInst::LoadLocal {
+                        dst: 0,
+                        slot: 0,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::LoadLocal {
+                        dst: 1,
+                        slot: 1,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::ConstInt {
+                        dst: 2,
+                        ty: u8t.clone(),
+                        val: 0xF0,
+                    },
+                    IrInst::BinOp {
+                        dst: 3,
+                        op: IrBinOp::BitAnd,
+                        mode: ArithMode::Wrapping,
+                        ty: u8t.clone(),
+                        lhs: 0,
+                        rhs: 2,
+                        site_id: 0,
+                    },
+                    IrInst::ConstInt {
+                        dst: 4,
+                        ty: u8t.clone(),
+                        val: 0x0F,
+                    },
+                    IrInst::BinOp {
+                        dst: 5,
+                        op: IrBinOp::BitAnd,
+                        mode: ArithMode::Wrapping,
+                        ty: u8t.clone(),
+                        lhs: 1,
+                        rhs: 4,
+                        site_id: 0,
+                    },
+                    IrInst::BinOp {
+                        dst: 6,
+                        op: IrBinOp::BitOr,
+                        mode: ArithMode::Wrapping,
+                        ty: u8t.clone(),
+                        lhs: 3,
+                        rhs: 5,
+                        site_id: 0,
+                    },
+                    IrInst::BinOp {
+                        dst: 7,
+                        op: IrBinOp::BitAnd,
+                        mode: ArithMode::Wrapping,
+                        ty: u8t,
+                        lhs: 6,
+                        rhs: 4,
+                        site_id: 0,
+                    },
+                ],
+                term: Terminator::Return(Some(7)),
+            }],
+            next_val: 8,
+            ..Default::default()
+        };
+        assert!(fold_chained_and_distributive_bitwise(&mut f2));
+        assert!(matches!(f2.blocks[0].term, Terminator::Return(Some(5))));
     }
 }
