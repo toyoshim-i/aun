@@ -22,6 +22,7 @@ pub(crate) fn optimize_z80_specific_mir(program: &mut IrProgram, is_release: boo
     let machines = &program.machines;
     let globals = &program.globals;
     let externs = &program.externs;
+    let data_layout = program.data_layout();
     let fn_ret_tys: Vec<IrType> = program.functions.iter().map(|f| f.ret_ty.clone()).collect();
     let ext_ret_tys: Vec<Option<IrType>> = program
         .externs
@@ -39,8 +40,13 @@ pub(crate) fn optimize_z80_specific_mir(program: &mut IrProgram, is_release: boo
             is_release,
         );
         if coalesced_sib || coalesced_off {
-            aun_ir::loop_opt::schedule_loads_near_use_with_context(
-                func, structs, machines, globals, externs,
+            aun_ir::loop_opt::schedule_loads_near_use_with_layout(
+                func,
+                structs,
+                machines,
+                globals,
+                externs,
+                data_layout,
             );
         }
         colocate_div_rem(func);

@@ -8,7 +8,7 @@
 use crate::cfg::Cfg;
 use crate::{
     BasicBlock, BlockId, BranchHint, IrBinOp, IrFunction, IrInst, IrProgram, IrType, SlotId,
-    Terminator, ValueId,
+    TargetArch, Terminator, ValueId,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -194,9 +194,63 @@ pub fn can_alias_load_local_to_fn_reg<R: Copy + Eq>(
     last_use < next_clobber
 }
 
+/// Target-parameterized heuristics for [`allocate_cross_block_regs_with_policy`].
+///
+/// Defined exhaustively via [`CrossBlockRegAllocPolicy::for_arch`] so target-specific
+/// policies (such as caller-saved inline-asm clobber registers or loop weighting hints)
+/// are declared explicitly per ISA without raw architecture string checks in the allocator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CrossBlockRegAllocPolicy {
+    /// Caller-saved register name checked inside inline `asm!` operands/clobbers when
+    /// `caller_saved_regs > 0` (e.g. `Some("r12")` on ARM Cortex-M33).
+    pub caller_saved_clobber_reg: Option<&'static str>,
+    /// Floor inner-loop block weight when entered through an `unlikely` / cold branch so
+    /// hot inner loops inside cold outer arms still retain register priority (#520).
+    pub floor_cold_nested_loop_weight: bool,
+    /// Protect non-unlikely / `likely()` service-path values inside polling loops from
+    /// cold-arm base deprioritization (#927, #931).
+    pub boost_likely_service_loop_objs: bool,
+    /// Strongly prioritize loop-carried mutable slots in large multi-block loops (`body >= 12`).
+    pub boost_large_loop_carried_slots: bool,
+}
+
+impl CrossBlockRegAllocPolicy {
+    /// Explicit per-ISA cross-block register allocation policy (no wildcard arms).
+    pub const fn for_arch(arch: TargetArch) -> Self {
+        match arch {
+            TargetArch::Arm => Self {
+                caller_saved_clobber_reg: Some("r12"),
+                floor_cold_nested_loop_weight: false,
+                boost_likely_service_loop_objs: true,
+                boost_large_loop_carried_slots: false,
+            },
+            TargetArch::Pi32v2 => Self {
+                caller_saved_clobber_reg: None,
+                floor_cold_nested_loop_weight: true,
+                boost_likely_service_loop_objs: false,
+                boost_large_loop_carried_slots: true,
+            },
+            TargetArch::Z80
+            | TargetArch::Mcs51
+            | TargetArch::Mos6502
+            | TargetArch::Wdc65816
+            | TargetArch::Spc700
+            | TargetArch::M68k
+            | TargetArch::I8086
+            | TargetArch::Aarch64
+            | TargetArch::Wasm32 => Self {
+                caller_saved_clobber_reg: None,
+                floor_cold_nested_loop_weight: false,
+                boost_likely_service_loop_objs: false,
+                boost_large_loop_carried_slots: false,
+            },
+        }
+    }
+}
+
 /// Allocates up to `num_regs` callee-saved register indices (`0..num_regs`) for
 /// non-escaped scalar `LocalSlot`s and cross-block scalar SSA `ValueId`s in `func`.
-fn is_caller_saved_clobber_inst(inst: &IrInst) -> bool {
+fn is_caller_saved_clobber_inst(inst: &IrInst, clobber_reg: Option<&str>) -> bool {
     match inst {
         IrInst::Call { .. }
         | IrInst::CallIndirect { .. }
@@ -209,12 +263,15 @@ fn is_caller_saved_clobber_inst(inst: &IrInst) -> bool {
             ..
         } if *frac_bits > 0 && base.byte_size() == 4 => true,
         IrInst::InlineAsm(asm) => asm.clobbers.as_ref().is_none_or(|cs| {
+            let Some(reg) = clobber_reg else {
+                return true;
+            };
             cs.iter()
                 .map(String::as_str)
                 .chain(asm.inputs.iter().map(|(r, _, _)| r.as_str()))
                 .chain(asm.outputs.iter().map(|(r, _, _)| r.as_str()))
                 .chain(asm.dst.iter().map(|(r, _, _)| r.as_str()))
-                .any(|r| r == "r12")
+                .any(|r| r == reg)
         }),
         _ => false,
     }
@@ -250,6 +307,28 @@ pub fn allocate_cross_block_regs_with_caller_saved(
     max_scalar_bytes: u16,
     callee_saved_regs: u8,
     caller_saved_regs: u8,
+) -> CrossBlockRegAlloc {
+    let policy = CrossBlockRegAllocPolicy::for_arch(program.target_arch());
+    allocate_cross_block_regs_with_policy(
+        program,
+        func,
+        val_sizes,
+        max_scalar_bytes,
+        callee_saved_regs,
+        caller_saved_regs,
+        policy,
+    )
+}
+
+/// Runs function-wide cross-block register allocation with an explicit [`CrossBlockRegAllocPolicy`].
+pub fn allocate_cross_block_regs_with_policy(
+    program: &IrProgram,
+    func: &IrFunction,
+    val_sizes: &HashMap<ValueId, u16>,
+    max_scalar_bytes: u16,
+    callee_saved_regs: u8,
+    caller_saved_regs: u8,
+    policy: CrossBlockRegAllocPolicy,
 ) -> CrossBlockRegAlloc {
     let num_regs = callee_saved_regs.saturating_add(caller_saved_regs);
     if num_regs == 0 || func.blocks.is_empty() {
@@ -359,9 +438,7 @@ pub fn allocate_cross_block_regs_with_caller_saved(
                             (Some(BranchHint::Likely), false, true)
                             | (Some(BranchHint::Unlikely), true, false) => {
                                 // #520: a cold entry still executes the full inner loop.
-                                if loop_depth[dom_idx] < d
-                                    && program.target.as_ref().is_some_and(|t| t.arch == "pi32v2")
-                                {
+                                if loop_depth[dom_idx] < d && policy.floor_cold_nested_loop_weight {
                                     w = w.max(200);
                                 } else {
                                     has_unlikely_ancestor = true;
@@ -859,7 +936,7 @@ pub fn allocate_cross_block_regs_with_caller_saved(
                     && let Some(&last_u) = last_use_in_bb.get(dst)
                     && bb.insts[ii + 1..last_u.min(bb.insts.len())]
                         .iter()
-                        .any(is_caller_saved_clobber_inst)
+                        .any(|i| is_caller_saved_clobber_inst(i, policy.caller_saved_clobber_reg))
                 {
                     crosses_call[*so] = true;
                 }
@@ -868,7 +945,10 @@ pub fn allocate_cross_block_regs_with_caller_saved(
                     && let Some(Some(so)) = slot_to_obj.get(*slot as usize)
                     && let Some(&last_u) = last_use_in_bb.get(dst)
                     && last_u < bb.insts.len()
-                    && is_caller_saved_clobber_inst(&bb.insts[last_u])
+                    && is_caller_saved_clobber_inst(
+                        &bb.insts[last_u],
+                        policy.caller_saved_clobber_reg,
+                    )
                 {
                     crosses_call[*so] = true;
                 }
@@ -880,7 +960,8 @@ pub fn allocate_cross_block_regs_with_caller_saved(
                 continue;
             }
             let d_opt = inst_def_obj(inst, &slot_to_obj, &val_to_obj);
-            let clobbers_caller = caller_saved_regs > 0 && is_caller_saved_clobber_inst(inst);
+            let clobbers_caller = caller_saved_regs > 0
+                && is_caller_saved_clobber_inst(inst, policy.caller_saved_clobber_reg);
             if clobbers_caller {
                 live.for_each_set(|o| crosses_call[o] = true);
                 if let Some(d) = d_opt {
@@ -1253,7 +1334,7 @@ pub fn allocate_cross_block_regs_with_caller_saved(
     // ahead of cold-arm-only locals and constants (#927, #931).
     let mut service_bases = HashSet::new();
     let mut likely_hot_objs = HashSet::new();
-    if program.target.as_ref().is_some_and(|t| t.arch == "arm") {
+    if policy.boost_likely_service_loop_objs {
         // Mark blocks reached directly via the hot side of a `BranchHint::Likely`/`Unlikely`.
         let mut is_likely_target = vec![false; n_bbs];
         for (bi, bb) in func.blocks.iter().enumerate() {
@@ -1316,7 +1397,7 @@ pub fn allocate_cross_block_regs_with_caller_saved(
         obj_weight[o] = obj_weight[o].saturating_mul(2);
     }
 
-    if program.target.as_ref().is_some_and(|t| t.arch == "pi32v2") {
+    if policy.boost_large_loop_carried_slots {
         for lp in cfg.natural_loops() {
             if lp.body.len() < 12 {
                 continue;

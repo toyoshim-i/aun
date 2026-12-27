@@ -170,6 +170,7 @@ fn scan_template_worklist(
             pending_naked.push_back(eid);
         }
     }
+    let syntax = program.target_arch().asm_call_syntax();
     let mut has_indirect = false;
     let mut has_unknown = false;
 
@@ -235,13 +236,35 @@ fn scan_template_worklist(
             let mut parts = code.splitn(2, char::is_whitespace);
             let mnem = parts.next().unwrap_or("");
             let rest = parts.next().unwrap_or("").trim();
-            if mnem.eq_ignore_ascii_case("rst") {
+            if syntax
+                .unknown_branch_mnems
+                .iter()
+                .any(|m| mnem.eq_ignore_ascii_case(m))
+            {
                 *has_unknown = true;
                 continue;
             }
-            if !(mnem.eq_ignore_ascii_case("call")
-                || mnem.eq_ignore_ascii_case("jp")
-                || mnem.eq_ignore_ascii_case("jr"))
+            if syntax
+                .indirect_branch_mnems
+                .iter()
+                .any(|m| mnem.eq_ignore_ascii_case(m))
+            {
+                let target = rest.split(',').next_back().unwrap_or("").trim();
+                if syntax
+                    .indirect_return_reg
+                    .is_some_and(|ret_reg| target.eq_ignore_ascii_case(ret_reg))
+                {
+                    continue;
+                }
+                *has_indirect = true;
+                *has_unknown = true;
+                saw_indirect_here = true;
+                continue;
+            }
+            if !syntax
+                .call_or_jump_mnems
+                .iter()
+                .any(|m| mnem.eq_ignore_ascii_case(m))
             {
                 continue;
             }
@@ -249,9 +272,11 @@ fn scan_template_worklist(
             if target.is_empty() {
                 continue;
             }
-            if target.eq_ignore_ascii_case("(hl)")
-                || target.eq_ignore_ascii_case("(ix)")
-                || target.eq_ignore_ascii_case("(iy)")
+            if syntax
+                .indirect_operands
+                .iter()
+                .any(|op| target.eq_ignore_ascii_case(op))
+                || (syntax.paren_indirect_target && target.starts_with('('))
             {
                 *has_indirect = true;
                 *has_unknown = true;
@@ -290,8 +315,13 @@ fn scan_template_worklist(
             ) {
                 continue;
             }
-            // `jr` to an unresolved non-function target is a local label (e.g. external macro/sub-label).
-            if mnem.eq_ignore_ascii_case("jr") {
+            // Local branch mnemonics (e.g. `jr`, `sjmp`, `bra`) to an unresolved non-function
+            // target are local labels (e.g. external macro/sub-label).
+            if syntax
+                .local_branch_mnems
+                .iter()
+                .any(|m| mnem.eq_ignore_ascii_case(m))
+            {
                 continue;
             }
             // Known `no_callback` extern or non-trampoline compiler runtime helper.

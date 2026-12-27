@@ -148,6 +148,8 @@ pub struct OptConfig {
     pub fold_narrow_mul_shr16: bool,
     /// Keep cheap branch-specific halfword offsets near their uses.
     pub remat_u16_offsets: bool,
+    /// Recycle dead Phi spill slots immediately after per-function optimization.
+    pub recycle_phi_slots: bool,
     /// Target pointer and slice sizes used by memory alias / overlap analyses.
     pub data_layout: DataLayout,
 }
@@ -172,6 +174,7 @@ impl OptConfig {
             shifted_operands: false,
             fold_narrow_mul_shr16: false,
             remat_u16_offsets: false,
+            recycle_phi_slots: false,
             data_layout: TargetArch::Z80.data_layout(),
         }
     }
@@ -195,6 +198,7 @@ impl OptConfig {
             shifted_operands: false,
             fold_narrow_mul_shr16: false,
             remat_u16_offsets: false,
+            recycle_phi_slots: false,
             data_layout: TargetArch::Mcs51.data_layout(),
         }
     }
@@ -218,6 +222,7 @@ impl OptConfig {
             shifted_operands: false,
             fold_narrow_mul_shr16: false,
             remat_u16_offsets: false,
+            recycle_phi_slots: false,
             data_layout: TargetArch::Mos6502.data_layout(),
         }
     }
@@ -241,6 +246,7 @@ impl OptConfig {
             shifted_operands: false,
             fold_narrow_mul_shr16: false,
             remat_u16_offsets: false,
+            recycle_phi_slots: false,
             data_layout: TargetArch::Wdc65816.data_layout(),
         }
     }
@@ -265,6 +271,7 @@ impl OptConfig {
             shifted_operands: false,
             fold_narrow_mul_shr16: false,
             remat_u16_offsets: false,
+            recycle_phi_slots: false,
             data_layout: TargetArch::Spc700.data_layout(),
         }
     }
@@ -289,6 +296,7 @@ impl OptConfig {
             shifted_operands: false,
             fold_narrow_mul_shr16: false,
             remat_u16_offsets: false,
+            recycle_phi_slots: false,
             data_layout: TargetArch::M68k.data_layout(),
         }
     }
@@ -313,6 +321,7 @@ impl OptConfig {
             shifted_operands: false,
             fold_narrow_mul_shr16: false,
             remat_u16_offsets: false,
+            recycle_phi_slots: false,
             data_layout: TargetArch::I8086.data_layout(),
         }
     }
@@ -337,6 +346,7 @@ impl OptConfig {
             shifted_operands: true,
             fold_narrow_mul_shr16: true,
             remat_u16_offsets: true,
+            recycle_phi_slots: true,
             data_layout: TargetArch::Arm.data_layout(),
         }
     }
@@ -360,6 +370,7 @@ impl OptConfig {
             shifted_operands: true,
             fold_narrow_mul_shr16: false,
             remat_u16_offsets: false,
+            recycle_phi_slots: false,
             data_layout: TargetArch::Aarch64.data_layout(),
         }
     }
@@ -383,6 +394,7 @@ impl OptConfig {
             shifted_operands: false,
             fold_narrow_mul_shr16: false,
             remat_u16_offsets: false,
+            recycle_phi_slots: false,
             data_layout: TargetArch::Pi32v2.data_layout(),
         }
     }
@@ -406,6 +418,7 @@ impl OptConfig {
             shifted_operands: false,
             fold_narrow_mul_shr16: false,
             remat_u16_offsets: false,
+            recycle_phi_slots: false,
             data_layout: TargetArch::Wasm32.data_layout(),
         }
     }
@@ -480,7 +493,7 @@ pub fn optimize_program_with_cost_model(
         let fn_goal = func.opt_goal.unwrap_or(goal);
         optimize_function_for_goal(func, cfg, fn_goal);
     });
-    if program.target.as_ref().and_then(|t| t.resolved_arch().ok()) == Some(TargetArch::Arm) {
+    if cfg.recycle_phi_slots {
         crate::ssa::recycle_phi_slots(program);
     }
     fold_const_rom_loads(program, cfg);

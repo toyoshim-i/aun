@@ -701,6 +701,166 @@ impl TargetArch {
             | Self::Wasm32 => false,
         }
     }
+
+    /// Declarative inline-assembly call/jump syntax used by [`crate::call_graph`] when
+    /// scanning `asm!` templates and `#[naked]` bodies for interprocedural call edges.
+    pub const fn asm_call_syntax(self) -> &'static AsmCallSyntax {
+        match self {
+            Self::Z80 => &ASM_SYNTAX_Z80,
+            Self::Mcs51 => &ASM_SYNTAX_MCS51,
+            Self::Mos6502 => &ASM_SYNTAX_MOS6502,
+            Self::Wdc65816 => &ASM_SYNTAX_WDC65816,
+            Self::Spc700 => &ASM_SYNTAX_SPC700,
+            Self::M68k => &ASM_SYNTAX_M68K,
+            Self::I8086 => &ASM_SYNTAX_I8086,
+            Self::Arm => &ASM_SYNTAX_ARM,
+            Self::Aarch64 => &ASM_SYNTAX_AARCH64,
+            Self::Pi32v2 => &ASM_SYNTAX_PI32V2,
+            Self::Wasm32 => &ASM_SYNTAX_WASM32,
+        }
+    }
+}
+
+/// Per-ISA inline-assembly control-transfer syntax used by call-graph scanning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AsmCallSyntax {
+    /// Trap / software-interrupt mnemonics whose target is unknown (e.g. `rst`, `svc`, `int`).
+    pub unknown_branch_mnems: &'static [&'static str],
+    /// Direct call/jump mnemonics whose final operand may reference a function symbol.
+    pub call_or_jump_mnems: &'static [&'static str],
+    /// Short local-branch mnemonics where unresolved non-function labels are local (not unknown).
+    pub local_branch_mnems: &'static [&'static str],
+    /// Indirect branch/call mnemonics (e.g. `blx`, `bx`, `blr`, `br`, `call_indirect`).
+    pub indirect_branch_mnems: &'static [&'static str],
+    /// Indirect operand spellings that mark a `call_or_jump_mnems` instruction as indirect.
+    pub indirect_operands: &'static [&'static str],
+    /// Return register excluded from indirect call detection on `bx`/`br` (e.g. `Some("lr")`).
+    pub indirect_return_reg: Option<&'static str>,
+    /// Treat parenthesized branch targets (e.g. `jmp ($1234)`) as indirect transfers.
+    pub paren_indirect_target: bool,
+}
+
+static ASM_SYNTAX_Z80: AsmCallSyntax = AsmCallSyntax {
+    unknown_branch_mnems: &["rst"],
+    call_or_jump_mnems: &["call", "jp", "jr"],
+    local_branch_mnems: &["jr"],
+    indirect_branch_mnems: &[],
+    indirect_operands: &["(hl)", "(ix)", "(iy)"],
+    indirect_return_reg: None,
+    paren_indirect_target: false,
+};
+
+static ASM_SYNTAX_MCS51: AsmCallSyntax = AsmCallSyntax {
+    unknown_branch_mnems: &[],
+    call_or_jump_mnems: &["lcall", "acall", "ljmp", "ajmp", "sjmp"],
+    local_branch_mnems: &["sjmp"],
+    indirect_branch_mnems: &[],
+    indirect_operands: &["@a+dptr"],
+    indirect_return_reg: None,
+    paren_indirect_target: false,
+};
+
+static ASM_SYNTAX_MOS6502: AsmCallSyntax = AsmCallSyntax {
+    unknown_branch_mnems: &["brk"],
+    call_or_jump_mnems: &["jsr", "jmp"],
+    local_branch_mnems: &[],
+    indirect_branch_mnems: &[],
+    indirect_operands: &[],
+    indirect_return_reg: None,
+    paren_indirect_target: true,
+};
+
+static ASM_SYNTAX_WDC65816: AsmCallSyntax = AsmCallSyntax {
+    unknown_branch_mnems: &["brk", "cop"],
+    call_or_jump_mnems: &["jsr", "jsl", "jmp", "jml", "bra", "brl"],
+    local_branch_mnems: &["bra", "brl"],
+    indirect_branch_mnems: &[],
+    indirect_operands: &[],
+    indirect_return_reg: None,
+    paren_indirect_target: true,
+};
+
+static ASM_SYNTAX_SPC700: AsmCallSyntax = AsmCallSyntax {
+    unknown_branch_mnems: &["brk", "tcall", "pcall"],
+    call_or_jump_mnems: &["call", "jmp", "bra"],
+    local_branch_mnems: &["bra"],
+    indirect_branch_mnems: &[],
+    indirect_operands: &[],
+    indirect_return_reg: None,
+    paren_indirect_target: true,
+};
+
+static ASM_SYNTAX_M68K: AsmCallSyntax = AsmCallSyntax {
+    unknown_branch_mnems: &["trap"],
+    call_or_jump_mnems: &[
+        "jsr", "bsr", "bsr.s", "bsr.w", "jmp", "bra", "bra.s", "bra.w",
+    ],
+    local_branch_mnems: &["bra", "bra.s", "bra.w"],
+    indirect_branch_mnems: &[],
+    indirect_operands: &[],
+    indirect_return_reg: None,
+    paren_indirect_target: true,
+};
+
+static ASM_SYNTAX_I8086: AsmCallSyntax = AsmCallSyntax {
+    unknown_branch_mnems: &["int", "into"],
+    call_or_jump_mnems: &["call", "jmp"],
+    local_branch_mnems: &[],
+    indirect_branch_mnems: &[],
+    indirect_operands: &[],
+    indirect_return_reg: None,
+    paren_indirect_target: false,
+};
+
+static ASM_SYNTAX_ARM: AsmCallSyntax = AsmCallSyntax {
+    unknown_branch_mnems: &["svc", "bkpt"],
+    call_or_jump_mnems: &["bl", "b", "b.w"],
+    local_branch_mnems: &[],
+    indirect_branch_mnems: &["blx", "bx"],
+    indirect_operands: &[],
+    indirect_return_reg: Some("lr"),
+    paren_indirect_target: false,
+};
+
+static ASM_SYNTAX_AARCH64: AsmCallSyntax = AsmCallSyntax {
+    unknown_branch_mnems: &["svc", "brk"],
+    call_or_jump_mnems: &["bl", "b"],
+    local_branch_mnems: &[],
+    indirect_branch_mnems: &["blr", "br"],
+    indirect_operands: &[],
+    indirect_return_reg: Some("x30"),
+    paren_indirect_target: false,
+};
+
+static ASM_SYNTAX_PI32V2: AsmCallSyntax = AsmCallSyntax {
+    unknown_branch_mnems: &["swi"],
+    call_or_jump_mnems: &["call", "goto"],
+    local_branch_mnems: &[],
+    indirect_branch_mnems: &[],
+    indirect_operands: &[],
+    indirect_return_reg: None,
+    paren_indirect_target: false,
+};
+
+static ASM_SYNTAX_WASM32: AsmCallSyntax = AsmCallSyntax {
+    unknown_branch_mnems: &[],
+    call_or_jump_mnems: &["call"],
+    local_branch_mnems: &[],
+    indirect_branch_mnems: &["call_indirect"],
+    indirect_operands: &[],
+    indirect_return_reg: None,
+    paren_indirect_target: false,
+};
+
+impl IrProgram {
+    /// Resolves this program's target architecture, defaulting to [`TargetArch::Z80`] when no
+    /// explicit `target` block is attached (e.g. synthetic unit-test IR).
+    pub fn target_arch(&self) -> TargetArch {
+        self.target
+            .as_ref()
+            .and_then(|t| t.resolved_arch().ok())
+            .unwrap_or(TargetArch::Z80)
+    }
 }
 
 /// Uniform backend entrypoint implemented by all 11 ISA crates.

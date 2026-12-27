@@ -15,6 +15,30 @@ use crate::*;
 use std::collections::HashSet;
 use std::ops::Deref;
 
+/// Strategy for lowering short diamond branches into `IrInst::Select`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectFormMode {
+    /// Form selects directly without re-promoting destroyed slots to SSA.
+    Basic,
+    /// Re-promote slots to SSA around select formation so multi-branch selects fold cleanly.
+    SsaRepromote {
+        /// Preserve local load rematerialization behavior from `OptConfig`.
+        use_opt_remat: bool,
+        /// Allow promoting constant-only branches into selects.
+        promote_consts: bool,
+    },
+}
+
+/// Strategy for scalar expression scheduling after loop optimization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScalarScheduleMode {
+    None,
+    /// Sink product chains, hoist butterfly pairs, and share cubic differences (32-bit DSP/ARM).
+    ProductAndButterfly,
+    /// Split loop shadows, fold sign decrements, and sink scalar temps.
+    LoopShadowAndSink,
+}
+
 /// Declarative per-ISA middle-end optimization profile.
 ///
 /// Defined via an exhaustive `match` in [`TargetArch::opt_profile`] so adding a new
@@ -47,8 +71,12 @@ pub struct TargetOptProfile {
     /// Backends that lower `IrInst::Select` natively (e.g. WASM `select`, AArch64 `csel`,
     /// ARM `it`/`ite`) set this to their native scalar width (`4` or `8`).
     pub max_native_select_bytes: u16,
-    /// Schedule scalar arithmetic to reduce peak live temporaries before allocation.
-    pub schedule_scalar_temps: bool,
+    /// Strategy used when `max_native_select_bytes > 0` in release builds.
+    pub select_form_mode: SelectFormMode,
+    /// Scalar arithmetic scheduler run after `post_loop_hook` in release builds.
+    pub scalar_schedule_mode: ScalarScheduleMode,
+    /// Optional default target variant synthesized when preparing a target-less program.
+    pub default_target_variant: Option<&'static str>,
 }
 
 impl TargetArch {
@@ -69,7 +97,9 @@ impl TargetArch {
                 disable_inlining_in_debug: false,
                 default_whole_program_bin_dce: false,
                 max_native_select_bytes: 0,
-                schedule_scalar_temps: false,
+                select_form_mode: SelectFormMode::Basic,
+                scalar_schedule_mode: ScalarScheduleMode::None,
+                default_target_variant: None,
             },
             TargetArch::Mcs51 => TargetOptProfile {
                 opt_config: OptConfig::mcs51(),
@@ -82,7 +112,9 @@ impl TargetArch {
                 disable_inlining_in_debug: true,
                 default_whole_program_bin_dce: true,
                 max_native_select_bytes: 0,
-                schedule_scalar_temps: false,
+                select_form_mode: SelectFormMode::Basic,
+                scalar_schedule_mode: ScalarScheduleMode::None,
+                default_target_variant: None,
             },
             TargetArch::Mos6502 => TargetOptProfile {
                 opt_config: OptConfig::mos6502(),
@@ -99,7 +131,9 @@ impl TargetArch {
                 disable_inlining_in_debug: true,
                 default_whole_program_bin_dce: true,
                 max_native_select_bytes: 0,
-                schedule_scalar_temps: false,
+                select_form_mode: SelectFormMode::Basic,
+                scalar_schedule_mode: ScalarScheduleMode::None,
+                default_target_variant: None,
             },
             TargetArch::Wdc65816 => TargetOptProfile {
                 opt_config: OptConfig::wdc65816(),
@@ -112,7 +146,9 @@ impl TargetArch {
                 disable_inlining_in_debug: true,
                 default_whole_program_bin_dce: true,
                 max_native_select_bytes: 0,
-                schedule_scalar_temps: false,
+                select_form_mode: SelectFormMode::Basic,
+                scalar_schedule_mode: ScalarScheduleMode::None,
+                default_target_variant: None,
             },
             TargetArch::Spc700 => TargetOptProfile {
                 opt_config: OptConfig::spc700(),
@@ -125,7 +161,9 @@ impl TargetArch {
                 disable_inlining_in_debug: true,
                 default_whole_program_bin_dce: true,
                 max_native_select_bytes: 0,
-                schedule_scalar_temps: false,
+                select_form_mode: SelectFormMode::Basic,
+                scalar_schedule_mode: ScalarScheduleMode::None,
+                default_target_variant: None,
             },
             TargetArch::M68k => TargetOptProfile {
                 opt_config: OptConfig::m68k(),
@@ -139,7 +177,9 @@ impl TargetArch {
                 disable_inlining_in_debug: true,
                 default_whole_program_bin_dce: true,
                 max_native_select_bytes: 0,
-                schedule_scalar_temps: false,
+                select_form_mode: SelectFormMode::Basic,
+                scalar_schedule_mode: ScalarScheduleMode::None,
+                default_target_variant: None,
             },
             TargetArch::I8086 => TargetOptProfile {
                 opt_config: OptConfig::i8086(),
@@ -153,7 +193,9 @@ impl TargetArch {
                 disable_inlining_in_debug: true,
                 default_whole_program_bin_dce: true,
                 max_native_select_bytes: 0,
-                schedule_scalar_temps: false,
+                select_form_mode: SelectFormMode::Basic,
+                scalar_schedule_mode: ScalarScheduleMode::None,
+                default_target_variant: None,
             },
             TargetArch::Arm => TargetOptProfile {
                 opt_config: OptConfig::arm(),
@@ -166,7 +208,12 @@ impl TargetArch {
                 disable_inlining_in_debug: true,
                 default_whole_program_bin_dce: true,
                 max_native_select_bytes: 4,
-                schedule_scalar_temps: true,
+                select_form_mode: SelectFormMode::SsaRepromote {
+                    use_opt_remat: true,
+                    promote_consts: false,
+                },
+                scalar_schedule_mode: ScalarScheduleMode::ProductAndButterfly,
+                default_target_variant: None,
             },
             TargetArch::Aarch64 => TargetOptProfile {
                 opt_config: OptConfig::aarch64(),
@@ -180,7 +227,9 @@ impl TargetArch {
                 // Hosted library modules export all `pub fn`s without requiring `main`.
                 default_whole_program_bin_dce: false,
                 max_native_select_bytes: 8,
-                schedule_scalar_temps: false,
+                select_form_mode: SelectFormMode::Basic,
+                scalar_schedule_mode: ScalarScheduleMode::None,
+                default_target_variant: None,
             },
             TargetArch::Pi32v2 => TargetOptProfile {
                 opt_config: OptConfig::pi32v2(),
@@ -194,7 +243,12 @@ impl TargetArch {
                 // Linkable firmware modules export all `pub fn`s without requiring `main`.
                 default_whole_program_bin_dce: false,
                 max_native_select_bytes: 4,
-                schedule_scalar_temps: true,
+                select_form_mode: SelectFormMode::SsaRepromote {
+                    use_opt_remat: false,
+                    promote_consts: true,
+                },
+                scalar_schedule_mode: ScalarScheduleMode::LoopShadowAndSink,
+                default_target_variant: Some("r3"),
             },
             TargetArch::Wasm32 => TargetOptProfile {
                 opt_config: OptConfig::wasm32(),
@@ -208,7 +262,9 @@ impl TargetArch {
                 // Standalone/linkable Wasm modules export all `pub fn`s without requiring `main`.
                 default_whole_program_bin_dce: false,
                 max_native_select_bytes: 4,
-                schedule_scalar_temps: false,
+                select_form_mode: SelectFormMode::Basic,
+                scalar_schedule_mode: ScalarScheduleMode::None,
+                default_target_variant: None,
             },
         }
     }
@@ -340,11 +396,14 @@ where
     });
     let profile = arch.opt_profile();
     let mut prog = program.clone();
-    if prog.target.is_none() && arch == TargetArch::Pi32v2 {
+    if prog.target.is_none()
+        && let Some(variant) = profile.default_target_variant
+    {
+        let canonical = arch.canonical_name().to_string();
         prog.target = Some(crate::TargetDef {
-            name: "pi32v2".to_string(),
-            arch: "pi32v2".to_string(),
-            variant: Some("r3".to_string()),
+            name: canonical.clone(),
+            arch: canonical,
+            variant: Some(variant.to_string()),
             spaces: Vec::new(),
             stacks: Vec::new(),
             bank_groups: Vec::new(),
@@ -420,32 +479,45 @@ where
     }
 
     if opts.release && profile.max_native_select_bytes > 0 {
-        if arch == TargetArch::Pi32v2 {
-            crate::select::form_selects_with_ssa_repromote(
-                &mut prog,
-                profile.max_native_select_bytes,
-            );
-        } else if arch == TargetArch::Arm {
-            crate::select::form_selects_with_ssa_repromote_opts(
-                &mut prog,
-                profile.max_native_select_bytes,
-                opt_config.rematerialize_local_loads,
-                false,
-            );
-        } else {
-            crate::select::form_selects(&mut prog, profile.max_native_select_bytes);
+        match profile.select_form_mode {
+            SelectFormMode::Basic => {
+                crate::select::form_selects(&mut prog, profile.max_native_select_bytes);
+            }
+            SelectFormMode::SsaRepromote {
+                use_opt_remat: false,
+                promote_consts: true,
+            } => {
+                crate::select::form_selects_with_ssa_repromote(
+                    &mut prog,
+                    profile.max_native_select_bytes,
+                );
+            }
+            SelectFormMode::SsaRepromote {
+                use_opt_remat,
+                promote_consts,
+            } => {
+                crate::select::form_selects_with_ssa_repromote_opts(
+                    &mut prog,
+                    profile.max_native_select_bytes,
+                    use_opt_remat && opt_config.rematerialize_local_loads,
+                    promote_consts,
+                );
+            }
         }
     }
 
     post_loop_hook(&mut prog);
 
-    if opts.release && profile.schedule_scalar_temps {
-        crate::parallel::par_for_each_mut_vec(&mut prog.functions, |_, func| {
-            if arch == TargetArch::Arm {
+    if opts.release && profile.scalar_schedule_mode != ScalarScheduleMode::None {
+        let mode = profile.scalar_schedule_mode;
+        crate::parallel::par_for_each_mut_vec(&mut prog.functions, |_, func| match mode {
+            ScalarScheduleMode::None => {}
+            ScalarScheduleMode::ProductAndButterfly => {
                 crate::schedule::sink_product_chains(func);
                 crate::schedule::hoist_butterfly_pairs(func);
                 crate::cubic::share_differences(func);
-            } else {
+            }
+            ScalarScheduleMode::LoopShadowAndSink => {
                 crate::loop_shadow::split(func);
                 crate::schedule::fold_sign_decrements(func);
                 crate::schedule::sink_scalar_temps(func);
