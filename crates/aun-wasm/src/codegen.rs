@@ -17,15 +17,8 @@ use aun_ir::{
 };
 use std::collections::{BTreeMap, HashMap};
 
-/// State storage model (matches `aun-aarch64` and `aun-pi32v2`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum StateModel {
-    /// Static linear-memory `__aun_ram` data segment; exported `pub fn`s keep exact signatures.
-    #[default]
-    StaticBss,
-    /// Caller passes `ctx: i32` linear-memory pointer as the first argument; exports `aun_state_init(ctx)`.
-    Context,
-}
+/// State storage model (shared with `aun-aarch64` and `aun-pi32v2`).
+pub use aun_ir::backend::StateModel;
 
 /// Output artifact format for `aun-wasm`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

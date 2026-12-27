@@ -26,15 +26,7 @@ pub enum AsmDialect {
 }
 
 /// How the module's *Uchiguri* static state buffer is supplied at runtime.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum StateModel {
-    /// Default: static `.data`/`.bss` buffer (`__aun_ram`) loaded via PIC `adrp`/`add` into `x19`.
-    #[default]
-    StaticBss,
-    /// Multi-instance / thread-safe: caller passes `void *ctx` in `x0` (moved to `x19`),
-    /// initialized via `aun_state_init(void *ctx)`.
-    Context,
-}
+pub use aun_ir::backend::StateModel;
 
 #[derive(Debug, Clone)]
 pub struct CompileOptions {

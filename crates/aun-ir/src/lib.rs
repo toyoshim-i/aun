@@ -3,6 +3,7 @@
 pub mod backend;
 pub mod bcd;
 pub mod blob_synth;
+pub mod c_header;
 pub mod call_graph;
 pub mod cfg;
 pub mod checks;

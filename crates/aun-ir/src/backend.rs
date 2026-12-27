@@ -135,6 +135,18 @@ pub enum RamBaseSetting {
     Auto,
 }
 
+/// How a linkable module's *Uchiguri* static state buffer is supplied at runtime
+/// (shared across `aun-aarch64`, `aun-pi32v2`, and `aun-wasm`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StateModel {
+    /// Default: static `.data`/`.bss` (or linear-memory) buffer; exported `pub fn`s keep exact signatures.
+    #[default]
+    StaticBss,
+    /// Multi-instance / reentrant: caller passes `void *ctx` as the first argument;
+    /// module exports `aun_state_init(void *ctx)`.
+    Context,
+}
+
 /// User-declared stack contracts (from `#[stack(N)]` on `extern "asm"` or
 /// `[stack.externs]` / `[stack.indirect]` in `aun.toml`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
