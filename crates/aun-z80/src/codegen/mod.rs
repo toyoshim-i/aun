@@ -21,7 +21,7 @@ use crate::CompileOptions;
 pub use crate::analysis::z80_sym;
 use crate::analysis::{ConstAddrSrc, FnAnalysis, ProgramAnalysis};
 use crate::lir::{LirEmission, Reg8, Reg16};
-use crate::overlay::{ExternalAsm, LoadOpSpec, OverlayOwner, OverlayPlan};
+use crate::overlay::{ExternalAsm, LoadOpSpec, OverlayPlan};
 use crate::regalloc::{RegLoc, RegMask};
 use crate::uchiguri::RamLayout;
 use aun_ir::*;
@@ -1687,12 +1687,7 @@ pub fn emit_z80_lir_with_overlays(
         .globals
         .iter()
         .enumerate()
-        .filter(|(gid, g)| {
-            g.in_rom
-                && !g.is_extern
-                && plan.rom_global_owner.get(*gid) == Some(&OverlayOwner::Resident)
-                && (!g.name.starts_with("__aun_bcd_lit_") || referenced_rom_gids.contains(gid))
-        })
+        .filter(|(gid, g)| plan.is_resident_rom_emitted(g, *gid, referenced_rom_gids.contains(gid)))
         .map(|(gid, _)| gid)
         .collect();
     let mut skip_next_bndry = false;
