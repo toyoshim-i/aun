@@ -220,6 +220,13 @@ impl<'a> FnLowerer<'a> {
                             // Shared machine method `Machine::method`
                             let shared_name = format!("{}::{method}", mdef.name);
                             if let Some(sig) = self.checker.fn_sigs.get(&shared_name).cloned() {
+                                let mtail =
+                                    Span::new(expr.span.file_id, receiver.span.end, expr.span.end);
+                                self.record_sig_ref(
+                                    mtail,
+                                    &sig,
+                                    crate::semantic::RefSpanKind::MemberTail,
+                                );
                                 let mut call_args = vec![raddr];
                                 for (arg, exp) in args.iter().zip(sig.params.iter().skip(1)) {
                                     let (av, _) = self.lower_expr(arg, Some(exp))?;
@@ -827,6 +834,13 @@ impl<'a> FnLowerer<'a> {
                             let sdef = self.checker.program.structs[sid as usize].clone();
                             let mangled = format!("{name}::{method}", name = sdef.name);
                             if let Some(sig) = self.checker.fn_sigs.get(&mangled).cloned() {
+                                let mtail =
+                                    Span::new(expr.span.file_id, receiver.span.end, expr.span.end);
+                                self.record_sig_ref(
+                                    mtail,
+                                    &sig,
+                                    crate::semantic::RefSpanKind::MemberTail,
+                                );
                                 if let Some(IrType::Ref {
                                     mutable: self_mut, ..
                                 }) = sig.params.first()
@@ -911,6 +925,13 @@ impl<'a> FnLowerer<'a> {
                             let tname = name.clone();
                             let mangled = format!("{tname}::{method}");
                             if let Some(sig) = self.checker.fn_sigs.get(&mangled).cloned() {
+                                let mtail =
+                                    Span::new(expr.span.file_id, receiver.span.end, expr.span.end);
+                                self.record_sig_ref(
+                                    mtail,
+                                    &sig,
+                                    crate::semantic::RefSpanKind::MemberTail,
+                                );
                                 let ety = IrType::Enum {
                                     name: tname.clone(),
                                     repr,
@@ -941,6 +962,13 @@ impl<'a> FnLowerer<'a> {
                         let sdef = self.checker.program.structs[*sid as usize].clone();
                         let mangled = format!("{}::{method}", sdef.name);
                         if let Some(sig) = self.checker.fn_sigs.get(&mangled).cloned() {
+                            let mtail =
+                                Span::new(expr.span.file_id, receiver.span.end, expr.span.end);
+                            self.record_sig_ref(
+                                mtail,
+                                &sig,
+                                crate::semantic::RefSpanKind::MemberTail,
+                            );
                             return self.lower_impl_method_call(
                                 &sdef.name,
                                 method,
@@ -981,6 +1009,13 @@ impl<'a> FnLowerer<'a> {
                         let tname = name.clone();
                         let mangled = format!("{tname}::{method}");
                         if let Some(sig) = self.checker.fn_sigs.get(&mangled).cloned() {
+                            let mtail =
+                                Span::new(expr.span.file_id, receiver.span.end, expr.span.end);
+                            self.record_sig_ref(
+                                mtail,
+                                &sig,
+                                crate::semantic::RefSpanKind::MemberTail,
+                            );
                             return self.lower_impl_method_call(
                                 &tname,
                                 method,

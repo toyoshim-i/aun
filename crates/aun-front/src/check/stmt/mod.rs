@@ -266,16 +266,19 @@ impl<'a> FnLowerer<'a> {
                         slot,
                         ty,
                         mutable: false,
+                        def_id: None,
                     },
                 );
             }
         }
+        self.register_fn_params(f);
         let body_stmts = if rdepth_skip_first_stmt {
             &f.body.stmts[1..]
         } else {
             &f.body.stmts[..]
         };
         if let Some((sret_slot, agg_ty)) = self.sret.clone() {
+            self.block_span_stack.push(f.body.span);
             self.scopes.push(HashMap::new());
             for stmt in body_stmts {
                 if self.is_terminated() {
@@ -305,6 +308,7 @@ impl<'a> FnLowerer<'a> {
                 }
             }
             self.scopes.pop();
+            self.block_span_stack.pop();
             return;
         }
         let ret_ty = self.logical_ret_ty();
@@ -377,6 +381,7 @@ impl<'a> FnLowerer<'a> {
         block: &Block,
         expected: Option<&IrType>,
     ) -> Option<(ValueId, IrType)> {
+        self.block_span_stack.push(block.span);
         self.scopes.push(HashMap::new());
         let outer_borrow_slots: Vec<SlotId> =
             self.active_ref_borrows.iter().map(|(_, s, _)| *s).collect();
@@ -399,6 +404,7 @@ impl<'a> FnLowerer<'a> {
         self.active_ref_borrows
             .retain(|(_, s, _)| outer_borrow_slots.contains(s));
         self.scopes.pop();
+        self.block_span_stack.pop();
         res
     }
 
@@ -749,7 +755,14 @@ impl<'a> FnLowerer<'a> {
                     });
                     self.cursor_locals
                         .insert(ptr_slot, (rem_slot, is_cursor_mut));
-                    self.bind_local(name.clone(), ptr_slot, ptr_ty, *mutable);
+                    self.bind_local_semantic(
+                        name.clone(),
+                        ptr_slot,
+                        ptr_ty,
+                        *mutable,
+                        *span,
+                        ty.is_none(),
+                    );
                     return;
                 }
                 let (declared, declared_range, declared_elem_range) = match ty.as_ref() {
@@ -794,7 +807,14 @@ impl<'a> FnLowerer<'a> {
                         self.local_elem_ranges.insert(slot, er);
                     }
                     // Bind only after lowering `init` so shadowing preserves old bindings cleanly.
-                    self.bind_local(name.clone(), slot, agg_ty, *mutable);
+                    self.bind_local_semantic(
+                        name.clone(),
+                        slot,
+                        agg_ty,
+                        *mutable,
+                        *span,
+                        ty.is_none(),
+                    );
                     return;
                 }
                 let prev_exp_range = self.expected_range;
@@ -823,7 +843,13 @@ impl<'a> FnLowerer<'a> {
                     (raw_val, init_ty)
                 };
                 let init_borrows = self.extract_borrow_places(init);
-                let slot = self.alloc_local(name.clone(), final_ty.clone(), *mutable);
+                let slot = self.alloc_local_semantic(
+                    name.clone(),
+                    final_ty.clone(),
+                    *mutable,
+                    *span,
+                    ty.is_none(),
+                );
                 if !init_borrows.is_empty()
                     && matches!(
                         final_ty,
@@ -879,6 +905,7 @@ impl<'a> FnLowerer<'a> {
                     && let Some(v) = self.lookup_var(name)
                     && v.ty.is_scalar()
                 {
+                    self.record_var_ref(target.span, &v);
                     if !v.mutable {
                         self.checker
                             .error("cannot assign to immutable place", *span);
@@ -1001,6 +1028,7 @@ impl<'a> FnLowerer<'a> {
                                 );
                                 return;
                             };
+                            self.record_field_ref(base.span, target.span, &base_ty, field, None);
                             self.lower_bitfield_assign(base_addr, &bf, *op, value, b_vol, *span);
                             return;
                         }
@@ -1347,8 +1375,11 @@ impl<'a> FnLowerer<'a> {
                     );
                     return;
                 }
+                self.block_span_stack.push(body.span);
                 self.scopes.push(HashMap::new());
-                let idx_slot = self.alloc_local(var.clone(), sty.clone(), true);
+                let idx_slot =
+                    self.alloc_local_semantic(var.clone(), sty.clone(), true, *span, false);
+                self.block_span_stack.pop();
                 self.emit(IrInst::StoreLocal {
                     slot: idx_slot,
                     val: sval,
@@ -2025,6 +2056,10 @@ impl<'a> FnLowerer<'a> {
         match &expr.kind {
             ExprKind::Ident(name) => {
                 if let Some(v) = self.lookup_var(name) {
+                    self.record_var_ref(expr.span, &v);
+                    self.checker
+                        .semantic
+                        .record_expr_type(expr.span, &v.ty, &self.checker.program);
                     let addr = self.fresh_val();
                     self.emit(IrInst::AddrLocal {
                         dst: addr,
@@ -2032,6 +2067,10 @@ impl<'a> FnLowerer<'a> {
                     });
                     Some((addr, v.ty, v.mutable, false))
                 } else if let Some((gid, gty, gmut)) = self.lookup_state_global(name) {
+                    self.record_global_ref(expr.span, gid);
+                    self.checker
+                        .semantic
+                        .record_expr_type(expr.span, &gty, &self.checker.program);
                     self.check_global_irq_ownership(gid, name, expr.span);
                     let is_vol = self.checker.program.globals[gid as usize].volatile;
                     if let Some(space) = self.checker.program.globals[gid as usize].space.clone() {
@@ -2045,6 +2084,10 @@ impl<'a> FnLowerer<'a> {
                     Some((addr, gty, gmut, is_vol))
                 } else if let Some(&(gid, ref gty, gmut)) = self.checker.global_ids.get(name) {
                     let gty = gty.clone();
+                    self.record_global_ref(expr.span, gid);
+                    self.checker
+                        .semantic
+                        .record_expr_type(expr.span, &gty, &self.checker.program);
                     self.check_global_irq_ownership(gid, name, expr.span);
                     let is_vol = self.checker.program.globals[gid as usize].volatile;
                     if let Some(space) = self.checker.program.globals[gid as usize].space.clone() {

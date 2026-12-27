@@ -398,6 +398,9 @@ impl<'a> FnLowerer<'a> {
         expected: Option<&IrType>,
     ) -> Option<(ValueId, IrType)> {
         let (addr, ty) = self.lower_expr_inner(expr, expected)?;
+        self.checker
+            .semantic
+            .record_expr_type(expr.span, &ty, &self.checker.program);
         if let IrType::Bcd { digits } = ty
             && matches!(
                 expr.kind,
@@ -539,6 +542,7 @@ impl<'a> FnLowerer<'a> {
                     return Some((dst, ty));
                 }
                 if let Some((cty, cval)) = self.checker.consts.get(name).cloned() {
+                    self.record_const_ref(expr.span, name);
                     let dst = self.fresh_val();
                     if cty == IrType::Bool {
                         self.emit(IrInst::ConstBool {
@@ -558,6 +562,7 @@ impl<'a> FnLowerer<'a> {
                     return Some((dst, cty));
                 }
                 if let Some(v) = self.lookup_var(name) {
+                    self.record_var_ref(expr.span, &v);
                     if v.ty.is_scalar() {
                         let dst = self.fresh_val();
                         self.emit(IrInst::LoadLocal {
@@ -582,6 +587,7 @@ impl<'a> FnLowerer<'a> {
                     .lookup_state_global(name)
                     .or_else(|| self.checker.global_ids.get(name).cloned())
                 {
+                    self.record_global_ref(expr.span, gid);
                     self.check_global_irq_ownership(gid, name, expr.span);
                     if let Some(space) = self.checker.program.globals[gid as usize].space.clone() {
                         self.check_bank_mapped(&space, &format!("reading `{name}`"), expr.span);
@@ -608,6 +614,7 @@ impl<'a> FnLowerer<'a> {
                 if let Some(&IrType::FnPtr(sig_id)) = expected
                     && let Some(fn_sig) = self.checker.fn_sigs.get(name).cloned()
                 {
+                    self.record_sig_ref(expr.span, &fn_sig, crate::semantic::RefSpanKind::Exact);
                     return self.lower_fn_as_fn_ptr(name, &fn_sig, sig_id, expr.span);
                 }
                 self.checker
@@ -636,10 +643,9 @@ impl<'a> FnLowerer<'a> {
                     if let Some((repr, variants)) = self.checker.enums.get(&head)
                         && let Some(&val) = variants.get(&segs[1])
                     {
-                        let ty = IrType::Enum {
-                            name: head,
-                            repr: *repr,
-                        };
+                        let repr = *repr;
+                        self.record_enum_path_refs(expr.span, &head, &segs[1]);
+                        let ty = IrType::Enum { name: head, repr };
                         let dst = self.fresh_val();
                         self.emit(IrInst::ConstInt {
                             dst,
@@ -776,6 +782,7 @@ impl<'a> FnLowerer<'a> {
                         );
                         return None;
                     };
+                    self.record_field_ref(base.span, expr.span, &base_ty, field, None);
                     return Some(self.emit_bitfield_read(base_addr, &bf, is_vol, expr.span));
                 }
                 let (addr, ty, _, is_vol) = self.resolve_field_lvalue(

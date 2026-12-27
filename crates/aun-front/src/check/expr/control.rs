@@ -622,6 +622,7 @@ impl<'a> FnLowerer<'a> {
                             inner: Box::new(IrType::Machine(mid)),
                         },
                         mutable: false,
+                        def_id: None,
                     }
                 } else {
                     self.lookup_var("self")?

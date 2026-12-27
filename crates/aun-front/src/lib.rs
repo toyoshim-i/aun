@@ -8,11 +8,15 @@ pub mod manifest;
 pub mod monomorph;
 pub mod parser;
 pub mod resolve;
+pub mod semantic;
 mod stdlib;
 
 pub use check::Checker;
 pub use diag::{CompileError, Diagnostic, Severity, SourceFile, SourceLocation, SourceMap};
 pub use parser::Parser;
+pub use semantic::{
+    DefId, DefInfo, DefKind, LocalScopeEntry, MemberInfo, MemberKind, ResolvedRef, SemanticModel,
+};
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -28,6 +32,7 @@ pub struct AnalyzedProject {
     pub source_map: SourceMap,
     pub diagnostics: Vec<Diagnostic>,
     pub program: Option<aun_ir::IrProgram>,
+    pub semantic: SemanticModel,
 }
 
 fn read_source_with_overrides(
@@ -76,6 +81,7 @@ pub fn analyze_files_with_overrides(
             source_map,
             diagnostics,
             program: None,
+            semantic: SemanticModel::default(),
         };
     }
 
@@ -134,12 +140,13 @@ pub fn analyze_files_with_overrides(
         }
     }
 
-    if had_parse_error {
+    if units.is_empty() {
         return AnalyzedProject {
             parsed_files,
             source_map,
             diagnostics,
             program: None,
+            semantic: SemanticModel::default(),
         };
     }
 
@@ -151,35 +158,44 @@ pub fn analyze_files_with_overrides(
     let resolved = match resolved.and_then(monomorph::monomorphize_file) {
         Ok(r) => r,
         Err(diags) => {
-            diagnostics.extend(diags);
+            if !had_parse_error {
+                diagnostics.extend(diags);
+            }
             return AnalyzedProject {
                 parsed_files,
                 source_map,
                 diagnostics,
                 program: None,
+                semantic: SemanticModel::default(),
             };
         }
     };
 
-    match Checker::check_and_lower(&resolved) {
-        Ok(mut program) => {
-            program.source_files = source_map.paths();
-            AnalyzedProject {
-                parsed_files,
-                source_map,
-                diagnostics,
-                program: Some(program),
-            }
-        }
-        Err(diags) => {
-            diagnostics.extend(diags);
-            AnalyzedProject {
-                parsed_files,
-                source_map,
-                diagnostics,
-                program: None,
-            }
-        }
+    let (program, mut semantic, check_diags) = Checker::check_and_lower_with_semantic(&resolved);
+    semantic.refine_spans(&source_map);
+    if had_parse_error {
+        // Keep parser diagnostics authoritative without spamming cascading checker errors,
+        // while still returning the recovered partial `SemanticModel`.
+        return AnalyzedProject {
+            parsed_files,
+            source_map,
+            diagnostics,
+            program: None,
+            semantic,
+        };
+    }
+
+    diagnostics.extend(check_diags);
+    let program = program.map(|mut p| {
+        p.source_files = source_map.paths();
+        p
+    });
+    AnalyzedProject {
+        parsed_files,
+        source_map,
+        diagnostics,
+        program,
+        semantic,
     }
 }
 

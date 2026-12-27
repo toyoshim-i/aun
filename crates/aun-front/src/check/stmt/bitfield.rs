@@ -145,6 +145,7 @@ impl<'a> FnLowerer<'a> {
                 if let Some((_, fty, offset)) =
                     sdef.fields.iter().find(|(n, _, _)| n == field).cloned()
                 {
+                    self.record_field_ref(base.span, span, &IrType::Struct(sid), field, None);
                     let faddr = self.fresh_val();
                     self.emit(IrInst::FieldAddr {
                         dst: faddr,
@@ -168,6 +169,7 @@ impl<'a> FnLowerer<'a> {
                     .find(|(n, _, _)| n == field)
                     .cloned()
                 {
+                    self.record_field_ref(base.span, span, &IrType::Machine(mid), field, None);
                     let faddr = self.fresh_val();
                     self.emit(IrInst::FieldAddr {
                         dst: faddr,
@@ -191,11 +193,18 @@ impl<'a> FnLowerer<'a> {
                             .find(|(n, _, _)| n == field)
                             .cloned()
                         {
-                            found = Some((fty, rel_off));
+                            found = Some((anc_id, fty, rel_off));
                             break;
                         }
                     }
-                    if let Some((fty, rel_off)) = found {
+                    if let Some((anc_id, fty, rel_off)) = found {
+                        self.record_field_ref(
+                            base.span,
+                            span,
+                            &IrType::Machine(mid),
+                            field,
+                            Some(anc_id),
+                        );
                         let faddr = self.fresh_val();
                         self.emit(IrInst::FieldAddr {
                             dst: faddr,

@@ -804,6 +804,7 @@ impl<'a> FnLowerer<'a> {
                         }
                         return None;
                     };
+                    self.record_sig_ref(callee.span, &sig, crate::semantic::RefSpanKind::Exact);
                     return self.lower_fn_sig_call(name, sig, Vec::new(), args, 0, expr.span);
                 }
 
@@ -862,6 +863,11 @@ impl<'a> FnLowerer<'a> {
                     let head = self.checker.resolve_self_name(&segs[0]).to_string();
                     let mangled = format!("{head}::{}", segs[1]);
                     if let Some(sig) = self.checker.fn_sigs.get(&mangled).cloned() {
+                        self.record_sig_ref(
+                            callee.span,
+                            &sig,
+                            crate::semantic::RefSpanKind::PathTail,
+                        );
                         return self.lower_fn_sig_call(
                             &mangled,
                             sig,

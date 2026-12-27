@@ -48,6 +48,7 @@ struct VarInfo {
     pub(super) slot: SlotId,
     pub(super) ty: IrType,
     pub(super) mutable: bool,
+    pub(super) def_id: Option<crate::semantic::DefId>,
 }
 
 /// Place path used for second-class alias/borrow checking in call arguments.
@@ -156,6 +157,8 @@ pub struct Checker {
     /// Synthesized outlined dynamic bank-switch helper `__aun_bank_switch_<group>(id: u8)` per
     /// `bank_group`: `group_name -> (fn_id, group_bank_names)` (#833).
     pub(super) dyn_bank_switch_fns: HashMap<String, (u32, Vec<String>)>,
+    /// Compiler-checked semantic model populated alongside checking and lowering.
+    pub(crate) semantic: crate::semantic::SemanticModel,
 }
 
 impl Checker {
@@ -405,7 +408,27 @@ impl Checker {
     }
 
     pub fn check_and_lower(file: &File) -> Result<IrProgram, Vec<Diagnostic>> {
-        let (resolved, hooks) = weak::prepare(file)?;
+        let (program, _semantic, diagnostics) = Self::check_and_lower_with_semantic(file);
+        match program {
+            Some(p) => Ok(p),
+            None => Err(diagnostics),
+        }
+    }
+
+    /// Type-check, borrow-check, and lower `file`, always returning the accumulated
+    /// [`crate::semantic::SemanticModel`] and diagnostics even when errors prevent
+    /// emitting a complete `IrProgram`.
+    pub fn check_and_lower_with_semantic(
+        file: &File,
+    ) -> (
+        Option<IrProgram>,
+        crate::semantic::SemanticModel,
+        Vec<Diagnostic>,
+    ) {
+        let (resolved, hooks) = match weak::prepare(file) {
+            Ok(v) => v,
+            Err(diags) => return (None, crate::semantic::SemanticModel::default(), diags),
+        };
         let file = resolved.as_ref();
         let mut checker = Self {
             program: IrProgram::default(),
@@ -461,10 +484,14 @@ impl Checker {
             sdiv_i64_i32_fn: None,
             dyn_bank_globals: HashMap::new(),
             dyn_bank_switch_fns: HashMap::new(),
+            semantic: crate::semantic::SemanticModel::default(),
         };
         checker.collect_items(file);
         checker.bind_hooks(hooks);
         checker.prepare_dynamic_bank_globals();
+        let mut semantic = std::mem::take(&mut checker.semantic);
+        semantic.collect_item_defs(file, &checker);
+        checker.semantic = semantic;
         // Static initializers do not go through expression lowering.
         for item in &file.items {
             if let Item::Static(st) = item
@@ -483,9 +510,9 @@ impl Checker {
             .any(|d| d.severity == crate::diag::Severity::Error);
         if !has_errors {
             erase::erase_enums(&mut checker.program);
-            Ok(checker.program)
+            (Some(checker.program), checker.semantic, checker.diagnostics)
         } else {
-            Err(checker.diagnostics)
+            (None, checker.semantic, checker.diagnostics)
         }
     }
 
@@ -610,6 +637,8 @@ struct FnLowerer<'a> {
     /// Stack of enclosing loop bodies so active borrows referenced across loop back-edges stay
     /// live for the entire loop body.
     pub(super) loop_body_stack: Vec<Vec<Stmt>>,
+    /// Stack of enclosing AST block spans for recording lexical local variable scopes.
+    pub(super) block_span_stack: Vec<Span>,
 }
 
 impl<'a> FnLowerer<'a> {
@@ -631,6 +660,7 @@ impl<'a> FnLowerer<'a> {
                     slot: slot.id,
                     ty: slot.ty.clone(),
                     mutable: slot.mutable,
+                    def_id: None,
                 },
             );
         }
@@ -728,6 +758,7 @@ impl<'a> FnLowerer<'a> {
             ref_aliases: HashMap::new(),
             active_ref_borrows: Vec::new(),
             loop_body_stack: Vec::new(),
+            block_span_stack: Vec::new(),
         }
     }
 
@@ -1255,15 +1286,250 @@ impl<'a> FnLowerer<'a> {
     }
 
     pub(super) fn bind_local(&mut self, name: String, slot: SlotId, ty: IrType, mutable: bool) {
-        self.scopes
-            .last_mut()
-            .unwrap()
-            .insert(name, VarInfo { slot, ty, mutable });
+        self.scopes.last_mut().unwrap().insert(
+            name,
+            VarInfo {
+                slot,
+                ty,
+                mutable,
+                def_id: None,
+            },
+        );
     }
 
     pub(super) fn alloc_local(&mut self, name: String, ty: IrType, mutable: bool) -> SlotId {
         let id = self.alloc_local_slot(name.clone(), ty.clone(), mutable);
         self.bind_local(name, id, ty, mutable);
         id
+    }
+
+    pub(super) fn register_fn_params(&mut self, f: &FnDecl) {
+        let body_span = f.body.span;
+        for p in &f.params {
+            let Some(ty) = self.scopes[0].get(&p.name).map(|v| v.ty.clone()) else {
+                continue;
+            };
+            let ty_str = crate::semantic::format_ir_type(&self.checker.program, &ty);
+            let def_id = self.checker.semantic.add_def(
+                p.name.clone(),
+                p.name.clone(),
+                crate::semantic::DefKind::Param,
+                ty_str.clone(),
+                format!("{}: {ty_str}", p.name),
+                Some("Parameter".to_string()),
+                p.span,
+            );
+            if let Some(did) = def_id {
+                if let Some(v) = self.scopes[0].get_mut(&p.name) {
+                    v.def_id = Some(did);
+                }
+                self.checker.semantic.record_local_scope(
+                    body_span,
+                    body_span.start,
+                    did,
+                    p.name.clone(),
+                    ty_str,
+                    false,
+                );
+            }
+        }
+    }
+
+    pub(super) fn bind_local_semantic(
+        &mut self,
+        name: String,
+        slot: SlotId,
+        ty: IrType,
+        mutable: bool,
+        span: Span,
+        is_inferred_let: bool,
+    ) {
+        let ty_str = crate::semantic::format_ir_type(&self.checker.program, &ty);
+        if is_inferred_let {
+            self.checker
+                .semantic
+                .record_let_inferred_type(span, &ty, &self.checker.program);
+        }
+        let mut_kw = if mutable { "mut " } else { "" };
+        let def_id = self.checker.semantic.add_def(
+            name.clone(),
+            name.clone(),
+            crate::semantic::DefKind::Local { mutable },
+            ty_str.clone(),
+            format!("let {mut_kw}{name}: {ty_str}"),
+            None,
+            span,
+        );
+        if let Some(did) = def_id
+            && let Some(&scope_span) = self.block_span_stack.last()
+        {
+            self.checker.semantic.record_local_scope(
+                scope_span,
+                span.start,
+                did,
+                name.clone(),
+                ty_str,
+                mutable,
+            );
+        }
+        self.scopes.last_mut().unwrap().insert(
+            name,
+            VarInfo {
+                slot,
+                ty,
+                mutable,
+                def_id,
+            },
+        );
+    }
+
+    pub(super) fn alloc_local_semantic(
+        &mut self,
+        name: String,
+        ty: IrType,
+        mutable: bool,
+        span: Span,
+        is_inferred_let: bool,
+    ) -> SlotId {
+        let id = self.alloc_local_slot(name.clone(), ty.clone(), mutable);
+        self.bind_local_semantic(name, id, ty, mutable, span, is_inferred_let);
+        id
+    }
+
+    pub(super) fn record_var_ref(&mut self, span: Span, v: &VarInfo) {
+        if let Some(did) = v.def_id {
+            self.checker
+                .semantic
+                .record_ref(span, did, crate::semantic::RefSpanKind::Exact);
+        }
+    }
+
+    pub(super) fn record_global_ref(&mut self, span: Span, gid: u32) {
+        if let Some(&did) = self.checker.semantic.global_defs.get(&gid) {
+            self.checker
+                .semantic
+                .record_ref(span, did, crate::semantic::RefSpanKind::Exact);
+        }
+    }
+
+    pub(super) fn record_const_ref(&mut self, span: Span, name: &str) {
+        if let Some(&did) = self.checker.semantic.const_defs.get(name) {
+            self.checker
+                .semantic
+                .record_ref(span, did, crate::semantic::RefSpanKind::Exact);
+        }
+    }
+
+    pub(super) fn record_sig_ref(
+        &mut self,
+        span: Span,
+        sig: &FnSig,
+        span_kind: crate::semantic::RefSpanKind,
+    ) {
+        let did = if sig.is_extern {
+            self.checker.semantic.extern_defs.get(&sig.id).copied()
+        } else {
+            self.checker.semantic.fn_defs.get(&sig.id).copied()
+        };
+        if let Some(did) = did {
+            self.checker.semantic.record_ref(span, did, span_kind);
+        }
+    }
+
+    pub(super) fn record_field_ref(
+        &mut self,
+        base_span: Span,
+        expr_span: Span,
+        base_ty: &IrType,
+        field: &str,
+        state_id: Option<u8>,
+    ) {
+        let tail = Span::new(expr_span.file_id, base_span.end, expr_span.end);
+        let target = match base_ty {
+            IrType::Struct(sid) => self
+                .checker
+                .semantic
+                .struct_field_defs
+                .get(&(*sid, field.to_string()))
+                .copied(),
+            IrType::Machine(mid) => state_id
+                .and_then(|st| {
+                    self.checker
+                        .semantic
+                        .machine_state_field_defs
+                        .get(&(*mid, st, field.to_string()))
+                        .copied()
+                })
+                .or_else(|| {
+                    self.checker
+                        .semantic
+                        .machine_field_defs
+                        .get(&(*mid, field.to_string()))
+                        .copied()
+                }),
+            _ => None,
+        };
+        if let Some(did) = target {
+            self.checker
+                .semantic
+                .record_ref(tail, did, crate::semantic::RefSpanKind::MemberTail);
+        }
+    }
+
+    pub(super) fn record_struct_lit_refs(
+        &mut self,
+        sid: u32,
+        lit_span: Span,
+        fields: &[(String, Expr)],
+    ) {
+        if let Some(&sdef) = self.checker.semantic.struct_defs.get(&sid) {
+            self.checker.semantic.record_ref(
+                lit_span,
+                sdef,
+                crate::semantic::RefSpanKind::StructLitName,
+            );
+        }
+        for (fname, fexpr) in fields {
+            if let Some(&fdef) = self
+                .checker
+                .semantic
+                .struct_field_defs
+                .get(&(sid, fname.clone()))
+            {
+                let prefix = Span::new(lit_span.file_id, lit_span.start, fexpr.span.start);
+                self.checker.semantic.record_ref(
+                    prefix,
+                    fdef,
+                    crate::semantic::RefSpanKind::StructLitField,
+                );
+            }
+        }
+    }
+
+    pub(super) fn record_enum_path_refs(
+        &mut self,
+        expr_span: Span,
+        enum_name: &str,
+        variant: &str,
+    ) {
+        if let Some(&edef) = self.checker.semantic.enum_defs.get(enum_name) {
+            self.checker.semantic.record_ref(
+                expr_span,
+                edef,
+                crate::semantic::RefSpanKind::PathHead,
+            );
+        }
+        if let Some(&vdef) = self
+            .checker
+            .semantic
+            .enum_variant_defs
+            .get(&(enum_name.to_string(), variant.to_string()))
+        {
+            self.checker.semantic.record_ref(
+                expr_span,
+                vdef,
+                crate::semantic::RefSpanKind::PathTail,
+            );
+        }
     }
 }

@@ -523,6 +523,7 @@ impl<'a> FnLowerer<'a> {
                     );
                     return None;
                 }
+                self.record_struct_lit_refs(*sid, expr.span, fields);
                 // Reject duplicate explicit field names.
                 {
                     let mut seen = std::collections::HashSet::new();
