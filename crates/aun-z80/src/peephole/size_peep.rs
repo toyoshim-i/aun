@@ -4,99 +4,10 @@
 //!   materialization (`xor a; jr done; diff: ld a, 1; done: or a; jr nz, tgt`) when the
 //!   result is immediately consumed by a zero/non-zero branch.
 
-use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use super::buffer::LineBuffer;
 use crate::lir::LirLine;
-
-thread_local! {
-    /// Precomputed per-callee entry dead-register bitmasks (`a=1, b=2, c=4, d=8, e=16, h=32, l=64`)
-    /// so per-function parallel peephole chunks preserve `#340.2` cross-function dead-reg checks.
-    static CALLEE_ENTRY_DEAD_REGS: RefCell<Option<Arc<HashMap<String, u8>>>> =
-        const { RefCell::new(None) };
-}
-
-fn dead_reg_mask_bit(reg: &str) -> u8 {
-    match reg {
-        "a" => 1 << 0,
-        "b" => 1 << 1,
-        "c" => 1 << 2,
-        "d" => 1 << 3,
-        "e" => 1 << 4,
-        "h" => 1 << 5,
-        "l" => 1 << 6,
-        _ => 0,
-    }
-}
-
-pub(super) fn compute_callee_entry_dead_regs(lines: &[LirLine]) -> Arc<HashMap<String, u8>> {
-    use super::RuleKind;
-    use super::liveness::{build_label_pos, collect_fn_spans, is_overwritten_on_entry};
-    use crate::lir::{LirInst, Reg8, RegSet};
-    use std::collections::HashSet;
-
-    let kinds: Vec<RuleKind> = lines.iter().map(super::rule_view).collect();
-    let mut called_targets: HashSet<&str> = HashSet::new();
-    for k in &kinds {
-        if let RuleKind::Inst {
-            inst: LirInst::Call { target, .. },
-            ..
-        } = k
-        {
-            called_targets.insert(target.as_str());
-        }
-    }
-    let fn_spans = collect_fn_spans(lines, &kinds);
-    let mut map: HashMap<String, u8> = HashMap::new();
-    for (fn_s, fn_e) in fn_spans {
-        let RuleKind::Label(lbl) = &kinds[fn_s] else {
-            continue;
-        };
-        if !called_targets.contains(lbl.as_str()) {
-            continue;
-        }
-        let label_pos = build_label_pos(&kinds, fn_s, fn_e);
-        let mut mask = 0u8;
-        for (reg_name, r8) in [
-            ("a", Reg8::A),
-            ("b", Reg8::B),
-            ("c", Reg8::C),
-            ("d", Reg8::D),
-            ("e", Reg8::E),
-            ("h", Reg8::H),
-            ("l", Reg8::L),
-        ] {
-            if is_overwritten_on_entry(lines, &kinds, fn_e, &label_pos, fn_s + 1, RegSet::r8(r8)) {
-                mask |= dead_reg_mask_bit(reg_name);
-            }
-        }
-        if mask != 0 {
-            map.insert(lbl.clone(), mask);
-        }
-    }
-    Arc::new(map)
-}
-
-pub(super) fn callee_entry_dead_mask(target: &str) -> Option<u8> {
-    CALLEE_ENTRY_DEAD_REGS.with(|c| c.borrow().as_ref().and_then(|m| m.get(target).copied()))
-}
-
-pub(super) fn with_callee_entry_dead_regs<R>(
-    map: Arc<HashMap<String, u8>>,
-    f: impl FnOnce() -> R,
-) -> R {
-    struct Guard(Option<Arc<HashMap<String, u8>>>);
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            CALLEE_ENTRY_DEAD_REGS.with(|c| *c.borrow_mut() = self.0.take());
-        }
-    }
-    let prev = CALLEE_ENTRY_DEAD_REGS.with(|c| c.borrow_mut().replace(map));
-    let _guard = Guard(prev);
-    f()
-}
 
 /// Collapses BCD equality/inequality compare tails that materialize `0/1` into `A` and
 /// immediately test `or a; jr/jp nz|z, target` into a direct branch from the compare loop (#306).
@@ -300,21 +211,19 @@ fn lir_dead_with_callees(
 ) -> bool {
     use super::liveness::{CalleeLiveness, opt_lines_is_dead_at};
     use crate::lir::FlagSet;
-    CALLEE_ENTRY_DEAD_REGS.with(|c| {
-        let borrow = c.borrow();
-        let sum = borrow.as_deref().map(|m| CalleeLiveness {
-            fn_entry_dead_mask: Some(m),
-            ..CalleeLiveness::default()
-        });
-        opt_lines_is_dead_at(
-            lines,
-            start_idx,
-            regs,
-            FlagSet::NONE,
-            assume_abi_ret,
-            sum.as_ref(),
-        )
-    })
+    let summaries = super::context::active_module_summaries();
+    let sum = summaries.as_deref().map(|ms| CalleeLiveness {
+        fn_entry_dead_mask: Some(&ms.fn_entry_dead_mask),
+        ..CalleeLiveness::default()
+    });
+    opt_lines_is_dead_at(
+        lines,
+        start_idx,
+        regs,
+        FlagSet::NONE,
+        assume_abi_ret,
+        sum.as_ref(),
+    )
 }
 
 pub(super) fn is_reg8_dead_lir(

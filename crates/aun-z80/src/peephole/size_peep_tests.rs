@@ -1215,11 +1215,11 @@ fn issue730_callee_entry_dead_regs_scales_linearly_on_large_blob() {
     let lir_4x = build(200);
 
     let t1 = std::time::Instant::now();
-    let _dead_1x = super::compute_callee_entry_dead_regs(&lir_1x);
+    let _dead_1x = super::super::context::compute_callee_entry_dead_regs(&lir_1x);
     let d1 = t1.elapsed();
 
     let t4 = std::time::Instant::now();
-    let dead = super::compute_callee_entry_dead_regs(&lir_4x);
+    let dead = super::super::context::compute_callee_entry_dead_regs(&lir_4x);
     let d4 = t4.elapsed();
 
     // Called functions (`fn_1..fn_199`) clobber `a` on entry, while uncalled `fn_0` and
@@ -1228,7 +1228,7 @@ fn issue730_callee_entry_dead_regs_scales_linearly_on_large_blob() {
     assert!(!dead.contains_key("fn_1__bb0"));
     assert!(
         dead.get("fn_1")
-            .is_some_and(|&m| (m & super::dead_reg_mask_bit("a")) != 0)
+            .is_some_and(|&m| (m & super::super::context::dead_reg_mask_bit("a")) != 0)
     );
     let ratio = d4.as_secs_f64() / d1.as_secs_f64().max(0.02);
     assert!(

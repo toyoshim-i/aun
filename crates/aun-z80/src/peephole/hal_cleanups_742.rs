@@ -12,7 +12,8 @@
 use std::collections::{HashMap, HashSet};
 
 use super::buffer::LineBuffer;
-use super::hal_cleanups_ext::{all_gpr_mask, is_dead_714};
+use super::context::all_gpr_mask;
+use super::hal_cleanups_ext::is_dead_714;
 use super::index_copy::{collect_fn_spans, is_dead_at, known_runtime_call_abi};
 use super::{RuleKind, rule_view};
 use crate::lir::{
@@ -25,6 +26,7 @@ use crate::lir::{
 #[allow(clippy::too_many_arguments)]
 fn is_dead_742(
     lines: &[LirLine],
+    kinds: &[RuleKind],
     end: usize,
     label_pos: &HashMap<&str, usize>,
     fn_clobbers: &HashMap<&str, RegSet>,
@@ -33,10 +35,9 @@ fn is_dead_742(
     from_idx: usize,
     reg_mask: RegSet,
 ) -> bool {
-    let kinds: Vec<RuleKind> = lines[..end].iter().map(rule_view).collect();
     super::liveness::is_dead_at_with_summary(
         lines,
-        &kinds,
+        kinds,
         end,
         label_pos,
         from_idx,
@@ -635,6 +636,7 @@ pub(super) fn hoist_invariant_ram_byte_in_call_loop(
             };
             if !is_dead_714(
                 lines,
+                &kinds,
                 end,
                 &label_pos,
                 fn_kills_a,
@@ -651,6 +653,7 @@ pub(super) fn hoist_invariant_ram_byte_in_call_loop(
                     !used_regs.intersects(RegSet::r8(r))
                         && is_dead_742(
                             lines,
+                            &kinds,
                             end,
                             &label_pos,
                             fn_clobbers,
@@ -707,6 +710,7 @@ pub(super) fn hoist_invariant_ram_byte_in_call_loop(
                     && dst != Reg8::A
                     && is_dead_714(
                         lines,
+                        &kinds,
                         end,
                         &label_pos,
                         fn_kills_a,
@@ -894,6 +898,7 @@ fn keep_one_outer_loop_idx_cursor(
             };
             if !is_dead_742(
                 lines,
+                &kinds,
                 end,
                 &label_pos,
                 fn_clobbers,

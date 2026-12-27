@@ -512,7 +512,7 @@ fn strip_dead_ix_iy_saves(lines: &[LirLine]) -> LineBuffer {
     let mut out = LineBuffer::with_capacity(lines.len());
     let callee_preserves = |target: &str, reg: Reg16| -> bool {
         let mask = RegSet::r16(reg);
-        super::hal_cleanups_ext::module_callee_preserves_reg(target, reg)
+        super::context::callee_preserves_reg(target, reg)
             || super::index_copy::known_runtime_call_abi(target)
                 .is_some_and(|(u, c)| !(u | c).intersects(mask))
     };

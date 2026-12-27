@@ -13,6 +13,7 @@ mod buffer;
 use buffer::LineBuffer;
 
 mod cfg;
+mod context;
 mod fn_cache;
 mod global_reload;
 mod hal_cleanups;
@@ -342,8 +343,11 @@ fn optimize_lines(
         .filter_map(|(k, c)| (c >= 2).then_some(k))
         .collect();
 
-    let callee_dead_regs = size_peep::compute_callee_entry_dead_regs(&lines);
-    let empty_summaries = std::sync::Arc::new(hal_cleanups_ext::ModuleCalleeSummaries::default());
+    let callee_dead_regs = context::compute_callee_entry_dead_regs(&lines);
+    let stage1_summaries = context::ModuleCalleeSummaries::entry_dead_only(
+        std::sync::Arc::unwrap_or_clone(callee_dead_regs.clone()),
+    );
+    let empty_summaries = std::sync::Arc::new(context::ModuleCalleeSummaries::default());
 
     let mut units: Vec<aun_ir::lir_opt::FnUnit<LirLine>> = Vec::with_capacity(merged_spans.len());
     let mut cursor = 0usize;
@@ -404,7 +408,7 @@ fn optimize_lines(
         } else {
             false
         };
-        let mut opt = size_peep::with_callee_entry_dead_regs(callee_dead_regs.clone(), || {
+        let mut opt = context::with_module_callee_summaries(stage1_summaries.clone(), || {
             optimize_chunk_intra(
                 chunk.into(),
                 fn_private_ranges,
@@ -443,7 +447,7 @@ fn optimize_lines(
         .flat_map(|u| u.items.iter().cloned())
         .collect();
     let hal_callee_summaries =
-        hal_cleanups_ext::compute_module_callee_summaries(&stage1_flat, fn_private_ranges);
+        context::compute_module_callee_summaries(&stage1_flat, fn_private_ranges);
     drop(stage1_flat);
 
     let mut out = aun_ir::lir_opt::run_parallel_fn_peephole(
@@ -458,10 +462,10 @@ fn optimize_lines(
             } else {
                 false
             };
-            let mut opt = hal_cleanups_ext::with_module_callee_summaries(
-                hal_callee_summaries.clone(),
-                || optimize_chunk_inter(chunk.into(), fn_private_ranges, no_bc_fns, size_mode),
-            );
+            let mut opt =
+                context::with_module_callee_summaries(hal_callee_summaries.clone(), || {
+                    optimize_chunk_inter(chunk.into(), fn_private_ranges, no_bc_fns, size_mode)
+                });
             if prepended_equ
                 && opt.first().is_some_and(
                     |l| matches!(&l.item, LirItem::Equ(name, _) if name == "__aun_ram"),
@@ -495,10 +499,9 @@ fn bypass_single_jp_thunks(
     remat_info: Option<&crate::analysis::RematProgramInfo>,
 ) {
     use crate::lir::LirInst;
-    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
-    let spans = index_copy::collect_fn_spans(lines, &kinds);
+    let ctx = context::PeepholeFnContext::build(lines);
     let mut raw_thunks: HashMap<String, (String, usize, usize)> = HashMap::new();
-    for &(s, e) in &spans {
+    for &(s, e) in &ctx.fn_spans {
         let LirItem::Label(ref name) = lines[s].item else {
             continue;
         };

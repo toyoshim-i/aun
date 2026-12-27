@@ -777,7 +777,7 @@ pub(super) fn demote_ix_iy_strided_byte_copy_loops(
         let callee_preserves = |target: &str, reg: Reg16| -> bool {
             let mask = RegSet::r16(reg);
             target.starts_with("__aun_bank_")
-                || super::hal_cleanups_ext::module_callee_preserves_reg(target, reg)
+                || super::context::callee_preserves_reg(target, reg)
                 || super::index_copy::known_runtime_call_abi(target)
                     .is_some_and(|(u, c)| !(u | c).intersects(mask))
         };
@@ -1911,9 +1911,8 @@ s4_step_ambient_bb31:
 ";
         let lines = parse_lines(asm);
         let empty_priv: HashMap<String, Vec<(u16, u16)>> = HashMap::new();
-        let summaries =
-            super::super::hal_cleanups_ext::compute_module_callee_summaries(&lines, &empty_priv);
-        let out = super::super::hal_cleanups_ext::with_module_callee_summaries(summaries, || {
+        let summaries = super::super::context::compute_module_callee_summaries(&lines, &empty_priv);
+        let out = super::super::context::with_module_callee_summaries(summaries, || {
             let after_de =
                 super::super::spill::hoist_loop_invariant_ix_iy_stride_de(&lines, &empty_priv);
             hoist_multibb_djnz_invariants_and_ix_cursor(&after_de, &empty_priv, &HashSet::new())

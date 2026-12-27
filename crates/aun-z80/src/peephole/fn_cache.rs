@@ -17,7 +17,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use aun_ir::disk_cache::{Sha256, compiler_fingerprint};
 
-use super::hal_cleanups_ext::ModuleCalleeSummaries;
+use super::context::ModuleCalleeSummaries;
 use crate::analysis::{FnIxBaseInfo, FnWriteSummary, RematProgramInfo};
 use crate::lir::{LirItem, LirLine};
 

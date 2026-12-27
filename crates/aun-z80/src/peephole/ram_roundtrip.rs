@@ -1673,11 +1673,9 @@ _gfx_blit_1x5_pair_alu:
     ret ; @live=
 ";
         let lines_r = parse_lines(asm_reopen);
-        let summaries = super::super::hal_cleanups_ext::compute_module_callee_summaries(
-            &lines_r,
-            &HashMap::new(),
-        );
-        let out_r = super::super::hal_cleanups_ext::with_module_callee_summaries(summaries, || {
+        let summaries =
+            super::super::context::compute_module_callee_summaries(&lines_r, &HashMap::new());
+        let out_r = super::super::context::with_module_callee_summaries(summaries, || {
             eliminate_ram_roundtrips(&lines_r, &HashSet::new())
         });
         let got_r = format_lines(&out_r);
@@ -1747,11 +1745,10 @@ _gfx_blit_1x5_pair_alu_half:
             vec![(0xE000, 0xE800)],
         );
         let summaries2 =
-            super::super::hal_cleanups_ext::compute_module_callee_summaries(&lines_r2, &priv_r2);
-        let out_r2 =
-            super::super::hal_cleanups_ext::with_module_callee_summaries(summaries2, || {
-                eliminate_ram_roundtrips_with_priv(&lines_r2, &priv_r2, &HashSet::new())
-            });
+            super::super::context::compute_module_callee_summaries(&lines_r2, &priv_r2);
+        let out_r2 = super::super::context::with_module_callee_summaries(summaries2, || {
+            eliminate_ram_roundtrips_with_priv(&lines_r2, &priv_r2, &HashSet::new())
+        });
         let got_r2 = format_lines(&out_r2);
         assert!(
             !got_r2.contains("ld hl, __aun_ram + 1199")

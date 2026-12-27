@@ -673,21 +673,16 @@ fn is_dead_at_impl(
                                     break;
                                 }
                             } else {
-                                // Fall back to thread-local whole-module callee summaries active
+                                // Fall back to scoped whole-module callee summaries active
                                 // during intra/inter parallel peephole passes (#946/#950).
                                 let a_mask = RegSet::r8(Reg8::A);
                                 if rem_regs.intersects(a_mask)
-                                    && super::hal_cleanups_ext::module_callee_kills_a(target)
+                                    && super::context::callee_kills_a(target)
                                 {
                                     rem_regs = rem_regs.without(a_mask);
                                     rem_flags = FlagSet::NONE;
                                 }
-                                if let Some(mask) =
-                                    super::hal_cleanups_ext::module_callee_entry_dead_mask(target)
-                                        .or_else(|| {
-                                            super::size_peep::callee_entry_dead_mask(target)
-                                        })
-                                {
+                                if let Some(mask) = super::context::callee_entry_dead_mask(target) {
                                     rem_regs = rem_regs.without(dead_mask_to_regset(mask));
                                 }
                                 if rem_regs == RegSet::NONE && rem_flags == FlagSet::NONE {
@@ -716,13 +711,10 @@ fn is_dead_at_impl(
                                         .and_then(|s| {
                                             s.fn_clobbers.and_then(|m| m.get(target).copied())
                                         })
-                                        .or_else(|| {
-                                            super::hal_cleanups_ext::module_callee_clobbers(target)
-                                        });
+                                        .or_else(|| super::context::callee_clobbers(target));
                                     if let Some(clob) = clob_opt {
                                         rem_regs = rem_regs.without(clob);
-                                    } else if super::hal_cleanups_ext::has_module_callee_summaries()
-                                    {
+                                    } else if super::context::has_full_module_summaries() {
                                         // Cross-overlay / Resident Aun call (`@uses=...`, not a
                                         // local leaf in `fn_preserves_regs`): Aun ABI never
                                         // preserves `A` or `HL` across cross-unit calls.
