@@ -57,7 +57,7 @@ fn do_swap(ops: &const [LoadOp]) {
 }
 
 #[inline(never)]
-fn shared() -> u32 { N }
+pub fn shared() -> u32 { N }
 #[inline(never)]
 fn synth_work(i: u32) { A[i & 63u32] = A[(i +% 1u32) & 63u32] +% shared(); }
 fn mapper_work(i: u32) { A[(i +% 7u32) & 63u32] = A[i & 63u32] ^ shared(); }
