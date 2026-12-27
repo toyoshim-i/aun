@@ -169,6 +169,14 @@ impl TargetCostModel for Z80CostModel {
         }
     }
 
+    fn direct_static_mem_bytes(&self, ty: &IrType, _is_store: bool) -> Option<usize> {
+        match Self::ty_bytes(ty) {
+            // Z80 `ld a,(nn)` / `ld (nn),a` / `ld hl,(nn)` / `ld (nn),hl` are all 3 bytes.
+            1 | 2 => Some(3),
+            _ => None,
+        }
+    }
+
     fn term_bytes(&self, term: &Terminator) -> usize {
         match term {
             Terminator::Branch { .. } => 5,
@@ -283,6 +291,119 @@ pub fn f3() -> u8 {
         assert!(
             body > limit,
             "expected MemSet body ({body}B) > tiny-leaf limit ({limit}B)"
+        );
+    }
+
+    #[test]
+    fn issue955_inlines_single_load_getter_and_rematerializes_i16_static_in_size_mode() {
+        let src = r#"
+struct Work { pad: u8, ball_r: i16 }
+static mut WORK: Work @ 0xEDFA = Work { pad: 0u8, ball_r: 256i16 };
+
+fn ball_r() -> i16 { WORK.ball_r }
+
+#[inline(never)]
+fn ext(x: i16) -> i16 { x +% 1i16 }
+
+#[inline(never)]
+fn mutate_work(v: i16) -> i16 {
+    WORK.ball_r = v;
+    v
+}
+
+pub fn test_fn(a: i16, b: i16) -> i16 {
+    let r: i16 = ball_r();
+    let x: i16 = ext(a);
+    let y: i16 = ext(b);
+    if x < r { r -% y } else { y -% r }
+}
+
+pub fn test_fn2(a: i16) -> i16 {
+    ball_r() +% a
+}
+
+pub fn test_fn3(a: i16) -> i16 {
+    ball_r() -% a
+}
+
+pub fn test_fn4(a: i16) -> i16 {
+    let r: i16 = ball_r();
+    let x: i16 = mutate_work(a);
+    r +% x
+}
+"#;
+        let mut ir = aun_front::compile_str(0, src).expect("compile_str");
+        ir.opt_goal = aun_ir::OptGoal::Size;
+
+        let getter = ir
+            .functions
+            .iter()
+            .find(|f| f.name == "ball_r")
+            .expect("ball_r");
+        let body = Z80CostModel.fn_body_bytes(getter);
+        assert_eq!(
+            body, 3,
+            "1-load i16 static field getter should cost 3 bytes (ld hl, (nn)), got {body}"
+        );
+
+        let out = crate::compile_z80_with_options(&ir, &[], crate::CompileOptions::release())
+            .expect("compile_z80");
+        assert!(
+            !out.asm_listing.contains("call ball_r"),
+            "issue #955: trivial 1-load getter must inline in size mode:\n{}",
+            out.asm_listing
+        );
+
+        let extract_fn = |name: &str| -> String {
+            let mut body = String::new();
+            let mut in_fn = false;
+            for line in out.asm_listing.lines() {
+                let t = line.trim();
+                if t == format!("{name}:") {
+                    in_fn = true;
+                } else if in_fn
+                    && t.ends_with(':')
+                    && !t.starts_with('.')
+                    && !t.starts_with("__")
+                    && !t.starts_with(&format!("{name}_"))
+                {
+                    break;
+                }
+                if in_fn {
+                    body.push_str(line);
+                    body.push('\n');
+                }
+            }
+            body
+        };
+
+        let test_fn_asm = extract_fn("test_fn");
+        // `ball_r` (at 0xEDFB = 0xEDFA + 1) must be reloaded directly across `ext` calls
+        // without spilling `r` to a private `__aun_ram` slot.
+        assert!(
+            test_fn_asm.contains("(0xEDFB)") && !test_fn_asm.contains("ld (0xEDFB)"),
+            "issue #955: expected direct rematerialized loads from (0xEDFB) in test_fn:\n{test_fn_asm}"
+        );
+        // Count how many 16-bit loads from `(0xEDFB)` appear after `call ext`: at least 1!
+        let after_ext = test_fn_asm
+            .rsplit("call ext")
+            .next()
+            .expect("test_fn must call ext");
+        assert!(
+            after_ext.contains("(0xEDFB)"),
+            "issue #955: expected rematerialized (0xEDFB) load after call ext:\n{test_fn_asm}"
+        );
+
+        // Soundness: `test_fn4` calls `mutate_work`, which writes `WORK.ball_r` (`0xEDFB`).
+        // `r` MUST NOT be rematerialized from `(0xEDFB)` after `call mutate_work`.
+        let test_fn4_asm = extract_fn("test_fn4");
+        let after_mut = test_fn4_asm
+            .split("call mutate_work")
+            .nth(1)
+            .expect("test_fn4 must call mutate_work");
+        assert!(
+            !after_mut.contains("(0xEDFB)"),
+            "issue #955 soundness: must NOT rematerialize (0xEDFB) after mutate_work writes it:\n{test_fn4_asm}"
         );
     }
 }

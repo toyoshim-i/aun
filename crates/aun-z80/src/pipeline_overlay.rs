@@ -570,6 +570,7 @@ fn compute_blob_disk_key(
 
     // 9. Volatile/ROM remat sets
     h.update_str(&format!("{:?}", env.remat_info.volatile_or_irq_ranges));
+    h.update_str(&format!("{:?}", env.remat_info.static_global_ranges));
     let mut rom_syms: Vec<&str> = env
         .remat_info
         .rom_const_syms

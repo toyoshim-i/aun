@@ -29,16 +29,17 @@ pub(crate) struct FnWriteSummary {
 }
 
 impl FnWriteSummary {
-    pub(crate) fn may_write_addr(&self, addr: u16) -> bool {
-        if self.may_write_any {
+    pub(crate) fn may_write_span(&self, addr: u16, width: u16) -> bool {
+        if self.may_write_any || !self.param_writes.is_empty() {
             return true;
         }
-        let a = u32::from(addr);
-        self.fixed_ranges.iter().any(|&(s, e)| a >= s && a < e)
+        let s = u32::from(addr);
+        let e = s.saturating_add(u32::from(width.max(1)));
+        self.fixed_ranges.iter().any(|&(ws, we)| ws < e && s < we)
     }
 
     pub(crate) fn may_write_sym_name(&self, sym: &str) -> bool {
-        self.may_write_any || self.written_syms.contains(sym)
+        self.may_write_any || !self.param_writes.is_empty() || self.written_syms.contains(sym)
     }
 
     pub(crate) fn may_write_any_range(
@@ -88,6 +89,8 @@ pub(crate) struct RematProgramInfo {
     pub rom_ix_fns: HashSet<String>,
     /// Volatile or IRQ-owned fixed byte ranges `[start, end)` (never rematerialize).
     pub volatile_or_irq_ranges: Vec<(u32, u32)>,
+    /// Non-volatile, non-IRQ static global byte ranges `[start, end)` (fixed or Uchiguri RAM).
+    pub static_global_ranges: Vec<(u32, u32)>,
     /// Volatile or IRQ-owned symbol names (never rematerialize).
     pub volatile_or_irq_syms: HashSet<String>,
     /// Per-callee transitive write and index-clobber summaries keyed by Z80 label name.
@@ -105,11 +108,20 @@ pub(crate) struct RematProgramInfo {
 }
 
 impl RematProgramInfo {
-    pub(crate) fn is_volatile_or_irq_addr(&self, addr: u16) -> bool {
-        let a = u32::from(addr);
+    pub(crate) fn is_volatile_or_irq_span(&self, addr: u16, width: u16) -> bool {
+        let s = u32::from(addr);
+        let e = s.saturating_add(u32::from(width.max(1)));
         self.volatile_or_irq_ranges
             .iter()
-            .any(|&(s, e)| a >= s && a < e)
+            .any(|&(vs, ve)| vs < e && s < ve)
+    }
+
+    pub(crate) fn is_static_global_span(&self, addr: u16, width: u16) -> bool {
+        let s = u32::from(addr);
+        let e = s.saturating_add(u32::from(width.max(1)));
+        self.static_global_ranges
+            .iter()
+            .any(|&(gs, ge)| s >= gs && e <= ge)
     }
 
     pub(crate) fn is_volatile_or_irq_sym(&self, sym: &str) -> bool {
@@ -352,6 +364,8 @@ impl ProgramAnalysis {
                 if let Some(b) = base {
                     info.volatile_or_irq_ranges.push((b, b.saturating_add(sz)));
                 }
+            } else if let Some(b) = base {
+                info.static_global_ranges.push((b, b.saturating_add(sz)));
             }
             if g.in_rom && !g.mutable && !g.volatile && !g.is_extern {
                 info.rom_const_syms.insert(g.name.clone());

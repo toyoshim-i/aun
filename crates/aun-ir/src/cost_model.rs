@@ -63,6 +63,15 @@ pub trait TargetCostModel: Sync {
         3 + callee.param_count.saturating_mul(2)
     }
 
+    /// Estimated encoded code size (in bytes) of a direct static scalar `LoadPtr`/`StorePtr`
+    /// whose address is a compile-time constant (`AddrGlobal` + optional `FieldAddr` /
+    /// constant `IndexAddr` chain). Returns `Some(bytes)` when the target folds the entire
+    /// address chain into the load/store instruction itself (e.g. Z80 `ld a,(nn)` /
+    /// `ld hl,(nn)` = 3 B), or `None` to fall back to per-instruction `inst_bytes`.
+    fn direct_static_mem_bytes(&self, _ty: &IrType, _is_store: bool) -> Option<usize> {
+        None
+    }
+
     /// Estimated encoded code size (in bytes) of `callee`'s body (excluding its trailing `ret`).
     fn fn_body_bytes(&self, callee: &IrFunction) -> usize {
         let mut const_ints: HashMap<ValueId, i64> = HashMap::new();
@@ -73,10 +82,105 @@ pub trait TargetCostModel: Sync {
                 }
             }
         }
+        // Identify compile-time constant static address chains (`AddrGlobal` -> `FieldAddr*` /
+        // constant `IndexAddr*`) that targets with absolute addressing fold directly into scalar
+        // `LoadPtr`/`StorePtr` instructions without materializing intermediate address values.
+        let mut const_static_addrs: HashSet<ValueId> = HashSet::new();
+        loop {
+            let mut added = false;
+            for b in &callee.blocks {
+                for inst in &b.insts {
+                    let candidate = match inst {
+                        IrInst::AddrGlobal { dst, .. } => Some(*dst),
+                        IrInst::FieldAddr { dst, base, .. }
+                            if const_static_addrs.contains(base) =>
+                        {
+                            Some(*dst)
+                        }
+                        IrInst::IndexAddr {
+                            dst, base, index, ..
+                        } if const_static_addrs.contains(base)
+                            && const_ints.contains_key(index) =>
+                        {
+                            Some(*dst)
+                        }
+                        _ => None,
+                    };
+                    if let Some(d) = candidate
+                        && const_static_addrs.insert(d)
+                    {
+                        added = true;
+                    }
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+
+        let mut folded_addrs = const_static_addrs.clone();
+        if !folded_addrs.is_empty() {
+            for b in &callee.blocks {
+                match b.term {
+                    Terminator::Branch { cond, .. } | Terminator::Return(Some(cond)) => {
+                        folded_addrs.remove(&cond);
+                    }
+                    Terminator::Goto(_) | Terminator::Return(None) | Terminator::Unreachable => {}
+                }
+            }
+            loop {
+                let mut removed = false;
+                for b in &callee.blocks {
+                    for inst in &b.insts {
+                        inst.for_each_use(|u| {
+                            if !folded_addrs.contains(&u) {
+                                return;
+                            }
+                            let folded_use = match inst {
+                                IrInst::FieldAddr { dst, base, .. } => {
+                                    *base == u && folded_addrs.contains(dst)
+                                }
+                                IrInst::IndexAddr {
+                                    dst, base, index, ..
+                                } => *base == u && *index != u && folded_addrs.contains(dst),
+                                IrInst::LoadPtr { addr, ty, .. } => {
+                                    *addr == u && self.direct_static_mem_bytes(ty, false).is_some()
+                                }
+                                IrInst::StorePtr { addr, val, ty, .. } => {
+                                    *addr == u
+                                        && *val != u
+                                        && self.direct_static_mem_bytes(ty, true).is_some()
+                                }
+                                _ => false,
+                            };
+                            if !folded_use && folded_addrs.remove(&u) {
+                                removed = true;
+                            }
+                        });
+                    }
+                }
+                if !removed {
+                    break;
+                }
+            }
+        }
+
         let mut bytes = 0usize;
         for b in &callee.blocks {
             for inst in &b.insts {
-                bytes = bytes.saturating_add(self.inst_bytes(callee, inst, &const_ints));
+                if inst.dst().is_some_and(|d| folded_addrs.contains(&d)) {
+                    continue;
+                }
+                let inst_b = match inst {
+                    IrInst::LoadPtr { addr, ty, .. } if const_static_addrs.contains(addr) => self
+                        .direct_static_mem_bytes(ty, false)
+                        .unwrap_or_else(|| self.inst_bytes(callee, inst, &const_ints)),
+                    IrInst::StorePtr { addr, ty, .. } if const_static_addrs.contains(addr) => self
+                        .direct_static_mem_bytes(ty, true)
+                        .unwrap_or_else(|| self.inst_bytes(callee, inst, &const_ints)),
+                    _ => self.inst_bytes(callee, inst, &const_ints),
+                };
+                bytes = bytes.saturating_add(inst_b);
             }
             bytes = bytes.saturating_add(self.term_bytes(&b.term));
         }
@@ -339,6 +443,17 @@ impl TargetCostModel for DefaultCostModel {
                     + (inputs.len() + outputs.len() + usize::from(dst.is_some())) * 2
             }
             _ => 10,
+        }
+    }
+
+    fn direct_static_mem_bytes(&self, ty: &IrType, _is_store: bool) -> Option<usize> {
+        if self.native_wide_arith {
+            return None;
+        }
+        match self.ty_bytes(ty) {
+            1 => Some(3),
+            2 => Some(6),
+            _ => None,
         }
     }
 

@@ -208,6 +208,11 @@ pub(super) fn compute_z80_fn_key(
             h.update_u32(s);
             h.update_u32(e);
         }
+        h.update_u32(ri.static_global_ranges.len() as u32);
+        for &(s, e) in &ri.static_global_ranges {
+            h.update_u32(s);
+            h.update_u32(e);
+        }
     } else {
         h.update_bool(false);
     }

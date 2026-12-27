@@ -209,7 +209,7 @@ bar_bb1:
 baz:
     ld c, a
     ld (0xC010), hl
-    ld hl, (0xD000)
+    add hl, de
     ld (0xC012), hl
     ld hl, (0xC010)
     ld (0xD002), hl

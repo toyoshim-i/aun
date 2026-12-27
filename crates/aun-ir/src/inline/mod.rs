@@ -1093,7 +1093,8 @@ fn should_inline_site(
     let is_tiny_leaf = (!callee.is_pub || pub_tiny_leaf_ok)
         && call_count >= 1
         && callee_is_leaf
-        && callee_cost <= policy.max_tiny_leaf_insts
+        && (callee_cost <= policy.max_tiny_leaf_insts
+            || (callee_cost <= 16 && callee_body_bytes <= cost_model.call_site_bytes(callee)))
         && tiny_leaf_bytes_ok;
     let is_forwarding_wrapper = call_count >= 1
         && is_small_forwarding_wrapper(

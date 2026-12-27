@@ -523,6 +523,71 @@ fn remat_fixed_disjoint(a: &SymExpr, a_sz: u16, b: &SymExpr, b_sz: u16) -> bool 
     }
 }
 
+fn remat_fixed_disjoint_with_base(
+    a: &SymExpr,
+    a_sz: u16,
+    b: &SymExpr,
+    b_sz: u16,
+    uchiguri_base: Option<u16>,
+) -> bool {
+    if let (Some(a0), Some(b0)) = (
+        remat_sym_abs_ram(a, uchiguri_base),
+        remat_sym_abs_ram(b, uchiguri_base),
+    ) && (uchiguri_base.is_some() || (!remat_is_aun_ram_sym(a) && !remat_is_aun_ram_sym(b)))
+    {
+        let a_end = u32::from(a0) + u32::from(a_sz);
+        let b_end = u32::from(b0) + u32::from(b_sz);
+        return a_end <= u32::from(b0) || b_end <= u32::from(a0);
+    }
+    remat_fixed_disjoint(a, a_sz, b, b_sz)
+}
+
+fn remat_static_src_ok(
+    src_sym: &SymExpr,
+    width: u16,
+    uchiguri_base: Option<u16>,
+    sb_range: Option<(u16, u16)>,
+    priv_ranges: Option<&[(u16, u16)]>,
+    remat_info: Option<&RematProgramInfo>,
+) -> bool {
+    if !remat_is_aun_ram_sym(src_sym) {
+        return !remat_info.is_some_and(|ri| match src_sym {
+            SymExpr::Addr(a) => ri.is_volatile_or_irq_span(*a, width),
+            SymExpr::Sym(s) | SymExpr::SymOffset(s, _) => ri.is_volatile_or_irq_sym(s),
+        });
+    }
+    if uchiguri_base.is_none() {
+        return false;
+    }
+    let Some(abs) = remat_sym_abs_ram(src_sym, uchiguri_base) else {
+        return false;
+    };
+    if (0..width).any(|off| remat_in_sb_or_priv(abs.wrapping_add(off), sb_range, priv_ranges, true))
+    {
+        return false;
+    }
+    remat_info.is_some_and(|ri| {
+        ri.is_static_global_span(abs, width) && !ri.is_volatile_or_irq_span(abs, width)
+    })
+}
+
+fn remat_call_invalidates_static(
+    src_sym: &SymExpr,
+    width: u16,
+    uchiguri_base: Option<u16>,
+    sum: &crate::analysis::FnWriteSummary,
+) -> bool {
+    if let Some(abs) = remat_sym_abs_ram(src_sym, uchiguri_base)
+        && (uchiguri_base.is_some() || !remat_is_aun_ram_sym(src_sym))
+    {
+        return sum.may_write_span(abs, width);
+    }
+    match src_sym {
+        SymExpr::Addr(a) => sum.may_write_span(*a, width),
+        SymExpr::Sym(s) | SymExpr::SymOffset(s, _) => sum.may_write_sym_name(s),
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct SlotWrite {
     load_hl_idx: Option<usize>,
@@ -962,11 +1027,14 @@ pub(super) fn rematerialize_u8_indexed_and_static_spills(
             }
         }
 
-        // Collect all 1-byte private/sb slot accesses (including `ld hl, slot; ld (hl), a` when
-        // HL is dead after the store) and disqualified slots.
+        // Collect all 1-byte and 2-byte private/sb slot accesses (including `ld hl, slot; ld (hl), a`
+        // when HL is dead after the store) and disqualified slots.
         let mut slot_writes: HashMap<u16, Vec<SlotWrite>> = HashMap::new();
         let mut slot_reads: HashMap<u16, Vec<usize>> = HashMap::new();
         let mut disqualified: HashSet<u16> = HashSet::new();
+        let mut slot16_writes: HashMap<u16, Vec<(usize, Reg16)>> = HashMap::new();
+        let mut slot16_reads: HashMap<u16, Vec<usize>> = HashMap::new();
+        let mut disqualified16: HashSet<u16> = HashSet::new();
 
         for idx in start..end {
             let LirItem::Inst(ref inst) = lines[idx].item else {
@@ -974,34 +1042,70 @@ pub(super) fn rematerialize_u8_indexed_and_static_spills(
             };
             match inst {
                 LirInst::StMem8 { addr, src } => {
-                    if let Some(abs) = remat_sym_abs_ram(addr, uchiguri_base)
-                        && remat_in_sb_or_priv(abs, sb_range, priv_ranges, true)
-                    {
-                        if protected[idx - start] || *src != Reg8::A {
-                            disqualified.insert(abs);
-                        } else {
-                            slot_writes.entry(abs).or_default().push(SlotWrite {
-                                load_hl_idx: None,
-                                st_idx: idx,
-                            });
+                    if let Some(abs) = remat_sym_abs_ram(addr, uchiguri_base) {
+                        disqualified16.insert(abs);
+                        disqualified16.insert(abs.wrapping_sub(1));
+                        if remat_in_sb_or_priv(abs, sb_range, priv_ranges, true) {
+                            if protected[idx - start] || *src != Reg8::A {
+                                disqualified.insert(abs);
+                            } else {
+                                slot_writes.entry(abs).or_default().push(SlotWrite {
+                                    load_hl_idx: None,
+                                    st_idx: idx,
+                                });
+                            }
                         }
                     }
                 }
                 LirInst::LdMem8 { dst, addr } => {
-                    if let Some(abs) = remat_sym_abs_ram(addr, uchiguri_base)
-                        && remat_in_sb_or_priv(abs, sb_range, priv_ranges, true)
-                    {
-                        if protected[idx - start] || *dst != Reg8::A {
-                            disqualified.insert(abs);
-                        } else {
-                            slot_reads.entry(abs).or_default().push(idx);
+                    if let Some(abs) = remat_sym_abs_ram(addr, uchiguri_base) {
+                        disqualified16.insert(abs);
+                        disqualified16.insert(abs.wrapping_sub(1));
+                        if remat_in_sb_or_priv(abs, sb_range, priv_ranges, true) {
+                            if protected[idx - start] || *dst != Reg8::A {
+                                disqualified.insert(abs);
+                            } else {
+                                slot_reads.entry(abs).or_default().push(idx);
+                            }
                         }
                     }
                 }
-                LirInst::St16Mem { addr, .. } | LirInst::Ld16Mem { addr, .. } => {
+                LirInst::St16Mem { addr, src } => {
                     if let Some(abs) = remat_sym_abs_ram(addr, uchiguri_base) {
                         disqualified.insert(abs);
                         disqualified.insert(abs.wrapping_add(1));
+                        disqualified16.insert(abs.wrapping_sub(1));
+                        disqualified16.insert(abs.wrapping_add(1));
+                        if remat_in_sb_or_priv(abs, sb_range, priv_ranges, true)
+                            && remat_in_sb_or_priv(abs.wrapping_add(1), sb_range, priv_ranges, true)
+                        {
+                            if protected[idx - start]
+                                || !matches!(src, Reg16::HL | Reg16::DE | Reg16::BC)
+                            {
+                                disqualified16.insert(abs);
+                            } else {
+                                slot16_writes.entry(abs).or_default().push((idx, *src));
+                            }
+                        }
+                    }
+                }
+                LirInst::Ld16Mem { dst, addr } => {
+                    if let Some(abs) = remat_sym_abs_ram(addr, uchiguri_base) {
+                        disqualified.insert(abs);
+                        disqualified.insert(abs.wrapping_add(1));
+                        disqualified16.insert(abs.wrapping_sub(1));
+                        disqualified16.insert(abs.wrapping_add(1));
+                        if remat_in_sb_or_priv(abs, sb_range, priv_ranges, true)
+                            && remat_in_sb_or_priv(abs.wrapping_add(1), sb_range, priv_ranges, true)
+                        {
+                            if protected[idx - start]
+                                || !matches!(dst, Reg16::HL | Reg16::DE | Reg16::BC)
+                            {
+                                disqualified16.insert(abs);
+                            } else {
+                                slot16_reads.entry(abs).or_default().push(idx);
+                            }
+                        }
                     }
                 }
                 LirInst::Ld16Imm { dst, val } => {
@@ -1030,6 +1134,8 @@ pub(super) fn rematerialize_u8_indexed_and_static_spills(
                                 FlagSet::NONE,
                             )
                         {
+                            disqualified16.insert(abs);
+                            disqualified16.insert(abs.wrapping_sub(1));
                             slot_writes.entry(abs).or_default().push(SlotWrite {
                                 load_hl_idx: Some(idx),
                                 st_idx,
@@ -1042,14 +1148,18 @@ pub(super) fn rematerialize_u8_indexed_and_static_spills(
                         {
                             for a in s..e {
                                 disqualified.insert(a);
+                                disqualified16.insert(a);
                             }
+                            disqualified16.insert(s.wrapping_sub(1));
                         }
                         if let Some(rs) = priv_ranges {
                             for &(s, e) in rs {
                                 if abs >= s && abs < e {
                                     for a in s..e {
                                         disqualified.insert(a);
+                                        disqualified16.insert(a);
                                     }
+                                    disqualified16.insert(s.wrapping_sub(1));
                                 }
                             }
                         }
@@ -1170,16 +1280,15 @@ pub(super) fn rematerialize_u8_indexed_and_static_spills(
                     LirItem::Inst(LirInst::LdMem8 {
                         dst: Reg8::A,
                         addr: src_sym,
-                    }) if !remat_is_aun_ram_sym(src_sym) => {
-                        let is_vol_or_irq = remat_info.is_some_and(|ri| match src_sym {
-                            SymExpr::Addr(a) => ri.is_volatile_or_irq_addr(*a),
-                            SymExpr::Sym(s) | SymExpr::SymOffset(s, _) => {
-                                ri.is_volatile_or_irq_sym(s)
-                            }
-                        });
-                        if is_vol_or_irq {
-                            continue;
-                        }
+                    }) if remat_static_src_ok(
+                        src_sym,
+                        1,
+                        uchiguri_base,
+                        sb_range,
+                        priv_ranges,
+                        remat_info,
+                    ) =>
+                    {
                         RematU8Src::Static(src_sym.clone())
                     }
                     _ => continue,
@@ -1279,12 +1388,9 @@ pub(super) fn rematerialize_u8_indexed_and_static_spills(
                                 }
                                 true
                             }
-                            RematU8Src::Static(src_sym) => match src_sym {
-                                SymExpr::Addr(a) => sum.may_write_addr(*a),
-                                SymExpr::Sym(s) | SymExpr::SymOffset(s, _) => {
-                                    sum.may_write_sym_name(s)
-                                }
-                            },
+                            RematU8Src::Static(src_sym) => {
+                                remat_call_invalidates_static(src_sym, 1, uchiguri_base, sum)
+                            }
                         };
                     }
                     if matches!(eff.flow, ControlFlow::Call { .. }) {
@@ -1365,16 +1471,21 @@ pub(super) fn rematerialize_u8_indexed_and_static_spills(
                                                 _ => u16::MAX,
                                             };
                                             sz2 != u16::MAX
-                                                && (remat_fixed_disjoint(src_sym, 1, sym2, sz2)
-                                                    || remat_sym_abs_ram(sym2, uchiguri_base)
-                                                        .is_some_and(|a| {
-                                                            remat_in_sb_or_priv(
-                                                                a,
-                                                                sb_range,
-                                                                priv_ranges,
-                                                                true,
-                                                            )
-                                                        }))
+                                                && (remat_fixed_disjoint_with_base(
+                                                    src_sym,
+                                                    1,
+                                                    sym2,
+                                                    sz2,
+                                                    uchiguri_base,
+                                                ) || remat_sym_abs_ram(sym2, uchiguri_base)
+                                                    .is_some_and(|a| {
+                                                        remat_in_sb_or_priv(
+                                                            a,
+                                                            sb_range,
+                                                            priv_ranges,
+                                                            true,
+                                                        )
+                                                    }))
                                         }
                                         _ => false,
                                     };
@@ -1557,6 +1668,277 @@ pub(super) fn rematerialize_u8_indexed_and_static_spills(
                                 }),
                             );
                         }
+                    }
+                }
+            }
+        }
+
+        // #955: Rematerialize 2-byte (`u16`/`i16`) private/sb spill slots initialized from an
+        // unmodified static global (`ld rr, (STATIC); ld (spill), rr; ...; ld rr2, (spill)`).
+        let mut cand16_slots: Vec<u16> = slot16_writes.keys().copied().collect();
+        cand16_slots.sort_unstable();
+        for abs in cand16_slots {
+            if disqualified16.contains(&abs) {
+                continue;
+            }
+            let mut writes = slot16_writes[&abs].clone();
+            if writes.is_empty() || writes.len() > 62 {
+                continue;
+            }
+            writes.sort_by_key(|&(st_idx, _)| st_idx);
+            let Some(reads) = slot16_reads.get(&abs) else {
+                continue;
+            };
+            if reads.is_empty() {
+                continue;
+            }
+
+            const UNDEF_BIT: u64 = 1u64 << 63;
+            let mut gen_bb: Vec<Option<usize>> = vec![None; nb];
+            for (wi, &(st_idx, _)) in writes.iter().enumerate() {
+                gen_bb[idx_to_bb[st_idx - start]] = Some(wi);
+            }
+            let mut in_mask = vec![0u64; nb];
+            let mut out_mask = vec![0u64; nb];
+            in_mask[0] = UNDEF_BIT;
+            for bi in 0..nb {
+                out_mask[bi] = gen_bb[bi].map_or(in_mask[bi], |wi| 1u64 << wi);
+            }
+            loop {
+                let mut df_changed = false;
+                for bi in 0..nb {
+                    let mut new_in = if bi == 0 { UNDEF_BIT } else { 0u64 };
+                    for &p in &preds[bi] {
+                        new_in |= out_mask[p];
+                    }
+                    if new_in != in_mask[bi] {
+                        in_mask[bi] = new_in;
+                        out_mask[bi] = gen_bb[bi].map_or(new_in, |wi| 1u64 << wi);
+                        df_changed = true;
+                    }
+                }
+                if !df_changed {
+                    break;
+                }
+            }
+
+            let read_masks: Vec<(usize, u64)> = reads
+                .iter()
+                .map(|&r_idx| {
+                    let r_bb = idx_to_bb[r_idx - start];
+                    let local_def = writes
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .find(|(_, (st_idx, _))| {
+                            idx_to_bb[*st_idx - start] == r_bb && *st_idx < r_idx
+                        })
+                        .map(|(wi, _)| 1u64 << wi);
+                    (r_idx, local_def.unwrap_or(in_mask[r_bb]))
+                })
+                .collect();
+
+            for (wi, &(def_st_idx, st_src)) in writes.iter().enumerate() {
+                let w_bit = 1u64 << wi;
+                let mut sole_reads: Vec<usize> = Vec::new();
+                let mut has_shared_read = false;
+                for &(r_idx, rmask) in &read_masks {
+                    if rmask == w_bit {
+                        sole_reads.push(r_idx);
+                    } else if (rmask & w_bit) != 0 {
+                        has_shared_read = true;
+                    }
+                }
+                if sole_reads.is_empty() || has_shared_read || touched.contains(&def_st_idx) {
+                    continue;
+                }
+                let def_bb = idx_to_bb[def_st_idx - start];
+                let def_bb_start = block_starts[def_bb];
+                let Some(def_ld_idx) = (def_bb_start..def_st_idx)
+                    .rev()
+                    .find(|&k| !matches!(kinds[k], RuleKind::EmptyOrComment))
+                else {
+                    continue;
+                };
+                if !matches!(kinds[def_ld_idx], RuleKind::Inst { .. })
+                    || protected[def_ld_idx - start]
+                    || touched.contains(&def_ld_idx)
+                {
+                    continue;
+                }
+                let LirItem::Inst(LirInst::Ld16Mem {
+                    dst: ld_dst,
+                    addr: src_sym,
+                }) = &lines[def_ld_idx].item
+                else {
+                    continue;
+                };
+                if *ld_dst != st_src
+                    || !remat_static_src_ok(
+                        src_sym,
+                        2,
+                        uchiguri_base,
+                        sb_range,
+                        priv_ranges,
+                        remat_info,
+                    )
+                {
+                    continue;
+                }
+
+                let inst_invalidates = |k: usize| -> bool {
+                    if protected[k - start] {
+                        return true;
+                    }
+                    let LirItem::Inst(ref inst) = lines[k].item else {
+                        return !matches!(
+                            lines[k].item,
+                            LirItem::Blank | LirItem::Comment(_) | LirItem::Label(_)
+                        );
+                    };
+                    let eff = inst.effects();
+                    if matches!(
+                        eff.flow,
+                        ControlFlow::Indirect { .. } | ControlFlow::Unknown
+                    ) || eff.unknown
+                        || eff.io
+                        || eff.changes_interrupts
+                    {
+                        return true;
+                    }
+                    if let LirInst::Call { target, .. } = inst {
+                        if known_runtime_call_abi(target.as_str()).is_some() {
+                            return false;
+                        }
+                        let Some(sum) = remat_info.and_then(|ri| ri.fn_writes.get(target.as_str()))
+                        else {
+                            return true;
+                        };
+                        return remat_call_invalidates_static(src_sym, 2, uchiguri_base, sum);
+                    }
+                    if matches!(eff.flow, ControlFlow::Call { .. }) {
+                        return true;
+                    }
+                    for mem in eff.memory.iter().flatten() {
+                        if matches!(mem.kind, MemoryKind::Write | MemoryKind::ReadWrite) {
+                            let safe = match mem.address {
+                                MemoryAddress::Indirect {
+                                    base: Reg16::SP, ..
+                                } => true,
+                                MemoryAddress::Fixed(sym2) => {
+                                    let sz2 = match mem.size {
+                                        MemorySize::Bytes(b) => b,
+                                        _ => u16::MAX,
+                                    };
+                                    sz2 != u16::MAX
+                                        && (remat_fixed_disjoint_with_base(
+                                            src_sym,
+                                            2,
+                                            sym2,
+                                            sz2,
+                                            uchiguri_base,
+                                        ) || remat_sym_abs_ram(sym2, uchiguri_base)
+                                            .is_some_and(|a| {
+                                                remat_in_sb_or_priv(a, sb_range, priv_ranges, true)
+                                            }))
+                                }
+                                _ => false,
+                            };
+                            if !safe {
+                                return true;
+                            }
+                        }
+                    }
+                    false
+                };
+
+                let mut path_ok = true;
+                let mut visited_pred = vec![false; nb];
+                let mut queue: VecDeque<usize> = VecDeque::new();
+                for &r_idx in &sole_reads {
+                    if touched.contains(&r_idx) {
+                        path_ok = false;
+                        break;
+                    }
+                    let r_bb = idx_to_bb[r_idx - start];
+                    if r_bb == def_bb && r_idx > def_st_idx {
+                        if ((def_st_idx + 1)..r_idx).any(&inst_invalidates) {
+                            path_ok = false;
+                            break;
+                        }
+                    } else {
+                        if r_bb == 0 && (r_bb != def_bb || r_idx <= def_st_idx) {
+                            path_ok = false;
+                            break;
+                        }
+                        if (block_starts[r_bb]..r_idx).any(&inst_invalidates) {
+                            path_ok = false;
+                            break;
+                        }
+                        if preds[r_bb].is_empty() {
+                            path_ok = false;
+                            break;
+                        }
+                        for &pbi in &preds[r_bb] {
+                            if !visited_pred[pbi] {
+                                visited_pred[pbi] = true;
+                                queue.push_back(pbi);
+                            }
+                        }
+                    }
+                }
+                while path_ok && let Some(pbi) = queue.pop_front() {
+                    if pbi == def_bb {
+                        if ((def_st_idx + 1)..bb_end(def_bb)).any(&inst_invalidates) {
+                            path_ok = false;
+                            break;
+                        }
+                        continue;
+                    }
+                    if pbi == 0 || (block_starts[pbi]..bb_end(pbi)).any(&inst_invalidates) {
+                        path_ok = false;
+                        break;
+                    }
+                    if preds[pbi].is_empty() {
+                        path_ok = false;
+                        break;
+                    }
+                    for &ppbi in &preds[pbi] {
+                        if !visited_pred[ppbi] {
+                            visited_pred[ppbi] = true;
+                            queue.push_back(ppbi);
+                        }
+                    }
+                }
+                if !path_ok {
+                    continue;
+                }
+
+                changed = true;
+                delete.insert(def_st_idx);
+                touched.insert(def_st_idx);
+                if is_dead_at(
+                    lines,
+                    &kinds,
+                    end,
+                    &label_pos,
+                    def_st_idx + 1,
+                    RegSet::r16(st_src),
+                    FlagSet::NONE,
+                ) {
+                    delete.insert(def_ld_idx);
+                    touched.insert(def_ld_idx);
+                }
+                for &r_idx in &sole_reads {
+                    if let LirItem::Inst(LirInst::Ld16Mem { dst, .. }) = lines[r_idx].item {
+                        touched.insert(r_idx);
+                        replace.insert(
+                            r_idx,
+                            LirLine::from(LirInst::Ld16Mem {
+                                dst,
+                                addr: src_sym.clone(),
+                            }),
+                        );
                     }
                 }
             }
