@@ -2,30 +2,43 @@ use super::post::*;
 
 #[test]
 fn issue502_reg_dead_after_looks_through_ite() {
-    let mk = |v: &[&str]| {
-        v.iter()
-            .map(|s| format!("    {s}"))
-            .collect::<Vec<String>>()
-    };
-    let l = mk(&[
-        "smulwb r2, r2, r12",
-        "add r3, r2, r3",
-        "cmp r8, r6",
-        "ite lo",
-        "movlo r3, #1",
-        "movhs r3, #0",
-        "add r2, r7, r1",
-    ]);
-    assert!(crate::peephole_dsp::is_reg_dead_after(&l, 1, "r2", "r3"));
-    assert!(crate::peephole_dsp::is_reg_dead_after(&l, 2, "r3", "r9")); // both ite arms write r3
-    let l2 = mk(&[
-        "add r3, r2, r3",
-        "ite lo",
-        "movlo r3, r2",
-        "movhs r3, #0",
-        "add r2, r7, r1",
-    ]);
-    assert!(!crate::peephole_dsp::is_reg_dead_after(&l2, 0, "r2", "r3")); // predicated read
+    use crate::lir::{ArmReg, parse_stream};
+    let asm = "\
+    smulwb r2, r2, r12
+    add r3, r2, r3
+    cmp r8, r6
+    ite lo
+    movlo r3, #1
+    movhs r3, #0
+    add r2, r7, r1
+";
+    let l = parse_stream(asm);
+    assert!(super::dsp::is_reg_dead_after_lir(
+        &l,
+        1,
+        ArmReg(2),
+        Some(ArmReg(3))
+    ));
+    assert!(super::dsp::is_reg_dead_after_lir(
+        &l,
+        2,
+        ArmReg(3),
+        Some(ArmReg(9))
+    )); // both ite arms write r3
+    let asm2 = "\
+    add r3, r2, r3
+    ite lo
+    movlo r3, r2
+    movhs r3, #0
+    add r2, r7, r1
+";
+    let l2 = parse_stream(asm2);
+    assert!(!super::dsp::is_reg_dead_after_lir(
+        &l2,
+        0,
+        ArmReg(2),
+        Some(ArmReg(3))
+    )); // predicated read
 }
 
 #[test]

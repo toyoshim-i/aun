@@ -199,7 +199,7 @@ __fds_loop_0__bb1:
     pop {r4, r5, r6, r7, r8, r10, r11, pc}
 ";
     let opt = crate::peephole_cfg::run_cfg_post_opts(asm);
-    let cleaned = crate::peephole_dsp::eliminate_dead_frame_stores_cfg(&opt);
+    let cleaned = super::frame_opt::eliminate_dead_frame_stores_cfg(&opt);
     assert!(
         cleaned.contains("ldr r3, [r4, r11, lsl #2]"),
         "#940: expected direct [r4, r11, lsl #2] load:\n{cleaned}"

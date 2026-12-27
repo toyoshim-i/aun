@@ -295,6 +295,7 @@ pub(crate) fn pass2_const_cse_ext_and_shift_fusion_lir(insts: &mut Vec<ArmInst>)
                 ExtOp::Uxth => zext_bits[rmi] <= 16,
                 ExtOp::Sxtb => sext_bits[rmi] <= 8,
                 ExtOp::Sxth => sext_bits[rmi] <= 16 || zext_bits[rmi] <= 8,
+                ExtOp::Sxtb16 => false,
             };
             if redundant {
                 if dst != src {
@@ -331,6 +332,11 @@ pub(crate) fn pass2_const_cse_ext_and_shift_fusion_lir(insts: &mut Vec<ArmInst>)
                     known_const[rdi] = known_const[rmi].map(|v| (v as i16) as i32 as u32);
                     zext_bits[rdi] = 32;
                     sext_bits[rdi] = 16;
+                }
+                ExtOp::Sxtb16 => {
+                    known_const[rdi] = None;
+                    zext_bits[rdi] = 32;
+                    sext_bits[rdi] = 32;
                 }
             }
             out.push(insts[i].clone());

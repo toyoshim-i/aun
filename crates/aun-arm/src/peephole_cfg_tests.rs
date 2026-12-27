@@ -763,7 +763,7 @@ osc_fm_w:
 osc_fm_w__out:
     pop {r4, r5, r11, pc}
 ";
-    let out = crate::peephole_dsp::cse_frame_loads(asm);
+    let out = crate::peephole::frame_opt::cse_frame_loads(asm);
     assert_eq!(
         out.matches("[r9, #400]").count(),
         1,
@@ -796,7 +796,7 @@ osc_fm_w__bb21:
     add r0, r0, r2
     pop {r4, pc}
 ";
-    let out = crate::peephole_dsp::cse_frame_loads(asm);
+    let out = crate::peephole::frame_opt::cse_frame_loads(asm);
     assert!(
         out.contains("mov r1, r3"),
         "issue #723: fallthrough-only __bb17 must preserve [r9, #400] cache in r3:\n{out}"

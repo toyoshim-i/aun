@@ -752,13 +752,14 @@ impl WideMulOp {
     }
 }
 
-/// Sign/zero extend opcodes (`uxtb`, `uxth`, `sxtb`, `sxth`).
+/// Sign/zero extend opcodes (`uxtb`, `uxth`, `sxtb`, `sxth`, `sxtb16`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum ExtOp {
     Uxtb,
     Uxth,
     Sxtb,
     Sxth,
+    Sxtb16,
 }
 
 impl ExtOp {
@@ -768,6 +769,7 @@ impl ExtOp {
             Self::Uxth => "uxth",
             Self::Sxtb => "sxtb",
             Self::Sxth => "sxth",
+            Self::Sxtb16 => "sxtb16",
         }
     }
 
@@ -777,6 +779,7 @@ impl ExtOp {
             "uxth" => Some(Self::Uxth),
             "sxtb" => Some(Self::Sxtb),
             "sxth" => Some(Self::Sxth),
+            "sxtb16" => Some(Self::Sxtb16),
             _ => None,
         }
     }
@@ -1088,9 +1091,9 @@ impl ArmInst {
         }
     }
 
-    /// Returns `(uses_mask, defs_mask)` over `r0..=r15` (with `in_it` making defs conservative).
-    pub(crate) fn use_def_masks(&self, in_it: bool) -> (u16, u16) {
-        let (u, d) = match self {
+    /// Returns `(uses_mask, defs_mask)` over `r0..=r15`, ignoring IT predication.
+    pub(crate) fn unpredicated_use_def_masks(&self) -> (u16, u16) {
+        match self {
             Self::FnHeader(_)
             | Self::Label(_)
             | Self::Directive(_)
@@ -1151,7 +1154,12 @@ impl ArmInst {
             Self::Bx(r) => (if *r == ArmReg::LR { 0b0011 } else { r.mask() }, 0),
             Self::Tbb { idx, .. } => (idx.mask(), 0),
             Self::Raw(s) => (raw_mentioned_mask(s), 0),
-        };
+        }
+    }
+
+    /// Returns `(uses_mask, defs_mask)` over `r0..=r15` (with `in_it` making defs conservative).
+    pub(crate) fn use_def_masks(&self, in_it: bool) -> (u16, u16) {
+        let (u, d) = self.unpredicated_use_def_masks();
         if in_it || self.is_predicated() {
             (u | d, 0)
         } else {

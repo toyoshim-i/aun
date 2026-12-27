@@ -1018,6 +1018,29 @@ pub(crate) fn are_flags_dead_after_in_bb(
     false
 }
 
+/// Computes a per-instruction mask marking inline-`asm!` delimiter and body items.
+pub(crate) fn compute_in_asm_mask(insts: &[ArmInst]) -> Vec<bool> {
+    let mut mask = vec![false; insts.len()];
+    let mut inside = false;
+    for (i, inst) in insts.iter().enumerate() {
+        match inst {
+            ArmInst::InlineAsmBegin(_) => {
+                inside = true;
+                mask[i] = true;
+            }
+            ArmInst::InlineAsmEnd(_) => {
+                mask[i] = true;
+                inside = false;
+            }
+            _ if inside => {
+                mask[i] = true;
+            }
+            _ => {}
+        }
+    }
+    mask
+}
+
 /// Utility helper returning the set of branch-referenced labels in `insts` (including `Tbb`).
 pub(crate) fn collect_label_refs(insts: &[ArmInst]) -> HashSet<String> {
     let mut refs = HashSet::new();

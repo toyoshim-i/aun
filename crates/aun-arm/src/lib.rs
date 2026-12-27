@@ -24,7 +24,6 @@ pub(crate) mod lir_cfg;
 mod overlay;
 mod peephole;
 mod peephole_cfg;
-mod peephole_dsp;
 mod schedule;
 
 pub use asm::{ArmAssembled, assemble_arm};

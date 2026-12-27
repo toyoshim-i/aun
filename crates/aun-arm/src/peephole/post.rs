@@ -3,7 +3,7 @@
 //! Replaces the legacy 2,250-line string-based `peephole_post.rs` with typed passes operating
 //! directly on `Vec<ArmInst>` + [`ArmFnCfg`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use aun_ir::lir_opt::LabelIndex;
 
@@ -1277,8 +1277,8 @@ pub(crate) fn post_dsp_cleanups(asm: &str) -> String {
     }
     let pass5 = render_stream(&pass5_insts, true);
     if pass5 != pass4 {
-        let pass6 = crate::peephole_dsp::cse_frame_loads(&pass5);
-        let pass7 = crate::peephole_dsp::eliminate_dead_frame_stores_cfg(&pass6);
+        let pass6 = super::frame_opt::cse_frame_loads(&pass5);
+        let pass7 = super::frame_opt::eliminate_dead_frame_stores_cfg(&pass6);
         fold_mov_before_store_and_alu(&pass7)
     } else {
         pass5
@@ -1288,11 +1288,11 @@ pub(crate) fn post_dsp_cleanups(asm: &str) -> String {
 /// Runs loop scheduling, dual-multiply fusion, and post-scheduling cleanups (#723, #725, #727).
 pub(crate) fn schedule_and_post_cleanup(asm: &str) -> String {
     let scheduled = crate::schedule::schedule_cortex_m33_loops(asm);
-    let fused = crate::peephole_dsp::dual_mul::fuse(&scheduled);
+    let fused = super::dual_mul::fuse(&scheduled);
     let fused = fuse_interleaved_smul_add(&fused);
-    let cse = crate::peephole_dsp::cse_frame_loads(&fused);
+    let cse = super::frame_opt::cse_frame_loads(&fused);
     let cleaned = if cse != fused {
-        crate::peephole_dsp::eliminate_dead_frame_stores_cfg(&cse)
+        super::frame_opt::eliminate_dead_frame_stores_cfg(&cse)
     } else {
         cse
     };
@@ -1311,48 +1311,4 @@ pub(crate) fn run_peephole_arm_parallel(
         |line| line.trim_start().starts_with("// fn "),
         opt_chunk,
     )
-}
-
-/// Temporary helper for `peephole_dsp::cse_frame_loads` until Phase 4.3.2d migrates `peephole_dsp`.
-pub(crate) fn collect_referenced_bb_labels<'a>(chunk: &'a [&'a str]) -> HashSet<&'a str> {
-    let mut refs = HashSet::new();
-    for &l in chunk {
-        let t = l.trim();
-        if let Some((mn, ops)) = t.split_once(' ')
-            && matches!(
-                mn,
-                "b" | "beq"
-                    | "bne"
-                    | "blt"
-                    | "ble"
-                    | "bgt"
-                    | "bge"
-                    | "blo"
-                    | "bls"
-                    | "bhi"
-                    | "bhs"
-                    | "bmi"
-                    | "bpl"
-            )
-        {
-            refs.insert(ops.trim());
-        } else if let Some((mn, ops)) = t.split_once(' ')
-            && matches!(mn, "cbz" | "cbnz")
-            && let Some((_, tgt)) = ops.split_once(',')
-        {
-            refs.insert(tgt.trim());
-        } else if let Some(tgt) = super::tbb::parse_tbb_table_target(t) {
-            refs.insert(tgt);
-        }
-    }
-    refs
-}
-
-/// Temporary helper for `peephole_dsp::cse_frame_loads` until Phase 4.3.2d migrates `peephole_dsp`.
-pub(crate) fn is_arm_uncond_term(t: &str) -> bool {
-    t.starts_with("b ")
-        || t == "bx lr"
-        || (t.starts_with("pop {") && t.ends_with("pc}"))
-        || t.starts_with("tbb ")
-        || t.starts_with("tbh ")
 }

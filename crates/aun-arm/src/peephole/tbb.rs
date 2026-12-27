@@ -767,13 +767,3 @@ pub(crate) fn lower_match_chains_to_tbb(insts: &mut Vec<ArmInst>) {
     lower_guarded_match_to_tbb(insts);
     lower_unguarded_dense_match_to_tbb(insts);
 }
-
-/// Extract the target label from a textual `tbb`/`tbh` table entry (`.byte (tgt - tbl) / 2`).
-/// Retained temporarily for `peephole_dsp` until Phase 4.3.2d migrates `peephole_dsp` to typed LIR.
-pub(crate) fn parse_tbb_table_target(line: &str) -> Option<&str> {
-    let t = line.trim();
-    let rest = t
-        .strip_prefix(".byte (")
-        .or_else(|| t.strip_prefix(".hword ("))?;
-    Some(rest.split_once(" - ")?.0.trim())
-}
