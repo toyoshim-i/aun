@@ -1,132 +1,77 @@
-//! Final AC79 load/multiply spacing, after parallel packing and inline asm expansion.
-use super::{PackKind, classify_packable, line_mentions_reg, parse_gpr_idx};
+//! Final AC79 load/multiply spacing and independent verifier on typed [`Pi32Inst`],
+//! after parallel packing and inline asm expansion (#490, #529).
 
-fn instruction(line: &str) -> Option<&str> {
-    let t = line.split(';').next()?.trim();
-    (!t.is_empty() && !t.starts_with('.') && !t.ends_with(':') && t != "}" && !t.ends_with('{'))
-        .then_some(t)
+use crate::lir::{self, Gpr, MemAddr, PackKind, Pi32Inst};
+
+fn consumes(inst: &Pi32Inst, hi: Gpr, lo: Gpr) -> bool {
+    (inst.reads_mask() & (hi.mask() | lo.mask())) != 0
 }
 
-fn load(t: &str) -> bool {
-    t.split('#').any(|slot| {
-        slot.split_once('=').is_some_and(|(_, rhs)| {
-            let rhs = rhs.trim_start();
-            ["[", "h[", "b[", "d["]
-                .iter()
-                .any(|prefix| rhs.starts_with(prefix))
-        })
-    })
+fn overwrites(inst: &Pi32Inst, hi: Gpr, lo: Gpr) -> bool {
+    (inst.writes_mask() & (hi.mask() | lo.mask())) != 0
 }
 
-fn product(t: &str) -> Option<(&str, &str)> {
-    t.split('#').find_map(|slot| {
-        let (lhs, rhs) = slot.split_once('=')?;
-        let (hi, lo) = lhs
-            .trim()
-            .trim_end_matches(['+', '-'])
-            .trim()
-            .split_once('_')?;
-        let reg = |s: &str| {
-            s.strip_prefix('r')
-                .and_then(|n| n.parse::<u8>().ok())
-                .is_some_and(|n| n < 16)
-        };
-        (reg(hi) && reg(lo) && rhs.contains('*')).then_some((hi, lo))
-    })
-}
-
-fn consumes(t: &str, hi: &str, lo: &str) -> bool {
-    t.split('#').any(|t| {
-        let reads = t.split_once('=').map_or(t, |(lhs, rhs)| {
-            if lhs.trim_end().ends_with(['+', '-', '>', '<']) || lhs.contains('[') {
-                t
+fn predicate_boundary(inst: &Pi32Inst) -> Option<bool> {
+    match inst {
+        Pi32Inst::PredBegin { .. } => Some(true),
+        Pi32Inst::PredEnd => Some(false),
+        Pi32Inst::Raw(s) => {
+            let t = s.split(';').next()?.trim();
+            if t.ends_with('{') {
+                Some(true)
+            } else if t == "}" {
+                Some(false)
             } else {
-                rhs
+                None
             }
-        });
-        line_mentions_reg(reads, hi) || line_mentions_reg(reads, lo)
-    })
+        }
+        _ => None,
+    }
 }
 
-// Fill otherwise idle slots by moving a plain load above at most two
-// independent ALU instructions. Never cross a packet, label or memory op.
-fn schedule(lines: &mut [&str]) {
-    for i in 1..lines.len() {
-        if product(lines[i]).is_none() {
+/// Fill otherwise idle slots by moving a plain load above at most two independent ALU
+/// instructions. Never cross a packet, label, or memory op.
+fn schedule(insts: &mut [Pi32Inst]) {
+    for i in 1..insts.len() {
+        if insts[i].wide_mul_pair().is_none() {
             continue;
         }
         let mut j = i - 1;
-        if matches!(
-            classify_packable(lines[j].trim()),
-            Some((PackKind::Alu, ..))
-        ) && j > 0
-        {
+        if matches!(insts[j].classify_packable(), Some((PackKind::Alu, ..))) && j > 0 {
             j -= 1;
         }
-        let t = lines[j].trim();
-        if !load(t) || t.contains(['#', ';']) || t.contains("++") || t.contains("--") {
-            continue;
-        }
-        let Some((dst, addr)) = t.split_once(" = ") else {
+        let Pi32Inst::Load { dst, addr, .. } = insts[j] else {
             continue;
         };
-        let Some(d) = parse_gpr_idx(dst) else {
-            continue;
-        };
-        if !["[", "h[", "b["]
-            .iter()
-            .any(|prefix| addr.starts_with(prefix))
-        {
+        if matches!(addr, MemAddr::PostInc { .. }) {
             continue;
         }
+        let addr_reads = addr.reads_mask();
         while j > 0 && i - j <= 2 {
-            let Some((PackKind::Alu, reads, writes)) = classify_packable(lines[j - 1].trim())
-            else {
+            let Some((PackKind::Alu, reads, writes)) = insts[j - 1].classify_packable() else {
                 break;
             };
-            if (reads | writes) & (1 << d) != 0
-                || line_mentions_reg(addr, &format!("r{}", writes.trailing_zeros()))
-            {
+            if ((reads | writes) & dst.mask()) != 0 || (writes & addr_reads) != 0 {
                 break;
             }
-            lines.swap(j - 1, j);
+            insts.swap(j - 1, j);
             j -= 1;
         }
     }
 }
 
-fn overwrites(t: &str, hi: &str, lo: &str) -> bool {
-    t.split('#').any(|slot| {
-        slot.split_once('=').is_some_and(|(lhs, _)| {
-            !lhs.contains('[') && (line_mentions_reg(lhs, hi) || line_mentions_reg(lhs, lo))
-        })
-    })
-}
-
-fn predicate_boundary(line: &str) -> Option<bool> {
-    let t = line.split(';').next()?.trim();
-    if t.ends_with('{') {
-        Some(true)
-    } else if t == "}" {
-        Some(false)
-    } else {
-        None
-    }
-}
-
-pub(super) fn enforce(asm: &str) -> String {
-    let mut out = String::with_capacity(asm.len());
+/// Enforces AC79 wide-multiply load spacing directly on a typed [`Pi32Inst`] stream.
+pub(super) fn enforce(insts: &mut Vec<Pi32Inst>) {
+    schedule(insts);
+    let mut out = Vec::with_capacity(insts.len());
     let mut gap = 0usize;
-    let mut pending = None;
-    let mut lines: Vec<_> = asm.lines().collect();
-    schedule(&mut lines);
+    let mut pending: Option<(Gpr, Gpr)> = None;
     let mut skipped = Vec::new();
-    for line in lines {
-        // A predicated read may never execute. Resolve pending products
-        // on their own path and preserve the skipped path's load history.
-        if let Some(open) = predicate_boundary(line) {
+
+    for inst in insts.drain(..) {
+        if let Some(open) = predicate_boundary(&inst) {
             if let Some((_, lo)) = pending.take() {
-                out.push_str(&format!("\t{lo} = {lo}\n"));
+                out.push(Pi32Inst::Mov { dst: lo, src: lo });
             }
             if open {
                 skipped.push(gap);
@@ -134,44 +79,41 @@ pub(super) fn enforce(asm: &str) -> String {
                 gap = gap.max(skipped.pop().unwrap_or_default());
             }
         }
-        if let Some(t) = instruction(line) {
+        if inst.is_executable() {
+            let is_ld = inst.is_load();
+            let pair = inst.wide_mul_pair();
             if let Some((hi, lo)) = pending {
-                if !load(t) && consumes(t, hi, lo) {
+                if !is_ld && consumes(&inst, hi, lo) {
                     pending = None;
-                } else if load(t) || product(t).is_some() || overwrites(t, hi, lo) {
-                    // Force a real read of the product before another load. A nop
+                } else if is_ld || pair.is_some() || overwrites(&inst, hi, lo) {
+                    // Force a real read of the product before another load. A `nop`
                     // after the multiply does not wait for its result on AC79.
-                    out.push_str(&format!("\t{lo} = {lo}\n"));
+                    out.push(Pi32Inst::Mov { dst: lo, src: lo });
                     gap = gap.saturating_sub(1);
                     pending = None;
                 }
             }
-            if let Some(pair) = product(t) {
+            if let Some(p) = pair {
                 for _ in 0..gap {
-                    out.push_str("\tnop\n");
+                    out.push(Pi32Inst::Nop);
                 }
                 gap = 0;
-                pending = Some(pair);
+                pending = Some(p);
             }
-            gap = if load(t) { 2 } else { gap.saturating_sub(1) };
+            gap = if is_ld { 2 } else { gap.saturating_sub(1) };
         }
-        out.push_str(line);
-        out.push('\n');
+        out.push(inst);
     }
-    if !asm.ends_with('\n') {
-        out.pop();
-    }
-    out
+    *insts = out;
 }
 
-// Audit the final listing independently of the padding counter. This also
-// rejects an unsplittable load and multiply in the same inline asm packet.
-pub(crate) fn verify(asm: &str) -> Result<(), String> {
+/// Audits a typed [`Pi32Inst`] stream independently of [`enforce`] for AC79 load/mul64 safety.
+pub(crate) fn verify_typed(insts: &[Pi32Inst]) -> Result<(), String> {
     let mut previous = [false; 2];
-    let mut pending = None;
+    let mut pending: Option<(Gpr, Gpr)> = None;
     let mut skipped = Vec::new();
-    for (i, line) in asm.lines().enumerate() {
-        if let Some(open) = predicate_boundary(line) {
+    for (i, inst) in insts.iter().enumerate() {
+        if let Some(open) = predicate_boundary(inst) {
             if pending.is_some() {
                 return Err(format!(
                     "AC79 unread wide product at predicate boundary on line {}",
@@ -185,26 +127,57 @@ pub(crate) fn verify(asm: &str) -> Result<(), String> {
                 previous[1] |= before[1];
             }
         }
-        let Some(t) = instruction(line) else { continue };
+        if !inst.is_executable() {
+            continue;
+        }
+        let is_ld = inst.is_load();
+        let pair = inst.wide_mul_pair();
         if let Some((hi, lo)) = pending
-            && !load(t)
-            && consumes(t, hi, lo)
+            && !is_ld
+            && consumes(inst, hi, lo)
         {
             pending = None;
         }
-        if (product(t).is_some() && (previous.contains(&true) || load(t)))
-            || pending
-                .is_some_and(|(hi, lo)| load(t) || overwrites(t, hi, lo) || product(t).is_some())
+        if (pair.is_some() && (previous.contains(&true) || is_ld))
+            || pending.is_some_and(|(hi, lo)| is_ld || overwrites(inst, hi, lo) || pair.is_some())
         {
             return Err(format!(
-                "AC79 unsafe load near wide multiply at assembly line {}: {t}",
-                i + 1
+                "AC79 unsafe load near wide multiply at assembly line {}: {}",
+                i + 1,
+                inst.format_core()
             ));
         }
-        if let Some(pair) = product(t) {
-            pending = Some(pair);
+        if let Some(p) = pair {
+            pending = Some(p);
         }
-        previous = [previous[1], load(t)];
+        previous = [previous[1], is_ld];
     }
     Ok(())
+}
+
+/// Audits a final assembly text listing (e.g. from unit tests) by parsing into typed LIR.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn verify(asm: &str) -> Result<(), String> {
+    let insts = lir::parse_stream(asm);
+    verify_typed(&insts)
+}
+
+#[cfg(test)]
+pub(super) fn enforce_text(asm: &str) -> String {
+    let mut insts = lir::parse_stream(asm);
+    enforce(&mut insts);
+    let has_tabs = asm.lines().any(|l| l.starts_with('\t'));
+    if has_tabs {
+        lir::render_stream(&insts, asm.ends_with('\n'))
+    } else {
+        let mut out = insts
+            .iter()
+            .map(Pi32Inst::format_core)
+            .collect::<Vec<_>>()
+            .join("\n");
+        if asm.ends_with('\n') {
+            out.push('\n');
+        }
+        out
+    }
 }

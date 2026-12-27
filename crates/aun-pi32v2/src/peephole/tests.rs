@@ -405,13 +405,13 @@ fn issue529_audits_final_packets_and_all_register_pairs() {
                 format!("{mul}\nr10 = r11\n{load}\nr9_r8 >>>= 15\n"),
             ] {
                 assert!(ac79::verify(&unsafe_asm).is_err());
-                let fixed = ac79::enforce(&unsafe_asm);
+                let fixed = ac79::enforce_text(&unsafe_asm);
                 ac79::verify(&fixed).unwrap();
-                assert_eq!(ac79::enforce(&fixed), fixed);
+                assert_eq!(ac79::enforce_text(&fixed), fixed);
             }
             assert!(ac79::verify(&format!("{mul} # {load}")).is_err());
             let safe = format!("{load}\nr4 = r2\nr5 = 3\n{mul}\nr9_r8 >>>= 15\n{load}\n");
-            assert_eq!(ac79::enforce(&safe), safe);
+            assert_eq!(ac79::enforce_text(&safe), safe);
         }
     }
 }
@@ -422,12 +422,12 @@ fn issue529_schedule_independent_work_and_guard_skipped_reads() {
     let load = "r2 = [r5+12]";
     let asm = format!("r6 = r3 + r4\nr7 = r1\n{load}\n{mul}\n");
     assert_eq!(
-        ac79::enforce(&asm),
+        ac79::enforce_text(&asm),
         format!("{load}\nr6 = r3 + r4\nr7 = r1\n{mul}\n")
     );
     for dep in ["r5 = r4", "r4 = r2", "r2 = r1"] {
         let asm = format!("{dep}\n{load}\n{mul}\n");
-        assert!(ac79::enforce(&asm).starts_with(&format!("{dep}\n{load}\n")));
+        assert!(ac79::enforce_text(&asm).starts_with(&format!("{dep}\n{load}\n")));
     }
     for asm in [
         format!("{mul}\nifs (r2 < r3) {{\nr4 = r8\n}}\n{load}\n"),
@@ -437,9 +437,9 @@ fn issue529_schedule_independent_work_and_guard_skipped_reads() {
         format!("{mul}\nr9 = 0\nr4 = r9\n{load}\n"),
     ] {
         assert!(ac79::verify(&asm).is_err(), "{asm}");
-        let fixed = ac79::enforce(&asm);
+        let fixed = ac79::enforce_text(&asm);
         ac79::verify(&fixed).unwrap();
-        assert_eq!(ac79::enforce(&fixed), fixed);
+        assert_eq!(ac79::enforce_text(&fixed), fixed);
     }
 }
 

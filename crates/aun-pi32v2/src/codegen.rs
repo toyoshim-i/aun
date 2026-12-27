@@ -144,9 +144,10 @@ pub fn compile_pi32v2(program: &IrProgram, opts: CompileOptions) -> Result<Pi32v
         .map(|fid| internal_fn_label(&prepared, fid as u32))
         .collect();
     let fn_ssa_offs = crate::regalloc::collect_fn_ssa_offs(&prepared, &layout, &fn_labels);
-    let asm_listing = crate::peephole::peephole_pi32v2(&raw_asm, &fn_ssa_offs);
-
-    crate::peephole::ac79::verify(&asm_listing)?;
+    let lir = crate::lir::parse_stream(&raw_asm);
+    let optimized = crate::peephole::optimize_pi32v2_lir(lir, &fn_ssa_offs);
+    crate::peephole::ac79::verify_typed(&optimized)?;
+    let asm_listing = crate::lir::render_stream(&optimized, raw_asm.ends_with('\n'));
     Ok(Pi32v2Output {
         variant: layout.variant,
         state_model: opts.state_model,

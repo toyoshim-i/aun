@@ -24,6 +24,7 @@ pub mod codegen;
 mod const_div;
 pub mod header;
 pub mod layout;
+pub(crate) mod lir;
 mod peephole;
 mod phi_copy;
 mod regalloc;

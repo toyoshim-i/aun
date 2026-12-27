@@ -1,125 +1,147 @@
-//! #509: folds `rT = <expr>; ...; rD = rT` into `rD = <expr>; ...` when `rT` dies at the copy.
-//!
-//! Loop-carried values are computed into a temp and then copied into their home register at the
-//! latch (`r2 = r11 + r2; r6 = r2`). When `rD` is neither read nor written between the def and
-//! the copy, the def can write `rD` directly. Reads of `rT` in between are renamed to `rD`.
+//! #509 / #537: Folds `rT = <expr>; ...; rD = rT` into `rD = <expr>; ...` on typed
+//! [`Pi32Inst`] when `rT` dies at the copy and `rD` is untouched in between.
 
-use super::{is_gpr, is_reg_dead_after, line_mentions_reg, replace_reg_token};
+use super::is_reg_dead_after;
+use crate::lir::{AluRhs, BinOp, Gpr, MemAddr, Pi32Inst};
 
-const DELETED: &str = "\u{0}deleted";
-
-/// `rT = <rhs>` whose destination can be any GPR: a move, an immediate, a 3-operand ALU op,
-/// a shift/mul/add by an immediate, or a non-post-increment scalar load (#509, #537).
-fn retargetable_def<'a>(t: &'a str, rt: &str) -> Option<&'a str> {
-    let (lhs, rhs) = t.split_once(" = ")?;
-    if lhs.trim() != rt {
-        return None;
-    }
-    let rhs = rhs.trim();
-    if is_gpr(rhs) || rhs.parse::<u32>().is_ok() || rhs.starts_with("__aun_ro_") {
-        return Some(rhs);
-    }
-    if (rhs.starts_with('[') || rhs.starts_with("h[") || rhs.starts_with("b["))
-        && !rhs.contains("++")
-    {
-        return Some(rhs);
-    }
-    let parts: Vec<&str> = rhs.split_whitespace().collect();
-    let ok = parts.len() == 3
-        && is_gpr(parts[0])
-        && match parts[1] {
-            "+" => is_gpr(parts[2]) || parts[2].parse::<u32>().is_ok_and(|n| n <= 4095),
-            "-" | "&" | "|" | "^" => is_gpr(parts[2]),
-            "*" => is_gpr(parts[2]) || parts[2].parse::<u8>().is_ok_and(|n| n <= 127),
-            "<<" | ">>" | ">>>" => parts[2].parse::<u8>().is_ok(),
+/// Returns `true` if `inst` defines `rt` with a form whose destination can be freely
+/// retargeted to any other GPR `rd` (`Mov`, `LoadImm`, `LoadSym(__aun_ro_*)`, non-post-inc
+/// scalar `Load`, or 3-operand ALU/shift/mul within immediate range).
+fn is_retargetable_def(inst: &Pi32Inst, rt: Gpr) -> bool {
+    match inst {
+        Pi32Inst::Mov { dst, .. } => *dst == rt,
+        Pi32Inst::LoadImm { dst, imm } => *dst == rt && u32::try_from(*imm).is_ok(),
+        Pi32Inst::LoadSym { dst, sym } => *dst == rt && sym.starts_with("__aun_ro_"),
+        Pi32Inst::Load { dst, addr, .. } => *dst == rt && !matches!(addr, MemAddr::PostInc { .. }),
+        Pi32Inst::BinAlu { dst, op, rhs, .. } if *dst == rt => match (op, rhs) {
+            (BinOp::Add, AluRhs::Reg(_)) => true,
+            (BinOp::Add, AluRhs::Imm(n)) => (0..=4095).contains(n),
+            (BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor, AluRhs::Reg(_)) => true,
+            (BinOp::Mul, AluRhs::Reg(_)) => true,
+            (BinOp::Mul, AluRhs::Imm(n)) => (0..=127).contains(n),
+            (BinOp::Shl | BinOp::ShrU | BinOp::ShrS, AluRhs::Imm(n)) => (0..=255).contains(n),
             _ => false,
-        };
-    ok.then_some(rhs)
-}
-
-fn writes_reg(t: &str, reg: &str) -> bool {
-    if t.starts_with("r1_r0") {
-        return reg == "r0" || reg == "r1";
+        },
+        _ => false,
     }
-    t.split_whitespace().next() == Some(reg) || t.contains(&format!("{reg}++"))
 }
 
-pub(super) fn peephole_coalesce_copy_into_def(asm: &str) -> String {
-    let mut lines: Vec<String> = asm.lines().map(str::to_string).collect();
+/// Retargets the destination of a `is_retargetable_def` instruction from `rt` to `rd`.
+/// Returns `None` if the result becomes a redundant self-move `rd = rd`.
+fn retarget_def_dst(inst: &Pi32Inst, rd: Gpr) -> Option<Pi32Inst> {
+    match inst {
+        Pi32Inst::Mov { src, .. } => {
+            if *src == rd {
+                None
+            } else {
+                Some(Pi32Inst::Mov { dst: rd, src: *src })
+            }
+        }
+        Pi32Inst::LoadImm { imm, .. } => Some(Pi32Inst::LoadImm { dst: rd, imm: *imm }),
+        Pi32Inst::LoadSym { sym, .. } => Some(Pi32Inst::LoadSym {
+            dst: rd,
+            sym: sym.clone(),
+        }),
+        Pi32Inst::Load {
+            width,
+            signed,
+            addr,
+            ..
+        } => Some(Pi32Inst::Load {
+            dst: rd,
+            width: *width,
+            signed: *signed,
+            addr: *addr,
+        }),
+        Pi32Inst::BinAlu { lhs, op, rhs, .. } => Some(Pi32Inst::BinAlu {
+            dst: rd,
+            lhs: *lhs,
+            op: *op,
+            rhs: *rhs,
+        }),
+        _ => None,
+    }
+}
+
+pub(super) fn coalesce_copy_into_def(insts: &mut Vec<Pi32Inst>) {
+    let mut deleted = vec![false; insts.len()];
     let mut changed = false;
 
     let mut pred_depth = 0usize;
-    for c in 0..lines.len() {
-        let t = lines[c].trim();
-        if (t.starts_with("if ") || t.starts_with("ifs ")) && t.ends_with('{') {
+    for c in 0..insts.len() {
+        if deleted[c] {
+            continue;
+        }
+        if matches!(insts[c], Pi32Inst::PredBegin { .. }) {
             pred_depth += 1;
             continue;
         }
-        if t == "}" {
+        if matches!(insts[c], Pi32Inst::PredEnd) {
             pred_depth = pred_depth.saturating_sub(1);
             continue;
         }
         if pred_depth > 0 {
             continue;
         }
-        let Some((rd, rt)) = t
-            .split_once(" = ")
-            .map(|(l, r)| (l.trim().to_string(), r.trim().to_string()))
-        else {
+        let Pi32Inst::Mov { dst: rd, src: rt } = insts[c] else {
             continue;
         };
-        if !is_gpr(&rd) || !is_gpr(&rt) || rd == rt || rd == "r15" || rt == "r15" {
+        if rd == rt || rd == Gpr::R15 || rt == Gpr::R15 {
             continue;
         }
-        if !is_reg_dead_after(&lines[c + 1..], &rt) {
+        if !is_reg_dead_after(&insts[c + 1..], rt) {
             continue;
         }
-        // Walk back to `rT`'s unconditional def in the same block.
+
+        // Walk back to `rt`'s unconditional def in the same basic block.
         let mut depth = 0i32;
         let mut reads = Vec::new();
         let mut def = None;
         for d in (0..c).rev() {
-            let u = lines[d].trim();
-            if u.is_empty() || u.starts_with(';') || u == DELETED {
+            if deleted[d] || insts[d].is_trivia() {
                 continue;
             }
-            if u.ends_with(':')
-                || u.starts_with("goto ")
-                || u.starts_with("call ")
-                || u == "rts"
-                // Register-range push/pop (`{rets, r13-r4}`) names its registers implicitly.
-                || u.contains("[--sp]")
-                || u.contains("[sp++]")
-                || ((u.starts_with("if ") || u.starts_with("ifs ")) && u.contains(" goto "))
-            {
+            let u = &insts[d];
+            if matches!(
+                u,
+                Pi32Inst::Label { .. }
+                    | Pi32Inst::Goto(_)
+                    | Pi32Inst::Call(_)
+                    | Pi32Inst::CallInd(_)
+                    | Pi32Inst::Rts
+                    | Pi32Inst::Push(_)
+                    | Pi32Inst::Pop(_)
+                    | Pi32Inst::CondGoto { .. }
+                    | Pi32Inst::DjnzGoto { .. }
+                    | Pi32Inst::Barrier(_)
+            ) {
                 break;
             }
-            if u == "}" {
+            if matches!(u, Pi32Inst::PredEnd) {
                 depth += 1;
                 continue;
             }
-            if u.ends_with('{') {
+            if matches!(u, Pi32Inst::PredBegin { .. }) {
                 depth -= 1;
-                if line_mentions_reg(u, &rd) {
+                if u.mentions_reg(rd) {
                     break;
                 }
-                if line_mentions_reg(u, &rt) {
+                if u.mentions_reg(rt) {
                     reads.push(d);
                 }
                 continue;
             }
-            // The def may read `rD` (it executes before `rD` is overwritten).
-            if writes_reg(u, &rt) {
-                if depth == 0 && retargetable_def(u, &rt).is_some() {
+            if u.writes_reg(rt) {
+                if depth == 0 && is_retargetable_def(u, rt) {
                     def = Some(d);
                 }
                 break;
             }
-            if line_mentions_reg(u, &rd) {
+            if u.mentions_reg(rd) {
                 break;
             }
-            if line_mentions_reg(u, &rt) {
-                if u.starts_with("r1_r0") {
+            if u.mentions_reg(rt) {
+                if matches!(u, Pi32Inst::WideMul { .. } | Pi32Inst::WideShift { .. }) {
                     break;
                 }
                 reads.push(d);
@@ -128,36 +150,39 @@ pub(super) fn peephole_coalesce_copy_into_def(asm: &str) -> String {
         let Some(d) = def else {
             continue;
         };
-        let rhs = retargetable_def(lines[d].trim(), &rt).unwrap().to_string();
-        lines[d] = if rhs == rd {
-            DELETED.to_string()
-        } else {
-            format!("\t{rd} = {rhs}")
-        };
-        for &r in &reads {
-            lines[r] = replace_reg_token(&lines[r], &rt, &rd);
+        match retarget_def_dst(&insts[d], rd) {
+            Some(new_def) => insts[d] = new_def,
+            None => deleted[d] = true,
         }
-        lines[c] = DELETED.to_string();
+        for r in reads {
+            insts[r].rename_reads(rt, rd);
+        }
+        deleted[c] = true;
         changed = true;
     }
 
     if !changed {
-        return asm.to_string();
+        return;
     }
-    let mut res = lines
-        .into_iter()
-        .filter(|l| l != DELETED)
-        .collect::<Vec<_>>()
-        .join("\n");
-    if asm.ends_with('\n') {
-        res.push('\n');
+    let mut out = Vec::with_capacity(insts.len());
+    for (idx, inst) in insts.drain(..).enumerate() {
+        if !deleted[idx] {
+            out.push(inst);
+        }
     }
-    res
+    *insts = out;
 }
 
 #[cfg(test)]
 mod tests {
-    use super::peephole_coalesce_copy_into_def;
+    use super::coalesce_copy_into_def;
+    use crate::lir::{parse_stream, render_stream};
+
+    fn run(asm: &str) -> String {
+        let mut insts = parse_stream(asm);
+        coalesce_copy_into_def(&mut insts);
+        render_stream(&insts, asm.ends_with('\n'))
+    }
 
     #[test]
     fn issue509_latch_copies_write_loop_carried_registers_directly() {
@@ -177,7 +202,7 @@ mod tests {
 .L_f52_bb4:
 \trts
 ";
-        let out = peephole_coalesce_copy_into_def(asm);
+        let out = run(asm);
         assert!(out.contains("\tr7 = r7 + r9\n"), "{out}");
         assert!(out.contains("if (r7 < r9) {"), "{out}");
         assert!(out.contains("\tr6 = r11 + r2\n"), "{out}");
@@ -201,6 +226,6 @@ mod tests {
 .L_f0_bb4:
 \trts
 ";
-        assert_eq!(peephole_coalesce_copy_into_def(asm), asm);
+        assert_eq!(run(asm), asm);
     }
 }

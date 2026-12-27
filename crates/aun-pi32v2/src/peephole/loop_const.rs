@@ -1,266 +1,273 @@
-//! #510: keeps a per-iteration constant of a single-block loop in `r14`.
-//!
-//! The function-wide planner (#497 / #500) only hands out `r4..=r13`. It cannot use `r14`
-//! because codegen may take `r14` as an instruction scratch (large offsets, shared indexed
-//! loads, wide compares). Once the code is emitted, it is known exactly whether a loop body
-//! touches `r14`. `r14` is never live across a block label: intra-block temps and codegen
-//! scratch uses are block-local. So a loop body that never mentions `r14` can keep one
-//! constant in it, loaded once before the loop.
-//!
-//! #501: a reload of a function-private `[r15+off]` slot (spilled SSA value or non-address-taken
-//! local) that the loop never stores is just as invariant, and each one also costs a memory
-//! access. Such slots cannot alias pointer stores, so only `r15`-relative stores can change them.
+//! #501 / #510 / #521: Keeps a per-iteration constant or invariant private slot reload
+//! of a single-block loop (or repeated multiplier within a block) in `r14` on typed [`Pi32Inst`].
 
+use crate::lir::{AluRhs, BinOp, CmpRhs, Gpr, MemAddr, MemWidth, Pi32Inst};
 use std::collections::{HashMap, HashSet};
-
-use super::{
-    is_gpr, line_mentions_reg, parse_r15_imm_subword, parse_r15_imm_subword_rhs_ext,
-    parse_r15_imm_word, replace_reg_token,
-};
-
-const DELETED: &str = "\u{0}deleted";
-
-/// `rX = <u32 immediate>`.
-fn parse_const_def(t: &str) -> Option<(&str, u32)> {
-    let (lhs, rhs) = t.split_once(" = ")?;
-    let lhs = lhs.trim();
-    if !is_gpr(lhs) || lhs == "r14" || lhs == "r15" {
-        return None;
-    }
-    rhs.trim().parse::<u32>().ok().map(|c| (lhs, c))
-}
-
-/// `rX = [r15+off]` / `rX = h[r15+off] (s)` / `rX = b[r15+off] (u)`: `(rX, rhs, off, width)`.
-fn parse_slot_load(t: &str) -> Option<(&str, &str, u32, u32)> {
-    let (lhs, rhs) = t.split_once(" = ")?;
-    let lhs = lhs.trim();
-    let rhs = rhs.trim();
-    if !is_gpr(lhs) || lhs == "r14" || lhs == "r15" {
-        return None;
-    }
-    if let Some(off) = parse_r15_imm_word(rhs) {
-        return Some((lhs, rhs, off, 4));
-    }
-    let (w, off, _) = parse_r15_imm_subword_rhs_ext(rhs)?;
-    Some((lhs, rhs, off, u32::from(w)))
-}
-
-/// Byte range `(off, width)` of an `r15`-relative store, `Some(None)` for one whose offset is
-/// unknown, `None` if `t` does not store through `r15`.
-fn r15_store_range(t: &str) -> Option<Option<(u32, u32)>> {
-    let (lhs, _) = t.split_once(" = ").or_else(|| t.split_once(" += "))?;
-    let lhs = lhs.trim();
-    if !lhs.contains("[r15") {
-        return None;
-    }
-    if let Some(off) = parse_r15_imm_word(lhs) {
-        return Some(Some((off, 4)));
-    }
-    Some(parse_r15_imm_subword(lhs).map(|(w, off)| (off, u32::from(w))))
-}
-
-/// Whether `t` writes `reg` (plain `rX = ...`, a compound `rX op= ...`, or the `r1_r0` pair).
-fn writes_reg(t: &str, reg: &str) -> bool {
-    if t.starts_with("r1_r0") {
-        return reg == "r0" || reg == "r1";
-    }
-    t.split_whitespace().next() == Some(reg)
-}
-
-/// A read of `reg` that can name `r14` instead: `smin`/`smax`, a register-register ALU op, or
-/// a compare-and-branch. Returns `None` if `t` reads `reg` in any other form.
-fn reads_replaceable(t: &str, reg: &str) -> Option<bool> {
-    if !line_mentions_reg(t, reg) {
-        return Some(false);
-    }
-    // A pure redefinition `rX = <expr without rX>` reads nothing.
-    if let Some((lhs, rhs)) = t.split_once(" = ")
-        && lhs.trim() == reg
-        && !line_mentions_reg(rhs, reg)
-    {
-        return Some(false);
-    }
-    if t.starts_with("r1_r0") || t.contains('[') {
-        return None;
-    }
-    if let Some(cond) = t
-        .strip_prefix("if (")
-        .or_else(|| t.strip_prefix("ifs ("))
-        .and_then(|r| r.split_once(") goto "))
-        .map(|(c, _)| c)
-    {
-        let parts: Vec<&str> = cond.split_whitespace().collect();
-        return (parts.len() == 3 && (parts[0] == reg || parts[2] == reg)).then_some(true);
-    }
-    let (lhs, rhs) = t.split_once(" = ")?;
-    if lhs.trim() == reg {
-        // `rX = f(rX, ...)` reads and redefines; the caller treats it as an end of range.
-        return None;
-    }
-    let rhs = rhs.trim();
-    if let Some(args) = rhs
-        .strip_prefix("smin(")
-        .or_else(|| rhs.strip_prefix("smax("))
-        .and_then(|r| r.strip_suffix(')'))
-    {
-        return args.split(',').map(str::trim).all(is_gpr).then_some(true);
-    }
-    let parts: Vec<&str> = rhs.split_whitespace().collect();
-    (parts.len() == 3
-        && matches!(parts[1], "+" | "-" | "&" | "|" | "^" | "*")
-        && is_gpr(parts[0])
-        && is_gpr(parts[2]))
-    .then_some(true)
-}
 
 /// What a candidate def puts in `r14`: an immediate or a private-slot reload.
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Inv {
     Const(u32),
-    Slot(String),
+    Slot {
+        width: MemWidth,
+        signed: Option<bool>,
+        off: u32,
+    },
 }
 
-// #521: after instruction selection, a call-free block may have a free r14
-// even when earlier allocation had to reserve it for memory operations.
-// Cache a repeatedly spilled multiplier until the block's next label.
-fn cache_multiplier(lines: &mut [String], private: &HashSet<u32>) {
+impl Inv {
+    fn to_r14_load(&self) -> Pi32Inst {
+        match *self {
+            Self::Const(c) => Pi32Inst::LoadImm {
+                dst: Gpr::R14,
+                imm: i64::from(c),
+            },
+            Self::Slot { width, signed, off } => Pi32Inst::Load {
+                dst: Gpr::R14,
+                width,
+                signed,
+                addr: MemAddr::BaseOff {
+                    base: Gpr::R15,
+                    off: off as i32,
+                },
+            },
+        }
+    }
+}
+
+/// Byte range `(off, width)` of an `r15`-relative store or RMW, `Some(None)` if the offset
+/// is unknown (`[r15+rI]`), or `None` if `inst` does not store through `r15`.
+fn r15_store_range(inst: &Pi32Inst) -> Option<Option<(u32, u32)>> {
+    let (width, addr) = match *inst {
+        Pi32Inst::Store { width, addr, .. } | Pi32Inst::MemRmw { width, addr, .. } => (width, addr),
+        _ => return None,
+    };
+    match addr {
+        MemAddr::BaseOff {
+            base: Gpr::R15,
+            off,
+        } if off >= 0 => Some(Some((off as u32, u32::from(width.bytes())))),
+        MemAddr::BaseOff { base: Gpr::R15, .. }
+        | MemAddr::BaseReg { base: Gpr::R15, .. }
+        | MemAddr::PostInc { base: Gpr::R15, .. } => Some(None),
+        _ => None,
+    }
+}
+
+/// A read of `reg` that can name `r14` instead: `smin`/`smax`, a register-register ALU op,
+/// or a compare-and-branch. Returns `None` if `inst` reads `reg` in any other form.
+fn reads_replaceable(inst: &Pi32Inst, reg: Gpr) -> Option<bool> {
+    if !inst.mentions_reg(reg) {
+        return Some(false);
+    }
+    // A pure redefinition `rX = <rhs without rX>` reads nothing.
+    if !inst.reads_reg(reg) && inst.writes_reg(reg) {
+        return Some(false);
+    }
+    match *inst {
+        Pi32Inst::CondGoto { lhs, rhs, .. } => {
+            let matches_op = lhs == reg || rhs == CmpRhs::Reg(reg);
+            matches_op.then_some(true)
+        }
+        Pi32Inst::BinAlu {
+            dst,
+            lhs,
+            op,
+            rhs: AluRhs::Reg(r),
+        } if dst != reg => {
+            let op_ok = matches!(
+                op,
+                BinOp::Add
+                    | BinOp::Sub
+                    | BinOp::And
+                    | BinOp::Or
+                    | BinOp::Xor
+                    | BinOp::Mul
+                    | BinOp::Smin
+                    | BinOp::Smax
+            );
+            (op_ok && (lhs == reg || r == reg)).then_some(true)
+        }
+        _ => None,
+    }
+}
+
+/// #521: After instruction selection, a call-free block may have a free `r14` even when
+/// earlier allocation reserved it for memory ops. Cache a repeatedly spilled multiplier.
+fn cache_multiplier(block: &mut Vec<Pi32Inst>, private: &HashSet<u32>) {
     if private.is_empty()
-        || lines.len() > 256
-        || lines.iter().any(|l| {
-            let t = l.trim();
-            t.contains("r14")
-                || t.contains('#')
-                || t.contains('{')
-                || t.contains('}')
-                || t.starts_with("call")
-                || t.starts_with("if")
-                || t.contains("rts")
+        || block.len() > 256
+        || block.iter().any(|inst| {
+            inst.mentions_reg(Gpr::R14)
+                || matches!(
+                    inst,
+                    Pi32Inst::Packet(_, _)
+                        | Pi32Inst::PredBegin { .. }
+                        | Pi32Inst::PredEnd
+                        | Pi32Inst::Call(_)
+                        | Pi32Inst::CallInd(_)
+                        | Pi32Inst::CondGoto { .. }
+                        | Pi32Inst::DjnzGoto { .. }
+                        | Pi32Inst::Rts
+                )
         })
     {
         return;
     }
-    for start in 0..lines.len() {
-        let Some((lhs, src)) = lines[start].trim().split_once(" = ") else {
+
+    for start in 0..block.len() {
+        let Some((MemWidth::Word, off, src)) = block[start].r15_imm_store() else {
             continue;
         };
-        let Some(off) = parse_r15_imm_word(lhs) else {
-            continue;
-        };
-        if !private.contains(&off) || !is_gpr(src) {
+        if !private.contains(&off) {
             continue;
         }
-        let mut hits = vec![];
-        for i in start + 1..lines.len().saturating_sub(1) {
-            let t = lines[i].trim();
-            if t.starts_with("goto")
-                || r15_store_range(t)
+        let mut hits: Vec<(usize, Gpr)> = Vec::new();
+        for i in start + 1..block.len().saturating_sub(1) {
+            if matches!(block[i], Pi32Inst::Goto(_))
+                || r15_store_range(&block[i])
                     .is_some_and(|range| range.is_none_or(|(s, w)| s < off + 4 && off < s + w))
             {
                 break;
             }
-            let Some((reg, _, o, 4)) = parse_slot_load(t) else {
+            let Some((reg, MemWidth::Word, None, o)) = block[i].r15_imm_load() else {
                 continue;
             };
-            if o != off {
+            if o != off || reg == Gpr::R14 || reg == Gpr::R15 {
                 continue;
             }
-            let mul = lines[i + 1].trim();
-            if !mul.contains(" * ") || reads_replaceable(mul, reg) != Some(true) {
+            let mul = &block[i + 1];
+            let is_mul = matches!(mul, Pi32Inst::BinAlu { op: BinOp::Mul, .. });
+            if !is_mul || reads_replaceable(mul, reg) != Some(true) {
                 continue;
             }
             // Only erase a reload when its destination dies before any other read.
-            if !writes_reg(mul, reg)
-                && !lines[i + 2..]
+            if !mul.writes_reg(reg)
+                && !block[i + 2..]
                     .iter()
-                    .map(|l| l.trim())
-                    .find(|l| line_mentions_reg(l, reg) || l.starts_with("goto"))
-                    .is_some_and(|l| {
-                        l.split_once(" = ")
-                            .is_some_and(|(dst, rhs)| dst == reg && !line_mentions_reg(rhs, reg))
-                    })
+                    .find(|x| x.mentions_reg(reg) || matches!(x, Pi32Inst::Goto(_)))
+                    .is_some_and(|x| x.writes_reg(reg) && !x.reads_reg(reg))
             {
                 continue;
             }
-            hits.push((i, reg.to_string()));
+            hits.push((i, reg));
         }
         if hits.len() < 2 {
             continue;
         }
-        let src = src.to_string();
+        let mut drop = vec![false; block.len()];
         for (i, reg) in hits {
-            lines[i].clear();
-            lines[i + 1] = replace_reg_token(&lines[i + 1], &reg, "r14");
+            drop[i] = true;
+            block[i + 1].rename_reads(reg, Gpr::R14);
         }
-        lines[start].push_str(&format!("\n\tr14 = {src}"));
+        let mut rebuilt = Vec::with_capacity(block.len() + 1);
+        for (idx, inst) in block.drain(..).enumerate() {
+            if drop[idx] {
+                continue;
+            }
+            rebuilt.push(inst);
+            if idx == start {
+                rebuilt.push(Pi32Inst::Mov { dst: Gpr::R14, src });
+            }
+        }
+        *block = rebuilt;
         break;
     }
 }
-pub(super) fn peephole_loop_const_r14(
-    asm: &str,
+
+pub(super) fn loop_const_r14(
+    insts: &mut Vec<Pi32Inst>,
     fn_ssa_offs: &HashMap<String, HashSet<u32>>,
-) -> String {
-    let mut lines: Vec<String> = asm.lines().map(str::to_string).collect();
-    let mut inserts: Vec<(usize, String)> = Vec::new();
-    // Enclosing function label of each line.
-    let mut fn_of: Vec<Option<usize>> = Vec::with_capacity(lines.len());
-    let mut cur_fn = None;
-    for (i, line) in lines.iter().enumerate() {
-        if !line.starts_with('\t')
-            && !line.starts_with(' ')
-            && line
-                .trim()
-                .strip_suffix(':')
-                .is_some_and(|l| !l.starts_with('.'))
-        {
-            cur_fn = Some(i);
-        }
-        fn_of.push(cur_fn);
-    }
+) {
     let empty = HashSet::new();
 
-    for h in 0..lines.len() {
-        if !lines[h].starts_with(".L_f") || !lines[h].ends_with(':') {
-            continue;
+    // First, run `#521` intra-block multiplier caching on each `.L_f*` block.
+    let mut i = 0usize;
+    let mut cur_fn: Option<String> = None;
+    while i < insts.len() {
+        if let Some(name) = insts[i].fn_label() {
+            cur_fn = Some(name.to_string());
         }
-        let Some(fi) = fn_of[h] else { continue };
-        let Some(private) = fn_ssa_offs.get(lines[fi].trim_end_matches(':')) else {
-            continue;
-        };
-        let len = lines[h + 1..]
-            .iter()
-            .take_while(|l| !l.trim_end().ends_with(':'))
-            .count();
-        cache_multiplier(&mut lines[h + 1..h + 1 + len], private);
+        if insts[i]
+            .local_label()
+            .is_some_and(|l| l.starts_with(".L_f"))
+            && let Some(ref fname) = cur_fn
+            && let Some(private) = fn_ssa_offs.get(fname)
+        {
+            let body_start = i + 1;
+            let body_len = insts[body_start..]
+                .iter()
+                .take_while(|x| x.label_name().is_none())
+                .count();
+            let mut slice: Vec<Pi32Inst> = insts[body_start..body_start + body_len].to_vec();
+            let orig_len = slice.len();
+            cache_multiplier(&mut slice, private);
+            if slice.len() != orig_len || slice != insts[body_start..body_start + body_len] {
+                let new_len = slice.len();
+                insts.splice(body_start..body_start + body_len, slice);
+                i = body_start + new_len;
+                continue;
+            }
+        }
+        i += 1;
     }
-    let mut h = 0;
-    while h < lines.len() {
-        let Some(lbl) = lines[h]
-            .trim()
-            .strip_suffix(':')
+
+    // Track enclosing function label for every line index.
+    let mut fn_of: Vec<Option<String>> = Vec::with_capacity(insts.len());
+    let mut cur_fn_name: Option<String> = None;
+    for inst in insts.iter() {
+        if let Some(name) = inst.fn_label() {
+            cur_fn_name = Some(name.to_string());
+        }
+        fn_of.push(cur_fn_name.clone());
+    }
+
+    let mut inserts: Vec<(usize, Pi32Inst)> = Vec::new();
+    let mut deleted = vec![false; insts.len()];
+
+    let mut h = 0usize;
+    while h < insts.len() {
+        let Some(lbl) = insts[h]
+            .local_label()
             .filter(|l| l.starts_with(".L_"))
             .map(str::to_string)
         else {
             h += 1;
             continue;
         };
-        let goto_l = format!("goto {lbl}");
-        // Single-block body ending in the back edge; side exits to other labels are fine.
+
+        // Single-block body ending in a backedge to `lbl`; side exits to other labels are fine.
         let mut e = None;
         let mut ok = true;
-        for (i, line) in lines.iter().enumerate().skip(h + 1) {
-            let t = line.trim();
-            if t.is_empty() || t.starts_with(';') {
+        for (idx, inst) in insts.iter().enumerate().skip(h + 1) {
+            if inst.is_trivia() {
                 continue;
             }
-            if t.ends_with(':') || t.ends_with('{') || t == "}" || t == "rts" {
+            if matches!(
+                inst,
+                Pi32Inst::Label { .. }
+                    | Pi32Inst::PredBegin { .. }
+                    | Pi32Inst::PredEnd
+                    | Pi32Inst::Rts
+            ) {
                 ok = false;
                 break;
             }
-            if t.ends_with(&goto_l) {
-                e = Some(i);
+            let backedge_target = match inst {
+                Pi32Inst::Goto(t)
+                | Pi32Inst::CondGoto { target: t, .. }
+                | Pi32Inst::DjnzGoto { target: t, .. } => Some(t.as_str()),
+                _ => None,
+            };
+            if backedge_target == Some(lbl.as_str()) {
+                e = Some(idx);
                 break;
             }
-            if t.starts_with("goto ") || t.starts_with("call ") || line_mentions_reg(t, "r14") {
+            if matches!(
+                inst,
+                Pi32Inst::Goto(_) | Pi32Inst::Call(_) | Pi32Inst::CallInd(_)
+            ) || inst.mentions_reg(Gpr::R14)
+            {
                 ok = false;
                 break;
             }
@@ -269,33 +276,39 @@ pub(super) fn peephole_loop_const_r14(
             h += 1;
             continue;
         };
-        if line_mentions_reg(lines[e].trim(), "r14") {
+        if insts[e].mentions_reg(Gpr::R14) {
             h = e + 1;
             continue;
         }
-        // Entered only by falling into `lbl` (no other jump to it).
-        let other_refs = lines
-            .iter()
-            .enumerate()
-            .any(|(i, l)| i != e && l.trim().ends_with(&goto_l));
-        let falls_in = lines[..h]
+
+        // Entered only by falling into `lbl` (no other jump targeting `lbl`).
+        let other_refs = insts.iter().enumerate().any(|(idx, inst)| {
+            idx != e
+                && matches!(
+                    inst,
+                    Pi32Inst::Goto(t)
+                        | Pi32Inst::CondGoto { target: t, .. }
+                        | Pi32Inst::DjnzGoto { target: t, .. }
+                    if t == &lbl
+                )
+        });
+        let falls_in = insts[..h]
             .iter()
             .rev()
-            .map(|l| l.trim())
-            .find(|t| !t.is_empty() && !t.starts_with(';'))
-            .is_some_and(|t| !(t.starts_with("goto ") || t == "rts" || t.starts_with("{pc")));
+            .find(|inst| !inst.is_trivia())
+            .is_some_and(|inst| !(matches!(inst, Pi32Inst::Goto(_)) || inst.is_return()));
         if other_refs || !falls_in {
             h = e + 1;
             continue;
         }
 
         let private = fn_of[h]
-            .and_then(|fi| fn_ssa_offs.get(lines[fi].trim().trim_end_matches(':')))
+            .as_deref()
+            .and_then(|name| fn_ssa_offs.get(name))
             .unwrap_or(&empty);
-        // `r15`-relative byte ranges the body stores; `None` once any store offset is unknown.
         let mut stored: Option<Vec<(u32, u32)>> = Some(Vec::new());
-        for line in &lines[h + 1..=e] {
-            match r15_store_range(line.trim()) {
+        for inst in &insts[h + 1..=e] {
+            match r15_store_range(inst) {
                 Some(Some(r)) => {
                     if let Some(v) = stored.as_mut() {
                         v.push(r);
@@ -312,26 +325,30 @@ pub(super) fn peephole_loop_const_r14(
                     .is_some_and(|v| v.iter().all(|&(so, sw)| so + sw <= off || off + w <= so))
         };
 
-        // Constant defs and invariant slot reloads whose every read until the next
-        // redefinition can use `r14`.
-        let mut cands: Vec<(usize, Inv, String, Vec<usize>)> = Vec::new();
+        let mut cands: Vec<(usize, Inv, Gpr, Vec<usize>)> = Vec::new();
         for d in (h + 1)..e {
-            let t = lines[d].trim();
-            let (rx, inv) = if let Some((rx, c)) = parse_const_def(t) {
-                (rx, Inv::Const(c))
-            } else if let Some((rx, rhs, off, w)) = parse_slot_load(t)
-                && slot_invariant(off, w)
-            {
-                (rx, Inv::Slot(rhs.to_string()))
-            } else {
-                continue;
+            let (rx, inv) = match insts[d] {
+                Pi32Inst::LoadImm { dst, imm }
+                    if dst != Gpr::R14 && dst != Gpr::R15 && u32::try_from(imm).is_ok() =>
+                {
+                    (dst, Inv::Const(imm as u32))
+                }
+                _ => match insts[d].r15_imm_load() {
+                    Some((dst, width, signed, off))
+                        if dst != Gpr::R14
+                            && dst != Gpr::R15
+                            && slot_invariant(off, u32::from(width.bytes())) =>
+                    {
+                        (dst, Inv::Slot { width, signed, off })
+                    }
+                    _ => continue,
+                },
             };
             let mut uses = Vec::new();
             let mut redefined = false;
             let mut blocked = false;
-            for (j, line) in lines.iter().enumerate().take(e + 1).skip(d + 1) {
-                let t = line.trim();
-                match reads_replaceable(t, rx) {
+            for (j, inst_j) in insts.iter().enumerate().take(e + 1).skip(d + 1) {
+                match reads_replaceable(inst_j, rx) {
                     Some(true) => uses.push(j),
                     Some(false) => {}
                     None => {
@@ -339,32 +356,30 @@ pub(super) fn peephole_loop_const_r14(
                         break;
                     }
                 }
-                if writes_reg(t, rx) {
+                if inst_j.writes_reg(rx) {
                     redefined = true;
                     break;
                 }
-                if (t.starts_with("if ") || t.starts_with("ifs ")) && !t.contains(" goto .L_f") {
+                if let Pi32Inst::CondGoto { target, .. } = inst_j
+                    && !target.starts_with(".L_f")
+                {
                     blocked = true;
                     break;
                 }
             }
-            // Scratch registers (`r0..r3`) are never live across generated `.L_f*` BB boundaries,
-            // so reaching the loop backedge without an unreplaceable read proves `rx` is dead.
-            let dead_at_latch =
-                !blocked && lbl.starts_with(".L_f") && matches!(rx, "r0" | "r1" | "r2" | "r3");
+            let dead_at_latch = !blocked && lbl.starts_with(".L_f") && rx.is_scratch();
             if (redefined || dead_at_latch) && !uses.is_empty() {
-                cands.push((d, inv, rx.to_string(), uses));
+                cands.push((d, inv, rx, uses));
             }
         }
-        // Most defs removed first; on a tie a reload (it also saves a memory access), then the
-        // widest constant.
+
         let best = cands
             .iter()
             .map(|(_, inv, _, _)| inv)
             .max_by_key(|&inv| {
                 let n = cands.iter().filter(|x| &x.1 == inv).count();
                 match inv {
-                    Inv::Slot(_) => (n, 1, 0),
+                    Inv::Slot { .. } => (n, 1, 0),
                     Inv::Const(c) => (n, 0, (*c as i32).unsigned_abs()),
                 }
             })
@@ -375,48 +390,41 @@ pub(super) fn peephole_loop_const_r14(
                     continue;
                 }
                 for &j in uses {
-                    lines[j] = replace_reg_token(&lines[j], rx, "r14");
+                    insts[j].rename_reads(*rx, Gpr::R14);
                 }
-                lines[*d] = DELETED.to_string();
+                deleted[*d] = true;
             }
-            let src = match inv {
-                Inv::Const(c) => c.to_string(),
-                Inv::Slot(rhs) => rhs,
-            };
-            inserts.push((h, format!("\tr14 = {src}")));
+            inserts.push((h, inv.to_r14_load()));
         }
         h = e + 1;
     }
 
     if inserts.is_empty() {
-        return asm.to_string();
+        return;
     }
-    let mut out: Vec<String> = Vec::with_capacity(lines.len() + inserts.len());
-    let mut k = 0;
-    for (i, line) in lines.into_iter().enumerate() {
-        if k < inserts.len() && inserts[k].0 == i {
+    let mut out = Vec::with_capacity(insts.len() + inserts.len());
+    let mut k = 0usize;
+    for (idx, inst) in insts.drain(..).enumerate() {
+        if k < inserts.len() && inserts[k].0 == idx {
             out.push(inserts[k].1.clone());
             k += 1;
         }
-        if line != DELETED {
-            out.push(line);
+        if !deleted[idx] {
+            out.push(inst);
         }
     }
-    let mut res = out.join("\n");
-    if asm.ends_with('\n') {
-        res.push('\n');
-    }
-    res
+    *insts = out;
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, HashSet};
+    use super::*;
+    use crate::lir::{parse_stream, render_stream};
 
-    use super::peephole_loop_const_r14;
-
-    fn no_private() -> HashMap<String, HashSet<u32>> {
-        HashMap::new()
+    fn run(asm: &str, private: &HashMap<String, HashSet<u32>>) -> String {
+        let mut insts = parse_stream(asm);
+        loop_const_r14(&mut insts, private);
+        render_stream(&insts, asm.ends_with('\n'))
     }
 
     #[test]
@@ -447,7 +455,7 @@ __aun_fn_50_svf:
 .L_f50_bb3:
 \trts
 ";
-        let out = peephole_loop_const_r14(asm, &no_private());
+        let out = run(asm, &HashMap::new());
         assert!(
             out.contains("\tr14 = 3221225472\n.L_f50_bb5:"),
             "expected r14 preload before the loop:\n{out}"
@@ -457,7 +465,6 @@ __aun_fn_50_svf:
             out.contains("r11 = smax(r11, r14)") && out.contains("r12 = smax(r12, r14)"),
             "{out}"
         );
-        // `r1 = 4294934528` is never redefined in the body, so it stays.
         assert!(out.contains("r1 = 4294934528"), "{out}");
     }
 
@@ -475,7 +482,7 @@ __aun_fn_50_svf:
 .L_f0_bb3:
 \trts
 ";
-        assert_eq!(peephole_loop_const_r14(asm, &no_private()), asm);
+        assert_eq!(run(asm, &HashMap::new()), asm);
     }
 
     #[test]
@@ -501,7 +508,7 @@ __aun_fn_7_mix:
 ";
         let mut private = HashMap::new();
         private.insert("__aun_fn_7_mix".to_string(), HashSet::from([348u32, 368]));
-        let out = peephole_loop_const_r14(asm, &private);
+        let out = run(asm, &private);
         assert!(
             out.contains("\tr14 = [r15+348]\n.L_f7_bb19:"),
             "expected the p_gs reload hoisted into r14:\n{out}"
@@ -512,13 +519,11 @@ __aun_fn_7_mix:
             "{out}"
         );
 
-        // Not a private slot (could be a global a pointer store reaches): left alone.
-        let other = peephole_loop_const_r14(asm, &no_private());
+        let other = run(asm, &HashMap::new());
         assert!(other.contains("r1 = [r15+348]"), "{other}");
 
-        // The body stores the slot: not invariant.
         let stored = asm.replace("\tr4 += 2\n", "\tr4 += 2\n\th[r15+350] = r4\n");
-        let out = peephole_loop_const_r14(&stored, &private);
+        let out = run(&stored, &private);
         assert!(out.contains("r1 = [r15+348]"), "{out}");
     }
 
@@ -544,7 +549,7 @@ __aun_fn_52_mix:
 ";
         let mut private = HashMap::new();
         private.insert("__aun_fn_52_mix".to_string(), HashSet::from([356u32]));
-        let out = peephole_loop_const_r14(asm, &private);
+        let out = run(asm, &private);
         assert!(
             out.contains("\tr14 = [r15+356]\n.L_f52_bb19:"),
             "expected slot reload hoisted into r14 before DJNZ loop:\n{out}"
@@ -552,33 +557,33 @@ __aun_fn_52_mix:
         assert!(!out.contains("r1 = [r15+356]"), "{out}");
         assert_eq!(out.matches("r3 = r3 * r14").count(), 2, "{out}");
     }
-}
 
-#[test]
-fn issue521_cache_private_multiplier_only_until_clobber() {
-    let body = [
-        "[r15+364] = r0",
-        "r1 = [r15+364]",
-        "r2 = r11 * r1",
-        "r1 = 128",
-        "r1 = [r15+364]",
-        "r2 = r12 * r1",
-        "r1 = 4",
-    ];
-    let run = |barrier: &str| {
-        let mut lines = body.map(String::from);
-        lines[3] = barrier.into();
-        cache_multiplier(&mut lines, &HashSet::from([364]));
-        lines.join("\n")
-    };
-    assert_eq!(run("r1 = 128").matches("* r14").count(), 2);
-    for barrier in [
-        "call f",
-        "r14 = 2",
-        "h[r15+366] = r1",
-        "r1 = r1 + 1",
-        "if (r0 == 0) goto .L",
-    ] {
-        assert!(!run(barrier).contains("* r14"));
+    #[test]
+    fn issue521_cache_private_multiplier_only_until_clobber() {
+        let body = [
+            "[r15+364] = r0",
+            "r1 = [r15+364]",
+            "r2 = r11 * r1",
+            "r1 = 128",
+            "r1 = [r15+364]",
+            "r2 = r12 * r1",
+            "r1 = 4",
+        ];
+        let run_case = |barrier: &str| {
+            let mut lines: Vec<Pi32Inst> = body.iter().map(|s| Pi32Inst::parse_line(s)).collect();
+            lines[3] = Pi32Inst::parse_line(barrier);
+            cache_multiplier(&mut lines, &HashSet::from([364]));
+            render_stream(&lines, false)
+        };
+        assert_eq!(run_case("r1 = 128").matches("* r14").count(), 2);
+        for barrier in [
+            "call f",
+            "r14 = 2",
+            "h[r15+366] = r1",
+            "r1 = r1 + 1",
+            "if (r0 == 0) goto .L",
+        ] {
+            assert!(!run_case(barrier).contains("* r14"));
+        }
     }
 }
