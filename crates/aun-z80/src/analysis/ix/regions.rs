@@ -1,5 +1,169 @@
 use super::*;
 
+/// Promotes a fixed non-ROM, non-volatile static RAM global base `(global_id, base_offset)`
+/// into `IX` (`ld ix, STATIC + base_offset`) when `IX` is otherwise unused and 1-byte
+/// accesses within `[base_offset, base_offset + 127]` yield enough ROM-byte savings (from
+/// `ld (ix+d), imm`, `inc/dec (ix+d)`, `set/res/bit k, (ix+d)`, and `(ix+d)` ALU operands)
+/// to strictly beat the 8-byte `push ix; ld ix, nn; pop ix` overhead (#960).
+///
+/// 2-byte and 4-byte accesses remain on direct 3 B / 16 T `ld hl, (abs)` addressing.
+pub(in crate::analysis) fn detect_ix_static_base(
+    program: &IrProgram,
+    func: &IrFunction,
+) -> Option<(u32, u16)> {
+    if !can_use_ix_in_fn(program, func)
+        || func.blocks.is_empty()
+        || !func.fixed_abi_stack_params.is_empty()
+    {
+        return None;
+    }
+    // Resolve constant `(global_id, byte_offset)` addresses and constant scalar values.
+    let mut addr_map: HashMap<ValueId, (u32, u16)> = HashMap::new();
+    let mut const_vals: HashMap<ValueId, i64> = HashMap::new();
+    let mut load_origin: HashMap<ValueId, (u32, u16)> = HashMap::new();
+    let mut rmw_origin: HashMap<ValueId, ((u32, u16), usize)> = HashMap::new();
+
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            match inst {
+                IrInst::ConstInt { dst, val, .. } => {
+                    const_vals.insert(*dst, *val);
+                }
+                IrInst::ConstBool { dst, val } => {
+                    const_vals.insert(*dst, i64::from(*val));
+                }
+                IrInst::AddrGlobal { dst, global } => {
+                    if let Some(g) = program.globals.get(*global as usize)
+                        && !g.in_rom
+                        && !g.volatile
+                        && !g.is_extern
+                    {
+                        addr_map.insert(*dst, (*global, 0));
+                    }
+                }
+                IrInst::FieldAddr {
+                    dst,
+                    base,
+                    byte_offset,
+                } => {
+                    if let Some(&(gid, off)) = addr_map.get(base)
+                        && let Some(new_off) = off.checked_add(*byte_offset)
+                    {
+                        addr_map.insert(*dst, (gid, new_off));
+                    }
+                }
+                IrInst::IndexAddr {
+                    dst,
+                    base,
+                    index,
+                    elem_size,
+                    ..
+                } => {
+                    if let Some(&(gid, off)) = addr_map.get(base)
+                        && let Some(&c) = const_vals.get(index)
+                        && c >= 0
+                        && let Some(delta) = (c as u16).checked_mul(*elem_size)
+                        && let Some(new_off) = off.checked_add(delta)
+                    {
+                        addr_map.insert(*dst, (gid, new_off));
+                    }
+                }
+                IrInst::LoadPtr {
+                    dst,
+                    addr,
+                    ty,
+                    volatile: false,
+                } if program.type_size(ty) == 1 => {
+                    if let Some(&loc) = addr_map.get(addr) {
+                        load_origin.insert(*dst, loc);
+                    }
+                }
+                IrInst::BinOp {
+                    dst,
+                    op,
+                    ty,
+                    lhs,
+                    rhs,
+                    ..
+                } if program.type_size(ty) == 1 => {
+                    if let Some(&loc) = load_origin.get(lhs)
+                        && let Some(&c) = const_vals.get(rhs)
+                    {
+                        let cv = (c & 0xFF) as u8;
+                        let save = match op {
+                            // `inc/dec (ix+d)` (3B) vs `ld a,(abs); inc a; ld (abs),a` (7B) or `ld hl; inc (hl)` (4B)
+                            IrBinOp::Add | IrBinOp::Sub if cv == 1 => 2,
+                            // `set/res k, (ix+d)` (4B) vs `ld hl, abs; set/res k, (hl)` (5B)
+                            IrBinOp::BitOr if cv.is_power_of_two() => 1,
+                            IrBinOp::BitAnd if (!cv).is_power_of_two() => 1,
+                            _ => 0,
+                        };
+                        if save > 0 {
+                            rmw_origin.insert(*dst, (loc, save));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Estimate per-(global_id, offset) byte savings from `(ix + d)` over direct `(abs)`.
+    let mut by_global: HashMap<u32, Vec<(u16, usize)>> = HashMap::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let IrInst::StorePtr {
+                addr,
+                val,
+                ty,
+                volatile: false,
+            } = inst
+                && program.type_size(ty) == 1
+                && let Some(&(gid, off)) = addr_map.get(addr)
+            {
+                let save = if let Some(&(orig_loc, rmw_save)) = rmw_origin.get(val)
+                    && orig_loc == (gid, off)
+                {
+                    rmw_save
+                } else if let Some(&c) = const_vals.get(val) {
+                    // `ld (ix+d), imm` (4B/19T) vs `ld a, imm; ld (abs), a` (5B/20T).
+                    if (c & 0xFF) != 0 { 1 } else { 0 }
+                } else {
+                    0
+                };
+                if save > 0 {
+                    by_global.entry(gid).or_default().push((off, save));
+                }
+            }
+        }
+    }
+
+    // Pick the (global_id, base_offset) window [base, base + 127] with highest net savings.
+    // Overhead is 4 B (`ld ix, nn`) + up to 4 B (`push ix; pop ix`) = 8 B, so require >= 9 B
+    // of proven savings (which also wins on T-states for imm-stores and RMW).
+    let mut best: Option<(u32, u16, usize)> = None;
+    let mut gids: Vec<u32> = by_global.keys().copied().collect();
+    gids.sort_unstable();
+    for gid in gids {
+        let entries = &by_global[&gid];
+        let mut unique_offs: Vec<u16> = entries.iter().map(|&(o, _)| o).collect();
+        unique_offs.sort_unstable();
+        unique_offs.dedup();
+        for &base in &unique_offs {
+            let hi = base.saturating_add(127);
+            let total: usize = entries
+                .iter()
+                .filter(|&&(o, _)| o >= base && o <= hi)
+                .map(|&(_, s)| s)
+                .sum();
+            if total >= 9 && best.is_none_or(|(_, _, bs)| total > bs) {
+                best = Some((gid, base, total));
+            }
+        }
+    }
+    best.map(|(gid, base, _)| (gid, base))
+}
+
 /// Promotes a hot invariant `&STATIC_GLOBAL[.field*][idx]` element pointer to `IX` when `IX`
 /// is otherwise unused and all derived field accesses fit `-128..=124`.
 /// Returns `(strict_elem, hoist_param_cands)` where `strict_elem` requires `>= 3` accesses

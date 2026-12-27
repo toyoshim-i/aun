@@ -1658,3 +1658,211 @@ pub fn main() -> u8 {
     cpu.call(&mut hal, out.symbols["__aun_start"], 0, 100_000);
     assert_eq!(cpu.a, 1u8, "issue #963 size-mode bitcount runtime failed");
 }
+
+#[test]
+fn issue959_partial_ix_param_with_far_field_and_subfield_call() {
+    let src = r#"
+struct Sub {
+    x: u8,
+    y: u8,
+}
+
+struct BigState {
+    a: u8,
+    b: u8,
+    c: u8,
+    d: u8,
+    sub: Sub,
+    pad: [u8; 126],
+    far_flag: u8,
+}
+
+#[inline(never)]
+fn bump_sub(sub: &mut Sub) {
+    sub.x = sub.x +% 3u8;
+    sub.y = sub.y +% 5u8;
+}
+
+#[inline(never)]
+pub fn step(s: &mut BigState) {
+    if s.far_flag == 0u8 {
+        s.a = s.a +% 1u8;
+        s.b = s.b +% 1u8;
+        s.c = s.c +% 1u8;
+        s.d = s.d +% 1u8;
+        bump_sub(&mut s.sub);
+        s.far_flag = 1u8;
+    }
+}
+
+static mut S0: BigState;
+static mut S1: BigState;
+
+pub fn main() -> u8 {
+    S0.a = 10u8;
+    S0.b = 20u8;
+    S0.c = 30u8;
+    S0.d = 40u8;
+    S0.sub.x = 1u8;
+    S0.sub.y = 2u8;
+    S0.far_flag = 0u8;
+    step(&mut S0);
+    // Second call should be a no-op because `far_flag` is now 1.
+    step(&mut S0);
+    // Touch S1 so bump_sub is non-singleton as well.
+    S1.far_flag = 0u8;
+    step(&mut S1);
+    let sum: u8 = S0.a +% S0.b +% S0.c +% S0.d +% S0.sub.x +% S0.sub.y +% S0.far_flag;
+    // (11 + 21 + 31 + 41) + (4 + 7) + 1 = 104 + 11 + 1 = 116
+    sum
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #959");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x8000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #959");
+
+    let step_asm = out
+        .asm_listing
+        .split("\nstep:\n")
+        .nth(1)
+        .unwrap()
+        .split("\nmain:\n")
+        .next()
+        .unwrap();
+    assert!(
+        step_asm.contains("inc (ix + 0)")
+            && step_asm.contains("inc (ix + 1)")
+            && step_asm.contains("inc (ix + 2)")
+            && step_asm.contains("(ix + 3)"),
+        "issue #959: in-range fields must stay on IX despite far_flag (> +124) and &mut s.sub call:\n{step_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 100_000);
+    assert_eq!(cpu.a, 116u8, "issue #959 runtime mismatch");
+}
+
+#[test]
+fn issue960_singleton_u16_uses_direct_abs_and_u8_singleton_uses_ix_base() {
+    let src = r#"
+struct U16Heavy {
+    src: u16,
+    ptr: u16,
+    top: u16,
+    col_top: u16,
+    gv: u16,
+    rem: u8,
+}
+static mut S_WIDE: U16Heavy;
+
+impl U16Heavy {
+    #[inline(never)]
+    fn step(&mut self, n: u16) -> u16 {
+        self.ptr = self.ptr +% n;
+        self.gv = self.gv +% self.top;
+        self.src = self.src +% self.col_top;
+        self.ptr +% self.gv +% self.src
+    }
+}
+
+struct U8Heavy {
+    f0: u8, f1: u8, f2: u8, f3: u8, f4: u8,
+    f5: u8, f6: u8, f7: u8, f8: u8, f9: u8,
+    wide: u16,
+}
+static mut S_BYTE: U8Heavy;
+
+#[inline(never)]
+pub fn reset_bytes(k: u8) -> u16 {
+    S_BYTE.f0 = 1u8;
+    S_BYTE.f1 = 2u8;
+    S_BYTE.f2 = 3u8;
+    S_BYTE.f3 = 4u8;
+    S_BYTE.f4 = 5u8;
+    S_BYTE.f5 = 6u8;
+    S_BYTE.f6 = 7u8;
+    S_BYTE.f7 = 8u8;
+    S_BYTE.f8 = S_BYTE.f8 +% 1u8;
+    S_BYTE.f9 = S_BYTE.f9 +% 1u8;
+    S_BYTE.wide = S_BYTE.wide +% (k as u16);
+    S_BYTE.wide +% (S_BYTE.f0 as u16) +% (S_BYTE.f9 as u16)
+}
+
+pub fn main() -> u16 {
+    S_WIDE.src = 10u16;
+    S_WIDE.ptr = 20u16;
+    S_WIDE.top = 3u16;
+    S_WIDE.col_top = 4u16;
+    S_WIDE.gv = 5u16;
+    let a: u16 = S_WIDE.step(7u16); // ptr=27, gv=8, src=14 -> 49
+    S_BYTE.f8 = 20u8;
+    S_BYTE.f9 = 10u8;
+    S_BYTE.wide = 100u16;
+    let b: u16 = reset_bytes(5u8); // wide=105, f0=1, f9=11 -> 117
+    a +% b +% (S_BYTE.f8 as u16) // 166 + 21 = 187
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #960");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x8000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #960");
+
+    let step_asm = out
+        .asm_listing
+        .split("U16Heavy__step:\n")
+        .nth(1)
+        .unwrap()
+        .split("\nreset_bytes:\n")
+        .next()
+        .unwrap();
+    assert!(
+        !step_asm.contains("(ix +") && !step_asm.contains("push ix"),
+        "issue #960: u16-heavy singleton impl method must specialize to direct absolute loads:\n{step_asm}"
+    );
+
+    let reset_asm = out
+        .asm_listing
+        .split("\nreset_bytes:\n")
+        .nth(1)
+        .unwrap()
+        .split("\nmain:\n")
+        .next()
+        .unwrap();
+    assert!(
+        reset_asm.contains("ld ix,")
+            && reset_asm.contains("ld (ix + 0), 0x01")
+            && reset_asm.contains("inc (ix + 8)"),
+        "issue #960: u8-heavy singleton should promote static base to IX for 1-byte ops:\n{reset_asm}"
+    );
+    assert!(
+        !reset_asm.contains("ld l, (ix + 10)") && !reset_asm.contains("ld h, (ix + 11)"),
+        "issue #960: 2-byte field in u8-heavy singleton must remain on direct ld hl, (abs):\n{reset_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 100_000);
+    assert_eq!(cpu.hl(), 187u16, "issue #960 runtime mismatch");
+}

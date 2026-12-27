@@ -975,6 +975,17 @@ pub(super) fn emit_function(
     if save_iy && !iy_saved {
         emit_inst!(asm, Push, b::r16(Reg16::IY)).unwrap();
     }
+    if let Some((gid, base_off)) = fa.ix_static_base {
+        let g = &program.globals[gid as usize];
+        let gaddr = layout.global_addrs[&gid].wrapping_add(base_off);
+        let is_u = g.fixed_addr.is_none() && g.space.is_none();
+        let imm = if is_u {
+            super::fmt_uchiguri_imm(layout.ram_base, gaddr)
+        } else {
+            b::imm(gaddr)
+        };
+        emit_inst!(asm, Ld, b::r16(Reg16::IX), b::arg(&imm)).unwrap();
+    }
 
     if hoisted_static_ix
         && !use_fast_entry

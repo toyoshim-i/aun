@@ -86,7 +86,11 @@ impl<'a> EmitCtx<'a> {
                 if !*volatile
                     && !self.iy_target_matches(*dst)
                     && !self.fa.direct_reg_dsts.contains_key(dst)
-                    && let Some(&disp) = self.ix_addrs.get(addr)
+                    && let Some(disp) = self.ix_addrs.get(addr).copied().or_else(|| {
+                        (self.program.type_size(ty) == 1)
+                            .then(|| self.static_ix_disp(*addr))
+                            .flatten()
+                    })
                     && matches!(self.program.type_size(ty), 1 | 2 | 4)
                     && crate::codegen::index_disp_fits(disp, self.program.type_size(ty))
                     && can_alias_ix_load(
@@ -245,9 +249,19 @@ impl<'a> EmitCtx<'a> {
                         }
                     }
                     self.emit_store_dst_a(*dst);
-                } else if let Some(&disp) = self.ix_addrs.get(addr).filter(|&&d| {
-                    matches!(sz, 1 | 2 | 4) && crate::codegen::index_disp_fits(d, eff_sz)
-                }) {
+                } else if let Some(disp) = self
+                    .ix_addrs
+                    .get(addr)
+                    .copied()
+                    .or_else(|| {
+                        (sz == 1 && !*volatile)
+                            .then(|| self.static_ix_disp(*addr))
+                            .flatten()
+                    })
+                    .filter(|&d| {
+                        matches!(sz, 1 | 2 | 4) && crate::codegen::index_disp_fits(d, eff_sz)
+                    })
+                {
                     match sz {
                         1 => {
                             emit_inst!(
@@ -866,6 +880,11 @@ impl<'a> EmitCtx<'a> {
                     .get(addr)
                     .map(|&d| ("ix", d))
                     .or_else(|| self.iy_addrs.get(addr).map(|&d| ("iy", d)))
+                    .or_else(|| {
+                        (sz == 1 && !*volatile)
+                            .then(|| self.static_ix_disp(*addr).map(|d| ("ix", d)))
+                            .flatten()
+                    })
                     .filter(|&(_, d)| {
                         matches!(sz, 1 | 2 | 4) && crate::codegen::index_disp_fits(d, sz)
                     })

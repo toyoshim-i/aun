@@ -149,6 +149,9 @@ pub struct FnAnalysis {
     /// (no `StoreLocal(ix_local_slot)` on any path from def to block entry, #186).
     pub ix_local_entry_addrs: HashMap<BlockId, Vec<(ValueId, i8)>>,
     pub ix_static_elem: Option<IxStaticElem>,
+    /// Fixed static RAM global base `(global_id, base_offset)` promoted to `IX` for 1-byte
+    /// `(ix + d)` accesses when `IX` is otherwise unused (#960).
+    pub ix_static_base: Option<(u32, u16)>,
     pub ix_inner_region: Option<IxInnerRegion>,
     pub ix_loop_lockstep: Option<IxLoopLockstep>,
     /// True when private whole-program callers pass `ix_param_slot` directly in `IX`.
@@ -229,6 +232,7 @@ impl FnAnalysis {
         self.ix_param_slot.is_some()
             || self.ix_local_slot.is_some()
             || self.ix_static_elem.is_some()
+            || self.ix_static_base.is_some()
     }
 
     /// Returns the `IX + disp` displacement if `slot` aliases the active `IX` pointer (outer or inner).
@@ -779,12 +783,29 @@ impl ProgramAnalysis {
                         || (is_array_ref_param
                             && pstats.only_entry_bb
                             && pstats.access_count <= 1
-                            && pstats.max_disp == 0));
+                            && pstats.max_disp == 0)
+                        // #960: Tiny cold read-only 16-bit entry-block `pub` params are smaller and
+                        // faster via `HL` (`ld e,(hl); inc hl; ld d,(hl)`) than `push ix; push hl; pop ix` + 6 B `(ix+d)`.
+                        || (!param_can_ix_in_reg
+                            && func.blocks.len() == 1
+                            && pstats.byte_access_count == 0
+                            && pstats.wide_access_count > 0
+                            && !pstats.has_store
+                            && pstats.only_entry_bb
+                            && pstats.access_count <= 2
+                            && pstats.max_disp <= 2));
+                // #959: When partial IX promotion leaves far fields (> +124) or non-zero-offset
+                // call args materialized via `push ix; pop hl; ld de, off; add hl, de`, only keep
+                // IX if in-range accesses clearly outweigh far-field materializations.
+                let drop_far_dominated = (pstats.far_field_count > 0
+                    || pstats.nonzero_call_count > 0)
+                    && (pstats.access_count < 2 || pstats.access_count <= pstats.far_field_count);
                 if drop_for_hotter_loop
                     || drop_cold_prefix
                     || drop_tiny_readonly_ptr
                     || drop_seq_hl_leaf_ptr
                     || drop_no_ix_benefit
+                    || drop_far_dominated
                     || !func.fixed_abi_stack_params.is_empty()
                 {
                     ix_param_slot = None;
@@ -968,6 +989,7 @@ impl ProgramAnalysis {
                 ix_local_alias_slots,
                 ix_local_entry_addrs,
                 ix_static_elem,
+                ix_static_base: None,
                 ix_inner_region,
                 ix_loop_lockstep,
                 ix_in_reg,
@@ -1255,6 +1277,14 @@ impl ProgramAnalysis {
 
             if !changed {
                 break;
+            }
+        }
+
+        // #960: For functions where `IX` is still unused, promote a heavily-mutated static RAM
+        // `u8` struct base (`ld ix, STATIC + base_off`) for 1-byte `(ix + d)` accesses.
+        for (i, func) in program.functions.iter().enumerate() {
+            if !fns[i].uses_ix() {
+                fns[i].ix_static_base = detect_ix_static_base(program, func);
             }
         }
 

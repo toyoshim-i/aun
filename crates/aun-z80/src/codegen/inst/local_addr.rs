@@ -1121,6 +1121,8 @@ impl<'a> EmitCtx<'a> {
                     } else if !self.const_vals.contains_key(base)
                         && self.lookup_const_addr_load(*base).is_none()
                         && !self.ix_val_loads.contains_key(base)
+                        && !self.ix_addrs.contains_key(base)
+                        && !self.iy_addrs.contains_key(base)
                         && !self.outer_ix_addrs.contains_key(base)
                     {
                         self.val_aliases

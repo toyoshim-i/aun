@@ -217,11 +217,11 @@ pub(super) fn detect_ix_param(
                         byte_offset,
                     } if ix_vals.contains_key(base) => {
                         let new_disp = ix_vals[base] + (*byte_offset as i32);
-                        if !(-128..=124).contains(&new_disp) {
-                            bad = true;
-                            break;
+                        // #959: Keep in-range offsets in `ix_vals`; leave out-of-range fields
+                        // (> +124) unpromoted so codegen materializes `HL = IX + off` only there.
+                        if (-128..=124).contains(&new_disp) {
+                            ix_vals.insert(*dst, new_disp);
                         }
-                        ix_vals.insert(*dst, new_disp);
                     }
                     _ => {}
                 }
@@ -271,7 +271,9 @@ pub(super) fn detect_ix_param(
                                     && field_vals.iter().all(|(_, fv, _)| *fv != v)
                             }
                             IrInst::StoreLocal { val, .. } => *val == v,
-                            IrInst::Call { .. } | IrInst::StateDispatch { .. } => disp == 0,
+                            // #959: Call sites materialize `IX + disp` for non-zero sub-field args.
+                            IrInst::Call { .. } => true,
+                            IrInst::StateDispatch { .. } => disp == 0,
                             IrInst::ExternCall {
                                 extern_fn, args, ..
                             } => {
@@ -905,6 +907,10 @@ pub(super) fn detect_ix_local(
 pub(super) struct IxParamStats {
     pub(super) score: usize,
     pub(super) access_count: usize,
+    pub(super) byte_access_count: usize,
+    pub(super) wide_access_count: usize,
+    pub(super) far_field_count: usize,
+    pub(super) nonzero_call_count: usize,
     pub(super) max_disp: u16,
     pub(super) in_loop: bool,
     pub(super) in_call: bool,
@@ -926,6 +932,7 @@ pub(super) fn ix_param_stats(
     }
     let mut addr_of_p: HashSet<ValueId> = HashSet::new();
     let mut ix_vals: HashMap<ValueId, u16> = HashMap::new();
+    let mut far_field_count = 0usize;
     for &bi in cfg.rpo_indices() {
         let bb = &func.blocks[bi];
         for inst in &bb.insts {
@@ -951,7 +958,11 @@ pub(super) fn ix_param_stats(
                     ..
                 } if ix_vals.contains_key(base) => {
                     let off = ix_vals[base].saturating_add(*byte_offset);
-                    ix_vals.insert(*dst, off);
+                    if off <= 124 {
+                        ix_vals.insert(*dst, off);
+                    } else {
+                        far_field_count += 1;
+                    }
                 }
                 _ => {}
             }
@@ -960,6 +971,10 @@ pub(super) fn ix_param_stats(
     let mut stats = IxParamStats {
         score: 0,
         access_count: 0,
+        byte_access_count: 0,
+        wide_access_count: 0,
+        far_field_count,
+        nonzero_call_count: 0,
         max_disp: 0,
         in_loop: false,
         in_call: false,
@@ -973,22 +988,38 @@ pub(super) fn ix_param_stats(
         for inst in &bb.insts {
             let mut touches = false;
             match inst {
-                IrInst::FieldAddr { base, .. } if ix_vals.contains_key(base) => {
-                    touches = true;
-                    stats.score += weight;
+                IrInst::FieldAddr { dst, base, .. } if ix_vals.contains_key(base) => {
+                    if ix_vals.contains_key(dst) {
+                        touches = true;
+                        stats.score += weight;
+                    }
                 }
                 IrInst::LoadPtr { addr, ty, .. } if ix_vals.contains_key(addr) => {
                     touches = true;
-                    stats.score += weight;
-                    stats.access_count += 1;
-                    stats.max_disp = stats.max_disp.max(ix_vals[addr]);
-                    if program.type_size(ty) != 1 {
+                    let sz = program.type_size(ty);
+                    // #960: 1-byte `(ix+d)` is 3 B / 19 T (big win), while 2-byte `(ix+d)` is
+                    // 6 B / 38 T; weight 1-byte accesses higher than 2/4-byte accesses.
+                    if sz == 1 {
+                        stats.byte_access_count += 1;
+                        stats.score += weight * 2;
+                    } else {
+                        stats.wide_access_count += 1;
+                        stats.score += weight;
                         stats.all_byte_reads = false;
                     }
+                    stats.access_count += 1;
+                    stats.max_disp = stats.max_disp.max(ix_vals[addr]);
                 }
-                IrInst::StorePtr { addr, .. } if ix_vals.contains_key(addr) => {
+                IrInst::StorePtr { addr, ty, .. } if ix_vals.contains_key(addr) => {
                     touches = true;
-                    stats.score += weight;
+                    let sz = program.type_size(ty);
+                    if sz == 1 {
+                        stats.byte_access_count += 1;
+                        stats.score += weight * 2;
+                    } else {
+                        stats.wide_access_count += 1;
+                        stats.score += weight;
+                    }
                     stats.access_count += 1;
                     stats.max_disp = stats.max_disp.max(ix_vals[addr]);
                     stats.has_store = true;
@@ -1037,7 +1068,11 @@ pub(super) fn ix_param_stats(
                     if args.iter().any(|a| ix_vals.contains_key(a)) =>
                 {
                     touches = true;
-                    stats.in_call = true;
+                    if args.iter().any(|a| ix_vals.get(a).is_some_and(|&d| d != 0)) {
+                        stats.nonzero_call_count += 1;
+                    } else {
+                        stats.in_call = true;
+                    }
                 }
                 IrInst::IndexAddr { base, .. } if ix_vals.contains_key(base) => {
                     touches = true;

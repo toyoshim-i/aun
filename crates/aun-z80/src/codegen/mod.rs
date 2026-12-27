@@ -494,6 +494,26 @@ pub(super) struct EmitCtx<'a> {
 }
 
 impl<'a> EmitCtx<'a> {
+    /// Returns the non-negative `i8` displacement from `fa.ix_static_base` when `addr_val`
+    /// is a constant address within `[base, base + 127]` of the promoted static RAM global (#960).
+    pub(super) fn static_ix_disp(&self, addr_val: ValueId) -> Option<i8> {
+        let (gid, base_off) = self.fa.ix_static_base?;
+        if self.in_inner_ix_region {
+            return None;
+        }
+        let &(addr, _) = self.const_addrs.get(&addr_val)?;
+        if self.const_addr_srcs.get(&addr_val) != Some(&ConstAddrSrc::Global(gid)) {
+            return None;
+        }
+        let gbase = self.layout.global_addrs.get(&gid)?.wrapping_add(base_off);
+        let rel = (addr as i32) - (gbase as i32);
+        if (0..=127).contains(&rel) {
+            Some(rel as i8)
+        } else {
+            None
+        }
+    }
+
     pub(super) fn possible_bits(&self, v: ValueId) -> u16 {
         if let Some(&c) = self.const_vals.get(&v) {
             return c as u16;
@@ -727,6 +747,20 @@ impl<'a> EmitCtx<'a> {
             emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&reg.reg8_name())).unwrap();
         } else if let Some(&(disp, _)) = self.ix_val_loads.get(&v) {
             debug_assert!(index_disp_fits(disp, 1));
+            emit_inst!(
+                self.asm,
+                Ld,
+                b::r8(Reg8::A),
+                b::index_arg(crate::lir::IndexReg::IX, b::arg(&disp), false)
+            )
+            .unwrap();
+        } else if !self.in_inner_ix_region
+            && let Some((ix_gid, base_off)) = self.fa.ix_static_base
+            && let Some(&(gid, off)) = self.fa.remat_global_vals.get(&v)
+            && gid == ix_gid
+            && let Some(rel) = off.checked_sub(base_off).filter(|&r| r <= 127)
+        {
+            let disp = rel as i8;
             emit_inst!(
                 self.asm,
                 Ld,

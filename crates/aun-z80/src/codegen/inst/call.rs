@@ -785,6 +785,7 @@ impl<'a> EmitCtx<'a> {
                             emit_inst!(self.asm, Pop, b::r16(Reg16::IX)).unwrap();
                         } else {
                             emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                            emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
                             emit_inst!(self.asm, Push, b::r16(Reg16::IX)).unwrap();
                             emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
                             emit_inst!(
@@ -796,9 +797,9 @@ impl<'a> EmitCtx<'a> {
                             .unwrap();
                             emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE))
                                 .unwrap();
-                            emit_inst!(self.asm, Ex, b::r16(Reg16::DE), b::r16(Reg16::HL)).unwrap();
-                            emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
-                            emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::DE)).unwrap();
+                            emit_inst!(self.asm, Ex, b::mem(b::r16(Reg16::SP)), b::r16(Reg16::HL))
+                                .unwrap();
                             emit_inst!(self.asm, Pop, b::r16(Reg16::IX)).unwrap();
                         }
                     } else if let Some(&disp) = self.iy_addrs.get(&ix_arg) {
