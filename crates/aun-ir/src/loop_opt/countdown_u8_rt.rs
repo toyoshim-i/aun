@@ -5,6 +5,178 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::countdown::slot_live_out_at_any_exit;
 
+/// Returns `true` when `hdr_insts` is a top-tested `u8` countdown guard (`rem != 0` or `rem > 0`)
+/// and `latch_insts` ends with `rem = rem -% 1`, so rotating `hdr_insts` into `latch` turns a
+/// multi-block `while rem != 0 { if ... { ... } rem -%= 1; }` loop into a bottom-tested
+/// `djnz`-eligible countdown loop (#952).
+pub(super) fn is_u8_countdown_header_and_latch(
+    func: &IrFunction,
+    body: &BTreeSet<BlockId>,
+    hdr_insts: &[IrInst],
+    latch_id: BlockId,
+    latch_insts: &[IrInst],
+) -> bool {
+    let Some(IrInst::BinOp {
+        op: cmp_op @ (IrBinOp::Ne | IrBinOp::Gt | IrBinOp::Lt),
+        ty: IrType::Int(IntType::U8),
+        lhs,
+        rhs,
+        ..
+    }) = hdr_insts.last()
+    else {
+        return false;
+    };
+    let mut consts: HashMap<ValueId, i64> = HashMap::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let IrInst::ConstInt { dst, val, .. } = inst {
+                consts.insert(*dst, *val);
+            }
+        }
+    }
+    let val_op = if consts.get(rhs) == Some(&0) && matches!(cmp_op, IrBinOp::Ne | IrBinOp::Gt) {
+        *lhs
+    } else if consts.get(lhs) == Some(&0) && matches!(cmp_op, IrBinOp::Ne | IrBinOp::Lt) {
+        *rhs
+    } else {
+        return false;
+    };
+    let Some((hdr_load_dst, rem_slot)) = hdr_insts.iter().find_map(|i| match i {
+        IrInst::LoadLocal {
+            dst,
+            slot,
+            ty: IrType::Int(IntType::U8),
+        } if *dst == val_op => Some((*dst, *slot)),
+        _ => None,
+    }) else {
+        return false;
+    };
+    // Find the sole `StoreLocal(rem_slot, dec)` in `body` (must be in `latch_insts`) where
+    // `dec = BinOp(Sub, U8, cur, 1)` and `cur` is either `hdr_load_dst` or a `LoadLocal(rem_slot)`
+    // earlier in `latch_insts` (handles other Phi stores interleaved by `destruct_ssa`, #952).
+    let mut store_count = 0usize;
+    let mut latch_store: Option<(usize, ValueId)> = None;
+    for bb in &func.blocks {
+        if !body.contains(&bb.id) {
+            continue;
+        }
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            if let IrInst::StoreLocal {
+                slot,
+                val,
+                ty: IrType::Int(IntType::U8),
+            } = inst
+                && *slot == rem_slot
+            {
+                store_count += 1;
+                if bb.id != latch_id {
+                    return false;
+                }
+                latch_store = Some((ii, *val));
+            }
+        }
+    }
+    let Some((st_ii, dec_val)) = latch_store else {
+        return false;
+    };
+    if store_count != 1 {
+        return false;
+    }
+    let Some((
+        sub_ii,
+        IrInst::BinOp {
+            op: IrBinOp::Sub,
+            ty: IrType::Int(IntType::U8),
+            lhs: sub_l,
+            rhs: sub_r,
+            ..
+        },
+    )) = latch_insts[..st_ii]
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, i)| i.dst() == Some(dec_val))
+    else {
+        return false;
+    };
+    if consts.get(sub_r) != Some(&1) {
+        return false;
+    }
+    *sub_l == hdr_load_dst
+        || latch_insts[..sub_ii].iter().any(|i| {
+            matches!(
+                i,
+                IrInst::LoadLocal {
+                    dst,
+                    slot,
+                    ty: IrType::Int(IntType::U8),
+                } if *dst == *sub_l && *slot == rem_slot
+            )
+        })
+}
+
+/// Rematerializes any header `LoadLocal` values used inside `body` (not outside `body`) at the
+/// start of `then_bb` so non-Phi loop rotation remains valid when the loop body reads the
+/// header-loaded counter directly (e.g. `while rem != 0 { if (rem ^ p) & 4 == 0 { .. } rem -= 1; }`).
+pub(super) fn rematerialize_header_loads_into_then_bb(
+    func: &mut IrFunction,
+    bb_idx_map: &HashMap<BlockId, usize>,
+    header: BlockId,
+    then_bb: BlockId,
+    body: &BTreeSet<BlockId>,
+    hdr_loads_in_body: &[(ValueId, SlotId, IrType)],
+    next_val: &mut ValueId,
+) {
+    if hdr_loads_in_body.is_empty() {
+        return;
+    }
+    let Some(&then_idx) = bb_idx_map.get(&then_bb) else {
+        return;
+    };
+    let mut remap: HashMap<ValueId, ValueId> = HashMap::with_capacity(hdr_loads_in_body.len());
+    let mut new_loads = Vec::with_capacity(hdr_loads_in_body.len());
+    for (old_v, slot, ty) in hdr_loads_in_body {
+        let nv = *next_val;
+        *next_val += 1;
+        remap.insert(*old_v, nv);
+        new_loads.push(IrInst::LoadLocal {
+            dst: nv,
+            slot: *slot,
+            ty: ty.clone(),
+        });
+    }
+    let phi_end = func.blocks[then_idx]
+        .insts
+        .iter()
+        .position(|i| !matches!(i, IrInst::Phi { .. }))
+        .unwrap_or(func.blocks[then_idx].insts.len());
+    func.blocks[then_idx]
+        .insts
+        .splice(phi_end..phi_end, new_loads);
+    for &bid in body {
+        if bid == header {
+            continue;
+        }
+        if let Some(&bi) = bb_idx_map.get(&bid) {
+            for inst in &mut func.blocks[bi].insts {
+                inst.for_each_use_mut(|v| {
+                    if let Some(&nv) = remap.get(v) {
+                        *v = nv;
+                    }
+                });
+            }
+            match &mut func.blocks[bi].term {
+                Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+                    if let Some(&nv) = remap.get(v) {
+                        *v = nv;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Converts rotated `0u8..bound` loops with a runtime loop-invariant `u8` bound slot and a
 /// dead induction variable into `u8` countdowns
 /// (`rem = bound; if rem != 0 { do { ..; rem -= 1 } while rem != 0 }`)

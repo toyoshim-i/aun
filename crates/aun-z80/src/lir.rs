@@ -1016,10 +1016,13 @@ fn szhpvn_dead_from(
     let mut steps = 0usize;
     while cur < items.len() && steps < 24 {
         match &items[cur] {
-            LirItem::Blank | LirItem::Comment(_) | LirItem::Label(_) => {
+            LirItem::Blank
+            | LirItem::Comment(_)
+            | LirItem::Label(_)
+            | LirItem::Region(LirRegion::VolatileBegin | LirRegion::VolatileEnd) => {
                 cur += 1;
             }
-            LirItem::Region(_)
+            LirItem::Region(LirRegion::AsmBegin | LirRegion::AsmEnd)
             | LirItem::Org(_)
             | LirItem::Bndry(_)
             | LirItem::Equ(_, _)
@@ -1830,5 +1833,39 @@ mod tests {
         let lines = LirLine::parse_legacy_lines(&["    .bndry 256".to_string()]);
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].item, LirItem::Bndry(256));
+    }
+
+    #[test]
+    fn issue952_relax_folds_dec_b_jr_nz_to_djnz_across_volatile_region() {
+        let mut items = parse_zilog_to_lir(
+            "foo_bb5:\n; @aun:volatile_begin\n    ld (hl), a\n; @aun:volatile_end\n    add hl, de\n    dec b\n    jr nz, foo_bb5\n    ret\n",
+        );
+        relax_jp_to_jr(&mut items);
+        assert!(
+            items
+                .iter()
+                .any(|it| matches!(it, LirItem::Inst(LirInst::Djnz(t)) if t == "foo_bb5")),
+            "dec b; jr nz across volatile region marker must fold to djnz: {items:?}"
+        );
+        assert!(
+            !items
+                .iter()
+                .any(|it| matches!(it, LirItem::Inst(LirInst::Dec8(Op8::Reg(Reg8::B))))),
+            "dec b must be removed when folded into djnz: {items:?}"
+        );
+    }
+
+    #[test]
+    fn issue952_relax_does_not_fold_dec_b_to_djnz_across_asm_region() {
+        let mut items = parse_zilog_to_lir(
+            "foo_bb5:\n; @aun:asm_begin\n    nop\n; @aun:asm_end\n    dec b\n    jr nz, foo_bb5\n    ret\n",
+        );
+        relax_jp_to_jr(&mut items);
+        assert!(
+            !items
+                .iter()
+                .any(|it| matches!(it, LirItem::Inst(LirInst::Djnz(_)))),
+            "dec b; jr nz must not fold to djnz when loop starts with opaque asm_begin: {items:?}"
+        );
     }
 }

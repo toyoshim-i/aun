@@ -296,6 +296,157 @@ fn collect_func_consts(func: &IrFunction) -> HashMap<ValueId, (i64, IrType)> {
     consts
 }
 
+/// Maps every non-volatile `LoadPtr` whose address is a static `AddrGlobal + FieldAddr*`
+/// chain to `(global_id, byte_offset, ty, def_bb, def_inst_idx)`.
+fn collect_static_global_loads(
+    func: &IrFunction,
+) -> HashMap<ValueId, (u32, u16, IrType, BlockId, usize)> {
+    let mut g_addr: HashMap<ValueId, (u32, u16)> = HashMap::new();
+    let mut loads = HashMap::new();
+    for bb in &func.blocks {
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            match inst {
+                IrInst::AddrGlobal { dst, global } => {
+                    g_addr.insert(*dst, (*global, 0));
+                }
+                IrInst::FieldAddr {
+                    dst,
+                    base,
+                    byte_offset,
+                } => {
+                    if let Some(&(g, off)) = g_addr.get(base)
+                        && let Some(noff) = off.checked_add(*byte_offset)
+                    {
+                        g_addr.insert(*dst, (g, noff));
+                    }
+                }
+                IrInst::LoadPtr {
+                    dst,
+                    addr,
+                    ty,
+                    volatile: false,
+                } => {
+                    if let Some(&(g, off)) = g_addr.get(addr) {
+                        loads.insert(*dst, (g, off, ty.clone(), bb.id, ii));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    loads
+}
+
+fn inst_may_modify_global_mem(inst: &IrInst) -> bool {
+    matches!(
+        inst,
+        IrInst::StorePtr { .. }
+            | IrInst::MemSet { .. }
+            | IrInst::MemCopy { .. }
+            | IrInst::MemFill { .. }
+            | IrInst::Call { .. }
+            | IrInst::CallIndirect { .. }
+            | IrInst::ExternCall { .. }
+            | IrInst::InlineAsm { .. }
+            | IrInst::StateTransition { .. }
+            | IrInst::StateDispatch { .. }
+            | IrInst::PoolAlloc { .. }
+            | IrInst::PoolFree { .. }
+            | IrInst::QueuePush { .. }
+            | IrInst::QueuePop { .. }
+            | IrInst::BankEnter { .. }
+            | IrInst::BankExit { .. }
+    )
+}
+
+/// Returns `true` when `(from_bb, from_ii)` dominates `(to_bb, to_ii)` and no CFG path
+/// from `(from_bb, from_ii)` to `(to_bb, to_ii)` executes a potentially memory-modifying
+/// instruction.
+fn is_global_unmodified_between(
+    func: &IrFunction,
+    cfg: &Cfg,
+    id_to_idx: &HashMap<BlockId, usize>,
+    from_bb: BlockId,
+    from_ii: usize,
+    to_bb: BlockId,
+    to_ii: usize,
+) -> bool {
+    if !cfg.dominates(from_bb, to_bb) {
+        return false;
+    }
+    let (Some(&from_idx), Some(&to_idx)) = (id_to_idx.get(&from_bb), id_to_idx.get(&to_bb)) else {
+        return false;
+    };
+    if from_bb == to_bb {
+        return to_ii > from_ii
+            && !func.blocks[from_idx].insts[from_ii + 1..to_ii]
+                .iter()
+                .any(inst_may_modify_global_mem);
+    }
+    if func.blocks[to_idx].insts[..to_ii]
+        .iter()
+        .any(inst_may_modify_global_mem)
+    {
+        return false;
+    }
+    let mut visited: HashSet<BlockId> = HashSet::new();
+    let mut worklist: Vec<BlockId> = cfg.preds(to_bb).to_vec();
+    if worklist.is_empty() {
+        return false;
+    }
+    while let Some(pred) = worklist.pop() {
+        if pred == from_bb {
+            if func.blocks[from_idx].insts[from_ii + 1..]
+                .iter()
+                .any(inst_may_modify_global_mem)
+            {
+                return false;
+            }
+            continue;
+        }
+        if !visited.insert(pred) {
+            continue;
+        }
+        if !cfg.dominates(from_bb, pred) {
+            return false;
+        }
+        let Some(&pi) = id_to_idx.get(&pred) else {
+            return false;
+        };
+        if func.blocks[pi].insts.iter().any(inst_may_modify_global_mem) {
+            return false;
+        }
+        let ps = cfg.preds(pred);
+        if ps.is_empty() {
+            return false;
+        }
+        worklist.extend_from_slice(ps);
+    }
+    true
+}
+
+fn vals_equal_or_same_unmodified_global(
+    func: &IrFunction,
+    cfg: &Cfg,
+    id_to_idx: &HashMap<BlockId, usize>,
+    global_loads: &HashMap<ValueId, (u32, u16, IrType, BlockId, usize)>,
+    dom_val: ValueId,
+    use_val: ValueId,
+) -> bool {
+    if dom_val == use_val {
+        return true;
+    }
+    let (Some((dg, doff, dty, dbb, dii)), Some((ug, uoff, uty, ubb, uii))) =
+        (global_loads.get(&dom_val), global_loads.get(&use_val))
+    else {
+        return false;
+    };
+    dg == ug
+        && doff == uoff
+        && dty == uty
+        && is_global_unmodified_between(func, cfg, id_to_idx, *dbb, *dii, *ubb, *uii)
+}
+
 /// Like `match_zero_cmp_in_bb`, but returns the raw SSA `ValueId` operand even when it
 /// does not originate from a local slot (e.g. `w = op.w` via `LoadPtr`, #817), tracing
 /// through same-block `StoreLocal` -> `LoadLocal` forwarding (e.g. rotated countdown loops).
@@ -363,6 +514,7 @@ fn is_val_proven_nonzero_at(
     cfg: &Cfg,
     id_to_idx: &HashMap<BlockId, usize>,
     consts: &HashMap<ValueId, (i64, IrType)>,
+    global_loads: &HashMap<ValueId, (u32, u16, IrType, BlockId, usize)>,
     target_bb: BlockId,
     val: ValueId,
 ) -> bool {
@@ -381,7 +533,14 @@ fn is_val_proven_nonzero_at(
             } = dom_bb.term
                 && let Some((tested_val, true_means_nonzero)) =
                     match_zero_cmp_val_in_bb(dom_bb, cond, consts)
-                && tested_val == val
+                && vals_equal_or_same_unmodified_global(
+                    func,
+                    cfg,
+                    id_to_idx,
+                    global_loads,
+                    tested_val,
+                    val,
+                )
             {
                 let nonzero_edge = if true_means_nonzero { then_bb } else { else_bb };
                 let zero_edge = if true_means_nonzero { else_bb } else { then_bb };
@@ -436,6 +595,7 @@ pub fn is_slot_proven_nonzero_at(
         .map(|(_, v)| v)
         .collect();
     let consts = collect_func_consts(func);
+    let global_loads = collect_static_global_loads(func);
     let id_to_idx: HashMap<BlockId, usize> = func
         .blocks
         .iter()
@@ -463,7 +623,19 @@ pub fn is_slot_proven_nonzero_at(
                     .map(|(_, tmn)| tmn)
                     .or_else(|| {
                         match_zero_cmp_val_in_bb(dom_bb, cond, &consts)
-                            .filter(|(v, _)| equiv_vals.contains(v))
+                            .filter(|(v, _)| {
+                                equiv_vals.contains(v)
+                                    || equiv_vals.iter().any(|&ev| {
+                                        vals_equal_or_same_unmodified_global(
+                                            func,
+                                            cfg,
+                                            &id_to_idx,
+                                            &global_loads,
+                                            *v,
+                                            ev,
+                                        )
+                                    })
+                            })
                             .map(|(_, tmn)| tmn)
                     });
                 if let Some(true_means_nonzero) = matched_tmn {
@@ -550,6 +722,7 @@ pub(super) fn fold_dominated_nonzero_guards_with_ranges(
     }
     let cfg = Cfg::build(func);
     let consts = collect_func_consts(func);
+    let global_loads = collect_static_global_loads(func);
     let id_to_idx: HashMap<BlockId, usize> = func
         .blocks
         .iter()
@@ -571,7 +744,15 @@ pub(super) fn fold_dominated_nonzero_guards_with_ranges(
             let mut proven = is_slot_proven_nonzero_at(func, &cfg, bb.id, slot)
                 || is_slot_ranged_nonzero(func, slot, local_ranges);
             if !proven && let Some((val, _)) = match_zero_cmp_val_in_bb(bb, cond, &consts) {
-                proven = is_val_proven_nonzero_at(func, &cfg, &id_to_idx, &consts, bb.id, val);
+                proven = is_val_proven_nonzero_at(
+                    func,
+                    &cfg,
+                    &id_to_idx,
+                    &consts,
+                    &global_loads,
+                    bb.id,
+                    val,
+                );
             }
             if !proven
                 && let [pred_id] = cfg.preds(bb.id)
@@ -593,8 +774,15 @@ pub(super) fn fold_dominated_nonzero_guards_with_ranges(
                         |(_, i)| matches!(i, IrInst::StoreLocal { slot: s, .. } if *s == slot),
                     )
                 {
-                    proven =
-                        is_val_proven_nonzero_at(func, &cfg, &id_to_idx, &consts, bb.id, *st_val);
+                    proven = is_val_proven_nonzero_at(
+                        func,
+                        &cfg,
+                        &id_to_idx,
+                        &consts,
+                        &global_loads,
+                        bb.id,
+                        *st_val,
+                    );
                 }
             }
             if proven {
@@ -621,7 +809,7 @@ pub(super) fn fold_dominated_nonzero_guards_with_ranges(
             else_bb,
         } = bb.term
             && let Some((val, true_means_nonzero)) = match_zero_cmp_val_in_bb(bb, cond, &consts)
-            && is_val_proven_nonzero_at(func, &cfg, &id_to_idx, &consts, bb.id, val)
+            && is_val_proven_nonzero_at(func, &cfg, &id_to_idx, &consts, &global_loads, bb.id, val)
         {
             let target = if true_means_nonzero { then_bb } else { else_bb };
             let target_is_volatile_loop = id_to_idx.get(&target).is_some_and(|&ti| {
@@ -800,5 +988,156 @@ mod tests {
             f.blocks.iter().find(|b| b.id == 2).map(|b| &b.term),
             Some(Terminator::Goto(3)) | Some(Terminator::Return(None))
         ));
+    }
+
+    #[test]
+    fn folds_zero_trip_guard_after_sunk_unmodified_global_load() {
+        // bb0: v2 = LoadPtr(FieldAddr(AddrGlobal(0), 0)); if v2 == 0 { goto bb1 } else { goto bb2 }
+        // bb1: return
+        // bb2: v10 = LoadPtr(AddrGlobal(0)); StoreLocal(s0, v10); StorePtr(AddrGlobal(0), 0); goto bb3
+        // bb3: v12 = LoadLocal(s0); if v12 != 0 { goto bb4 } else { goto bb5 }
+        let mut f = IrFunction {
+            id: 0,
+            name: "flush".to_string(),
+            is_pub: true,
+            inline_hint: InlineHint::default(),
+            is_hot: false,
+            param_count: 0,
+            locals: vec![LocalSlot {
+                id: 0,
+                name: "n".to_string(),
+                ty: IrType::Int(IntType::U8),
+                mutable: false,
+            }],
+            ret_ty: IrType::Unit,
+            is_test: false,
+            expected_panic: None,
+            is_reentrant: false,
+            interrupt_source: None,
+            isr_using: None,
+            requires_banks: vec![],
+            requires_di: false,
+            overlay_state: None,
+            owner_state: None,
+            mock_target: None,
+            export_name: None,
+            cycle_budget: None,
+            loop_bounds: HashMap::new(),
+            branch_hints: HashMap::new(),
+            unroll_hints: Default::default(),
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    insts: vec![
+                        IrInst::AddrGlobal { dst: 0, global: 0 },
+                        IrInst::FieldAddr {
+                            dst: 1,
+                            base: 0,
+                            byte_offset: 0,
+                        },
+                        IrInst::LoadPtr {
+                            dst: 2,
+                            addr: 1,
+                            ty: IrType::Int(IntType::U8),
+                            volatile: false,
+                        },
+                        IrInst::ConstInt {
+                            dst: 3,
+                            ty: IrType::Int(IntType::U8),
+                            val: 0,
+                        },
+                        IrInst::BinOp {
+                            dst: 4,
+                            op: IrBinOp::Eq,
+                            mode: ArithMode::Wrapping,
+                            ty: IrType::Int(IntType::U8),
+                            lhs: 2,
+                            rhs: 3,
+                            site_id: 0,
+                        },
+                    ],
+                    term: Terminator::Branch {
+                        cond: 4,
+                        then_bb: 1,
+                        else_bb: 2,
+                    },
+                },
+                BasicBlock {
+                    id: 1,
+                    insts: vec![],
+                    term: Terminator::Return(None),
+                },
+                BasicBlock {
+                    id: 2,
+                    insts: vec![
+                        IrInst::AddrGlobal { dst: 5, global: 0 },
+                        IrInst::LoadPtr {
+                            dst: 6,
+                            addr: 5,
+                            ty: IrType::Int(IntType::U8),
+                            volatile: false,
+                        },
+                        IrInst::StoreLocal {
+                            slot: 0,
+                            val: 6,
+                            ty: IrType::Int(IntType::U8),
+                        },
+                        IrInst::StorePtr {
+                            addr: 1,
+                            val: 3,
+                            ty: IrType::Int(IntType::U8),
+                            volatile: false,
+                        },
+                    ],
+                    term: Terminator::Goto(3),
+                },
+                BasicBlock {
+                    id: 3,
+                    insts: vec![
+                        IrInst::LoadLocal {
+                            dst: 7,
+                            slot: 0,
+                            ty: IrType::Int(IntType::U8),
+                        },
+                        IrInst::ConstInt {
+                            dst: 8,
+                            ty: IrType::Int(IntType::U8),
+                            val: 0,
+                        },
+                        IrInst::BinOp {
+                            dst: 9,
+                            op: IrBinOp::Ne,
+                            mode: ArithMode::Wrapping,
+                            ty: IrType::Int(IntType::U8),
+                            lhs: 7,
+                            rhs: 8,
+                            site_id: 0,
+                        },
+                    ],
+                    term: Terminator::Branch {
+                        cond: 9,
+                        then_bb: 4,
+                        else_bb: 5,
+                    },
+                },
+                BasicBlock {
+                    id: 4,
+                    insts: vec![],
+                    term: Terminator::Return(None),
+                },
+                BasicBlock {
+                    id: 5,
+                    insts: vec![],
+                    term: Terminator::Return(None),
+                },
+            ],
+            next_val: 10,
+        };
+        assert!(fold_dominated_nonzero_guards(&mut f));
+        assert!(
+            f.blocks.iter().all(|b| b.id != 5),
+            "dead zero-trip target bb5 should be folded away: {:?}",
+            f.blocks
+        );
     }
 }

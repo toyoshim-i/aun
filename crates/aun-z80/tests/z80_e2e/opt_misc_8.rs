@@ -1168,3 +1168,217 @@ pub fn main() -> u8 {
     // 0x11+0x22+0x33+0x44+0x55 = 0xFF
     assert_eq!(cpu.a, 0xFFu8);
 }
+
+#[test]
+fn issue952_flush_vfx_elides_redundant_zero_guard_and_uses_djnz_across_volatile() {
+    let src = r#"
+target pc88 : z80 {
+    space MainRam @ 0x0100..0xBFFF;
+    stack MainStack @ 0xBE00..0xBFFF;
+    bank_group HighWindow @ 0xC000..0xFFFF {
+        bank HighMainRam @ 0xC000..0xFFFF;
+        bank VramAlu @ 0xC000..0xFFFF requires di;
+        default HighMainRam;
+        switch(to) {
+            HighMainRam => { asm!("nop", clobbers(a)); }
+            VramAlu     => { asm!("nop", clobbers(a)); }
+        }
+    }
+    interrupt_controller Int {
+        disable => asm!("di");
+        enable => asm!("ei");
+    }
+}
+
+struct Item { off: u8, v0: u8, flag: u8, v1: u8, pad: u8 }
+struct Queue { n: u8, items: [Item; 8] }
+
+static mut G_Q: Queue = Queue {
+    n: 0u8,
+    items: [Item { off: 0u8, v0: 0u8, flag: 0u8, v1: 0u8, pad: 0u8 }; 8],
+};
+
+#[space(VramAlu)]
+volatile static mut GVRAM: [u8; 256] @ 0xC000;
+
+#[inline(never)]
+fn flush_queue() {
+    let n: u8 = G_Q.n;
+    if n == 0u8 {
+        return;
+    }
+    G_Q.n = 0u8;
+    with bank(VramAlu) {
+        for i in 0u8..n {
+            let off: u8 = G_Q.items[i].off;
+            GVRAM[off as u16] = G_Q.items[i].v0;
+            if G_Q.items[i].flag != 0u8 {
+                GVRAM[(off +% 1u8) as u16] = G_Q.items[i].v1;
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    G_Q.items[0].off = 4u8;
+    G_Q.items[0].v0 = 0x11u8;
+    G_Q.items[0].flag = 1u8;
+    G_Q.items[0].v1 = 0x22u8;
+    G_Q.items[1].off = 10u8;
+    G_Q.items[1].v0 = 0x33u8;
+    G_Q.items[1].flag = 0u8;
+    G_Q.n = 2u8;
+    flush_queue();
+    let mut sum: u8 = 0u8;
+    with bank(VramAlu) {
+        sum = GVRAM[4u16] +% GVRAM[5u16] +% GVRAM[10u16];
+    }
+    sum +% G_Q.n
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #952 flush");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x8000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #952 flush");
+
+    let flush_asm = out
+        .asm_listing
+        .split("\nflush_queue:\n")
+        .nth(1)
+        .unwrap()
+        .split("\nmain:\n")
+        .next()
+        .unwrap();
+    assert!(
+        flush_asm.contains("djnz "),
+        "issue #952: flush_queue must lower loop latch to djnz across volatile region:\n{flush_asm}"
+    );
+    assert!(
+        !flush_asm.contains("dec b\n"),
+        "issue #952: flush_queue must not leave dec b; jr nz:\n{flush_asm}"
+    );
+    // Only the initial `n == 0` guard and the inner `flag != 0` check should emit `or a` (not a
+    // redundant third `or a` pre-loop zero-trip guard after `G_Q.n == 0` already returned).
+    let or_a_count = flush_asm.matches("\n    or a\n").count();
+    assert_eq!(
+        or_a_count, 2,
+        "issue #952: redundant pre-loop zero-trip guard must be elided (expected 2 `or a`, got {or_a_count}):\n{flush_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 100_000);
+    assert_eq!(cpu.a, 0x66u8);
+}
+
+#[test]
+fn issue952_vertical_solid_and_dashed_loops_use_djnz_and_no_redundant_ex_de_hl() {
+    let src = r#"
+target pc88 : z80 {
+    space MainRam @ 0x0100..0xBFFF;
+    stack MainStack @ 0xBE00..0xBFFF;
+    bank_group HighWindow @ 0xC000..0xFFFF {
+        bank HighMainRam @ 0xC000..0xFFFF;
+        bank VramAlu @ 0xC000..0xFFFF requires di;
+        default HighMainRam;
+        switch(to) {
+            HighMainRam => { asm!("nop", clobbers(a)); }
+            VramAlu     => { asm!("nop", clobbers(a)); }
+        }
+    }
+    interrupt_controller Int {
+        disable => asm!("di");
+        enable => asm!("ei");
+    }
+}
+
+#[space(VramAlu)]
+volatile static mut GVRAM: [u8; 4096] @ 0xC000;
+
+#[inline(never)]
+fn draw_vert(off: u16, dashed: u8, mask0: u8, cnt: u8, sy: u16, phase_bit: u8) {
+    with bank(VramAlu) {
+        let mut cur: u16 = off;
+        if dashed != 0u8 {
+            let mut rem: u8 = cnt;
+            while rem != 0u8 {
+                if ((rem ^ phase_bit) & 4u8) == 0u8 {
+                    GVRAM[cur] = mask0;
+                }
+                cur = cur +% sy;
+                rem = rem -% 1u8;
+            }
+        } else {
+            if cnt == 0u8 {
+                return;
+            }
+            for _ in 0u8..cnt {
+                GVRAM[cur] = mask0;
+                cur = cur +% sy;
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    draw_vert(0u16, 0u8, 0x10u8, 3u8, 80u16, 0u8);
+    draw_vert(1u16, 1u8, 0x05u8, 6u8, 80u16, 0u8);
+    let mut sum: u8 = 0u8;
+    with bank(VramAlu) {
+        // Solid: rows 0, 1, 2 -> 3 * 0x10 = 0x30
+        sum = GVRAM[0u16] +% GVRAM[80u16] +% GVRAM[160u16];
+        // Dashed (rem = 6,5,4,3,2,1; (rem & 4)==0 for rem=3,2,1 -> rows 3,4,5 -> 3 * 0x05 = 0x0F)
+        sum = sum +% GVRAM[1u16] +% GVRAM[81u16] +% GVRAM[161u16]
+            +% GVRAM[241u16] +% GVRAM[321u16] +% GVRAM[401u16];
+    }
+    sum
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #952 vert");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x8000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #952 vert");
+
+    let draw_asm = out
+        .asm_listing
+        .split("\ndraw_vert:\n")
+        .nth(1)
+        .unwrap()
+        .split("\nmain:\n")
+        .next()
+        .unwrap();
+    let djnz_count = draw_asm.matches("djnz ").count();
+    assert_eq!(
+        djnz_count, 2,
+        "issue #952: both vertical solid and dashed loops must use djnz (found {djnz_count}):\n{draw_asm}"
+    );
+    assert!(
+        !draw_asm.contains("ex de, hl"),
+        "issue #952: draw_vert must not emit redundant ex de, hl wrapper pairs:\n{draw_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 100_000);
+    assert_eq!(cpu.a, 0x3Fu8);
+}

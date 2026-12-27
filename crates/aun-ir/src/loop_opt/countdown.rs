@@ -401,42 +401,57 @@ pub fn rotate_counted_loops_with_options(func: &mut IrFunction, size_mode: bool)
         //   iterations would read stale values from iteration 0.
         let mut hdr_all_defs: HashSet<ValueId> = HashSet::new();
         let mut hdr_nonconst_defs: HashSet<ValueId> = HashSet::new();
+        let mut hdr_load_defs: HashMap<ValueId, (SlotId, IrType)> = HashMap::new();
         for inst in &func.blocks[hdr_idx].insts {
             if let Some(d) = inst.dst() {
                 hdr_all_defs.insert(d);
                 if !matches!(inst, IrInst::ConstInt { .. } | IrInst::ConstBool { .. }) {
                     hdr_nonconst_defs.insert(d);
                 }
+                if let IrInst::LoadLocal { slot, ty, .. } = inst {
+                    hdr_load_defs.insert(d, (*slot, ty.clone()));
+                }
             }
         }
         let mut hdr_any_used_outside = false;
         let mut hdr_nonconst_used_outside = false;
+        let mut hdr_loads_used_in_body_set: HashSet<ValueId> = HashSet::new();
+        let can_remat_hdr_loads = cfg.preds(then_bb) == [header];
         for bb in &func.blocks {
             if bb.id == header {
                 continue;
             }
-            for inst in &bb.insts {
-                inst.for_each_use(|v| {
-                    if hdr_all_defs.contains(&v) {
-                        hdr_any_used_outside = true;
-                    }
-                    if hdr_nonconst_defs.contains(&v) {
-                        hdr_nonconst_used_outside = true;
-                    }
-                });
-            }
-            match bb.term {
-                Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
-                    if hdr_all_defs.contains(&v) {
-                        hdr_any_used_outside = true;
-                    }
-                    if hdr_nonconst_defs.contains(&v) {
+            let in_body = body.contains(&bb.id);
+            let mut visit_use = |v: ValueId| {
+                if hdr_all_defs.contains(&v) {
+                    hdr_any_used_outside = true;
+                }
+                if hdr_nonconst_defs.contains(&v) {
+                    if in_body && can_remat_hdr_loads && hdr_load_defs.contains_key(&v) {
+                        hdr_loads_used_in_body_set.insert(v);
+                    } else {
                         hdr_nonconst_used_outside = true;
                     }
                 }
+            };
+            for inst in &bb.insts {
+                inst.for_each_use(&mut visit_use);
+            }
+            match bb.term {
+                Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => visit_use(v),
                 _ => {}
             }
         }
+        let hdr_loads_used_in_body: Vec<(ValueId, SlotId, IrType)> = func.blocks[hdr_idx]
+            .insts
+            .iter()
+            .filter_map(|inst| match inst {
+                IrInst::LoadLocal { dst, slot, ty } if hdr_loads_used_in_body_set.contains(dst) => {
+                    Some((*dst, *slot, ty.clone()))
+                }
+                _ => None,
+            })
+            .collect();
 
         let hdr_insts = &func.blocks[hdr_idx].insts;
         let mut entry_ok = false;
@@ -539,16 +554,32 @@ pub fn rotate_counted_loops_with_options(func: &mut IrFunction, size_mode: bool)
         } else {
             false
         };
+        let is_u8_countdown_loop = super::countdown_u8_rt::is_u8_countdown_header_and_latch(
+            func,
+            &body,
+            hdr_insts,
+            latch,
+            &func.blocks[latch_idx].insts,
+        );
         let should_rotate = !hdr_nonconst_used_outside
             && ((!hdr_any_used_outside && entry_ok)
                 || (hdr_insts.len() <= 3 && body.len() <= 3 && (!size_mode || !is_wide_cmp))
-                || (is_dead_runtime_u8_lt_cmp && body.len() <= 8));
+                || ((is_dead_runtime_u8_lt_cmp || is_u8_countdown_loop) && body.len() <= 8));
         if !should_rotate {
             continue;
         }
 
         // Clone `header` test instructions into `latch` and make `latch` jump straight to `then_bb`.
         let mut next_val = func.next_val;
+        super::countdown_u8_rt::rematerialize_header_loads_into_then_bb(
+            func,
+            &bb_idx_map,
+            header,
+            then_bb,
+            &body,
+            &hdr_loads_used_in_body,
+            &mut next_val,
+        );
         let mut val_map: HashMap<ValueId, ValueId> = HashMap::new();
         let hdr_insts = func.blocks[hdr_idx].insts.clone();
         let mut cloned_insts = Vec::with_capacity(hdr_insts.len());

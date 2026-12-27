@@ -34,6 +34,46 @@ fn update_sp_state(kind: &RuleKind, sp_depth: &mut isize, sp_unknown: &mut bool)
     }
 }
 
+/// Matches `ex de, hl; <0..=8 DE/HL-clean straight-line insts>; ex de, hl` starting at `i`
+/// within `lines[..limit]`, returning the index of the closing `ex de, hl`.
+pub(super) fn match_redundant_ex_de_hl(lines: &[LirLine], i: usize, limit: usize) -> Option<usize> {
+    if i >= limit || !matches!(lines[i].item, LirItem::Inst(LirInst::ExDeHl)) {
+        return None;
+    }
+    let dehl = crate::lir::RegSet::r16(Reg16::DE) | crate::lir::RegSet::r16(Reg16::HL);
+    let mut k = i + 1;
+    let mut steps = 0usize;
+    while k < limit && steps <= 8 {
+        match &lines[k].item {
+            LirItem::Blank | LirItem::Comment(_) => {
+                k += 1;
+            }
+            LirItem::Inst(LirInst::ExDeHl) => return Some(k),
+            LirItem::Inst(mid_inst) => {
+                let eff = mid_inst.effects();
+                let ret_cc_clean = matches!(mid_inst, LirInst::Ret(Some(_)))
+                    && lines[k].annotations.live.as_ref().is_some_and(|regs| {
+                        !regs
+                            .iter()
+                            .any(|r| matches!(r, Reg8::D | Reg8::E | Reg8::H | Reg8::L))
+                    });
+                let flow_ok = matches!(eff.flow, crate::lir::ControlFlow::Next) || ret_cc_clean;
+                if eff.unknown
+                    || !flow_ok
+                    || eff.reads.intersects(dehl)
+                    || eff.writes.intersects(dehl)
+                {
+                    return None;
+                }
+                steps += 1;
+                k += 1;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let label_pos = build_label_positions(&kinds);
@@ -1903,26 +1943,13 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                         }
                     }
 
-                    // Rule 4c: cancel consecutive `ex de, hl; ex de, hl` (-2 B, -8 T)
-                    if mnemonic == "ex"
-                        && ops.len() == 2
-                        && ops[0].eq_ignore_ascii_case("de")
-                        && ops[1].eq_ignore_ascii_case("hl")
-                        && let RuleKind::Inst {
-                            mnemonic: m2,
-                            ops: ops2,
-                            ..
-                        } = &kinds[ni]
-                        && m2 == "ex"
-                        && ops2.len() == 2
-                        && ops2[0].eq_ignore_ascii_case("de")
-                        && ops2[1].eq_ignore_ascii_case("hl")
-                    {
-                        for line in &lines[i + 1..ni] {
+                    // Rule 4c: cancel `ex de, hl; <0..=8 DE/HL-clean straight-line insts>; ex de, hl` (-2 B, -8 T)
+                    if let Some(end_idx) = match_redundant_ex_de_hl(lines, i, lines.len()) {
+                        for line in &lines[i + 1..end_idx] {
                             out.push(line.clone());
                         }
                         changed = true;
-                        i = ni + 1;
+                        i = end_idx + 1;
                         continue;
                     }
 

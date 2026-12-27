@@ -1664,6 +1664,14 @@ pub(super) fn run_late_peep_folds_with_priv(
                 Some(LirRegion::VolatileEnd) => in_volatile = false,
                 None => {}
             }
+            if !in_asm && let Some(end_idx) = super::local::match_redundant_ex_de_hl(lines, i, fn_e)
+            {
+                for line in &lines[i + 1..end_idx] {
+                    out.push(line.clone());
+                }
+                i = end_idx + 1;
+                continue;
+            }
             if let Some(next_i) = try_fold_cmp_swap_or_page_add(
                 lines,
                 &kinds,

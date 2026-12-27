@@ -874,7 +874,32 @@ fn optimize_chunk_inter(
     let lines =
         ram_roundtrip::eliminate_ram_roundtrips_with_priv(&lines, fn_private_ranges, no_bc_fns);
     let lines = loop_bresenham::hoist_loop_carried_hl_ptr_and_de_stride(&lines, fn_private_ranges);
-    loop_djnz::hoist_scan_stride(&lines).into_vec()
+    let lines = loop_djnz::hoist_scan_stride(&lines);
+    cancel_redundant_ex_de_hl_stream(&lines)
+}
+
+/// Cancels redundant `ex de, hl; <DE/HL-clean straight-line insts>; ex de, hl` pairs left behind
+/// by inter-block loop hoisting passes (`loop_hl`, `hoist_loop_carried_hl_ptr_and_de_stride`, #952).
+fn cancel_redundant_ex_de_hl_stream(lines: &[LirLine]) -> Vec<LirLine> {
+    use crate::lir::LirRegion;
+    let mut out = Vec::with_capacity(lines.len());
+    let mut in_asm = false;
+    let mut i = 0;
+    while i < lines.len() {
+        match lines[i].annotations.region {
+            Some(LirRegion::AsmBegin) => in_asm = true,
+            Some(LirRegion::AsmEnd) => in_asm = false,
+            _ => {}
+        }
+        if !in_asm && let Some(end_idx) = local::match_redundant_ex_de_hl(lines, i, lines.len()) {
+            out.extend_from_slice(&lines[i + 1..end_idx]);
+            i = end_idx + 1;
+            continue;
+        }
+        out.push(lines[i].clone());
+        i += 1;
+    }
+    out
 }
 
 pub(super) fn is_bb_label(lbl: &str) -> bool {
@@ -1794,4 +1819,54 @@ pub(crate) fn collapse_smc_forwarding_stubs(
         .filter_map(|(i, l)| (!drop_line[i]).then_some(l))
         .collect();
     LirEmission::from_lines(out)
+}
+
+#[cfg(test)]
+mod ex_de_hl_cancel_tests {
+    use super::*;
+    use crate::lir::{Cond, LirInst, LirItem, LirLine, Reg8};
+
+    #[test]
+    fn cancels_ex_de_hl_across_dehl_clean_ops_and_void_ret_cc() {
+        let mut lines = LirLine::parse_legacy_lines(&[
+            "    ex de, hl".to_string(),
+            "    ld a, (__aun_ram + 2)".to_string(),
+            "    ld c, a".to_string(),
+            "    or a".to_string(),
+            "    ret z".to_string(),
+            "    ex de, hl".to_string(),
+        ]);
+        // Mark `ret z` as void (no live return registers).
+        lines[4].annotations.live = Some(Vec::new());
+        let out = cancel_redundant_ex_de_hl_stream(&lines);
+        assert!(
+            !out.iter()
+                .any(|l| matches!(l.item, LirItem::Inst(LirInst::ExDeHl))),
+            "redundant ex de, hl pair around DE/HL-clean ops + void ret z must cancel: {out:?}"
+        );
+        assert_eq!(out.len(), 4);
+    }
+
+    #[test]
+    fn preserves_ex_de_hl_when_ret_cc_returns_hl() {
+        let mut lines = LirLine::parse_legacy_lines(&[
+            "    ex de, hl".to_string(),
+            "    or a".to_string(),
+            "    ret z".to_string(),
+            "    ex de, hl".to_string(),
+        ]);
+        lines[2].annotations.live = Some(vec![Reg8::H, Reg8::L]);
+        assert!(matches!(
+            lines[2].item,
+            LirItem::Inst(LirInst::Ret(Some(Cond::Z)))
+        ));
+        let out = cancel_redundant_ex_de_hl_stream(&lines);
+        assert_eq!(
+            out.iter()
+                .filter(|l| matches!(l.item, LirItem::Inst(LirInst::ExDeHl)))
+                .count(),
+            2,
+            "ex de, hl must NOT cancel across ret z that returns HL: {out:?}"
+        );
+    }
 }

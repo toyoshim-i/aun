@@ -725,9 +725,9 @@ pub(super) fn emit_function(
         || fa.reg_alloc.slot_reg(1).is_some()
         || fa.entry_direct_params.contains_key(&1)
         || program.type_size(&func.locals[1].ty) != 1)
-        && fa.extra_reg_params.iter().all(|&(p, reg)| {
+        && fa.extra_reg_params.iter().all(|&(p, _)| {
             !slot_is_read(func, p as SlotId)
-                || fa.reg_alloc.slot_reg(p as SlotId) == Some(reg)
+                || fa.reg_alloc.slot_reg(p as SlotId).is_some()
                 || fa.entry_direct_params.contains_key(&(p as SlotId))
         });
 
@@ -946,17 +946,29 @@ pub(super) fn emit_function(
             }
         }
     }
-    // Extra params arrive in `B` / `D`. Those not allocated there go to their slots now that
-    // `A` has been consumed.
+    // Extra params arrive in `B` / `D`. Those allocated to a different register are copied
+    // directly (`ld dst, src`, preserving `A`); remaining ones spill to their RAM slots now
+    // that `A` has been consumed.
     for &(p, reg) in &fa.extra_reg_params {
         if slot_is_read(func, p as SlotId)
             && fa.reg_alloc.slot_reg(p as SlotId) != Some(reg)
             && !fa.entry_direct_params.contains_key(&(p as SlotId))
         {
-            let local = &func.locals[p];
-            let mem = fmt_uchiguri_mem(layout.ram_base, layout.slot_addrs[&(func.id, local.id)]);
-            emit_inst!(asm, Ld, b::r8(Reg8::A), b::arg(&reg.reg8_name())).unwrap();
-            emit_inst!(asm, Ld, b::arg(&mem), b::r8(Reg8::A)).unwrap();
+            if let Some(dst_reg) = fa.reg_alloc.slot_reg(p as SlotId) {
+                emit_inst!(
+                    asm,
+                    Ld,
+                    b::arg(&dst_reg.reg8_name()),
+                    b::arg(&reg.reg8_name())
+                )
+                .unwrap();
+            } else {
+                let local = &func.locals[p];
+                let mem =
+                    fmt_uchiguri_mem(layout.ram_base, layout.slot_addrs[&(func.id, local.id)]);
+                emit_inst!(asm, Ld, b::r8(Reg8::A), b::arg(&reg.reg8_name())).unwrap();
+                emit_inst!(asm, Ld, b::arg(&mem), b::r8(Reg8::A)).unwrap();
+            }
         }
     }
     if save_iy && !iy_saved {

@@ -992,8 +992,10 @@ pub fn allocate_fn_regs_full(
         }
     }
 
-    // An extra param stays in its incoming register until the prologue has placed params
-    // 0..3, so nothing else among the params may be assigned to that register.
+    // An extra param stays in its incoming register (`B` / `D`) until the prologue has placed
+    // params 0..3, so no other param may be allocated to that incoming register. The extra param
+    // itself may still be moved into another non-colliding register (e.g. `ld c, b`) so a loop
+    // countdown counter can claim `B` for `djnz` (#952).
     for &(p, reg) in extra_reg_params {
         for s in 0..func.param_count.min(n_slots) {
             let blocked = match reg {
@@ -1001,14 +1003,6 @@ pub fn allocate_fn_regs_full(
                 _ => &mut blocked_d,
             };
             blocked[s] |= s != p;
-        }
-        for (blocked, other) in [
-            (&mut blocked_b, RegLoc::B),
-            (&mut blocked_c, RegLoc::C),
-            (&mut blocked_d, RegLoc::D),
-            (&mut blocked_e, RegLoc::E),
-        ] {
-            blocked[p] |= other != reg;
         }
     }
     let is_reg_param = |s: usize| {
@@ -2132,11 +2126,22 @@ pub fn allocate_fn_regs_full(
         m
     };
 
-    let pick_u8_reg = |c: &Cand, used: RegMask| -> Option<RegLoc> {
+    let pick_u8_reg = |c: &Cand, used: RegMask, yield_b_to_countdown: bool| -> Option<RegLoc> {
         let s = c.slot as usize;
         let is_countdown = countdown_slots.contains(&c.slot);
         let in_reg = incoming_param_reg(s);
         // Evaluate candidates in tie-break priority order; strictly lower `live_*` wins.
+        // When a non-countdown local interferes with an unallocated `djnz` countdown neighbor
+        // that can use `B`, prefer `C`/`E`/`D` over `B` so the countdown counter wins `B` (#952).
+        let b_prio = if is_countdown {
+            0
+        } else if yield_b_to_countdown {
+            5
+        } else if in_reg == Some(RegLoc::B) {
+            0
+        } else {
+            2
+        };
         let order: [(RegLoc, bool, usize, u8); 4] = [
             (
                 RegLoc::B,
@@ -2145,11 +2150,7 @@ pub fn allocate_fn_regs_full(
                     && is_profitable_for_reg(s, RegLoc::B, c.uses, c.live_b, w_live_b[s])
                     && !used.intersects(RegMask::B),
                 w_live_b[s],
-                if is_countdown || in_reg == Some(RegLoc::B) {
-                    0
-                } else {
-                    2
-                },
+                b_prio,
             ),
             (
                 RegLoc::C,
@@ -2191,8 +2192,25 @@ pub fn allocate_fn_regs_full(
         let used = neighbors_use_mask(s, &slot_regs);
         match c.sz {
             1 => {
+                let yield_b = !countdown_slots.contains(&c.slot)
+                    && cands[ci + 1..].iter().any(|nc| {
+                        let ns = nc.slot as usize;
+                        nc.sz == 1
+                            && countdown_slots.contains(&nc.slot)
+                            && adj[s].contains(&ns)
+                            && can_use_b
+                            && !blocked_b[ns]
+                            && is_profitable_for_reg(
+                                ns,
+                                RegLoc::B,
+                                nc.uses,
+                                nc.live_b,
+                                w_live_b[ns],
+                            )
+                            && !neighbors_use_mask(ns, &slot_regs).intersects(RegMask::B)
+                    });
                 let mut tried = used;
-                while let Some(reg) = pick_u8_reg(&c, tried) {
+                while let Some(reg) = pick_u8_reg(&c, tried, yield_b) {
                     // Do not let a single long-lived `u8` local starve 2+ mutually non-interfering
                     // `u8` neighbors that have no alternative register and whose combined score
                     // exceeds `c.score` (e.g. an outer OSR IV stealing `B` from inner loop temps
@@ -2259,7 +2277,8 @@ pub fn allocate_fn_regs_full(
                                 continue;
                             }
                             // Only count neighbors that would actually be spilled without `reg`.
-                            if let Some(alt_reg) = pick_u8_reg(&nc, nused.union(reg.mask())) {
+                            if let Some(alt_reg) = pick_u8_reg(&nc, nused.union(reg.mask()), false)
+                            {
                                 sim_regs.insert(nc.slot, alt_reg);
                                 continue;
                             }

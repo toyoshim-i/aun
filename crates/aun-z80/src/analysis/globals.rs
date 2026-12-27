@@ -1218,8 +1218,8 @@ pub(super) fn collect_entry_direct_params(
             || fa.reg_alloc.slot_reg(1).is_some()
             || accepted_non_a.contains(&1)
             || size(1) != 1)
-            && fa.extra_reg_params.iter().all(|&(p, reg)| {
-                fa.reg_alloc.slot_reg(p as SlotId) == Some(reg)
+            && fa.extra_reg_params.iter().all(|&(p, _)| {
+                fa.reg_alloc.slot_reg(p as SlotId).is_some()
                     || accepted_non_a.contains(&(p as SlotId))
             });
         if prologue_keeps_a {
