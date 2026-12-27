@@ -2122,3 +2122,92 @@ pub fn main() -> u8 {
     cpu.call(&mut hal, out.symbols["__aun_start"], 0, 100_000);
     assert_eq!(cpu.a, 31u8, "issue #969 runtime mismatch");
 }
+
+#[test]
+fn issue970_vrp_folds_one_shl_01_to_add_one_and_osr_reduces_geometric_bitmask() {
+    let src = r#"
+static mut MASK: u8 = 0u8;
+static mut TBL: [u8; 7] = [3u8, 1u8, 4u8, 1u8, 5u8, 9u8, 2u8];
+
+#[inline(never)]
+pub fn set_pair_bit(ci: u8) -> bool {
+    if ci >= 2u8 {
+        return false;
+    }
+    let bit: u8 = 1u8 << ci;
+    MASK = MASK | bit;
+    true
+}
+
+#[inline(never)]
+pub fn scan_seven(live: u8) -> u8 {
+    let mut best: u8 = 0u8;
+    for k in 0u8..7u8 {
+        let bit: u8 = 1u8 << k;
+        if (live & bit) != 0u8 {
+            if TBL[k] > best {
+                best = TBL[k];
+            }
+        }
+    }
+    best
+}
+
+pub fn main() -> u8 {
+    MASK = 0u8;
+    let mut ok: u8 = 0u8;
+    if set_pair_bit(0u8) { ok = ok +% 1u8; } // MASK |= 1 -> 1
+    if set_pair_bit(1u8) { ok = ok +% 1u8; } // MASK |= 2 -> 3
+    if !set_pair_bit(2u8) { ok = ok +% 1u8; } // rejected -> ok = 3
+    let b1: u8 = scan_seven(0b0010_0101u8); // bits 0(3), 2(4), 5(9) -> 9
+    let b2: u8 = scan_seven(0b0100_1010u8); // bits 1(1), 3(1), 6(2) -> 2
+    // Expect ok(3) + MASK(3) + b1(9) + b2(2) = 17
+    ok +% MASK +% b1 +% b2
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #970");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x8000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #970");
+
+    let pair_asm = out
+        .asm_listing
+        .split("\nset_pair_bit:\n")
+        .nth(1)
+        .unwrap()
+        .split("\nscan_seven:\n")
+        .next()
+        .unwrap();
+    assert!(
+        pair_asm.contains("inc a") && !pair_asm.contains("djnz"),
+        "issue #970: 1u8 << ci (ci in 0..=1) must fold to `ci +% 1` (`inc a`, no shift loop):\n{pair_asm}"
+    );
+
+    let scan_asm = out
+        .asm_listing
+        .split("\nscan_seven:\n")
+        .nth(1)
+        .unwrap()
+        .split("\nmain:\n")
+        .next()
+        .unwrap();
+    assert!(
+        !scan_asm.contains("_shl"),
+        "issue #970: `1u8 << k` in `for k in 0u8..7u8` must strength-reduce to geometric bit doubling without variable shift loop:\n{scan_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 100_000);
+    assert_eq!(cpu.a, 17u8, "issue #970 runtime mismatch");
+}

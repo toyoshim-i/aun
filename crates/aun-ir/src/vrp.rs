@@ -138,11 +138,23 @@ fn arith_raw_bounds(op: IrBinOp, l: Interval, r: Interval) -> Option<(i128, i128
     }
 }
 
-fn eval_inst_interval(inst: &IrInst, env: &HashMap<ValueId, Interval>) -> Option<Interval> {
+fn eval_inst_interval(
+    inst: &IrInst,
+    env: &HashMap<ValueId, Interval>,
+    locals: &[crate::LocalSlot],
+) -> Option<Interval> {
     let get = |v: ValueId| env.get(&v).copied();
     match inst {
         IrInst::ConstInt { val, .. } => Some(Interval::const_val(*val)),
         IrInst::ConstBool { val, .. } => Some(Interval::const_val(i64::from(*val))),
+        IrInst::LoadLocal { slot, ty, .. } => {
+            let tb = type_bounds(ty)?;
+            if let Some((lo, hi)) = locals.get(*slot as usize).and_then(|l| l.range) {
+                tb.intersect(Interval { lo, hi }).or(Some(tb))
+            } else {
+                Some(tb)
+            }
+        }
         IrInst::Cast {
             from_ty,
             to_ty,
@@ -629,7 +641,7 @@ pub fn vrp_with_options(
                 let Some(dst) = inst.dst() else {
                     continue;
                 };
-                if let Some(iv) = eval_inst_interval(inst, &cur_env)
+                if let Some(iv) = eval_inst_interval(inst, &cur_env, &func.locals)
                     .or_else(|| inst_result_type(inst).and_then(|t| type_bounds(&t)))
                 {
                     let widened = if iter >= 4
@@ -784,7 +796,7 @@ pub fn vrp_with_options(
             refine_after_assert(&inst, assertions_enabled, &cmp_defs, &mut env);
             if !matches!(inst, IrInst::Phi { .. })
                 && let Some(dst) = inst.dst()
-                && let Some(iv) = eval_inst_interval(&inst, &env)
+                && let Some(iv) = eval_inst_interval(&inst, &env, &func.locals)
                     .or_else(|| inst_result_type(&inst).and_then(|t| type_bounds(&t)))
             {
                 env.insert(dst, iv);
@@ -999,14 +1011,20 @@ pub fn vrp_with_options(
                         && *op == IrBinOp::Shl
                         && let IrType::Int(it) = *ty
                         && let (Some(&l), Some(&r)) = (env.get(lhs), env.get(rhs))
-                        && r.lo == r.hi
-                        && r.lo >= 0
-                        && r.lo < it.bit_width() as i64
                     {
-                        let s_lo = (l.lo as i128) << r.lo;
-                        let s_hi = (l.hi as i128) << r.lo;
-                        if s_lo >= it.min_i64() as i128 && s_hi <= it.max_i64() as i128 {
-                            shl_defs.insert(*dst, (*lhs, r.lo, it));
+                        // #970: When `x ∈ [0, 1]`, `1 << x == x +% 1` for every integer width
+                        // (1<<0 == 1, 1<<1 == 2), avoiding a variable shift loop (`inc a` on Z80).
+                        if l.lo == 1 && l.hi == 1 && r.lo >= 0 && r.hi <= 1 && r.lo < r.hi {
+                            *op = IrBinOp::Add;
+                            *mode = ArithMode::Wrapping;
+                            std::mem::swap(lhs, rhs);
+                            changed = true;
+                        } else if r.lo == r.hi && r.lo >= 0 && r.lo < it.bit_width() as i64 {
+                            let s_lo = (l.lo as i128) << r.lo;
+                            let s_hi = (l.hi as i128) << r.lo;
+                            if s_lo >= it.min_i64() as i128 && s_hi <= it.max_i64() as i128 {
+                                shl_defs.insert(*dst, (*lhs, r.lo, it));
+                            }
                         }
                     }
                     if !dropped
@@ -1787,5 +1805,65 @@ mod tests {
         // (i32(x: i16) << 20) >> 24 overflows i32, so it must NOT fold.
         let mut f_ovf = make_i16_shift_pair_fn(20, 24);
         assert!(!vrp(&mut f_ovf));
+    }
+
+    #[test]
+    fn issue970_vrp_folds_one_shl_01_and_skips_wider_ranges() {
+        let u8t = IrType::Int(IntType::U8);
+        let make_shift = |hi: i64| {
+            let mut f = IrFunction {
+                id: 0,
+                name: "shl01".into(),
+                param_count: 1,
+                locals: vec![LocalSlot::new(0, "x".into(), u8t.clone(), false)],
+                ret_ty: u8t.clone(),
+                blocks: vec![BasicBlock {
+                    id: 0,
+                    insts: vec![
+                        IrInst::LoadLocal {
+                            dst: 0,
+                            slot: 0,
+                            ty: u8t.clone(),
+                        },
+                        IrInst::ConstInt {
+                            dst: 1,
+                            ty: u8t.clone(),
+                            val: 1,
+                        },
+                        IrInst::BinOp {
+                            dst: 2,
+                            op: IrBinOp::Shl,
+                            mode: ArithMode::Wrapping,
+                            ty: u8t.clone(),
+                            lhs: 1,
+                            rhs: 0,
+                            site_id: 0,
+                        },
+                    ],
+                    term: Terminator::Return(Some(2)),
+                }],
+                next_val: 3,
+                ..Default::default()
+            };
+            f.locals[0].range = Some((0, hi));
+            f
+        };
+
+        let mut f01 = make_shift(1);
+        assert!(vrp(&mut f01));
+        assert!(f01.blocks[0].insts.iter().any(|i| matches!(
+            i,
+            IrInst::BinOp {
+                dst: 2,
+                op: IrBinOp::Add,
+                mode: ArithMode::Wrapping,
+                lhs: 0,
+                rhs: 1,
+                ..
+            }
+        )));
+
+        let mut f02 = make_shift(2);
+        assert!(!vrp(&mut f02));
     }
 }

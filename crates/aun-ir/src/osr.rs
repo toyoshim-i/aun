@@ -19,6 +19,12 @@ enum SrKind {
     Mul(i64),
     MulInv(ValueId),
     Shl(u8),
+    /// Geometric strength reduction of `const_base << biv` (`biv` stepping by `+1` within
+    /// `0..bit_width`) to `sr_iv = base << init; sr_next = sr_iv +% sr_iv` (#970).
+    ShlConstBase {
+        base: i64,
+        upper_excl: i64,
+    },
 }
 
 struct SrCandidate {
@@ -368,6 +374,27 @@ pub fn osr_with_config(func: &mut IrFunction, enable_u8: bool) -> bool {
                                 target_ty: *it,
                                 kind: SrKind::Shl(shift as u8),
                             });
+                        } else if bb_id != header
+                            && let Some(&biv) = bivs.get(rhs)
+                            && biv.ty == *it
+                            && biv.step == 1
+                            && let Some(&(cit, base)) = const_ints.get(lhs)
+                            && cit == *it
+                            && base != 0
+                            && let Some(upper_excl) =
+                                header_biv_upper_excl(func, header, &body, biv.phi_dst, &const_ints)
+                            && upper_excl > 0
+                            && upper_excl <= it.bit_width() as i64
+                        {
+                            candidates.push(SrCandidate {
+                                bb_id,
+                                inst_idx,
+                                dst: *dst,
+                                biv,
+                                offset: 0,
+                                target_ty: *it,
+                                kind: SrKind::ShlConstBase { base, upper_excl },
+                            });
                         }
                     }
                     _ => {}
@@ -417,12 +444,12 @@ pub fn osr_with_config(func: &mut IrFunction, enable_u8: bool) -> bool {
             };
             let ty = IrType::Int(cand.target_ty);
 
-            let (sr_init, sr_step) = match cand.kind {
+            let (sr_init, sr_step_opt) = match cand.kind {
                 SrKind::Mul(_) | SrKind::Shl(_) => {
                     let k = match cand.kind {
                         SrKind::Mul(k) => k,
                         SrKind::Shl(shift) => 1i64 << shift,
-                        SrKind::MulInv(_) => unreachable!(),
+                        SrKind::MulInv(_) | SrKind::ShlConstBase { .. } => unreachable!(),
                     };
                     let sr_init = func.next_val;
                     func.next_val += 1;
@@ -471,7 +498,7 @@ pub fn osr_with_config(func: &mut IrFunction, enable_u8: bool) -> bool {
                                     site_id: 0,
                                 });
                             }
-                            SrKind::MulInv(_) => unreachable!(),
+                            SrKind::MulInv(_) | SrKind::ShlConstBase { .. } => unreachable!(),
                         }
                     }
                     let sr_step = func.next_val;
@@ -483,7 +510,33 @@ pub fn osr_with_config(func: &mut IrFunction, enable_u8: bool) -> bool {
                         ty: ty.clone(),
                         val: step_val,
                     });
-                    (sr_init, sr_step)
+                    (sr_init, Some(sr_step))
+                }
+                SrKind::ShlConstBase { base, upper_excl } => {
+                    let Some(&(cit, init_c)) = const_ints.get(&init_val) else {
+                        continue;
+                    };
+                    if cit != cand.biv.ty
+                        || init_c < 0
+                        || init_c >= upper_excl
+                        || init_c >= cand.target_ty.bit_width() as i64
+                        // Let VRP fold `1 << x` (`x ∈ [0, 1]`) to `x +% 1` without a shadow IV.
+                        || (base == 1 && init_c == 0 && upper_excl <= 2)
+                    {
+                        continue;
+                    }
+                    let sr_init = func.next_val;
+                    func.next_val += 1;
+                    let init_v = truncate_int(
+                        ((base as u64).wrapping_shl(init_c as u32)) as i64,
+                        cand.target_ty,
+                    );
+                    pre_insts.push(IrInst::ConstInt {
+                        dst: sr_init,
+                        ty: ty.clone(),
+                        val: init_v,
+                    });
+                    (sr_init, None)
                 }
                 SrKind::MulInv(inv) => {
                     // Initial value: `((init_val +% offset) as target_ty) *% inv`.
@@ -593,7 +646,7 @@ pub fn osr_with_config(func: &mut IrFunction, enable_u8: bool) -> bool {
                         });
                         prod
                     };
-                    (sr_init, sr_step)
+                    (sr_init, Some(sr_step))
                 }
             };
 
@@ -614,7 +667,7 @@ pub fn osr_with_config(func: &mut IrFunction, enable_u8: bool) -> bool {
                 mode: ArithMode::Wrapping,
                 ty,
                 lhs: sr_iv,
-                rhs: sr_step,
+                rhs: sr_step_opt.unwrap_or(sr_iv),
                 site_id: 0,
             });
 
@@ -644,6 +697,79 @@ pub fn osr_with_config(func: &mut IrFunction, enable_u8: bool) -> bool {
     }
 
     any_changed
+}
+
+/// If the loop `header`'s exit branch proves an exclusive constant upper bound on `phi_dst`
+/// (`phi_dst < bound`, `phi_dst <= bound - 1`, or `phi_dst != bound`), returns `Some(bound)`.
+fn header_biv_upper_excl(
+    func: &IrFunction,
+    header: BlockId,
+    body: &BTreeSet<BlockId>,
+    phi_dst: ValueId,
+    const_ints: &HashMap<ValueId, (IntType, i64)>,
+) -> Option<i64> {
+    let hdr_bb = func.blocks.iter().find(|b| b.id == header)?;
+    let crate::Terminator::Branch {
+        cond,
+        then_bb,
+        else_bb,
+    } = hdr_bb.term
+    else {
+        return None;
+    };
+    let enter_on_true = if body.contains(&then_bb) && !body.contains(&else_bb) {
+        true
+    } else if body.contains(&else_bb) && !body.contains(&then_bb) {
+        false
+    } else {
+        return None;
+    };
+    for inst in &hdr_bb.insts {
+        let IrInst::BinOp {
+            dst, op, lhs, rhs, ..
+        } = inst
+        else {
+            continue;
+        };
+        if *dst != cond {
+            continue;
+        }
+        let (eff_op, bound) = if *lhs == phi_dst {
+            (*op, const_ints.get(rhs)?.1)
+        } else if *rhs == phi_dst {
+            let flipped = match op {
+                IrBinOp::Lt => IrBinOp::Gt,
+                IrBinOp::Le => IrBinOp::Ge,
+                IrBinOp::Gt => IrBinOp::Lt,
+                IrBinOp::Ge => IrBinOp::Le,
+                IrBinOp::Eq => IrBinOp::Eq,
+                IrBinOp::Ne => IrBinOp::Ne,
+                _ => return None,
+            };
+            (flipped, const_ints.get(lhs)?.1)
+        } else {
+            return None;
+        };
+        let cond_op = if enter_on_true {
+            eff_op
+        } else {
+            match eff_op {
+                IrBinOp::Lt => IrBinOp::Ge,
+                IrBinOp::Le => IrBinOp::Gt,
+                IrBinOp::Gt => IrBinOp::Le,
+                IrBinOp::Ge => IrBinOp::Lt,
+                IrBinOp::Eq => IrBinOp::Ne,
+                IrBinOp::Ne => IrBinOp::Eq,
+                _ => return None,
+            }
+        };
+        return match cond_op {
+            IrBinOp::Lt | IrBinOp::Ne => Some(bound),
+            IrBinOp::Le => bound.checked_add(1),
+            _ => None,
+        };
+    }
+    None
 }
 
 #[cfg(test)]
@@ -960,5 +1086,118 @@ mod tests {
                 )
             })
         }));
+    }
+
+    #[test]
+    fn issue970_geometric_osr_reduces_bounded_const_shl_and_skips_unsafe_or_trivial_bounds() {
+        let u8t = IrType::Int(IntType::U8);
+        let make_shl_loop = |bound: i64| IrFunction {
+            id: 0,
+            name: "geo".into(),
+            ret_ty: IrType::Unit,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    insts: vec![
+                        IrInst::ConstInt {
+                            dst: 0,
+                            ty: u8t.clone(),
+                            val: 0,
+                        },
+                        IrInst::ConstInt {
+                            dst: 1,
+                            ty: u8t.clone(),
+                            val: bound,
+                        },
+                        IrInst::ConstInt {
+                            dst: 2,
+                            ty: u8t.clone(),
+                            val: 1,
+                        },
+                    ],
+                    term: Terminator::Goto(1),
+                },
+                BasicBlock {
+                    id: 1,
+                    insts: vec![
+                        IrInst::Phi {
+                            dst: 3,
+                            ty: u8t.clone(),
+                            incoming: vec![(0, 0), (2, 6)],
+                        },
+                        IrInst::BinOp {
+                            dst: 4,
+                            op: IrBinOp::Lt,
+                            mode: ArithMode::Wrapping,
+                            ty: u8t.clone(),
+                            lhs: 3,
+                            rhs: 1,
+                            site_id: 0,
+                        },
+                    ],
+                    term: Terminator::Branch {
+                        cond: 4,
+                        then_bb: 2,
+                        else_bb: 3,
+                    },
+                },
+                BasicBlock {
+                    id: 2,
+                    insts: vec![
+                        IrInst::BinOp {
+                            dst: 5,
+                            op: IrBinOp::Shl,
+                            mode: ArithMode::Wrapping,
+                            ty: u8t.clone(),
+                            lhs: 2,
+                            rhs: 3,
+                            site_id: 0,
+                        },
+                        IrInst::PortOut { port: 0, val: 5 },
+                        IrInst::BinOp {
+                            dst: 6,
+                            op: IrBinOp::Add,
+                            mode: ArithMode::Wrapping,
+                            ty: u8t.clone(),
+                            lhs: 3,
+                            rhs: 2,
+                            site_id: 0,
+                        },
+                    ],
+                    term: Terminator::Goto(1),
+                },
+                BasicBlock {
+                    id: 3,
+                    insts: vec![],
+                    term: Terminator::Return(None),
+                },
+            ],
+            next_val: 7,
+            ..Default::default()
+        };
+
+        // Bound 7 <= 8: `1u8 << i` strength-reduces to `sr_iv +% sr_iv` with zero `Shl`.
+        let mut p7 = verify_prog(make_shl_loop(7));
+        assert!(osr(&mut p7.functions[0]));
+        verify_program(&p7).expect("geometric OSR output must verify");
+        assert!(!p7.functions[0].blocks.iter().any(|bb| {
+            bb.insts.iter().any(|i| {
+                matches!(
+                    i,
+                    IrInst::BinOp {
+                        op: IrBinOp::Shl,
+                        ..
+                    }
+                )
+            })
+        }));
+
+        // Bound 2 (0..2): deferred to VRP `x +% 1` without introducing a shadow IV.
+        let mut p2 = verify_prog(make_shl_loop(2));
+        assert!(!osr(&mut p2.functions[0]));
+
+        // Bound 9 > 8: exceeds u8 bit width, so must not strength-reduce.
+        let mut p9 = verify_prog(make_shl_loop(9));
+        assert!(!osr(&mut p9.functions[0]));
     }
 }
