@@ -4,10 +4,20 @@
 use crate::codegen::StateModel;
 use crate::layout::{GlobalLoc, LayoutWasm, is_scalar_i32_ty, type_size};
 use crate::wasm_enc::ValType;
+use aun_ir::codegen_util::{ValExt, is_signed_ty};
 use aun_ir::{
     BlockId, IrBinOp, IrFunction, IrInst, IrProgram, IrType, IrUnOp, SlotId, Terminator, ValueId,
 };
 use std::collections::{HashMap, HashSet};
+
+/// Base root for a deferred constant-offset address (`root + offset`) folded into Wasm `memarg.offset` (#964).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AddrRoot {
+    /// Dynamic SSA pointer value.
+    Val(ValueId),
+    /// Function `ctx` parameter (`StateModel::Context`).
+    Ctx,
+}
 
 /// Per-function local allocation table and value metadata.
 pub(crate) struct FnLocals {
@@ -17,14 +27,29 @@ pub(crate) struct FnLocals {
     pub(crate) param_locals: HashMap<SlotId, (u32, Option<u32>)>,
     /// Non-escaped scalar `LocalSlot` -> Wasm `i32` local index.
     pub(crate) slot_local: HashMap<SlotId, u32>,
+    /// Known upper-bit extension state of scalar `LocalSlot`s in `slot_local` (#964).
+    pub(crate) slot_ext: HashMap<SlotId, ValExt>,
+    /// Non-escaping read-only slice parameter `SlotId` -> Wasm param local pair `(ptr, len)` (#964).
+    pub(crate) slice_slot_locals: HashMap<SlotId, (u32, u32)>,
+    /// Non-escaping slice `ValueId` -> Wasm local pair `(ptr, len)` (#964).
+    pub(crate) slice_val_locals: HashMap<ValueId, (u32, u32)>,
+    /// `SlicePtr` / `SliceLen` outputs aliased directly to an immutable slice param local (#964).
+    pub(crate) elided_slice_extracts: HashSet<ValueId>,
     /// Scalar `ValueId` -> Wasm `i32` local index (colored across non-overlapping block-local defs).
     pub(crate) val_local: HashMap<ValueId, u32>,
+    /// Known upper-bit extension state of scalar SSA `ValueId`s in `val_local` (#964).
+    pub(crate) val_ext: HashMap<ValueId, ValExt>,
     /// Compile-time `ConstInt`/`ConstBool` values inlined directly at use sites (#381).
     pub(crate) fn_consts: HashMap<ValueId, (u64, u16)>,
-    /// Compile-time linear-memory addresses (`AddrGlobal` / `FieldAddr` chains in non-relocatable mode, #384).
+    /// Compile-time linear-memory addresses (`AddrGlobal` / `AddrLocal` / `FieldAddr` chains in non-relocatable mode, #384).
     pub(crate) const_addrs: HashMap<ValueId, u32>,
-    /// SSA values guaranteed to already hold `0` or `1` (skip redundant `& 255` masks, #383).
-    pub(crate) bool_vals: HashSet<ValueId>,
+    /// Deferred `(root, byte_offset)` expressions folded into `load`/`store` `offset=N` (#964).
+    pub(crate) addr_offsets: HashMap<ValueId, (AddrRoot, u32)>,
+    /// `FieldAddr`/`AddrGlobal`/`AddrLocal` definitions completely elided into `addr_offsets` (#964).
+    pub(crate) elided_addrs: HashSet<ValueId>,
+    /// `IndexAddr` definitions whose constant base offset was stripped into `addr_offsets[dst]` (#964).
+    /// Maps `dst -> Option<AddrRoot>` (`None` when the base was a constant address folded into `offset`).
+    pub(crate) stripped_index_addrs: HashMap<ValueId, Option<AddrRoot>>,
     /// Total use count of each SSA value across the function.
     pub(crate) total_uses: HashMap<ValueId, usize>,
     /// Block-local single-use SSA values eligible for zero-instruction stack forwarding (#381).
@@ -48,12 +73,161 @@ pub(crate) struct FnLocals {
     pub(crate) extra_locals: Vec<(u32, ValType)>,
 }
 
+/// Returns `true` if every use of `v` in `f` is a slice-pair consumer (`SlicePtr`, `SliceLen`,
+/// or a slice argument to a call).
+fn all_uses_are_slice_consumers(program: &IrProgram, f: &IrFunction, v: ValueId) -> bool {
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            let mut used = false;
+            inst.for_each_use(|u| {
+                if u == v {
+                    used = true;
+                }
+            });
+            if !used {
+                continue;
+            }
+            let ok = match inst {
+                IrInst::SlicePtr { slice, .. } | IrInst::SliceLen { slice, .. } => *slice == v,
+                IrInst::Call { func, args, .. } => {
+                    let callee = &program.functions[*func as usize];
+                    args.iter().enumerate().all(|(i, &a)| {
+                        a != v || matches!(callee.locals[i].ty, IrType::Slice { .. })
+                    })
+                }
+                IrInst::ExternCall {
+                    extern_fn, args, ..
+                } => {
+                    let ef = &program.externs[*extern_fn as usize];
+                    args.iter()
+                        .enumerate()
+                        .all(|(i, &a)| a != v || matches!(ef.params[i].1, IrType::Slice { .. }))
+                }
+                IrInst::CallIndirect { addr, args, .. } => {
+                    *addr != v
+                        && args
+                            .iter()
+                            .all(|(a, pty)| *a != v || matches!(pty, IrType::Slice { .. }))
+                }
+                IrInst::StateDispatch {
+                    machine_id,
+                    machine_addr,
+                    method,
+                    args,
+                    ..
+                } => {
+                    if *machine_addr == v {
+                        false
+                    } else {
+                        let mdef = &program.machines[*machine_id as usize];
+                        mdef.states.iter().all(|st| {
+                            let Some(&cfid) = st.methods.get(method) else {
+                                return true;
+                            };
+                            let callee = &program.functions[cfid as usize];
+                            args.iter().enumerate().all(|(i, &a)| {
+                                a != v || matches!(callee.locals[i + 1].ty, IrType::Slice { .. })
+                            })
+                        })
+                    }
+                }
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+        if let Terminator::Return(Some(u)) | Terminator::Branch { cond: u, .. } = bb.term
+            && u == v
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Computes the set of pointer `ValueId`s whose every transitive consumer is a scalar
+/// `LoadPtr`/`StorePtr` (or a `FieldAddr`/`IndexAddr` base feeding only such consumers) (#964).
+fn compute_offset_only_vals(
+    program: &IrProgram,
+    f: &IrFunction,
+    const_addrs: &HashMap<ValueId, u32>,
+) -> HashSet<ValueId> {
+    let mut def_inst: HashMap<ValueId, &IrInst> = HashMap::new();
+    let mut candidates: HashSet<ValueId> = HashSet::new();
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            if let Some(d) = inst.dst() {
+                def_inst.insert(d, inst);
+            }
+            match inst {
+                IrInst::FieldAddr { dst, .. }
+                | IrInst::IndexAddr { dst, .. }
+                | IrInst::AddrGlobal { dst, .. }
+                | IrInst::AddrLocal { dst, .. } => {
+                    if !const_addrs.contains_key(dst) {
+                        candidates.insert(*dst);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return candidates;
+    }
+    let mut ok = candidates;
+    loop {
+        let mut removed = Vec::new();
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                inst.for_each_use(|v| {
+                    if !ok.contains(&v) {
+                        return;
+                    }
+                    let use_ok = match inst {
+                        IrInst::LoadPtr { addr, ty, .. } => {
+                            *addr == v && is_scalar_i32_ty(program, ty)
+                        }
+                        IrInst::StorePtr { addr, val, ty, .. } => {
+                            *addr == v && *val != v && is_scalar_i32_ty(program, ty)
+                        }
+                        IrInst::FieldAddr { dst, base, .. } => {
+                            *base == v && (const_addrs.contains_key(dst) || ok.contains(dst))
+                        }
+                        IrInst::IndexAddr {
+                            dst, base, index, ..
+                        } => *base == v && *index != v && ok.contains(dst),
+                        _ => false,
+                    };
+                    if !use_ok {
+                        removed.push(v);
+                    }
+                });
+            }
+            if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term
+                && ok.contains(&v)
+            {
+                removed.push(v);
+            }
+        }
+        if removed.is_empty() {
+            break;
+        }
+        for v in removed {
+            ok.remove(&v);
+        }
+    }
+    ok
+}
+
 impl FnLocals {
     pub(crate) fn build(
         program: &IrProgram,
         layout: &LayoutWasm,
         state_model: StateModel,
         relocatable: bool,
+        externally_callable: bool,
         f: &IrFunction,
     ) -> Self {
         let mut next_idx = 0u32;
@@ -101,12 +275,126 @@ impl FnLocals {
             }
         }
 
-        // Collect SSA use counts, defining blocks, Phi membership, bool values, and constant addresses.
-        let mut total_uses: HashMap<ValueId, usize> = HashMap::new();
+        // Determine non-escaping slice parameter slots and slice values that can stay in Wasm locals (#964).
+        let mut addr_taken_slots: HashSet<SlotId> = HashSet::new();
+        let mut written_slots: HashSet<SlotId> = HashSet::new();
+        let mut slot_store_mismatch: HashSet<SlotId> = HashSet::new();
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                match inst {
+                    IrInst::AddrLocal { slot, .. } => {
+                        addr_taken_slots.insert(*slot);
+                    }
+                    IrInst::StoreLocal { slot, ty, .. } => {
+                        written_slots.insert(*slot);
+                        if let Some(loc) = f.locals.get(*slot as usize) {
+                            let s_sz = type_size(program, &loc.ty);
+                            let s_sgn = is_signed_ty(&loc.ty);
+                            if type_size(program, ty) != s_sz || is_signed_ty(ty) != s_sgn {
+                                slot_store_mismatch.insert(*slot);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Compute `slot_ext` for non-escaped scalar locals (#964).
+        let mut slot_ext: HashMap<SlotId, ValExt> = HashMap::new();
+        for &slot in slot_local.keys() {
+            if slot_store_mismatch.contains(&slot) {
+                continue;
+            }
+            let is_param = (slot as usize) < f.param_count;
+            if is_param && externally_callable {
+                continue;
+            }
+            let loc = &f.locals[slot as usize];
+            let sz = type_size(program, &loc.ty);
+            slot_ext.insert(slot, ValExt::from_load(sz, is_signed_ty(&loc.ty)));
+        }
+
+        let mut slice_slot_locals: HashMap<SlotId, (u32, u32)> = HashMap::new();
+        let mut slice_val_locals: HashMap<ValueId, (u32, u32)> = HashMap::new();
+        for i in 0..f.param_count {
+            let loc = &f.locals[i];
+            if !matches!(loc.ty, IrType::Slice { .. })
+                || addr_taken_slots.contains(&loc.id)
+                || written_slots.contains(&loc.id)
+            {
+                continue;
+            }
+            let Some(&(p_ptr, Some(p_len))) = param_locals.get(&loc.id) else {
+                continue;
+            };
+            let mut loads = Vec::new();
+            let mut all_ok = true;
+            for bb in &f.blocks {
+                for inst in &bb.insts {
+                    if let IrInst::LoadLocal { dst, slot, .. } = inst
+                        && *slot == loc.id
+                    {
+                        if all_uses_are_slice_consumers(program, f, *dst) {
+                            loads.push(*dst);
+                        } else {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !all_ok {
+                    break;
+                }
+            }
+            if all_ok {
+                slice_slot_locals.insert(loc.id, (p_ptr, p_len));
+                for d in loads {
+                    slice_val_locals.insert(d, (p_ptr, p_len));
+                }
+            }
+        }
+
+        // Also keep non-escaping `MakeSlice` values in a Wasm local pair `(ptr, len)` (#964).
+        let mut immutable_slice_vals: HashSet<ValueId> = slice_val_locals.keys().copied().collect();
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                if let IrInst::MakeSlice { dst, .. } = inst
+                    && all_uses_are_slice_consumers(program, f, *dst)
+                {
+                    let p_l = next_idx;
+                    let len_l = next_idx + 1;
+                    next_idx += 2;
+                    slice_val_locals.insert(*dst, (p_l, len_l));
+                }
+            }
+        }
+
+        // Alias `SlicePtr`/`SliceLen` of immutable slice param values directly to their Wasm param local.
+        let mut elided_slice_extracts: HashSet<ValueId> = HashSet::new();
+        let mut aliased_val_local: HashMap<ValueId, u32> = HashMap::new();
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                match inst {
+                    IrInst::SlicePtr { dst, slice, .. } if immutable_slice_vals.contains(slice) => {
+                        elided_slice_extracts.insert(*dst);
+                        aliased_val_local.insert(*dst, slice_val_locals[slice].0);
+                    }
+                    IrInst::SliceLen { dst, slice, .. } if immutable_slice_vals.contains(slice) => {
+                        elided_slice_extracts.insert(*dst);
+                        aliased_val_local.insert(*dst, slice_val_locals[slice].1);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let _ = &mut immutable_slice_vals;
+
+        // Collect defining blocks, Phi membership, constant addresses, and value extensions.
         let mut def_bb: HashMap<ValueId, BlockId> = HashMap::new();
         let mut cross_block_vals: HashSet<ValueId> = HashSet::new();
         let mut phi_vals: HashSet<ValueId> = HashSet::new();
-        let mut bool_vals: HashSet<ValueId> = HashSet::new();
+        let mut val_ext: HashMap<ValueId, ValExt> = HashMap::new();
         let mut const_addrs: HashMap<ValueId, u32> = HashMap::new();
 
         for bb in &f.blocks {
@@ -115,98 +403,258 @@ impl FnLocals {
                     def_bb.insert(d, bb.id);
                 }
                 match inst {
-                    IrInst::Phi { dst, incoming, .. } => {
+                    IrInst::Phi {
+                        dst, ty, incoming, ..
+                    } => {
                         phi_vals.insert(*dst);
                         cross_block_vals.insert(*dst);
                         for &(_, v) in incoming {
                             phi_vals.insert(v);
                             cross_block_vals.insert(v);
                         }
+                        if is_scalar_i32_ty(program, ty) {
+                            let sz = type_size(program, ty);
+                            val_ext.insert(*dst, ValExt::from_load(sz, is_signed_ty(ty)));
+                        }
                     }
                     IrInst::ConstBool { dst, .. }
                     | IrInst::QueueIsEmpty { dst, .. }
-                    | IrInst::PortBitIn { dst, .. } => {
-                        bool_vals.insert(*dst);
+                    | IrInst::QueuePush { dst, .. }
+                    | IrInst::QueuePop { dst, .. }
+                    | IrInst::QueueLen { dst, .. }
+                    | IrInst::PoolAlloc { dst, .. }
+                    | IrInst::PortBitIn { dst, .. }
+                    | IrInst::BitCount { dst, .. } => {
+                        val_ext.insert(*dst, ValExt::ZeroExt8);
                     }
-                    IrInst::BinOp {
-                        dst,
-                        op:
-                            IrBinOp::Eq
-                            | IrBinOp::Ne
-                            | IrBinOp::Lt
-                            | IrBinOp::Le
-                            | IrBinOp::Gt
-                            | IrBinOp::Ge,
-                        ..
-                    } => {
-                        bool_vals.insert(*dst);
-                    }
-                    IrInst::UnOp {
-                        dst,
-                        op: IrUnOp::Not,
-                        ty: IrType::Bool,
-                        ..
-                    }
-                    | IrInst::Cast {
-                        dst,
-                        to_ty: IrType::Bool,
-                        ..
-                    }
-                    | IrInst::Select {
-                        dst,
-                        ty: IrType::Bool,
-                        ..
-                    } => {
-                        bool_vals.insert(*dst);
-                    }
-                    IrInst::AddrGlobal { dst, global } if !relocatable => {
-                        match layout.global_locs[&(*global as usize)] {
-                            GlobalLoc::RoData(addr) => {
-                                const_addrs.insert(*dst, addr);
-                            }
-                            GlobalLoc::Ram(off) if state_model == StateModel::StaticBss => {
-                                const_addrs.insert(*dst, layout.ram_base + off);
-                            }
-                            GlobalLoc::Fixed(addr) => {
-                                const_addrs.insert(*dst, addr);
-                            }
-                            _ => {}
+                    IrInst::LoadLocal { dst, ty, .. } | IrInst::LoadPtr { dst, ty, .. } => {
+                        if is_scalar_i32_ty(program, ty) {
+                            let sz = type_size(program, ty);
+                            val_ext.insert(*dst, ValExt::from_load(sz, is_signed_ty(ty)));
                         }
+                    }
+                    IrInst::FixedInt { dst, base, .. } => {
+                        val_ext.insert(*dst, ValExt::from_load(base.byte_size(), base.is_signed()));
+                    }
+                    IrInst::Cast { dst, to_ty, .. } => {
+                        if matches!(to_ty, IrType::Bool) {
+                            val_ext.insert(*dst, ValExt::ZeroExt8);
+                        } else if is_scalar_i32_ty(program, to_ty) {
+                            let sz = type_size(program, to_ty);
+                            val_ext.insert(*dst, ValExt::from_load(sz, is_signed_ty(to_ty)));
+                        }
+                    }
+                    IrInst::UnOp { dst, op, ty, .. } => {
+                        if *op == IrUnOp::Not && matches!(ty, IrType::Bool) {
+                            val_ext.insert(*dst, ValExt::ZeroExt8);
+                        } else if is_scalar_i32_ty(program, ty) {
+                            let sz = type_size(program, ty);
+                            val_ext.insert(*dst, ValExt::from_load(sz, is_signed_ty(ty)));
+                        }
+                    }
+                    IrInst::BinOp { dst, op, ty, .. } => match op {
+                        IrBinOp::Eq
+                        | IrBinOp::Ne
+                        | IrBinOp::Lt
+                        | IrBinOp::Le
+                        | IrBinOp::Gt
+                        | IrBinOp::Ge => {
+                            val_ext.insert(*dst, ValExt::ZeroExt8);
+                        }
+                        _ if is_scalar_i32_ty(program, ty) => {
+                            let sz = type_size(program, ty);
+                            val_ext.insert(*dst, ValExt::from_load(sz, is_signed_ty(ty)));
+                        }
+                        _ => {}
+                    },
+                    IrInst::Select { dst, ty, .. } => {
+                        if is_scalar_i32_ty(program, ty) {
+                            let sz = type_size(program, ty);
+                            val_ext.insert(*dst, ValExt::from_load(sz, is_signed_ty(ty)));
+                        }
+                    }
+                    IrInst::Call {
+                        dst: Some(dst),
+                        func: cfid,
+                        ..
+                    } => {
+                        let rty = &program.functions[*cfid as usize].ret_ty;
+                        if is_scalar_i32_ty(program, rty) {
+                            let sz = type_size(program, rty);
+                            val_ext.insert(*dst, ValExt::from_load(sz, is_signed_ty(rty)));
+                        }
+                    }
+                    IrInst::AddrLocal { dst, slot } => {
+                        val_ext.insert(*dst, ValExt::Full);
+                        if !relocatable && state_model == StateModel::StaticBss {
+                            let off = layout.slot_offs[f.id as usize][*slot as usize];
+                            const_addrs.insert(*dst, layout.ram_base + off);
+                        }
+                    }
+                    IrInst::AddrGlobal { dst, global } => {
+                        val_ext.insert(*dst, ValExt::Full);
+                        if !relocatable {
+                            match layout.global_locs[&(*global as usize)] {
+                                GlobalLoc::RoData(addr) => {
+                                    const_addrs.insert(*dst, addr);
+                                }
+                                GlobalLoc::Ram(off) if state_model == StateModel::StaticBss => {
+                                    const_addrs.insert(*dst, layout.ram_base + off);
+                                }
+                                GlobalLoc::Fixed(addr) => {
+                                    const_addrs.insert(*dst, addr);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    IrInst::AddrFn { dst, .. }
+                    | IrInst::FieldAddr { dst, .. }
+                    | IrInst::IndexAddr { dst, .. }
+                    | IrInst::SlicePtr { dst, .. }
+                    | IrInst::SliceLen { dst, .. }
+                    | IrInst::PoolElemAddr { dst, .. } => {
+                        val_ext.insert(*dst, ValExt::Full);
                     }
                     _ => {}
                 }
             }
         }
-        // Propagate constant addresses through `FieldAddr` chains (RPO/forward order).
-        for bb in &f.blocks {
-            for inst in &bb.insts {
-                if let IrInst::FieldAddr {
-                    dst,
-                    base,
-                    byte_offset,
-                } = inst
-                    && let Some(&base_addr) = const_addrs.get(base)
-                    && let Some(sum) = base_addr.checked_add(u32::from(*byte_offset))
-                {
-                    const_addrs.insert(*dst, sum);
+        // Propagate constant addresses through `FieldAddr` chains (fixpoint across blocks).
+        loop {
+            let before = const_addrs.len();
+            for bb in &f.blocks {
+                for inst in &bb.insts {
+                    if let IrInst::FieldAddr {
+                        dst,
+                        base,
+                        byte_offset,
+                    } = inst
+                        && !const_addrs.contains_key(dst)
+                        && let Some(&base_addr) = const_addrs.get(base)
+                        && let Some(sum) = base_addr.checked_add(u32::from(*byte_offset))
+                    {
+                        const_addrs.insert(*dst, sum);
+                    }
+                }
+            }
+            if const_addrs.len() == before {
+                break;
+            }
+        }
+
+        // Fold constant struct/array/context offsets into Wasm `load`/`store` `memarg.offset` (#964).
+        let offset_only = compute_offset_only_vals(program, f, &const_addrs);
+        let mut addr_offsets: HashMap<ValueId, (AddrRoot, u32)> = HashMap::new();
+        let mut elided_addrs: HashSet<ValueId> = HashSet::new();
+        let mut stripped_index_addrs: HashMap<ValueId, Option<AddrRoot>> = HashMap::new();
+        if !offset_only.is_empty() {
+            // Seed Context-mode RAM `AddrGlobal` / `AddrLocal` in `offset_only`.
+            if state_model == StateModel::Context {
+                for bb in &f.blocks {
+                    for inst in &bb.insts {
+                        match inst {
+                            IrInst::AddrGlobal { dst, global } if offset_only.contains(dst) => {
+                                if let GlobalLoc::Ram(off) = layout.global_locs[&(*global as usize)]
+                                {
+                                    addr_offsets.insert(*dst, (AddrRoot::Ctx, off));
+                                    elided_addrs.insert(*dst);
+                                }
+                            }
+                            IrInst::AddrLocal { dst, slot } if offset_only.contains(dst) => {
+                                let off = layout.slot_offs[f.id as usize][*slot as usize];
+                                addr_offsets.insert(*dst, (AddrRoot::Ctx, off));
+                                elided_addrs.insert(*dst);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            // Propagate through `FieldAddr` and `IndexAddr` chains until fixpoint.
+            loop {
+                let before = addr_offsets.len();
+                for bb in &f.blocks {
+                    for inst in &bb.insts {
+                        match inst {
+                            IrInst::FieldAddr {
+                                dst,
+                                base,
+                                byte_offset,
+                            } if offset_only.contains(dst) && !addr_offsets.contains_key(dst) => {
+                                let (root, base_off) = addr_offsets
+                                    .get(base)
+                                    .copied()
+                                    .unwrap_or((AddrRoot::Val(*base), 0));
+                                if let Some(total) = base_off.checked_add(u32::from(*byte_offset)) {
+                                    addr_offsets.insert(*dst, (root, total));
+                                    elided_addrs.insert(*dst);
+                                }
+                            }
+                            IrInst::IndexAddr { dst, base, .. }
+                                if offset_only.contains(dst) && !addr_offsets.contains_key(dst) =>
+                            {
+                                if let Some(&base_addr) = const_addrs.get(base) {
+                                    stripped_index_addrs.insert(*dst, None);
+                                    addr_offsets.insert(*dst, (AddrRoot::Val(*dst), base_addr));
+                                } else if let Some(&(root, off)) = addr_offsets.get(base) {
+                                    stripped_index_addrs.insert(*dst, Some(root));
+                                    addr_offsets.insert(*dst, (AddrRoot::Val(*dst), off));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if addr_offsets.len() == before {
+                    break;
                 }
             }
         }
 
-        // Count total uses and identify cross-block SSA values.
+        // Count total uses and identify cross-block SSA values, resolving elided `addr_offsets`
+        // to their underlying `AddrRoot::Val` so liveness & coloring keep roots alive.
+        let mut total_uses: HashMap<ValueId, usize> = HashMap::new();
+        let resolve_addr_use = |v: ValueId| -> Option<ValueId> {
+            if elided_addrs.contains(&v) {
+                match addr_offsets.get(&v).copied() {
+                    Some((AddrRoot::Val(root), _)) => Some(root),
+                    Some((AddrRoot::Ctx, _)) => None,
+                    None => Some(v),
+                }
+            } else {
+                Some(v)
+            }
+        };
         for bb in &f.blocks {
             for inst in &bb.insts {
+                if let Some(d) = inst.dst()
+                    && (elided_addrs.contains(&d)
+                        || elided_slice_extracts.contains(&d)
+                        || const_addrs.contains_key(&d))
+                {
+                    continue;
+                }
+                if let IrInst::LoadLocal { dst, .. } = inst
+                    && slice_val_locals.contains_key(dst)
+                {
+                    continue;
+                }
                 inst.for_each_use(|v| {
-                    *total_uses.entry(v).or_default() += 1;
-                    if def_bb.get(&v).copied() != Some(bb.id) {
-                        cross_block_vals.insert(v);
+                    if let Some(rv) = resolve_addr_use(v) {
+                        *total_uses.entry(rv).or_default() += 1;
+                        if def_bb.get(&rv).copied() != Some(bb.id) {
+                            cross_block_vals.insert(rv);
+                        }
                     }
                 });
             }
-            if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term {
-                *total_uses.entry(v).or_default() += 1;
-                if def_bb.get(&v).copied() != Some(bb.id) {
-                    cross_block_vals.insert(v);
+            if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term
+                && let Some(rv) = resolve_addr_use(v)
+            {
+                *total_uses.entry(rv).or_default() += 1;
+                if def_bb.get(&rv).copied() != Some(bb.id) {
+                    cross_block_vals.insert(rv);
                 }
             }
         }
@@ -214,16 +662,22 @@ impl FnLocals {
         let fn_consts = aun_ir::regalloc::collect_fn_consts(program, f, 4, &HashSet::new());
         let mem_vals = &layout.fn_mem_vals[&f.id];
 
-        let mut val_local: HashMap<ValueId, u32> = HashMap::new();
+        let mut val_local: HashMap<ValueId, u32> = aliased_val_local;
         let mut single_use_vals: HashSet<ValueId> = HashSet::new();
+        let skip_val_alloc = |d: ValueId| -> bool {
+            mem_vals.contains(&d)
+                || fn_consts.contains_key(&d)
+                || const_addrs.contains_key(&d)
+                || elided_addrs.contains(&d)
+                || elided_slice_extracts.contains(&d)
+                || slice_val_locals.contains_key(&d)
+        };
 
         // 1. Cross-block scalar SSA values get dedicated Wasm locals.
         for bb in &f.blocks {
             for inst in &bb.insts {
                 if let Some(d) = inst.dst()
-                    && !mem_vals.contains(&d)
-                    && !fn_consts.contains_key(&d)
-                    && !const_addrs.contains_key(&d)
+                    && !skip_val_alloc(d)
                     && cross_block_vals.contains(&d)
                     && !val_local.contains_key(&d)
                 {
@@ -240,17 +694,28 @@ impl FnLocals {
             // block-local value in this BB.
             let mut last_use: HashMap<ValueId, usize> = HashMap::new();
             for (ii, inst) in bb.insts.iter().enumerate() {
+                if let Some(d) = inst.dst()
+                    && (elided_addrs.contains(&d)
+                        || elided_slice_extracts.contains(&d)
+                        || const_addrs.contains_key(&d))
+                {
+                    continue;
+                }
                 inst.for_each_use(|v| {
-                    if !cross_block_vals.contains(&v) && def_bb.get(&v).copied() == Some(bb.id) {
-                        last_use.insert(v, ii);
+                    if let Some(rv) = resolve_addr_use(v)
+                        && !cross_block_vals.contains(&rv)
+                        && def_bb.get(&rv).copied() == Some(bb.id)
+                    {
+                        last_use.insert(rv, ii);
                     }
                 });
             }
             if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term
-                && !cross_block_vals.contains(&v)
-                && def_bb.get(&v).copied() == Some(bb.id)
+                && let Some(rv) = resolve_addr_use(v)
+                && !cross_block_vals.contains(&rv)
+                && def_bb.get(&rv).copied() == Some(bb.id)
             {
-                last_use.insert(v, usize::MAX);
+                last_use.insert(rv, usize::MAX);
             }
 
             let mut free_pool: Vec<u32> = local_pool.clone();
@@ -259,9 +724,6 @@ impl FnLocals {
             let mut active: Vec<(ValueId, u32, usize)> = Vec::new(); // (val, local_idx, last_use_ii)
 
             for (ii, inst) in bb.insts.iter().enumerate() {
-                // Release any block-local values whose last use was strictly before `ii`
-                // (Wait: values whose last use IS `ii` are read before `inst.dst()` is written,
-                // so we can even reuse them after releasing `< ii`, or safely release `< ii` first).
                 let mut i = 0;
                 while i < active.len() {
                     if active[i].2 < ii {
@@ -272,9 +734,7 @@ impl FnLocals {
                     }
                 }
                 if let Some(d) = inst.dst()
-                    && !mem_vals.contains(&d)
-                    && !fn_consts.contains_key(&d)
-                    && !const_addrs.contains_key(&d)
+                    && !skip_val_alloc(d)
                     && !cross_block_vals.contains(&d)
                     && !val_local.contains_key(&d)
                 {
@@ -325,10 +785,17 @@ impl FnLocals {
             sret_local,
             param_locals,
             slot_local,
+            slot_ext,
+            slice_slot_locals,
+            slice_val_locals,
+            elided_slice_extracts,
             val_local,
+            val_ext,
             fn_consts,
             const_addrs,
-            bool_vals,
+            addr_offsets,
+            elided_addrs,
+            stripped_index_addrs,
             total_uses,
             single_use_vals,
             bb_local,

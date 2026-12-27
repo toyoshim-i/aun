@@ -118,6 +118,11 @@ fn emit_block_insts(
                 if let Some(abs) = static_base.and_then(|b| b.checked_add(u32::from(off))) {
                     fb.i32_const(0);
                     emit_load_scalar(fb, 2, c.signed, abs);
+                } else if let Some(&(root, base_off)) = locs.addr_offsets.get(&c.base)
+                    && let Some(total_off) = base_off.checked_add(u32::from(off))
+                {
+                    emit_addr_root(ctx, fb, f, locs, root);
+                    emit_load_scalar(fb, 2, c.signed, total_off);
                 } else {
                     emit_val_read(ctx, fb, f, locs, c.base, 4, false);
                     emit_load_scalar(fb, 2, c.signed, u32::from(off));
@@ -127,6 +132,11 @@ fn emit_block_insts(
                 if let Some(abs) = static_base {
                     emit_val_read(ctx, fb, f, locs, c.index, idx_sz, false);
                     emit_load_scalar(fb, 2, c.signed, abs);
+                } else if let Some(&(root, base_off)) = locs.addr_offsets.get(&c.base) {
+                    emit_addr_root(ctx, fb, f, locs, root);
+                    emit_val_read(ctx, fb, f, locs, c.index, idx_sz, false);
+                    fb.i32_add();
+                    emit_load_scalar(fb, 2, c.signed, base_off);
                 } else {
                     emit_val_read(ctx, fb, f, locs, c.base, 4, false);
                     emit_val_read(ctx, fb, f, locs, c.index, idx_sz, false);
@@ -137,101 +147,6 @@ fn emit_block_insts(
             emit_val_write(ctx, fb, f, locs, c.dst, c.dst_sz);
             ii += 1;
             continue;
-        }
-        // Fuse 1-use `FieldAddr` + immediately following scalar `LoadPtr`/`StorePtr` into memarg offset (#384).
-        if ii + 1 < insts.len()
-            && !le16_skip.contains(&(ii + 1))
-            && !le16_emit.contains_key(&(ii + 1))
-            && let IrInst::FieldAddr {
-                dst: fa_dst,
-                base,
-                byte_offset,
-            } = &insts[ii]
-            && !locs.const_addrs.contains_key(fa_dst)
-            && locs.total_uses.get(fa_dst).copied().unwrap_or(0) == 1
-        {
-            match &insts[ii + 1] {
-                IrInst::LoadPtr { dst, addr, ty, .. }
-                    if *addr == *fa_dst && is_scalar_i32_ty(program, ty) =>
-                {
-                    let sz = type_size(program, ty);
-                    emit_val_read(ctx, fb, f, locs, *base, 4, false);
-                    emit_load_scalar(fb, sz, is_signed_ty(ty), u32::from(*byte_offset));
-                    emit_val_write(ctx, fb, f, locs, *dst, sz);
-                    ii += 2;
-                    continue;
-                }
-                IrInst::StorePtr { addr, val, ty, .. }
-                    if *addr == *fa_dst && is_scalar_i32_ty(program, ty) =>
-                {
-                    let sz = type_size(program, ty);
-                    emit_val_read(ctx, fb, f, locs, *base, 4, false);
-                    emit_val_read(ctx, fb, f, locs, *val, sz, false);
-                    emit_store_scalar(fb, sz, u32::from(*byte_offset));
-                    ii += 2;
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        // Fuse 1-use `IndexAddr` on a static `const_addrs` base + immediately following scalar
-        // `LoadPtr`/`StorePtr` into `memarg.offset = base_addr` (#384).
-        if ii + 1 < insts.len()
-            && !le16_skip.contains(&(ii + 1))
-            && !le16_emit.contains_key(&(ii + 1))
-            && let IrInst::IndexAddr {
-                dst: ia_dst,
-                base,
-                index,
-                elem_size,
-                ..
-            } = &insts[ii]
-            && let Some(&base_addr) = locs.const_addrs.get(base)
-            && locs.total_uses.get(ia_dst).copied().unwrap_or(0) == 1
-        {
-            match &insts[ii + 1] {
-                IrInst::LoadPtr { dst, addr, ty, .. }
-                    if *addr == *ia_dst && is_scalar_i32_ty(program, ty) =>
-                {
-                    let sz = type_size(program, ty);
-                    let idx_sz = val_size(ctx, f.id, *index);
-                    emit_val_read(ctx, fb, f, locs, *index, idx_sz, false);
-                    if *elem_size > 1 {
-                        if elem_size.is_power_of_two() {
-                            fb.i32_const(elem_size.trailing_zeros() as i32);
-                            fb.i32_shl();
-                        } else {
-                            fb.i32_const(*elem_size as i32);
-                            fb.i32_mul();
-                        }
-                    }
-                    emit_load_scalar(fb, sz, is_signed_ty(ty), base_addr);
-                    emit_val_write(ctx, fb, f, locs, *dst, sz);
-                    ii += 2;
-                    continue;
-                }
-                IrInst::StorePtr { addr, val, ty, .. }
-                    if *addr == *ia_dst && is_scalar_i32_ty(program, ty) =>
-                {
-                    let sz = type_size(program, ty);
-                    let idx_sz = val_size(ctx, f.id, *index);
-                    emit_val_read(ctx, fb, f, locs, *index, idx_sz, false);
-                    if *elem_size > 1 {
-                        if elem_size.is_power_of_two() {
-                            fb.i32_const(elem_size.trailing_zeros() as i32);
-                            fb.i32_shl();
-                        } else {
-                            fb.i32_const(*elem_size as i32);
-                            fb.i32_mul();
-                        }
-                    }
-                    emit_val_read(ctx, fb, f, locs, *val, sz, false);
-                    emit_store_scalar(fb, sz, base_addr);
-                    ii += 2;
-                    continue;
-                }
-                _ => {}
-            }
         }
         emit_inst(ctx, fb, f, locs, &insts[ii])?;
         ii += 1;
@@ -471,26 +386,37 @@ fn emit_structured_node(
 
 pub(super) fn compile_function(ctx: &ModuleCtx<'_>, f: &IrFunction) -> Result<WasmDefFn, String> {
     let program = ctx.program;
-    let locs = FnLocals::build(program, ctx.layout, ctx.state_model, ctx.relocatable, f);
+    let is_exported = f.is_pub || f.name == "main" || f.export_name.is_some();
+    let is_addr_taken = ctx.fn_table_slot.contains_key(&ctx.fn_func_idx[&f.id]);
+    let locs = FnLocals::build(
+        program,
+        ctx.layout,
+        ctx.state_model,
+        ctx.relocatable,
+        is_exported || is_addr_taken,
+        f,
+    );
     let mut fb = FuncBuilder::new_with_simd(
         ctx.relocatable,
         ctx.layout.variant == Wasm32Variant::Simd128,
     );
 
-    // Prologue: spill escaped scalar params, slice params, and aggregate params into Uchiguri frame.
+    // Prologue: spill escaped scalar params, escaped slice params, and aggregate params into Uchiguri frame.
     let escaped = &ctx.layout.fn_escaped_locals[&f.id];
     for i in 0..f.param_count {
         let loc = &f.locals[i];
         let (p0, p1) = locs.param_locals[&loc.id];
         if let Some(len_l) = p1 {
-            // Slice param `(ptr, len)` -> store at slot + 0, slot + 4.
-            emit_slot_addr(ctx, &mut fb, f, &locs, loc.id);
-            fb.local_tee(locs.tmp0);
-            fb.local_get(p0);
-            fb.i32_store(0, 0);
-            fb.local_get(locs.tmp0);
-            fb.local_get(len_l);
-            fb.i32_store(0, 4);
+            if !locs.slice_slot_locals.contains_key(&loc.id) {
+                // Escaped/mutated slice param `(ptr, len)` -> store at slot + 0, slot + 4.
+                emit_slot_addr(ctx, &mut fb, f, &locs, loc.id);
+                fb.local_tee(locs.tmp0);
+                fb.local_get(p0);
+                fb.i32_store(0, 0);
+                fb.local_get(locs.tmp0);
+                fb.local_get(len_l);
+                fb.i32_store(0, 4);
+            }
         } else if escaped.contains(&loc.id) {
             let sz = type_size(program, &loc.ty);
             if is_scalar_i32_ty(program, &loc.ty) {

@@ -1362,3 +1362,105 @@ fn wasm_e2e_hash_map_and_set_byte_array_keys() {
     let mut vm = WasmVm::instantiate(&out.wasm_bytes).unwrap();
     assert_eq!(vm.call_export("run", &[]).unwrap(), Some(561));
 }
+
+#[test]
+fn wasm_e2e_issue964_val_ext_offset_folding_and_local_slice_params() {
+    let src = r#"
+        target dsp : wasm32 {}
+
+        struct Dev {
+            hdr: [u8; 52],
+            buf: [u8; 16],
+            words: [u16; 4],
+        }
+
+        static mut DEV_A: Dev;
+        static mut DEV_B: Dev;
+
+        #[inline(never)]
+        fn write_and_read_buf(d: &mut Dev, idx: u8, v: u8) -> u16 {
+            d.buf[idx] = v;
+            let b: u8 = d.buf[idx];
+            let w: u16 = d.words[idx & 3u8];
+            (b as u16) | w
+        }
+
+        #[inline(never)]
+        pub fn sum_slice(s: &[u8]) -> u32 {
+            let mut acc: u32 = 0u32;
+            let mut i: u16 = 0u16;
+            while i < s.len() {
+                acc = acc +% (s[i] as u32);
+                i = i +% 1u16;
+            }
+            acc
+        }
+
+        #[inline(never)]
+        fn signed_and_bitwise(x: i8, y: u8) -> i32 {
+            let nx: i8 = !x;
+            let ny: u8 = !y;
+            let sh: i8 = x >> 1i8;
+            let q: u8 = y / 3u8;
+            let r: u8 = y % 3u8;
+            (nx as i32) +% (ny as i32) +% (sh as i32) +% (q as i32) +% (r as i32)
+        }
+
+        pub fn run() -> u32 {
+            DEV_A.words[1] = 0x1200u16;
+            DEV_B.words[2] = 0x3400u16;
+            let r1: u16 = write_and_read_buf(&mut DEV_A, 1u8, 0x34u8); // 0x1234
+            let r2: u16 = write_and_read_buf(&mut DEV_B, 2u8, 0x56u8); // 0x3456
+            DEV_A.buf[0] = 10u8;
+            DEV_A.buf[2] = 20u8;
+            // DEV_A.buf has 10 + 0x34(52) + 20 = 82
+            let s1: u32 = sum_slice(&DEV_A.buf[..]);
+            // signed_and_bitwise(-6i8, 250u8):
+            //   !(-6i8) = 5, !250u8 = 5, (-6i8 >> 1) = -3, 250/3 = 83, 250%3 = 1 -> 91
+            let sb: i32 = signed_and_bitwise(-6i8, 250u8);
+            (r1 as u32) +% (r2 as u32) +% s1 +% (sb as u32)
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #964");
+    let out = compile_wasm(&prog, CompileOptions::release()).expect("wasm #964");
+    let wat = &out.wat_text;
+
+    // Item #1 & #3: `write_and_read_buf` folds offset 52 into `i32.store8`/`i32.load8_u`,
+    // folds offset 68 into `i32.load16_u`, and emits zero redundant `65535` masks after `i32.load16_u`.
+    let wr_wat = wat
+        .split("(func $write_and_read_buf")
+        .nth(1)
+        .expect("write_and_read_buf in wat")
+        .split("\n  (func ")
+        .next()
+        .unwrap();
+    assert!(
+        wr_wat.contains("i32.store8 offset=52") && !wr_wat.contains("i32.const 52"),
+        "issue #964 #3: expected struct field offset 52 folded into memarg:\n{wr_wat}"
+    );
+    assert!(
+        wr_wat.contains("i32.load16_u offset=68") && !wr_wat.contains("i32.const 65535"),
+        "issue #964 #1/#3: expected offset=68 and zero redundant 65535 mask:\n{wr_wat}"
+    );
+
+    // Item #4: `sum_slice` keeps non-escaping `(ptr, len)` params in Wasm locals with zero linear-memory spills.
+    let ss_wat = wat
+        .split("(func $sum_slice")
+        .nth(1)
+        .expect("sum_slice in wat")
+        .split("\n  (func ")
+        .next()
+        .unwrap();
+    assert!(
+        !ss_wat.contains("i32.store"),
+        "issue #964 #4: non-escaping slice param must not spill (ptr, len) to linear memory:\n{ss_wat}"
+    );
+    assert!(
+        !ss_wat.contains("i32.const 255"),
+        "issue #964 #1: i32.load8_u in sum_slice must not emit redundant 255 mask:\n{ss_wat}"
+    );
+
+    let mut vm = WasmVm::instantiate(&out.wasm_bytes).unwrap();
+    let expected = (0x1234u32 + 0x3456u32 + 82u32 + 91u32) as i32;
+    assert_eq!(vm.call_export("run", &[]).unwrap(), Some(expected));
+}

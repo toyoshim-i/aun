@@ -10,7 +10,7 @@ mod inst;
 use self::func::compile_function;
 use crate::bindings::{emit_c_header, emit_dts, emit_rust_ffi};
 use crate::layout::{GlobalLoc, LayoutWasm, compute_layout, is_scalar_i32_ty, type_size};
-use crate::locals::FnLocals;
+use crate::locals::{AddrRoot, FnLocals};
 use crate::simd::emit_copy_bytes_locals;
 use crate::wasm_enc::{
     FuncBuilder, FuncType, LinkSym, ValType, WasmDataSeg, WasmDefFn, WasmImportFn, WasmModule,
@@ -315,15 +315,36 @@ fn emit_store_scalar(fb: &mut FuncBuilder, sz: u16, offset: u32) {
     }
 }
 
-pub(crate) fn emit_val_read(
+pub(crate) fn emit_addr_root(
+    ctx: &ModuleCtx<'_>,
+    fb: &mut FuncBuilder,
+    f: &IrFunction,
+    locs: &FnLocals,
+    root: AddrRoot,
+) {
+    match root {
+        AddrRoot::Val(v) => emit_val_read(ctx, fb, f, locs, v, 4, false),
+        AddrRoot::Ctx => fb.local_get(locs.ctx_local.expect("ctx local in Context mode")),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ValReadMode {
+    Unsigned,
+    Signed,
+    Trunc,
+}
+
+fn emit_val_read_mode(
     ctx: &ModuleCtx<'_>,
     fb: &mut FuncBuilder,
     f: &IrFunction,
     locs: &FnLocals,
     v: ValueId,
     sz: u16,
-    signed: bool,
+    mode: ValReadMode,
 ) {
+    let signed = matches!(mode, ValReadMode::Signed);
     if let Some(&(raw, _)) = locs.fn_consts.get(&v) {
         let imm = match (sz, signed) {
             (1, true) => (raw as i8) as i32,
@@ -339,16 +360,62 @@ pub(crate) fn emit_val_read(
         fb.i32_const(addr as i32);
         return;
     }
+    if locs.elided_addrs.contains(&v)
+        && let Some(&(root, off)) = locs.addr_offsets.get(&v)
+    {
+        emit_addr_root(ctx, fb, f, locs, root);
+        if off != 0 {
+            fb.i32_const(off as i32);
+            fb.i32_add();
+        }
+        return;
+    }
     if let Some(&l) = locs.val_local.get(&v) {
         fb.local_get(l);
-        if !(sz == 1 && !signed && locs.bool_vals.contains(&v)) {
-            emit_mask_extend(fb, sz, signed);
+        if !matches!(mode, ValReadMode::Trunc) {
+            let already_ok = locs
+                .val_ext
+                .get(&v)
+                .is_some_and(|e| e.satisfies(sz, signed));
+            if !already_ok {
+                emit_mask_extend(fb, sz, signed);
+            }
         }
     } else {
         let off = ctx.layout.val_offs[&(f.id, v)];
         ctx.emit_ram_addr(fb, locs.ctx_local, off);
         emit_load_scalar(fb, sz, signed, 0);
     }
+}
+
+pub(crate) fn emit_val_read(
+    ctx: &ModuleCtx<'_>,
+    fb: &mut FuncBuilder,
+    f: &IrFunction,
+    locs: &FnLocals,
+    v: ValueId,
+    sz: u16,
+    signed: bool,
+) {
+    let mode = if signed {
+        ValReadMode::Signed
+    } else {
+        ValReadMode::Unsigned
+    };
+    emit_val_read_mode(ctx, fb, f, locs, v, sz, mode);
+}
+
+/// Reads a scalar value when the consumer only observes the low `sz` bytes (e.g., `i32.store8`,
+/// `i32.store16`, wrapping `Add`/`Sub`/`Mul`, or shift counts masked by Wasm / `& 7`).
+pub(crate) fn emit_val_read_trunc(
+    ctx: &ModuleCtx<'_>,
+    fb: &mut FuncBuilder,
+    f: &IrFunction,
+    locs: &FnLocals,
+    v: ValueId,
+    sz: u16,
+) {
+    emit_val_read_mode(ctx, fb, f, locs, v, sz, ValReadMode::Trunc);
 }
 
 fn emit_val_addr(

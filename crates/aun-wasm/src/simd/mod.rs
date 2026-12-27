@@ -765,6 +765,14 @@ fn emit_vec_addr(
         emit_scaled_idx(fb);
         return folded_off;
     }
+    if let Some(&(root, base_off)) = locs.addr_offsets.get(&base_val)
+        && let Some(folded_off) = base_off.checked_add(byte_off)
+    {
+        crate::codegen::emit_addr_root(ctx, fb, f, locs, root);
+        emit_scaled_idx(fb);
+        fb.i32_add();
+        return folded_off;
+    }
     emit_val_read(ctx, fb, f, locs, base_val, 4, false);
     emit_scaled_idx(fb);
     fb.i32_add();

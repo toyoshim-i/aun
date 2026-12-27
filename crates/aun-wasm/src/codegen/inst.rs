@@ -1,4 +1,24 @@
 use super::*;
+use aun_ir::codegen_util::ValExt;
+
+fn emit_slice_arg_pair(
+    ctx: &ModuleCtx<'_>,
+    fb: &mut FuncBuilder,
+    f: &IrFunction,
+    locs: &FnLocals,
+    arg: ValueId,
+) {
+    if let Some(&(p_l, len_l)) = locs.slice_val_locals.get(&arg) {
+        fb.local_get(p_l);
+        fb.local_get(len_l);
+    } else {
+        emit_val_addr(ctx, fb, f, locs, arg);
+        fb.local_tee(locs.tmp0);
+        fb.i32_load(0, 0);
+        fb.local_get(locs.tmp0);
+        fb.i32_load(0, 4);
+    }
+}
 
 pub(super) fn emit_inst(
     ctx: &ModuleCtx<'_>,
@@ -26,10 +46,20 @@ pub(super) fn emit_inst(
             emit_val_write(ctx, fb, f, locs, *dst, 1);
         }
         IrInst::LoadLocal { dst, slot, ty } => {
+            if locs.slice_val_locals.contains_key(dst) {
+                return Ok(());
+            }
             let sz = type_size(program, ty);
             if let Some(&sl) = locs.slot_local.get(slot) {
+                let signed = is_signed_ty(ty);
                 fb.local_get(sl);
-                emit_mask_extend(fb, sz, is_signed_ty(ty));
+                if !locs
+                    .slot_ext
+                    .get(slot)
+                    .is_some_and(|e| e.satisfies(sz, signed))
+                {
+                    emit_mask_extend(fb, sz, signed);
+                }
                 emit_val_write(ctx, fb, f, locs, *dst, sz);
             } else if is_scalar_i32_ty(program, ty) {
                 emit_slot_addr(ctx, fb, f, locs, *slot);
@@ -50,7 +80,7 @@ pub(super) fn emit_inst(
                 fb.local_set(sl);
             } else if is_scalar_i32_ty(program, ty) {
                 emit_slot_addr(ctx, fb, f, locs, *slot);
-                emit_val_read(ctx, fb, f, locs, *val, sz, false);
+                emit_val_read_trunc(ctx, fb, f, locs, *val, sz);
                 emit_store_scalar(fb, sz, 0);
             } else if sz > 0 {
                 emit_slot_addr(ctx, fb, f, locs, *slot);
@@ -61,11 +91,14 @@ pub(super) fn emit_inst(
             }
         }
         IrInst::AddrLocal { dst, slot } => {
+            if locs.const_addrs.contains_key(dst) || locs.elided_addrs.contains(dst) {
+                return Ok(());
+            }
             emit_slot_addr(ctx, fb, f, locs, *slot);
             emit_val_write(ctx, fb, f, locs, *dst, 4);
         }
         IrInst::AddrGlobal { dst, global } => {
-            if locs.const_addrs.contains_key(dst) {
+            if locs.const_addrs.contains_key(dst) || locs.elided_addrs.contains(dst) {
                 return Ok(());
             }
             match ctx.layout.global_locs[&(*global as usize)] {
@@ -90,7 +123,7 @@ pub(super) fn emit_inst(
             base,
             byte_offset,
         } => {
-            if locs.const_addrs.contains_key(dst) {
+            if locs.const_addrs.contains_key(dst) || locs.elided_addrs.contains(dst) {
                 return Ok(());
             }
             emit_val_read(ctx, fb, f, locs, *base, 4, false);
@@ -107,8 +140,37 @@ pub(super) fn emit_inst(
             elem_size,
             ..
         } => {
-            emit_val_read(ctx, fb, f, locs, *base, 4, false);
             let idx_sz = val_size(ctx, f.id, *index);
+            if let Some(&stripped_root) = locs.stripped_index_addrs.get(dst) {
+                if let Some(root) = stripped_root {
+                    emit_addr_root(ctx, fb, f, locs, root);
+                    emit_val_read(ctx, fb, f, locs, *index, idx_sz, false);
+                    if *elem_size > 1 {
+                        if elem_size.is_power_of_two() {
+                            fb.i32_const(elem_size.trailing_zeros() as i32);
+                            fb.i32_shl();
+                        } else {
+                            fb.i32_const(*elem_size as i32);
+                            fb.i32_mul();
+                        }
+                    }
+                    fb.i32_add();
+                } else {
+                    emit_val_read(ctx, fb, f, locs, *index, idx_sz, false);
+                    if *elem_size > 1 {
+                        if elem_size.is_power_of_two() {
+                            fb.i32_const(elem_size.trailing_zeros() as i32);
+                            fb.i32_shl();
+                        } else {
+                            fb.i32_const(*elem_size as i32);
+                            fb.i32_mul();
+                        }
+                    }
+                }
+                emit_val_write(ctx, fb, f, locs, *dst, 4);
+                return Ok(());
+            }
+            emit_val_read(ctx, fb, f, locs, *base, 4, false);
             emit_val_read(ctx, fb, f, locs, *index, idx_sz, false);
             if *elem_size > 1 {
                 if elem_size.is_power_of_two() {
@@ -128,6 +190,9 @@ pub(super) fn emit_inst(
                 if let Some(&abs) = locs.const_addrs.get(addr) {
                     fb.i32_const(0);
                     emit_load_scalar(fb, sz, is_signed_ty(ty), abs);
+                } else if let Some(&(root, off)) = locs.addr_offsets.get(addr) {
+                    emit_addr_root(ctx, fb, f, locs, root);
+                    emit_load_scalar(fb, sz, is_signed_ty(ty), off);
                 } else {
                     emit_val_read(ctx, fb, f, locs, *addr, 4, false);
                     emit_load_scalar(fb, sz, is_signed_ty(ty), 0);
@@ -146,11 +211,15 @@ pub(super) fn emit_inst(
             if is_scalar_i32_ty(program, ty) {
                 if let Some(&abs) = locs.const_addrs.get(addr) {
                     fb.i32_const(0);
-                    emit_val_read(ctx, fb, f, locs, *val, sz, false);
+                    emit_val_read_trunc(ctx, fb, f, locs, *val, sz);
                     emit_store_scalar(fb, sz, abs);
+                } else if let Some(&(root, off)) = locs.addr_offsets.get(addr) {
+                    emit_addr_root(ctx, fb, f, locs, root);
+                    emit_val_read_trunc(ctx, fb, f, locs, *val, sz);
+                    emit_store_scalar(fb, sz, off);
                 } else {
                     emit_val_read(ctx, fb, f, locs, *addr, 4, false);
-                    emit_val_read(ctx, fb, f, locs, *val, sz, false);
+                    emit_val_read_trunc(ctx, fb, f, locs, *val, sz);
                     emit_store_scalar(fb, sz, 0);
                 }
             } else if sz > 0 {
@@ -205,13 +274,27 @@ pub(super) fn emit_inst(
             fb.end();
         }
         IrInst::SlicePtr { dst, slice, .. } => {
-            emit_val_addr(ctx, fb, f, locs, *slice);
-            fb.i32_load(0, 0);
+            if locs.elided_slice_extracts.contains(dst) {
+                return Ok(());
+            }
+            if let Some(&(p_l, _)) = locs.slice_val_locals.get(slice) {
+                fb.local_get(p_l);
+            } else {
+                emit_val_addr(ctx, fb, f, locs, *slice);
+                fb.i32_load(0, 0);
+            }
             emit_val_write(ctx, fb, f, locs, *dst, 4);
         }
         IrInst::SliceLen { dst, slice, .. } => {
-            emit_val_addr(ctx, fb, f, locs, *slice);
-            fb.i32_load(0, 4);
+            if locs.elided_slice_extracts.contains(dst) {
+                return Ok(());
+            }
+            if let Some(&(_, len_l)) = locs.slice_val_locals.get(slice) {
+                fb.local_get(len_l);
+            } else {
+                emit_val_addr(ctx, fb, f, locs, *slice);
+                fb.i32_load(0, 4);
+            }
             emit_val_write(ctx, fb, f, locs, *dst, 4);
         }
         IrInst::FixedInt {
@@ -231,7 +314,6 @@ pub(super) fn emit_inst(
                     fb.i32_shr_u();
                 }
             }
-            emit_mask_extend(fb, sz, signed);
             emit_val_write(ctx, fb, f, locs, *dst, sz);
         }
         IrInst::Cast {
@@ -242,12 +324,14 @@ pub(super) fn emit_inst(
         } => {
             let fsz = type_size(program, from_ty);
             let tsz = type_size(program, to_ty);
-            emit_val_read(ctx, fb, f, locs, *val, fsz, is_signed_ty(from_ty));
+            let fsgn = is_signed_ty(from_ty);
+            let tsgn = is_signed_ty(to_ty);
+            emit_val_read(ctx, fb, f, locs, *val, fsz, fsgn);
             if matches!(to_ty, IrType::Bool) {
                 fb.i32_const(0);
                 fb.i32_ne();
-            } else {
-                emit_mask_extend(fb, tsz, is_signed_ty(to_ty));
+            } else if !ValExt::from_load(fsz, fsgn).satisfies(tsz, tsgn) {
+                emit_mask_extend(fb, tsz, tsgn);
             }
             emit_val_write(ctx, fb, f, locs, *dst, tsz);
         }
@@ -290,7 +374,7 @@ pub(super) fn emit_inst(
             match op {
                 IrUnOp::Neg => {
                     fb.i32_const(0);
-                    emit_val_read(ctx, fb, f, locs, *val, sz, signed);
+                    emit_val_read_trunc(ctx, fb, f, locs, *val, sz);
                     fb.i32_sub();
                     emit_mask_extend(fb, sz, signed);
                 }
@@ -298,11 +382,18 @@ pub(super) fn emit_inst(
                     if matches!(ty, IrType::Bool) {
                         emit_val_read(ctx, fb, f, locs, *val, 1, false);
                         fb.i32_eqz();
+                    } else if !signed && sz == 1 {
+                        emit_val_read(ctx, fb, f, locs, *val, 1, false);
+                        fb.i32_const(0xFF);
+                        fb.i32_xor();
+                    } else if !signed && sz == 2 {
+                        emit_val_read(ctx, fb, f, locs, *val, 2, false);
+                        fb.i32_const(0xFFFF);
+                        fb.i32_xor();
                     } else {
-                        emit_val_read(ctx, fb, f, locs, *val, sz, false);
+                        emit_val_read(ctx, fb, f, locs, *val, sz, signed);
                         fb.i32_const(-1);
                         fb.i32_xor();
-                        emit_mask_extend(fb, sz, signed);
                     }
                 }
             }
@@ -338,11 +429,7 @@ pub(super) fn emit_inst(
                 let pty = &callee.locals[i].ty;
                 let psz = type_size(program, pty);
                 if matches!(pty, IrType::Slice { .. }) {
-                    emit_val_addr(ctx, fb, f, locs, arg);
-                    fb.local_tee(locs.tmp0);
-                    fb.i32_load(0, 0);
-                    fb.local_get(locs.tmp0);
-                    fb.i32_load(0, 4);
+                    emit_slice_arg_pair(ctx, fb, f, locs, arg);
                 } else if is_scalar_i32_ty(program, pty) {
                     emit_val_read(ctx, fb, f, locs, arg, psz, is_signed_ty(pty));
                 } else {
@@ -375,11 +462,7 @@ pub(super) fn emit_inst(
                 let pty = &ef.params[i].1;
                 let psz = type_size(program, pty);
                 if matches!(pty, IrType::Slice { .. }) {
-                    emit_val_addr(ctx, fb, f, locs, arg);
-                    fb.local_tee(locs.tmp0);
-                    fb.i32_load(0, 0);
-                    fb.local_get(locs.tmp0);
-                    fb.i32_load(0, 4);
+                    emit_slice_arg_pair(ctx, fb, f, locs, arg);
                 } else if is_scalar_i32_ty(program, pty) {
                     emit_val_read(ctx, fb, f, locs, arg, psz, is_signed_ty(pty));
                 } else {
@@ -422,11 +505,7 @@ pub(super) fn emit_inst(
             for &(arg, ref pty) in args {
                 let psz = type_size(program, pty);
                 if matches!(pty, IrType::Slice { .. }) {
-                    emit_val_addr(ctx, fb, f, locs, arg);
-                    fb.local_tee(locs.tmp0);
-                    fb.i32_load(0, 0);
-                    fb.local_get(locs.tmp0);
-                    fb.i32_load(0, 4);
+                    emit_slice_arg_pair(ctx, fb, f, locs, arg);
                 } else if is_scalar_i32_ty(program, pty) {
                     emit_val_read(ctx, fb, f, locs, arg, psz, is_signed_ty(pty));
                 } else {
@@ -687,13 +766,20 @@ pub(super) fn emit_inst(
             emit_val_write(ctx, fb, f, locs, *dst, sz);
         }
         IrInst::MakeSlice { dst, ptr, len, .. } => {
-            emit_val_addr(ctx, fb, f, locs, *dst);
-            fb.local_tee(locs.tmp0);
-            emit_val_read(ctx, fb, f, locs, *ptr, 4, false);
-            fb.i32_store(0, 0);
-            fb.local_get(locs.tmp0);
-            emit_val_read(ctx, fb, f, locs, *len, 4, false);
-            fb.i32_store(0, 4);
+            if let Some(&(p_l, len_l)) = locs.slice_val_locals.get(dst) {
+                emit_val_read(ctx, fb, f, locs, *ptr, 4, false);
+                fb.local_set(p_l);
+                emit_val_read(ctx, fb, f, locs, *len, 4, false);
+                fb.local_set(len_l);
+            } else {
+                emit_val_addr(ctx, fb, f, locs, *dst);
+                fb.local_tee(locs.tmp0);
+                emit_val_read(ctx, fb, f, locs, *ptr, 4, false);
+                fb.i32_store(0, 0);
+                fb.local_get(locs.tmp0);
+                emit_val_read(ctx, fb, f, locs, *len, 4, false);
+                fb.i32_store(0, 4);
+            }
         }
         IrInst::PoolAlloc {
             dst,
@@ -1011,17 +1097,25 @@ fn emit_binop(
     };
 
     match op {
-        IrBinOp::Add | IrBinOp::Sub | IrBinOp::BitAnd | IrBinOp::BitOr | IrBinOp::BitXor => {
+        IrBinOp::Add | IrBinOp::Sub => {
+            emit_val_read_trunc(ctx, fb, f, locs, lhs, sz);
+            emit_val_read_trunc(ctx, fb, f, locs, rhs, sz);
+            if op == IrBinOp::Add {
+                fb.i32_add();
+            } else {
+                fb.i32_sub();
+            }
+            emit_mask_extend(fb, sz, signed);
+            emit_val_write(ctx, fb, f, locs, dst, sz);
+        }
+        IrBinOp::BitAnd | IrBinOp::BitOr | IrBinOp::BitXor => {
             emit_val_read(ctx, fb, f, locs, lhs, sz, signed);
             emit_val_read(ctx, fb, f, locs, rhs, sz, signed);
             match op {
-                IrBinOp::Add => fb.i32_add(),
-                IrBinOp::Sub => fb.i32_sub(),
                 IrBinOp::BitAnd => fb.i32_and(),
                 IrBinOp::BitOr => fb.i32_or(),
                 _ => fb.i32_xor(),
             }
-            emit_mask_extend(fb, sz, signed);
             emit_val_write(ctx, fb, f, locs, dst, sz);
         }
         IrBinOp::Shl | IrBinOp::Shr => {
@@ -1031,8 +1125,12 @@ fn emit_binop(
                 2 => 15,
                 _ => 31,
             };
-            emit_val_read(ctx, fb, f, locs, lhs, sz, signed);
-            emit_val_read(ctx, fb, f, locs, rhs, r_sz, false);
+            if op == IrBinOp::Shl {
+                emit_val_read_trunc(ctx, fb, f, locs, lhs, sz);
+            } else {
+                emit_val_read(ctx, fb, f, locs, lhs, sz, signed);
+            }
+            emit_val_read_trunc(ctx, fb, f, locs, rhs, r_sz);
             // Wasm `i32.shl`/`shr_s`/`shr_u` already mask the shift amount modulo 32 (#383).
             let need_mask = mask != 31
                 && !locs
@@ -1045,18 +1143,18 @@ fn emit_binop(
             }
             if op == IrBinOp::Shl {
                 fb.i32_shl();
+                emit_mask_extend(fb, sz, signed);
             } else if signed {
                 fb.i32_shr_s();
             } else {
                 fb.i32_shr_u();
             }
-            emit_mask_extend(fb, sz, signed);
             emit_val_write(ctx, fb, f, locs, dst, sz);
         }
         IrBinOp::Mul | IrBinOp::MulFixedTrunc => {
             if frac_bits == 0 {
-                emit_val_read(ctx, fb, f, locs, lhs, sz, signed);
-                emit_val_read(ctx, fb, f, locs, rhs, sz, signed);
+                emit_val_read_trunc(ctx, fb, f, locs, lhs, sz);
+                emit_val_read_trunc(ctx, fb, f, locs, rhs, sz);
                 fb.i32_mul();
                 emit_mask_extend(fb, sz, signed);
             } else {
@@ -1147,7 +1245,9 @@ fn emit_binop(
                 }
             }
             fb.end();
-            emit_mask_extend(fb, sz, signed);
+            if signed || frac_bits > 0 {
+                emit_mask_extend(fb, sz, signed);
+            }
             emit_val_write(ctx, fb, f, locs, dst, sz);
         }
         IrBinOp::Eq | IrBinOp::Ne | IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge => {
