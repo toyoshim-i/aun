@@ -23,12 +23,7 @@ fn fn_label(program: &IrProgram, fid: u32) -> String {
     }
 }
 
-fn is_signed_ty(ty: &IrType) -> bool {
-    matches!(
-        ty,
-        IrType::Int(i) | IrType::Fixed { base: i, .. } if i.is_signed()
-    )
-}
+use aun_ir::codegen_util::is_signed_ty;
 
 type PhiCopyMap = HashMap<(BlockId, BlockId), Vec<(u16, u16, u16)>>;
 
@@ -324,22 +319,10 @@ impl<'a> Codegen<'a> {
         }
 
         // Precompute phi edge copies: (pred_block, succ_block) -> Vec<(dst_addr, src_addr, size)>.
-        let mut phi_copies: PhiCopyMap = HashMap::new();
-        for blk in &func.blocks {
-            for inst in &blk.insts {
-                if let IrInst::Phi { dst, ty, incoming } = inst {
-                    let d_addr = self.val_addr(fid, *dst);
-                    let sz = type_size(self.program, ty);
-                    for &(pred, val) in incoming {
-                        let s_addr = self.val_addr(fid, val);
-                        phi_copies
-                            .entry((pred, blk.id))
-                            .or_default()
-                            .push((d_addr, s_addr, sz));
-                    }
-                }
-            }
-        }
+        let phi_copies: PhiCopyMap =
+            aun_ir::codegen_util::collect_phi_copies_mapped(self.program, func, |v| {
+                self.val_addr(fid, v)
+            });
 
         self.fn_consts = aun_ir::regalloc::collect_fn_consts(
             self.program,

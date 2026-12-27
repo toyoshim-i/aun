@@ -22,12 +22,7 @@ fn fn_label(program: &IrProgram, fid: u32) -> String {
     }
 }
 
-fn is_signed_ty(ty: &IrType) -> bool {
-    matches!(
-        ty,
-        IrType::Int(i) | IrType::Fixed { base: i, .. } if i.is_signed()
-    )
-}
+use aun_ir::codegen_util::is_signed_ty;
 
 fn sz_suf(sz: u16) -> &'static str {
     match sz {
@@ -352,22 +347,10 @@ impl<'a> Codegen<'a> {
             }
         }
 
-        let mut phi_copies: PhiCopyMap = std::collections::HashMap::new();
-        for bb in &f.blocks {
-            for inst in &bb.insts {
-                if let IrInst::Phi { dst, ty, incoming } = inst {
-                    let d_addr = self.val_addr(fid, *dst);
-                    let sz = type_size(self.program, ty);
-                    for &(pred, val) in incoming {
-                        let s_addr = self.val_addr(fid, val);
-                        phi_copies
-                            .entry((pred, bb.id))
-                            .or_default()
-                            .push((d_addr, s_addr, sz));
-                    }
-                }
-            }
-        }
+        let phi_copies: PhiCopyMap =
+            aun_ir::codegen_util::collect_phi_copies_mapped(self.program, f, |v| {
+                self.val_addr(fid, v)
+            });
 
         self.fn_consts = aun_ir::regalloc::collect_fn_consts(
             self.program,

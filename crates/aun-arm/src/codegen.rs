@@ -31,16 +31,7 @@ fn fn_label(program: &IrProgram, fid: u32) -> String {
     format!("__{clean}_{fid}")
 }
 
-fn is_signed_ty(ty: &IrType) -> bool {
-    match ty {
-        IrType::Int(i) | IrType::Enum { repr: i, .. } | IrType::Fixed { base: i, .. } => {
-            i.is_signed()
-        }
-        _ => false,
-    }
-}
-
-type PhiCopyMap = HashMap<(BlockId, BlockId), Vec<(ValueId, ValueId, u16)>>;
+use aun_ir::codegen_util::{PhiCopyMap, is_signed_ty};
 
 struct Codegen<'a> {
     program: &'a IrProgram,

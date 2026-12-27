@@ -74,34 +74,11 @@ fn sat_val_ext_for_target(mn: &str, width: u32, to_it: IntType) -> Option<ValExt
     }
 }
 
+use aun_ir::codegen_util::{BoundDir, const_matches_int_bound, parse_int_cmp_bound};
+
 /// Checks if constant value `raw` (of type `to_it`) represents the exact integer `bound`.
 fn const_matches_bound(raw: i64, bound: i32, to_it: IntType) -> bool {
-    let b = i64::from(bound);
-    match to_it {
-        IntType::I8 => (raw as i8 as i64) == b,
-        IntType::U8 => (raw as u8 as i64) == b,
-        IntType::I16 => (raw as i16 as i64) == b,
-        IntType::U16 => (raw as u16 as i64) == b,
-        IntType::I32 => (raw as i32 as i64) == b,
-        IntType::U32 => (raw as u32 as i64) == b,
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BoundDir {
-    /// Branch taken when `x < bound`.
-    Lt(i32),
-    /// Branch taken when `x > bound`.
-    Gt(i32),
-}
-
-impl BoundDir {
-    fn invert(self) -> Option<Self> {
-        match self {
-            Self::Lt(b) => b.checked_sub(1).map(Self::Gt),
-            Self::Gt(b) => b.checked_add(1).map(Self::Lt),
-        }
-    }
+    const_matches_int_bound(raw, bound, to_it)
 }
 
 /// Extracts `(x, BoundDir)` from a signed 32-bit comparison `BinOp` defining `cond`.
@@ -110,42 +87,12 @@ fn parse_i32_cmp(
     cond: ValueId,
     consts: &HashMap<ValueId, (i64, IntType)>,
 ) -> Option<(ValueId, BoundDir, usize)> {
-    let (idx, inst) = insts
-        .iter()
-        .enumerate()
-        .find(|(_, i)| i.dst() == Some(cond))?;
-    let IrInst::BinOp {
-        op,
-        ty: IrType::Int(IntType::I32),
-        lhs,
-        rhs,
-        ..
-    } = inst
-    else {
-        return None;
-    };
-    let (x, eff_op, k) = if let Some(&(c, IntType::I32)) = consts.get(rhs) {
-        (*lhs, *op, c as i32)
-    } else if let Some(&(c, IntType::I32)) = consts.get(lhs) {
-        let swapped = match *op {
-            IrBinOp::Lt => IrBinOp::Gt,
-            IrBinOp::Le => IrBinOp::Ge,
-            IrBinOp::Gt => IrBinOp::Lt,
-            IrBinOp::Ge => IrBinOp::Le,
-            _ => return None,
-        };
-        (*rhs, swapped, c as i32)
+    let (x, it, dir, idx) = parse_int_cmp_bound(insts, cond, consts, false)?;
+    if it == IntType::I32 {
+        Some((x, dir, idx))
     } else {
-        return None;
-    };
-    let dir = match eff_op {
-        IrBinOp::Lt => BoundDir::Lt(k),
-        IrBinOp::Le => BoundDir::Lt(k.checked_add(1)?),
-        IrBinOp::Gt => BoundDir::Gt(k),
-        IrBinOp::Ge => BoundDir::Gt(k.checked_sub(1)?),
-        _ => return None,
-    };
-    Some((x, dir, idx))
+        None
+    }
 }
 
 /// Extracts `(x, cmp_int_ty, BoundDir, cmp_idx)` from a signed (`i8`/`i16`/`i32`) or
@@ -157,65 +104,7 @@ fn parse_int_cmp(
     consts: &HashMap<ValueId, (i64, IntType)>,
     allow_u32_pos: bool,
 ) -> Option<(ValueId, IntType, BoundDir, usize)> {
-    let (idx, inst) = insts
-        .iter()
-        .enumerate()
-        .find(|(_, i)| i.dst() == Some(cond))?;
-    let IrInst::BinOp {
-        op,
-        ty: IrType::Int(it),
-        lhs,
-        rhs,
-        ..
-    } = *inst
-    else {
-        return None;
-    };
-    if matches!(it, IntType::U32) && !allow_u32_pos {
-        return None;
-    }
-    let to_i32 = |c: i64| -> Option<i32> {
-        match it {
-            IntType::I8 => Some(i32::from(c as i8)),
-            IntType::I16 => Some(i32::from(c as i16)),
-            IntType::I32 => Some(c as i32),
-            IntType::U8 => Some(i32::from(c as u8)),
-            IntType::U16 => Some(i32::from(c as u16)),
-            IntType::U32 => {
-                if (0..=i64::from(i32::MAX)).contains(&c) {
-                    Some(c as i32)
-                } else {
-                    None
-                }
-            }
-        }
-    };
-    let (x, eff_op, k) = if let Some(&(c, ct)) = consts.get(&rhs)
-        && (ct == it || (it == IntType::U32 && ct == IntType::I32))
-    {
-        (lhs, op, to_i32(c)?)
-    } else if let Some(&(c, ct)) = consts.get(&lhs)
-        && (ct == it || (it == IntType::U32 && ct == IntType::I32))
-    {
-        let swapped = match op {
-            IrBinOp::Lt => IrBinOp::Gt,
-            IrBinOp::Le => IrBinOp::Ge,
-            IrBinOp::Gt => IrBinOp::Lt,
-            IrBinOp::Ge => IrBinOp::Le,
-            _ => return None,
-        };
-        (rhs, swapped, to_i32(c)?)
-    } else {
-        return None;
-    };
-    let dir = match eff_op {
-        IrBinOp::Lt => BoundDir::Lt(k),
-        IrBinOp::Le => BoundDir::Lt(k.checked_add(1)?),
-        IrBinOp::Gt => BoundDir::Gt(k),
-        IrBinOp::Ge => BoundDir::Gt(k.checked_sub(1)?),
-        _ => return None,
-    };
-    Some((x, it, dir, idx))
+    parse_int_cmp_bound(insts, cond, consts, allow_u32_pos)
 }
 
 #[derive(Clone, Copy)]

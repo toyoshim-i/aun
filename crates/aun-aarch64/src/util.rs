@@ -1,20 +1,11 @@
 //! Shared codegen helper routines for the AArch64 backend.
 
-use crate::layout::{LayoutAarch64, type_size};
+use crate::layout::LayoutAarch64;
+pub(crate) use aun_ir::codegen_util::{PhiCopyMap, is_signed_ty};
 use aun_ir::le16::CoalescedLe16;
-use aun_ir::{BlockId, IrInst, IrProgram, IrType, ValueId};
+use aun_ir::{IrInst, IrProgram, ValueId};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-
-pub(crate) type PhiCopyMap = HashMap<(BlockId, BlockId), Vec<(ValueId, ValueId, u16)>>;
-
-pub(crate) fn is_signed_ty(ty: &IrType) -> bool {
-    match ty {
-        IrType::Int(it) => it.is_signed(),
-        IrType::Fixed { base, .. } => base.is_signed(),
-        _ => false,
-    }
-}
 
 pub(crate) fn emit_byte_directives(asm: &mut String, bytes: &[u8]) {
     for chunk in bytes.chunks(16) {
@@ -30,19 +21,7 @@ pub(crate) fn emit_byte_directives(asm: &mut String, bytes: &[u8]) {
 }
 
 pub(crate) fn collect_phi_copies(program: &IrProgram, fid: u32) -> PhiCopyMap {
-    let mut map: PhiCopyMap = HashMap::new();
-    let f = &program.functions[fid as usize];
-    for bb in &f.blocks {
-        for inst in &bb.insts {
-            if let IrInst::Phi { dst, ty, incoming } = inst {
-                let sz = type_size(program, ty);
-                for &(pred, val) in incoming {
-                    map.entry((pred, bb.id)).or_default().push((*dst, val, sz));
-                }
-            }
-        }
-    }
-    map
+    aun_ir::codegen_util::collect_phi_copies(program, &program.functions[fid as usize])
 }
 
 pub(crate) fn detect_aarch64_le16(

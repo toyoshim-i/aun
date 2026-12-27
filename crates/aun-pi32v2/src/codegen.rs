@@ -91,15 +91,7 @@ fn internal_fn_label(program: &IrProgram, fid: u32) -> String {
     )
 }
 
-pub(crate) fn is_signed_ty(ty: &IrType) -> bool {
-    match ty {
-        IrType::Int(it) => it.is_signed(),
-        IrType::Fixed { base, .. } => base.is_signed(),
-        _ => false,
-    }
-}
-
-pub(crate) type PhiCopyMap = HashMap<(BlockId, BlockId), Vec<(ValueId, ValueId, u16)>>;
+pub(crate) use aun_ir::codegen_util::{PhiCopyMap, is_signed_ty};
 
 /// Callee-saved `pi32v2` register pool (`r4..r13`) used by `aun_ir::regalloc` for
 /// function-wide cross-block locals and SSA values.

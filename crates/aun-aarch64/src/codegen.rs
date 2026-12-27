@@ -113,53 +113,7 @@ const AARCH64_REG_POOL: [u8; 8] = [8, 9, 10, 11, 12, 13, 14, 15];
 /// loop-carried SSA values (#270). Preserved across calls via prologue/epilogue `stp`/`ldp`.
 const AARCH64_CALLEE_POOL: [u8; 9] = [20, 21, 22, 23, 24, 25, 26, 27, 28];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ValExt {
-    Unknown,
-    ZeroExt8,
-    SignExt8,
-    ZeroExt16,
-    SignExt16,
-    Full,
-}
-
-impl ValExt {
-    fn from_load(sz: u16, signed: bool) -> Self {
-        match (sz, signed) {
-            (1, false) => Self::ZeroExt8,
-            (1, true) => Self::SignExt8,
-            (2, false) => Self::ZeroExt16,
-            (2, true) => Self::SignExt16,
-            _ => Self::Full,
-        }
-    }
-
-    fn from_const_u32(v: u32, sz: u16) -> Self {
-        match sz {
-            1 => Self::ZeroExt8,
-            2 => Self::ZeroExt16,
-            _ => {
-                if v <= 0xFF {
-                    Self::ZeroExt8
-                } else if v <= 0xFFFF {
-                    Self::ZeroExt16
-                } else {
-                    Self::Full
-                }
-            }
-        }
-    }
-
-    fn satisfies(self, sz: u16, signed: bool) -> bool {
-        match (sz, signed) {
-            (1, false) => self == Self::ZeroExt8,
-            (1, true) => self == Self::SignExt8,
-            (2, false) => matches!(self, Self::ZeroExt16 | Self::ZeroExt8),
-            (2, true) => matches!(self, Self::SignExt16 | Self::SignExt8 | Self::ZeroExt8),
-            _ => true,
-        }
-    }
-}
+use aun_ir::codegen_util::ValExt;
 
 #[derive(Clone, Copy)]
 struct CachedVal {

@@ -9,6 +9,8 @@ pub mod cfg;
 pub mod checks;
 pub mod cluster;
 pub mod cluster_osr;
+pub mod codegen_util;
+pub mod const_div;
 pub mod cost_model;
 mod cubic;
 pub mod disk_cache;

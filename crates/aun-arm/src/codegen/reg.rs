@@ -18,53 +18,7 @@ pub(super) const ARM_REG_POOL: [&str; 12] = [
     "r4", "r5", "r6", "r7", "r8", "r10", "r11", "r3", "r2", "r12", "r1", "r0",
 ];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum ValExt {
-    Unknown,
-    ZeroExt8,
-    SignExt8,
-    ZeroExt16,
-    SignExt16,
-    Full,
-}
-
-impl ValExt {
-    pub(super) fn from_load(sz: u16, signed: bool) -> Self {
-        match (sz, signed) {
-            (1, false) => Self::ZeroExt8,
-            (1, true) => Self::SignExt8,
-            (2, false) => Self::ZeroExt16,
-            (2, true) => Self::SignExt16,
-            _ => Self::Full,
-        }
-    }
-
-    pub(super) fn from_const_u32(v: u32, sz: u16) -> Self {
-        match sz {
-            1 => Self::ZeroExt8,
-            2 => Self::ZeroExt16,
-            _ => {
-                if v <= 0xFF {
-                    Self::ZeroExt8
-                } else if v <= 0xFFFF {
-                    Self::ZeroExt16
-                } else {
-                    Self::Full
-                }
-            }
-        }
-    }
-
-    pub(super) fn satisfies(self, sz: u16, signed: bool) -> bool {
-        match (sz, signed) {
-            (1, false) => self == Self::ZeroExt8,
-            (1, true) => self == Self::SignExt8,
-            (2, false) => matches!(self, Self::ZeroExt16 | Self::ZeroExt8),
-            (2, true) => matches!(self, Self::SignExt16 | Self::SignExt8 | Self::ZeroExt8),
-            _ => true,
-        }
-    }
-}
+pub(super) use aun_ir::codegen_util::ValExt;
 
 pub(super) fn is_low_arm_reg(r: &str) -> bool {
     matches!(r, "r0" | "r1" | "r2" | "r3" | "r4" | "r5" | "r6" | "r7")

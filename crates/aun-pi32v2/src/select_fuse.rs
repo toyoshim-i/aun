@@ -401,10 +401,10 @@ impl SelectFusionPlan {
                     || (cg.vals_match_s32(*true_val, rhs, None)
                         && cg.vals_match_s32(*false_val, lhs, None)))
             {
-                let is_min = matches!(
-                    (cmp_op, cg.vals_match_s32(*true_val, lhs, None)),
-                    (IrBinOp::Lt | IrBinOp::Le, true) | (IrBinOp::Gt | IrBinOp::Ge, false)
-                );
+                let is_min = aun_ir::codegen_util::classify_select_min_max(
+                    cmp_op,
+                    cg.vals_match_s32(*true_val, lhs, None),
+                ) == Some(aun_ir::codegen_util::MinMaxKind::Min);
                 if let Some(&(c, _)) = cg.cur_consts.get(&rhs) {
                     smin_smax_defs.insert(*dst, (is_min, lhs, c as i32));
                 } else if let Some(&(c, _)) = cg.cur_consts.get(&lhs) {
@@ -1974,20 +1974,7 @@ pub(crate) fn collect_phi_copies(
     program: &aun_ir::IrProgram,
     func: &aun_ir::IrFunction,
 ) -> crate::codegen::PhiCopyMap {
-    let mut map = crate::codegen::PhiCopyMap::new();
-    for bb in &func.blocks {
-        for inst in &bb.insts {
-            if let IrInst::Phi { dst, ty, incoming } = inst {
-                let sz = type_size(program, ty);
-                for &(pred_bb, val) in incoming {
-                    map.entry((pred_bb, bb.id))
-                        .or_default()
-                        .push((*dst, val, sz));
-                }
-            }
-        }
-    }
-    map
+    aun_ir::codegen_util::collect_phi_copies(program, func)
 }
 
 impl CodegenPi32v2<'_> {
