@@ -313,9 +313,13 @@ pub fn link_objects(objects: &[RelocObject], cfg: &LinkConfig) -> Result<LinkedI
                             ));
                         }
                         let val = (target & 0xFFFF) as u16;
-                        let le = val.to_le_bytes();
-                        data[off] = le[0];
-                        data[off + 1] = le[1];
+                        let bytes = if cfg.arch.is_big_endian() {
+                            val.to_be_bytes()
+                        } else {
+                            val.to_le_bytes()
+                        };
+                        data[off] = bytes[0];
+                        data[off + 1] = bytes[1];
                     }
                     RelocKind::Abs8 => {
                         if off + 1 > data.len() {

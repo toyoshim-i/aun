@@ -190,5 +190,96 @@ mod tests {
         let ihx = to_intel_hex(&linked);
         assert!(ihx.starts_with(":0501000021030080FE"));
         assert!(ihx.ends_with(":00000001FF\n"));
+        assert!(!ihx.contains(":02000004"));
+    }
+
+    #[test]
+    fn abs16_respects_big_endian_for_m68k_and_little_endian_for_z80() {
+        let make_obj = |arch: Arch| {
+            let mut obj = RelocObject::new("t.o", arch);
+            let mut sec = Section::progbits(".text", vec![0x00, 0x00]);
+            sec.fixed_addr = Some(0x0100);
+            sec.relocs.push(Reloc {
+                offset: 0,
+                symbol: "sym".into(),
+                addend: 0,
+                kind: RelocKind::Abs16,
+            });
+            obj.sections.push(sec);
+            obj.symbols.push(Symbol {
+                name: "sym".into(),
+                binding: SymbolBinding::Global,
+                location: SymbolLocation::Absolute(0x1234),
+                size: 2,
+            });
+            obj
+        };
+
+        let m68k_cfg = LinkConfig {
+            arch: Arch::M68k,
+            regions: vec![MemoryRegion::new("Rom", 0x0000, 0xFFFF)],
+            default_region: "Rom".into(),
+            entry_symbol: None,
+        };
+        let m68k_img = link_objects(&[make_obj(Arch::M68k)], &m68k_cfg).expect("m68k link");
+        assert_eq!(m68k_img.sections[0].data, vec![0x12, 0x34]);
+
+        let z80_cfg = LinkConfig {
+            arch: Arch::Z80,
+            regions: vec![MemoryRegion::new("Rom", 0x0000, 0xFFFF)],
+            default_region: "Rom".into(),
+            entry_symbol: None,
+        };
+        let z80_img = link_objects(&[make_obj(Arch::Z80)], &z80_cfg).expect("z80 link");
+        assert_eq!(z80_img.sections[0].data, vec![0x34, 0x12]);
+    }
+
+    #[test]
+    fn intel_hex_emits_extended_linear_address_records_above_64kib() {
+        // Section 1 crosses the 0x0000_FFFF -> 0x0001_0000 64 KiB boundary;
+        // Section 2 lives at 0x1000_0000 (e.g. ARM XIP Flash).
+        let img = LinkedImage {
+            arch: Arch::Arm,
+            entry: None,
+            sections: vec![
+                PlacedSection {
+                    name: ".cross".into(),
+                    kind: SectionKind::ProgBits,
+                    space: None,
+                    bank: None,
+                    overlay: None,
+                    vma: 0x0000_FFFE,
+                    lma: 0x0000_FFFE,
+                    align: 1,
+                    data: vec![0xAA, 0xBB, 0xCC, 0xDD],
+                    nobits_size: 0,
+                },
+                PlacedSection {
+                    name: ".flash".into(),
+                    kind: SectionKind::ProgBits,
+                    space: None,
+                    bank: None,
+                    overlay: None,
+                    vma: 0x1000_0000,
+                    lma: 0x1000_0000,
+                    align: 1,
+                    data: vec![0x01, 0x02],
+                    nobits_size: 0,
+                },
+            ],
+            symbols: std::collections::BTreeMap::new(),
+        };
+        let ihx = to_intel_hex(&img);
+        let lines: Vec<&str> = ihx.lines().collect();
+        // 0x0000_FFFE..0x0001_0000: 2 bytes at FFFE (no ELA needed yet)
+        assert_eq!(lines[0], ":02FFFE00AABB9C");
+        // Crossed into upper word 0x0001: ELA record 0x0001 (checksum: -(2+4+0+1) = 0xF9)
+        assert_eq!(lines[1], ":020000040001F9");
+        // Remaining 2 bytes at 0x0001_0000
+        assert_eq!(lines[2], ":02000000CCDD55");
+        // Jump to upper word 0x1000: ELA record 0x1000 (checksum: -(2+4+0x10+0) = 0xEA)
+        assert_eq!(lines[3], ":020000041000EA");
+        assert_eq!(lines[4], ":020000000102FB");
+        assert_eq!(lines[5], ":00000001FF");
     }
 }

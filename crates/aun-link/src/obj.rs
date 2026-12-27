@@ -43,6 +43,20 @@ impl Arch {
             _ => None,
         }
     }
+
+    /// Returns `true` for big-endian target architectures.
+    pub const fn is_big_endian(self) -> bool {
+        match self {
+            Self::M68k => true,
+            Self::Z80
+            | Self::Mcs51
+            | Self::Mos6502
+            | Self::Wdc65816
+            | Self::Spc700
+            | Self::I8086
+            | Self::Arm => false,
+        }
+    }
 }
 
 /// ELF-compatible section kind.
@@ -59,7 +73,7 @@ pub enum SectionKind {
 /// Relocation kinds shared across Aun's 8-bit backends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RelocKind {
-    /// 16-bit little-endian absolute address: `(S + A) & 0xFFFF`.
+    /// 16-bit target-endian absolute address: `(S + A) & 0xFFFF`.
     Abs16,
     /// 8-bit unsigned direct/zero-page address: `S + A` must fit in `0x00..=0xFF`.
     Abs8,

@@ -40,15 +40,30 @@ pub fn to_intel_hex(img: &LinkedImage) -> String {
         .collect();
     sections.sort_by_key(|s| s.lma);
 
+    let mut cur_hi: Option<u16> = None;
     for sec in sections {
         let mut off = 0usize;
         while off < sec.data.len() {
-            let chunk_len = (sec.data.len() - off).min(16);
-            let addr = (sec.lma as usize + off) as u16;
-            let hi = (addr >> 8) as u8;
-            let lo = (addr & 0xFF) as u8;
+            let abs = (sec.lma as u64) + (off as u64);
+            let hi16 = ((abs >> 16) & 0xFFFF) as u16;
+            let lo16 = (abs & 0xFFFF) as u16;
+            if (hi16 != 0 || cur_hi.is_some()) && cur_hi != Some(hi16) {
+                let h_hi = (hi16 >> 8) as u8;
+                let h_lo = (hi16 & 0xFF) as u8;
+                let sum = 0x02u8
+                    .wrapping_add(0x04)
+                    .wrapping_add(h_hi)
+                    .wrapping_add(h_lo);
+                let cksum = (!sum).wrapping_add(1);
+                let _ = writeln!(out, ":02000004{hi16:04X}{cksum:02X}");
+                cur_hi = Some(hi16);
+            }
+            let rem_in_seg = 0x10000usize - (lo16 as usize);
+            let chunk_len = (sec.data.len() - off).min(16).min(rem_in_seg);
+            let hi = (lo16 >> 8) as u8;
+            let lo = (lo16 & 0xFF) as u8;
             let mut sum: u8 = (chunk_len as u8).wrapping_add(hi).wrapping_add(lo);
-            let _ = write!(out, ":{chunk_len:02X}{addr:04X}00");
+            let _ = write!(out, ":{chunk_len:02X}{lo16:04X}00");
             for &b in &sec.data[off..off + chunk_len] {
                 sum = sum.wrapping_add(b);
                 let _ = write!(out, "{b:02X}");
