@@ -63,21 +63,7 @@ pub struct EnforcedRecursion {
     pub total_bytes: u16,
 }
 
-/// User-declared stack contracts (from `#[stack(N)]` on `extern "asm"` or
-/// `[stack.externs]` / `[stack.indirect]` in `aun.toml`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct StackContract {
-    /// Entries allowed to hand off to a fresh stack without returning.
-    pub noreturn_switches: std::collections::BTreeSet<String>,
-    /// Declared max stack bytes (excluding caller's 2-byte CALL return address)
-    /// for out-of-image symbols, normalized absolute addresses (e.g. `"0xC000"`),
-    /// or external startup modules (e.g. `"<startup:crt0.s>"` or `"crt0.s"`).
-    pub extern_bytes: std::collections::BTreeMap<String, u16>,
-    /// Declared max stack bytes for indirect dispatch inside a given function symbol.
-    pub indirect_max_bytes: std::collections::BTreeMap<String, u16>,
-    /// Declared complete target set for indirect dispatch inside a given function symbol.
-    pub indirect_targets: std::collections::BTreeMap<String, Vec<String>>,
-}
+pub use aun_ir::backend::StackContract;
 
 /// Normalizes a numeric Z80 target expression (`0xC000`, `$C000`, `0C000h`, `#0xC000`,
 /// or decimal) to canonical uppercase `"0xNNNN"` form; leaves symbolic names unchanged.
