@@ -87,16 +87,6 @@ fn parse_mov_rr(line: &str) -> Option<(&str, &str)> {
     (reg_bit(rd).is_some() && reg_bit(rs).is_some()).then_some((rd, rs))
 }
 
-fn parse_ret_live_mask(line: &str) -> u16 {
-    if line.contains("[ret: none]") {
-        0
-    } else if line.contains("[ret: r0]") {
-        0b0001
-    } else {
-        0b0011
-    }
-}
-
 fn parse_r9_vals_range(line: &str) -> Option<(u32, u32)> {
     let idx = line.find("[r9_vals: ")?;
     let rest = &line[idx + 10..];
@@ -255,158 +245,19 @@ pub(crate) fn insn_use_def(line: &str, in_it: bool) -> (u16, u16) {
     (all_mentioned_mask(ops), 0)
 }
 
-/// Computes `(live_before, live_after)` register bitmasks (`r0..r12`) for every line in
-/// `lines[fn_start..fn_end]` using exact CFG backward dataflow analysis.
+/// Computes `(live_before, live_after)` register bitmasks for every line in
+/// `lines[fn_start..fn_end]` using the shared typed [`crate::lir_cfg::ArmFnCfg`] dataflow analysis.
 pub(crate) fn compute_fn_liveness(
     lines: &[String],
     fn_start: usize,
     fn_end: usize,
 ) -> (Vec<u16>, Vec<u16>) {
-    let len = fn_end - fn_start;
-    if len == 0 {
-        return (Vec::new(), Vec::new());
-    }
-    // Identify basic block start offsets (relative to fn_start).
-    let mut is_bb_start = vec![false; len];
-    is_bb_start[0] = true;
-    let mut label_to_off: HashMap<&str, usize> = HashMap::new();
-    for off in 0..len {
-        let t = lines[fn_start + off].trim();
-        if let Some(lbl) = t.strip_suffix(':')
-            && !lbl.contains(' ')
-        {
-            is_bb_start[off] = true;
-            label_to_off.insert(lbl, off);
-        } else if let Some((mn, ops)) = split_insn(t)
-            && (mn == "b"
-                || is_cond_branch_mn(mn)
-                || (mn == "bx" && ops == "lr")
-                || (mn == "pop" && ops.contains("pc")))
-            && off + 1 < len
-        {
-            is_bb_start[off + 1] = true;
-        }
-    }
-
-    let mut bb_starts: Vec<usize> = (0..len).filter(|&o| is_bb_start[o]).collect();
-    bb_starts.push(len);
-    let n_bbs = bb_starts.len() - 1;
-    let mut off_to_bb = vec![0usize; len];
-    for bi in 0..n_bbs {
-        for slot in &mut off_to_bb[bb_starts[bi]..bb_starts[bi + 1]] {
-            *slot = bi;
-        }
-    }
-
-    let mut line_ud: Vec<(u16, u16)> = vec![(0, 0); len];
-    let mut bb_use = vec![0u16; n_bbs];
-    let mut bb_def = vec![0u16; n_bbs];
-    let mut bb_exit_live = vec![0u16; n_bbs];
-    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n_bbs];
-
-    let ret_live_mask = parse_ret_live_mask(&lines[fn_start]);
-    for bi in 0..n_bbs {
-        let s = bb_starts[bi];
-        let e = bb_starts[bi + 1];
-        let mut it_rem = 0usize;
-        let mut u_mask = 0u16;
-        let mut d_mask = 0u16;
-        let mut falls_through = true;
-        for off in s..e {
-            let t = lines[fn_start + off].trim();
-            if let Some((mn, ops)) = split_insn(t) {
-                if it_rem > 0 {
-                    it_rem -= 1;
-                    let (u, d) = insn_use_def(t, true);
-                    line_ud[off] = (u, d);
-                    u_mask |= u & !d_mask;
-                    continue;
-                }
-                if mn.starts_with("it")
-                    && mn.len() <= 5
-                    && mn[1..].bytes().all(|b| b == b't' || b == b'e')
-                {
-                    it_rem = mn.len() - 1;
-                    continue;
-                }
-                let (mut u, d) = insn_use_def(t, false);
-                if (mn == "bx" && ops == "lr") || (mn == "pop" && ops.contains("pc")) {
-                    u = ret_live_mask;
-                }
-                line_ud[off] = (u, d);
-                u_mask |= u & !d_mask;
-                d_mask |= d;
-                if mn == "b" {
-                    falls_through = false;
-                    if let Some(&to) = label_to_off.get(ops) {
-                        succs[bi].push(off_to_bb[to]);
-                    } else {
-                        // External / unresolved branch target: conservatively assume all regs live.
-                        bb_exit_live[bi] = 0x1FFF;
-                    }
-                } else if is_cond_branch_mn(mn) {
-                    let tgt = if matches!(mn, "cbz" | "cbnz") {
-                        ops.split_once(',').map_or("", |(_, t)| t.trim())
-                    } else {
-                        ops
-                    };
-                    if let Some(&to) = label_to_off.get(tgt) {
-                        succs[bi].push(off_to_bb[to]);
-                    } else {
-                        bb_exit_live[bi] = 0x1FFF;
-                    }
-                } else if (mn == "bx" && ops == "lr") || (mn == "pop" && ops.contains("pc")) {
-                    falls_through = false;
-                }
-            }
-        }
-        if falls_through {
-            if bi + 1 < n_bbs {
-                succs[bi].push(bi + 1);
-            } else {
-                // Falling off the end without return (synthetic fragment): assume all regs live.
-                bb_exit_live[bi] = 0x1FFF;
-            }
-        }
-        bb_use[bi] = u_mask;
-        bb_def[bi] = d_mask;
-    }
-
-    let mut live_in = vec![0u16; n_bbs];
-    let mut live_out = vec![0u16; n_bbs];
-    loop {
-        let mut changed = false;
-        for bi in (0..n_bbs).rev() {
-            let mut lo = bb_exit_live[bi];
-            for &si in &succs[bi] {
-                lo |= live_in[si];
-            }
-            let li = bb_use[bi] | (lo & !bb_def[bi]);
-            if lo != live_out[bi] || li != live_in[bi] {
-                live_out[bi] = lo;
-                live_in[bi] = li;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
-    let mut live_before = vec![0u16; len];
-    let mut live_after = vec![0u16; len];
-    for bi in 0..n_bbs {
-        let s = bb_starts[bi];
-        let e = bb_starts[bi + 1];
-        let mut cur = live_out[bi];
-        for off in (s..e).rev() {
-            live_after[off] = cur;
-            let (u, d) = line_ud[off];
-            cur = u | (cur & !d);
-            live_before[off] = cur;
-        }
-    }
-    (live_before, live_after)
+    let insts: Vec<crate::lir::ArmInst> = lines[fn_start..fn_end]
+        .iter()
+        .map(|l| crate::lir::ArmInst::parse_line(l))
+        .collect();
+    let cfg = crate::lir_cfg::ArmFnCfg::build(&insts);
+    (cfg.live_before, cfg.live_after)
 }
 
 /// Runs all CFG-liveness-backed post-DSP optimizations (#386, #387, #388, #389, #391, #392)
@@ -439,10 +290,12 @@ pub(crate) fn run_cfg_post_opts(asm: &str) -> String {
     let opt_chunks = aun_ir::parallel::par_map_into(chunks, |_, mut chunk| {
         let end = chunk.len();
         collapse_it_add_with_carry_cfg(&mut chunk, 0, end);
-        crate::peephole_loop::forward_entry_invariant_reg_frame_spills(&mut chunk, 0, end);
+        chunk = crate::peephole::loop_frame::forward_entry_invariant_reg_frame_spills_lines(chunk);
+        let end = chunk.len();
         retarget_clobbering_spill_def_cfg(&mut chunk, 0, end);
         demote_short_loop_cs_temps_cfg(&mut chunk, 0, end);
-        crate::peephole_loop::fold_in_place_sat_temp_cfg(&mut chunk, 0, end);
+        chunk = crate::peephole::loop_frame::fold_in_place_sat_temp_lines(chunk);
+        let end = chunk.len();
         hoist_loop_r9_loads_cfg(&mut chunk, 0, end, false);
 
         // Re-split in case loop hoisting prepended `ldr` lines before headers.
@@ -461,7 +314,8 @@ pub(crate) fn run_cfg_post_opts(asm: &str) -> String {
             demote_short_loop_cs_temps_cfg(&mut flat, 0, n);
         }
         if has_smlawb || flat.iter().any(|l| l.contains("[r9,")) {
-            crate::peephole_loop::fold_in_place_sat_temp_cfg(&mut flat, 0, n);
+            flat = crate::peephole::loop_frame::fold_in_place_sat_temp_lines(flat);
+            let n = flat.len();
             hoist_loop_r9_loads_cfg(&mut flat, 0, n, true);
         }
         flat = crate::peephole::cfg_cleanup::run_cfg_cleanup_lines(flat);
@@ -469,8 +323,11 @@ pub(crate) fn run_cfg_post_opts(asm: &str) -> String {
             let n = flat.len();
             hoist_loop_r9_loads_cfg(&mut flat, 0, n, true);
             flat = flatten(flat);
-            let n = flat.len();
-            if crate::peephole_loop::retarget_multi_r9_reload_reg_cfg(&mut flat, 0, n) {
+            let (next_flat, retargeted) =
+                crate::peephole::loop_frame::retarget_multi_r9_reload_reg_lines(flat);
+            flat = next_flat;
+            if retargeted {
+                let n = flat.len();
                 hoist_loop_r9_loads_cfg(&mut flat, 0, n, true);
             }
         }

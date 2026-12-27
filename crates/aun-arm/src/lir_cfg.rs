@@ -827,6 +827,197 @@ pub(crate) fn as_sat_foldable_shift(inst: &ArmInst) -> Option<(ShiftOp, ArmReg, 
     }
 }
 
+/// Returns `(op, reg, off)` for an unpredicated `[r9, #off]` load/store (`off >= 0`, GP or `r14`).
+#[inline]
+pub(crate) fn as_r9_mem(inst: &ArmInst) -> Option<(ArmMemOp, ArmReg, u32)> {
+    match *inst {
+        ArmInst::Mem {
+            op,
+            reg,
+            addr:
+                ArmAddr::BaseImm {
+                    base: ArmReg::R9,
+                    off,
+                    ..
+                },
+            cond: None,
+        } if reg.is_sched_gp() && off >= 0 => Some((op, reg, off as u32)),
+        _ => None,
+    }
+}
+
+/// Structurally renames every register occurrence of `from` to `to` on a typed [`ArmInst`].
+/// Returns `false` if `inst` is a raw/push/pop/call instruction that cannot be structurally renamed.
+pub(crate) fn rename_reg(inst: &mut ArmInst, from: ArmReg, to: ArmReg) -> bool {
+    let r = |reg: &mut ArmReg| {
+        if *reg == from {
+            *reg = to;
+        }
+    };
+    match inst {
+        ArmInst::Mov { dst, src, .. } => {
+            r(dst);
+            if let MovSrc::Reg(s) = src {
+                r(s);
+            }
+            true
+        }
+        ArmInst::Mvn { dst, src, .. } => {
+            r(dst);
+            if let DpRhs::Reg(s, _) = src {
+                r(s);
+            }
+            true
+        }
+        ArmInst::Movw { dst, .. } | ArmInst::Movt { dst, .. } => {
+            r(dst);
+            true
+        }
+        ArmInst::Dp { dst, lhs, rhs, .. } => {
+            r(dst);
+            r(lhs);
+            if let DpRhs::Reg(s, _) = rhs {
+                r(s);
+            }
+            true
+        }
+        ArmInst::Shift { dst, lhs, amt, .. } => {
+            r(dst);
+            r(lhs);
+            if let ShiftAmt::Reg(s) = amt {
+                r(s);
+            }
+            true
+        }
+        ArmInst::Ext { dst, src, .. }
+        | ArmInst::BitField { dst, src, .. }
+        | ArmInst::Sat { dst, src, .. } => {
+            r(dst);
+            r(src);
+            true
+        }
+        ArmInst::Mul3 { dst, lhs, rhs, .. } => {
+            r(dst);
+            r(lhs);
+            r(rhs);
+            true
+        }
+        ArmInst::Mul4 {
+            dst, rn, rm, ra, ..
+        } => {
+            r(dst);
+            r(rn);
+            r(rm);
+            r(ra);
+            true
+        }
+        ArmInst::WideMul {
+            rd_lo,
+            rd_hi,
+            rn,
+            rm,
+            ..
+        } => {
+            r(rd_lo);
+            r(rd_hi);
+            r(rn);
+            r(rm);
+            true
+        }
+        ArmInst::Cmp { lhs, rhs, .. } => {
+            r(lhs);
+            if let DpRhs::Reg(s, _) = rhs {
+                r(s);
+            }
+            true
+        }
+        ArmInst::Mem { reg, addr, .. } => {
+            r(reg);
+            match addr {
+                ArmAddr::BaseImm { base, .. }
+                | ArmAddr::PreIdx { base, .. }
+                | ArmAddr::PostIdx { base, .. } => r(base),
+                ArmAddr::BaseReg { base, idx, .. } => {
+                    r(base);
+                    r(idx);
+                }
+            }
+            true
+        }
+        ArmInst::Cbz { reg, .. } => {
+            r(reg);
+            true
+        }
+        ArmInst::Nop
+        | ArmInst::Blank
+        | ArmInst::Comment(_)
+        | ArmInst::FnHeader(_)
+        | ArmInst::Label(_)
+        | ArmInst::Directive(_)
+        | ArmInst::B { .. } => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` if NZCV flags at `start` are provably overwritten (or discarded at a
+/// call/return) before any flag-reading instruction within `insts[start..end_exclusive]` (#755, #774).
+pub(crate) fn are_flags_dead_after_in_bb(
+    insts: &[ArmInst],
+    cfg: &ArmFnCfg,
+    start: usize,
+    end_exclusive: usize,
+) -> bool {
+    let limit = end_exclusive.min(insts.len());
+    for (k, inst) in insts.iter().enumerate().take(limit).skip(start) {
+        if cfg.in_asm[k] || cfg.it_mask[k] {
+            return false;
+        }
+        if is_non_code(inst) {
+            continue;
+        }
+        match inst {
+            ArmInst::Label(_) | ArmInst::Directive(_) | ArmInst::It { .. } => return false,
+            ArmInst::B { cond: Some(_), .. } => return false,
+            ArmInst::Dp {
+                op: DpOp::Adc | DpOp::Sbc,
+                ..
+            } => return false,
+            // Flag-killing instructions / ABI call & return boundaries.
+            ArmInst::Cmp { .. } | ArmInst::Bl(_) | ArmInst::Blx(_) => return true,
+            ArmInst::Bx(r) if *r == ArmReg::LR => return true,
+            ArmInst::Pop(regs) if regs.contains("pc") => return true,
+            ArmInst::Dp {
+                set_flags: true, ..
+            }
+            | ArmInst::Shift {
+                set_flags: true, ..
+            }
+            | ArmInst::Mov {
+                set_flags: true, ..
+            }
+            | ArmInst::Mvn {
+                set_flags: true, ..
+            }
+            | ArmInst::Mul3 {
+                op: Mul3Op::Muls, ..
+            } => return true,
+            // Control-flow exits / unknown raw instructions stop conservatively.
+            ArmInst::B { cond: None, .. }
+            | ArmInst::Bx(_)
+            | ArmInst::Cbz { .. }
+            | ArmInst::Tbb { .. }
+            | ArmInst::Pop(_)
+            | ArmInst::RetPlaceholder
+            | ArmInst::InlineAsmBegin(_)
+            | ArmInst::InlineAsmEnd(_)
+            | ArmInst::Raw(_) => return false,
+            // Non-flag-setting ALU, shift, memory, push, nop leave NZCV untouched.
+            _ => continue,
+        }
+    }
+    false
+}
+
 /// Utility helper returning the set of branch-referenced labels in `insts` (including `Tbb`).
 pub(crate) fn collect_label_refs(insts: &[ArmInst]) -> HashSet<String> {
     let mut refs = HashSet::new();

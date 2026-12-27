@@ -5,12 +5,16 @@
 
 pub(crate) mod cfg_cleanup;
 pub(crate) mod const_cse;
+pub(crate) mod loop_frame;
+pub(crate) mod loop_opt;
 pub(crate) mod narrow;
 pub(crate) mod post;
 pub(crate) mod tbb;
 
 #[cfg(test)]
 mod cfg_cleanup_tests;
+#[cfg(test)]
+mod loop_opt_tests;
 #[cfg(test)]
 mod post_tests;
 
@@ -644,7 +648,7 @@ fn peephole_arm_chunk(asm: &str) -> String {
         post::collapse_fallthrough_out_of_line_sat_clamps(&collapse_out_of_order_sat_clamps(&sat));
     let merged = crate::peephole_dsp::merge_single_pred_blocks(&sat_ooo);
     let it = crate::peephole_dsp::if_convert_out_of_line_clamps(&if_convert_it_clamps(&merged));
-    let sat2 = crate::peephole_loop::collapse_it_sat_clamps(&it);
+    let sat2 = loop_opt::collapse_it_sat_clamps(&it);
     let cse = crate::peephole_dsp::cse_frame_loads(&sat2);
     let dead_cleaned = crate::peephole_dsp::eliminate_dead_frame_stores_cfg(&cse);
     let phi_folded = fold_in_place_phi_add_sub(&dead_cleaned);
@@ -655,7 +659,7 @@ fn peephole_arm_chunk(asm: &str) -> String {
     // Post-IT-clamp sat/DSP pass (#366).
     let threaded = crate::peephole_dsp::thread_trampolines_and_invert_fallthrough(&dsp);
     let it2 = crate::peephole_dsp::if_convert_out_of_line_clamps(&if_convert_it_clamps(&threaded));
-    let sat3 = crate::peephole_loop::collapse_it_sat_clamps(&it2);
+    let sat3 = loop_opt::collapse_it_sat_clamps(&it2);
     let final_dsp = if sat3 != it2 {
         crate::peephole_dsp::fuse_cortex_m33_dsp(&sat3)
     } else {
@@ -663,7 +667,7 @@ fn peephole_arm_chunk(asm: &str) -> String {
     };
     let post = post::post_dsp_cleanups(&final_dsp);
     let scheduled = post::schedule_and_post_cleanup(&post);
-    let looped = crate::peephole_loop::optimize_arm_loops(&scheduled);
+    let looped = loop_opt::optimize_arm_loops(&scheduled);
     crate::codegen::inline_asm::strip_and_verify_inline_asm_blocks(&looped, &inline_asm_blocks)
 }
 

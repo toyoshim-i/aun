@@ -25,7 +25,6 @@ mod overlay;
 mod peephole;
 mod peephole_cfg;
 mod peephole_dsp;
-mod peephole_loop;
 mod schedule;
 
 pub use asm::{ArmAssembled, assemble_arm};
