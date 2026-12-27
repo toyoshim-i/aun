@@ -482,6 +482,11 @@ impl<'a> Codegen<'a> {
             Terminator::Unreachable => {
                 let _ = writeln!(self.asm, "    jmp __aun_halt");
             }
+            Terminator::Switch(_) => {
+                unreachable!(
+                    "Terminator::Switch must be lowered by aun_ir::pipeline before codegen"
+                )
+            }
         }
     }
 

@@ -1,9 +1,88 @@
 //! Control-flow graph, Cooper-Harvey-Kennedy dominator tree, dominance frontier,
 //! and natural loop detection for `aun-ir`.
 
-use crate::{BlockId, BranchHint, IrFunction, IrInst, SlotId, Terminator};
+use crate::{BlockId, BranchHint, IrFunction, IrInst, SlotId, Terminator, ValueId};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
+
+impl Terminator {
+    /// Visits every distinct or listed successor block target of this terminator.
+    pub fn for_each_succ(&self, mut f: impl FnMut(BlockId)) {
+        match self {
+            Terminator::Goto(t) => f(*t),
+            Terminator::Branch {
+                then_bb, else_bb, ..
+            } => {
+                f(*then_bb);
+                if *else_bb != *then_bb {
+                    f(*else_bb);
+                }
+            }
+            Terminator::Switch(sw) => {
+                let mut seen = Vec::with_capacity(sw.cases.len() + 1);
+                for &(_, tgt) in &sw.cases {
+                    if !seen.contains(&tgt) {
+                        seen.push(tgt);
+                        f(tgt);
+                    }
+                }
+                if !seen.contains(&sw.default_bb) {
+                    f(sw.default_bb);
+                }
+            }
+            Terminator::Return(_) | Terminator::Unreachable => {}
+        }
+    }
+
+    /// Visits every mutable successor block reference of this terminator (including duplicates).
+    pub fn for_each_succ_mut(&mut self, mut f: impl FnMut(&mut BlockId)) {
+        match self {
+            Terminator::Goto(t) => f(t),
+            Terminator::Branch {
+                then_bb, else_bb, ..
+            } => {
+                f(then_bb);
+                f(else_bb);
+            }
+            Terminator::Switch(sw) => {
+                for (_, tgt) in &mut sw.cases {
+                    f(tgt);
+                }
+                f(&mut sw.default_bb);
+            }
+            Terminator::Return(_) | Terminator::Unreachable => {}
+        }
+    }
+
+    /// Visits every SSA value read by this terminator.
+    pub fn for_each_use(&self, mut f: impl FnMut(ValueId)) {
+        match self {
+            Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => f(*v),
+            Terminator::Switch(sw) => f(sw.discr),
+            Terminator::Return(None) | Terminator::Goto(_) | Terminator::Unreachable => {}
+        }
+    }
+
+    /// Returns true if `val` is read by this terminator.
+    pub fn uses_val(&self, val: ValueId) -> bool {
+        let mut found = false;
+        self.for_each_use(|u| {
+            if u == val {
+                found = true;
+            }
+        });
+        found
+    }
+
+    /// Remaps every SSA value read by this terminator via `f`.
+    pub fn remap_uses(&mut self, mut f: impl FnMut(ValueId) -> ValueId) {
+        match self {
+            Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => *v = f(*v),
+            Terminator::Switch(sw) => sw.discr = f(sw.discr),
+            Terminator::Return(None) | Terminator::Goto(_) | Terminator::Unreachable => {}
+        }
+    }
+}
 
 /// A natural loop identified by a back-edge `latch -> header` where `header` dominates `latch`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,35 +144,14 @@ impl Cfg {
         let mut preds = vec![Vec::new(); num_blocks];
 
         for (idx, bb) in func.blocks.iter().enumerate() {
-            match bb.term {
-                Terminator::Goto(target) => {
-                    if let Some(&t_idx) = id_to_idx.get(&target) {
-                        succ_indices[idx].push(t_idx);
-                        succs[idx].push(target);
-                        pred_indices[t_idx].push(idx);
-                        preds[t_idx].push(bb.id);
-                    }
+            bb.term.for_each_succ(|target| {
+                if let Some(&t_idx) = id_to_idx.get(&target) {
+                    succ_indices[idx].push(t_idx);
+                    succs[idx].push(target);
+                    pred_indices[t_idx].push(idx);
+                    preds[t_idx].push(bb.id);
                 }
-                Terminator::Branch {
-                    then_bb, else_bb, ..
-                } => {
-                    if let Some(&t_idx) = id_to_idx.get(&then_bb) {
-                        succ_indices[idx].push(t_idx);
-                        succs[idx].push(then_bb);
-                        pred_indices[t_idx].push(idx);
-                        preds[t_idx].push(bb.id);
-                    }
-                    if else_bb != then_bb
-                        && let Some(&e_idx) = id_to_idx.get(&else_bb)
-                    {
-                        succ_indices[idx].push(e_idx);
-                        succs[idx].push(else_bb);
-                        pred_indices[e_idx].push(idx);
-                        preds[e_idx].push(bb.id);
-                    }
-                }
-                Terminator::Return(_) | Terminator::Unreachable => {}
-            }
+            });
         }
 
         // Iterative DFS to compute reachability and postorder.
@@ -457,24 +515,11 @@ pub fn compute_bb_emit_order(func: &IrFunction) -> Vec<usize> {
     }
     let mut in_deg = vec![0usize; n];
     for blk in &func.blocks {
-        match blk.term {
-            Terminator::Goto(t) => {
-                if let Some(&ti) = id_to_idx.get(&t) {
-                    in_deg[ti] += 1;
-                }
+        blk.term.for_each_succ(|t| {
+            if let Some(&ti) = id_to_idx.get(&t) {
+                in_deg[ti] += 1;
             }
-            Terminator::Branch {
-                then_bb, else_bb, ..
-            } => {
-                if let Some(&ti) = id_to_idx.get(&then_bb) {
-                    in_deg[ti] += 1;
-                }
-                if let Some(&ei) = id_to_idx.get(&else_bb) {
-                    in_deg[ei] += 1;
-                }
-            }
-            _ => {}
-        }
+        });
     }
 
     let mut placed = vec![false; n];

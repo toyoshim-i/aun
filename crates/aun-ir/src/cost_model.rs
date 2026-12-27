@@ -53,6 +53,7 @@ pub trait TargetCostModel: Sync {
     fn term_bytes(&self, term: &Terminator) -> usize {
         match term {
             Terminator::Branch { .. } => 5,
+            Terminator::Switch(sw) => 6 + sw.cases.len().saturating_mul(2),
             Terminator::Goto(_) => 2,
             Terminator::Return(_) | Terminator::Unreachable => 0,
         }
@@ -121,12 +122,9 @@ pub trait TargetCostModel: Sync {
         let mut folded_addrs = const_static_addrs.clone();
         if !folded_addrs.is_empty() {
             for b in &callee.blocks {
-                match b.term {
-                    Terminator::Branch { cond, .. } | Terminator::Return(Some(cond)) => {
-                        folded_addrs.remove(&cond);
-                    }
-                    Terminator::Goto(_) | Terminator::Return(None) | Terminator::Unreachable => {}
-                }
+                b.term.for_each_use(|v| {
+                    folded_addrs.remove(&v);
+                });
             }
             loop {
                 let mut removed = false;

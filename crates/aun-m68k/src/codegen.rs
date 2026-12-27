@@ -501,6 +501,11 @@ impl<'a> Codegen<'a> {
                 }
                 let _ = writeln!(self.asm, "    rts");
             }
+            Terminator::Switch(_) => {
+                unreachable!(
+                    "Terminator::Switch must be lowered by aun_ir::pipeline before codegen"
+                )
+            }
         }
     }
 

@@ -331,29 +331,53 @@ pub fn sccp(func: &mut IrFunction) -> bool {
                      term: &Terminator,
                      val_state: &[Lat],
                      cfg_wl: &mut VecDeque<(Option<BlockId>, BlockId)>| {
-        match *term {
+        match term {
             Terminator::Goto(target) => {
-                cfg_wl.push_back((Some(bb_id), target));
+                cfg_wl.push_back((Some(bb_id), *target));
             }
             Terminator::Branch {
                 cond,
                 then_bb,
                 else_bb,
-            } => match val_state.get(cond as usize).copied().unwrap_or(Lat::Bottom) {
+            } => match val_state
+                .get(*cond as usize)
+                .copied()
+                .unwrap_or(Lat::Bottom)
+            {
                 Lat::Top => {}
                 Lat::Const(ConstVal::Bool(true)) => {
-                    cfg_wl.push_back((Some(bb_id), then_bb));
+                    cfg_wl.push_back((Some(bb_id), *then_bb));
                 }
                 Lat::Const(ConstVal::Bool(false)) => {
-                    cfg_wl.push_back((Some(bb_id), else_bb));
+                    cfg_wl.push_back((Some(bb_id), *else_bb));
                 }
                 _ => {
-                    cfg_wl.push_back((Some(bb_id), then_bb));
+                    cfg_wl.push_back((Some(bb_id), *then_bb));
                     if else_bb != then_bb {
-                        cfg_wl.push_back((Some(bb_id), else_bb));
+                        cfg_wl.push_back((Some(bb_id), *else_bb));
                     }
                 }
             },
+            Terminator::Switch(sw) => {
+                match val_state
+                    .get(sw.discr as usize)
+                    .copied()
+                    .unwrap_or(Lat::Bottom)
+                {
+                    Lat::Top => {}
+                    Lat::Const(ConstVal::Int(_, c)) => {
+                        let target = sw
+                            .cases
+                            .iter()
+                            .find_map(|&(cv, tgt)| (cv == c).then_some(tgt))
+                            .unwrap_or(sw.default_bb);
+                        cfg_wl.push_back((Some(bb_id), target));
+                    }
+                    _ => {
+                        term.for_each_succ(|t| cfg_wl.push_back((Some(bb_id), t)));
+                    }
+                }
+            }
             Terminator::Return(_) | Terminator::Unreachable => {}
         }
     };

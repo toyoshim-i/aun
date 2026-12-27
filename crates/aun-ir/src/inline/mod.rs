@@ -1358,14 +1358,9 @@ fn inline_one_call_site(
         Terminator::Goto(callee_entry_bb),
     );
     // Any caller Phi in a successor of `pre_bb_id` now receives control from `cont_bb_id`.
-    let orig_targets: [Option<BlockId>; 2] = match orig_term {
-        Terminator::Goto(t) => [Some(t), None],
-        Terminator::Branch {
-            then_bb, else_bb, ..
-        } => [Some(then_bb), (else_bb != then_bb).then_some(else_bb)],
-        Terminator::Return(_) | Terminator::Unreachable => [None, None],
-    };
-    for target_id in orig_targets.into_iter().flatten() {
+    let mut orig_targets = Vec::new();
+    orig_term.for_each_succ(|t| orig_targets.push(t));
+    for target_id in orig_targets {
         if let Some(target_bb) = caller.blocks.iter_mut().find(|b| b.id == target_id) {
             for inst in &mut target_bb.insts {
                 if let IrInst::Phi { incoming, .. } = inst {
@@ -1439,6 +1434,12 @@ fn inline_one_call_site(
                 then_bb: bb_map[then_bb],
                 else_bb: bb_map[else_bb],
             },
+            Terminator::Switch(sw) => Terminator::Switch(Box::new(crate::SwitchTerm {
+                discr: *val_map_mut.get(&sw.discr).unwrap_or(&sw.discr),
+                ty: sw.ty.clone(),
+                cases: sw.cases.iter().map(|&(c, t)| (c, bb_map[&t])).collect(),
+                default_bb: bb_map[&sw.default_bb],
+            })),
             Terminator::Return(ret_val) => {
                 if let (Some(rs), Some(rv)) = (ret_slot, ret_val) {
                     let mapped_rv = *val_map_mut.get(rv).unwrap_or(rv);

@@ -157,9 +157,13 @@ fn arm_defs_only_used_in_arm_or_merge_phis(
                 return false;
             }
         }
-        if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term
-            && arm_defs.contains(&v)
-        {
+        let mut leaked_term = false;
+        bb.term.for_each_use(|v| {
+            if arm_defs.contains(&v) {
+                leaked_term = true;
+            }
+        });
+        if leaked_term {
             return false;
         }
     }
@@ -658,12 +662,7 @@ fn merge_single_pred_block(func: &mut IrFunction, merge_id: BlockId) {
             for inst in &mut bb.insts {
                 inst.for_each_use_mut(|v| *v = resolve(*v));
             }
-            match &mut bb.term {
-                Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
-                    *v = resolve(*v);
-                }
-                _ => {}
-            }
+            bb.term.remap_uses(&resolve);
         }
     }
 }
@@ -832,19 +831,7 @@ fn replace_val_in_inst(inst: &mut IrInst, map: &HashMap<ValueId, ValueId>) {
 }
 
 fn replace_val_in_term(term: &mut Terminator, map: &HashMap<ValueId, ValueId>) {
-    match term {
-        Terminator::Branch { cond, .. } => {
-            if let Some(&nv) = map.get(cond) {
-                *cond = nv;
-            }
-        }
-        Terminator::Return(Some(v)) => {
-            if let Some(&nv) = map.get(v) {
-                *v = nv;
-            }
-        }
-        Terminator::Goto(_) | Terminator::Return(None) | Terminator::Unreachable => {}
-    }
+    term.remap_uses(|u| map.get(&u).copied().unwrap_or(u));
 }
 
 /// Collapses trivial single-predecessor `A -> Goto(B)` chains in SSA form (where `B` has no
@@ -1167,13 +1154,12 @@ pub fn fuse_same_cond_diamonds(func: &mut IrFunction) -> bool {
                                 }
                             }
                         }
-                        if let Terminator::Branch { cond: v, .. } | Terminator::Return(Some(v)) =
-                            bb.term
-                            && m1_phi_ids.contains(&v)
-                        {
-                            has_outside_non_phi_use = true;
-                            outside_use_bbs.push(bb.id);
-                        }
+                        bb.term.for_each_use(|v| {
+                            if m1_phi_ids.contains(&v) {
+                                has_outside_non_phi_use = true;
+                                outside_use_bbs.push(bb.id);
+                            }
+                        });
                     }
                 }
 

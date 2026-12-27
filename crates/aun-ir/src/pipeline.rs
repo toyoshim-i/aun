@@ -75,6 +75,9 @@ pub struct TargetOptProfile {
     pub select_form_mode: SelectFormMode,
     /// Scalar arithmetic scheduler run after `post_loop_hook` in release builds.
     pub scalar_schedule_mode: ScalarScheduleMode,
+    /// Whether the backend natively lowers [`Terminator::Switch`]. When `false`, [`prepare`]
+    /// runs portable fallback lowering [`crate::switch_detect::lower_switches_to_branches`].
+    pub has_native_switch: bool,
     /// Optional default target variant synthesized when preparing a target-less program.
     pub default_target_variant: Option<&'static str>,
 }
@@ -99,6 +102,7 @@ impl TargetArch {
                 max_native_select_bytes: 0,
                 select_form_mode: SelectFormMode::Basic,
                 scalar_schedule_mode: ScalarScheduleMode::None,
+                has_native_switch: false,
                 default_target_variant: None,
             },
             TargetArch::Mcs51 => TargetOptProfile {
@@ -114,6 +118,7 @@ impl TargetArch {
                 max_native_select_bytes: 0,
                 select_form_mode: SelectFormMode::Basic,
                 scalar_schedule_mode: ScalarScheduleMode::None,
+                has_native_switch: false,
                 default_target_variant: None,
             },
             TargetArch::Mos6502 => TargetOptProfile {
@@ -133,6 +138,7 @@ impl TargetArch {
                 max_native_select_bytes: 0,
                 select_form_mode: SelectFormMode::Basic,
                 scalar_schedule_mode: ScalarScheduleMode::None,
+                has_native_switch: false,
                 default_target_variant: None,
             },
             TargetArch::Wdc65816 => TargetOptProfile {
@@ -148,6 +154,7 @@ impl TargetArch {
                 max_native_select_bytes: 0,
                 select_form_mode: SelectFormMode::Basic,
                 scalar_schedule_mode: ScalarScheduleMode::None,
+                has_native_switch: false,
                 default_target_variant: None,
             },
             TargetArch::Spc700 => TargetOptProfile {
@@ -163,6 +170,7 @@ impl TargetArch {
                 max_native_select_bytes: 0,
                 select_form_mode: SelectFormMode::Basic,
                 scalar_schedule_mode: ScalarScheduleMode::None,
+                has_native_switch: false,
                 default_target_variant: None,
             },
             TargetArch::M68k => TargetOptProfile {
@@ -179,6 +187,7 @@ impl TargetArch {
                 max_native_select_bytes: 0,
                 select_form_mode: SelectFormMode::Basic,
                 scalar_schedule_mode: ScalarScheduleMode::None,
+                has_native_switch: false,
                 default_target_variant: None,
             },
             TargetArch::I8086 => TargetOptProfile {
@@ -195,6 +204,7 @@ impl TargetArch {
                 max_native_select_bytes: 0,
                 select_form_mode: SelectFormMode::Basic,
                 scalar_schedule_mode: ScalarScheduleMode::None,
+                has_native_switch: false,
                 default_target_variant: None,
             },
             TargetArch::Arm => TargetOptProfile {
@@ -213,6 +223,7 @@ impl TargetArch {
                     promote_consts: false,
                 },
                 scalar_schedule_mode: ScalarScheduleMode::ProductAndButterfly,
+                has_native_switch: false,
                 default_target_variant: None,
             },
             TargetArch::Aarch64 => TargetOptProfile {
@@ -229,6 +240,7 @@ impl TargetArch {
                 max_native_select_bytes: 8,
                 select_form_mode: SelectFormMode::Basic,
                 scalar_schedule_mode: ScalarScheduleMode::None,
+                has_native_switch: false,
                 default_target_variant: None,
             },
             TargetArch::Pi32v2 => TargetOptProfile {
@@ -248,6 +260,7 @@ impl TargetArch {
                     promote_consts: true,
                 },
                 scalar_schedule_mode: ScalarScheduleMode::LoopShadowAndSink,
+                has_native_switch: false,
                 default_target_variant: Some("r3"),
             },
             TargetArch::Wasm32 => TargetOptProfile {
@@ -264,6 +277,7 @@ impl TargetArch {
                 max_native_select_bytes: 4,
                 select_form_mode: SelectFormMode::Basic,
                 scalar_schedule_mode: ScalarScheduleMode::None,
+                has_native_switch: false,
                 default_target_variant: None,
             },
         }
@@ -537,6 +551,10 @@ where
     if profile.uses_uchiguri_static_frames {
         let _t = crate::timings::phase("ir::split_isr");
         crate::call_graph::split_isr_shared_reentrant_fns(&mut prog);
+    }
+
+    if !profile.has_native_switch {
+        crate::switch_detect::lower_switches_to_branches(&mut prog);
     }
 
     if cfg!(debug_assertions)

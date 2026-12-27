@@ -1954,10 +1954,7 @@ impl IrFunction {
                                         u,
                                         IrInst::StorePtr { addr, val, .. } if *addr == *dst && *val != *dst
                                     )
-                            }) || matches!(
-                                b.term,
-                                Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } if v == *dst
-                            )
+                            }) || b.term.uses_val(*dst)
                         });
                         if escapes {
                             escaped[s] = true;
@@ -2425,6 +2422,16 @@ impl IrInst {
     }
 }
 
+/// Payload for [`Terminator::Switch`]: multi-way constant integer dispatch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwitchTerm {
+    pub discr: ValueId,
+    pub ty: IrType,
+    /// Ordered `(case_value, target_block)` pairs; first matching case wins.
+    pub cases: Vec<(i64, BlockId)>,
+    pub default_bb: BlockId,
+}
+
 #[derive(Debug, Clone, Default)]
 pub enum Terminator {
     #[default]
@@ -2436,6 +2443,10 @@ pub enum Terminator {
         then_bb: BlockId,
         else_bb: BlockId,
     },
+    /// Multi-way constant integer dispatch. Automatically lowered to branch chains in
+    /// [`crate::pipeline::prepare`] when [`crate::pipeline::TargetOptProfile::has_native_switch`]
+    /// is `false`.
+    Switch(Box<SwitchTerm>),
 }
 
 #[cfg(test)]

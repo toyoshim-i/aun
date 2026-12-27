@@ -341,18 +341,8 @@ fn hoist_loop_bank_exits(
                 .collect();
             let mut preds: HashMap<BlockId, Vec<BlockId>> = HashMap::new();
             for bb in &func.blocks {
-                match bb.term {
-                    Terminator::Goto(t) => preds.entry(t).or_default().push(bb.id),
-                    Terminator::Branch {
-                        then_bb, else_bb, ..
-                    } => {
-                        preds.entry(then_bb).or_default().push(bb.id);
-                        if else_bb != then_bb {
-                            preds.entry(else_bb).or_default().push(bb.id);
-                        }
-                    }
-                    Terminator::Return(_) | Terminator::Unreachable => {}
-                }
+                bb.term
+                    .for_each_succ(|t| preds.entry(t).or_default().push(bb.id));
             }
 
             let hdr_preds = preds.get(&lp.header).map_or(&[][..], Vec::as_slice);
@@ -512,24 +502,14 @@ fn hoist_loop_bank_exits(
             let mut return_blocks: Vec<BlockId> = Vec::new();
             for &bid in &lp.body {
                 let bidx = id_to_idx[&bid];
-                match func.blocks[bidx].term {
-                    Terminator::Goto(t) => {
+                if matches!(func.blocks[bidx].term, Terminator::Return(_)) {
+                    return_blocks.push(bid);
+                } else {
+                    func.blocks[bidx].term.for_each_succ(|t| {
                         if !lp.body.contains(&t) {
                             exit_edges.push((bid, t));
                         }
-                    }
-                    Terminator::Branch {
-                        then_bb, else_bb, ..
-                    } => {
-                        if !lp.body.contains(&then_bb) {
-                            exit_edges.push((bid, then_bb));
-                        }
-                        if else_bb != then_bb && !lp.body.contains(&else_bb) {
-                            exit_edges.push((bid, else_bb));
-                        }
-                    }
-                    Terminator::Return(_) => return_blocks.push(bid),
-                    Terminator::Unreachable => {}
+                    });
                 }
             }
             if exit_edges.is_empty() && return_blocks.is_empty() {

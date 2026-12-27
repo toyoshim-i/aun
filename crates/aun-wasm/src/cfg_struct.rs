@@ -368,6 +368,7 @@ impl<'a> StructBuilder<'a> {
                         break;
                     }
                 }
+                Terminator::Switch(_) => return None,
             }
         }
         Ok_or_seq(seq)
@@ -432,6 +433,7 @@ impl<'a> StructBuilder<'a> {
                     seq.push(rest);
                 }
             }
+            Terminator::Switch(_) => return None,
         }
         Ok_or_seq(seq)
     }

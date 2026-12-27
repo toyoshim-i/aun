@@ -4,7 +4,7 @@
 //! non-escaped locals and SSA temporaries share storage, shrinking Uchiguri state frames
 //! without changing any language semantics.
 
-use crate::{BlockId, IrFunction, IrInst, IrProgram, SlotId, Terminator, ValueId};
+use crate::{BlockId, IrFunction, IrInst, IrProgram, SlotId, ValueId};
 use std::collections::{HashMap, HashSet};
 
 /// Computed intra-function relative byte offsets for locals and SSA values.
@@ -477,26 +477,13 @@ fn build_interference_graph(
 
     let mut succs: Vec<Vec<usize>> = vec![Vec::new(); num_blocks];
     for (bi, bb) in func.blocks.iter().enumerate() {
-        match bb.term {
-            Terminator::Goto(t) => {
-                if let Some(&ti) = id_to_bi.get(&t) {
-                    succs[bi].push(ti);
-                }
+        bb.term.for_each_succ(|t| {
+            if let Some(&ti) = id_to_bi.get(&t)
+                && !succs[bi].contains(&ti)
+            {
+                succs[bi].push(ti);
             }
-            Terminator::Branch {
-                then_bb, else_bb, ..
-            } => {
-                if let Some(&ti) = id_to_bi.get(&then_bb) {
-                    succs[bi].push(ti);
-                }
-                if let Some(&ei) = id_to_bi.get(&else_bb)
-                    && !succs[bi].contains(&ei)
-                {
-                    succs[bi].push(ei);
-                }
-            }
-            Terminator::Return(_) | Terminator::Unreachable => {}
-        }
+        });
     }
 
     let mut phi_dsts: Vec<Vec<usize>> = vec![Vec::new(); num_blocks];
@@ -543,14 +530,11 @@ fn build_interference_graph(
             }
 
             let mut cur = out.clone();
-            match func.blocks[bi].term {
-                Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
-                    if let Some(&o) = val_to_obj.get(&v) {
-                        cur.insert(o);
-                    }
+            func.blocks[bi].term.for_each_use(|v| {
+                if let Some(&o) = val_to_obj.get(&v) {
+                    cur.insert(o);
                 }
-                Terminator::Return(None) | Terminator::Goto(_) | Terminator::Unreachable => {}
-            }
+            });
 
             for inst in func.blocks[bi].insts.iter().rev() {
                 if matches!(inst, IrInst::Phi { .. }) {
@@ -598,14 +582,11 @@ fn build_interference_graph(
         }
 
         let mut cur = live_out[bi].clone();
-        match func.blocks[bi].term {
-            Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
-                if let Some(&o) = val_to_obj.get(&v) {
-                    cur.insert(o);
-                }
+        func.blocks[bi].term.for_each_use(|v| {
+            if let Some(&o) = val_to_obj.get(&v) {
+                cur.insert(o);
             }
-            Terminator::Return(None) | Terminator::Goto(_) | Terminator::Unreachable => {}
-        }
+        });
 
         for inst in func.blocks[bi].insts.iter().rev() {
             if matches!(inst, IrInst::Phi { .. }) {
@@ -714,7 +695,7 @@ fn step_liveness_backward(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ArithMode, BasicBlock, IntType, IrBinOp, IrType, LocalSlot};
+    use crate::{ArithMode, BasicBlock, IntType, IrBinOp, IrType, LocalSlot, Terminator};
 
     fn make_fn(
         name: &str,

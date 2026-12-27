@@ -600,34 +600,18 @@ fn compute_cross_reg_liveness(
                 mark_def(dr, &mut def_m[bi], &mut touch_m[bi]);
             }
         }
-        match &bb.term {
-            Terminator::Return(Some(v)) => {
-                if let Some(&vr) = cross_val_regs.get(v) {
-                    mark_use(vr, &mut use_m[bi], def_m[bi], &mut touch_m[bi]);
-                }
+        bb.term.for_each_use(|v| {
+            if let Some(&vr) = cross_val_regs.get(&v) {
+                mark_use(vr, &mut use_m[bi], def_m[bi], &mut touch_m[bi]);
             }
-            Terminator::Branch {
-                cond,
-                then_bb,
-                else_bb,
-            } => {
-                if let Some(&vr) = cross_val_regs.get(cond) {
-                    mark_use(vr, &mut use_m[bi], def_m[bi], &mut touch_m[bi]);
-                }
-                if let Some(&ti) = id_to_idx.get(then_bb) {
-                    succs[bi].push(ti);
-                }
-                if let Some(&ei) = id_to_idx.get(else_bb) {
-                    succs[bi].push(ei);
-                }
+        });
+        bb.term.for_each_succ(|t| {
+            if let Some(&ti) = id_to_idx.get(&t)
+                && !succs[bi].contains(&ti)
+            {
+                succs[bi].push(ti);
             }
-            Terminator::Goto(t) => {
-                if let Some(&ti) = id_to_idx.get(t) {
-                    succs[bi].push(ti);
-                }
-            }
-            Terminator::Return(None) | Terminator::Unreachable => {}
-        }
+        });
     }
 
     let mut live_in = vec![0u16; nb];

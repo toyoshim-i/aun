@@ -234,3 +234,100 @@ fn oob_memory_access_traps_without_host_panic() {
         Val::Int(0x1234_5678)
     );
 }
+
+#[test]
+fn interpreter_executes_terminator_switch_and_portable_lowering_agrees() {
+    use aun_ir::{BasicBlock, IrFunction, IrInst, LocalSlot, SwitchTerm, Terminator};
+
+    let build_prog = || {
+        let func = IrFunction {
+            id: 0,
+            name: "dispatch".to_string(),
+            param_count: 1,
+            ret_ty: IrType::Int(IntType::U8),
+            locals: vec![LocalSlot::new(
+                0,
+                "x".to_string(),
+                IrType::Int(IntType::U8),
+                false,
+            )],
+            next_val: 6,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    insts: vec![IrInst::LoadLocal {
+                        dst: 0,
+                        slot: 0,
+                        ty: IrType::Int(IntType::U8),
+                    }],
+                    term: Terminator::Switch(Box::new(SwitchTerm {
+                        discr: 0,
+                        ty: IrType::Int(IntType::U8),
+                        cases: vec![(0, 1), (2, 2), (5, 3)],
+                        default_bb: 4,
+                    })),
+                },
+                BasicBlock {
+                    id: 1,
+                    insts: vec![IrInst::ConstInt {
+                        dst: 1,
+                        ty: IrType::Int(IntType::U8),
+                        val: 10,
+                    }],
+                    term: Terminator::Return(Some(1)),
+                },
+                BasicBlock {
+                    id: 2,
+                    insts: vec![IrInst::ConstInt {
+                        dst: 2,
+                        ty: IrType::Int(IntType::U8),
+                        val: 20,
+                    }],
+                    term: Terminator::Return(Some(2)),
+                },
+                BasicBlock {
+                    id: 3,
+                    insts: vec![IrInst::ConstInt {
+                        dst: 3,
+                        ty: IrType::Int(IntType::U8),
+                        val: 50,
+                    }],
+                    term: Terminator::Return(Some(3)),
+                },
+                BasicBlock {
+                    id: 4,
+                    insts: vec![IrInst::ConstInt {
+                        dst: 4,
+                        ty: IrType::Int(IntType::U8),
+                        val: 99,
+                    }],
+                    term: Terminator::Return(Some(4)),
+                },
+            ],
+            ..IrFunction::default()
+        };
+        let mut prog = IrProgram::default();
+        prog.functions.push(func);
+        prog
+    };
+
+    let switch_prog = build_prog();
+    aun_ir::verify::verify_program(&switch_prog).expect("Switch IR verifies");
+
+    let mut lowered_prog = build_prog();
+    assert!(aun_ir::switch_detect::lower_switches_to_branches(
+        &mut lowered_prog
+    ));
+    aun_ir::verify::verify_program(&lowered_prog).expect("lowered Switch IR verifies");
+
+    for (input, expected) in [(0u8, 10), (1, 99), (2, 20), (4, 99), (5, 50), (255, 99)] {
+        let got_switch = Interpreter::new()
+            .exec_function(&switch_prog, 0, &[i64::from(input)])
+            .expect("switch exec");
+        let got_lowered = Interpreter::new()
+            .exec_function(&lowered_prog, 0, &[i64::from(input)])
+            .expect("lowered exec");
+        assert_eq!(got_switch, Some(expected));
+        assert_eq!(got_lowered, Some(expected));
+    }
+}

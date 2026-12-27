@@ -288,7 +288,7 @@ pub(crate) fn unroll_small_constant_loops_with_policy(
                             break;
                         }
                     }
-                    Terminator::Return(_) | Terminator::Unreachable => {
+                    Terminator::Return(_) | Terminator::Unreachable | Terminator::Switch(_) => {
                         topology_ok = false;
                         break;
                     }

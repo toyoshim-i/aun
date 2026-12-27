@@ -13,7 +13,7 @@
 use crate::cfg::{Cfg, LocalSlotLiveness};
 use crate::{
     BlockId, DataLayout, IrFunction, IrGlobal, IrInst, IrType, MachineDef, SlotId, StructDef,
-    Terminator, ValueId,
+    ValueId,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -150,11 +150,11 @@ impl SsaLiveness {
                     bb_def[bi].insert(d);
                 }
             }
-            if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term
-                && !bb_def[bi].contains(&v)
-            {
-                bb_use[bi].insert(v);
-            }
+            bb.term.for_each_use(|v| {
+                if !bb_def[bi].contains(&v) {
+                    bb_use[bi].insert(v);
+                }
+            });
         }
 
         let mut live_in: Vec<HashSet<ValueId>> = vec![HashSet::new(); n];
@@ -656,7 +656,7 @@ impl FunctionAnalyses {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BasicBlock, IntType};
+    use crate::{BasicBlock, IntType, Terminator};
 
     #[test]
     fn ssa_liveness_handles_phi_edge_semantics_and_analysis_manager_caches_cfg() {

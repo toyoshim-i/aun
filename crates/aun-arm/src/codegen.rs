@@ -636,12 +636,9 @@ impl<'a> Codegen<'a> {
                 }
                 inst.for_each_use(|v| *total_uses.entry(v).or_default() += 1);
             }
-            match blk.term {
-                Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
-                    *total_uses.entry(v).or_default() += 1;
-                }
-                Terminator::Return(None) | Terminator::Goto(_) | Terminator::Unreachable => {}
-            }
+            blk.term.for_each_use(|v| {
+                *total_uses.entry(v).or_default() += 1;
+            });
         }
 
         // Emit body into a temporary buffer so we only push/pop pool registers actually used.
@@ -774,24 +771,21 @@ impl<'a> Codegen<'a> {
                 });
             }
             let term_pos = blk.insts.len();
-            match blk.term {
-                Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
-                    *self.reg.bb_uses.entry(v).or_default() += 1;
-                    self.reg.val_use_pos.entry(v).or_default().push(term_pos);
+            blk.term.for_each_use(|v| {
+                *self.reg.bb_uses.entry(v).or_default() += 1;
+                self.reg.val_use_pos.entry(v).or_default().push(term_pos);
+            });
+            if let Terminator::Goto(target) = blk.term
+                && let Some(copies) = phi_copies.get(&(blk.id, target))
+            {
+                for &(_, src_v, _) in copies {
+                    *self.reg.bb_uses.entry(src_v).or_default() += 1;
+                    self.reg
+                        .val_use_pos
+                        .entry(src_v)
+                        .or_default()
+                        .push(term_pos);
                 }
-                Terminator::Goto(target) => {
-                    if let Some(copies) = phi_copies.get(&(blk.id, target)) {
-                        for &(_, src_v, _) in copies {
-                            *self.reg.bb_uses.entry(src_v).or_default() += 1;
-                            self.reg
-                                .val_use_pos
-                                .entry(src_v)
-                                .or_default()
-                                .push(term_pos);
-                        }
-                    }
-                }
-                Terminator::Return(None) | Terminator::Unreachable => {}
             }
             for inst in &blk.insts {
                 if matches!(inst, IrInst::Phi { .. }) {
@@ -1586,6 +1580,11 @@ impl<'a> Codegen<'a> {
             Terminator::Unreachable => {
                 let caller_space = self.layout.fn_code_space[fid as usize];
                 self.emit_halt_branch(caller_space);
+            }
+            Terminator::Switch(_) => {
+                unreachable!(
+                    "Terminator::Switch must be lowered by aun_ir::pipeline before codegen"
+                )
             }
         }
     }

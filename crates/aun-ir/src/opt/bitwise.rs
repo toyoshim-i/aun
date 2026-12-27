@@ -334,26 +334,11 @@ fn fold_known_zero_masks(func: &mut IrFunction) -> bool {
         .collect();
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n_bbs];
     for (bi, bb) in func.blocks.iter().enumerate() {
-        match bb.term {
-            Terminator::Goto(t) => {
-                if let Some(&ti) = id_to_idx.get(&t) {
-                    preds[ti].push(bi);
-                }
+        bb.term.for_each_succ(|t| {
+            if let Some(&ti) = id_to_idx.get(&t) {
+                preds[ti].push(bi);
             }
-            Terminator::Branch {
-                then_bb, else_bb, ..
-            } => {
-                if let Some(&ti) = id_to_idx.get(&then_bb) {
-                    preds[ti].push(bi);
-                }
-                if else_bb != then_bb
-                    && let Some(&ei) = id_to_idx.get(&else_bb)
-                {
-                    preds[ei].push(bi);
-                }
-            }
-            Terminator::Return(_) | Terminator::Unreachable => {}
-        }
+        });
     }
 
     // Collect constant ints for shift-amount lookup.

@@ -356,10 +356,7 @@ fn collect_value_types(program: &IrProgram, func: &IrFunction) -> HashMap<ValueI
 }
 
 fn collect_term_uses(term: &Terminator, out: &mut Vec<ValueId>) {
-    match term {
-        Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => out.push(*v),
-        Terminator::Return(None) | Terminator::Goto(_) | Terminator::Unreachable => {}
-    }
+    term.for_each_use(|v| out.push(v));
 }
 
 fn canon_inst(inst: &IrInst, vmap: &HashMap<ValueId, u32>) -> Option<CanonInst> {

@@ -886,16 +886,8 @@ pub fn merge_single_pred_gotos(func: &mut IrFunction) {
     loop {
         let mut in_deg: HashMap<BlockId, usize> = HashMap::new();
         for bb in &func.blocks {
-            match bb.term {
-                Terminator::Goto(t) => *in_deg.entry(t).or_default() += 1,
-                Terminator::Branch {
-                    then_bb, else_bb, ..
-                } => {
-                    *in_deg.entry(then_bb).or_default() += 1;
-                    *in_deg.entry(else_bb).or_default() += 1;
-                }
-                Terminator::Return(_) | Terminator::Unreachable => {}
-            }
+            bb.term
+                .for_each_succ(|t| *in_deg.entry(t).or_default() += 1);
         }
         let entry_id = func.blocks.first().map(|b| b.id);
         let mut merged = false;

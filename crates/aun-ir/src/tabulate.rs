@@ -119,11 +119,8 @@ fn detect_masked_domain(func: &IrFunction) -> Option<u16> {
                     Some(_) => return None,
                 }
             }
-            match bb.term {
-                Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } if v == pv => {
-                    return None;
-                }
-                _ => {}
+            if bb.term.uses_val(pv) {
+                return None;
             }
         }
         if !saw_use {
@@ -327,21 +324,30 @@ fn eval_pure_fn(func: &IrFunction, input_u8: u8) -> Option<i64> {
             }
         }
 
-        match bb.term {
-            Terminator::Return(Some(v)) => return vals.get(&v).copied(),
+        match &bb.term {
+            Terminator::Return(Some(v)) => return vals.get(v).copied(),
             Terminator::Return(None) | Terminator::Unreachable => return None,
             Terminator::Goto(t) => {
                 prev_bb = Some(cur_bb);
-                cur_bb = t;
+                cur_bb = *t;
             }
             Terminator::Branch {
                 cond,
                 then_bb,
                 else_bb,
             } => {
-                let c = *vals.get(&cond)?;
+                let c = *vals.get(cond)?;
                 prev_bb = Some(cur_bb);
-                cur_bb = if c != 0 { then_bb } else { else_bb };
+                cur_bb = if c != 0 { *then_bb } else { *else_bb };
+            }
+            Terminator::Switch(sw) => {
+                let c = *vals.get(&sw.discr)?;
+                prev_bb = Some(cur_bb);
+                cur_bb = sw
+                    .cases
+                    .iter()
+                    .find_map(|&(cv, tgt)| (cv == c).then_some(tgt))
+                    .unwrap_or(sw.default_bb);
             }
         }
     }

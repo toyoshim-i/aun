@@ -69,29 +69,14 @@ fn compute_dom_and_loop_depth(func: &IrFunction) -> (Vec<usize>, Vec<u32>) {
     let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (bi, blk) in func.blocks.iter().enumerate() {
-        match blk.term {
-            Terminator::Goto(t) => {
-                if let Some(&ti) = id_to_idx.get(&t) {
-                    succs[bi].push(ti);
-                    preds[ti].push(bi);
-                }
+        blk.term.for_each_succ(|t| {
+            if let Some(&ti) = id_to_idx.get(&t)
+                && !succs[bi].contains(&ti)
+            {
+                succs[bi].push(ti);
+                preds[ti].push(bi);
             }
-            Terminator::Branch {
-                then_bb, else_bb, ..
-            } => {
-                if let Some(&ti) = id_to_idx.get(&then_bb) {
-                    succs[bi].push(ti);
-                    preds[ti].push(bi);
-                }
-                if let Some(&ei) = id_to_idx.get(&else_bb)
-                    && ei != succs[bi].first().copied().unwrap_or(usize::MAX)
-                {
-                    succs[bi].push(ei);
-                    preds[ei].push(bi);
-                }
-            }
-            Terminator::Return(_) | Terminator::Unreachable => {}
-        }
+        });
     }
 
     // Compute RPO order from entry block 0.
@@ -275,12 +260,9 @@ pub(super) fn sink_pure_defs(func: &mut IrFunction, sink_cross_bb: bool) -> bool
                         });
                     }
                 }
-                match blk.term {
-                    Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
-                        val_use_bbs.entry(v).or_default().push(bi);
-                    }
-                    _ => {}
-                }
+                blk.term.for_each_use(|v| {
+                    val_use_bbs.entry(v).or_default().push(bi);
+                });
             }
 
             let mut round_changed = false;
@@ -464,12 +446,15 @@ pub(super) fn sink_pure_defs(func: &mut IrFunction, sink_cross_bb: bool) -> bool
                     non_branch_uses.insert(v);
                 });
             }
-            match blk.term {
+            match &blk.term {
                 Terminator::Branch { cond, .. } => {
-                    branch_uses.entry(cond).or_default().push(bi);
+                    branch_uses.entry(*cond).or_default().push(bi);
                 }
                 Terminator::Return(Some(v)) => {
-                    non_branch_uses.insert(v);
+                    non_branch_uses.insert(*v);
+                }
+                Terminator::Switch(sw) => {
+                    non_branch_uses.insert(sw.discr);
                 }
                 _ => {}
             }
@@ -558,9 +543,9 @@ pub(super) fn sink_pure_defs(func: &mut IrFunction, sink_cross_bb: bool) -> bool
                         still_used.insert(v);
                     });
                 }
-                if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = blk.term {
+                blk.term.for_each_use(|v| {
                     still_used.insert(v);
-                }
+                });
             }
             for blk in &mut func.blocks {
                 blk.insts.retain(|inst| {
@@ -587,12 +572,9 @@ pub(super) fn sink_pure_defs(func: &mut IrFunction, sink_cross_bb: bool) -> bool
         for inst in &blk.insts {
             inst.for_each_use(|v| *total_uses.entry(v).or_default() += 1);
         }
-        match blk.term {
-            Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
-                *total_uses.entry(v).or_default() += 1;
-            }
-            _ => {}
-        }
+        blk.term.for_each_use(|v| {
+            *total_uses.entry(v).or_default() += 1;
+        });
     }
     for blk in &mut func.blocks {
         let Terminator::Branch { cond, .. } = blk.term else {
@@ -679,26 +661,13 @@ pub(super) fn sink_unused_header_load_locals(func: &mut IrFunction) -> bool {
         .collect();
     let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n_bbs];
     for (bi, blk) in func.blocks.iter().enumerate() {
-        match &blk.term {
-            Terminator::Goto(t) => {
-                if let Some(&ti) = id_to_idx.get(t) {
-                    succs[bi].push(ti);
-                }
+        blk.term.for_each_succ(|t| {
+            if let Some(&ti) = id_to_idx.get(&t)
+                && !succs[bi].contains(&ti)
+            {
+                succs[bi].push(ti);
             }
-            Terminator::Branch {
-                then_bb, else_bb, ..
-            } => {
-                if let Some(&ti) = id_to_idx.get(then_bb) {
-                    succs[bi].push(ti);
-                }
-                if let Some(&ei) = id_to_idx.get(else_bb)
-                    && !succs[bi].contains(&ei)
-                {
-                    succs[bi].push(ei);
-                }
-            }
-            Terminator::Return(_) | Terminator::Unreachable => {}
-        }
+        });
     }
 
     let is_scalar = |ty: &IrType| {
@@ -759,11 +728,7 @@ pub(super) fn sink_unused_header_load_locals(func: &mut IrFunction) -> bool {
                         bb_last_use[bi] = Some(inst_i);
                     }
                 }
-                let term_used = match &blk.term {
-                    Terminator::Branch { cond, .. } => *cond == dst,
-                    Terminator::Return(Some(v)) => *v == dst,
-                    _ => false,
-                };
+                let term_used = blk.term.uses_val(dst);
                 if term_used {
                     if bi == def_bi {
                         used_in_def_bb = true;
@@ -868,11 +833,7 @@ pub(super) fn sink_unused_header_load_locals(func: &mut IrFunction) -> bool {
                             }
                         });
                     }
-                    match &mut blk.term {
-                        Terminator::Branch { cond, .. } if *cond == dst => *cond = new_v,
-                        Terminator::Return(Some(v)) if *v == dst => *v = new_v,
-                        _ => {}
-                    }
+                    blk.term.remap_uses(|v| if v == dst { new_v } else { v });
                     blk.insts.insert(
                         0,
                         IrInst::LoadLocal {

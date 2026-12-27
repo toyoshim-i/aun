@@ -721,9 +721,9 @@ pub fn vrp_with_options(
                     _ => {}
                 }
             }
-            if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term {
+            bb.term.for_each_use(|v| {
                 *use_counts.entry(v).or_default() += 1;
-            }
+            });
         }
     }
 

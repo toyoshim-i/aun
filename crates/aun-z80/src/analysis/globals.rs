@@ -688,23 +688,13 @@ pub(super) fn collect_remat_global_slots(
         .collect();
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); func.blocks.len()];
     for (bi, bb) in func.blocks.iter().enumerate() {
-        let mut push_succ = |tid: BlockId| {
+        bb.term.for_each_succ(|tid| {
             if let Some(&ti) = id_to_idx.get(&tid)
                 && !preds[ti].contains(&bi)
             {
                 preds[ti].push(bi);
             }
-        };
-        match &bb.term {
-            Terminator::Goto(t) => push_succ(*t),
-            Terminator::Branch {
-                then_bb, else_bb, ..
-            } => {
-                push_succ(*then_bb);
-                push_succ(*else_bb);
-            }
-            Terminator::Return(_) | Terminator::Unreachable => {}
-        }
+        });
     }
 
     let mut const_ints: HashMap<ValueId, i64> = HashMap::new();
@@ -894,12 +884,9 @@ pub(super) fn collect_remat_global_slots(
             }
         }
         let term_ii = bb.insts.len();
-        match &bb.term {
-            Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
-                val_uses.entry(*v).or_default().push((bi, term_ii));
-            }
-            Terminator::Return(None) | Terminator::Goto(_) | Terminator::Unreachable => {}
-        }
+        bb.term.for_each_use(|v| {
+            val_uses.entry(v).or_default().push((bi, term_ii));
+        });
     }
 
     for (bi, bb) in func.blocks.iter().enumerate() {

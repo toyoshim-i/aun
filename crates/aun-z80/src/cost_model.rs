@@ -174,6 +174,7 @@ impl TargetCostModel for Z80CostModel {
     fn term_bytes(&self, term: &Terminator) -> usize {
         match term {
             Terminator::Branch { .. } => 5,
+            Terminator::Switch(sw) => 6 + sw.cases.len().saturating_mul(2),
             Terminator::Goto(_) => 2,
             Terminator::Return(_) | Terminator::Unreachable => 0,
         }

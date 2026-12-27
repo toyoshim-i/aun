@@ -1449,6 +1449,11 @@ impl<'a> CodegenPi32v2<'a> {
                     let _ = writeln!(self.asm, "\tgoto {then_lbl}");
                 }
             }
+            Terminator::Switch(_) => {
+                return Err(
+                    "pi32v2 codegen: Terminator::Switch must be lowered before codegen".to_string(),
+                );
+            }
         }
         Ok(())
     }

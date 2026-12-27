@@ -246,3 +246,443 @@ pub fn detect_dense_u8_switches(
 
     out
 }
+
+/// Portable fallback lowering: rewrites every [`Terminator::Switch`] in `func` into a chain of
+/// `BinOp::Eq` + `Terminator::Branch` blocks, preserving SSA `Phi` incoming predecessor edges.
+pub fn lower_switches_in_fn(func: &mut IrFunction) -> bool {
+    let has_switch = func
+        .blocks
+        .iter()
+        .any(|bb| matches!(bb.term, Terminator::Switch(_)));
+    if !has_switch {
+        return false;
+    }
+
+    let mut next_bb_id = func.blocks.iter().map(|b| b.id).max().map_or(0, |m| m + 1);
+    let mut new_blocks: Vec<BasicBlock> = Vec::new();
+    // Tracks predecessor remaps `(old_pred, succ) -> new_pred` when a Switch case or default
+    // is emitted from a freshly created test block instead of the original Switch block.
+    let mut phi_remaps: Vec<(BlockId, BlockId, BlockId)> = Vec::new();
+
+    for bb in &mut func.blocks {
+        let Terminator::Switch(_) = bb.term else {
+            continue;
+        };
+        let orig_bb_id = bb.id;
+        let Terminator::Switch(sw) = std::mem::replace(&mut bb.term, Terminator::Unreachable)
+        else {
+            unreachable!()
+        };
+
+        if sw.cases.is_empty() {
+            bb.term = Terminator::Goto(sw.default_bb);
+            continue;
+        }
+
+        let mut cur_bb_id = orig_bb_id;
+        let num_cases = sw.cases.len();
+        for (idx, &(case_val, case_bb)) in sw.cases.iter().enumerate() {
+            let is_last = idx + 1 == num_cases;
+            let else_bb = if is_last {
+                sw.default_bb
+            } else {
+                let id = next_bb_id;
+                next_bb_id += 1;
+                id
+            };
+
+            let c_val = func.next_val;
+            func.next_val += 1;
+            let cmp_val = func.next_val;
+            func.next_val += 1;
+
+            let insts = vec![
+                IrInst::ConstInt {
+                    dst: c_val,
+                    ty: sw.ty.clone(),
+                    val: case_val,
+                },
+                IrInst::BinOp {
+                    dst: cmp_val,
+                    op: IrBinOp::Eq,
+                    mode: ArithMode::Wrapping,
+                    ty: sw.ty.clone(),
+                    lhs: sw.discr,
+                    rhs: c_val,
+                    site_id: 0,
+                },
+            ];
+            let term = Terminator::Branch {
+                cond: cmp_val,
+                then_bb: case_bb,
+                else_bb,
+            };
+
+            if cur_bb_id == orig_bb_id {
+                bb.insts.extend(insts);
+                bb.term = term;
+            } else {
+                phi_remaps.push((orig_bb_id, case_bb, cur_bb_id));
+                if is_last {
+                    phi_remaps.push((orig_bb_id, sw.default_bb, cur_bb_id));
+                }
+                new_blocks.push(BasicBlock {
+                    id: cur_bb_id,
+                    insts,
+                    term,
+                });
+            }
+            cur_bb_id = else_bb;
+        }
+    }
+
+    func.blocks.extend(new_blocks);
+
+    // Update Phi incoming predecessor edges when multiple cases of a Switch target the same
+    // successor block or when the last case/default moved to a newly synthesized test block.
+    if !phi_remaps.is_empty() {
+        let mut by_succ: HashMap<(BlockId, BlockId), Vec<BlockId>> = HashMap::new();
+        for (old_pred, succ, new_pred) in phi_remaps {
+            by_succ.entry((old_pred, succ)).or_default().push(new_pred);
+        }
+        // Precompute which `(old_pred, succ)` edges still exist on the original switch heads.
+        let mut orig_edges: HashSet<(BlockId, BlockId)> = HashSet::new();
+        for b in &func.blocks {
+            b.term.for_each_succ(|s| {
+                orig_edges.insert((b.id, s));
+            });
+        }
+        for bb in &mut func.blocks {
+            let succ_id = bb.id;
+            for inst in &mut bb.insts {
+                let IrInst::Phi { incoming, .. } = inst else {
+                    break;
+                };
+                let mut rebuilt = Vec::with_capacity(incoming.len());
+                for &(pred, val) in incoming.iter() {
+                    if let Some(new_preds) = by_succ.get(&(pred, succ_id)) {
+                        if orig_edges.contains(&(pred, succ_id))
+                            && !rebuilt.iter().any(|&(p, _)| p == pred)
+                        {
+                            rebuilt.push((pred, val));
+                        }
+                        for &np in new_preds {
+                            if !rebuilt.iter().any(|&(p, _)| p == np) {
+                                rebuilt.push((np, val));
+                            }
+                        }
+                    } else {
+                        rebuilt.push((pred, val));
+                    }
+                }
+                *incoming = rebuilt;
+            }
+        }
+    }
+
+    true
+}
+
+/// Lowers all [`Terminator::Switch`] terminators across `program` into portable branch chains.
+pub fn lower_switches_to_branches(program: &mut IrProgram) -> bool {
+    let mut changed = false;
+    for func in &mut program.functions {
+        changed |= lower_switches_in_fn(func);
+    }
+    changed
+}
+
+/// Promotes dense `u8` equality branch chains in `program` into [`Terminator::Switch`].
+pub fn promote_dense_u8_switches(
+    program: &mut IrProgram,
+    min_arms: usize,
+    max_span: usize,
+) -> usize {
+    let mut promoted_total = 0usize;
+    let empty_structs = program.structs.clone();
+    let empty_machines = program.machines.clone();
+    let data_layout = program.data_layout();
+    for fi in 0..program.functions.len() {
+        let f = &program.functions[fi];
+        if f.blocks.len() < min_arms + 1 {
+            continue;
+        }
+        let order: Vec<usize> = (0..f.blocks.len()).collect();
+        let mut const_vals: HashMap<ValueId, i64> = HashMap::new();
+        let mut use_counts: HashMap<ValueId, u32> = HashMap::new();
+        let mut pred_counts: HashMap<BlockId, usize> = HashMap::new();
+        let mut bid_to_idx: HashMap<BlockId, usize> = HashMap::new();
+        for (bi, bb) in f.blocks.iter().enumerate() {
+            bid_to_idx.insert(bb.id, bi);
+            for inst in &bb.insts {
+                if let IrInst::ConstInt { dst, val, .. } = inst {
+                    const_vals.insert(*dst, *val);
+                }
+                inst.for_each_use(|v| *use_counts.entry(v).or_default() += 1);
+            }
+            bb.term
+                .for_each_use(|v| *use_counts.entry(v).or_default() += 1);
+            bb.term
+                .for_each_succ(|s| *pred_counts.entry(s).or_default() += 1);
+        }
+
+        let switches = detect_dense_u8_switches(
+            program,
+            f,
+            &order,
+            &const_vals,
+            &use_counts,
+            &pred_counts,
+            &bid_to_idx,
+            min_arms,
+            max_span,
+            |inst| !matches!(inst, IrInst::ConstInt { .. } | IrInst::ConstBool { .. }),
+            |_, _, _| true,
+            |dst| use_counts.get(&dst).copied().unwrap_or(0) <= 1,
+        );
+        if switches.is_empty() {
+            continue;
+        }
+        let _ = (&empty_structs, &empty_machines, data_layout);
+
+        let f = &mut program.functions[fi];
+        let mut absorbed_all: HashSet<BlockId> = HashSet::new();
+        for sw in switches {
+            let absorbed_set: HashSet<BlockId> = sw.absorbed_blocks.iter().copied().collect();
+            // Skip promotion if any target block has a Phi whose incoming values differ between
+            // `head_bb` and absorbed intermediate blocks.
+            let mut phi_safe = true;
+            for bb in &f.blocks {
+                for inst in &bb.insts {
+                    let IrInst::Phi { incoming, .. } = inst else {
+                        break;
+                    };
+                    let mut vals_from_chain: Vec<ValueId> = Vec::new();
+                    for &(p, v) in incoming {
+                        if p == sw.head_bb || absorbed_set.contains(&p) {
+                            vals_from_chain.push(v);
+                        }
+                    }
+                    if vals_from_chain.len() > 1 && vals_from_chain.windows(2).any(|w| w[0] != w[1])
+                    {
+                        phi_safe = false;
+                        break;
+                    }
+                }
+                if !phi_safe {
+                    break;
+                }
+            }
+            if !phi_safe {
+                continue;
+            }
+
+            let Some(&head_idx) = bid_to_idx.get(&sw.head_bb) else {
+                continue;
+            };
+            // Drop the head block's dead comparison instruction.
+            f.blocks[head_idx].insts.remove(sw.cond_idx);
+            let mut cases: Vec<(i64, BlockId)> = Vec::new();
+            for (off, &tgt) in sw.targets.iter().enumerate() {
+                if tgt != sw.default_bb {
+                    cases.push((i64::from(sw.min_v) + off as i64, tgt));
+                }
+            }
+            f.blocks[head_idx].term = Terminator::Switch(Box::new(SwitchTerm {
+                discr: sw.scrutinee_val,
+                ty: IrType::Int(IntType::U8),
+                cases,
+                default_bb: sw.default_bb,
+            }));
+
+            // Rewrite Phi predecessors from absorbed blocks to `sw.head_bb`.
+            for bb in &mut f.blocks {
+                for inst in &mut bb.insts {
+                    let IrInst::Phi { incoming, .. } = inst else {
+                        break;
+                    };
+                    let mut rebuilt: Vec<(BlockId, ValueId)> = Vec::with_capacity(incoming.len());
+                    for &(p, v) in incoming.iter() {
+                        let mapped = if absorbed_set.contains(&p) {
+                            sw.head_bb
+                        } else {
+                            p
+                        };
+                        if !rebuilt.iter().any(|&(ep, _)| ep == mapped) {
+                            rebuilt.push((mapped, v));
+                        }
+                    }
+                    *incoming = rebuilt;
+                }
+            }
+            absorbed_all.extend(absorbed_set);
+            promoted_total += 1;
+        }
+
+        if !absorbed_all.is_empty() {
+            f.blocks.retain(|b| !absorbed_all.contains(&b.id));
+        }
+    }
+    promoted_total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::verify::verify_program;
+
+    #[test]
+    fn switch_promote_and_portable_lower_roundtrip_verifies_cleanly() {
+        let u8t = IrType::Int(IntType::U8);
+        let mut prog = IrProgram::default();
+        prog.functions.push(IrFunction {
+            id: 0,
+            name: "dispatch".into(),
+            param_count: 1,
+            locals: vec![LocalSlot::new(0, "x".into(), u8t.clone(), false)],
+            ret_ty: u8t.clone(),
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    insts: vec![
+                        IrInst::LoadLocal {
+                            dst: 0,
+                            slot: 0,
+                            ty: u8t.clone(),
+                        },
+                        IrInst::ConstInt {
+                            dst: 1,
+                            ty: u8t.clone(),
+                            val: 0,
+                        },
+                        IrInst::BinOp {
+                            dst: 2,
+                            op: IrBinOp::Eq,
+                            mode: ArithMode::Wrapping,
+                            ty: u8t.clone(),
+                            lhs: 0,
+                            rhs: 1,
+                            site_id: 0,
+                        },
+                    ],
+                    term: Terminator::Branch {
+                        cond: 2,
+                        then_bb: 10,
+                        else_bb: 1,
+                    },
+                },
+                BasicBlock {
+                    id: 1,
+                    insts: vec![
+                        IrInst::ConstInt {
+                            dst: 3,
+                            ty: u8t.clone(),
+                            val: 1,
+                        },
+                        IrInst::BinOp {
+                            dst: 4,
+                            op: IrBinOp::Eq,
+                            mode: ArithMode::Wrapping,
+                            ty: u8t.clone(),
+                            lhs: 0,
+                            rhs: 3,
+                            site_id: 0,
+                        },
+                    ],
+                    term: Terminator::Branch {
+                        cond: 4,
+                        then_bb: 11,
+                        else_bb: 2,
+                    },
+                },
+                BasicBlock {
+                    id: 2,
+                    insts: vec![
+                        IrInst::ConstInt {
+                            dst: 5,
+                            ty: u8t.clone(),
+                            val: 2,
+                        },
+                        IrInst::BinOp {
+                            dst: 6,
+                            op: IrBinOp::Eq,
+                            mode: ArithMode::Wrapping,
+                            ty: u8t.clone(),
+                            lhs: 0,
+                            rhs: 5,
+                            site_id: 0,
+                        },
+                    ],
+                    term: Terminator::Branch {
+                        cond: 6,
+                        then_bb: 12,
+                        else_bb: 13,
+                    },
+                },
+                BasicBlock {
+                    id: 10,
+                    insts: vec![IrInst::ConstInt {
+                        dst: 10,
+                        ty: u8t.clone(),
+                        val: 10,
+                    }],
+                    term: Terminator::Goto(20),
+                },
+                BasicBlock {
+                    id: 11,
+                    insts: vec![IrInst::ConstInt {
+                        dst: 11,
+                        ty: u8t.clone(),
+                        val: 20,
+                    }],
+                    term: Terminator::Goto(20),
+                },
+                BasicBlock {
+                    id: 12,
+                    insts: vec![IrInst::ConstInt {
+                        dst: 12,
+                        ty: u8t.clone(),
+                        val: 30,
+                    }],
+                    term: Terminator::Goto(20),
+                },
+                BasicBlock {
+                    id: 13,
+                    insts: vec![IrInst::ConstInt {
+                        dst: 13,
+                        ty: u8t.clone(),
+                        val: 99,
+                    }],
+                    term: Terminator::Goto(20),
+                },
+                BasicBlock {
+                    id: 20,
+                    insts: vec![IrInst::Phi {
+                        dst: 20,
+                        ty: u8t,
+                        incoming: vec![(10, 10), (11, 11), (12, 12), (13, 13)],
+                    }],
+                    term: Terminator::Return(Some(20)),
+                },
+            ],
+            next_val: 21,
+            ..IrFunction::default()
+        });
+
+        assert_eq!(promote_dense_u8_switches(&mut prog, 3, 16), 1);
+        assert!(matches!(
+            prog.functions[0].blocks[0].term,
+            Terminator::Switch(_)
+        ));
+        verify_program(&prog).expect("promoted Switch must verify");
+
+        assert!(lower_switches_to_branches(&mut prog));
+        assert!(
+            !prog.functions[0]
+                .blocks
+                .iter()
+                .any(|b| matches!(b.term, Terminator::Switch(_)))
+        );
+        verify_program(&prog).expect("lowered Switch branch chain must verify");
+    }
+}

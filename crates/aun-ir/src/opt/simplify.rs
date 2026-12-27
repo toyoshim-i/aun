@@ -28,12 +28,9 @@ pub(super) fn thread_phi_branches_once(func: &mut IrFunction) -> bool {
             }
             inst.for_each_use(|v| *use_counts.entry(v).or_insert(0) += 1);
         }
-        match bb.term {
-            Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
-                *use_counts.entry(v).or_insert(0) += 1;
-            }
-            _ => {}
-        }
+        bb.term.for_each_use(|v| {
+            *use_counts.entry(v).or_insert(0) += 1;
+        });
     }
 
     let mut changed = false;
@@ -190,12 +187,7 @@ pub(crate) fn apply_val_remap(func: &mut IrFunction, remap: &HashMap<ValueId, Va
         for inst in &mut bb.insts {
             inst.for_each_use_mut(|v| *v = resolve(*v));
         }
-        match &mut bb.term {
-            Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
-                *v = resolve(*v);
-            }
-            _ => {}
-        }
+        bb.term.remap_uses(&resolve);
     }
 }
 
@@ -1141,30 +1133,13 @@ pub(crate) fn simplify_cfg(func: &mut IrFunction) -> bool {
             b
         };
         for bb in &mut func.blocks {
-            match &mut bb.term {
-                Terminator::Goto(t) => {
-                    let nt = resolve(*t);
-                    if nt != *t {
-                        *t = nt;
-                        changed = true;
-                    }
+            bb.term.for_each_succ_mut(|t| {
+                let nt = resolve(*t);
+                if nt != *t {
+                    *t = nt;
+                    changed = true;
                 }
-                Terminator::Branch {
-                    then_bb, else_bb, ..
-                } => {
-                    let nt = resolve(*then_bb);
-                    let ne = resolve(*else_bb);
-                    if nt != *then_bb {
-                        *then_bb = nt;
-                        changed = true;
-                    }
-                    if ne != *else_bb {
-                        *else_bb = ne;
-                        changed = true;
-                    }
-                }
-                _ => {}
-            }
+            });
         }
         let updated_bounds: Vec<(BlockId, u32)> = empty_goto
             .keys()
@@ -1197,24 +1172,11 @@ pub(crate) fn simplify_cfg(func: &mut IrFunction) -> bool {
         let Some(&idx) = id_to_idx.get(&bid) else {
             continue;
         };
-        match func.blocks[idx].term {
-            Terminator::Goto(t) => {
-                if reachable.insert(t) {
-                    q.push_back(t);
-                }
+        func.blocks[idx].term.for_each_succ(|t| {
+            if reachable.insert(t) {
+                q.push_back(t);
             }
-            Terminator::Branch {
-                then_bb, else_bb, ..
-            } => {
-                if reachable.insert(then_bb) {
-                    q.push_back(then_bb);
-                }
-                if reachable.insert(else_bb) {
-                    q.push_back(else_bb);
-                }
-            }
-            _ => {}
-        }
+        });
     }
     if reachable.len() < func.blocks.len() {
         func.blocks.retain(|b| reachable.contains(&b.id));
@@ -1224,16 +1186,9 @@ pub(crate) fn simplify_cfg(func: &mut IrFunction) -> bool {
     // 4. Merge single-predecessor `Goto` chains (`A -> B` where `in_deg(B) == 1 && B != entry`)
     let mut in_deg: HashMap<BlockId, usize> = HashMap::new();
     for bb in &func.blocks {
-        match bb.term {
-            Terminator::Goto(t) => *in_deg.entry(t).or_default() += 1,
-            Terminator::Branch {
-                then_bb, else_bb, ..
-            } => {
-                *in_deg.entry(then_bb).or_default() += 1;
-                *in_deg.entry(else_bb).or_default() += 1;
-            }
-            _ => {}
-        }
+        bb.term.for_each_succ(|t| {
+            *in_deg.entry(t).or_default() += 1;
+        });
     }
     let mut merged = true;
     while merged {
@@ -1324,9 +1279,7 @@ pub fn dce(func: &mut IrFunction) -> bool {
         for inst in &bb.insts {
             inst.for_each_use(|v| *uses.entry(v).or_default() += 1);
         }
-        if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term {
-            *uses.entry(v).or_default() += 1;
-        }
+        bb.term.for_each_use(|v| *uses.entry(v).or_default() += 1);
     }
 
     let mut changed = false;
@@ -1382,12 +1335,13 @@ pub fn eliminate_dead_local_cycles(func: &mut IrFunction) -> bool {
 
     // Seed roots: terminators and any instruction with observable side effects.
     for (bi, bb) in func.blocks.iter().enumerate() {
-        if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term
-            && let Some(&loc) = def_map.get(&v)
-            && live_insts.insert(loc)
-        {
-            work.push(loc);
-        }
+        bb.term.for_each_use(|v| {
+            if let Some(&loc) = def_map.get(&v)
+                && live_insts.insert(loc)
+            {
+                work.push(loc);
+            }
+        });
         for (ii, inst) in bb.insts.iter().enumerate() {
             let is_removable = is_pure_inst(inst)
                 || matches!(inst, IrInst::StoreLocal { slot, .. } if !addr_taken.contains(slot));
@@ -1479,14 +1433,11 @@ pub fn thread_correlated_branches(func: &mut IrFunction) -> bool {
                     }
                 });
             }
-            match bb.term {
-                Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
-                    if def_block.get(&v).copied() != Some(bb.id) {
-                        external_use.insert(v);
-                    }
+            bb.term.for_each_use(|v| {
+                if def_block.get(&v).copied() != Some(bb.id) {
+                    external_use.insert(v);
                 }
-                _ => {}
-            }
+            });
         }
 
         let mut plan: Option<(usize, BlockId, ValueId, IrType, i64, BlockId)> = None;
@@ -1708,20 +1659,12 @@ pub(super) fn fold_unsigned_abs_diff_bounds(func: &mut IrFunction) -> bool {
                 }
                 inst.for_each_use(|v| *use_count.entry(v).or_insert(0) += 1);
             }
-            match bb.term {
-                Terminator::Goto(t) => *pred_count.entry(t).or_insert(0) += 1,
-                Terminator::Branch {
-                    cond,
-                    then_bb,
-                    else_bb,
-                } => {
-                    *use_count.entry(cond).or_insert(0) += 1;
-                    *pred_count.entry(then_bb).or_insert(0) += 1;
-                    *pred_count.entry(else_bb).or_insert(0) += 1;
-                }
-                Terminator::Return(Some(v)) => *use_count.entry(v).or_insert(0) += 1,
-                _ => {}
-            }
+            bb.term.for_each_use(|v| {
+                *use_count.entry(v).or_insert(0) += 1;
+            });
+            bb.term.for_each_succ(|t| {
+                *pred_count.entry(t).or_insert(0) += 1;
+            });
         }
 
         struct AbsDiffMatch {

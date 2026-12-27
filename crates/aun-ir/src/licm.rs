@@ -432,19 +432,11 @@ pub(crate) fn licm_with_costs(
                             }
                         }
                     }
-                    match &bb.term {
-                        Terminator::Branch { cond, .. } => {
-                            if let Some(ok) = same_bb_mem_only.get_mut(cond) {
-                                *ok = false;
-                            }
+                    bb.term.for_each_use(|v| {
+                        if let Some(ok) = same_bb_mem_only.get_mut(&v) {
+                            *ok = false;
                         }
-                        Terminator::Return(Some(v)) => {
-                            if let Some(ok) = same_bb_mem_only.get_mut(v) {
-                                *ok = false;
-                            }
-                        }
-                        _ => {}
-                    }
+                    });
                 }
                 let mut used_by_hoisted: HashSet<ValueId> = HashSet::new();
                 for &(bb_id, idx) in &compute_hoist {

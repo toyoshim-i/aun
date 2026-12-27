@@ -2011,6 +2011,12 @@ impl<'a> Codegen<'a> {
                         }
                     }
                 }
+                Terminator::Switch(_) => {
+                    return Err(
+                        "mcs51 codegen: Terminator::Switch must be lowered before codegen"
+                            .to_string(),
+                    );
+                }
             }
         }
         if shared_isr_exit {

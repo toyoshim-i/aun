@@ -34,12 +34,8 @@ pub fn reassociate_base_disp_with_ptr_size(func: &mut IrFunction, pointer_bytes:
             }
             inst.for_each_use(|v| *use_count.entry(v).or_default() += 1);
         }
-        match &bb.term {
-            Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
-                *use_count.entry(*v).or_default() += 1;
-            }
-            Terminator::Return(None) | Terminator::Goto(_) | Terminator::Unreachable => {}
-        }
+        bb.term
+            .for_each_use(|v| *use_count.entry(v).or_default() += 1);
     }
 
     // Non-escaped slots with a single `StoreLocal` act as SSA copies across `destruct_ssa` boundaries.

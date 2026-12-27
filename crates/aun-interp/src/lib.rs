@@ -1336,11 +1336,11 @@ impl Interpreter {
                 }
             }
 
-            match bb.term {
+            match &bb.term {
                 Terminator::Return(v) => break Ok(v.map(|id| vals[id as usize])),
                 Terminator::Goto(next) => {
                     prev_bb = Some(cur_bb);
-                    cur_bb = next;
+                    cur_bb = *next;
                 }
                 Terminator::Branch {
                     cond,
@@ -1348,11 +1348,21 @@ impl Interpreter {
                     else_bb,
                 } => {
                     prev_bb = Some(cur_bb);
-                    cur_bb = if vals[cond as usize].as_i64() != 0 {
-                        then_bb
+                    cur_bb = if vals[*cond as usize].as_i64() != 0 {
+                        *then_bb
                     } else {
-                        else_bb
+                        *else_bb
                     };
+                }
+                Terminator::Switch(sw) => {
+                    let discr = vals[sw.discr as usize].as_i64();
+                    let next = sw
+                        .cases
+                        .iter()
+                        .find_map(|&(c, tgt)| (c == discr).then_some(tgt))
+                        .unwrap_or(sw.default_bb);
+                    prev_bb = Some(cur_bb);
+                    cur_bb = next;
                 }
                 Terminator::Unreachable => break Ok(None),
             }

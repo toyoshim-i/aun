@@ -1547,26 +1547,13 @@ impl<'a> Codegen<'a> {
             .collect();
         let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n_bbs];
         for (bi, blk) in func.blocks.iter().enumerate() {
-            match &blk.term {
-                Terminator::Goto(t) => {
-                    if let Some(&ti) = bid_to_bi.get(t) {
-                        succs[bi].push(ti);
-                    }
+            blk.term.for_each_succ(|t| {
+                if let Some(&ti) = bid_to_bi.get(&t)
+                    && !succs[bi].contains(&ti)
+                {
+                    succs[bi].push(ti);
                 }
-                Terminator::Branch {
-                    then_bb, else_bb, ..
-                } => {
-                    if let Some(&ti) = bid_to_bi.get(then_bb) {
-                        succs[bi].push(ti);
-                    }
-                    if let Some(&ei) = bid_to_bi.get(else_bb)
-                        && !succs[bi].contains(&ei)
-                    {
-                        succs[bi].push(ei);
-                    }
-                }
-                Terminator::Return(_) | Terminator::Unreachable => {}
-            }
+            });
         }
 
         for (def_bi, def_ii, dst, slot) in candidates {

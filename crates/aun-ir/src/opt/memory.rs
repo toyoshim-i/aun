@@ -100,9 +100,9 @@ pub(super) fn forward_and_coalesce_locals(func: &mut IrFunction) -> bool {
                     _ => {}
                 }
             }
-            if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term {
+            bb.term.for_each_use(|v| {
                 *val_uses.entry(v).or_default() += 1;
-            }
+            });
         }
 
         let mut coalesce_pair: Option<(SlotId, SlotId, usize, usize)> = None;

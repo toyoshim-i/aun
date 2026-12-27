@@ -183,12 +183,7 @@ pub fn can_alias_load_local_to_fn_reg<R: Copy + Eq>(
             }
         }
     }
-    let used_in_term = match blk.term {
-        Terminator::Branch { cond, .. } => cond == dst,
-        Terminator::Return(Some(v)) => v == dst,
-        _ => false,
-    };
-    if used_in_term {
+    if blk.term.uses_val(dst) {
         last_use = blk.insts.len();
     }
     last_use < next_clobber
@@ -580,25 +575,14 @@ pub fn allocate_cross_block_regs_with_policy(
                 }
             });
         }
-        match bb.term {
-            Terminator::Branch { cond, .. } => {
-                *val_weight.entry(cond).or_insert(0) += w;
-                let entry = val_max_use_depth.entry(cond).or_insert(0);
-                *entry = (*entry).max(d);
-                if val_def_bb.get(&cond).copied() != Some(bb.id) {
-                    val_is_cross_block.insert(cond);
-                }
+        bb.term.for_each_use(|v| {
+            *val_weight.entry(v).or_insert(0) += w;
+            let entry = val_max_use_depth.entry(v).or_insert(0);
+            *entry = (*entry).max(d);
+            if val_def_bb.get(&v).copied() != Some(bb.id) {
+                val_is_cross_block.insert(v);
             }
-            Terminator::Return(Some(v)) => {
-                *val_weight.entry(v).or_insert(0) += w;
-                let entry = val_max_use_depth.entry(v).or_insert(0);
-                *entry = (*entry).max(d);
-                if val_def_bb.get(&v).copied() != Some(bb.id) {
-                    val_is_cross_block.insert(v);
-                }
-            }
-            _ => {}
-        }
+        });
     }
 
     // #760: Credit scalar `FieldAddr(ref_param, 0..=4095)` accesses (which fold onto
@@ -834,23 +818,13 @@ pub fn allocate_cross_block_regs_with_policy(
                 bb_def[bi].insert(d);
             }
         }
-        match bb.term {
-            Terminator::Branch { cond, .. } => {
-                if let Some(&o) = val_to_obj.get(&cond)
-                    && (bb_def[bi].words[o / 64] & (1u64 << (o % 64))) == 0
-                {
-                    bb_use[bi].insert(o);
-                }
+        bb.term.for_each_use(|v| {
+            if let Some(&o) = val_to_obj.get(&v)
+                && (bb_def[bi].words[o / 64] & (1u64 << (o % 64))) == 0
+            {
+                bb_use[bi].insert(o);
             }
-            Terminator::Return(Some(v)) => {
-                if let Some(&o) = val_to_obj.get(&v)
-                    && (bb_def[bi].words[o / 64] & (1u64 << (o % 64))) == 0
-                {
-                    bb_use[bi].insert(o);
-                }
-            }
-            _ => {}
-        }
+        });
     }
 
     let mut changed = true;
@@ -897,19 +871,11 @@ pub fn allocate_cross_block_regs_with_policy(
 
     for (bi, bb) in func.blocks.iter().enumerate() {
         let mut live = live_out[bi].clone();
-        match bb.term {
-            Terminator::Branch { cond, .. } => {
-                if let Some(&o) = val_to_obj.get(&cond) {
-                    live.insert(o);
-                }
+        bb.term.for_each_use(|v| {
+            if let Some(&o) = val_to_obj.get(&v) {
+                live.insert(o);
             }
-            Terminator::Return(Some(v)) => {
-                if let Some(&o) = val_to_obj.get(&v) {
-                    live.insert(o);
-                }
-            }
-            _ => {}
-        }
+        });
 
         // Track block-local `LoadLocal(slot)` alias spans: `can_alias_load_local_to_fn_reg` can
         // keep a block-local `LoadLocal` value directly in `fn_slot_regs[slot]` across later
@@ -924,12 +890,9 @@ pub fn allocate_cross_block_regs_with_policy(
                 });
             }
             let term_pos = bb.insts.len();
-            match bb.term {
-                Terminator::Branch { cond, .. } | Terminator::Return(Some(cond)) => {
-                    last_use_in_bb.insert(cond, term_pos);
-                }
-                _ => {}
-            }
+            bb.term.for_each_use(|v| {
+                last_use_in_bb.insert(v, term_pos);
+            });
             for (ii, inst) in bb.insts.iter().enumerate() {
                 if let IrInst::LoadLocal { dst, slot, .. } = inst
                     && let Some(Some(so)) = slot_to_obj.get(*slot as usize)
@@ -1242,14 +1205,11 @@ pub fn allocate_cross_block_regs_with_policy(
                 continue;
             }
             let mut live_local: HashSet<ValueId> = HashSet::new();
-            match bb.term {
-                Terminator::Branch { cond: v, .. } | Terminator::Return(Some(v))
-                    if local_defs.contains(&v) =>
-                {
+            bb.term.for_each_use(|v| {
+                if local_defs.contains(&v) {
                     live_local.insert(v);
                 }
-                _ => {}
-            }
+            });
             for inst in bb.insts.iter().rev() {
                 if let Some(d) = inst.dst() {
                     live_local.remove(&d);
@@ -1293,14 +1253,11 @@ pub fn allocate_cross_block_regs_with_policy(
                         }
                     });
                 }
-                match func.blocks[bi].term {
-                    Terminator::Branch { cond: v, .. } | Terminator::Return(Some(v)) => {
-                        if let Some(&o) = val_to_obj.get(&v) {
-                            *inv_uses.entry(o).or_insert(0) += 1;
-                        }
+                func.blocks[bi].term.for_each_use(|v| {
+                    if let Some(&o) = val_to_obj.get(&v) {
+                        *inv_uses.entry(o).or_insert(0) += 1;
                     }
-                    _ => {}
-                }
+                });
             }
             let mut ro_1use: Vec<usize> = inv_uses
                 .into_iter()

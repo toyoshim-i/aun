@@ -1,11 +1,11 @@
 //! Scoped Dominator-Tree Global Value Numbering / CSE (Briggs, Cooper, Simpson 1997)
 //! with local algebraic identity simplifications for `aun-ir` SSA form.
 
+use crate::ArithMode;
 use crate::cfg::Cfg;
 use crate::opt::{apply_val_remap, truncate_int};
 use crate::sccp::ConstVal;
 use crate::ssa::simplify_trivial_phis;
-use crate::{ArithMode, Terminator};
 use crate::{BlockId, IntType, IrBinOp, IrFunction, IrInst, IrType, IrUnOp, ValueId};
 use std::collections::{HashMap, HashSet};
 
@@ -210,12 +210,9 @@ fn fold_chained_const_adds(func: &mut IrFunction) -> bool {
                 *use_counts.entry(u).or_default() += 1;
             });
         }
-        match bb.term {
-            Terminator::Branch { cond, .. } | Terminator::Return(Some(cond)) => {
-                *use_counts.entry(cond).or_default() += 1;
-            }
-            _ => {}
-        }
+        bb.term.for_each_use(|v| {
+            *use_counts.entry(v).or_default() += 1;
+        });
     }
     if const_ints.is_empty() {
         return false;
@@ -1032,16 +1029,13 @@ pub(crate) fn gvn_with_shifted_operands(func: &mut IrFunction, shifted_operands:
                 }
             });
         }
-        match bb.term {
-            crate::Terminator::Return(Some(v)) | crate::Terminator::Branch { cond: v, .. } => {
-                if let Some(&s) = addr_val_slot.get(&v)
-                    && let Some(flag) = addr_escapes.get_mut(s as usize)
-                {
-                    *flag = true;
-                }
+        bb.term.for_each_use(|v| {
+            if let Some(&s) = addr_val_slot.get(&v)
+                && let Some(flag) = addr_escapes.get_mut(s as usize)
+            {
+                *flag = true;
             }
-            _ => {}
-        }
+        });
     }
     let immutable_param_slots: HashSet<u32> = (0..func.param_count.min(n_slots))
         .filter(|&s| !has_store[s] && !has_addr[s])

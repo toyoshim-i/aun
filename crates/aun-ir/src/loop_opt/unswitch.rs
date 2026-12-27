@@ -661,20 +661,8 @@ pub(crate) fn unswitch_with_policy(
                 }
             }
         }
-        bb.term = match bb.term {
-            Terminator::Goto(t) => Terminator::Goto(rb(t)),
-            Terminator::Branch {
-                cond,
-                then_bb,
-                else_bb,
-            } => Terminator::Branch {
-                cond: rv(cond),
-                then_bb: rb(then_bb),
-                else_bb: rb(else_bb),
-            },
-            Terminator::Return(v) => Terminator::Return(v.map(rv)),
-            Terminator::Unreachable => Terminator::Unreachable,
-        };
+        bb.term.remap_uses(&rv);
+        bb.term.for_each_succ_mut(|t| *t = rb(*t));
         clones.push(bb);
     }
 

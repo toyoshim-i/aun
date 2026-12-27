@@ -1,5 +1,5 @@
 //! Late local scheduling of non-trapping SSA arithmetic to shorten live ranges.
-use crate::{ArithMode, IrBinOp, IrFunction, IrInst, IrType, Terminator, ValueId};
+use crate::{ArithMode, IrBinOp, IrFunction, IrInst, IrType, ValueId};
 use std::collections::{HashMap, HashSet};
 
 // Score pressure after each instruction. Constants are rematerialized, and values
@@ -43,9 +43,9 @@ pub(crate) fn sink_product_chains(func: &mut IrFunction) {
                 use_blocks.entry(v).or_default().insert(bi);
             });
         }
-        if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term {
+        bb.term.for_each_use(|v| {
             use_blocks.entry(v).or_default().insert(bi);
-        }
+        });
     }
     for (bi, bb) in func.blocks.iter_mut().enumerate() {
         let mut live_out: HashSet<_> = use_blocks
@@ -53,9 +53,9 @@ pub(crate) fn sink_product_chains(func: &mut IrFunction) {
             .filter(|(_, blocks)| blocks.iter().any(|&b| b != bi))
             .map(|(&v, _)| v)
             .collect();
-        if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term {
+        bb.term.for_each_use(|v| {
             live_out.insert(v);
-        }
+        });
         sink_products(&mut bb.insts, &live_out, true);
         sink_const_shifts_to_first_use(&mut bb.insts, &live_out);
     }
@@ -164,9 +164,9 @@ pub(crate) fn sink_scalar_temps(func: &mut IrFunction) {
                 use_blocks.entry(v).or_default().insert(bi);
             });
         }
-        if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term {
+        bb.term.for_each_use(|v| {
             use_blocks.entry(v).or_default().insert(bi);
-        }
+        });
     }
     for (bi, bb) in func.blocks.iter_mut().enumerate() {
         let mut live_out: HashSet<_> = use_blocks
@@ -174,9 +174,9 @@ pub(crate) fn sink_scalar_temps(func: &mut IrFunction) {
             .filter(|(_, blocks)| blocks.iter().any(|&b| b != bi))
             .map(|(&v, _)| v)
             .collect();
-        if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term {
+        bb.term.for_each_use(|v| {
             live_out.insert(v);
-        }
+        });
         sink_products(&mut bb.insts, &live_out, false);
         // Bound compile time and avoid repeatedly rescheduling entire large blocks.
         for _ in 0..2 {
@@ -607,9 +607,7 @@ pub(crate) fn fold_sign_decrements(func: &mut IrFunction) {
                 constants.insert(*dst, *val);
             }
         }
-        if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term {
-            *uses.entry(v).or_default() += 1;
-        }
+        bb.term.for_each_use(|v| *uses.entry(v).or_default() += 1);
     }
     let ty = IrType::Int(crate::IntType::I32);
     for bb in &mut func.blocks {
@@ -858,9 +856,9 @@ pub fn hoist_butterfly_pairs(func: &mut IrFunction) {
                 use_blocks.entry(v).or_default().insert(bi);
             });
         }
-        if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term {
+        bb.term.for_each_use(|v| {
             use_blocks.entry(v).or_default().insert(bi);
-        }
+        });
     }
     for (bi, bb) in func.blocks.iter_mut().enumerate() {
         let mut live_out: HashSet<_> = use_blocks
@@ -868,9 +866,9 @@ pub fn hoist_butterfly_pairs(func: &mut IrFunction) {
             .filter(|(_, blocks)| blocks.iter().any(|&b| b != bi))
             .map(|(&v, _)| v)
             .collect();
-        if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term {
+        bb.term.for_each_use(|v| {
             live_out.insert(v);
-        }
+        });
         hoist_butterfly_pairs_for_pressure(&mut bb.insts, &live_out);
         if pair_butterfly_stores(&mut bb.insts, &live_out) {
             sink_loads_to_first_use(&mut bb.insts, &live_out);

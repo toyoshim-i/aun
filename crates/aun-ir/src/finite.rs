@@ -308,12 +308,12 @@ fn addresses_and_slots_with_params(
                     addr_escaped_slots.insert(slot);
                 }
             });
-            if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = b.term
-                && let Some(&slot) = addr_local_slot.get(&v)
-            {
-                written_slots.insert(slot);
-                addr_escaped_slots.insert(slot);
-            }
+            b.term.for_each_use(|v| {
+                if let Some(&slot) = addr_local_slot.get(&v) {
+                    written_slots.insert(slot);
+                    addr_escaped_slots.insert(slot);
+                }
+            });
         }
     }
     for b in &f.blocks {
@@ -1092,12 +1092,12 @@ fn global_values(
                     env.insert(dst, s);
                 }
             }
-            if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = b.term
-                && let Some(&(g, _)) = addrs.get(&v)
-            {
-                sets.retain(|&(gg, _), _| gg != g);
-                bit_sets.retain(|&(gg, _, _), _| gg != g);
-            }
+            b.term.for_each_use(|v| {
+                if let Some(&(g, _)) = addrs.get(&v) {
+                    sets.retain(|&(gg, _), _| gg != g);
+                    bit_sets.retain(|&(gg, _, _), _| gg != g);
+                }
+            });
         }
     }
     (sets, bit_sets, ptr_params)

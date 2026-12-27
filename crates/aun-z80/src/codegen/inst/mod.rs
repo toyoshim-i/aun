@@ -838,21 +838,11 @@ impl<'a> EmitCtx<'a> {
         let n = self.func.blocks.len();
         let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
         for (bi, blk) in self.func.blocks.iter().enumerate() {
-            let mut add = |bid: BlockId| {
+            blk.term.for_each_succ(|bid| {
                 if let Some(pos) = self.func.blocks.iter().position(|b| b.id == bid) {
                     preds[pos].push(bi);
                 }
-            };
-            match &blk.term {
-                Terminator::Goto(t) => add(*t),
-                Terminator::Branch {
-                    then_bb, else_bb, ..
-                } => {
-                    add(*then_bb);
-                    add(*else_bb);
-                }
-                Terminator::Return(_) | Terminator::Unreachable => {}
-            }
+            });
         }
         // Backward reachability from `end_bb` without crossing `start_bb`.
         let mut can_reach_end = vec![false; n];
@@ -870,7 +860,7 @@ impl<'a> EmitCtx<'a> {
         let mut visited = vec![false; n];
         let mut fstack: Vec<usize> = Vec::new();
         let push_succs = |bb_i: usize, stack: &mut Vec<usize>, visited: &mut [bool]| {
-            let mut add = |bid: BlockId| {
+            self.func.blocks[bb_i].term.for_each_succ(|bid| {
                 if let Some(pos) = self.func.blocks.iter().position(|b| b.id == bid)
                     && pos != start_bb
                     && can_reach_end[pos]
@@ -879,17 +869,7 @@ impl<'a> EmitCtx<'a> {
                     visited[pos] = true;
                     stack.push(pos);
                 }
-            };
-            match &self.func.blocks[bb_i].term {
-                Terminator::Goto(t) => add(*t),
-                Terminator::Branch {
-                    then_bb, else_bb, ..
-                } => {
-                    add(*then_bb);
-                    add(*else_bb);
-                }
-                Terminator::Return(_) | Terminator::Unreachable => {}
-            }
+            });
         };
         push_succs(start_bb, &mut fstack, &mut visited);
         while let Some(b) = fstack.pop() {

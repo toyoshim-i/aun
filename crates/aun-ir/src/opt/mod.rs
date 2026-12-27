@@ -581,9 +581,7 @@ where
                 for inst in &bb.insts {
                     inst.for_each_use(|v| *uses.entry(v).or_default() += 1);
                 }
-                if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term {
-                    *uses.entry(v).or_default() += 1;
-                }
+                bb.term.for_each_use(|v| *uses.entry(v).or_default() += 1);
             }
         }
         for bb in &mut func.blocks {

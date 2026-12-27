@@ -1,7 +1,7 @@
 //! Structural and SSA dominance verifier for `aun-ir`.
 
 use crate::cfg::Cfg;
-use crate::{BlockId, IrFunction, IrInst, IrProgram, Terminator, ValueId};
+use crate::{BlockId, IrFunction, IrInst, IrProgram, ValueId};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Verifies structural, SSA, and dominance invariants for every function in `program`.
@@ -104,33 +104,14 @@ pub fn verify_function(_program: &IrProgram, func: &IrFunction) -> Result<(), Ve
     let num_locals = func.locals.len() as u32;
 
     for bb in &func.blocks {
-        match bb.term {
-            Terminator::Goto(target) => {
-                if !block_ids.contains_key(&target) {
-                    errs.push(format!(
-                        "fn `{fn_name}` bb{}: Goto targets missing bb{target}",
-                        bb.id
-                    ));
-                }
+        bb.term.for_each_succ(|target| {
+            if !block_ids.contains_key(&target) {
+                errs.push(format!(
+                    "fn `{fn_name}` bb{}: terminator targets missing bb{target}",
+                    bb.id
+                ));
             }
-            Terminator::Branch {
-                then_bb, else_bb, ..
-            } => {
-                if !block_ids.contains_key(&then_bb) {
-                    errs.push(format!(
-                        "fn `{fn_name}` bb{}: Branch then_bb targets missing bb{then_bb}",
-                        bb.id
-                    ));
-                }
-                if !block_ids.contains_key(&else_bb) {
-                    errs.push(format!(
-                        "fn `{fn_name}` bb{}: Branch else_bb targets missing bb{else_bb}",
-                        bb.id
-                    ));
-                }
-            }
-            Terminator::Return(_) | Terminator::Unreachable => {}
-        }
+        });
 
         let mut seen_non_phi = false;
         for (inst_idx, inst) in bb.insts.iter().enumerate() {
@@ -239,21 +220,18 @@ pub fn verify_function(_program: &IrProgram, func: &IrFunction) -> Result<(), Ve
             }
         }
 
-        match bb.term {
-            Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
-                check_use_dom(
-                    fn_name,
-                    bb.id,
-                    None,
-                    v,
-                    func.next_val,
-                    &defs,
-                    &cfg,
-                    &mut errs,
-                );
-            }
-            _ => {}
-        }
+        bb.term.for_each_use(|v| {
+            check_use_dom(
+                fn_name,
+                bb.id,
+                None,
+                v,
+                func.next_val,
+                &defs,
+                &cfg,
+                &mut errs,
+            );
+        });
     }
 
     if errs.is_empty() { Ok(()) } else { Err(errs) }
@@ -341,7 +319,7 @@ fn check_use_dom(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ArithMode, BasicBlock, IntType, IrBinOp, IrProgram, IrType};
+    use crate::{ArithMode, BasicBlock, IntType, IrBinOp, IrProgram, IrType, Terminator};
 
     fn dummy_program(func: IrFunction) -> IrProgram {
         IrProgram {

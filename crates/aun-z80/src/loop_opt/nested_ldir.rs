@@ -67,16 +67,7 @@ fn slot_dead_after(
         {
             return false;
         }
-        match bb.term {
-            Terminator::Goto(t) => work.push(t),
-            Terminator::Branch {
-                then_bb, else_bb, ..
-            } => {
-                work.push(then_bb);
-                work.push(else_bb);
-            }
-            Terminator::Return(_) | Terminator::Unreachable => {}
-        }
+        bb.term.for_each_succ(|t| work.push(t));
     }
     true
 }

@@ -1606,12 +1606,9 @@ pub fn coalesce_field_copies(
                 *use_counts.entry(u).or_insert(0) += 1;
             });
         }
-        match bb.term {
-            Terminator::Return(Some(u)) | Terminator::Branch { cond: u, .. } => {
-                *use_counts.entry(u).or_insert(0) += 1;
-            }
-            Terminator::Return(None) | Terminator::Goto(_) | Terminator::Unreachable => {}
-        }
+        bb.term.for_each_use(|u| {
+            *use_counts.entry(u).or_insert(0) += 1;
+        });
     }
 
     let scalar_size = |ty: &IrType| -> Option<u16> {

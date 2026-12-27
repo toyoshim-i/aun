@@ -195,14 +195,11 @@ pub(super) fn sroa_local_arrays(func: &mut IrFunction) -> bool {
                 }
             }
         }
-        match bb.term {
-            crate::Terminator::Return(Some(v)) | crate::Terminator::Branch { cond: v, .. } => {
-                if let Some(&(slot, _)) = ptr_map.get(&v) {
-                    rejected.insert(slot);
-                }
+        bb.term.for_each_use(|v| {
+            if let Some(&(slot, _)) = ptr_map.get(&v) {
+                rejected.insert(slot);
             }
-            _ => {}
-        }
+        });
     }
 
     // 4. Filter to promoted slots that actually have at least one tracked pointer.
@@ -424,19 +421,11 @@ pub(super) fn sroa_local_slices(func: &mut IrFunction) -> bool {
                 }
             }
         }
-        match &bb.term {
-            crate::Terminator::Branch { cond, .. } => {
-                if let Some(&slot) = load_to_slot.get(cond) {
-                    rejected.insert(slot);
-                }
+        bb.term.for_each_use(|v| {
+            if let Some(&slot) = load_to_slot.get(&v) {
+                rejected.insert(slot);
             }
-            crate::Terminator::Return(Some(v)) => {
-                if let Some(&slot) = load_to_slot.get(v) {
-                    rejected.insert(slot);
-                }
-            }
-            _ => {}
-        }
+        });
     }
 
     let resolve_make_slice =
@@ -669,19 +658,7 @@ pub(super) fn sroa_local_slices(func: &mut IrFunction) -> bool {
                     }
                 });
             }
-            match &mut bb.term {
-                crate::Terminator::Branch { cond, .. } => {
-                    if let Some(&new_v) = remap.get(cond) {
-                        *cond = new_v;
-                    }
-                }
-                crate::Terminator::Return(Some(v)) => {
-                    if let Some(&new_v) = remap.get(v) {
-                        *v = new_v;
-                    }
-                }
-                _ => {}
-            }
+            bb.term.remap_uses(|v| remap.get(&v).copied().unwrap_or(v));
         }
     }
 

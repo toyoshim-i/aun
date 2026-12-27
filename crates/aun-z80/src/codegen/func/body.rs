@@ -102,25 +102,12 @@ impl<'a> EmitCtx<'a> {
         let mut bb_preds: HashMap<BlockId, Vec<BlockId>> = HashMap::new();
         for &bi in &bb_order {
             let src_id = func.blocks[bi].id;
-            match func.blocks[bi].term {
-                Terminator::Goto(t) => {
-                    let entry = bb_preds.entry(t).or_default();
-                    if !entry.contains(&src_id) {
-                        entry.push(src_id);
-                    }
+            func.blocks[bi].term.for_each_succ(|t| {
+                let entry = bb_preds.entry(t).or_default();
+                if !entry.contains(&src_id) {
+                    entry.push(src_id);
                 }
-                Terminator::Branch {
-                    then_bb, else_bb, ..
-                } => {
-                    for t in [then_bb, else_bb] {
-                        let entry = bb_preds.entry(t).or_default();
-                        if !entry.contains(&src_id) {
-                            entry.push(src_id);
-                        }
-                    }
-                }
-                Terminator::Return(_) | Terminator::Unreachable => {}
-            }
+            });
         }
         let mut clamp_forbidden: HashSet<BlockId> = HashSet::new();
         clamp_forbidden.extend(bcl_by_hdr.keys().copied());
@@ -873,6 +860,11 @@ impl<'a> EmitCtx<'a> {
                 }
                 Terminator::Unreachable => {
                     emit_inst!(self.asm, Halt).unwrap();
+                }
+                Terminator::Switch(_) => {
+                    unreachable!(
+                        "Terminator::Switch must be lowered by aun_ir::pipeline before codegen"
+                    )
                 }
             }
             bb_exit_hl_ptr.insert(bb.id, term_exit_hl);

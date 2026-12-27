@@ -773,12 +773,9 @@ pub fn destruct_ssa_with_options(
                     used_vals.insert(v);
                 });
             }
-            match bb.term {
-                Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
-                    used_vals.insert(v);
-                }
-                Terminator::Return(None) | Terminator::Goto(_) | Terminator::Unreachable => {}
-            }
+            bb.term.for_each_use(|v| {
+                used_vals.insert(v);
+            });
         }
         let dead_phi_vals: HashSet<ValueId> = inserted_phi_loads
             .into_iter()
@@ -811,24 +808,11 @@ pub fn destruct_ssa_with_options(
             .collect();
         if !empty_trampolines.is_empty() {
             for bb in &mut func.blocks {
-                match &mut bb.term {
-                    Terminator::Goto(t) => {
-                        if let Some(&new_t) = empty_trampolines.get(t) {
-                            *t = new_t;
-                        }
+                bb.term.for_each_succ_mut(|t| {
+                    if let Some(&new_t) = empty_trampolines.get(t) {
+                        *t = new_t;
                     }
-                    Terminator::Branch {
-                        then_bb, else_bb, ..
-                    } => {
-                        if let Some(&new_t) = empty_trampolines.get(then_bb) {
-                            *then_bb = new_t;
-                        }
-                        if let Some(&new_e) = empty_trampolines.get(else_bb) {
-                            *else_bb = new_e;
-                        }
-                    }
-                    Terminator::Return(_) | Terminator::Unreachable => {}
-                }
+                });
             }
             func.blocks
                 .retain(|bb| !empty_trampolines.contains_key(&bb.id));
@@ -880,12 +864,9 @@ fn sink_unused_header_local_loads(func: &mut IrFunction) -> bool {
                 });
             }
         }
-        match bb.term {
-            Terminator::Branch { cond: v, .. } | Terminator::Return(Some(v)) => {
-                use_blocks.entry(v).or_default().push(bb.id);
-            }
-            _ => {}
-        }
+        bb.term.for_each_use(|v| {
+            use_blocks.entry(v).or_default().push(bb.id);
+        });
     }
 
     let mut moves: Vec<(usize, usize, usize)> = Vec::new(); // (from_bi, inst_idx, to_bi)
@@ -1022,26 +1003,13 @@ fn coalesce_phi_slots(
     // restricted to Phi values (only Phi values can participate in Phi-slot interference).
     let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n_blocks];
     for (bi, bb) in func.blocks.iter().enumerate() {
-        match bb.term {
-            Terminator::Goto(t) => {
-                if let Some(&ti) = bb_map.get(&t) {
-                    succs[bi].push(ti);
-                }
+        bb.term.for_each_succ(|t| {
+            if let Some(&ti) = bb_map.get(&t)
+                && !succs[bi].contains(&ti)
+            {
+                succs[bi].push(ti);
             }
-            Terminator::Branch {
-                then_bb, else_bb, ..
-            } => {
-                if let Some(&ti) = bb_map.get(&then_bb) {
-                    succs[bi].push(ti);
-                }
-                if let Some(&ei) = bb_map.get(&else_bb)
-                    && !succs[bi].contains(&ei)
-                {
-                    succs[bi].push(ei);
-                }
-            }
-            Terminator::Return(_) | Terminator::Unreachable => {}
-        }
+        });
     }
 
     let mut phi_defs_in_bb: Vec<HashSet<usize>> = vec![HashSet::new(); n_blocks];
@@ -1072,14 +1040,11 @@ fn coalesce_phi_slots(
                 }
             });
         }
-        match bb.term {
-            Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
-                if let Some(&pi) = val_to_phi_idx.get(&v) {
-                    block_term_uses[bi].insert(pi);
-                }
+        bb.term.for_each_use(|v| {
+            if let Some(&pi) = val_to_phi_idx.get(&v) {
+                block_term_uses[bi].insert(pi);
             }
-            Terminator::Return(None) | Terminator::Goto(_) | Terminator::Unreachable => {}
-        }
+        });
     }
 
     // Backward liveness over Phi values only.
@@ -1285,10 +1250,7 @@ pub fn rematerialize_local_loads(func: &mut IrFunction) -> bool {
                 if !cfg.is_reachable(ui_id) || !fwd.contains(&ui) {
                     continue;
                 }
-                let used_in_term = matches!(
-                    func.blocks[ui].term,
-                    Terminator::Return(Some(tv)) | Terminator::Branch { cond: tv, .. } if tv == v
-                );
+                let used_in_term = func.blocks[ui].term.uses_val(v);
                 let last_inst_use = func.blocks[ui].insts.iter().rposition(|i| i.uses_val(v));
                 let Some(last_use_pos) = (if used_in_term {
                     Some(func.blocks[ui].insts.len())
@@ -1392,14 +1354,8 @@ fn insert_remat_loads_in_block(
             }
         });
     }
-    match &mut bb.term {
-        Terminator::Return(Some(tv)) | Terminator::Branch { cond: tv, .. } => {
-            if let Some(&nv) = local_remap.get(tv) {
-                *tv = nv;
-            }
-        }
-        _ => {}
-    }
+    bb.term
+        .remap_uses(|tv| local_remap.get(&tv).copied().unwrap_or(tv));
 
     let mut rebuilt: Vec<IrInst> = Vec::with_capacity(bb.insts.len() + pending_loads.len());
     for inst in bb.insts.drain(..) {
@@ -1460,9 +1416,7 @@ fn demote_cross_block_ssa_to_locals(func: &mut IrFunction) -> bool {
         for inst in &bb.insts {
             inst.for_each_use(&mut record);
         }
-        if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term {
-            record(v);
-        }
+        bb.term.for_each_use(&mut record);
     }
 
     if cross_uses.is_empty() {
@@ -1573,14 +1527,11 @@ pub fn rematerialize_immutable_params(func: &mut IrFunction) -> bool {
                 }
             });
         }
-        match func.blocks[bi].term {
-            Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
-                if entry_param_loads.contains_key(&v) {
-                    used.insert(v);
-                }
+        func.blocks[bi].term.for_each_use(|v| {
+            if entry_param_loads.contains_key(&v) {
+                used.insert(v);
             }
-            _ => {}
-        }
+        });
         if used.is_empty() {
             continue;
         }
@@ -1606,14 +1557,9 @@ pub fn rematerialize_immutable_params(func: &mut IrFunction) -> bool {
                 }
             });
         }
-        match &mut func.blocks[bi].term {
-            Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
-                if let Some(&nv) = local_remap.get(v) {
-                    *v = nv;
-                }
-            }
-            _ => {}
-        }
+        func.blocks[bi]
+            .term
+            .remap_uses(|v| local_remap.get(&v).copied().unwrap_or(v));
         let insert_at = func.blocks[bi]
             .insts
             .iter()

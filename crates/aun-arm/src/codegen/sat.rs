@@ -293,30 +293,19 @@ fn replace_val_everywhere(func: &mut IrFunction, from: ValueId, to: ValueId) {
                 }
             });
         }
-        match &mut bb.term {
-            Terminator::Branch { cond, .. } | Terminator::Return(Some(cond)) if *cond == from => {
-                *cond = to;
-            }
-            _ => {}
-        }
+        bb.term.remap_uses(|v| if v == from { to } else { v });
     }
 }
 
 fn build_preds(func: &IrFunction) -> HashMap<BlockId, Vec<BlockId>> {
     let mut preds: HashMap<BlockId, Vec<BlockId>> = HashMap::new();
     for bb in &func.blocks {
-        match bb.term {
-            Terminator::Goto(t) => preds.entry(t).or_default().push(bb.id),
-            Terminator::Branch {
-                then_bb, else_bb, ..
-            } => {
-                preds.entry(then_bb).or_default().push(bb.id);
-                if else_bb != then_bb {
-                    preds.entry(else_bb).or_default().push(bb.id);
-                }
+        bb.term.for_each_succ(|t| {
+            let entry = preds.entry(t).or_default();
+            if !entry.contains(&bb.id) {
+                entry.push(bb.id);
             }
-            Terminator::Return(_) | Terminator::Unreachable => {}
-        }
+        });
     }
     preds
 }

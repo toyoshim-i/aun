@@ -1022,6 +1022,11 @@ impl<'a> Codegen<'a> {
             Terminator::Unreachable => {
                 let _ = writeln!(self.asm, "    jmp __aun_halt");
             }
+            Terminator::Switch(_) => {
+                return Err(
+                    "6502 codegen: Terminator::Switch must be lowered before codegen".to_string(),
+                );
+            }
         }
         Ok(())
     }

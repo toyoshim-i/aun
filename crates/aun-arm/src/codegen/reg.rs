@@ -1013,24 +1013,13 @@ impl<'a> Codegen<'a> {
             .collect();
         let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
         for (bi, blk) in func.blocks.iter().enumerate() {
-            match blk.term {
-                Terminator::Goto(t) => {
-                    if let Some(&ti) = bb_id_to_idx.get(&t) {
-                        succs[bi].push(ti);
-                    }
+            blk.term.for_each_succ(|t| {
+                if let Some(&ti) = bb_id_to_idx.get(&t)
+                    && !succs[bi].contains(&ti)
+                {
+                    succs[bi].push(ti);
                 }
-                Terminator::Branch {
-                    then_bb, else_bb, ..
-                } => {
-                    if let Some(&ti) = bb_id_to_idx.get(&then_bb) {
-                        succs[bi].push(ti);
-                    }
-                    if let Some(&ei) = bb_id_to_idx.get(&else_bb) {
-                        succs[bi].push(ei);
-                    }
-                }
-                Terminator::Return(_) | Terminator::Unreachable => {}
-            }
+            });
         }
 
         let mut uses: Vec<HashSet<usize>> = vec![HashSet::new(); n];

@@ -1083,12 +1083,9 @@ impl<'a> Codegen<'a> {
                 }
                 inst.for_each_use(|v| *total_uses.entry(v).or_default() += 1);
             }
-            match bb.term {
-                Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
-                    *total_uses.entry(v).or_default() += 1;
-                }
-                Terminator::Return(None) | Terminator::Goto(_) | Terminator::Unreachable => {}
-            }
+            bb.term.for_each_use(|v| {
+                *total_uses.entry(v).or_default() += 1;
+            });
         }
 
         // Function-wide cross-block register allocation into callee-saved `x20..x28` (#270).
@@ -1173,12 +1170,9 @@ impl<'a> Codegen<'a> {
                 }
                 inst.for_each_use(|v| *self.reg.bb_uses.entry(v).or_default() += 1);
             }
-            match bb.term {
-                Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
-                    *self.reg.bb_uses.entry(v).or_default() += 1;
-                }
-                Terminator::Return(None) | Terminator::Goto(_) | Terminator::Unreachable => {}
-            }
+            bb.term.for_each_use(|v| {
+                *self.reg.bb_uses.entry(v).or_default() += 1;
+            });
             for inst in &bb.insts {
                 if matches!(inst, IrInst::Phi { .. }) {
                     continue;
@@ -1707,6 +1701,11 @@ impl<'a> Codegen<'a> {
             }
             Terminator::Unreachable => {
                 let _ = writeln!(self.asm, "    brk #1");
+            }
+            Terminator::Switch(_) => {
+                unreachable!(
+                    "Terminator::Switch must be lowered by aun_ir::pipeline before codegen"
+                )
             }
         }
     }
