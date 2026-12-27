@@ -1,7 +1,7 @@
 use super::*;
 use crate::cfg::Cfg;
 use crate::*;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 /// Converts dead count-up `u16` induction variables (`i = start; i < limit; i += 1`) into
 /// `u16` countdowns (`rem = limit -| start; rem != 0; rem -= 1`) so Z80 codegen keeps `rem`
@@ -18,48 +18,18 @@ pub fn convert_u16_countup_to_countdown(func: &mut IrFunction) -> bool {
 
     loop {
         let cfg = Cfg::build(func);
-        let Some(entry_id) = cfg.entry_block() else {
+        let Some(lp) = super::scev::next_unprocessed_single_latch_loop(&cfg, &processed_headers)
+        else {
             break;
         };
-
-        let mut by_header: HashMap<BlockId, (Vec<BlockId>, BTreeSet<BlockId>)> = HashMap::new();
-        for lp in cfg.natural_loops() {
-            let entry = by_header
-                .entry(lp.header)
-                .or_insert_with(|| (Vec::new(), BTreeSet::new()));
-            entry.0.push(lp.latch);
-            entry.1.extend(&lp.body);
-        }
-        let mut loops: Vec<(BlockId, BlockId, BTreeSet<BlockId>)> = by_header
-            .into_iter()
-            .filter_map(|(h, (latches, body))| {
-                (h != entry_id && latches.len() == 1 && !processed_headers.contains(&h))
-                    .then_some((h, latches[0], body))
-            })
-            .collect();
-        loops.sort_by_key(|(h, _, body)| (body.len(), *h));
-
-        let Some((header, latch, body)) = loops.into_iter().next() else {
-            break;
-        };
+        let (header, latch, body) = (lp.header, lp.latch, lp.body);
         processed_headers.insert(header);
 
-        let outside_preds: Vec<BlockId> = cfg
-            .preds(header)
-            .iter()
-            .copied()
-            .filter(|p| !body.contains(p))
-            .collect();
-        if outside_preds.len() != 1 {
+        let Some(pre_or_guard_id) = lp.preheader else {
             continue;
-        }
-        let pre_or_guard_id = outside_preds[0];
-        let bb_idx_map: HashMap<BlockId, usize> = func
-            .blocks
-            .iter()
-            .enumerate()
-            .map(|(i, b)| (b.id, i))
-            .collect();
+        };
+        let facts = super::scev::FnLoopFacts::collect(func);
+        let bb_idx_map = &facts.bb_idx;
         let (Some(&hdr_idx), Some(&latch_idx), Some(&pg_idx)) = (
             bb_idx_map.get(&header),
             bb_idx_map.get(&latch),
@@ -69,34 +39,10 @@ pub fn convert_u16_countup_to_countdown(func: &mut IrFunction) -> bool {
         };
 
         let escaped = func.escaped_locals();
-        let mut consts: HashMap<ValueId, i64> = HashMap::new();
-        let mut def_bb: HashMap<ValueId, BlockId> = HashMap::new();
-        let mut val_uses: HashMap<ValueId, usize> = HashMap::new();
-        for bb in &func.blocks {
-            for inst in &bb.insts {
-                if let Some(d) = inst.dst() {
-                    def_bb.insert(d, bb.id);
-                }
-                if let IrInst::ConstInt { dst, val, .. } = inst {
-                    consts.insert(*dst, *val);
-                }
-                inst.for_each_use(|v| *val_uses.entry(v).or_insert(0) += 1);
-            }
-            if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term {
-                *val_uses.entry(v).or_insert(0) += 1;
-            }
-        }
-
-        let mut body_slot_stores: HashSet<SlotId> = HashSet::new();
-        for &bid in &body {
-            if let Some(&bi) = bb_idx_map.get(&bid) {
-                for inst in &func.blocks[bi].insts {
-                    if let IrInst::StoreLocal { slot, .. } = inst {
-                        body_slot_stores.insert(*slot);
-                    }
-                }
-            }
-        }
+        let consts = &facts.consts;
+        let def_bb = &facts.def_bb;
+        let val_uses = &facts.val_uses;
+        let body_slot_stores = facts.body_slot_stores(func, &body);
 
         let is_u16_slot =
             |slot: SlotId| -> bool { func.locals.iter().any(|l| l.id == slot && l.ty == u16t) };
@@ -132,23 +78,7 @@ pub fn convert_u16_countup_to_countdown(func: &mut IrFunction) -> bool {
                 continue;
             }
             let hdr_defs: HashSet<ValueId> = hdr_insts.iter().filter_map(|i| i.dst()).collect();
-            let hdr_used_outside = func.blocks.iter().any(|bb| {
-                bb.id != header
-                    && (bb.insts.iter().any(|inst| {
-                        let mut hit = false;
-                        inst.for_each_use(|v| {
-                            if hdr_defs.contains(&v) {
-                                hit = true;
-                            }
-                        });
-                        hit
-                    }) || matches!(
-                        bb.term,
-                        Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. }
-                        if hdr_defs.contains(&v)
-                    ))
-            });
-            if hdr_used_outside {
+            if super::scev::defs_used_outside_block(func, header, &hdr_defs) {
                 continue;
             }
             let Some(IrInst::BinOp {
@@ -184,7 +114,7 @@ pub fn convert_u16_countup_to_countdown(func: &mut IrFunction) -> bool {
             // Any other start counts `limit -| start` times: the saturating difference is zero
             // exactly when `start >= limit` would skip the loop.
             let starts_at_zero =
-                find_loop_iv_init(func, &cfg, pre_or_guard_id, iv_slot, &consts) == Some(0);
+                find_loop_iv_init(func, &cfg, pre_or_guard_id, iv_slot, consts) == Some(0);
 
             // Check `limit` (`rhs`) can be materialized in `pre_or_guard_id`.
             struct CanInvHdrCtx<'a> {
@@ -222,7 +152,7 @@ pub fn convert_u16_countup_to_countdown(func: &mut IrFunction) -> bool {
                 pre_id: pre_or_guard_id,
                 iv_slot,
                 cfg: &cfg,
-                def_bb: &def_bb,
+                def_bb,
                 hdr_by_dst: &hdr_by_dst,
                 escaped: &escaped,
                 body_slot_stores: &body_slot_stores,
@@ -327,7 +257,7 @@ pub fn convert_u16_countup_to_countdown(func: &mut IrFunction) -> bool {
             let pre_limit_v = emit_hdr_val(
                 *rhs,
                 header,
-                &def_bb,
+                def_bb,
                 &hdr_by_dst,
                 &mut val_map,
                 &mut pre_extra,
@@ -637,8 +567,7 @@ pub fn convert_u16_countup_to_countdown(func: &mut IrFunction) -> bool {
                 let Some(bc) = bound_const else {
                     continue;
                 };
-                let Some(start_c) =
-                    find_loop_iv_init(func, &cfg, pre_or_guard_id, iv_slot, &consts)
+                let Some(start_c) = find_loop_iv_init(func, &cfg, pre_or_guard_id, iv_slot, consts)
                 else {
                     continue;
                 };
@@ -672,7 +601,7 @@ pub fn convert_u16_countup_to_countdown(func: &mut IrFunction) -> bool {
                     let pid = cfg.preds(pre_or_guard_id)[0];
                     if let Some(&pidx) = bb_idx_map.get(&pid)
                         && matches!(func.blocks[pidx].term, Terminator::Goto(t) if t == pre_or_guard_id)
-                        && find_loop_iv_init(func, &cfg, pid, iv_slot, &consts) == Some(0)
+                        && find_loop_iv_init(func, &cfg, pid, iv_slot, consts) == Some(0)
                     {
                         init_bb_opt = Some(pidx);
                     }
@@ -939,31 +868,12 @@ pub fn narrow_live_u8_ranged_u16_ivs(func: &mut IrFunction) -> bool {
 
     loop {
         let cfg = Cfg::build(func);
-        let Some(entry_id) = cfg.entry_block() else {
-            break;
-        };
-
         let all_nat_loops = cfg.natural_loops();
-        let mut by_header: HashMap<BlockId, (Vec<BlockId>, BTreeSet<BlockId>)> = HashMap::new();
-        for lp in all_nat_loops {
-            let entry = by_header
-                .entry(lp.header)
-                .or_insert_with(|| (Vec::new(), BTreeSet::new()));
-            entry.0.push(lp.latch);
-            entry.1.extend(&lp.body);
-        }
-        let mut loops: Vec<(BlockId, BlockId, BTreeSet<BlockId>)> = by_header
-            .into_iter()
-            .filter_map(|(h, (latches, body))| {
-                (h != entry_id && latches.len() == 1 && !processed_headers.contains(&h))
-                    .then_some((h, latches[0], body))
-            })
-            .collect();
-        loops.sort_by_key(|(h, _, body)| (body.len(), *h));
-
-        let Some((header, latch, body)) = loops.into_iter().next() else {
+        let Some(lp) = super::scev::next_unprocessed_single_latch_loop(&cfg, &processed_headers)
+        else {
             break;
         };
+        let (header, latch, body) = (lp.header, lp.latch, lp.body);
         processed_headers.insert(header);
 
         let bb_idx_map: HashMap<BlockId, usize> = func
@@ -1477,26 +1387,10 @@ pub fn narrow_u16_countup_ivs(func: &mut IrFunction) -> bool {
 
     loop {
         let cfg = Cfg::build(func);
-        let Some(entry_id) = cfg.entry_block() else {
-            break;
-        };
-        let mut by_header: HashMap<BlockId, (Vec<BlockId>, BTreeSet<BlockId>)> = HashMap::new();
-        for lp in cfg.natural_loops() {
-            let entry = by_header
-                .entry(lp.header)
-                .or_insert_with(|| (Vec::new(), BTreeSet::new()));
-            entry.0.push(lp.latch);
-            entry.1.extend(&lp.body);
-        }
-        let mut loops: Vec<(BlockId, BTreeSet<BlockId>)> = by_header
+        let Some((header, _, body)) = super::scev::collect_loops_by_header(&cfg)
             .into_iter()
-            .filter_map(|(h, (_, body))| {
-                (h != entry_id && !processed_headers.contains(&h)).then_some((h, body))
-            })
-            .collect();
-        loops.sort_by_key(|(h, body)| (body.len(), *h));
-
-        let Some((header, body)) = loops.into_iter().next() else {
+            .find(|(h, _, _)| !processed_headers.contains(h))
+        else {
             break;
         };
         processed_headers.insert(header);

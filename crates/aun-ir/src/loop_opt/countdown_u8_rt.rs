@@ -186,38 +186,15 @@ pub(super) fn convert_runtime_u8_trip_counters_to_countdown(func: &mut IrFunctio
     let mut processed: HashSet<BlockId> = HashSet::new();
     loop {
         let cfg = cfg::Cfg::build(func);
-        let Some(entry_id) = cfg.entry_block() else {
+        let Some(lp) = super::scev::next_unprocessed_single_latch_loop(&cfg, &processed) else {
             break;
         };
-        let mut by_header: HashMap<BlockId, (Vec<BlockId>, BTreeSet<BlockId>)> = HashMap::new();
-        for lp in cfg.natural_loops() {
-            let e = by_header.entry(lp.header).or_default();
-            e.0.push(lp.latch);
-            e.1.extend(&lp.body);
-        }
-        let mut loops: Vec<(BlockId, BlockId, BTreeSet<BlockId>)> = by_header
-            .into_iter()
-            .filter_map(|(h, (latches, body))| {
-                (h != entry_id && latches.len() == 1 && !processed.contains(&h))
-                    .then_some((h, latches[0], body))
-            })
-            .collect();
-        loops.sort_by_key(|(h, _, body)| (body.len(), *h));
-        let Some((header, latch, body)) = loops.into_iter().next() else {
-            break;
-        };
+        let (header, latch, body) = (lp.header, lp.latch, lp.body);
         processed.insert(header);
 
-        let outside_preds: Vec<BlockId> = cfg
-            .preds(header)
-            .iter()
-            .copied()
-            .filter(|p| !body.contains(p))
-            .collect();
-        if outside_preds.len() != 1 {
+        let Some(guard_id) = lp.preheader else {
             continue;
-        }
-        let guard_id = outside_preds[0];
+        };
         let bb_idx: HashMap<BlockId, usize> = func
             .blocks
             .iter()
@@ -933,41 +910,18 @@ pub(super) fn normalize_u8_countdown_break_loops(func: &mut IrFunction) -> bool 
 
     loop {
         let cfg = cfg::Cfg::build(func);
-        let Some(entry_id) = cfg.entry_block() else {
+        let Some(lp) = super::scev::next_unprocessed_single_latch_loop(&cfg, &processed) else {
             break;
         };
-        let mut by_header: HashMap<BlockId, (Vec<BlockId>, BTreeSet<BlockId>)> = HashMap::new();
-        for lp in cfg.natural_loops() {
-            let e = by_header.entry(lp.header).or_default();
-            e.0.push(lp.latch);
-            e.1.extend(&lp.body);
-        }
-        let mut loops: Vec<(BlockId, BlockId, BTreeSet<BlockId>)> = by_header
-            .into_iter()
-            .filter_map(|(h, (latches, body))| {
-                (h != entry_id && latches.len() == 1 && !processed.contains(&h))
-                    .then_some((h, latches[0], body))
-            })
-            .collect();
-        loops.sort_by_key(|(h, _, body)| (body.len(), *h));
-        let Some((header, latch, body)) = loops.into_iter().next() else {
-            break;
-        };
+        let (header, latch, body) = (lp.header, lp.latch, lp.body);
         processed.insert(header);
 
         if latch == header {
             continue;
         }
-        let outside_preds: Vec<BlockId> = cfg
-            .preds(header)
-            .iter()
-            .copied()
-            .filter(|p| !body.contains(p))
-            .collect();
-        if outside_preds.len() != 1 {
+        let Some(pre_id) = lp.preheader else {
             continue;
-        }
-        let pre_id = outside_preds[0];
+        };
         let bb_idx: HashMap<BlockId, usize> = func
             .blocks
             .iter()

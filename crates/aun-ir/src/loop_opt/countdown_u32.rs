@@ -12,7 +12,7 @@
 use super::*;
 use crate::cfg::Cfg;
 use crate::*;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 /// Converts dead `u32` count-up loops (`i = 0; i < bound; i += 1|2`) into rotated `u32`
 /// countdown loops (`rem = trips; rem -= 1; rem != 0`).
@@ -26,45 +26,19 @@ pub fn convert_u32_countup_to_countdown(func: &mut IrFunction) -> bool {
 
     loop {
         let cfg = Cfg::build(func);
-        let Some(entry_id) = cfg.entry_block() else {
+        let Some(lp) = super::scev::next_unprocessed_single_latch_loop(&cfg, &processed_headers)
+        else {
             break;
         };
-
-        let mut by_header: HashMap<BlockId, (Vec<BlockId>, BTreeSet<BlockId>)> = HashMap::new();
-        for lp in cfg.natural_loops() {
-            let entry = by_header
-                .entry(lp.header)
-                .or_insert_with(|| (Vec::new(), BTreeSet::new()));
-            entry.0.push(lp.latch);
-            entry.1.extend(&lp.body);
-        }
-        let mut loops: Vec<(BlockId, BlockId, BTreeSet<BlockId>)> = by_header
-            .into_iter()
-            .filter_map(|(h, (latches, body))| {
-                (h != entry_id && latches.len() == 1 && !processed_headers.contains(&h))
-                    .then_some((h, latches[0], body))
-            })
-            .collect();
-        loops.sort_by_key(|(h, _, body)| (body.len(), *h));
-
-        let Some((header, latch, body)) = loops.into_iter().next() else {
-            break;
-        };
+        let (header, latch, body) = (lp.header, lp.latch, lp.body);
         processed_headers.insert(header);
 
         if header == latch {
             continue;
         }
-        let outside_preds: Vec<BlockId> = cfg
-            .preds(header)
-            .iter()
-            .copied()
-            .filter(|p| !body.contains(p))
-            .collect();
-        if outside_preds.len() != 1 {
+        let Some(preheader_id) = lp.preheader else {
             continue;
-        }
-        let preheader_id = outside_preds[0];
+        };
         let bb_idx_map: HashMap<BlockId, usize> = func
             .blocks
             .iter()
@@ -246,23 +220,7 @@ pub fn convert_u32_countup_to_countdown(func: &mut IrFunction) -> bool {
             .filter_map(|i| i.dst())
             .filter(|&d| d != iv_hdr_val)
             .collect();
-        let hdr_other_used_outside = func.blocks.iter().any(|bb| {
-            bb.id != header
-                && (bb.insts.iter().any(|inst| {
-                    let mut hit = false;
-                    inst.for_each_use(|v| {
-                        if hdr_other_defs.contains(&v) {
-                            hit = true;
-                        }
-                    });
-                    hit
-                }) || matches!(
-                    bb.term,
-                    Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. }
-                    if hdr_other_defs.contains(&v)
-                ))
-        });
-        if hdr_other_used_outside {
+        if super::scev::defs_used_outside_block(func, header, &hdr_other_defs) {
             continue;
         }
 
@@ -602,75 +560,31 @@ pub fn hoist_dead_counted_loop_slot_ivs(func: &mut IrFunction, is_release: bool)
         return false;
     }
     let cfg = Cfg::build(func);
-    let Some(entry_id) = cfg.entry_block() else {
-        return false;
-    };
-    let bb_idx: HashMap<BlockId, usize> = func
-        .blocks
-        .iter()
-        .enumerate()
-        .map(|(i, b)| (b.id, i))
-        .collect();
+    let facts = super::scev::FnLoopFacts::collect(func);
+    let bb_idx = &facts.bb_idx;
+    let const_ints = &facts.consts;
 
-    let mut const_ints: HashMap<ValueId, i64> = HashMap::new();
     let mut escaped: HashSet<SlotId> = HashSet::new();
     for b in &func.blocks {
         for inst in &b.insts {
-            match inst {
-                IrInst::ConstInt { dst, val, .. } => {
-                    const_ints.insert(*dst, *val);
-                }
-                IrInst::AddrLocal { slot, .. } => {
-                    escaped.insert(*slot);
-                }
-                _ => {}
+            if let IrInst::AddrLocal { slot, .. } = inst {
+                escaped.insert(*slot);
             }
         }
     }
 
     let natural_loops = cfg.natural_loops();
-    let mut by_header: HashMap<BlockId, (Vec<BlockId>, BTreeSet<BlockId>)> = HashMap::new();
-    for lp in natural_loops {
-        let entry = by_header
-            .entry(lp.header)
-            .or_insert_with(|| (Vec::new(), BTreeSet::new()));
-        entry.0.push(lp.latch);
-        entry.1.extend(&lp.body);
-    }
-
-    let mut loops: Vec<(BlockId, BlockId, BTreeSet<BlockId>)> = by_header
+    let loops: Vec<super::scev::SingleLatchLoop> = super::scev::collect_single_latch_loops(&cfg)
         .into_iter()
-        .filter_map(|(h, (latches, body))| {
-            (h != entry_id && latches.len() == 1 && latches[0] != h)
-                .then_some((h, latches[0], body))
-        })
+        .filter(|lp| lp.latch != lp.header)
         .collect();
-    loops.sort_by_key(|(h, _, body)| (body.len(), *h));
-
-    let fits_int = |val: i64, it: IntType| -> bool {
-        let bits = it.byte_size() * 8;
-        if it.is_signed() {
-            let min = -(1i128 << (bits - 1));
-            let max = (1i128 << (bits - 1)) - 1;
-            (min..=max).contains(&(val as i128))
-        } else {
-            let max = (1i128 << bits) - 1;
-            (0..=max).contains(&(val as i128))
-        }
-    };
 
     let mut changed = false;
-    for (header, latch, body) in loops {
-        let preds = cfg.preds(header);
-        let outside_preds: Vec<BlockId> = preds
-            .iter()
-            .copied()
-            .filter(|p| !body.contains(p))
-            .collect();
-        if outside_preds.len() != 1 {
+    for lp in loops {
+        let Some(preheader) = lp.preheader else {
             continue;
-        }
-        let preheader = outside_preds[0];
+        };
+        let (header, latch, body) = (lp.header, lp.latch, lp.body);
         let Some(&h_bi) = bb_idx.get(&header) else {
             continue;
         };
@@ -713,23 +627,12 @@ pub fn hoist_dead_counted_loop_slot_ivs(func: &mut IrFunction, is_release: bool)
         }
 
         // Identify exact constant trip count from `header`'s branch condition.
-        let Some((cnt_load, excl_bound)) = func.blocks[h_bi].insts.iter().find_map(|inst| {
-            let IrInst::BinOp {
-                dst, op, lhs, rhs, ..
-            } = inst
-            else {
-                return None;
-            };
-            if *dst != cond {
-                return None;
-            }
-            let bound_c = *const_ints.get(rhs)?;
-            match (op, then_in) {
-                (IrBinOp::Lt, true) | (IrBinOp::Ge, false) => Some((*lhs, bound_c)),
-                (IrBinOp::Le, true) | (IrBinOp::Gt, false) => Some((*lhs, bound_c.checked_add(1)?)),
-                _ => None,
-            }
-        }) else {
+        let Some((cnt_load, excl_bound)) = super::scev::match_const_excl_bound(
+            &func.blocks[h_bi].insts,
+            cond,
+            then_in,
+            const_ints,
+        ) else {
             continue;
         };
 
@@ -759,7 +662,10 @@ pub fn hoist_dead_counted_loop_slot_ivs(func: &mut IrFunction, is_release: bool)
         }) else {
             continue;
         };
-        if !fits_int(init_c, cnt_it) || !fits_int(excl_bound, cnt_it) || excl_bound <= init_c {
+        if !super::scev::fits_int(init_c, cnt_it)
+            || !super::scev::fits_int(excl_bound, cnt_it)
+            || excl_bound <= init_c
+        {
             continue;
         }
 
@@ -792,72 +698,19 @@ pub fn hoist_dead_counted_loop_slot_ivs(func: &mut IrFunction, is_release: bool)
             continue;
         }
 
-        type ChainResult = (i64, ArithMode, Vec<(usize, ValueId)>);
-        let trace_chain = |blocks: &[BasicBlock],
-                           start_v: ValueId,
-                           end_v: ValueId,
-                           require_wrapping: bool|
-         -> Option<ChainResult> {
-            let mut cur = end_v;
-            let mut total: i64 = 0;
-            let mut mode_out = ArithMode::Wrapping;
-            let mut chain: Vec<(usize, ValueId)> = Vec::new();
-            for _ in 0..16 {
-                if cur == start_v {
-                    return (!chain.is_empty()).then_some((total, mode_out, chain));
-                }
-                let step = body.iter().find_map(|&b_id| {
-                    let bi = *bb_idx.get(&b_id)?;
-                    if nested_blocks.contains(&b_id) || !cfg.dominates(b_id, latch) {
-                        return None;
-                    }
-                    blocks[bi].insts.iter().find_map(|inst| {
-                        let IrInst::BinOp {
-                            dst,
-                            op,
-                            mode,
-                            lhs,
-                            rhs,
-                            ..
-                        } = inst
-                        else {
-                            return None;
-                        };
-                        if *dst != cur || !matches!(op, IrBinOp::Add | IrBinOp::Sub) {
-                            return None;
-                        }
-                        if require_wrapping && *mode != ArithMode::Wrapping && !is_release {
-                            return None;
-                        }
-                        let (prev, delta) = if let Some(&c) = const_ints.get(rhs) {
-                            (
-                                *lhs,
-                                if *op == IrBinOp::Add {
-                                    c
-                                } else {
-                                    c.checked_neg()?
-                                },
-                            )
-                        } else if *op == IrBinOp::Add
-                            && let Some(&c) = const_ints.get(lhs)
-                        {
-                            (*rhs, c)
-                        } else {
-                            return None;
-                        };
-                        Some((bi, prev, delta, *mode))
-                    })
-                })?;
-                let (bi, prev, delta, m) = step;
-                total = total.checked_add(delta)?;
-                mode_out = m;
-                chain.push((bi, cur));
-                cur = prev;
-            }
-            None
-        };
-
-        let Some((step_c, _, _)) = trace_chain(&func.blocks, cnt_load, cnt_next_v, false) else {
+        let Some((step_c, _, _)) = super::scev::trace_affine_step_chain(
+            &func.blocks,
+            &cfg,
+            &body,
+            latch,
+            bb_idx,
+            const_ints,
+            cnt_load,
+            cnt_next_v,
+            Some(&nested_blocks),
+            false,
+            is_release,
+        ) else {
             continue;
         };
         if step_c <= 0 {
@@ -917,9 +770,19 @@ pub fn hoist_dead_counted_loop_slot_ivs(func: &mut IrFunction, is_release: bool)
                 continue;
             }
 
-            let Some((signed_stride, upd_mode, chain)) =
-                trace_chain(&func.blocks, dead_load, next_v, true)
-            else {
+            let Some((signed_stride, upd_mode, chain)) = super::scev::trace_affine_step_chain(
+                &func.blocks,
+                &cfg,
+                &body,
+                latch,
+                bb_idx,
+                const_ints,
+                dead_load,
+                next_v,
+                Some(&nested_blocks),
+                true,
+                is_release,
+            ) else {
                 continue;
             };
             let (upd_op, stride_c) = if signed_stride >= 0 {
@@ -933,7 +796,7 @@ pub fn hoist_dead_counted_loop_slot_ivs(func: &mut IrFunction, is_release: bool)
             let Some(total_delta) = stride_c.checked_mul(trip_count) else {
                 continue;
             };
-            if !fits_int(total_delta, it) {
+            if !super::scev::fits_int(total_delta, it) {
                 continue;
             }
 

@@ -12,6 +12,7 @@ mod mem_coalesce;
 mod nonzero_guard;
 mod osr_byte_copy;
 mod reassoc_shift;
+pub mod scev;
 mod sink_schedule;
 mod smc;
 mod unroll;
