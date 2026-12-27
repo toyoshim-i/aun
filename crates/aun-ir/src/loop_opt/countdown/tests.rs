@@ -282,3 +282,122 @@ fn rotates_ssa_phi_header_loop_runtime_and_const_bound() {
     };
     crate::verify::verify_program(&prog).expect("rotated SSA MIR must verify");
 }
+
+#[test]
+fn non_countdown_loop_consuming_header_load_is_not_rotated() {
+    let u8t = IrType::Int(IntType::U8);
+    let mut func = IrFunction {
+        id: 0,
+        name: "copy_loop".into(),
+        is_pub: true,
+        inline_hint: Default::default(),
+        is_hot: false,
+        branch_hints: Default::default(),
+        unroll_hints: Default::default(),
+        param_count: 0,
+        locals: vec![LocalSlot {
+            id: 0,
+            name: "i".into(),
+            ty: u8t.clone(),
+            mutable: true,
+        }],
+        ret_ty: IrType::Unit,
+        is_test: false,
+        expected_panic: None,
+        is_reentrant: false,
+        interrupt_source: None,
+        isr_using: None,
+        requires_banks: vec![],
+        requires_di: false,
+        overlay_state: None,
+        owner_state: None,
+        mock_target: None,
+        export_name: None,
+        cycle_budget: None,
+        loop_bounds: HashMap::new(),
+        blocks: vec![
+            BasicBlock {
+                id: 0,
+                insts: vec![
+                    IrInst::ConstInt {
+                        dst: 0,
+                        val: 0,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::StoreLocal {
+                        slot: 0,
+                        val: 0,
+                        ty: u8t.clone(),
+                    },
+                ],
+                term: Terminator::Goto(1),
+            },
+            BasicBlock {
+                id: 1,
+                insts: vec![
+                    IrInst::LoadLocal {
+                        dst: 1,
+                        slot: 0,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::ConstInt {
+                        dst: 2,
+                        val: 64,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::BinOp {
+                        dst: 3,
+                        op: IrBinOp::Lt,
+                        mode: ArithMode::Wrapping,
+                        ty: u8t.clone(),
+                        lhs: 1,
+                        rhs: 2,
+                        site_id: 0,
+                    },
+                ],
+                term: Terminator::Branch {
+                    cond: 3,
+                    then_bb: 2,
+                    else_bb: 3,
+                },
+            },
+            BasicBlock {
+                id: 2,
+                insts: vec![
+                    // Body consumes header `LoadLocal` value `1` directly.
+                    IrInst::ConstInt {
+                        dst: 4,
+                        val: 1,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::BinOp {
+                        dst: 5,
+                        op: IrBinOp::Add,
+                        mode: ArithMode::Wrapping,
+                        ty: u8t.clone(),
+                        lhs: 1,
+                        rhs: 4,
+                        site_id: 1,
+                    },
+                    IrInst::StoreLocal {
+                        slot: 0,
+                        val: 5,
+                        ty: u8t,
+                    },
+                ],
+                term: Terminator::Goto(1),
+            },
+            BasicBlock {
+                id: 3,
+                insts: vec![],
+                term: Terminator::Return(None),
+            },
+        ],
+        next_val: 6,
+    };
+
+    assert!(
+        !rotate_counted_loops(&mut func),
+        "general counted loops consuming a header LoadLocal should remain top-tested"
+    );
+}

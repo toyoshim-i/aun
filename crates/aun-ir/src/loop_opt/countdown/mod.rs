@@ -583,10 +583,16 @@ pub(super) fn rotate_counted_loops_with_ranges(
             latch,
             &func.blocks[latch_idx].insts,
         );
+        // Only rematerialize header `LoadLocal`s into `then_bb` for `u8` countdown loops
+        // (`while rem != 0 { ...; rem -= 1; }`). Rotating general loops whose body consumes
+        // header loads duplicates the load, keeps the header guard live, and turns the loop
+        // preheader into a conditional branch (blocking `cluster_osr` and 6502 X-counter loops).
         let should_rotate = !hdr_nonconst_used_outside
-            && ((!hdr_any_used_outside && entry_ok)
-                || (hdr_insts.len() <= 3 && body.len() <= 3 && (!size_mode || !is_wide_cmp))
-                || ((is_dead_runtime_u8_lt_cmp || is_u8_countdown_loop) && body.len() <= 8));
+            && ((hdr_loads_used_in_body.is_empty()
+                && ((!hdr_any_used_outside && entry_ok)
+                    || (hdr_insts.len() <= 3 && body.len() <= 3 && (!size_mode || !is_wide_cmp))
+                    || (is_dead_runtime_u8_lt_cmp && body.len() <= 8)))
+                || (is_u8_countdown_loop && body.len() <= 8));
         if !should_rotate {
             continue;
         }
