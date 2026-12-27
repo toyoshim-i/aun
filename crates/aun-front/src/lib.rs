@@ -4,6 +4,7 @@ pub mod ast;
 pub mod check;
 pub mod diag;
 pub mod lexer;
+pub mod manifest;
 pub mod monomorph;
 pub mod parser;
 pub mod resolve;
@@ -107,7 +108,7 @@ pub fn analyze_files_with_overrides(
         };
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let mut stack = vec![canonical];
-        match load_and_expand_file_with_overrides(
+        let (file, file_diags) = load_and_expand_file_recover(
             file_id,
             &src,
             path,
@@ -117,20 +118,19 @@ pub fn analyze_files_with_overrides(
             &mut stack,
             &mut next_file_id,
             &mut source_map,
-        ) {
-            Ok(file) => {
-                parsed_files.push(file.clone());
-                let stem = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("unit")
-                    .to_string();
-                units.push((stem, file));
-            }
-            Err(diags) => {
-                diagnostics.extend(diags);
-                had_parse_error = true;
-            }
+        );
+        if !file_diags.is_empty() {
+            diagnostics.extend(file_diags);
+            had_parse_error = true;
+        }
+        if !file.items.is_empty() || !had_parse_error {
+            parsed_files.push(file.clone());
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("unit")
+                .to_string();
+            units.push((stem, file));
         }
     }
 
@@ -656,6 +656,47 @@ fn load_and_expand_file(
         next_file_id,
         source_map,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_and_expand_file_recover(
+    file_id: u16,
+    src: &str,
+    cur_path: &std::path::Path,
+    is_root: bool,
+    cfg: &mut CfgContext,
+    overrides: &HashMap<PathBuf, String>,
+    stack: &mut Vec<std::path::PathBuf>,
+    next_file_id: &mut u16,
+    source_map: &mut SourceMap,
+) -> (ast::File, Vec<Diagnostic>) {
+    source_map.set(file_id, cur_path.to_string_lossy().into_owned(), src);
+    let (parsed, mut diags) = Parser::parse_str_recover(file_id, src);
+    cfg.update_from_items(&parsed.items);
+    let items_after_expand = match expand_items(
+        parsed.items.clone(),
+        cur_path,
+        is_root,
+        cfg,
+        overrides,
+        stack,
+        next_file_id,
+        source_map,
+    ) {
+        Ok(expanded) => expanded,
+        Err(expand_diags) => {
+            diags.extend(expand_diags);
+            parsed.items
+        }
+    };
+    let filtered = match filter_cfg(items_after_expand.clone(), cfg) {
+        Ok(f) => f,
+        Err(cfg_diags) => {
+            diags.extend(cfg_diags);
+            items_after_expand
+        }
+    };
+    (ast::File { items: filtered }, diags)
 }
 
 #[allow(clippy::too_many_arguments)]

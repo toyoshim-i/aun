@@ -185,3 +185,33 @@ fn parses_loop_unroll_percentage_hints_and_rejects_invalid() {
         );
     }
 }
+
+#[test]
+fn parse_str_recover_preserves_surrounding_stmts_and_items_on_mid_edit_syntax_error() {
+    let src = r#"
+        struct Vec2 { x: u8, y: u8 }
+        fn work(v: &Vec2) -> u8 {
+            let a: u8 = v.x;
+            let b = v.;
+            let c: u8 = v.y;
+            a +% c
+        }
+        fn after() -> u8 { 42u8 }
+    "#;
+    let (file, diags) = Parser::parse_str_recover(0, src);
+    assert!(!diags.is_empty(), "expected syntax diagnostic for `v.;`");
+    // Struct + both functions must still be present in the recovered AST!
+    assert_eq!(file.items.len(), 3, "items: {:?}", file.items);
+    let Item::Fn(work) = &file.items[1] else {
+        panic!("expected recovered fn `work`");
+    };
+    assert!(
+        work.body.stmts.len() >= 2,
+        "expected statements before and after broken line to survive recovery, got {:?}",
+        work.body.stmts
+    );
+    assert!(
+        work.body.tail.is_some(),
+        "expected tail expression `a +% c` to survive recovery"
+    );
+}

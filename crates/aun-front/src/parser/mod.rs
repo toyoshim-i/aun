@@ -18,18 +18,28 @@ pub struct Parser {
 
 impl Parser {
     pub fn parse_str(file_id: u16, src: &str) -> Result<File, Vec<Diagnostic>> {
-        let tokens = Lexer::new(file_id, src).tokenize()?;
+        let (file, diagnostics) = Self::parse_str_recover(file_id, src);
+        if diagnostics.is_empty() {
+            Ok(file)
+        } else {
+            Err(diagnostics)
+        }
+    }
+
+    /// Parses `src` with statement- and item-level error recovery, always returning
+    /// whatever AST items and statements were recovered alongside any diagnostics.
+    pub fn parse_str_recover(file_id: u16, src: &str) -> (File, Vec<Diagnostic>) {
+        let tokens = match Lexer::new(file_id, src).tokenize() {
+            Ok(tokens) => tokens,
+            Err(diags) => return (File { items: Vec::new() }, diags),
+        };
         let mut parser = Self {
             tokens,
             pos: 0,
             diagnostics: Vec::new(),
         };
         let file = parser.parse_file();
-        if parser.diagnostics.is_empty() {
-            Ok(file)
-        } else {
-            Err(parser.diagnostics)
-        }
+        (file, parser.diagnostics)
     }
 
     fn peek(&self) -> &Token {

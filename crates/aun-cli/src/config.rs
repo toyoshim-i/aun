@@ -88,76 +88,9 @@ pub(crate) fn collect_asm_with_owner(
     Ok(())
 }
 
-pub(crate) fn strip_toml_comment(line: &str) -> &str {
-    let mut in_quotes = false;
-    let mut escaped = false;
-    for (idx, ch) in line.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' if in_quotes => escaped = true,
-            '"' => in_quotes = !in_quotes,
-            '#' if !in_quotes => return line[..idx].trim(),
-            _ => {}
-        }
-    }
-    line.trim()
-}
-
-pub(crate) fn extract_toml_string_list(rhs: &str) -> Vec<String> {
-    let inner = rhs.trim().trim_start_matches('[').trim_end_matches(']');
-    let mut out = Vec::new();
-    let mut chars = inner.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '"' {
-            let mut s = String::new();
-            let mut esc = false;
-            for c in chars.by_ref() {
-                if esc {
-                    s.push(c);
-                    esc = false;
-                } else if c == '\\' {
-                    esc = true;
-                } else if c == '"' {
-                    break;
-                } else {
-                    s.push(c);
-                }
-            }
-            if !s.is_empty() {
-                out.push(s);
-            }
-        }
-    }
-    out
-}
-
-pub(crate) fn extract_toml_string(rhs: &str) -> Option<String> {
-    let t = rhs.trim();
-    let quote = if t.starts_with('"') && t.ends_with('"') && t.len() >= 2 {
-        '"'
-    } else if t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2 {
-        '\''
-    } else {
-        return None;
-    };
-    let inner = &t[1..t.len() - 1];
-    let mut out = String::with_capacity(inner.len());
-    let mut esc = false;
-    for ch in inner.chars() {
-        if esc {
-            out.push(ch);
-            esc = false;
-        } else if quote == '"' && ch == '\\' {
-            esc = true;
-        } else {
-            out.push(ch);
-        }
-    }
-    Some(out)
-}
+pub(crate) use aun_front::manifest::{
+    extract_toml_string, extract_toml_string_list, join_toml_statements,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TomlSection {
@@ -304,33 +237,7 @@ pub(crate) fn parse_aun_toml(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
 
-    // Join multi-line `[ ... ]` key-value assignments into logical lines
-    let mut statements = Vec::new();
-    let mut pending = String::new();
-    let mut bracket_depth = 0usize;
-    for raw in text.lines() {
-        let stripped = strip_toml_comment(raw);
-        if stripped.is_empty() {
-            continue;
-        }
-        if !pending.is_empty() {
-            pending.push(' ');
-        }
-        pending.push_str(stripped);
-        for ch in stripped.chars() {
-            match ch {
-                '[' => bracket_depth += 1,
-                ']' => bracket_depth = bracket_depth.saturating_sub(1),
-                _ => {}
-            }
-        }
-        if bracket_depth == 0 {
-            statements.push(std::mem::take(&mut pending));
-        }
-    }
-    if !pending.is_empty() {
-        statements.push(pending);
-    }
+    let statements = join_toml_statements(&text);
 
     let mut section = TomlSection::Root;
     for stmt in statements {

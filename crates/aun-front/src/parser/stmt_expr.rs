@@ -1,5 +1,10 @@
 use super::*;
 
+enum BlockItem {
+    Stmt(Box<Stmt>),
+    Tail(Box<Expr>),
+}
+
 impl Parser {
     fn parse_loop_attrs(&mut self, attrs: &[Attr]) -> (Option<u32>, Option<u8>) {
         let mut max_iters = None;
@@ -77,287 +82,329 @@ impl Parser {
         space
     }
 
+    fn recover_to_stmt_boundary(&mut self, before_pos: usize) {
+        if self.pos == before_pos && !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof)
+        {
+            self.bump();
+        }
+        while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+            if self.eat(&TokenKind::Semi) {
+                break;
+            }
+            if matches!(
+                self.peek_kind(),
+                TokenKind::Let
+                    | TokenKind::Return
+                    | TokenKind::Break
+                    | TokenKind::Continue
+                    | TokenKind::While
+                    | TokenKind::Loop
+                    | TokenKind::For
+                    | TokenKind::Fn
+                    | TokenKind::Pub
+                    | TokenKind::Struct
+                    | TokenKind::Enum
+                    | TokenKind::Machine
+            ) {
+                break;
+            }
+            self.bump();
+        }
+    }
+
     pub(super) fn parse_block(&mut self) -> Option<Block> {
         let start = self.expect(&TokenKind::LBrace, "expected `{`")?.span;
         let mut stmts = Vec::new();
         let mut tail = None;
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
-            let stmt_attrs = if self.check(&TokenKind::Hash) {
-                self.parse_attrs()
-            } else {
-                Vec::new()
-            };
-            let is_let = matches!(self.peek_kind(), TokenKind::Let);
-            let is_loop = matches!(
-                self.peek_kind(),
-                TokenKind::While | TokenKind::Loop | TokenKind::For
-            );
-            if !stmt_attrs.is_empty() && !is_let && !is_loop {
-                self.diagnostics.push(Diagnostic::error(
-                    "statement attributes are only supported before `let`, `while`, `loop`, or `for`",
-                    stmt_attrs[0].span,
-                ));
-            }
-            let let_space = if !stmt_attrs.is_empty() && is_let {
-                self.parse_let_space(&stmt_attrs)
-            } else {
-                None
-            };
-            let (max_iters, unroll_pct) = if !stmt_attrs.is_empty() && is_loop {
-                self.parse_loop_attrs(&stmt_attrs)
-            } else {
-                (None, None)
-            };
-            match self.peek_kind() {
-                TokenKind::Let => {
-                    if let Some(s) = self.parse_let(let_space) {
-                        stmts.push(s);
-                    }
+            let before_pos = self.pos;
+            match self.parse_block_item() {
+                Some(BlockItem::Stmt(s)) => stmts.push(*s),
+                Some(BlockItem::Tail(e)) => {
+                    tail = Some(e);
+                    break;
                 }
-                TokenKind::Return => {
-                    let rstart = self.bump().span;
-                    let val = if self.check(&TokenKind::Semi) {
-                        None
-                    } else {
-                        Some(self.parse_expr(0)?)
-                    };
-                    let end = self
-                        .expect(&TokenKind::Semi, "expected `;` after `return`")?
-                        .span;
-                    stmts.push(Stmt::Return(
-                        val,
-                        Span::new(rstart.file_id, rstart.start, end.end),
-                    ));
-                }
-                TokenKind::Break => {
-                    let bstart = self.bump().span;
-                    let end = self
-                        .expect(&TokenKind::Semi, "expected `;` after `break`")?
-                        .span;
-                    stmts.push(Stmt::Break(Span::new(
-                        bstart.file_id,
-                        bstart.start,
-                        end.end,
-                    )));
-                }
-                TokenKind::Continue => {
-                    let cstart = self.bump().span;
-                    let end = self
-                        .expect(&TokenKind::Semi, "expected `;` after `continue`")?
-                        .span;
-                    stmts.push(Stmt::Continue(Span::new(
-                        cstart.file_id,
-                        cstart.start,
-                        end.end,
-                    )));
-                }
-                TokenKind::While => {
-                    let wstart = self.bump().span;
-                    let cond = self.parse_expr_no_struct()?;
-                    let body = self.parse_block()?;
-                    let span = Span::new(wstart.file_id, wstart.start, body.span.end);
-                    stmts.push(Stmt::While {
-                        cond,
-                        body,
-                        max_iters,
-                        unroll_pct,
-                        span,
-                    });
-                }
-                TokenKind::Loop => {
-                    let lstart = self.bump().span;
-                    let body = self.parse_block()?;
-                    let span = Span::new(lstart.file_id, lstart.start, body.span.end);
-                    stmts.push(Stmt::Loop {
-                        body,
-                        max_iters,
-                        unroll_pct,
-                        span,
-                    });
-                }
-                TokenKind::For => {
-                    let fstart = self.bump().span;
-                    let (var, _) = self.expect_ident("expected loop variable name")?;
-                    self.expect(&TokenKind::In, "expected `in` after loop variable")?;
-                    let start_expr = self.parse_expr_no_struct()?;
-                    if self.check(&TokenKind::LBrace)
-                        && let ExprKind::ArrayLit(elems) = &start_expr.kind
-                        && !elems.is_empty()
-                        && elems.iter().all(|e| matches!(e.kind, ExprKind::Ident(_)))
-                    {
-                        let banks: Vec<String> = elems
-                            .iter()
-                            .filter_map(|e| match &e.kind {
-                                ExprKind::Ident(s) => Some(s.clone()),
-                                _ => None,
-                            })
-                            .collect();
-                        let body = self.parse_block()?;
-                        let span = Span::new(fstart.file_id, fstart.start, body.span.end);
-                        stmts.push(Stmt::ForBank {
-                            var,
-                            banks,
-                            body,
-                            span,
-                        });
-                        continue;
-                    }
-                    if self.check(&TokenKind::LBrace)
-                        && let ExprKind::MethodCall {
-                            receiver,
-                            method,
-                            args,
-                        } = &start_expr.kind
-                        && args.is_empty()
-                        && matches!(
-                            method.as_str(),
-                            "digits_msd" | "digits_lsd" | "digits_msd_padded" | "digits_lsd_padded"
-                        )
-                    {
-                        let value = (**receiver).clone();
-                        let msd = method.starts_with("digits_msd");
-                        let padded = method.ends_with("_padded");
-                        let body = self.parse_block()?;
-                        let span = Span::new(fstart.file_id, fstart.start, body.span.end);
-                        stmts.push(Stmt::ForBcd {
-                            var,
-                            value,
-                            msd,
-                            padded,
-                            body,
-                            max_iters,
-                            unroll_pct,
-                            span,
-                        });
-                        continue;
-                    }
-                    if self.check(&TokenKind::LBrace)
-                        && let ExprKind::MethodCall {
-                            receiver,
-                            method,
-                            args,
-                        } = &start_expr.kind
-                        && args.is_empty()
-                        && matches!(method.as_str(), "iter_handles" | "iter_mut")
-                    {
-                        let by_ref = method == "iter_mut";
-                        let pool = (**receiver).clone();
-                        let body = self.parse_block()?;
-                        let span = Span::new(fstart.file_id, fstart.start, body.span.end);
-                        stmts.push(Stmt::ForPool {
-                            var,
-                            pool,
-                            by_ref,
-                            body,
-                            max_iters,
-                            unroll_pct,
-                            span,
-                        });
-                        continue;
-                    }
-                    if self.check(&TokenKind::LBrace) {
-                        let iterable = match &start_expr.kind {
-                            ExprKind::MethodCall {
-                                receiver,
-                                method,
-                                args,
-                            } if args.is_empty() && method == "iter" => (**receiver).clone(),
-                            _ => start_expr,
-                        };
-                        let body = self.parse_block()?;
-                        let span = Span::new(fstart.file_id, fstart.start, body.span.end);
-                        stmts.push(Stmt::ForIterable {
-                            var,
-                            iterable,
-                            by_ref_mut: false,
-                            body,
-                            max_iters,
-                            unroll_pct,
-                            span,
-                        });
-                        continue;
-                    }
-                    let inclusive = if self.eat(&TokenKind::DotDotEq) {
-                        true
-                    } else {
-                        self.expect(&TokenKind::DotDot, "expected `..` or `..=` in `for` range")?;
-                        false
-                    };
-                    let end_expr = self.parse_expr_no_struct()?;
-                    let body = self.parse_block()?;
-                    let span = Span::new(fstart.file_id, fstart.start, body.span.end);
-                    stmts.push(Stmt::For {
-                        var,
-                        start: start_expr,
-                        end: end_expr,
-                        inclusive,
-                        body,
-                        max_iters,
-                        unroll_pct,
-                        span,
-                    });
-                }
-                TokenKind::If
-                | TokenKind::Match
-                | TokenKind::LBrace
-                | TokenKind::With
-                | TokenKind::Unsafe => {
-                    // Block-like expression statements end at their closing `}` (as in Rust)
-                    // so a following `*x = v;` is not parsed as binary multiplication (#210).
-                    let expr = self.parse_primary(true)?;
-                    if self.eat(&TokenKind::Semi) {
-                        stmts.push(Stmt::Expr(expr));
-                    } else if self.check(&TokenKind::RBrace) {
-                        tail = Some(Box::new(expr));
-                    } else {
-                        stmts.push(Stmt::Expr(expr));
-                    }
-                }
-                TokenKind::Ident(s)
-                    if s == "critical" && matches!(self.peek_at(1), TokenKind::LBrace) =>
-                {
-                    let expr = self.parse_primary(true)?;
-                    if self.eat(&TokenKind::Semi) {
-                        stmts.push(Stmt::Expr(expr));
-                    } else if self.check(&TokenKind::RBrace) {
-                        tail = Some(Box::new(expr));
-                    } else {
-                        stmts.push(Stmt::Expr(expr));
-                    }
-                }
-                _ => {
-                    let expr = self.parse_expr(0)?;
-                    if let Some(op) = self.try_parse_assign_op() {
-                        let value = self.parse_expr(0)?;
-                        let end = self
-                            .expect(&TokenKind::Semi, "expected `;` after assignment")?
-                            .span;
-                        let span = Span::new(expr.span.file_id, expr.span.start, end.end);
-                        stmts.push(Stmt::Assign {
-                            target: expr,
-                            op,
-                            value,
-                            span,
-                        });
-                    } else if self.eat(&TokenKind::Semi) {
-                        stmts.push(Stmt::Expr(expr));
-                    } else if self.check(&TokenKind::RBrace) {
-                        tail = Some(Box::new(expr));
-                    } else {
-                        let span = self.peek().span;
-                        self.diagnostics
-                            .push(Diagnostic::error("expected `;` or `}`", span));
-                        break;
-                    }
+                None => {
+                    self.recover_to_stmt_boundary(before_pos);
                 }
             }
         }
-        let end = self.expect(&TokenKind::RBrace, "expected `}`")?.span;
+        let end = if let Some(tok) = self.expect(&TokenKind::RBrace, "expected `}`") {
+            tok.span
+        } else {
+            self.peek().span
+        };
         Some(Block {
             stmts,
             tail,
             span: Span::new(start.file_id, start.start, end.end),
         })
+    }
+
+    fn parse_block_item(&mut self) -> Option<BlockItem> {
+        let stmt_attrs = if self.check(&TokenKind::Hash) {
+            self.parse_attrs()
+        } else {
+            Vec::new()
+        };
+        let is_let = matches!(self.peek_kind(), TokenKind::Let);
+        let is_loop = matches!(
+            self.peek_kind(),
+            TokenKind::While | TokenKind::Loop | TokenKind::For
+        );
+        if !stmt_attrs.is_empty() && !is_let && !is_loop {
+            self.diagnostics.push(Diagnostic::error(
+                "statement attributes are only supported before `let`, `while`, `loop`, or `for`",
+                stmt_attrs[0].span,
+            ));
+        }
+        let let_space = if !stmt_attrs.is_empty() && is_let {
+            self.parse_let_space(&stmt_attrs)
+        } else {
+            None
+        };
+        let (max_iters, unroll_pct) = if !stmt_attrs.is_empty() && is_loop {
+            self.parse_loop_attrs(&stmt_attrs)
+        } else {
+            (None, None)
+        };
+        match self.peek_kind() {
+            TokenKind::Let => self
+                .parse_let(let_space)
+                .map(|s| BlockItem::Stmt(Box::new(s))),
+            TokenKind::Return => {
+                let rstart = self.bump().span;
+                let val = if self.check(&TokenKind::Semi) {
+                    None
+                } else {
+                    Some(self.parse_expr(0)?)
+                };
+                let end = self
+                    .expect(&TokenKind::Semi, "expected `;` after `return`")?
+                    .span;
+                Some(BlockItem::Stmt(Box::new(Stmt::Return(
+                    val,
+                    Span::new(rstart.file_id, rstart.start, end.end),
+                ))))
+            }
+            TokenKind::Break => {
+                let bstart = self.bump().span;
+                let end = self
+                    .expect(&TokenKind::Semi, "expected `;` after `break`")?
+                    .span;
+                Some(BlockItem::Stmt(Box::new(Stmt::Break(Span::new(
+                    bstart.file_id,
+                    bstart.start,
+                    end.end,
+                )))))
+            }
+            TokenKind::Continue => {
+                let cstart = self.bump().span;
+                let end = self
+                    .expect(&TokenKind::Semi, "expected `;` after `continue`")?
+                    .span;
+                Some(BlockItem::Stmt(Box::new(Stmt::Continue(Span::new(
+                    cstart.file_id,
+                    cstart.start,
+                    end.end,
+                )))))
+            }
+            TokenKind::While => {
+                let wstart = self.bump().span;
+                let cond = self.parse_expr_no_struct()?;
+                let body = self.parse_block()?;
+                let span = Span::new(wstart.file_id, wstart.start, body.span.end);
+                Some(BlockItem::Stmt(Box::new(Stmt::While {
+                    cond,
+                    body,
+                    max_iters,
+                    unroll_pct,
+                    span,
+                })))
+            }
+            TokenKind::Loop => {
+                let lstart = self.bump().span;
+                let body = self.parse_block()?;
+                let span = Span::new(lstart.file_id, lstart.start, body.span.end);
+                Some(BlockItem::Stmt(Box::new(Stmt::Loop {
+                    body,
+                    max_iters,
+                    unroll_pct,
+                    span,
+                })))
+            }
+            TokenKind::For => {
+                let fstart = self.bump().span;
+                let (var, _) = self.expect_ident("expected loop variable name")?;
+                self.expect(&TokenKind::In, "expected `in` after loop variable")?;
+                let start_expr = self.parse_expr_no_struct()?;
+                if self.check(&TokenKind::LBrace)
+                    && let ExprKind::ArrayLit(elems) = &start_expr.kind
+                    && !elems.is_empty()
+                    && elems.iter().all(|e| matches!(e.kind, ExprKind::Ident(_)))
+                {
+                    let banks: Vec<String> = elems
+                        .iter()
+                        .filter_map(|e| match &e.kind {
+                            ExprKind::Ident(s) => Some(s.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    let body = self.parse_block()?;
+                    let span = Span::new(fstart.file_id, fstart.start, body.span.end);
+                    return Some(BlockItem::Stmt(Box::new(Stmt::ForBank {
+                        var,
+                        banks,
+                        body,
+                        span,
+                    })));
+                }
+                if self.check(&TokenKind::LBrace)
+                    && let ExprKind::MethodCall {
+                        receiver,
+                        method,
+                        args,
+                    } = &start_expr.kind
+                    && args.is_empty()
+                    && matches!(
+                        method.as_str(),
+                        "digits_msd" | "digits_lsd" | "digits_msd_padded" | "digits_lsd_padded"
+                    )
+                {
+                    let value = (**receiver).clone();
+                    let msd = method.starts_with("digits_msd");
+                    let padded = method.ends_with("_padded");
+                    let body = self.parse_block()?;
+                    let span = Span::new(fstart.file_id, fstart.start, body.span.end);
+                    return Some(BlockItem::Stmt(Box::new(Stmt::ForBcd {
+                        var,
+                        value,
+                        msd,
+                        padded,
+                        body,
+                        max_iters,
+                        unroll_pct,
+                        span,
+                    })));
+                }
+                if self.check(&TokenKind::LBrace)
+                    && let ExprKind::MethodCall {
+                        receiver,
+                        method,
+                        args,
+                    } = &start_expr.kind
+                    && args.is_empty()
+                    && matches!(method.as_str(), "iter_handles" | "iter_mut")
+                {
+                    let by_ref = method == "iter_mut";
+                    let pool = (**receiver).clone();
+                    let body = self.parse_block()?;
+                    let span = Span::new(fstart.file_id, fstart.start, body.span.end);
+                    return Some(BlockItem::Stmt(Box::new(Stmt::ForPool {
+                        var,
+                        pool,
+                        by_ref,
+                        body,
+                        max_iters,
+                        unroll_pct,
+                        span,
+                    })));
+                }
+                if self.check(&TokenKind::LBrace) {
+                    let iterable = match &start_expr.kind {
+                        ExprKind::MethodCall {
+                            receiver,
+                            method,
+                            args,
+                        } if args.is_empty() && method == "iter" => (**receiver).clone(),
+                        _ => start_expr,
+                    };
+                    let body = self.parse_block()?;
+                    let span = Span::new(fstart.file_id, fstart.start, body.span.end);
+                    return Some(BlockItem::Stmt(Box::new(Stmt::ForIterable {
+                        var,
+                        iterable,
+                        by_ref_mut: false,
+                        body,
+                        max_iters,
+                        unroll_pct,
+                        span,
+                    })));
+                }
+                let inclusive = if self.eat(&TokenKind::DotDotEq) {
+                    true
+                } else {
+                    self.expect(&TokenKind::DotDot, "expected `..` or `..=` in `for` range")?;
+                    false
+                };
+                let end_expr = self.parse_expr_no_struct()?;
+                let body = self.parse_block()?;
+                let span = Span::new(fstart.file_id, fstart.start, body.span.end);
+                Some(BlockItem::Stmt(Box::new(Stmt::For {
+                    var,
+                    start: start_expr,
+                    end: end_expr,
+                    inclusive,
+                    body,
+                    max_iters,
+                    unroll_pct,
+                    span,
+                })))
+            }
+            TokenKind::If
+            | TokenKind::Match
+            | TokenKind::LBrace
+            | TokenKind::With
+            | TokenKind::Unsafe => {
+                // Block-like expression statements end at their closing `}` (as in Rust)
+                // so a following `*x = v;` is not parsed as binary multiplication (#210).
+                let expr = self.parse_primary(true)?;
+                if self.eat(&TokenKind::Semi) {
+                    Some(BlockItem::Stmt(Box::new(Stmt::Expr(expr))))
+                } else if self.check(&TokenKind::RBrace) {
+                    Some(BlockItem::Tail(Box::new(expr)))
+                } else {
+                    Some(BlockItem::Stmt(Box::new(Stmt::Expr(expr))))
+                }
+            }
+            TokenKind::Ident(s)
+                if s == "critical" && matches!(self.peek_at(1), TokenKind::LBrace) =>
+            {
+                let expr = self.parse_primary(true)?;
+                if self.eat(&TokenKind::Semi) {
+                    Some(BlockItem::Stmt(Box::new(Stmt::Expr(expr))))
+                } else if self.check(&TokenKind::RBrace) {
+                    Some(BlockItem::Tail(Box::new(expr)))
+                } else {
+                    Some(BlockItem::Stmt(Box::new(Stmt::Expr(expr))))
+                }
+            }
+            _ => {
+                let expr = self.parse_expr(0)?;
+                if let Some(op) = self.try_parse_assign_op() {
+                    let value = self.parse_expr(0)?;
+                    let end = self
+                        .expect(&TokenKind::Semi, "expected `;` after assignment")?
+                        .span;
+                    let span = Span::new(expr.span.file_id, expr.span.start, end.end);
+                    Some(BlockItem::Stmt(Box::new(Stmt::Assign {
+                        target: expr,
+                        op,
+                        value,
+                        span,
+                    })))
+                } else if self.eat(&TokenKind::Semi) {
+                    Some(BlockItem::Stmt(Box::new(Stmt::Expr(expr))))
+                } else if self.check(&TokenKind::RBrace) {
+                    Some(BlockItem::Tail(Box::new(expr)))
+                } else {
+                    let span = self.peek().span;
+                    self.diagnostics
+                        .push(Diagnostic::error("expected `;` or `}`", span));
+                    None
+                }
+            }
+        }
     }
 
     fn parse_let(&mut self, space: Option<String>) -> Option<Stmt> {
