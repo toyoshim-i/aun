@@ -2154,7 +2154,8 @@ pub(super) fn emit_function(
         })
         .collect();
 
-    let truthy_only_bools = super::binop::compute_truthy_only_bools(func);
+    let truthy_only_bools =
+        super::binop::compute_truthy_only_bools(func, &analysis.truthy_only_params);
     let mut ctx = EmitCtx {
         program,
         analysis,

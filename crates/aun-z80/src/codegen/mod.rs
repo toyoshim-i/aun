@@ -11,6 +11,7 @@ macro_rules! emit_inst {
 
 mod bcd;
 mod binop;
+pub(crate) use binop::shrink_truthy_only_slots;
 pub(crate) mod func;
 mod inst;
 mod par_emit;

@@ -2022,3 +2022,103 @@ pub fn main() -> u8 {
         "issue #968: Resident must not retain original unowned apply_pin_cap"
     );
 }
+
+#[test]
+fn issue969_interprocedural_truthy_only_bool_elides_caller_canonicalization() {
+    let src = r#"
+static mut HP: [u8; 4] = [0u8, 1u8, 5u8, 0x80u8];
+static mut OUT: [u8; 6] = [0u8; 6];
+
+#[inline(never)]
+fn leaf_truthy(slot: u8, show: bool) {
+    if !show && OUT[slot] == 0u8 {
+        return;
+    }
+    if show {
+        OUT[slot] = OUT[slot] +% 10u8;
+    } else {
+        OUT[slot] = 0u8;
+    }
+}
+
+#[inline(never)]
+fn fwd_truthy(slot: u8, show: bool) {
+    leaf_truthy(slot, show);
+}
+
+#[inline(never)]
+fn needs_canonical(slot: u8, flag: bool) {
+    // Cast to u8 observes canonical 0/1 -> NOT truthy-only!
+    OUT[slot] = flag as u8;
+}
+
+#[inline(never)]
+pub fn caller_truthy(i: u8) {
+    leaf_truthy(0u8, HP[i] != 0u8);
+    fwd_truthy(1u8, HP[i +% 1u8] != 0u8);
+}
+
+#[inline(never)]
+pub fn caller_canonical(i: u8) {
+    needs_canonical(2u8, HP[i] != 0u8);
+}
+
+pub fn main() -> u8 {
+    OUT[0] = 0u8;
+    OUT[1] = 0u8;
+    caller_truthy(0u8); // HP[0]=0 -> skip (0); HP[1]=1 -> +10 (10)
+    caller_truthy(2u8); // HP[2]=5 -> +10 (10); HP[3]=0x80 -> +10 (20)
+    caller_canonical(2u8); // HP[2]=5 != 0 -> must store canonical 1, NOT 5!
+    caller_canonical(3u8); // HP[3]=0x80 != 0 -> must store canonical 1, NOT 0x80!
+    // Expect OUT[0] == 10, OUT[1] == 20, OUT[2] == 1 -> sum = 31
+    OUT[0] +% OUT[1] +% OUT[2]
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #969");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x8000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #969");
+
+    let truthy_asm = out
+        .asm_listing
+        .split("\ncaller_truthy:\n")
+        .nth(1)
+        .unwrap()
+        .split("\ncaller_canonical:\n")
+        .next()
+        .unwrap();
+    assert!(
+        !truthy_asm.contains("add a, 0xFF") && !truthy_asm.contains("rla"),
+        "issue #969: caller passing `!= 0` to truthy-only private bool params must skip 0/1 canonicalization:\n{truthy_asm}"
+    );
+
+    let canon_asm = out
+        .asm_listing
+        .split("\ncaller_canonical:\n")
+        .nth(1)
+        .unwrap()
+        .split("\nmain:\n")
+        .next()
+        .unwrap();
+    assert!(
+        canon_asm.contains("rla")
+            || canon_asm.contains("sbc a, a")
+            || canon_asm.contains("ld a, 0x01"),
+        "issue #969: caller passing `!= 0` to non-truthy bool param (`as u8`) must still canonicalize:\n{canon_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 100_000);
+    assert_eq!(cpu.a, 31u8, "issue #969 runtime mismatch");
+}

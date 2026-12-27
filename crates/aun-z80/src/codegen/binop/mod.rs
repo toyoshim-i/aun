@@ -1,5 +1,6 @@
 mod cmp_and_u8;
 pub(in crate::codegen) use cmp_and_u8::compute_truthy_only_bools;
+pub(crate) use cmp_and_u8::shrink_truthy_only_slots;
 mod wide;
 
 use super::runtime::emit_mul_hl_const;

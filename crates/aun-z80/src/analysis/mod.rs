@@ -366,6 +366,9 @@ pub struct ProgramAnalysis {
     /// `(machine_id, method_name)` pairs on `#[dispatch(patchable)]` machines whose unused `self` parameter
     /// was dropped so `StateDispatch` omits loading `self` and passes args in registers (#183).
     pub smc_self_dropped: HashSet<(u32, String)>,
+    /// `(func_id, param_idx)` for private WPO `bool` parameters whose uses only observe truthiness
+    /// (`0` vs non-zero), allowing callers to skip canonicalizing `0`/`1` (#969).
+    pub truthy_only_params: HashSet<(u32, usize)>,
 }
 
 impl ProgramAnalysis {
@@ -1623,10 +1626,13 @@ impl ProgramAnalysis {
                 fa.entry_direct_params =
                     collect_entry_direct_params(program, func, fa, smc_self_dropped_ref);
             });
+            let truthy_only_params =
+                compute_truthy_only_params(program, &addr_taken_fns, &machine_method_fns);
             Self {
                 fns,
                 fn_clobbers,
                 smc_self_dropped,
+                truthy_only_params,
             }
         }
     }
@@ -1749,4 +1755,98 @@ fn has_intra_block_16bit_de_overlapping_temp(program: &IrProgram, func: &IrFunct
         }
     }
     false
+}
+
+/// Computes whole-program `(func_id, param_idx)` for private internal WPO functions whose `bool`
+/// parameters are only ever tested for truthiness (`0` vs non-zero), including transitively
+/// through calls to other truthy-only parameters (#969).
+fn compute_truthy_only_params(
+    program: &IrProgram,
+    addr_taken_fns: &HashSet<usize>,
+    machine_method_fns: &HashSet<usize>,
+) -> HashSet<(u32, usize)> {
+    let mut asm_pinned: HashSet<usize> = HashSet::new();
+    for f in &program.functions {
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                if let IrInst::InlineAsm(asm) = inst {
+                    let scan = aun_ir::call_graph::scan_asm_call_targets(program, &asm.template);
+                    asm_pinned.extend(scan.callees);
+                }
+            }
+        }
+    }
+    for body in program.naked_bodies.values() {
+        let scan = aun_ir::call_graph::scan_asm_call_targets(program, &body.template);
+        asm_pinned.extend(scan.callees);
+    }
+
+    let mut eligible_fns: Vec<usize> = Vec::new();
+    let mut addr_taken_by_fn: Vec<HashSet<SlotId>> = Vec::with_capacity(program.functions.len());
+    let mut truthy_params: HashSet<(u32, usize)> = HashSet::new();
+
+    for (i, func) in program.functions.iter().enumerate() {
+        let mut taken = HashSet::new();
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                if let IrInst::AddrLocal { slot, .. } = inst {
+                    taken.insert(*slot);
+                }
+            }
+        }
+        let ok = !func.blocks.is_empty()
+            && !func.is_pub
+            && func.export_name.is_none()
+            && !func.is_fixed_abi
+            && !func.is_test
+            && func.interrupt_source.is_none()
+            && program.entry_fn != Some(func.id)
+            && !addr_taken_fns.contains(&i)
+            && !machine_method_fns.contains(&i)
+            && !asm_pinned.contains(&i);
+        if ok {
+            let mut any_bool_param = false;
+            for (pi, l) in func.locals.iter().enumerate().take(func.param_count) {
+                if l.ty == IrType::Bool && !taken.contains(&l.id) {
+                    truthy_params.insert((func.id, pi));
+                    any_bool_param = true;
+                }
+            }
+            if any_bool_param {
+                eligible_fns.push(i);
+            }
+        }
+        addr_taken_by_fn.push(taken);
+    }
+
+    loop {
+        let mut changed = false;
+        for &fi in &eligible_fns {
+            let func = &program.functions[fi];
+            let taken = &addr_taken_by_fn[fi];
+            let mut initial_slots: HashSet<SlotId> = HashSet::new();
+            for (idx, l) in func.locals.iter().enumerate() {
+                if l.ty != IrType::Bool || taken.contains(&l.id) {
+                    continue;
+                }
+                if idx >= func.param_count || truthy_params.contains(&(func.id, idx)) {
+                    initial_slots.insert(l.id);
+                }
+            }
+            let survived =
+                crate::codegen::shrink_truthy_only_slots(func, initial_slots, &truthy_params);
+            for pi in 0..func.param_count {
+                let key = (func.id, pi);
+                if truthy_params.contains(&key) && !survived.contains(&func.locals[pi].id) {
+                    truthy_params.remove(&key);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    truthy_params
 }
