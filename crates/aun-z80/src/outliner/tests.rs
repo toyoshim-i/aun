@@ -1831,3 +1831,162 @@ hot_step:
         crate::lir::format_zilog_lir(&hot_items)
     );
 }
+
+#[test]
+fn issue954_outlines_dense_4_to_6b_cold_sequences_even_when_mixed_with_loop_hot() {
+    // 1. 5-byte `rrca*3; and 0x1F` appears 1× in a loop-hot callee and 6× in cold functions.
+    // Under size mode, the 6 cold occurrences must outline (-6 B) while the loop-hot callee
+    // stays inline.
+    let mut asm = String::from(
+        "\
+main:
+    ld b, 4
+main_bb0:
+    call hot_shift
+    djnz main_bb0
+    ret
+hot_shift:
+    rrca
+    rrca
+    rrca
+    and 0x1F
+    ld (0xC000), a
+    ret
+",
+    );
+    for i in 0..6u16 {
+        let dst = 0xC100u16 + i;
+        asm.push_str(&format!(
+            "cold_shift_{i}:\n    rrca\n    rrca\n    rrca\n    and 0x1F\n    ld (0x{dst:04X}), a\n    ret\n"
+        ));
+    }
+    let mut items = parse_zilog_to_lir(&asm);
+    let helpers = outline_lir_with_goal_and_annots(
+        &mut items,
+        &HashSet::new(),
+        "__aun_out_",
+        None,
+        true,
+        &HashSet::new(),
+    );
+    let out = crate::lir::format_zilog_lir(&items);
+    assert_eq!(
+        helpers, 1,
+        "issue #954: expected 5 B rrca*3+and to outline across 6 cold sites:\n{out}"
+    );
+    let hot_body = out
+        .split("hot_shift:")
+        .nth(1)
+        .unwrap()
+        .split("cold_shift_0:")
+        .next()
+        .unwrap();
+    assert!(
+        !hot_body.contains("call __aun_out_"),
+        "issue #954: loop-hot site must remain inline:\n{hot_body}"
+    );
+    assert_eq!(
+        out.matches("call __aun_out_0").count(),
+        6,
+        "issue #954: all 6 cold sites must call __aun_out_0:\n{out}"
+    );
+
+    // Speed mode must leave dense 5-byte fragments inline.
+    let mut speed_items = parse_zilog_to_lir(&asm);
+    let speed_helpers = outline_lir_with_goal_and_annots(
+        &mut speed_items,
+        &HashSet::new(),
+        "__aun_out_",
+        None,
+        false,
+        &HashSet::new(),
+    );
+    assert_eq!(
+        speed_helpers, 0,
+        "issue #954: speed mode must not outline 5-byte sequences"
+    );
+
+    // 2. 4-byte dense 4-instruction sequence `ld e, (hl); inc hl; ld d, (hl); ex de, hl`
+    // repeated 10× in cold functions saves 10 - 5 = 5 B (>= 4 B floor) under size mode.
+    let mut asm4 = String::new();
+    for i in 0..10u16 {
+        let dst = 0xC200u16 + i * 2;
+        asm4.push_str(&format!(
+            "ld_ind_{i}:\n    ld e, (hl)\n    inc hl\n    ld d, (hl)\n    ex de, hl\n    ld (0x{dst:04X}), hl\n    ret\n"
+        ));
+    }
+    let mut items4 = parse_zilog_to_lir(&asm4);
+    let helpers4 = outline_lir_with_goal_and_annots(
+        &mut items4,
+        &HashSet::new(),
+        "__aun_out_",
+        None,
+        true,
+        &HashSet::new(),
+    );
+    let out4 = crate::lir::format_zilog_lir(&items4);
+    assert_eq!(
+        helpers4, 1,
+        "issue #954: 10× 4 B dense sequence should outline (-5 B) under size mode:\n{out4}"
+    );
+    assert_eq!(out4.matches("call __aun_out_0").count(), 10);
+
+    // 3. External catalog reuse must also filter out loop-hot sites while reusing at cold sites.
+    let catalog = extract_outliner_catalog(&items, "__aun_out_", &HashSet::new());
+    let mut child_asm = String::from(
+        "\
+child_main:
+    ld b, 3
+child_main_bb0:
+    call child_hot
+    djnz child_main_bb0
+    ret
+child_hot:
+    rrca
+    rrca
+    rrca
+    and 0x1F
+    ld (0xC300), a
+    ret
+child_cold:
+    rrca
+    rrca
+    rrca
+    and 0x1F
+    ld (0xC301), a
+    ret
+",
+    );
+    let _ = &mut child_asm;
+    let mut child_items = parse_zilog_to_lir(&child_asm);
+    let child_helpers = outline_lir_with_goal_and_annots_and_catalog(
+        &mut child_items,
+        &HashSet::new(),
+        "__aun_out_c_",
+        &catalog,
+        None,
+        true,
+        &HashSet::new(),
+    );
+    let child_out = crate::lir::format_zilog_lir(&child_items);
+    assert_eq!(
+        child_helpers, 0,
+        "reusing catalog helper emits 0 new helpers"
+    );
+    let child_cold = child_out.split("child_cold:").nth(1).unwrap();
+    assert!(
+        child_cold.contains("call __aun_out_0"),
+        "issue #954: cold child site must reuse ancestor helper even when sibling is loop-hot:\n{child_out}"
+    );
+    let child_hot = child_out
+        .split("child_hot:")
+        .nth(1)
+        .unwrap()
+        .split("child_cold:")
+        .next()
+        .unwrap();
+    assert!(
+        !child_hot.contains("call __aun_out_0"),
+        "issue #954: loop-hot child site must stay inline:\n{child_hot}"
+    );
+}
