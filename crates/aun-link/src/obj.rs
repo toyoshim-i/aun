@@ -1,63 +1,7 @@
 //! ISA-agnostic relocatable object and linked image data model.
 
+pub use aun_ir::TargetArch as Arch;
 use std::collections::BTreeMap;
-
-/// Target CPU architecture for ELF32 `e_machine` and relocation validation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Arch {
-    Z80,
-    Mcs51,
-    Mos6502,
-    Wdc65816,
-    Spc700,
-    M68k,
-    I8086,
-    Arm,
-}
-
-impl Arch {
-    /// ELF32 `e_machine` value (`EM_Z80 = 220`, `EM_8051 = 165`, `EM_6502 = 257`, `EM_65816 = 258`, `EM_SPC700 = 259`, `EM_68K = 4`, `EM_386 = 3`, `EM_ARM = 40`).
-    pub const fn elf_machine(self) -> u16 {
-        match self {
-            Self::Z80 => 220,
-            Self::Mcs51 => 165,
-            Self::Mos6502 => 257,
-            Self::Wdc65816 => 258,
-            Self::Spc700 => 259,
-            Self::M68k => 4,
-            Self::I8086 => 3,
-            Self::Arm => 40,
-        }
-    }
-
-    pub const fn from_elf_machine(e_machine: u16) -> Option<Self> {
-        match e_machine {
-            220 => Some(Self::Z80),
-            165 => Some(Self::Mcs51),
-            257 => Some(Self::Mos6502),
-            258 => Some(Self::Wdc65816),
-            259 => Some(Self::Spc700),
-            4 => Some(Self::M68k),
-            3 => Some(Self::I8086),
-            40 => Some(Self::Arm),
-            _ => None,
-        }
-    }
-
-    /// Returns `true` for big-endian target architectures.
-    pub const fn is_big_endian(self) -> bool {
-        match self {
-            Self::M68k => true,
-            Self::Z80
-            | Self::Mcs51
-            | Self::Mos6502
-            | Self::Wdc65816
-            | Self::Spc700
-            | Self::I8086
-            | Self::Arm => false,
-        }
-    }
-}
 
 /// ELF-compatible section kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -70,7 +14,7 @@ pub enum SectionKind {
     Note,
 }
 
-/// Relocation kinds shared across Aun's 8-bit backends.
+/// Relocation kinds shared across Aun backends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RelocKind {
     /// 16-bit target-endian absolute address: `(S + A) & 0xFFFF`.
@@ -85,6 +29,8 @@ pub enum RelocKind {
     Rel8,
     /// MCS-51 11-bit paged address for `AJMP`/`ACALL` (patches opcode bits 7..5 at `P` and low byte at `P + 1`).
     Ajmp11,
+    /// 32-bit target-endian absolute address: `(S + A) & 0xFFFF_FFFF`.
+    Abs32,
 }
 
 impl RelocKind {
@@ -96,6 +42,7 @@ impl RelocKind {
             Self::Hi8 => 4,
             Self::Rel8 => 5,
             Self::Ajmp11 => 6,
+            Self::Abs32 => 7,
         }
     }
 
@@ -107,6 +54,7 @@ impl RelocKind {
             4 => Some(Self::Hi8),
             5 => Some(Self::Rel8),
             6 => Some(Self::Ajmp11),
+            7 => Some(Self::Abs32),
             _ => None,
         }
     }

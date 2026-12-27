@@ -6,3 +6,4 @@ license.workspace = true
 description = "Shared relocatable object model, ELF32 interchange, common linker, and target image converters for Aun"
 
 [dependencies]
+aun-ir.workspace = true

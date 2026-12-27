@@ -1,4 +1,15 @@
-//! Shared relocatable object model, ELF32 interchange, common linker, and target image converters.
+//! Shared object model, ELF32 interchange (`ET_REL` / `ET_EXEC`), fixed-segment linker,
+//! and target image/ROM packagers for Aun.
+//!
+//! ## Role in the Compiler Pipeline
+//! - **Single-module built-in backends** (`z80`, `mcs51`, `6502`, `65816`, `spc700`, `m68k`,
+//!   `i8086`, `arm`) currently perform intra-module relaxation and final address resolution in
+//!   their two-pass assemblers (`aun-asm-core`), then wrap placed segments into a [`LinkedImage`]
+//!   via [`link_objects`] to emit canonical ELF32 executables (`ET_EXEC`), Intel HEX, flat
+//!   binaries, UF2, and console ROM formats (`.nes`, `.sfc`, `.spc`, `.pce`, `.md`, `.com`).
+//! - **Multi-object & external ELF32 interchange** (`write_reloc_elf` / `read_reloc_elf` +
+//!   [`RelocKind`]) remains supported for multi-bank objects and external tool integration
+//!   (see `docs/linker-and-elf.md`). [`Arch`] is unified directly with [`aun_ir::TargetArch`].
 
 pub mod elf;
 pub mod format;
@@ -281,5 +292,49 @@ mod tests {
         assert_eq!(lines[3], ":020000041000EA");
         assert_eq!(lines[4], ":020000000102FB");
         assert_eq!(lines[5], ":00000001FF");
+    }
+
+    #[test]
+    fn abs32_relocation_and_reloc_elf_roundtrip_respect_endianness() {
+        let make_obj = |arch: Arch| {
+            let mut obj = RelocObject::new("abs32.o", arch);
+            let mut sec = Section::progbits(".vectors", vec![0x00, 0x00, 0x00, 0x00]);
+            sec.fixed_addr = Some(0x0000);
+            sec.relocs.push(Reloc {
+                offset: 0,
+                symbol: "entry".into(),
+                addend: 4,
+                kind: RelocKind::Abs32,
+            });
+            obj.sections.push(sec);
+            obj.symbols.push(Symbol {
+                name: "entry".into(),
+                binding: SymbolBinding::Global,
+                location: SymbolLocation::Absolute(0x1020_3040),
+                size: 4,
+            });
+            obj
+        };
+
+        for (arch, expected_bytes, expected_sym_line) in [
+            (Arch::M68k, vec![0x10, 0x20, 0x30, 0x44], "10203040 entry\n"),
+            (Arch::Arm, vec![0x44, 0x30, 0x20, 0x10], "10203040 entry\n"),
+        ] {
+            let obj = make_obj(arch);
+            let reloc_elf = write_reloc_elf(&obj);
+            let decoded_obj = read_reloc_elf("abs32.o", &reloc_elf).expect("reloc ELF roundtrip");
+            assert_eq!(decoded_obj.arch, arch);
+            assert_eq!(decoded_obj.sections[0].relocs[0].kind, RelocKind::Abs32);
+
+            let cfg = LinkConfig {
+                arch,
+                regions: vec![MemoryRegion::new("Rom", 0x0000, 0xFFFF)],
+                default_region: "Rom".into(),
+                entry_symbol: Some("entry".into()),
+            };
+            let img = link_objects(&[decoded_obj], &cfg).expect("link succeeds");
+            assert_eq!(img.sections[0].data, expected_bytes);
+            assert_eq!(to_sym_file(&img), expected_sym_line);
+        }
     }
 }

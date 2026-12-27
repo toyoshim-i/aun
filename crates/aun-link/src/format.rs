@@ -615,13 +615,13 @@ pub fn to_uf2(img: &LinkedImage, cfg: Uf2Config) -> Vec<u8> {
     out
 }
 
-/// Formats a sorted symbol table (`.sym`) from a [`LinkedImage`].
+/// Formats a sorted symbol table (`.sym`) from a [`LinkedImage`], using the target's
+/// canonical hex address width from [`aun_ir::TargetArch::spec`].
 pub fn to_sym_file(img: &LinkedImage) -> String {
-    let mut syms: Vec<(&String, &u32)> = img.symbols.iter().collect();
-    syms.sort_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(b.0)));
-    let mut out = String::new();
-    for (name, addr) in syms {
-        let _ = writeln!(out, "{addr:04X} {name}");
-    }
-    out
+    aun_ir::backend::format_plain_sym_table(
+        img.symbols
+            .iter()
+            .map(|(name, &addr)| (name.as_str(), addr)),
+        img.arch.spec().sym_addr_hex_width,
+    )
 }

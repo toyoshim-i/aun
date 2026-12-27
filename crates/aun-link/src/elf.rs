@@ -21,9 +21,10 @@ enum ElfEndian {
 
 impl ElfEndian {
     fn for_arch(arch: Arch) -> Self {
-        match arch {
-            Arch::M68k => Self::Big,
-            _ => Self::Little,
+        if arch.is_big_endian() {
+            Self::Big
+        } else {
+            Self::Little
         }
     }
 

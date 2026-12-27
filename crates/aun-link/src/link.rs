@@ -388,6 +388,21 @@ pub fn link_objects(objects: &[RelocObject], cfg: &LinkConfig) -> Result<LinkedI
                         data[off] = (data[off] & 0x1F) | hi3;
                         data[off + 1] = (target & 0xFF) as u8;
                     }
+                    RelocKind::Abs32 => {
+                        if off + 4 > data.len() {
+                            return Err(format!(
+                                "Abs32 relocation at 0x{off:x} out of bounds in `{}`",
+                                sec.name
+                            ));
+                        }
+                        let val = (target as u64 & 0xFFFF_FFFF) as u32;
+                        let bytes = if cfg.arch.is_big_endian() {
+                            val.to_be_bytes()
+                        } else {
+                            val.to_le_bytes()
+                        };
+                        data[off..off + 4].copy_from_slice(&bytes);
+                    }
                 }
             }
             placed_sections.push(PlacedSection {

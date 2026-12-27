@@ -162,6 +162,9 @@ version = "0.9.9"
 [[package]]
 name = "aun-link"
 version = "0.9.9"
+dependencies = [
+ "aun-ir",
+]
 
 [[package]]
 name = "aun-lsp"

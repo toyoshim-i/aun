@@ -649,6 +649,58 @@ impl TargetArch {
             Self::Wasm32 => &SPEC_WASM32,
         }
     }
+
+    /// Standard or vendor-assigned ELF `e_machine` value for this target architecture.
+    pub const fn elf_machine(self) -> u16 {
+        match self {
+            Self::Z80 => 220,      // EM_Z80
+            Self::Mcs51 => 165,    // EM_8051
+            Self::Mos6502 => 257,  // EM_6502
+            Self::Wdc65816 => 258, // EM_65816
+            Self::Spc700 => 259,   // EM_SPC700
+            Self::M68k => 4,       // EM_68K
+            Self::I8086 => 3,      // EM_386
+            Self::Arm => 40,       // EM_ARM
+            Self::Aarch64 => 183,  // EM_AARCH64
+            Self::Pi32v2 => 0x5032,
+            Self::Wasm32 => 0x4157,
+        }
+    }
+
+    /// Decodes an ELF `e_machine` code back into a [`TargetArch`].
+    pub const fn from_elf_machine(e_machine: u16) -> Option<Self> {
+        match e_machine {
+            220 => Some(Self::Z80),
+            165 => Some(Self::Mcs51),
+            257 => Some(Self::Mos6502),
+            258 => Some(Self::Wdc65816),
+            259 => Some(Self::Spc700),
+            4 => Some(Self::M68k),
+            3 => Some(Self::I8086),
+            40 => Some(Self::Arm),
+            183 => Some(Self::Aarch64),
+            0x5032 => Some(Self::Pi32v2),
+            0x4157 => Some(Self::Wasm32),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` for big-endian target architectures.
+    pub const fn is_big_endian(self) -> bool {
+        match self {
+            Self::M68k => true,
+            Self::Z80
+            | Self::Mcs51
+            | Self::Mos6502
+            | Self::Wdc65816
+            | Self::Spc700
+            | Self::I8086
+            | Self::Arm
+            | Self::Aarch64
+            | Self::Pi32v2
+            | Self::Wasm32 => false,
+        }
+    }
 }
 
 /// Uniform backend entrypoint implemented by all 11 ISA crates.
@@ -806,5 +858,19 @@ mod tests {
     fn format_plain_sym_table_sorts_by_address_then_name() {
         let out = format_plain_sym_table([("z", 0x100), ("a", 0x100), ("init", 0x0)], 4);
         assert_eq!(out, "0000 init\n0100 a\n0100 z\n");
+    }
+
+    #[test]
+    fn elf_machine_roundtrip_and_uniqueness_across_all_targets() {
+        let mut seen = BTreeSet::new();
+        for &arch in TargetArch::ALL {
+            let code = arch.elf_machine();
+            assert!(
+                seen.insert(code),
+                "duplicate ELF e_machine 0x{code:X} for {arch:?}"
+            );
+            assert_eq!(TargetArch::from_elf_machine(code), Some(arch));
+            assert_eq!(arch.is_big_endian(), arch == TargetArch::M68k);
+        }
     }
 }
