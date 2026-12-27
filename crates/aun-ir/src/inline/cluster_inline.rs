@@ -16,7 +16,7 @@ use super::{
 use crate::cluster::ClusterPlan;
 use crate::cost_model::TargetCostModel;
 use crate::opt::{self, OptConfig};
-use crate::{InlineHint, IrFunction, IrInst, IrProgram, SlotId, ValueId};
+use crate::{BlockId, InlineHint, IrFunction, IrInst, IrProgram, SlotId, ValueId};
 
 type PriorityKey = (
     bool,
@@ -33,6 +33,7 @@ type InlineCandidate = (PriorityKey, usize, usize, usize, usize, bool, usize);
 struct ClusterInlineResult {
     modified_fns: Vec<(usize, IrFunction)>,
     new_local_ranges: Vec<((u32, SlotId), (i64, i64))>,
+    updated_call_sites: Vec<((u32, BlockId, usize), u16)>,
     inlined_callees: Vec<u32>,
     spent_dup_budget: usize,
 }
@@ -104,6 +105,7 @@ pub(super) fn run_cluster_local_inlining(
                 return ClusterInlineResult {
                     modified_fns: Vec::new(),
                     new_local_ranges: Vec::new(),
+                    updated_call_sites: Vec::new(),
                     inlined_callees: Vec::new(),
                     spent_dup_budget: 0,
                 };
@@ -414,10 +416,12 @@ pub(super) fn run_cluster_local_inlining(
             }
 
             let mut modified_fns = Vec::new();
+            let mut modified_fn_ids: HashSet<u32> = HashSet::new();
             for (li, mut func) in local_fns.into_iter().enumerate() {
                 if modified_local[li] {
                     let goal = program.fn_opt_goal(func.id);
                     opt::optimize_function_for_goal(&mut func, cfg, goal);
+                    modified_fn_ids.insert(func.id);
                     modified_fns.push((cluster.functions[li], func));
                 }
             }
@@ -428,11 +432,22 @@ pub(super) fn run_cluster_local_inlining(
             } else {
                 Vec::new()
             };
+            let mut updated_call_sites: Vec<((u32, BlockId, usize), u16)> =
+                if modified_fn_ids.is_empty() {
+                    Vec::new()
+                } else {
+                    local_call_sites
+                        .into_iter()
+                        .filter(|&((fid, _, _), _)| modified_fn_ids.contains(&fid))
+                        .collect()
+                };
+            updated_call_sites.sort_unstable_by_key(|&(k, _)| k);
             let mut inlined_vec: Vec<u32> = local_inlined_callees.into_iter().collect();
             inlined_vec.sort_unstable();
             ClusterInlineResult {
                 modified_fns,
                 new_local_ranges,
+                updated_call_sites,
                 inlined_callees: inlined_vec,
                 spent_dup_budget: initial_local_budget.saturating_sub(local_budget),
             }
@@ -440,6 +455,8 @@ pub(super) fn run_cluster_local_inlining(
 
     let mut any_changed = false;
     let mut total_spent = 0usize;
+    let mut modified_call_site_fns: HashSet<u32> = HashSet::new();
+    let mut merged_call_sites: Vec<((u32, BlockId, usize), u16)> = Vec::new();
     for res in cluster_results {
         total_spent = total_spent.saturating_add(res.spent_dup_budget);
         for cid_fn in res.inlined_callees {
@@ -449,8 +466,18 @@ pub(super) fn run_cluster_local_inlining(
             program.local_ranges.entry(k).or_insert(v);
         }
         for (g_idx, func) in res.modified_fns {
+            modified_call_site_fns.insert(func.id);
             program.functions[g_idx] = func;
             any_changed = true;
+        }
+        merged_call_sites.extend(res.updated_call_sites);
+    }
+    if !modified_call_site_fns.is_empty() {
+        program
+            .call_site_ids
+            .retain(|&(fid, _, _), _| !modified_call_site_fns.contains(&fid));
+        for (k, v) in merged_call_sites {
+            program.call_site_ids.insert(k, v);
         }
     }
 
@@ -653,5 +680,167 @@ mod tests {
             format!("{p4:?}"),
             "cluster-local inlining must be bit-for-bit deterministic across --jobs 1 and 4"
         );
+    }
+
+    #[test]
+    fn cluster_local_inlining_merges_updated_call_site_ids() {
+        let mut prog = IrProgram::default();
+        let u8_ty = IrType::Int(IntType::U8);
+
+        // Helper 0 in cluster 0 has a branch on a parameter so `simplify_cfg` keeps the
+        // continuation block distinct after inlining, letting us verify exact shifted
+        // `(fn_id, bb_id, inst_idx)` coordinates for the surviving `#[track_caller]` call.
+        let mut h0 = make_helper_and_caller(0, Some((0, 0))).0;
+        h0.param_count = 1;
+        h0.locals = vec![crate::LocalSlot {
+            id: 0,
+            name: "p".into(),
+            ty: u8_ty.clone(),
+            mutable: false,
+        }];
+        h0.blocks = vec![
+            BasicBlock {
+                id: 0,
+                insts: vec![
+                    IrInst::LoadLocal {
+                        dst: 0,
+                        slot: 0,
+                        ty: u8_ty.clone(),
+                    },
+                    IrInst::ConstInt {
+                        dst: 1,
+                        ty: u8_ty.clone(),
+                        val: 0,
+                    },
+                    IrInst::BinOp {
+                        dst: 2,
+                        op: IrBinOp::Ne,
+                        mode: ArithMode::Wrapping,
+                        ty: u8_ty.clone(),
+                        lhs: 0,
+                        rhs: 1,
+                        site_id: 0,
+                    },
+                ],
+                term: Terminator::Branch {
+                    cond: 2,
+                    then_bb: 1,
+                    else_bb: 2,
+                },
+            },
+            BasicBlock {
+                id: 1,
+                insts: vec![IrInst::ConstInt {
+                    dst: 3,
+                    ty: u8_ty.clone(),
+                    val: 10,
+                }],
+                term: Terminator::Return(Some(3)),
+            },
+            BasicBlock {
+                id: 2,
+                insts: vec![IrInst::ConstInt {
+                    dst: 4,
+                    ty: u8_ty.clone(),
+                    val: 20,
+                }],
+                term: Terminator::Return(Some(4)),
+            },
+        ];
+        h0.next_val = 5;
+
+        // A second callee in cluster 0 that is marked #[track_caller] and will NOT be inlined
+        // (InlineHint::Never), called right after `h0` in `c0`'s entry block.
+        let mut tc_callee = make_helper_and_caller(2, Some((0, 0))).0;
+        tc_callee.id = 2;
+        tc_callee.name = "tc_callee".into();
+        tc_callee.inline_hint = InlineHint::Never;
+
+        let mut c0 = make_helper_and_caller(0, Some((0, 0))).1;
+        c0.id = 1;
+        c0.param_count = 1;
+        c0.locals = vec![crate::LocalSlot {
+            id: 0,
+            name: "x".into(),
+            ty: u8_ty.clone(),
+            mutable: false,
+        }];
+        c0.blocks[0].insts = vec![
+            IrInst::LoadLocal {
+                dst: 0,
+                slot: 0,
+                ty: u8_ty.clone(),
+            },
+            IrInst::Call {
+                dst: Some(1),
+                func: 0,
+                args: vec![0],
+            },
+            IrInst::Call {
+                dst: Some(2),
+                func: 2,
+                args: Vec::new(),
+            },
+            IrInst::BinOp {
+                dst: 3,
+                op: IrBinOp::Add,
+                mode: ArithMode::Wrapping,
+                ty: u8_ty,
+                lhs: 1,
+                rhs: 2,
+                site_id: 0,
+            },
+        ];
+        c0.blocks[0].term = Terminator::Return(Some(3));
+        c0.next_val = 4;
+
+        // Second disjoint cluster so partitioning yields >= 2 clusters.
+        let (h1, c1) = make_helper_and_caller(3, Some((0, 1)));
+
+        prog.functions = vec![h0, c0, tc_callee, h1, c1];
+        prog.track_caller_fns.insert(2);
+        // `Call { func: 2 }` is originally at inst index 2 of block 0 in caller 1.
+        prog.call_site_ids.insert((1, 0, 2), 77);
+        // Also ensure an untouched function's call_site_ids entry is preserved.
+        prog.call_site_ids.insert((99, 0, 0), 88);
+
+        let cost_model = DefaultCostModel {
+            ptr_bytes: 2,
+            native_wide_arith: false,
+        };
+        with_cluster_opt_mode(ClusterOptMode::On, || {
+            crate::inline::inline_functions_with_cost_model(
+                &mut prog,
+                &OptConfig::default(),
+                &cost_model,
+            );
+        });
+
+        let (call_bb, call_idx) = prog.functions[1]
+            .blocks
+            .iter()
+            .find_map(|bb| {
+                bb.insts.iter().enumerate().find_map(|(idx, inst)| {
+                    matches!(inst, IrInst::Call { func: 2, .. }).then_some((bb.id, idx))
+                })
+            })
+            .expect("call to InlineHint::Never track_caller callee must remain");
+
+        assert_ne!(
+            (call_bb, call_idx),
+            (0, 2),
+            "call should have moved into a continuation block after inlining h0"
+        );
+        assert_eq!(
+            prog.call_site_ids.get(&(1, call_bb, call_idx)),
+            Some(&77),
+            "shifted call_site_ids entry must be merged back into program.call_site_ids: {:?}",
+            prog.call_site_ids
+        );
+        assert!(
+            !prog.call_site_ids.contains_key(&(1, 0, 2)),
+            "stale pre-inline call_site_ids entry must be removed"
+        );
+        assert_eq!(prog.call_site_ids.get(&(99, 0, 0)), Some(&88));
     }
 }
