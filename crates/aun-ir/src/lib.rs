@@ -1133,6 +1133,103 @@ impl IrProgram {
         let fid = *self.fn_source_files.get(&fn_id)?;
         self.source_files.get(fid as usize).map(String::as_str)
     }
+
+    /// Clones per-function and per-slot side-table metadata from `orig_id` to `new_id`.
+    ///
+    /// - `slot_remap`: when `Some(map)`, remaps `local_spaces` and `local_ranges` via `map`
+    ///   (dropping eliminated slots); when `None`, copies all slot entries verbatim.
+    /// - `preserve_abi`: when `true`, copies `fixed_abi_fns` and `fixed_abi_stack_params`.
+    /// - `copy_call_sites`: when `true`, copies `call_site_ids` entries for `orig_id` to `new_id`
+    ///   (valid only when block IDs and instruction indices are preserved verbatim).
+    /// - `reentrant_budgets` is copied only when `new_id` remains marked `is_reentrant`.
+    pub fn clone_fn_metadata(
+        &mut self,
+        orig_id: u32,
+        new_id: u32,
+        slot_remap: Option<&HashMap<SlotId, SlotId>>,
+        preserve_abi: bool,
+        copy_call_sites: bool,
+    ) {
+        if let Some(&sfid) = self.fn_source_files.get(&orig_id) {
+            self.fn_source_files.insert(new_id, sfid);
+        }
+        if let Some(&goal) = self.fn_opt_goals.get(&orig_id) {
+            self.fn_opt_goals.insert(new_id, goal);
+        }
+        if let Some(sp) = self.fn_spaces.get(&orig_id).cloned() {
+            self.fn_spaces.insert(new_id, sp);
+        }
+        if self.fn_spaces_recursive.contains(&orig_id) {
+            self.fn_spaces_recursive.insert(new_id);
+        }
+        if self.fn_cold.contains(&orig_id) {
+            self.fn_cold.insert(new_id);
+        }
+        if self.enum_match_fns.contains(&orig_id) {
+            self.enum_match_fns.insert(new_id);
+        }
+        if self.track_caller_fns.contains(&orig_id) {
+            self.track_caller_fns.insert(new_id);
+        }
+        if self
+            .functions
+            .get(new_id as usize)
+            .is_some_and(|f| f.is_reentrant)
+            && let Some(&rb) = self.reentrant_budgets.get(&orig_id)
+        {
+            self.reentrant_budgets.insert(new_id, rb);
+        }
+        if preserve_abi {
+            if self.fixed_abi_fns.contains(&orig_id) {
+                self.fixed_abi_fns.insert(new_id);
+            }
+            if let Some(sp) = self.fixed_abi_stack_params.get(&orig_id).cloned() {
+                self.fixed_abi_stack_params.insert(new_id, sp);
+            }
+        }
+        let cloned_spaces: Vec<((u32, SlotId), String)> = self
+            .local_spaces
+            .iter()
+            .filter_map(|(&(fid, slot), sp)| {
+                if fid != orig_id {
+                    return None;
+                }
+                let new_slot = match slot_remap {
+                    Some(map) => *map.get(&slot)?,
+                    None => slot,
+                };
+                Some(((new_id, new_slot), sp.clone()))
+            })
+            .collect();
+        self.local_spaces.extend(cloned_spaces);
+
+        let cloned_ranges: Vec<((u32, SlotId), (i64, i64))> = self
+            .local_ranges
+            .iter()
+            .filter_map(|(&(fid, slot), &rg)| {
+                if fid != orig_id {
+                    return None;
+                }
+                let new_slot = match slot_remap {
+                    Some(map) => *map.get(&slot)?,
+                    None => slot,
+                };
+                Some(((new_id, new_slot), rg))
+            })
+            .collect();
+        self.local_ranges.extend(cloned_ranges);
+
+        if copy_call_sites {
+            let cloned_sites: Vec<((u32, BlockId, usize), u16)> = self
+                .call_site_ids
+                .iter()
+                .filter_map(|(&(fid, bid, idx), &sid)| {
+                    (fid == orig_id).then_some(((new_id, bid, idx), sid))
+                })
+                .collect();
+            self.call_site_ids.extend(cloned_sites);
+        }
+    }
     pub fn intern_site(&mut self, span: Span) -> u16 {
         let id = self.sites.len() as u16;
         self.sites.push(span);

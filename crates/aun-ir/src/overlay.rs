@@ -1061,48 +1061,7 @@ pub fn clone_overlay_helpers(program: &mut IrProgram) {
                 callers_of.push(HashSet::new());
                 callees_of.push(HashSet::new());
 
-                if let Some(&sfid) = program.fn_source_files.get(&orig_u32) {
-                    program.fn_source_files.insert(new_id, sfid);
-                }
-                if let Some(&goal) = program.fn_opt_goals.get(&orig_u32) {
-                    program.fn_opt_goals.insert(new_id, goal);
-                }
-                if let Some(sp) = program.fn_spaces.get(&orig_u32).cloned() {
-                    program.fn_spaces.insert(new_id, sp);
-                }
-                if program.fn_cold.contains(&orig_u32) {
-                    program.fn_cold.insert(new_id);
-                }
-                if program.enum_match_fns.contains(&orig_u32) {
-                    program.enum_match_fns.insert(new_id);
-                }
-                if program.fixed_abi_fns.contains(&orig_u32) {
-                    program.fixed_abi_fns.insert(new_id);
-                }
-                if let Some(sp) = program.fixed_abi_stack_params.get(&orig_u32).cloned() {
-                    program.fixed_abi_stack_params.insert(new_id, sp);
-                }
-                if let Some(&rb) = program.reentrant_budgets.get(&orig_u32) {
-                    program.reentrant_budgets.insert(new_id, rb);
-                }
-                let local_sp: Vec<(SlotId, String)> = program
-                    .local_spaces
-                    .iter()
-                    .filter(|&(&(f, _), _)| f == orig_u32)
-                    .map(|(&(_, s), v)| (s, v.clone()))
-                    .collect();
-                for (s, v) in local_sp {
-                    program.local_spaces.insert((new_id, s), v);
-                }
-                let local_rg: Vec<(SlotId, (i64, i64))> = program
-                    .local_ranges
-                    .iter()
-                    .filter(|&(&(f, _), _)| f == orig_u32)
-                    .map(|(&(_, s), &v)| (s, v))
-                    .collect();
-                for (s, v) in local_rg {
-                    program.local_ranges.insert((new_id, s), v);
-                }
+                program.clone_fn_metadata(orig_u32, new_id, None, true, true);
 
                 // Rewrite self-calls and record outgoing call-graph edges for the new clone.
                 let new_idx = new_id as usize;

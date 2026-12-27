@@ -383,23 +383,8 @@ pub fn specialize_call_contexts(program: &mut IrProgram, cfg: &OptConfig) -> usi
         clone.name = format!("{}__spec_{}", clone.name, *cnt);
 
         let orig_fn_id = program.functions[callee_id].id;
-        if let Some(&sf) = program.fn_source_files.get(&orig_fn_id) {
-            program.fn_source_files.insert(new_id, sf);
-        }
-        program
-            .fn_opt_goals
-            .insert(new_id, program.fn_opt_goal(orig_fn_id));
-        let cloned_ranges: Vec<((u32, SlotId), (i64, i64))> = slot_remap
-            .iter()
-            .filter_map(|(&old_s, &new_s)| {
-                program
-                    .local_ranges
-                    .get(&(orig_fn_id, old_s))
-                    .map(|&r| ((new_id, new_s), r))
-            })
-            .collect();
-        program.local_ranges.extend(cloned_ranges);
         program.functions.push(clone);
+        program.clone_fn_metadata(orig_fn_id, new_id, Some(&slot_remap), false, false);
 
         for (caller_fid, bi, ii) in call_sites {
             if let IrInst::Call { func, args, .. } =
@@ -664,5 +649,44 @@ mod tests {
         assert_eq!(prog.functions[2].overlay_state, expected_ovl);
         assert_eq!(prog.functions[3].overlay_state, expected_ovl);
         verify_program(&prog).expect("specialized overlay program must verify");
+    }
+
+    #[test]
+    fn specializes_function_preserving_side_table_metadata() {
+        let mut prog = IrProgram {
+            functions: vec![make_branching_callee(), make_caller()],
+            opt_goal: OptGoal::Speed,
+            ..Default::default()
+        };
+        prog.fn_source_files.insert(0, 5);
+        prog.fn_opt_goals.insert(0, OptGoal::Speed);
+        prog.fn_spaces.insert(0, "SramCode".into());
+        prog.fn_spaces_recursive.insert(0);
+        prog.fn_cold.insert(0);
+        prog.enum_match_fns.insert(0);
+        prog.track_caller_fns.insert(0);
+        // Slot 0 is specialized away; slot 1 is remapped to slot 0 in clones.
+        prog.local_spaces.insert((0, 0), "Dropped".into());
+        prog.local_spaces.insert((0, 1), "XData".into());
+        prog.local_ranges.insert((0, 1), (0, 100));
+
+        let created = specialize_call_contexts(&mut prog, &OptConfig::default());
+        assert_eq!(created, 2);
+        for clone_id in [2u32, 3u32] {
+            assert_eq!(prog.fn_source_files.get(&clone_id), Some(&5));
+            assert_eq!(
+                prog.fn_spaces.get(&clone_id).map(String::as_str),
+                Some("SramCode")
+            );
+            assert!(prog.fn_spaces_recursive.contains(&clone_id));
+            assert!(prog.fn_cold.contains(&clone_id));
+            assert!(prog.enum_match_fns.contains(&clone_id));
+            assert!(prog.track_caller_fns.contains(&clone_id));
+            assert_eq!(
+                prog.local_spaces.get(&(clone_id, 0)).map(String::as_str),
+                Some("XData")
+            );
+            assert_eq!(prog.local_ranges.get(&(clone_id, 0)), Some(&(0, 100)));
+        }
     }
 }

@@ -831,6 +831,7 @@ pub fn split_isr_shared_reentrant_fns(program: &mut IrProgram) {
             cloned.is_reentrant = false;
             cloned.interrupt_source = None;
             program.functions.push(cloned);
+            program.clone_fn_metadata(orig_id, clone_id, None, true, true);
             clone_map.insert(orig_id, clone_id);
         }
         if clone_map.is_empty() {
@@ -1401,5 +1402,74 @@ mod uchiguri_tests {
             reach[1] && reach[2] && reach[3] && reach[4],
             "issue #651: main must reach machine dispatch methods, their callees, and transitive naked targets: cg={cg:?}, reach={reach:?}"
         );
+    }
+
+    #[test]
+    fn split_isr_shared_reentrant_clones_all_fn_metadata() {
+        let mut prog = dummy_program(&["shared_helper", "main", "on_irq"]);
+        prog.functions[0].is_reentrant = true;
+        prog.functions[0].locals.push(LocalSlot {
+            id: 0,
+            name: "x".into(),
+            ty: IrType::Int(IntType::U8),
+            mutable: true,
+        });
+        prog.functions[1].blocks[0].insts.push(IrInst::Call {
+            dst: None,
+            func: 0,
+            args: Vec::new(),
+        });
+        prog.functions[2].interrupt_source = Some("Irq0".into());
+        prog.functions[2].blocks[0].insts.push(IrInst::Call {
+            dst: None,
+            func: 0,
+            args: Vec::new(),
+        });
+        prog.fn_source_files.insert(0, 3);
+        prog.fn_opt_goals.insert(0, OptGoal::Size);
+        prog.fn_spaces.insert(0, "SramCode".into());
+        prog.fn_spaces_recursive.insert(0);
+        prog.fn_cold.insert(0);
+        prog.enum_match_fns.insert(0);
+        prog.track_caller_fns.insert(0);
+        prog.fixed_abi_fns.insert(0);
+        prog.fixed_abi_stack_params.insert(0, vec![0]);
+        prog.local_spaces.insert((0, 0), "XData".into());
+        prog.local_ranges.insert((0, 0), (1, 10));
+        prog.call_site_ids.insert((0, 0, 0), 42);
+        prog.reentrant_budgets.insert(
+            0,
+            ReentrantBudget {
+                max_depth: 4,
+                enforced: true,
+            },
+        );
+
+        split_isr_shared_reentrant_fns(&mut prog);
+        assert_eq!(prog.functions.len(), 4);
+        let clone_id = 3u32;
+        assert_eq!(prog.fn_source_files.get(&clone_id), Some(&3));
+        assert_eq!(prog.fn_opt_goals.get(&clone_id), Some(&OptGoal::Size));
+        assert_eq!(
+            prog.fn_spaces.get(&clone_id).map(String::as_str),
+            Some("SramCode")
+        );
+        assert!(prog.fn_spaces_recursive.contains(&clone_id));
+        assert!(prog.fn_cold.contains(&clone_id));
+        assert!(prog.enum_match_fns.contains(&clone_id));
+        assert!(prog.track_caller_fns.contains(&clone_id));
+        assert!(prog.fixed_abi_fns.contains(&clone_id));
+        assert_eq!(
+            prog.fixed_abi_stack_params.get(&clone_id),
+            Some(&vec![0usize])
+        );
+        assert_eq!(
+            prog.local_spaces.get(&(clone_id, 0)).map(String::as_str),
+            Some("XData")
+        );
+        assert_eq!(prog.local_ranges.get(&(clone_id, 0)), Some(&(1, 10)));
+        assert_eq!(prog.call_site_ids.get(&(clone_id, 0, 0)), Some(&42));
+        // Non-reentrant ISR clone should not inherit reentrant_budgets.
+        assert!(!prog.reentrant_budgets.contains_key(&clone_id));
     }
 }
