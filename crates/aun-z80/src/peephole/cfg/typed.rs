@@ -1264,6 +1264,288 @@ pub(super) fn merge_adjacent_ret_tails(lines: &[LirLine]) -> (Vec<LirLine>, bool
     (out, changed)
 }
 
+/// #953: Hoists identical flag-preserving instruction prefixes from sibling tail-transfer arms
+/// of a conditional branch (`jr/jp cc, L_b`) to immediately before the branch when `L_b` has a
+/// single predecessor and no fallthrough entry.
+///
+/// When both arms consist of an identical flag-preserving prefix followed by an unconditional
+/// tail transfer (`jp T`, `jr T`, or `ret`), the branch folds directly into `jp cc, T2` (or
+/// `ret cc`) and `L_b:` is eliminated completely:
+///
+/// ```text
+///   jr nc, L_b          =>    <prefix>
+///   <prefix>                  jp nc, T2
+///   jp T1                     jp T1
+/// L_b:
+///   <prefix>
+///   jp T2
+/// ```
+pub(super) fn hoist_identical_branch_prefixes(lines: &[LirLine]) -> (Vec<LirLine>, bool) {
+    use crate::lir::{Cond, FlagSet, LirRegion, StackEffect};
+
+    fn compute_protected_regions(lines: &[LirLine]) -> Vec<bool> {
+        let mut prot = vec![false; lines.len()];
+        let mut in_asm = false;
+        let mut in_vol = false;
+        for (i, line) in lines.iter().enumerate() {
+            match line.annotations.region {
+                Some(LirRegion::AsmBegin) => {
+                    in_asm = true;
+                    prot[i] = true;
+                    continue;
+                }
+                Some(LirRegion::AsmEnd) => {
+                    prot[i] = true;
+                    in_asm = false;
+                    continue;
+                }
+                Some(LirRegion::VolatileBegin) => {
+                    in_vol = true;
+                    prot[i] = true;
+                    continue;
+                }
+                Some(LirRegion::VolatileEnd) => {
+                    prot[i] = true;
+                    in_vol = false;
+                    continue;
+                }
+                None => {}
+            }
+            if in_asm || in_vol || line.inline_asm || line.is_barrier() {
+                prot[i] = true;
+            }
+        }
+        prot
+    }
+
+    fn is_hoistable_prefix_inst(inst: &LirInst, cond: Cond) -> bool {
+        if matches!(inst, LirInst::Raw(_)) {
+            return false;
+        }
+        let eff = inst.effects();
+        if eff.flow != ControlFlow::Next || eff.unknown || eff.io || eff.changes_interrupts {
+            return false;
+        }
+        if matches!(
+            eff.stack,
+            StackEffect::Assign | StackEffect::Unknown | StackEffect::ConditionalAdjust(_)
+        ) {
+            return false;
+        }
+        !eff.flags_written.intersects(FlagSet::condition(cond))
+    }
+
+    let mut out = lines.to_vec();
+    let mut changed = false;
+
+    for _ in 0..128 {
+        let prot = compute_protected_regions(&out);
+        let mut label_pos: HashMap<String, usize> = HashMap::new();
+        let mut ref_counts: HashMap<String, usize> = HashMap::new();
+        let mut add_ref = |sym: &str| {
+            *ref_counts.entry(sym.to_string()).or_insert(0) += 1;
+        };
+        for (i, line) in out.iter().enumerate() {
+            match &line.item {
+                LirItem::Label(lbl) => {
+                    label_pos.insert(lbl.clone(), i);
+                }
+                LirItem::Inst(
+                    LirInst::Jp { target, .. }
+                    | LirInst::Jr { target, .. }
+                    | LirInst::Djnz(target)
+                    | LirInst::Call { target, .. },
+                ) => add_ref(target),
+                LirItem::Inst(LirInst::Ld16Imm {
+                    val: crate::lir::SymExpr::Sym(s) | crate::lir::SymExpr::SymOffset(s, _),
+                    ..
+                }) => add_ref(s),
+                LirItem::Inst(
+                    LirInst::Ld16Mem {
+                        addr: crate::lir::SymExpr::Sym(s) | crate::lir::SymExpr::SymOffset(s, _),
+                        ..
+                    }
+                    | LirInst::St16Mem {
+                        addr: crate::lir::SymExpr::Sym(s) | crate::lir::SymExpr::SymOffset(s, _),
+                        ..
+                    }
+                    | LirInst::LdMem8 {
+                        addr: crate::lir::SymExpr::Sym(s) | crate::lir::SymExpr::SymOffset(s, _),
+                        ..
+                    }
+                    | LirInst::StMem8 {
+                        addr: crate::lir::SymExpr::Sym(s) | crate::lir::SymExpr::SymOffset(s, _),
+                        ..
+                    },
+                ) => add_ref(s),
+                LirItem::DataWords(words) => {
+                    for w in words {
+                        if let crate::lir::SymExpr::Sym(s) | crate::lir::SymExpr::SymOffset(s, _) =
+                            w
+                        {
+                            add_ref(s);
+                        }
+                    }
+                }
+                LirItem::Inst(LirInst::Raw(raw)) => {
+                    let mut toks = HashSet::new();
+                    record_tokens(raw, &mut toks);
+                    for t in toks {
+                        add_ref(&t);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut did_step = false;
+        for br_idx in 0..out.len() {
+            if prot[br_idx] {
+                continue;
+            }
+            let Some((_, Some(cond), target_lbl)) = direct_branch(&out[br_idx].item) else {
+                continue;
+            };
+            if !is_bb_label(target_lbl) || ref_counts.get(target_lbl).copied() != Some(1) {
+                continue;
+            }
+            let Some(&t_lbl_idx) = label_pos.get(target_lbl) else {
+                continue;
+            };
+            if t_lbl_idx == br_idx || prot[t_lbl_idx] {
+                continue;
+            }
+            // Ensure `t_lbl_idx` has no fallthrough entry and no alias label right before/after.
+            let prev_before_t = out[..t_lbl_idx].iter().rposition(|l| !is_trivia(l));
+            let Some(prev_idx) = prev_before_t else {
+                continue;
+            };
+            if !is_unconditional_terminator(&out[prev_idx]) {
+                continue;
+            }
+            if let Some(after_t) = next_non_trivia(&out, t_lbl_idx + 1)
+                && matches!(out[after_t].item, LirItem::Label(_))
+            {
+                continue;
+            }
+
+            // Match maximal identical flag-preserving straight-line prefix across both arms.
+            let mut pairs: Vec<(usize, usize)> = Vec::new();
+            let mut c1 = br_idx + 1;
+            let mut c2 = t_lbl_idx + 1;
+            loop {
+                let Some(i1) = next_non_trivia(&out, c1) else {
+                    break;
+                };
+                let Some(i2) = next_non_trivia(&out, c2) else {
+                    break;
+                };
+                if i1 == t_lbl_idx || i2 == br_idx || i1 == i2 || prot[i1] || prot[i2] {
+                    break;
+                }
+                match (&out[i1].item, &out[i2].item) {
+                    (LirItem::Inst(inst1), LirItem::Inst(inst2))
+                        if inst1 == inst2 && is_hoistable_prefix_inst(inst1, cond) =>
+                    {
+                        pairs.push((i1, i2));
+                        c1 = i1 + 1;
+                        c2 = i2 + 1;
+                    }
+                    _ => break,
+                }
+            }
+            if pairs.is_empty() {
+                continue;
+            }
+
+            // Require Arm 1 to also end right after the shared prefix with an unconditional
+            // tail transfer (`jp`/`jr`/`ret`) so we never split `cp k; jr z` dispatch chains
+            // (which feed jump-table compression and commutable-cp folds, #307/#551).
+            let arm1_is_tail = next_non_trivia(&out, c1).is_some_and(|t1_idx| {
+                !prot[t1_idx]
+                    && matches!(
+                        &out[t1_idx].item,
+                        LirItem::Inst(
+                            LirInst::Jp { cond: None, .. }
+                                | LirInst::Jr { cond: None, .. }
+                                | LirInst::Ret(None)
+                        )
+                    )
+            });
+            if !arm1_is_tail {
+                continue;
+            }
+
+            // Require `L_b:` to end immediately after the shared prefix with an unconditional
+            // tail jump (`jp T2` / `jr T2`) or `ret` -> collapse `L_b:` completely into
+            // `<prefix>; jp cc, T2` (or `ret cc`).
+            let collapse_tail = next_non_trivia(&out, c2).and_then(|t2_idx| {
+                if prot[t2_idx] || t2_idx == br_idx {
+                    return None;
+                }
+                match &out[t2_idx].item {
+                    LirItem::Inst(
+                        LirInst::Jp {
+                            cond: None,
+                            target: t2_sym,
+                        }
+                        | LirInst::Jr {
+                            cond: None,
+                            target: t2_sym,
+                        },
+                    ) if t2_sym != target_lbl => {
+                        let rep = out[t2_idx].rewrite_instruction_with_uses(
+                            LirInst::Jp {
+                                cond: Some(cond),
+                                target: t2_sym.clone(),
+                            },
+                            out[t2_idx].annotations.uses.clone(),
+                        );
+                        Some((t2_idx, rep))
+                    }
+                    LirItem::Inst(LirInst::Ret(None)) => {
+                        let rep = out[t2_idx].rewrite_instruction_with_live(
+                            LirInst::Ret(Some(cond)),
+                            out[t2_idx].annotations.live.clone(),
+                        );
+                        Some((t2_idx, rep))
+                    }
+                    _ => None,
+                }
+            });
+
+            if let Some((t2_idx, new_branch_line)) = collapse_tail {
+                let hoisted: Vec<LirLine> = pairs.iter().map(|&(i1, _)| out[i1].clone()).collect();
+                let mut drop_set: HashSet<usize> = HashSet::with_capacity(pairs.len() * 2 + 2);
+                for &(i1, i2) in &pairs {
+                    drop_set.insert(i1);
+                    drop_set.insert(i2);
+                }
+                drop_set.insert(t_lbl_idx);
+                drop_set.insert(t2_idx);
+                let mut next_out = Vec::with_capacity(out.len());
+                for (idx, line) in out.into_iter().enumerate() {
+                    if idx == br_idx {
+                        next_out.extend(hoisted.iter().cloned());
+                        next_out.push(new_branch_line.clone());
+                    } else if !drop_set.contains(&idx) {
+                        next_out.push(line);
+                    }
+                }
+                out = next_out;
+                changed = true;
+                did_step = true;
+                break;
+            }
+        }
+        if !did_step {
+            break;
+        }
+    }
+
+    (out, changed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1574,6 +1856,168 @@ f_tail9009:
         assert!(
             !changed2 && text(out2).contains("jr f_tail9009"),
             "issue #569: must not drop non-fallthrough jump across real instruction"
+        );
+    }
+
+    #[test]
+    fn issue953_hoists_identical_flag_preserving_tail_call_prefixes_and_guards_flags() {
+        // 1. Sibling conditional tail-call pair (exact #953 dispatch diamond):
+        // collapses both arms to `<prefix>; jp nc, xl_xmajor_solid; jp xl_ymajor_solid`.
+        let diamond = "\
+disp:
+ cp d
+ jr nc, disp_bb54
+ ld hl, (__aun_ram + 7)
+ ld (__aun_ram + 50), hl
+ ld e, b
+ ld hl, (__aun_ram + 5)
+ ld b, d
+ jp xl_ymajor_solid ; @uses=b,d,e,h,l
+disp_bb54:
+ ld hl, (__aun_ram + 7)
+ ld (__aun_ram + 50), hl
+ ld e, b
+ ld hl, (__aun_ram + 5)
+ ld b, d
+ jp xl_xmajor_solid ; @uses=b,d,e,h,l";
+        let (out, changed) = hoist_identical_branch_prefixes(&lines(diamond));
+        assert!(
+            changed,
+            "issue #953: expected sibling tail-call diamond to fold"
+        );
+        let rendered = text(out);
+        assert_eq!(
+            rendered.matches("ld (__aun_ram + 50), hl").count(),
+            1,
+            "issue #953: expected duplicate arg setup eliminated:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("disp_bb54")
+                && rendered.contains("jp nc, xl_xmajor_solid ; @uses=b,d,e,h,l")
+                && rendered.contains("jp xl_ymajor_solid ; @uses=b,d,e,h,l"),
+            "issue #953: expected conditional tail jp with preserved @uses:\n{rendered}"
+        );
+
+        // 2. Sibling tail-return + tail-jump with shared flag-preserving epilogue (`pop ix`).
+        let ret_jp = "\
+epil:
+ or a
+ jr z, epil_bb2
+ pop ix
+ jp tgt_a
+epil_bb2:
+ pop ix
+ ret ; @live=a";
+        let (out_p, changed_p) = hoist_identical_branch_prefixes(&lines(ret_jp));
+        assert!(changed_p);
+        let rendered_p = text(out_p);
+        assert_eq!(
+            rendered_p.matches("pop ix").count(),
+            1,
+            "expected shared epilogue hoisted before ret z:\n{rendered_p}"
+        );
+        assert!(
+            !rendered_p.contains("epil_bb2")
+                && rendered_p.contains("pop ix\n    ret z ; @live=a\n jp tgt_a"),
+            "expected folded `pop ix; ret z; jp tgt_a`:\n{rendered_p}"
+        );
+
+        // 3. Soundness: flag-clobbering prefix MUST NOT hoist past conditional branch.
+        let clobber_z = "\
+bad_z:
+ or a
+ jr z, bad_z_bb1
+ inc a
+ jp tgt_a
+bad_z_bb1:
+ inc a
+ jp tgt_b";
+        let (_, changed_z) = hoist_identical_branch_prefixes(&lines(clobber_z));
+        assert!(
+            !changed_z,
+            "must not hoist Z-clobbering `inc a` past `jr z`"
+        );
+
+        let clobber_c = "\
+bad_c:
+ cp d
+ jr nc, bad_c_bb1
+ add hl, de
+ jp tgt_a
+bad_c_bb1:
+ add hl, de
+ jp tgt_b";
+        let (_, changed_c) = hoist_identical_branch_prefixes(&lines(clobber_c));
+        assert!(
+            !changed_c,
+            "must not hoist C-clobbering `add hl, de` past `jr nc`"
+        );
+
+        // 4. Soundness: multi-predecessor label must not be collapsed/deleted.
+        let multi_pred = "\
+mp:
+ cp d
+ jr nc, mp_bb1
+ ld e, b
+ jp tgt_a
+mp_bb0:
+ jr z, mp_bb1
+ ret
+mp_bb1:
+ ld e, b
+ jp tgt_b";
+        let (_, changed_mp) = hoist_identical_branch_prefixes(&lines(multi_pred));
+        assert!(
+            !changed_mp,
+            "must not collapse multi-predecessor target block"
+        );
+    }
+
+    #[test]
+    fn issue953_e2e_six_way_tail_call_dispatch_shares_arg_setup_in_size_mode() {
+        let src = r#"
+static mut SINK: u16 = 0u16;
+
+#[inline(never)] fn k_y_solid(off: u16, mask: u8, dx: u8, dy: u8, sy: u16) { SINK = off +% (mask as u16) +% (dx as u16) +% (dy as u16) +% sy; }
+#[inline(never)] fn k_x_solid(off: u16, mask: u8, dx: u8, dy: u8, sy: u16) { SINK = off +% (mask as u16) ^ (dx as u16) +% (dy as u16) +% sy; }
+#[inline(never)] fn k_y_d0(off: u16, mask: u8, dx: u8, dy: u8, sy: u16) { SINK = off -% (mask as u16) +% (dx as u16) +% (dy as u16) +% sy; }
+#[inline(never)] fn k_x_d0(off: u16, mask: u8, dx: u8, dy: u8, sy: u16) { SINK = off -% (mask as u16) ^ (dx as u16) +% (dy as u16) +% sy; }
+#[inline(never)] fn k_y_d1(off: u16, mask: u8, dx: u8, dy: u8, sy: u16) { SINK = off +% ((mask as u16) << 1u16) +% (dx as u16) +% (dy as u16) +% sy; }
+#[inline(never)] fn k_x_d1(off: u16, mask: u8, dx: u8, dy: u8, sy: u16) { SINK = off +% ((mask as u16) << 1u16) ^ (dx as u16) +% (dy as u16) +% sy; }
+
+pub fn dispatch(mode: u8, off: u16, mask: u8, dx: u8, dy: u8, sy: u16) {
+    if mode == 0u8 {
+        if dx >= dy { k_x_solid(off, mask, dx, dy, sy); } else { k_y_solid(off, mask, dx, dy, sy); }
+    } else if mode == 1u8 {
+        if dx >= dy { k_x_d0(off, mask, dx, dy, sy); } else { k_y_d0(off, mask, dx, dy, sy); }
+    } else {
+        if dx >= dy { k_x_d1(off, mask, dx, dy, sy); } else { k_y_d1(off, mask, dx, dy, sy); }
+    }
+}
+"#;
+        let mut ir = aun_front::compile_str(0, src).expect("front #953");
+        ir.opt_goal = aun_ir::OptGoal::Size;
+        let out = crate::compile_z80_with_options(&ir, &[], crate::CompileOptions::release())
+            .expect("z80 #953");
+        let disp = out
+            .asm_listing
+            .split("\ndispatch:\n")
+            .nth(1)
+            .expect("dispatch fn")
+            .split("\n__aun_out_")
+            .next()
+            .unwrap();
+        let cond_tail_jps = disp
+            .lines()
+            .filter(|l| {
+                let t = l.trim();
+                (t.starts_with("jp nc, k_") || t.starts_with("jp c, k_"))
+                    && (t.contains("k_x_") || t.contains("k_y_"))
+            })
+            .count();
+        assert_eq!(
+            cond_tail_jps, 3,
+            "issue #953: expected all 3 sibling tail-call pairs folded into conditional tail jp:\n{disp}"
         );
     }
 }

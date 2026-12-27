@@ -12,9 +12,10 @@ pub(super) fn optimize_cfg(lines: &[LirLine]) -> (LineBuffer, bool) {
     let (s3, c3) = typed::deduplicate_identical_blocks(&s2);
     let (s3b, c3b) = typed::deduplicate_identical_tail_regions(&s3);
     let (s4, c4) = typed::strip_unreferenced_bb_labels_and_invert_branches(&s3b);
-    let (s5, c5) = typed::thread_empty_jumps(&s4);
+    let (s4b, c4b) = typed::hoist_identical_branch_prefixes(&s4);
+    let (s5, c5) = typed::thread_empty_jumps(&s4b);
     (
         s5.into(),
-        c0 || c0b || c0c || c1 || c2 || c3 || c3b || c4 || c5,
+        c0 || c0b || c0c || c1 || c2 || c3 || c3b || c4 || c4b || c5,
     )
 }
