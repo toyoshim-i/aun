@@ -18,6 +18,7 @@ mod tests;
 
 pub use bank::coalesce_bank_regions;
 pub use bcd::*;
+pub(crate) use memory::fold_const_rom_loads;
 use memory::*;
 pub use narrow_pack::*;
 pub use program_dce::*;

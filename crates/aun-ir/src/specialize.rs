@@ -895,6 +895,437 @@ fn collect_readonly_ref_params(f: &crate::IrFunction) -> (Vec<bool>, HashMap<Val
     (ro, param_vals)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CloneArgVal {
+    GlobalAddr(u32, u16),
+    ConstInt(i64),
+    ConstBool(bool),
+}
+
+/// Post-overlay-clone invariant argument specialization (#968):
+///
+/// For newly created `__ovlclone_*` functions (`ci >= first_clone_idx`), propagates
+/// call-site-invariant constant scalars (`Int`/`Enum`/`Bool`) and single-target static
+/// global addresses (`&T` / `&mut T`, including overlay-owned statics) in place, drops the
+/// specialized parameters from callee and callers, and re-optimizes each modified clone.
+/// Returns the set of modified function indices (both specialized clones and updated callers).
+pub fn specialize_cloned_overlay_params(
+    program: &mut IrProgram,
+    first_clone_idx: usize,
+    cfg: &OptConfig,
+) -> HashSet<usize> {
+    let mut all_modified: HashSet<usize> = HashSet::new();
+    let n_fns = program.functions.len();
+    if first_clone_idx >= n_fns {
+        return all_modified;
+    }
+
+    for _round in 0..8 {
+        let fn_invariants: Vec<HashMap<ValueId, CloneArgVal>> =
+            crate::parallel::par_map_indexed(&program.functions, |_, f| {
+                resolve_fn_clone_invariants(f)
+            });
+
+        let mut eligible = vec![false; n_fns];
+        let mut readonly_params: Vec<Vec<bool>> = vec![Vec::new(); n_fns];
+        let mut self_param_vals: Vec<HashMap<ValueId, usize>> = vec![HashMap::new(); n_fns];
+
+        for ci in first_clone_idx..n_fns {
+            let f = &program.functions[ci];
+            let ok = !f.blocks.is_empty()
+                && !f.is_pub
+                && f.export_name.is_none()
+                && !f.is_test
+                && f.interrupt_source.is_none()
+                && !f.is_fixed_abi
+                && f.mock_target.is_none()
+                && f.param_count > 0;
+            eligible[ci] = ok;
+            if ok {
+                let (ro, pvals) = collect_readonly_clone_params(f);
+                readonly_params[ci] = ro;
+                self_param_vals[ci] = pvals;
+            }
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Target {
+            Unseen,
+            Unique(CloneArgVal),
+            Conflict,
+        }
+        let mut param_target: Vec<Vec<Target>> = (0..n_fns)
+            .map(|fi| vec![Target::Unseen; readonly_params[fi].len()])
+            .collect();
+        let mut has_any_call = vec![false; n_fns];
+
+        for (caller_idx, caller) in program.functions.iter().enumerate() {
+            if caller.blocks.is_empty() {
+                continue;
+            }
+            let invs = &fn_invariants[caller_idx];
+            let caller_pvals = &self_param_vals[caller_idx];
+            for bb in &caller.blocks {
+                for inst in &bb.insts {
+                    let IrInst::Call {
+                        func: cid, args, ..
+                    } = inst
+                    else {
+                        continue;
+                    };
+                    let ci = *cid as usize;
+                    if ci < first_clone_idx || ci >= n_fns || !eligible[ci] {
+                        continue;
+                    }
+                    has_any_call[ci] = true;
+                    for (pi, &arg) in args.iter().enumerate() {
+                        if pi >= readonly_params[ci].len() || !readonly_params[ci][pi] {
+                            continue;
+                        }
+                        if caller_idx == ci && caller_pvals.get(&arg) == Some(&pi) {
+                            continue;
+                        }
+                        let resolved = invs.get(&arg).copied().filter(|val| {
+                            matches!(
+                                (&program.functions[ci].locals[pi].ty, val),
+                                (IrType::Ref { .. }, CloneArgVal::GlobalAddr(..))
+                                    if cfg.specialize_singleton_refs
+                            ) || matches!(
+                                (&program.functions[ci].locals[pi].ty, val),
+                                (
+                                    IrType::Int(_) | IrType::Enum { .. },
+                                    CloneArgVal::ConstInt(_)
+                                ) | (IrType::Bool, CloneArgVal::ConstBool(_))
+                            )
+                        });
+                        let slot = &mut param_target[ci][pi];
+                        match (*slot, resolved) {
+                            (Target::Conflict, _) => {}
+                            (_, None) => *slot = Target::Conflict,
+                            (Target::Unseen, Some(v)) => *slot = Target::Unique(v),
+                            (Target::Unique(pv), Some(v)) if pv == v => {}
+                            (Target::Unique(_), Some(_)) => *slot = Target::Conflict,
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut specs_by_fn: HashMap<usize, HashMap<usize, CloneArgVal>> = HashMap::new();
+        for ci in first_clone_idx..n_fns {
+            if !eligible[ci] || !has_any_call[ci] {
+                continue;
+            }
+            let mut spec_map = HashMap::new();
+            for (pi, target) in param_target[ci].iter().enumerate() {
+                if let Target::Unique(val) = *target {
+                    spec_map.insert(pi, val);
+                }
+            }
+            if !spec_map.is_empty() {
+                specs_by_fn.insert(ci, spec_map);
+            }
+        }
+        if specs_by_fn.is_empty() {
+            break;
+        }
+
+        let mut modified_fids: Vec<usize> = specs_by_fn.keys().copied().collect();
+        modified_fids.sort_unstable();
+        for &ci in &modified_fids {
+            all_modified.insert(ci);
+            let spec_map = &specs_by_fn[&ci];
+            let f = &mut program.functions[ci];
+            let mut slot_remap: HashMap<SlotId, SlotId> = HashMap::new();
+            let mut new_locals = Vec::with_capacity(f.locals.len());
+            let mut new_param_count = 0usize;
+            for (old_idx, mut loc) in std::mem::take(&mut f.locals).into_iter().enumerate() {
+                if old_idx < f.param_count && spec_map.contains_key(&old_idx) {
+                    continue;
+                }
+                let new_slot = new_locals.len() as SlotId;
+                slot_remap.insert(loc.id, new_slot);
+                loc.id = new_slot;
+                if old_idx < f.param_count {
+                    new_param_count += 1;
+                }
+                new_locals.push(loc);
+            }
+            f.locals = new_locals;
+            f.param_count = new_param_count;
+            f.specialize_params.retain_mut(|p| {
+                if let Some(&ns) = slot_remap.get(&(*p as SlotId)) {
+                    *p = ns as usize;
+                    true
+                } else {
+                    false
+                }
+            });
+
+            let mut spec_addr_vals: HashMap<ValueId, CloneArgVal> = HashMap::new();
+            let mut next_val = f.next_val;
+            for bb in &f.blocks {
+                for inst in &bb.insts {
+                    if let Some(d) = inst.dst() {
+                        next_val = next_val.max(d + 1);
+                    }
+                    if let IrInst::AddrLocal { dst, slot } = inst
+                        && let Some(&val) = spec_map.get(&(*slot as usize))
+                    {
+                        spec_addr_vals.insert(*dst, val);
+                    }
+                }
+            }
+
+            let emit_clone_arg = |out: &mut Vec<IrInst>,
+                                  next_val: &mut ValueId,
+                                  dst: ValueId,
+                                  ty: IrType,
+                                  v: CloneArgVal| {
+                match v {
+                    CloneArgVal::GlobalAddr(gid, off) => {
+                        emit_static_addr_insts(out, next_val, dst, gid, off);
+                    }
+                    CloneArgVal::ConstInt(val) => {
+                        out.push(IrInst::ConstInt { dst, ty, val });
+                    }
+                    CloneArgVal::ConstBool(val) => {
+                        out.push(IrInst::ConstBool { dst, val });
+                    }
+                }
+            };
+
+            for bb in &mut f.blocks {
+                let mut new_insts = Vec::with_capacity(bb.insts.len());
+                for inst in std::mem::take(&mut bb.insts) {
+                    match inst {
+                        IrInst::AddrLocal { slot, .. }
+                            if spec_map.contains_key(&(slot as usize)) => {}
+                        IrInst::LoadLocal { dst, slot, ty }
+                            if spec_map.contains_key(&(slot as usize)) =>
+                        {
+                            let v = spec_map[&(slot as usize)];
+                            emit_clone_arg(&mut new_insts, &mut next_val, dst, ty, v);
+                        }
+                        IrInst::LoadPtr { dst, addr, ty, .. }
+                            if spec_addr_vals.contains_key(&addr) =>
+                        {
+                            let v = spec_addr_vals[&addr];
+                            emit_clone_arg(&mut new_insts, &mut next_val, dst, ty, v);
+                        }
+                        mut other => {
+                            match &mut other {
+                                IrInst::LoadLocal { slot, .. }
+                                | IrInst::StoreLocal { slot, .. }
+                                | IrInst::AddrLocal { slot, .. } => {
+                                    if let Some(&ns) = slot_remap.get(slot) {
+                                        *slot = ns;
+                                    }
+                                }
+                                _ => {}
+                            }
+                            new_insts.push(other);
+                        }
+                    }
+                }
+                bb.insts = new_insts;
+            }
+            f.next_val = next_val;
+        }
+
+        for (caller_idx, caller) in program.functions.iter_mut().enumerate() {
+            let mut touched = false;
+            for bb in &mut caller.blocks {
+                for inst in &mut bb.insts {
+                    if let IrInst::Call { func, args, .. } = inst
+                        && let Some(spec_map) = specs_by_fn.get(&(*func as usize))
+                    {
+                        let mut kept = Vec::with_capacity(args.len());
+                        for (pi, &a) in args.iter().enumerate() {
+                            if !spec_map.contains_key(&pi) {
+                                kept.push(a);
+                            }
+                        }
+                        *args = kept;
+                        touched = true;
+                    }
+                }
+            }
+            if touched {
+                all_modified.insert(caller_idx);
+            }
+        }
+
+        let goal = program.opt_goal;
+        for &ci in &modified_fids {
+            let fn_goal = program.functions[ci].opt_goal.unwrap_or(goal);
+            optimize_function_for_goal(&mut program.functions[ci], cfg, fn_goal);
+        }
+    }
+
+    all_modified
+}
+
+fn resolve_fn_clone_invariants(f: &crate::IrFunction) -> HashMap<ValueId, CloneArgVal> {
+    let mut vals: HashMap<ValueId, CloneArgVal> = HashMap::new();
+    let mut slot_store_count: HashMap<SlotId, usize> = HashMap::new();
+    let mut slot_addr_taken: HashSet<SlotId> = HashSet::new();
+    let mut slot_single_val: HashMap<SlotId, ValueId> = HashMap::new();
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            match inst {
+                IrInst::AddrLocal { slot, .. } => {
+                    slot_addr_taken.insert(*slot);
+                }
+                IrInst::StoreLocal { slot, val, .. } => {
+                    let c = slot_store_count.entry(*slot).or_default();
+                    *c += 1;
+                    if *c == 1 {
+                        slot_single_val.insert(*slot, *val);
+                    } else {
+                        slot_single_val.remove(slot);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut slot_vals: HashMap<SlotId, CloneArgVal> = HashMap::new();
+
+    for _ in 0..8 {
+        let mut changed = false;
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                let res = match inst {
+                    IrInst::AddrGlobal { dst, global } => {
+                        Some((*dst, CloneArgVal::GlobalAddr(*global, 0)))
+                    }
+                    IrInst::ConstInt { dst, val, .. } => Some((*dst, CloneArgVal::ConstInt(*val))),
+                    IrInst::ConstBool { dst, val } => Some((*dst, CloneArgVal::ConstBool(*val))),
+                    IrInst::FieldAddr {
+                        dst,
+                        base,
+                        byte_offset,
+                    } => match vals.get(base) {
+                        Some(&CloneArgVal::GlobalAddr(g, off)) => off
+                            .checked_add(*byte_offset)
+                            .map(|n| (*dst, CloneArgVal::GlobalAddr(g, n))),
+                        _ => None,
+                    },
+                    IrInst::Cast {
+                        dst,
+                        val,
+                        from_ty: IrType::Ref { .. },
+                        to_ty: IrType::Ref { .. },
+                    } => vals.get(val).copied().map(|a| (*dst, a)),
+                    IrInst::LoadLocal { dst, slot, .. } => {
+                        slot_vals.get(slot).copied().map(|a| (*dst, a))
+                    }
+                    IrInst::Phi { dst, incoming, .. } if !incoming.is_empty() => {
+                        let first = incoming[0].1;
+                        vals.get(&first).copied().and_then(|a| {
+                            incoming
+                                .iter()
+                                .all(|&(_, v)| vals.get(&v) == Some(&a))
+                                .then_some((*dst, a))
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some((dst, target)) = res
+                    && vals.insert(dst, target) != Some(target)
+                {
+                    changed = true;
+                }
+            }
+        }
+        for (&slot, &val) in &slot_single_val {
+            if (slot as usize) >= f.param_count
+                && !slot_addr_taken.contains(&slot)
+                && let Some(&target) = vals.get(&val)
+                && slot_vals.insert(slot, target) != Some(target)
+            {
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    vals
+}
+
+fn collect_readonly_clone_params(f: &crate::IrFunction) -> (Vec<bool>, HashMap<ValueId, usize>) {
+    let mut ro = vec![false; f.param_count];
+    for (pi, loc) in f.locals.iter().enumerate().take(f.param_count) {
+        if matches!(
+            loc.ty,
+            IrType::Ref { .. } | IrType::Int(_) | IrType::Enum { .. } | IrType::Bool
+        ) {
+            ro[pi] = true;
+        }
+    }
+    let mut addr_vals: HashMap<ValueId, usize> = HashMap::new();
+    let mut param_vals: HashMap<ValueId, usize> = HashMap::new();
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            match inst {
+                IrInst::StoreLocal { slot, .. } if (*slot as usize) < f.param_count => {
+                    ro[*slot as usize] = false;
+                }
+                IrInst::AddrLocal { dst, slot } if (*slot as usize) < f.param_count => {
+                    if ro[*slot as usize] {
+                        addr_vals.insert(*dst, *slot as usize);
+                    }
+                }
+                IrInst::LoadLocal { dst, slot, .. } if (*slot as usize) < f.param_count => {
+                    if ro[*slot as usize] {
+                        param_vals.insert(*dst, *slot as usize);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if !addr_vals.is_empty() {
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                match inst {
+                    IrInst::LoadPtr {
+                        dst,
+                        addr,
+                        volatile: false,
+                        ..
+                    } if addr_vals.contains_key(addr) => {
+                        param_vals.insert(*dst, addr_vals[addr]);
+                    }
+                    _ => {
+                        inst.for_each_use(|v| {
+                            if let Some(&pi) = addr_vals.get(&v) {
+                                ro[pi] = false;
+                            }
+                        });
+                    }
+                }
+            }
+            match &bb.term {
+                Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+                    if let Some(&pi) = addr_vals.get(v) {
+                        ro[pi] = false;
+                    }
+                }
+                Terminator::Switch(sw) => {
+                    if let Some(&pi) = addr_vals.get(&sw.discr) {
+                        ro[pi] = false;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    (ro, param_vals)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

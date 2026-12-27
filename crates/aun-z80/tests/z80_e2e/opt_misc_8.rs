@@ -1866,3 +1866,159 @@ pub fn main() -> u16 {
     cpu.call(&mut hal, out.symbols["__aun_start"], 0, 100_000);
     assert_eq!(cpu.hl(), 187u16, "issue #960 runtime mismatch");
 }
+
+#[test]
+fn issue968_post_clone_overlay_helpers_specialize_and_inline_per_boundary() {
+    let src = r#"
+target ovl968 : z80 {
+    space MainRam : flat @ 0x0100..0xBFFF;
+    stack MainStack @ 0xBE00..0xBFFF;
+    on_swap(ops: &const [LoadOp]) => app_swap(ops);
+}
+
+fn app_swap(ops: &const [LoadOp]) {
+    let _ = ops.len();
+}
+
+struct PinState {
+    cap: u8,
+    cnt: u8,
+}
+
+static mut S4_PIN: PinState;
+static mut S5_PIN: PinState;
+const S4_LUT: [u8; 4] = [2u8, 4u8, 6u8, 8u8];
+const S5_LUT: [u8; 6] = [1u8, 3u8, 5u8, 7u8, 9u8, 11u8];
+
+// Unowned multi-boundary helper (#848): called from 2 sites in Stage4 with (S4_PIN, S4_LUT, 5)
+// and 2 sites in Stage5 with (S5_PIN, S5_LUT, 8). After cloning, each clone should specialize
+// away its invariant static ref, LUT slice ptr/len, and constant max_cnt!
+#[inline(never)]
+fn apply_pin_cap(p: &mut PinState, lut: &const [u8], max_cnt: u8, idx: u8) -> u8 {
+    let i: u8 = if idx < (lut.len() as u8) { idx } else { (lut.len() as u8) -% 1u8 };
+    let v: u8 = lut[i];
+    p.cap = v;
+    p.cnt = if p.cnt < max_cnt { p.cnt +% 1u8 } else { max_cnt };
+    p.cap +% p.cnt
+}
+
+// Unowned single-caller-per-boundary helper: 1 site in Stage4, 1 site in Stage5 ->
+// after cloning, each boundary clone has call_count == 1 and should inline into its caller!
+fn single_caller_ramp(lut: &const [u8], bias: u8, idx: u8) -> u8 {
+    let mut sum: u8 = bias;
+    for k in 0u8..(lut.len() as u8) {
+        if k <= idx {
+            sum = sum +% lut[k];
+        }
+    }
+    sum
+}
+
+#[dispatch(patchable)]
+machine Game {
+    state Boot;
+    #[swap_boundary]
+    state Stage4;
+    #[swap_boundary]
+    state Stage5;
+    initial Boot;
+    transitions {
+        Boot -> Stage4 | Stage5;
+        Stage4 -> Stage5;
+    }
+    on Boot {
+        fn run(&mut self, idx: u8) -> u8 { idx }
+    }
+    on Stage4 {
+        fn run(&mut self, idx: u8) -> u8 {
+            let a: u8 = apply_pin_cap(&mut S4_PIN, &S4_LUT, 5u8, idx);
+            let b: u8 = apply_pin_cap(&mut S4_PIN, &S4_LUT, 5u8, idx +% 1u8);
+            let c: u8 = single_caller_ramp(&S4_LUT, 10u8, idx);
+            a +% b +% c
+        }
+    }
+    on Stage5 {
+        fn run(&mut self, idx: u8) -> u8 {
+            let a: u8 = apply_pin_cap(&mut S5_PIN, &S5_LUT, 8u8, idx);
+            let b: u8 = apply_pin_cap(&mut S5_PIN, &S5_LUT, 8u8, idx +% 1u8);
+            let c: u8 = single_caller_ramp(&S5_LUT, 20u8, idx);
+            a +% b +% c
+        }
+    }
+}
+
+static mut G: Game = Game::Boot;
+
+pub fn main() -> u8 {
+    S4_PIN.cnt = 0u8;
+    G.goto(Stage4);
+    let r4: u8 = G.run(1u8);
+    // Stage4: a: idx=1 -> lut[1]=4, cnt=1 -> 5; b: idx=2 -> lut[2]=6, cnt=2 -> 8;
+    // ramp: bias=10 + lut[0](2) + lut[1](4) = 16 -> r4 = 5 + 8 + 16 = 29
+    S5_PIN.cnt = 0u8;
+    G.goto(Stage5);
+    let r5: u8 = G.run(2u8);
+    // Stage5: a: idx=2 -> lut[2]=5, cnt=1 -> 6; b: idx=3 -> lut[3]=7, cnt=2 -> 9;
+    // ramp: bias=20 + lut[0](1) + lut[1](3) + lut[2](5) = 29 -> r5 = 6 + 9 + 29 = 44
+    r4 +% r5 // 73
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #968");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let prepared = aun_ir::pipeline::prepare(
+        &prog,
+        aun_ir::TargetArch::Z80,
+        &aun_ir::pipeline::PrepareOptions::from_checks(
+            true, false, false, false, false, false, false,
+        ),
+    );
+    let opt = prepared.as_program();
+
+    // 1. `single_caller_ramp` clones should be single-caller inlined into Stage4 and Stage5!
+    let live_ramp_clones: Vec<_> = opt
+        .functions
+        .iter()
+        .filter(|f| f.name.starts_with("single_caller_ramp__ovlclone_") && !f.blocks.is_empty())
+        .collect();
+    assert!(
+        live_ramp_clones.is_empty(),
+        "issue #968: single-caller __ovlclone_ helper must inline into each overlay boundary, left: {:?}",
+        live_ramp_clones.iter().map(|f| &f.name).collect::<Vec<_>>()
+    );
+
+    // 2. `apply_pin_cap` clones (#[inline(never)]) should specialize away all 4 invariant
+    // params (p, lut.ptr, lut.len, max_cnt), leaving ONLY the runtime `idx` parameter!
+    let pin_clones: Vec<_> = opt
+        .functions
+        .iter()
+        .filter(|f| f.name.starts_with("apply_pin_cap__ovlclone_") && !f.blocks.is_empty())
+        .collect();
+    assert_eq!(
+        pin_clones.len(),
+        2,
+        "issue #968: expected 2 boundary clones of apply_pin_cap"
+    );
+    for clone in &pin_clones {
+        assert_eq!(
+            clone.param_count, 1,
+            "issue #968: {} should specialize away invariant ref/slice/const params leaving only `idx` (1 param), got {}",
+            clone.name, clone.param_count
+        );
+    }
+
+    // 3. Full Z80 compilation + overlay assembly must succeed cleanly.
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x8000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #968");
+    assert!(
+        !out.asm_listing.contains("apply_pin_cap:"),
+        "issue #968: Resident must not retain original unowned apply_pin_cap"
+    );
+}

@@ -606,7 +606,42 @@ where
             .any(|s| s.swap_boundary || s.overlay_slot.is_some())
     }) {
         let _t = crate::timings::phase("ir::overlay_clone");
-        crate::overlay::clone_overlay_helpers(&mut prog);
+        let first_clone_idx = prog.functions.len();
+        let clones_created = crate::overlay::clone_overlay_helpers(&mut prog);
+        if clones_created > 0 && opts.release {
+            let mut modified = crate::specialize::specialize_cloned_overlay_params(
+                &mut prog,
+                first_clone_idx,
+                &opt_config,
+            );
+            let inlined_callers = crate::inline::inline_cloned_callees_with_cost_model(
+                &mut prog,
+                &opt_config,
+                cost_model,
+                first_clone_idx,
+            );
+            modified.extend(inlined_callers);
+            let more_spec = crate::specialize::specialize_cloned_overlay_params(
+                &mut prog,
+                first_clone_idx,
+                &opt_config,
+            );
+            modified.extend(more_spec);
+            if !modified.is_empty() {
+                crate::opt::fold_const_rom_loads(&mut prog, &opt_config);
+                crate::parallel::par_for_each_mut_vec(&mut prog.functions, |fi, func| {
+                    if modified.contains(&fi) && !func.blocks.is_empty() {
+                        crate::opt::run_cleanup_loop(func, &opt_config);
+                    }
+                });
+                crate::loop_opt::optimize_mir_loops_for_fns(
+                    &mut prog,
+                    &profile.loop_opt,
+                    opts.release,
+                    Some(&modified),
+                );
+            }
+        }
     }
 
     if profile.uses_uchiguri_static_frames {

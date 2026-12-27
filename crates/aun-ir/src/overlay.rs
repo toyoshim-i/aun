@@ -920,17 +920,17 @@ fn fmt_owner(program: &IrProgram, owner: OverlayOwner) -> String {
 /// `#[overlay(Machine::State)]` / state-owned functions, and single-address-required functions
 /// (`pub`, ISR, `#[entry]`, `#[export_name]`, `AddrFn`, or inline-asm/naked call targets) are
 /// never cloned.
-pub fn clone_overlay_helpers(program: &mut IrProgram) {
+pub fn clone_overlay_helpers(program: &mut IrProgram) -> usize {
     if !program.machines.iter().any(|m| {
         m.states
             .iter()
             .any(|s| s.swap_boundary || s.overlay_slot.is_some())
     }) {
-        return;
+        return 0;
     }
 
     let Ok(plan) = partition_program(program, &[]) else {
-        return;
+        return 0;
     };
     let mut fn_owner = plan.fn_owner;
 
@@ -1143,6 +1143,7 @@ pub fn clone_overlay_helpers(program: &mut IrProgram) {
     // the parent overlay / Resident pays 0 bytes while explicit `owner_state` (#849), `pub const`,
     // `#[export_name]`, and raw-asm-referenced tables keep a single shared copy.
     clone_overlay_rom_consts(program, &fn_owner);
+    program.functions.len().saturating_sub(orig_fn_count)
 }
 
 fn clone_overlay_rom_consts(program: &mut IrProgram, fn_owner: &[OverlayOwner]) {

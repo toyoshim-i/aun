@@ -1511,7 +1511,7 @@ pub fn inline_functions_with_cost_model(
     cfg: &OptConfig,
     cost_model: &dyn TargetCostModel,
 ) -> bool {
-    inline_functions_with_cost_model_impl(program, cfg, cost_model, false)
+    inline_functions_with_cost_model_impl(program, cfg, cost_model, false, 0).0
 }
 
 /// Persistent-SSA variant of [`inline_functions_with_cost_model`]: keeps modified callers in
@@ -1521,7 +1521,19 @@ pub(crate) fn inline_functions_in_ssa_with_cost_model(
     cfg: &OptConfig,
     cost_model: &dyn TargetCostModel,
 ) -> bool {
-    inline_functions_with_cost_model_impl(program, cfg, cost_model, true)
+    inline_functions_with_cost_model_impl(program, cfg, cost_model, true, 0).0
+}
+
+/// Post-overlay-clone inliner (#968): considers only newly cloned `__ovlclone_*` callees
+/// (`callee_idx >= first_clone_idx`) for same-boundary single-caller / small-leaf inlining,
+/// returning the set of modified caller function indices.
+pub(crate) fn inline_cloned_callees_with_cost_model(
+    program: &mut IrProgram,
+    cfg: &OptConfig,
+    cost_model: &dyn TargetCostModel,
+    first_clone_idx: usize,
+) -> HashSet<usize> {
+    inline_functions_with_cost_model_impl(program, cfg, cost_model, false, first_clone_idx).1
 }
 
 fn inline_functions_with_cost_model_impl(
@@ -1529,7 +1541,8 @@ fn inline_functions_with_cost_model_impl(
     cfg: &OptConfig,
     cost_model: &dyn TargetCostModel,
     keep_ssa: bool,
-) -> bool {
+    min_callee_idx: usize,
+) -> (bool, HashSet<usize>) {
     let (addr_taken, machine_fns) = collect_addr_taken_and_machine_fns(program);
     let isr_roots: HashSet<u32> = program
         .functions
@@ -1545,11 +1558,15 @@ fn inline_functions_with_cost_model_impl(
         .sum();
     let mut remaining_dup_budget: usize = (initial_program_insts / 5).max(340);
     let mut any_changed = false;
+    let mut all_modified_callers: HashSet<usize> = HashSet::new();
     let mut inlined_callees: HashSet<u32> = HashSet::new();
 
     // Phase 3 Stage A: Cluster-local parallel inlining when `--cluster-opt` is active.
     let cluster_mode = crate::cluster::active_cluster_opt_mode();
-    if cluster_mode != crate::cluster::ClusterOptMode::Off && policy.max_inline_rounds > 0 {
+    if min_callee_idx == 0
+        && cluster_mode != crate::cluster::ClusterOptMode::Off
+        && policy.max_inline_rounds > 0
+    {
         let plan = crate::cluster::partition_program(program);
         if crate::cluster::should_use_cluster_opt(
             cluster_mode,
@@ -1671,7 +1688,7 @@ fn inline_functions_with_cost_model_impl(
                         continue;
                     };
                     let callee_idx = *func as usize;
-                    if callee_idx >= n || callee_idx == caller_idx {
+                    if callee_idx >= n || callee_idx == caller_idx || callee_idx < min_callee_idx {
                         continue;
                     }
                     let callee = &snapshots[callee_idx];
@@ -1884,6 +1901,11 @@ fn inline_functions_with_cost_model_impl(
             }
         }
 
+        for (caller_idx, &modified) in modified_callers.iter().enumerate() {
+            if modified {
+                all_modified_callers.insert(caller_idx);
+            }
+        }
         let goal = program.opt_goal;
         crate::parallel::par_for_each_mut_vec(&mut program.functions, |caller_idx, func| {
             if modified_callers[caller_idx] {
@@ -1925,7 +1947,7 @@ fn inline_functions_with_cost_model_impl(
         }
     }
 
-    any_changed
+    (any_changed, all_modified_callers)
 }
 
 #[cfg(test)]

@@ -176,10 +176,22 @@ pub fn optimize_mir_loops_with_policy(
     policy: &LoopOptPolicy,
     is_release: bool,
 ) {
+    optimize_mir_loops_for_fns(program, policy, is_release, None);
+}
+
+/// Runs the MIR loop pipeline governed by `policy`, optionally restricted to `only_fns` (#968).
+pub fn optimize_mir_loops_for_fns(
+    program: &mut IrProgram,
+    policy: &LoopOptPolicy,
+    is_release: bool,
+    only_fns: Option<&std::collections::HashSet<usize>>,
+) {
     if policy.release_only && !is_release {
         return;
     }
-    specialize_smc_singleton_methods(program);
+    if only_fns.is_none() {
+        specialize_smc_singleton_methods(program);
+    }
     let data_layout = program.data_layout();
     let pointer_bytes = data_layout.pointer_bytes;
     let structs = &program.structs;
@@ -187,8 +199,8 @@ pub fn optimize_mir_loops_with_policy(
     let globals = &program.globals;
     let externs = &program.externs;
     let size_mode = program.opt_goal == OptGoal::Size;
-    crate::parallel::par_for_each_mut_vec(&mut program.functions, |_, func| {
-        if func.blocks.is_empty() {
+    crate::parallel::par_for_each_mut_vec(&mut program.functions, |fi, func| {
+        if func.blocks.is_empty() || only_fns.is_some_and(|set| !set.contains(&fi)) {
             return;
         }
         access_ref_locals_directly(func);
