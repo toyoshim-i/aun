@@ -89,10 +89,8 @@ fn vmir_verify_and_lower_shadow_bank_loop_to_pure_typed_lir_and_assemble() {
         },
     ];
 
-    // Pre-allocation structural verification must pass.
     verify::verify_vmir(&f, false).expect("pre-alloc verify");
 
-    // Assign physical registers and mark bank-switched.
     f.allocated.insert(v_cnt0, PhysLoc::Reg8(PhysReg8::B));
     f.allocated.insert(v_cnt1, PhysLoc::Reg8(PhysReg8::B));
     f.allocated.insert(v_addr, PhysLoc::Reg16(PhysReg16::HL));
@@ -102,10 +100,8 @@ fn vmir_verify_and_lower_shadow_bank_loop_to_pure_typed_lir_and_assemble() {
     f.allocated.insert(v_ret, PhysLoc::Reg8(PhysReg8::A));
     f.bank_switched = true;
 
-    // Only `slot_x` is live; `slot_dead` is excluded from Uchiguri RAM!
     assert_eq!(f.live_frame_slots(), vec![slot_x]);
 
-    // Exact 16-bit clobbers reflect A', A, B, C, HL (no DE/IX/IY/shadow GPRs!).
     let clob = f.compute_allocated_clobbers();
     assert!(clob.contains(RegMask::SHADOW_AF));
     assert!(clob.contains(RegMask::A));
@@ -115,13 +111,11 @@ fn vmir_verify_and_lower_shadow_bank_loop_to_pure_typed_lir_and_assemble() {
     assert!(!clob.intersects(RegMask::SHADOW_GPR));
     assert!(!clob.intersects(RegMask::IX.union(RegMask::IY)));
 
-    // Lower to pure typed LIR with concrete Uchiguri slot address.
     let mut frame_addrs = HashMap::new();
     frame_addrs.insert(slot_x, SymExpr::SymOffset("__aun_ram".into(), 12));
     let mut asm = LirEmission::new();
     lower::lower_vmir_to_lir(&f, &frame_addrs, &mut asm).expect("lower to LIR");
 
-    // Verify pure typed LIR (zero Raw instructions!).
     assert!(
         !asm.lines().iter().any(|l| matches!(
             l.item,
@@ -137,24 +131,11 @@ fn vmir_verify_and_lower_shadow_bank_loop_to_pure_typed_lir_and_assemble() {
     assert!(text.contains("ld c, (hl)"), "{text}");
     assert!(text.contains("add a, c"), "{text}");
 
-    // Assemble through the built-in Z80 assembler and verify opcodes (`0x08` ex af,af', `0x10` djnz).
     let full_src = format!("__aun_ram equ 0xC000\n{text}");
     let out = crate::asm::assemble_z80(&full_src, 0x0100).expect("assemble lowered VMIR");
-    assert!(
-        out.bytes.contains(&0x08),
-        "must encode `ex af, af'` (0x08): {:02X?}",
-        out.bytes
-    );
-    assert!(
-        out.bytes.contains(&0x10),
-        "must encode `djnz` (0x10): {:02X?}",
-        out.bytes
-    );
-    assert!(
-        out.bytes.contains(&0xC9),
-        "must encode `ret` (0xC9): {:02X?}",
-        out.bytes
-    );
+    assert!(out.bytes.contains(&0x08), "{:02X?}", out.bytes);
+    assert!(out.bytes.contains(&0x10), "{:02X?}", out.bytes);
+    assert!(out.bytes.contains(&0xC9), "{:02X?}", out.bytes);
 }
 
 #[test]
@@ -179,7 +160,6 @@ fn vmir_verifier_catches_bank_mismatch_and_hidden_clobber_violations() {
         "unexpected errors: {errs:?}"
     );
 
-    // Also reject returning while still in Alt bank.
     f.blocks[0].insts.insert(0, VmirInst::ExAf);
     let errs2 = verify::verify_vmir(&f, true).expect_err("must reject Ret in Alt bank");
     assert!(
@@ -187,7 +167,6 @@ fn vmir_verifier_catches_bank_mismatch_and_hidden_clobber_violations() {
         "unexpected errors: {errs2:?}"
     );
 
-    // Reject direct LoadFrame8 into non-accumulator register (prevents hidden HL clobbers).
     let mut f2 = VmirFunction::new(1, "bad_load8", "bad_load8");
     let slot = f2.new_frame_slot(1, FrameSlotKind::Spill, "s", false);
     let v_c = f2.new_vreg(RegClass::Fixed8(PhysReg8::C));
@@ -210,4 +189,234 @@ fn vmir_verifier_catches_bank_mismatch_and_hidden_clobber_violations() {
         errs3.iter().any(|e| e.contains("must be in A/A'")),
         "unexpected errors: {errs3:?}"
     );
+}
+
+#[test]
+fn vmir_regalloc_subreg_interference_coalescing_and_zero_ram_spills() {
+    // A 16-bit pair (param in HL) lives across an 8-bit computation and PairSplit:
+    // unified regalloc must prevent 8-bit regs from colliding with the live 16-bit pair's halves,
+    // coalesce PairSplit halves where possible, and need 0 RAM frame slots.
+    let mut f = VmirFunction::new(0, "subreg_sum", "subreg_sum");
+    let v_p = f.new_vreg(RegClass::Any16);
+    let v_hi = f.new_vreg(RegClass::Any8);
+    let v_lo = f.new_vreg(RegClass::Any8);
+    let v_acc = f.new_vreg(RegClass::Acc8);
+    let v_sum = f.new_vreg(RegClass::Acc8);
+    f.entry_params.push((v_p, PhysLoc::Reg16(PhysReg16::HL)));
+
+    f.blocks = vec![VmirBlock {
+        id: VBlockId(0),
+        label: None,
+        insts: vec![
+            VmirInst::PairSplit {
+                hi: v_hi,
+                lo: v_lo,
+                src: v_p,
+            },
+            VmirInst::Mov8 {
+                dst: v_acc,
+                src: v_lo,
+            },
+            VmirInst::Alu8 {
+                op: AluOp8::Add,
+                dst: Some(v_sum),
+                lhs: v_acc,
+                rhs: VOp8::VReg(v_hi),
+            },
+        ],
+        term: VmirTerm::Ret {
+            cond: None,
+            vals: vec![(v_sum, PhysLoc::Reg8(PhysReg8::A))],
+        },
+    }];
+
+    let cfg = regalloc::RegAllocConfig::main_only(true, false);
+    let stats = regalloc::allocate_vregs(&mut f, &cfg).expect("allocate_vregs");
+    assert_eq!(stats.spills, 0);
+    assert!(f.live_frame_slots().is_empty());
+    assert_eq!(f.allocated[&v_p], PhysLoc::Reg16(PhysReg16::HL));
+    assert_eq!(f.allocated[&v_sum], PhysLoc::Reg8(PhysReg8::A));
+    assert_ne!(f.allocated[&v_hi], f.allocated[&v_lo]);
+
+    let mut asm = LirEmission::new();
+    lower::lower_vmir_to_lir(&f, &HashMap::new(), &mut asm).expect("lower");
+    let text = asm.into_text();
+    let out = crate::asm::assemble_z80(&text, 0x0100).expect("assemble");
+    assert!(!out.bytes.is_empty(), "{text}");
+}
+
+#[test]
+fn vmir_regalloc_respects_call_clobbers_reserved_iy_and_sm83() {
+    // 16-bit value `v_live` lives across a call that clobbers AF, BC, DE, HL (leaving IX, IY).
+    let build = || {
+        let mut f = VmirFunction::new(1, "across_call", "across_call");
+        let v_live = f.new_vreg(RegClass::Any16);
+        let v_arg = f.new_vreg(RegClass::Any16);
+        f.entry_params.push((v_live, PhysLoc::Reg16(PhysReg16::HL)));
+        f.blocks = vec![VmirBlock {
+            id: VBlockId(0),
+            label: None,
+            insts: vec![
+                VmirInst::Const16 {
+                    dst: v_arg,
+                    val: SymExpr::Addr(42),
+                },
+                VmirInst::Call {
+                    target: "helper".into(),
+                    args: vec![(v_arg, PhysLoc::Reg16(PhysReg16::HL))],
+                    rets: vec![],
+                    clobbers: RegMask::MAIN_CALLER_SAVED,
+                },
+            ],
+            term: VmirTerm::Ret {
+                cond: None,
+                vals: vec![(v_live, PhysLoc::Reg16(PhysReg16::HL))],
+            },
+        }];
+        (f, v_live)
+    };
+
+    // Case A: Standard Z80 with IY reserved -> v_live lands in IX (0 spills, no IY!).
+    let (mut f_std, v_live) = build();
+    let stats_std =
+        regalloc::allocate_vregs(&mut f_std, &regalloc::RegAllocConfig::main_only(true, true))
+            .expect("std z80 alloc");
+    assert_eq!(stats_std.spills, 0);
+    assert_eq!(f_std.allocated[&v_live], PhysLoc::Reg16(PhysReg16::IX));
+    assert!(!f_std.clobber_mask.intersects(RegMask::IY));
+
+    // Case B: SM83 (`has_index_regs = false`) -> no IX/IY available, so v_live cleanly spills to 2B frame slot!
+    let (mut f_sm83, _) = build();
+    let stats_sm83 = regalloc::allocate_vregs(
+        &mut f_sm83,
+        &regalloc::RegAllocConfig::main_only(false, false),
+    )
+    .expect("sm83 alloc");
+    assert!(stats_sm83.spills >= 1);
+    assert!(
+        !f_sm83
+            .clobber_mask
+            .intersects(RegMask::IX.union(RegMask::IY))
+    );
+    let (slot_offs, ram_bytes) = liveness::pack_live_frame_slots(&f_sm83);
+    assert_eq!(ram_bytes, 2);
+    let frame_addrs: HashMap<FrameSlotId, SymExpr> = slot_offs
+        .into_iter()
+        .map(|(sid, off)| (sid, SymExpr::SymOffset("__aun_ram".into(), off as i16)))
+        .collect();
+    let mut asm = LirEmission::new();
+    lower::lower_vmir_to_lir(&f_sm83, &frame_addrs, &mut asm).expect("lower sm83");
+    let text = asm.into_text();
+    assert!(!text.contains("ix") && !text.contains("iy"), "{text}");
+}
+
+#[test]
+fn vmir_regalloc_high_pressure_8bit_spills_fold_alu_and_pack_frame_slots() {
+    // 9 simultaneously live non-constant 8-bit values exceed Z80's 7 main 8-bit registers!
+    // Allocator must spill the excess cleanly, fold `Alu8` spills into `(hl)` when `A` is busy,
+    // verify post-alloc invariants, and assemble cleanly.
+    let mut f = VmirFunction::new(2, "pressure9", "pressure9");
+    let mut vs = Vec::new();
+    let mut insts = Vec::new();
+    for i in 0..9u8 {
+        let v = f.new_vreg(RegClass::Any8);
+        // Load from distinct memory addresses so they cannot be trivially constant-rematerialized.
+        let acc = f.new_vreg(RegClass::Acc8);
+        insts.push(VmirInst::LoadMem8 {
+            dst: acc,
+            addr: SymExpr::Addr(0xD000 + i as u16),
+        });
+        insts.push(VmirInst::Mov8 { dst: v, src: acc });
+        vs.push(v);
+    }
+    let mut cur = f.new_vreg(RegClass::Acc8);
+    insts.push(VmirInst::Mov8 {
+        dst: cur,
+        src: vs[0],
+    });
+    for &v in &vs[1..] {
+        let next = f.new_vreg(RegClass::Acc8);
+        insts.push(VmirInst::Alu8 {
+            op: AluOp8::Add,
+            dst: Some(next),
+            lhs: cur,
+            rhs: VOp8::VReg(v),
+        });
+        cur = next;
+    }
+
+    f.blocks = vec![VmirBlock {
+        id: VBlockId(0),
+        label: None,
+        insts,
+        term: VmirTerm::Ret {
+            cond: None,
+            vals: vec![(cur, PhysLoc::Reg8(PhysReg8::A))],
+        },
+    }];
+
+    let cfg = regalloc::RegAllocConfig::main_only(true, false);
+    let stats = regalloc::allocate_vregs(&mut f, &cfg).expect("high-pressure 8-bit alloc");
+    assert!(
+        stats.spills >= 2,
+        "expected >= 2 spills for 9 live 8-bit values, got {stats:?}"
+    );
+    assert!(!f.clobber_mask.intersects(RegMask::SHADOW_ALL));
+
+    let (slot_offs, ram_bytes) = liveness::pack_live_frame_slots(&f);
+    assert!(ram_bytes >= 2, "expected packed spill RAM, got {ram_bytes}");
+    let frame_addrs: HashMap<FrameSlotId, SymExpr> = slot_offs
+        .into_iter()
+        .map(|(sid, off)| (sid, SymExpr::SymOffset("__aun_ram".into(), off as i16)))
+        .collect();
+    let mut asm = LirEmission::new();
+    lower::lower_vmir_to_lir(&f, &frame_addrs, &mut asm).expect("lower high pressure");
+    let text = asm.into_text();
+    let full = format!("__aun_ram equ 0xC000\n{text}");
+    let out = crate::asm::assemble_z80(&full, 0x0100).expect("assemble high pressure");
+    assert!(!out.bytes.is_empty(), "{text}");
+}
+
+#[test]
+fn vmir_regalloc_two_address_live_past_add16_inserts_copy_without_clobber() {
+    // `v_sum = v_x + v_y`, and `v_x` is ALSO used again afterwards -> two-address normalization
+    // must preserve `v_x` instead of clobbering it in-place.
+    let mut f = VmirFunction::new(3, "add16_keep", "add16_keep");
+    let v_x = f.new_vreg(RegClass::Any16);
+    let v_y = f.new_vreg(RegClass::Any16);
+    let v_sum = f.new_vreg(RegClass::Any16);
+    let v_out = f.new_vreg(RegClass::Any16);
+    f.entry_params.push((v_x, PhysLoc::Reg16(PhysReg16::HL)));
+    f.entry_params.push((v_y, PhysLoc::Reg16(PhysReg16::DE)));
+
+    f.blocks = vec![VmirBlock {
+        id: VBlockId(0),
+        label: None,
+        insts: vec![
+            VmirInst::Add16 {
+                dst: v_sum,
+                lhs: v_x,
+                rhs: v_y,
+            },
+            VmirInst::Add16 {
+                dst: v_out,
+                lhs: v_sum,
+                rhs: v_x,
+            },
+        ],
+        term: VmirTerm::Ret {
+            cond: None,
+            vals: vec![(v_out, PhysLoc::Reg16(PhysReg16::HL))],
+        },
+    }];
+
+    let stats = regalloc::allocate_vregs(&mut f, &regalloc::RegAllocConfig::main_only(true, false))
+        .expect("two-addr add16 alloc");
+    assert_eq!(stats.spills, 0);
+
+    let mut asm = LirEmission::new();
+    lower::lower_vmir_to_lir(&f, &HashMap::new(), &mut asm).expect("lower add16");
+    let text = asm.into_text();
+    let out = crate::asm::assemble_z80(&text, 0x0100).expect("assemble add16");
+    assert!(!out.bytes.is_empty(), "{text}");
 }

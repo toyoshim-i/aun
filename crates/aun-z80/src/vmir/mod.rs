@@ -4,7 +4,9 @@
 //! register allocation across main (`A, B, C, D, E, H, L, BC, DE, HL, IX, IY`) and opt-in
 //! alternate/shadow (`A', B', C', D', E', H', L', BC', DE', HL'`) banks with lazy mode switching.
 
+pub mod liveness;
 pub mod lower;
+pub mod regalloc;
 pub mod verify;
 
 #[cfg(test)]
@@ -273,6 +275,8 @@ pub enum RegClass {
     Any8,
     /// Accumulator (`A`, or `A'` when AF-bank switching is active).
     Acc8,
+    /// `djnz` counter register (`B`, or `B'` when GPR-bank switching is active).
+    B8,
     /// Any 8-bit GPR (`B`, `C`, `D`, `E`, `H`, `L`, plus enabled shadow GPRs).
     Gpr8,
     /// Pinned to a specific 8-bit physical register.
@@ -281,6 +285,10 @@ pub enum RegClass {
     Any16,
     /// Any 16-bit GPR pair (`BC`, `DE`, `HL`, plus enabled shadow GPR pairs).
     Gpr16,
+    /// Non-`HL` 16-bit GPR pair (`BC`, `DE`, plus `BC'`, `DE'`): legal RHS for `add/adc/sbc` when `rhs != lhs`.
+    BcDe16,
+    /// 16-bit accumulator pair (`HL`, or `HL'` when GPR-bank switching is active).
+    Hl16,
     /// Pointer register usable for indirect `(hl)` or `(ix+d)` / `(iy+d)` addressing.
     Ptr16,
     /// Index register (`IX`, `IY`).
@@ -292,10 +300,14 @@ pub enum RegClass {
 impl RegClass {
     pub const fn width(self) -> VRegWidth {
         match self {
-            Self::Any8 | Self::Acc8 | Self::Gpr8 | Self::Fixed8(_) => VRegWidth::W8,
-            Self::Any16 | Self::Gpr16 | Self::Ptr16 | Self::Index16 | Self::Fixed16(_) => {
-                VRegWidth::W16
-            }
+            Self::Any8 | Self::Acc8 | Self::B8 | Self::Gpr8 | Self::Fixed8(_) => VRegWidth::W8,
+            Self::Any16
+            | Self::Gpr16
+            | Self::BcDe16
+            | Self::Hl16
+            | Self::Ptr16
+            | Self::Index16
+            | Self::Fixed16(_) => VRegWidth::W16,
         }
     }
 
@@ -304,10 +316,16 @@ impl RegClass {
         match (self, loc) {
             (Self::Any8, PhysLoc::Reg8(_)) => true,
             (Self::Acc8, PhysLoc::Reg8(PhysReg8::A | PhysReg8::AAlt)) => true,
+            (Self::B8, PhysLoc::Reg8(PhysReg8::B | PhysReg8::BAlt)) => true,
             (Self::Gpr8, PhysLoc::Reg8(r)) => r.is_gpr_bank(),
             (Self::Fixed8(want), PhysLoc::Reg8(got)) => want as u8 == got as u8,
             (Self::Any16, PhysLoc::Reg16(_)) => true,
             (Self::Gpr16, PhysLoc::Reg16(r)) => r.is_gpr_bank(),
+            (
+                Self::BcDe16,
+                PhysLoc::Reg16(PhysReg16::BC | PhysReg16::DE | PhysReg16::BCAlt | PhysReg16::DEAlt),
+            ) => true,
+            (Self::Hl16, PhysLoc::Reg16(PhysReg16::HL | PhysReg16::HLAlt)) => true,
             (
                 Self::Ptr16,
                 PhysLoc::Reg16(PhysReg16::HL | PhysReg16::HLAlt | PhysReg16::IX | PhysReg16::IY),
@@ -315,6 +333,70 @@ impl RegClass {
             (Self::Index16, PhysLoc::Reg16(PhysReg16::IX | PhysReg16::IY)) => true,
             (Self::Fixed16(want), PhysLoc::Reg16(got)) => want as u8 == got as u8,
             _ => false,
+        }
+    }
+
+    /// Computes the tightest [`RegClass`] accepted by both `self` and `other`, or `None` if disjoint.
+    pub const fn intersect(self, other: Self) -> Option<Self> {
+        use RegClass::*;
+        match (self, other) {
+            (Fixed8(x), Fixed8(y)) => {
+                if x as u8 == y as u8 {
+                    Some(Fixed8(x))
+                } else {
+                    None
+                }
+            }
+            (Fixed16(x), Fixed16(y)) => {
+                if x as u8 == y as u8 {
+                    Some(Fixed16(x))
+                } else {
+                    None
+                }
+            }
+            (Fixed8(r), c) | (c, Fixed8(r)) => {
+                if c.accepts_reg(PhysLoc::Reg8(r)) {
+                    Some(Fixed8(r))
+                } else {
+                    None
+                }
+            }
+            (Fixed16(r), c) | (c, Fixed16(r)) => {
+                if c.accepts_reg(PhysLoc::Reg16(r)) {
+                    Some(Fixed16(r))
+                } else {
+                    None
+                }
+            }
+            // 8-bit classes
+            (Any8, c) | (c, Any8) if matches!(c.width(), VRegWidth::W8) => Some(c),
+            (Acc8, Acc8) => Some(Acc8),
+            (B8, B8) => Some(B8),
+            (Gpr8, Gpr8) => Some(Gpr8),
+            (B8, Gpr8) | (Gpr8, B8) => Some(B8),
+            // 16-bit classes
+            (Any16, c) | (c, Any16) if matches!(c.width(), VRegWidth::W16) => Some(c),
+            (Gpr16, Gpr16) => Some(Gpr16),
+            (BcDe16, BcDe16) => Some(BcDe16),
+            (Gpr16, BcDe16) | (BcDe16, Gpr16) => Some(BcDe16),
+            (Hl16, Hl16) => Some(Hl16),
+            (Ptr16, Ptr16) => Some(Ptr16),
+            (Index16, Index16) => Some(Index16),
+            (Gpr16, Hl16 | Ptr16) | (Hl16 | Ptr16, Gpr16) => Some(Hl16),
+            (Hl16, Ptr16) | (Ptr16, Hl16) => Some(Hl16),
+            (Ptr16, Index16) | (Index16, Ptr16) => Some(Index16),
+            _ => None,
+        }
+    }
+
+    /// Constraint tightness rank (lower = tighter = colored earlier).
+    pub const fn priority_tier(self) -> u8 {
+        match self {
+            Self::Fixed8(_) | Self::Fixed16(_) => 0,
+            Self::Acc8 | Self::B8 | Self::Hl16 | Self::Index16 => 1,
+            Self::Ptr16 | Self::BcDe16 => 2,
+            Self::Gpr16 | Self::Any16 => 3,
+            Self::Gpr8 | Self::Any8 => 4,
         }
     }
 }
