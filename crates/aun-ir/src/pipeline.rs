@@ -225,8 +225,7 @@ impl TargetArch {
             },
             TargetArch::M68k => TargetOptProfile {
                 opt_config: OptConfig::m68k(),
-                // M68k does not yet lower `IrInst::MemSet`; flip to `true` once implemented.
-                loop_opt: LoopOptPolicy::wide_16_32bit(false),
+                loop_opt: LoopOptPolicy::wide_16_32bit(true),
                 has_hw_bcd: false,
                 has_native_saturating: false,
                 lower_bcd_before_opt: false,

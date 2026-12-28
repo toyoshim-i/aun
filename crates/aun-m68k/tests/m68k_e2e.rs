@@ -589,3 +589,50 @@ fn m68k_e2e_bare_interrupt_enforces_uchiguri_isr_isolation() {
         "unexpected error: {err}"
     );
 }
+
+#[test]
+fn m68k_e2e_issue982_struct_zero_init_memset_in_release_md_and_x() {
+    let src = r#"
+        target x68000 : m68k {
+            space Ram @ 0x000000..0x0FFFFF;
+        }
+        struct Regs {
+            a: u8,
+            x: u8,
+            y: u8,
+            sp: u8,
+            pc: u16,
+            flags: [u8; 11],
+        }
+        static mut CPU: Regs;
+
+        #[inline(never)]
+        fn init_cpu() {
+            CPU = Regs { a: 0u8, x: 0u8, y: 0u8, sp: 0u8, pc: 0u16, flags: [0u8; 11] };
+        }
+
+        pub fn main() -> u16 {
+            CPU.a = 0x77u8;
+            CPU.flags[10u8] = 0x99u8;
+            init_cpu();
+            if CPU.a != 0u8 || CPU.flags[10u8] != 0u8 {
+                return 1u16;
+            }
+            0u16
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile #982");
+    let mut opts = CompileOptions::release();
+    opts.x68k_exec = true;
+    opts.code_origin = 0;
+    let out = compile_m68k(&prog, opts).expect("compile #982 .X in release mode");
+    assert!(
+        out.asm_listing.contains("mset"),
+        "expected IrInst::MemSet lowering for 17-byte struct zero-init:\n{}",
+        out.asm_listing
+    );
+    let mut vm = M68kVm::new();
+    vm.load_x68k_x(out.x68k_x.as_ref().unwrap(), 0x0005_0000)
+        .expect("load .X");
+    assert_eq!(vm.run(200_000), StopReason::DosExit(0));
+}
