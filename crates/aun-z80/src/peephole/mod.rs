@@ -849,7 +849,7 @@ fn optimize_chunk_intra(
         lines = hoist_zero_reg_b(&lines, fn_private_ranges, no_bc_fns);
     }
     let intra_feat = context::ChunkFeatures::scan(&lines);
-    if intra_feat.has_backedge && intra_feat.has_index_reg {
+    if intra_feat.has_backedge {
         lines = hoist_loop_invariant_ix_iy_stride_de(&lines, fn_private_ranges);
     }
     let (lines, _) = opt_wave_ext::fold_mem_inc_dec_to_hl(&lines);
@@ -872,6 +872,8 @@ fn optimize_chunk_inter(
     let feat = context::ChunkFeatures::scan(&lines);
     if feat.has_backedge {
         lines = loop_hl::promote_de_stride_loop_to_hl(&lines);
+        let (bit_opt, _) = bit_ops::run_pass(&lines);
+        lines = bit_opt;
     }
     lines = hal_cleanups::elide_redundant_reg_copies(&lines);
     if feat.has_index_reg {
@@ -922,9 +924,7 @@ fn optimize_chunk_inter(
     let (lines, _) = index_copy::fold_bc_to_de_hl_arith(&lines);
     let mut lines = late_peep::run_late_peep_folds_with_priv(&lines, fn_private_ranges);
     if feat.has_backedge {
-        if context::ChunkFeatures::scan(&lines).has_index_reg {
-            lines = hoist_loop_invariant_ix_iy_stride_de(&lines, fn_private_ranges);
-        }
+        lines = hoist_loop_invariant_ix_iy_stride_de(&lines, fn_private_ranges);
         lines = loop_djnz_hoist::hoist_multibb_djnz_invariants_and_ix_cursor(
             &lines,
             fn_private_ranges,

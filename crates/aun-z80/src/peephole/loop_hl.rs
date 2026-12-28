@@ -1995,15 +1995,20 @@ pub(super) fn keep_djnz_acc_in_a(lines: &[LirLine]) -> LineBuffer {
             }
 
             let mut load_i: Option<(usize, Reg8)> = None;
+            let mut comm_rewrite: Option<(usize, LirInst)> = None;
             let mut store_i: Option<usize> = None;
             let mut body_ok = true;
-            for idx in (hdr + 1)..be {
+            let mut idx = hdr + 1;
+            while idx < be {
                 if is_non_volatile_barrier(&lines[idx]) || lines[idx].inline_asm {
                     body_ok = false;
                     break;
                 }
                 match &kinds[idx] {
-                    RuleKind::EmptyOrComment => continue,
+                    RuleKind::EmptyOrComment => {
+                        idx += 1;
+                        continue;
+                    }
                     RuleKind::Label(_) | RuleKind::Directive => {
                         body_ok = false;
                         break;
@@ -2024,6 +2029,7 @@ pub(super) fn keep_djnz_acc_in_a(lines: &[LirLine]) -> LineBuffer {
                                     && *dst == acc_r
                                 {
                                     store_i = Some(idx);
+                                    idx += 1;
                                     continue;
                                 }
                                 if eff.reads.intersects(r_mask) || eff.writes.intersects(r_mask) {
@@ -2046,6 +2052,43 @@ pub(super) fn keep_djnz_acc_in_a(lines: &[LirLine]) -> LineBuffer {
                                 && matches!(r, Reg8::C | Reg8::D | Reg8::E)
                             {
                                 load_i = Some((idx, *r));
+                                idx += 1;
+                                continue;
+                            }
+                            // Commutative accumulator order:
+                            // `ld a, <src>; (add|and|or|xor) r; ld r, a` -> `(add|and|or|xor) <src>`
+                            // keeping accumulator directly in `A` (#607).
+                            if let LirInst::Ld8 {
+                                dst: Reg8::A,
+                                src: op_src,
+                            } = inst
+                                && !matches!(op_src, Op8::Reg(Reg8::A))
+                                && let Some(alu_idx) =
+                                    next_code_in_block(&kinds, idx + 1, be.saturating_sub(1))
+                                && let RuleKind::Inst {
+                                    inst:
+                                        LirInst::Alu8 {
+                                            op,
+                                            src: Op8::Reg(r),
+                                        },
+                                    ..
+                                } = &kinds[alu_idx]
+                                && matches!(
+                                    op,
+                                    AluOp8::Add | AluOp8::And | AluOp8::Or | AluOp8::Xor
+                                )
+                                && matches!(r, Reg8::C | Reg8::D | Reg8::E)
+                                && !matches!(op_src, Op8::Reg(sr) if sr == r)
+                            {
+                                load_i = Some((idx, *r));
+                                comm_rewrite = Some((
+                                    alu_idx,
+                                    LirInst::Alu8 {
+                                        op: *op,
+                                        src: *op_src,
+                                    },
+                                ));
+                                idx = alu_idx + 1;
                                 continue;
                             }
                             if eff.reads.intersects(a_mask) || eff.writes.intersects(a_mask) {
@@ -2055,6 +2098,7 @@ pub(super) fn keep_djnz_acc_in_a(lines: &[LirLine]) -> LineBuffer {
                         }
                     }
                 }
+                idx += 1;
             }
             let (Some((load_idx, acc_r)), Some(store_idx)) = (load_i, store_i) else {
                 continue;
@@ -2169,6 +2213,9 @@ pub(super) fn keep_djnz_acc_in_a(lines: &[LirLine]) -> LineBuffer {
                 }
             };
             replace_line.insert(init_idx, LirLine::from(new_init));
+            if let Some((alu_idx, new_alu)) = comm_rewrite {
+                replace_line.insert(alu_idx, LirLine::from(new_alu));
+            }
             delete_indices.insert(load_idx);
             delete_indices.insert(store_idx);
             if let Some(ti) = trailing_load_del {

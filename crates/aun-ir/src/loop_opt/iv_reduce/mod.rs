@@ -1549,6 +1549,89 @@ pub(super) fn reduce_loop_index_addrs_impl(
             pre_idx
         };
 
+        // Check whether every `IndexAddr` destination in a group is consumed exclusively by
+        // `FieldAddr` instructions that all resolve to the same constant struct-field offset
+        // (e.g. `for i in 0..N { acc |= BUF[i].mask; }`). Folding that single post-index field
+        // offset into the preheader pointer eliminates the in-loop `FieldAddr` across all
+        // backends and avoids spurious `(ix + d)` promotion on Z80.
+        let mut group_dsts: HashSet<ValueId> = HashSet::new();
+        for g in &groups {
+            for &(_, _, dst, _, _) in &g.sites {
+                group_dsts.insert(dst);
+            }
+        }
+        let mut post_field_uses: HashMap<ValueId, Option<Vec<(ValueId, u16)>>> =
+            HashMap::with_capacity(group_dsts.len());
+        for &dst in &group_dsts {
+            post_field_uses.insert(dst, Some(Vec::new()));
+        }
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                if let IrInst::FieldAddr {
+                    dst: fdst,
+                    base,
+                    byte_offset,
+                } = inst
+                {
+                    if let Some(slot) = post_field_uses.get_mut(base)
+                        && let Some(vec) = slot.as_mut()
+                    {
+                        vec.push((*fdst, *byte_offset));
+                    }
+                    continue;
+                }
+                inst.for_each_use(|v| {
+                    if let Some(slot) = post_field_uses.get_mut(&v) {
+                        *slot = None;
+                    }
+                });
+            }
+            match &bb.term {
+                Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+                    if let Some(slot) = post_field_uses.get_mut(v) {
+                        *slot = None;
+                    }
+                }
+                Terminator::Switch(sw) => {
+                    if let Some(slot) = post_field_uses.get_mut(&sw.discr) {
+                        *slot = None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Track IV slots whose values feed a `Call` inside the loop body (e.g.
+        // `for i in 0..N { if A[i].active { step(i); } }`). Keeping base-aligned `&A[i]`
+        // preserves lockstep callee-index pointer ABI (`ptr_in_ix`) on Z80.
+        let mut iv_used_in_body_call: HashSet<SlotId> = HashSet::new();
+        {
+            let mut body_val_to_slot: HashMap<ValueId, SlotId> = HashMap::new();
+            for &bid in &body {
+                let bb = &func.blocks[bb_idx_map[&bid]];
+                for inst in &bb.insts {
+                    match inst {
+                        IrInst::LoadLocal { dst, slot, .. } if iv_candidates.contains_key(slot) => {
+                            body_val_to_slot.insert(*dst, *slot);
+                        }
+                        IrInst::Cast { dst, val, .. } => {
+                            if let Some(&s) = body_val_to_slot.get(val) {
+                                body_val_to_slot.insert(*dst, s);
+                            }
+                        }
+                        IrInst::Call { args, .. } | IrInst::ExternCall { args, .. } => {
+                            for a in args {
+                                if let Some(&s) = body_val_to_slot.get(a) {
+                                    iv_used_in_body_call.insert(s);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let mut zeroed_field_subst: HashMap<ValueId, ValueId> = HashMap::new();
+
         for g in &groups {
             let ptr_slot = next_slot;
             next_slot += 1;
@@ -1564,7 +1647,30 @@ pub(super) fn reduce_loop_index_addrs_impl(
             // or `tmp[j - 1]` where every access has `field_disp == -1`, #416), fold
             // `min_disp` into the preheader pointer initialization so sites have `field_disp == 0`
             // (enabling 1-byte `ld a,(de)` / `ld (de),a` / `ld a,(hl)` instead of `(ix+d)`).
-            let min_disp: i32 = g.sites.iter().map(|s| s.3).min().unwrap_or(0);
+            let base_min_disp: i32 = g.sites.iter().map(|s| s.3).min().unwrap_or(0);
+            let single_post_disp: Option<i32> = if iv_used_in_body_call.contains(&g.iv_slot) {
+                None
+            } else {
+                (|| {
+                    let mut common: Option<i32> = None;
+                    for &(_, _, dst, field_disp, _) in &g.sites {
+                        let fuses = post_field_uses.get(&dst)?.as_ref()?;
+                        if fuses.is_empty() {
+                            return None;
+                        }
+                        for &(_, foff) in fuses {
+                            let eff = field_disp.checked_add(i32::from(foff))?;
+                            match common {
+                                None => common = Some(eff),
+                                Some(prev) if prev == eff => {}
+                                Some(_) => return None,
+                            }
+                        }
+                    }
+                    common.filter(|&eff| eff > base_min_disp && eff <= i32::from(i16::MAX))
+                })()
+            };
+            let min_disp: i32 = single_post_disp.unwrap_or(base_min_disp);
             let sink_predec = sink_predec_ivs.contains(&g.iv_slot);
 
             let base_val = match &g.base_key {
@@ -1751,12 +1857,20 @@ pub(super) fn reduce_loop_index_addrs_impl(
             });
 
             for &(bid, ii, dst, field_disp, _) in &g.sites {
-                site_rewrites.entry(bid).or_default().push((
-                    ii,
-                    ptr_slot,
-                    dst,
-                    (field_disp - min_disp) as u16,
-                ));
+                let rel_disp = if single_post_disp.is_some() {
+                    if let Some(Some(fuses)) = post_field_uses.get(&dst) {
+                        for &(fdst, _) in fuses {
+                            zeroed_field_subst.insert(fdst, dst);
+                        }
+                    }
+                    0u16
+                } else {
+                    (field_disp - min_disp) as u16
+                };
+                site_rewrites
+                    .entry(bid)
+                    .or_default()
+                    .push((ii, ptr_slot, dst, rel_disp));
             }
 
             let cur_p = alloc_val();
@@ -2199,6 +2313,31 @@ pub(super) fn reduce_loop_index_addrs_impl(
             }
         }
 
+        if !zeroed_field_subst.is_empty() {
+            for bb in &mut func.blocks {
+                for inst in &mut bb.insts {
+                    inst.for_each_use_mut(|v| {
+                        while let Some(&repl) = zeroed_field_subst.get(v) {
+                            *v = repl;
+                        }
+                    });
+                }
+                match &mut bb.term {
+                    Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+                        while let Some(&repl) = zeroed_field_subst.get(v) {
+                            *v = repl;
+                        }
+                    }
+                    Terminator::Switch(sw) => {
+                        while let Some(&repl) = zeroed_field_subst.get(&sw.discr) {
+                            sw.discr = repl;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         func.next_val = next_val;
         any_changed = true;
     }
@@ -2227,3 +2366,6 @@ pub fn clone_pure_inst_remapped(
     }
     cloned
 }
+
+#[cfg(test)]
+mod tests;

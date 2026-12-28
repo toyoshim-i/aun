@@ -728,12 +728,14 @@ pub(super) fn detect_ix_local(
                     })
             });
             // In a scan loop (`header` guards a 1-byte field and jumps directly to `latch`
-            // `ptr += stride`), the hot loop already runs in `HL`. With only `(ix + 0)`
-            // accesses and no IX callee to feed, promoting to `IX` only adds `push/pop ix`,
-            // `HL<->IX` transfers, and 3-4 B indexed encodings in the cold path (#127).
+            // `ptr += stride`), or a call-free single-pointer 1-byte loop where every access
+            // has `disp == 0`, the hot loop already runs in `HL` without needing `IX`'s
+            // displacement offset. Promoting to `IX` only adds `push/pop ix`, `HL<->IX`
+            // transfers, and 3-4 B DD-prefixed encodings (#127, #607, #608).
             if !feeds_ix_callee
                 && !has_nonzero_field
-                && is_scan_loop_ptr_slot(program, func, &cfg, cslot)
+                && (is_scan_loop_ptr_slot(program, func, &cfg, cslot)
+                    || is_simple_disp0_byte_loop_ptr(program, func, &cfg, cslot))
             {
                 continue;
             }
@@ -1219,6 +1221,137 @@ pub(super) fn is_scan_loop_ptr_slot(
         }
     }
     false
+}
+
+/// Returns `true` when `ptr_slot` is only dereferenced inside call-free single-pointer 1-byte
+/// loops (with `disp == 0` and no competing 16-bit arithmetic or secondary pointers), so keeping
+/// the pointer in `HL`/`DE` avoids `push/pop ix` and DD-prefix bloat without needing post-codegen
+/// IX->HL loop demotion (#607, #608).
+fn is_simple_disp0_byte_loop_ptr(
+    program: &IrProgram,
+    func: &IrFunction,
+    cfg: &aun_ir::cfg::Cfg,
+    ptr_slot: SlotId,
+) -> bool {
+    let loops = cfg.natural_loops();
+    if loops.is_empty() {
+        return false;
+    }
+    let id_to_idx: HashMap<BlockId, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
+    let mut ptr_vals: HashSet<ValueId> = HashSet::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let IrInst::LoadLocal { dst, slot, .. } = inst
+                && *slot == ptr_slot
+            {
+                ptr_vals.insert(*dst);
+            }
+        }
+    }
+    if ptr_vals.is_empty() {
+        return false;
+    }
+    let mut touching_loops: Vec<usize> = Vec::new();
+    for (li, lp) in loops.iter().enumerate() {
+        let mut reads = false;
+        let mut stores = false;
+        for &bid in &lp.body {
+            let Some(&bi) = id_to_idx.get(&bid) else {
+                continue;
+            };
+            for inst in &func.blocks[bi].insts {
+                match inst {
+                    IrInst::LoadLocal { slot, .. } if *slot == ptr_slot => reads = true,
+                    IrInst::StoreLocal { slot, .. } if *slot == ptr_slot => stores = true,
+                    _ => {}
+                }
+            }
+        }
+        if reads && stores {
+            touching_loops.push(li);
+        }
+    }
+    if touching_loops.is_empty() {
+        return false;
+    }
+    let mut loop_bbs: HashSet<BlockId> = HashSet::new();
+    for &li in &touching_loops {
+        loop_bbs.extend(loops[li].body.iter().copied());
+    }
+    // Reject if `ptr_slot` is dereferenced outside the touching loops.
+    for bb in &func.blocks {
+        if loop_bbs.contains(&bb.id) {
+            continue;
+        }
+        for inst in &bb.insts {
+            if matches!(inst, IrInst::LoadLocal { slot, .. } if *slot == ptr_slot) {
+                return false;
+            }
+        }
+    }
+    // Every touching loop body must be call-free, touch only `ptr_slot` for memory ops,
+    // and perform no competing 16-bit arithmetic outside stepping `ptr_slot`.
+    let mut ptr_step_vals: HashSet<ValueId> = HashSet::new();
+    for &bid in &loop_bbs {
+        let Some(&bi) = id_to_idx.get(&bid) else {
+            return false;
+        };
+        for inst in &func.blocks[bi].insts {
+            if let IrInst::StoreLocal { slot, val, .. } = inst
+                && *slot == ptr_slot
+            {
+                ptr_step_vals.insert(*val);
+            }
+        }
+    }
+    for &bid in &loop_bbs {
+        let Some(&bi) = id_to_idx.get(&bid) else {
+            return false;
+        };
+        for inst in &func.blocks[bi].insts {
+            match inst {
+                IrInst::LoadPtr { addr, ty, .. } => {
+                    if !ptr_vals.contains(addr) || program.type_size(ty) != 1 {
+                        return false;
+                    }
+                }
+                IrInst::StorePtr { addr, ty, .. } => {
+                    if !ptr_vals.contains(addr) || program.type_size(ty) != 1 {
+                        return false;
+                    }
+                }
+                IrInst::BinOp {
+                    dst, op, ty, lhs, ..
+                } => {
+                    if program.type_size(ty) > 1
+                        && !(*op == IrBinOp::Add
+                            && ptr_step_vals.contains(dst)
+                            && ptr_vals.contains(lhs))
+                    {
+                        return false;
+                    }
+                }
+                IrInst::Call { .. }
+                | IrInst::ExternCall { .. }
+                | IrInst::CallIndirect { .. }
+                | IrInst::StateDispatch { .. }
+                | IrInst::StateTransition { .. }
+                | IrInst::InlineAsm(_)
+                | IrInst::MemCopy { .. }
+                | IrInst::MemSet { .. }
+                | IrInst::IndexAddr { .. }
+                | IrInst::FieldAddr { .. }
+                | IrInst::AddrGlobal { .. } => return false,
+                _ => {}
+            }
+        }
+    }
+    true
 }
 
 pub(super) fn is_plain_2b_cast(program: &IrProgram, from_ty: &IrType, to_ty: &IrType) -> bool {
