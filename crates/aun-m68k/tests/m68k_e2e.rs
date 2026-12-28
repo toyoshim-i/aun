@@ -377,3 +377,215 @@ fn m68k_e2e_issue700_memset_coalesced_zero_and_nonzero_fill() {
         assert_eq!(vm.read8(0xFF0820 + 15), 0x34, "BUF[15] release={release}");
     }
 }
+
+#[test]
+fn m68k_e2e_x68k_format_x_relocation_bss_dos_iocs_and_dynamic_isr() {
+    let src = r#"
+        target x68000 : m68k {
+            space Ram @ 0x000000..0x1FFFFF;
+            stack UserStack @ 0x000000..0x003FFF;
+
+            interrupt_controller Mfp {
+                disable => asm!("ori.w #$0700, sr");
+                enable  => asm!("andi.w #$F8FF, sr");
+                source Vdisp @ vector(0x46);
+            }
+        }
+
+        const LUT: [u16; 4] = [0x1122u16, 0x3344u16, 0x5566u16, 0x7788u16];
+        volatile static mut CRTC_R00: u16 @ 0xE80000;
+        volatile static mut CRTC_R02: u16 @ 0xE80002;
+        volatile static mut CRTC_R04: u16 @ 0xE80004;
+        static mut INIT_VAL: u32 = 0xCAFE_BABEu32;
+        static mut BIG_BSS: [u8; 32768];
+        #[owned_by(Vdisp)]
+        static mut VDISP_TICKS: u32 = 0u32;
+        static mut BARE_TICKS: u32 = 0u32;
+
+        #[interrupt(Vdisp)]
+        fn on_vdisp() {
+            VDISP_TICKS = VDISP_TICKS +% 1u32;
+            CRTC_R02 = VDISP_TICKS as u16;
+        }
+
+        #[interrupt]
+        fn on_timer() {
+            BARE_TICKS = BARE_TICKS +% 10u32;
+            CRTC_R04 = BARE_TICKS as u16;
+        }
+
+        fn iocs_crtmod(mode: i32) -> i32 {
+            let mut ret: i32 = 0;
+            unsafe {
+                asm!("trap #15",
+                     in("d0") 0x10i32,
+                     in("d1") mode,
+                     out("d0") ret,
+                     clobbers(a0, d1));
+            }
+            ret
+        }
+
+        fn dos_intvcs(vec: u16, handler: u32) -> u32 {
+            let mut old: u32 = 0u32;
+            unsafe {
+                asm!("move.l d2, -(sp)\nmove.w d1, -(sp)\n.word $FF25\naddq.l #6, sp",
+                     in("d1") vec,
+                     in("d2") handler,
+                     out("d0") old,
+                     clobbers(d1, d2));
+            }
+            old
+        }
+
+        pub fn main() -> u16 {
+            // Verify .bss zero-initialization and .data initialization.
+            if BIG_BSS[0u16] != 0u8 || BIG_BSS[32767u16] != 0u8 {
+                return 90u16;
+            }
+            if INIT_VAL != 0xCAFE_BABEu32 {
+                return 91u16;
+            }
+            // Verify ROM table read & fixed MMIO write (must stay at $E80000, unrelocated).
+            CRTC_R00 = LUT[2u8];
+            // Verify IOCS TRAP #15 register I/O.
+            let mode_res: i32 = iocs_crtmod(0x000Ci32);
+            if mode_res != 0x0010_000Ci32 {
+                return 92u16;
+            }
+            // Install both named #[interrupt(Vdisp)] and bare #[interrupt] dynamically via DOS _INTVCS.
+            let h_vdisp: fn() = on_vdisp;
+            let h_timer: fn() = on_timer;
+            let _ = dos_intvcs(0x0046u16, h_vdisp.addr());
+            let _ = dos_intvcs(0x0045u16, h_timer.addr());
+            // Write into .bss and verify.
+            BIG_BSS[1000u16] = 0x5Au8;
+            if BIG_BSS[1000u16] != 0x5Au8 {
+                return 93u16;
+            }
+            42u16
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile x68000");
+    let mut opts = CompileOptions::release();
+    opts.x68k_exec = true;
+    opts.code_origin = 0;
+    let out = compile_m68k(&prog, opts).expect("compile x68000 .X");
+    let x = out.x68k_x.as_ref().expect("x68k_x executable");
+
+    // Verify 68060-safe clean ISA (no MOVEP, no bare-metal vector table / SR lock at startup).
+    assert!(
+        !out.asm_listing.to_ascii_uppercase().contains("MOVEP"),
+        "must not emit MOVEP (unimplemented on 68060)"
+    );
+    assert!(
+        !out.asm_listing.contains("__aun_irq6:"),
+        "--format x must not emit static Mega Drive autovector wrappers"
+    );
+    // Verify .X file size does NOT include the 32 KiB BSS array!
+    assert!(
+        x.len() < 8192,
+        "Human68k .X file ({} B) should not store 32 KiB zero-initialized BSS",
+        x.len()
+    );
+
+    // Load and execute the exact same .X binary at TWO completely different runtime load bases!
+    for load_base in [0x0004_2000u32, 0x000A_8000u32] {
+        let mut vm = M68kVm::new();
+        let hdr = vm
+            .load_x68k_x(x, load_base)
+            .expect("load & relocate Human68k .X");
+        assert!(
+            hdr.bss_size >= 32768,
+            "expected >=32 KiB BSS in .X header, got {}",
+            hdr.bss_size
+        );
+        assert_eq!(hdr.data_size, 4, "INIT_VAL (u32) should live in .data");
+        assert!(hdr.reloc_size > 0, "expected non-empty relocation table");
+
+        let stop = vm.run(2_000_000);
+        assert_eq!(
+            stop,
+            StopReason::DosExit(42),
+            "load_base=0x{load_base:08X} asm:\n{}",
+            out.asm_listing
+        );
+        // Fixed MMIO write hit exact $00E80000 with LUT[2] = 0x5566 (NOT relocated!).
+        assert!(
+            vm.x68k_mmio_writes
+                .iter()
+                .any(|&(a, v, sz)| a == 0xE80000 && v == 0x5566 && sz == 2),
+            "expected unrelocated CRTC MMIO write to 0xE80000, got {:?}",
+            vm.x68k_mmio_writes
+        );
+        // IOCS TRAP #15 received exact d0=0x10, d1=0x0C.
+        assert_eq!(vm.x68k_iocs_calls, vec![(0x10, 0x0C)]);
+        // DOS _INTVCS installed both relocated ISR addresses.
+        let expected_vdisp = load_base + out.symbols["__fn_on_vdisp"];
+        let expected_timer = load_base + out.symbols["__fn_on_timer"];
+        assert_eq!(vm.x68k_vectors.get(&0x46), Some(&expected_vdisp));
+        assert_eq!(vm.x68k_vectors.get(&0x45), Some(&expected_timer));
+
+        // Fire both dynamically installed RTE ISRs and verify register preservation + execution!
+        let saved_d = [
+            0x1111_1111,
+            0x2222_2222,
+            0x3333_3333,
+            0x4444_4444,
+            0x5555_5555,
+            0x6666_6666,
+            0x7777_7777,
+            0x8888_8888,
+        ];
+        vm.d = saved_d;
+        let saved_a = vm.a;
+        vm.invoke_x68k_vector(0x46, 50_000);
+        vm.invoke_x68k_vector(0x46, 50_000);
+        vm.invoke_x68k_vector(0x45, 50_000);
+        assert_eq!(vm.d, saved_d, "RTE ISR must preserve all D0..D7");
+        assert_eq!(vm.a, saved_a, "RTE ISR must preserve all A0..A7");
+        // Verify ISR bodies mutated relocated .bss counters and wrote exact values to MMIO!
+        assert!(
+            vm.x68k_mmio_writes.contains(&(0xE80002, 1, 2))
+                && vm.x68k_mmio_writes.contains(&(0xE80002, 2, 2)),
+            "expected VDISP_TICKS 1 -> 2 at 0xE80002, got {:?}",
+            vm.x68k_mmio_writes
+        );
+        assert!(
+            vm.x68k_mmio_writes.contains(&(0xE80004, 10, 2)),
+            "expected BARE_TICKS == 10 at 0xE80004, got {:?}",
+            vm.x68k_mmio_writes
+        );
+    }
+}
+
+#[test]
+fn m68k_e2e_bare_interrupt_enforces_uchiguri_isr_isolation() {
+    let bad_src = r#"
+        target x68000 : m68k {
+            space Ram @ 0x000000..0x0FFFFF;
+        }
+        static mut ACC: u32 = 0u32;
+        #[inline(never)]
+        fn shared_helper(x: u32) { ACC = ACC +% x; }
+
+        #[interrupt]
+        fn on_irq() { shared_helper(1u32); }
+
+        pub fn main() {
+            let h: fn() = on_irq;
+            let _ = h.addr();
+            shared_helper(2u32);
+        }
+    "#;
+    let prog = aun_front::compile_str(0, bad_src).expect("front-end compile");
+    let mut opts = CompileOptions::release();
+    opts.x68k_exec = true;
+    opts.code_origin = 0;
+    let err = compile_m68k(&prog, opts)
+        .expect_err("non-reentrant helper shared between main and bare #[interrupt] must fail");
+    assert!(
+        err.contains("re-entrancy") || err.contains("ISR") || err.contains("shared"),
+        "unexpected error: {err}"
+    );
+}

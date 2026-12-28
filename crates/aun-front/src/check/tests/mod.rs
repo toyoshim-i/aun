@@ -2208,8 +2208,38 @@ fn target_address_widths_and_inline_asm_regs_cover_all_arches() {
         "expected MCS-51 register error, got: {errs:?}"
     );
 
-    // Targets without register-bound inline asm (e.g. m68k, mos6502) must not fall back to Z80 regs.
-    for arch in ["m68k", "mos6502", "wdc65816", "spc700", "i8086"] {
+    // M68k accepts native `d0`..`d7` (1/2/4B) and `a0`..`a6` (2/4B), and rejects Z80 `hl` or 1B `a0`.
+    let ok_m68k = "target x68k : m68k { }\n\
+                   pub fn main(v: u8, w: u16, p: u32) -> i32 {\n\
+                       let mut ret: i32 = 0;\n\
+                       unsafe {\n\
+                           asm!(\"trap #15\", in(\"d0\") v, in(\"d1\") w, in(\"a0\") p, out(\"d0\") ret, clobbers(d1, a0));\n\
+                       }\n\
+                       ret\n\
+                   }\n";
+    let f = Parser::parse_str(0, ok_m68k).unwrap();
+    Checker::check_and_lower(&f).expect("m68k native inline asm registers should succeed");
+
+    let bad_m68k_reg = "target x68k : m68k { }\n\
+                        pub fn main(p: u16) { unsafe { asm!(\"nop\", in(\"hl\") p); } }\n";
+    let f = Parser::parse_str(0, bad_m68k_reg).unwrap();
+    let errs = Checker::check_and_lower(&f).unwrap_err();
+    assert!(
+        errs.iter().any(|d| d.message.contains("M68k")),
+        "expected M68k register error, got: {errs:?}"
+    );
+
+    let bad_m68k_byte_an = "target x68k : m68k { }\n\
+                            pub fn main(b: u8) { unsafe { asm!(\"nop\", in(\"a0\") b); } }\n";
+    let f = Parser::parse_str(0, bad_m68k_byte_an).unwrap();
+    let errs = Checker::check_and_lower(&f).unwrap_err();
+    assert!(
+        errs.iter().any(|d| d.message.contains("2- or 4-byte")),
+        "expected 2/4B address register error, got: {errs:?}"
+    );
+
+    // Targets without register-bound inline asm (e.g. mos6502) must not fall back to Z80 regs.
+    for arch in ["mos6502", "wdc65816", "spc700", "i8086"] {
         let src = format!(
             "target t : {arch} {{ }}\n\
              pub fn main(p: u16) {{ unsafe {{ asm!(\"nop\", in(\"hl\") p); }} }}\n"
@@ -2221,4 +2251,43 @@ fn target_address_widths_and_inline_asm_regs_cover_all_arches() {
             "expected explicit unsupported asm! reg error on {arch}, got: {errs:?}"
         );
     }
+}
+
+#[test]
+fn bare_interrupt_attr_marks_isr_root_without_controller_source() {
+    let ok = r#"
+        target x68000 : m68k { space Ram @ 0x000000..0x0FFFFF; }
+        static mut TICKS: u32 = 0u32;
+
+        #[interrupt]
+        fn on_irq() {
+            TICKS = TICKS +% 1u32;
+        }
+
+        pub fn main() -> u32 {
+            let h: fn() = on_irq;
+            h.addr()
+        }
+    "#;
+    let prog = crate::compile_str(0, ok).expect("bare #[interrupt] should typecheck");
+    let isr = prog
+        .functions
+        .iter()
+        .find(|f| f.name == "on_irq")
+        .expect("on_irq fn");
+    assert_eq!(isr.interrupt_source.as_deref(), Some(""));
+    assert!(prog.is_isr_root(isr));
+
+    // Bare #[interrupt] must still have signature fn().
+    let bad_sig = r#"
+        target x68000 : m68k { }
+        #[interrupt]
+        fn bad_isr(x: u8) -> u8 { x }
+    "#;
+    let errs = crate::compile_str(0, bad_sig).unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|d| d.message.contains("must have signature `fn()`")),
+        "expected fn() signature error, got: {errs:?}"
+    );
 }

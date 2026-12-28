@@ -19,8 +19,8 @@ pub mod obj;
 pub use elf::{read_exec_elf, read_reloc_elf, write_exec_elf, write_reloc_elf};
 pub use format::{
     MdHeaderConfig, NesHeaderConfig, NesMirroring, PceHeaderConfig, SfcHeaderConfig,
-    SpcHeaderConfig, Uf2Config, to_dos_com, to_flat_bin, to_intel_hex, to_md_rom, to_nes_rom,
-    to_pce_rom, to_sfc_rom, to_spc_file, to_sym_file, to_uf2,
+    SpcHeaderConfig, Uf2Config, X68kExecInput, to_dos_com, to_flat_bin, to_intel_hex, to_md_rom,
+    to_nes_rom, to_pce_rom, to_sfc_rom, to_spc_file, to_sym_file, to_uf2, to_x68k_x,
 };
 pub use link::{LinkConfig, MemoryRegion, link_objects};
 pub use obj::{
@@ -336,5 +336,130 @@ mod tests {
             assert_eq!(img.sections[0].data, expected_bytes);
             assert_eq!(to_sym_file(&img), expected_sym_line);
         }
+    }
+
+    #[test]
+    fn human68k_x_header_relocations_and_long_delta_roundtrip() {
+        // Build a synthetic .text (>64 KiB so a long 0x0001+u32 delta escape is exercised)
+        // plus 4 bytes of .data and 32 KiB of .bss (excluded from file size).
+        let mut text = vec![0x4Eu8; 0x10020]; // even size
+        // Place three relocatable 32-bit addresses inside text and one inside data:
+        // offset 0x0004 -> 0x0001_0020 (points to start of .data)
+        text[0x0004..0x0008].copy_from_slice(&0x0001_0020u32.to_be_bytes());
+        // offset 0x0008 -> 0x0001_0024 (points to start of .bss)
+        text[0x0008..0x000C].copy_from_slice(&0x0001_0024u32.to_be_bytes());
+        // offset 0x10010 (delta = 0x10008 > 0xFFFE => must use 0x0001 + u32 escape!)
+        text[0x10010..0x10014].copy_from_slice(&0x0000_0000u32.to_be_bytes());
+        // Fixed MMIO address at 0x0010 (NOT in reloc_offsets; must remain unchanged!).
+        text[0x0010..0x0014].copy_from_slice(&0x00E8_0000u32.to_be_bytes());
+
+        let mut data = vec![0u8; 4];
+        data[0..4].copy_from_slice(&0x0000_0004u32.to_be_bytes());
+
+        let relocs = [0x10020u32, 0x0008, 0x10010, 0x0004]; // intentionally unsorted
+        let x = to_x68k_x(&X68kExecInput {
+            base_addr: 0,
+            entry_addr: 0,
+            text: &text,
+            data: &data,
+            bss_size: 32768,
+            reloc_offsets: &relocs,
+        })
+        .expect("to_x68k_x");
+
+        // Verify 64-byte HU header.
+        assert_eq!(&x[0..2], b"HU");
+        assert_eq!(x[2], 0);
+        assert_eq!(x[3], 0);
+        assert_eq!(u32::from_be_bytes(x[0x04..0x08].try_into().unwrap()), 0);
+        assert_eq!(u32::from_be_bytes(x[0x08..0x0C].try_into().unwrap()), 0);
+        assert_eq!(
+            u32::from_be_bytes(x[0x0C..0x10].try_into().unwrap()),
+            0x10020
+        );
+        assert_eq!(u32::from_be_bytes(x[0x10..0x14].try_into().unwrap()), 4);
+        assert_eq!(u32::from_be_bytes(x[0x14..0x18].try_into().unwrap()), 32768);
+        // Relocation bytes: 0x0004 (2B) + 0x0004 (2B) + 0x0001+0x00010008 (6B) + 0x0010 (2B) = 12B.
+        assert_eq!(u32::from_be_bytes(x[0x18..0x1C].try_into().unwrap()), 12);
+        assert_eq!(u32::from_be_bytes(x[0x1C..0x20].try_into().unwrap()), 0);
+        // BSS is NOT stored in the .X file!
+        assert_eq!(x.len(), 64 + 0x10020 + 4 + 12);
+
+        // Simulate Human68k _EXEC loader relocating to 0x0006_8000.
+        let load_base = 0x0006_8000u32;
+        let mut mem = x[64..64 + 0x10020 + 4].to_vec();
+        let rtab = &x[64 + 0x10020 + 4..];
+        let mut rpos = 0usize;
+        let mut loc = 0usize;
+        while rpos < rtab.len() {
+            let w = u16::from_be_bytes([rtab[rpos], rtab[rpos + 1]]);
+            rpos += 2;
+            let delta = if w == 0x0001 {
+                let d = u32::from_be_bytes(rtab[rpos..rpos + 4].try_into().unwrap());
+                rpos += 4;
+                d as usize
+            } else {
+                w as usize
+            };
+            loc += delta;
+            let cur = u32::from_be_bytes(mem[loc..loc + 4].try_into().unwrap());
+            mem[loc..loc + 4].copy_from_slice(&cur.wrapping_add(load_base).to_be_bytes());
+        }
+        assert_eq!(
+            u32::from_be_bytes(mem[0x0004..0x0008].try_into().unwrap()),
+            load_base + 0x0001_0020
+        );
+        assert_eq!(
+            u32::from_be_bytes(mem[0x0008..0x000C].try_into().unwrap()),
+            load_base + 0x0001_0024
+        );
+        assert_eq!(
+            u32::from_be_bytes(mem[0x10010..0x10014].try_into().unwrap()),
+            load_base
+        );
+        assert_eq!(
+            u32::from_be_bytes(mem[0x10020..0x10024].try_into().unwrap()),
+            load_base + 4
+        );
+        // Fixed MMIO word untouched!
+        assert_eq!(
+            u32::from_be_bytes(mem[0x0010..0x0014].try_into().unwrap()),
+            0x00E8_0000
+        );
+
+        // Negative checks: odd offset, duplicate offset, and out-of-bounds rejected.
+        assert!(
+            to_x68k_x(&X68kExecInput {
+                base_addr: 0,
+                entry_addr: 0,
+                text: &[0; 8],
+                data: &[],
+                bss_size: 0,
+                reloc_offsets: &[1],
+            })
+            .is_err()
+        );
+        assert!(
+            to_x68k_x(&X68kExecInput {
+                base_addr: 0,
+                entry_addr: 0,
+                text: &[0; 8],
+                data: &[],
+                bss_size: 0,
+                reloc_offsets: &[2, 2],
+            })
+            .is_err()
+        );
+        assert!(
+            to_x68k_x(&X68kExecInput {
+                base_addr: 0,
+                entry_addr: 0,
+                text: &[0; 8],
+                data: &[],
+                bss_size: 0,
+                reloc_offsets: &[6],
+            })
+            .is_err()
+        );
     }
 }

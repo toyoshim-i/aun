@@ -1523,6 +1523,18 @@ pub fn add_two(x: u32) -> u32 { x +% 2u32 }
     )
     .unwrap();
 
+    let x68k_src = tmp.join("x68k_app.aun");
+    fs::write(
+        &x68k_src,
+        r#"
+target x68000 : m68k {
+    space Ram @ 0x000000..0x0FFFFF;
+}
+pub fn main() -> u16 { 0u16 }
+"#,
+    )
+    .unwrap();
+
     let out_ok = tmp.join("out_ok");
     let out_bad = tmp.join("out_bad");
 
@@ -1553,6 +1565,22 @@ pub fn add_two(x: u32) -> u32 { x +% 2u32 }
         );
     }
 
+    // 1b. Sharp X68000 / Human68k `--format x` emits a valid HU .x executable.
+    assert_eq!(
+        cmd_build(&[
+            "--no-cache".into(),
+            "--format".into(),
+            "x".into(),
+            x68k_src.to_str().unwrap().to_string(),
+            "-o".into(),
+            out_ok.to_str().unwrap().to_string(),
+        ]),
+        ExitCode::SUCCESS,
+        "m68k --format x build failed"
+    );
+    let x_bytes = fs::read(out_ok.join("x68k_app.x")).expect("missing x68k_app.x");
+    assert!(x_bytes.len() >= 64 && &x_bytes[0..2] == b"HU");
+
     // 2. Unsupported target-specific build flags must fail explicitly (no silent ignoring)
     let bad_cases: &[(&Path, &[&str])] = &[
         (&arm_src, &["--ram-base", "0xC000"]),
@@ -1565,6 +1593,7 @@ pub fn add_two(x: u32) -> u32 { x +% 2u32 }
         (&z80_src, &["--context"]),
         (&z80_src, &["--sram-section", ".app_ram"]),
         (&z80_src, &["--format", "wasm"]),
+        (&z80_src, &["--format", "x"]),
         (&z80_src, &["--format", "sdasz80", "--memory-report"]),
         (&wasm_src, &["--format", "bin"]),
         (&pi_src, &["--format", "darwin-s"]),

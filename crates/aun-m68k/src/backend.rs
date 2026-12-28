@@ -38,6 +38,11 @@ impl TargetBackend for M68kBackend {
             m68_opts.md_header = Some(aun_link::MdHeaderConfig::new(
                 opts.stem.to_ascii_uppercase(),
             ));
+        } else if fmt == OutputFormat::X {
+            m68_opts.x68k_exec = true;
+            if opts.code_origin.is_none() {
+                m68_opts.code_origin = 0;
+            }
         }
         let out = compile_m68k(program, m68_opts)?;
         let stem = &opts.stem;
@@ -46,6 +51,10 @@ impl TargetBackend for M68kBackend {
             self.spec().sym_addr_hex_width,
         );
         let mut files = Vec::new();
+        let x68k_len = out.x68k_x.as_ref().map(Vec::len);
+        if let Some(x_exe) = out.x68k_x {
+            files.push(EmittedFile::new(format!("{stem}.x"), x_exe, Some("x")));
+        }
         if let Some(md) = out.md_rom {
             files.push(EmittedFile::new(format!("{stem}.md"), md, Some("md")));
         }
@@ -70,12 +79,20 @@ impl TargetBackend for M68kBackend {
             sym_txt.into_bytes(),
             Some("sym"),
         ));
-        Ok(BuildArtifacts {
-            files,
-            summary: format!(
+        let summary = if let Some(xlen) = x68k_len {
+            format!(
+                "aun build (m68k/{:?}, Human68k .X): {xlen} bytes (image {bin_len} B, RAM {} B, max stack {} B)",
+                out.variant, out.ram_bytes, out.max_stack_bytes,
+            )
+        } else {
+            format!(
                 "aun build (m68k/{:?}): {bin_len} bytes (RAM {} B, max stack {} B)",
                 out.variant, out.ram_bytes, out.max_stack_bytes,
-            ),
+            )
+        };
+        Ok(BuildArtifacts {
+            files,
+            summary,
             ..Default::default()
         })
     }

@@ -1071,10 +1071,32 @@ impl<'a> FnLowerer<'a> {
                                 Some(_) => Ok(()),
                             }
                         }
+                        aun_ir::TargetArch::M68k => match r {
+                            "d0" | "d1" | "d2" | "d3" | "d4" | "d5" | "d6" | "d7" => {
+                                if matches!(tsz, 1 | 2 | 4) {
+                                    Ok(())
+                                } else {
+                                    Err(format!(
+                                        "`asm!` M68k data register `{r}` expects a 1-, 2-, or 4-byte scalar operand, got {tsz} byte(s)"
+                                    ))
+                                }
+                            }
+                            "a0" | "a1" | "a2" | "a3" | "a4" | "a5" | "a6" => {
+                                if matches!(tsz, 2 | 4) {
+                                    Ok(())
+                                } else {
+                                    Err(format!(
+                                        "`asm!` M68k address register `{r}` expects a 2- or 4-byte operand, got {tsz} byte(s)"
+                                    ))
+                                }
+                            }
+                            _ => Err(format!(
+                                "unsupported M68k `asm!` register `{r}` (use `d0`..`d7` or `a0`..`a6`)"
+                            )),
+                        },
                         aun_ir::TargetArch::Mos6502
                         | aun_ir::TargetArch::Wdc65816
                         | aun_ir::TargetArch::Spc700
-                        | aun_ir::TargetArch::M68k
                         | aun_ir::TargetArch::I8086 => Err(format!(
                             "register-bound `asm!` operands are not yet supported on `{}`",
                             target_arch.canonical_name()

@@ -22,6 +22,9 @@ pub struct CompileOptions {
     pub code_origin: u32,
     /// Optional Mega Drive / Genesis `.md` header config (`--format md`); when `Some`, emits `M68kOutput::md_rom`.
     pub md_header: Option<aun_link::MdHeaderConfig>,
+    /// When `true` (`--format x`), emit a relocatable Sharp X68000 / Human68k `.X` executable
+    /// (`M68kOutput::x68k_x`) instead of a fixed-address bare-metal ROM image.
+    pub x68k_exec: bool,
 }
 
 impl Default for CompileOptions {
@@ -42,6 +45,7 @@ impl CompileOptions {
             check_range: true,
             code_origin: 0x0000_0200,
             md_header: None,
+            x68k_exec: false,
         }
     }
 
@@ -56,6 +60,7 @@ impl CompileOptions {
             check_range: false,
             code_origin: 0x0000_0200,
             md_header: None,
+            x68k_exec: false,
         }
     }
 }
@@ -66,6 +71,7 @@ pub struct M68kOutput {
     pub resident_bin: Vec<u8>,
     pub elf_bytes: Vec<u8>,
     pub md_rom: Option<Vec<u8>>,
+    pub x68k_x: Option<Vec<u8>>,
     pub asm_listing: String,
     pub symbols: HashMap<String, u32>,
     pub ram_bytes: u32,

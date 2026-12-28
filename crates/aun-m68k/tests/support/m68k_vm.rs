@@ -13,7 +13,19 @@ const FLAG_X: u16 = 0x0010;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopReason {
     HaltLoop(u32),
+    DosExit(u16),
     CycleLimit,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct X68kHeaderInfo {
+    pub base_addr: u32,
+    pub entry_addr: u32,
+    pub text_size: u32,
+    pub data_size: u32,
+    pub bss_size: u32,
+    pub reloc_size: u32,
+    pub sym_size: u32,
 }
 
 pub struct M68kVm {
@@ -23,6 +35,12 @@ pub struct M68kVm {
     pub sr: u16,
     pub rom: Vec<u8>,
     pub ram: [u8; 65536],
+    pub x68k_base: u32,
+    pub x68k_mem: Vec<u8>,
+    pub x68k_mmio_writes: Vec<(u32, u32, u8)>,
+    pub x68k_iocs_calls: Vec<(u32, u32)>,
+    pub x68k_dos_calls: Vec<(u16, u32, u32)>,
+    pub x68k_vectors: std::collections::HashMap<u16, u32>,
     pub vdp_writes: Vec<(u32, u32, u8)>, // (addr, val, size_bytes)
     pub psg_writes: Vec<u8>,
     pub tmss_written: bool,
@@ -38,6 +56,12 @@ impl M68kVm {
             sr: 0x2700,
             rom: Vec::new(),
             ram: [0; 65536],
+            x68k_base: 0,
+            x68k_mem: Vec::new(),
+            x68k_mmio_writes: Vec::new(),
+            x68k_iocs_calls: Vec::new(),
+            x68k_dos_calls: Vec::new(),
+            x68k_vectors: std::collections::HashMap::new(),
             vdp_writes: Vec::new(),
             psg_writes: Vec::new(),
             tmss_written: false,
@@ -51,10 +75,99 @@ impl M68kVm {
         }
         self.rom = rom.to_vec();
         self.ram = [0; 65536];
+        self.x68k_base = 0;
+        self.x68k_mem.clear();
         self.a[7] = self.read32(0);
         self.pc = self.read32(4);
         self.sr = 0x2700;
         Ok(())
+    }
+
+    /// Loads and relocates a Sharp X68000 Human68k `.X` executable at `load_base` (user mode,
+    /// SR = 0x0000), intentionally pre-filling `.bss` with 0xAA to verify startup zero-clear.
+    pub fn load_x68k_x(&mut self, x: &[u8], load_base: u32) -> Result<X68kHeaderInfo, String> {
+        if x.len() < 64 || &x[0..2] != b"HU" {
+            return Err("invalid Human68k .X header".to_string());
+        }
+        let rd32 = |off: usize| u32::from_be_bytes(x[off..off + 4].try_into().unwrap());
+        let info = X68kHeaderInfo {
+            base_addr: rd32(0x04),
+            entry_addr: rd32(0x08),
+            text_size: rd32(0x0C),
+            data_size: rd32(0x10),
+            bss_size: rd32(0x14),
+            reloc_size: rd32(0x18),
+            sym_size: rd32(0x1C),
+        };
+        let payload_len = (info.text_size + info.data_size) as usize;
+        let reloc_end = 64 + payload_len + info.reloc_size as usize;
+        if x.len() < reloc_end {
+            return Err("truncated Human68k .X file".to_string());
+        }
+        let stack_len = 4096usize;
+        let total_mem = payload_len + info.bss_size as usize + stack_len;
+        let mut mem = vec![0xAAu8; total_mem];
+        mem[..payload_len].copy_from_slice(&x[64..64 + payload_len]);
+
+        // Apply Human68k .X relocation table.
+        let slide = load_base.wrapping_sub(info.base_addr);
+        let rtab = &x[64 + payload_len..reloc_end];
+        let mut rpos = 0usize;
+        let mut loc = 0usize;
+        while rpos < rtab.len() {
+            let w = u16::from_be_bytes([rtab[rpos], rtab[rpos + 1]]);
+            rpos += 2;
+            let delta = if w == 0x0001 {
+                let d = u32::from_be_bytes(rtab[rpos..rpos + 4].try_into().unwrap());
+                rpos += 4;
+                assert_eq!(d & 1, 0, "unexpected odd 32-bit delta in .X reloc table");
+                d as usize
+            } else {
+                assert_eq!(w & 1, 0, "unexpected odd 16-bit delta in .X reloc table");
+                w as usize
+            };
+            loc += delta;
+            let cur = u32::from_be_bytes(mem[loc..loc + 4].try_into().unwrap());
+            mem[loc..loc + 4].copy_from_slice(&cur.wrapping_add(slide).to_be_bytes());
+        }
+
+        self.rom.clear();
+        self.x68k_base = load_base;
+        self.x68k_mem = mem;
+        self.x68k_mmio_writes.clear();
+        self.x68k_iocs_calls.clear();
+        self.x68k_dos_calls.clear();
+        self.x68k_vectors.clear();
+        self.pc = load_base.wrapping_add(info.entry_addr.wrapping_sub(info.base_addr));
+        self.a[7] = load_base.wrapping_add(total_mem as u32);
+        self.sr = 0x0000; // User mode
+        Ok(info)
+    }
+
+    /// Invokes a dynamically installed X68000 interrupt handler via hardware exception frame
+    /// (pushes sentinel PC + SR, jumps to `x68k_vectors[&vec]`, runs until `RTE` returns).
+    pub fn invoke_x68k_vector(&mut self, vec: u16, max_cycles: u64) {
+        let handler = *self
+            .x68k_vectors
+            .get(&vec)
+            .unwrap_or_else(|| panic!("X68000 vector 0x{vec:02X} not installed"));
+        let sentinel_pc = 0x0000_0004u32;
+        let saved_pc = self.pc;
+        let saved_sr = self.sr;
+        self.push32(sentinel_pc);
+        self.push16(saved_sr);
+        self.sr |= 0x2000; // supervisor during ISR
+        self.pc = handler;
+        let target = self.cycles.saturating_add(max_cycles);
+        while self.cycles < target && self.pc != sentinel_pc {
+            let stop = self.run(1);
+            if matches!(stop, StopReason::DosExit(_) | StopReason::HaltLoop(_)) {
+                panic!("X68000 ISR stopped unexpectedly with {stop:?}");
+            }
+        }
+        assert_eq!(self.pc, sentinel_pc, "X68000 ISR did not return via RTE");
+        assert_eq!(self.sr, saved_sr, "X68000 ISR did not restore SR via RTE");
+        self.pc = saved_pc;
     }
 
     pub fn trigger_irq(&mut self, level: u8) {
@@ -72,7 +185,12 @@ impl M68kVm {
 
     pub fn read8(&self, addr: u32) -> u8 {
         let a = addr & 0x00FF_FFFF;
-        if a >= 0xFF0000 {
+        if self.x68k_base != 0
+            && a >= self.x68k_base
+            && (a - self.x68k_base) < self.x68k_mem.len() as u32
+        {
+            self.x68k_mem[(a - self.x68k_base) as usize]
+        } else if a >= 0xFF0000 {
             self.ram[(a - 0xFF0000) as usize]
         } else if (0xC00004..=0xC00007).contains(&a) {
             // VDP status: VBlank bit 3 ($0008) set for polling.
@@ -108,7 +226,14 @@ impl M68kVm {
 
     pub fn write8(&mut self, addr: u32, val: u8) {
         let a = addr & 0x00FF_FFFF;
-        if a >= 0xFF0000 {
+        if self.x68k_base != 0
+            && a >= self.x68k_base
+            && (a - self.x68k_base) < self.x68k_mem.len() as u32
+        {
+            self.x68k_mem[(a - self.x68k_base) as usize] = val;
+        } else if (0xE80000..=0xEFFFFF).contains(&a) {
+            self.x68k_mmio_writes.push((a, val as u32, 1));
+        } else if a >= 0xFF0000 {
             self.ram[(a - 0xFF0000) as usize] = val;
         } else if a == 0xC00011 {
             self.psg_writes.push(val);
@@ -126,7 +251,16 @@ impl M68kVm {
             "68000 address error: odd write16 at 0x{addr:08X}"
         );
         let a = addr & 0x00FF_FFFF;
-        if a >= 0xFF0000 {
+        if self.x68k_base != 0
+            && a >= self.x68k_base
+            && (a - self.x68k_base + 1) < self.x68k_mem.len() as u32
+        {
+            let off = (a - self.x68k_base) as usize;
+            self.x68k_mem[off] = (val >> 8) as u8;
+            self.x68k_mem[off + 1] = (val & 0xFF) as u8;
+        } else if (0xE80000..=0xEFFFFF).contains(&a) {
+            self.x68k_mmio_writes.push((a, val as u32, 2));
+        } else if a >= 0xFF0000 {
             self.ram[(a - 0xFF0000) as usize] = (val >> 8) as u8;
             self.ram[(a + 1 - 0xFF0000) as usize] = (val & 0xFF) as u8;
         } else if (0xC00000..=0xC0001F).contains(&a) {
@@ -143,7 +277,15 @@ impl M68kVm {
             "68000 address error: odd write32 at 0x{addr:08X}"
         );
         let a = addr & 0x00FF_FFFF;
-        if a >= 0xFF0000 {
+        if self.x68k_base != 0
+            && a >= self.x68k_base
+            && (a - self.x68k_base + 3) < self.x68k_mem.len() as u32
+        {
+            let off = (a - self.x68k_base) as usize;
+            self.x68k_mem[off..off + 4].copy_from_slice(&val.to_be_bytes());
+        } else if (0xE80000..=0xEFFFFF).contains(&a) {
+            self.x68k_mmio_writes.push((a, val, 4));
+        } else if a >= 0xFF0000 {
             let b = val.to_be_bytes();
             let off = (a - 0xFF0000) as usize;
             self.ram[off..off + 4].copy_from_slice(&b);
@@ -304,6 +446,11 @@ impl M68kVm {
             }
             7 if reg == 0 => self.fetch16() as i16 as i32 as u32,
             7 if reg == 1 => self.fetch32(),
+            7 if reg == 2 => {
+                let base_pc = self.pc;
+                let d = self.fetch16() as i16 as i32 as u32;
+                base_pc.wrapping_add(d)
+            }
             _ => panic!("unsupported EA mode={mode} reg={reg}"),
         }
     }
@@ -511,6 +658,24 @@ impl M68kVm {
                 if op == 0x4E73 {
                     self.sr = self.pop16();
                     self.pc = self.pop32();
+                    continue;
+                }
+                if (op & 0xFFF0) == 0x4E40 {
+                    // TRAP #vec (TRAP #15 = Human68k IOCS)
+                    let vec = op & 0xF;
+                    if vec == 15 && self.x68k_base != 0 {
+                        let func_no = self.d[0];
+                        let arg1 = self.d[1];
+                        self.x68k_iocs_calls.push((func_no, arg1));
+                        self.d[0] = ((func_no & 0xFFFF) << 16) | (arg1 & 0xFFFF);
+                        continue;
+                    }
+                    panic!("unhandled TRAP #{vec} at 0x{start_pc:06X}");
+                }
+                if (op & 0xFFC0) == 0x4840 && ((op >> 3) & 7) != 0 {
+                    // PEA <ea>
+                    let addr = self.resolve_ea_addr((op >> 3) & 7, op & 7, 4);
+                    self.push32(addr);
                     continue;
                 }
                 if op == 0x48E7 {
@@ -799,6 +964,32 @@ impl M68kVm {
                 };
                 self.write_dreg(dn, sz, res);
                 self.set_nz(res, sz);
+                continue;
+            }
+
+            // Human68k F-Line DOS calls ($FF00..$FFFF)
+            if top4 == 0xF && (op & 0xFF00) == 0xFF00 && self.x68k_base != 0 {
+                match op {
+                    0xFF00 => return StopReason::DosExit(0),
+                    0xFF4C => {
+                        let code = self.read16(self.a[7]);
+                        return StopReason::DosExit(code);
+                    }
+                    0xFF25 => {
+                        // _INTVCS: -(sp) = handler.L, -(sp) = vec_no.W -> d0 = old vector
+                        let vec = self.read16(self.a[7]);
+                        let handler = self.read32(self.a[7] + 2);
+                        let old = self.x68k_vectors.insert(vec, handler).unwrap_or(0);
+                        self.x68k_dos_calls.push((op, vec as u32, handler));
+                        self.d[0] = old;
+                    }
+                    _ => {
+                        let a0 = self.read16(self.a[7]) as u32;
+                        let a1 = self.read32(self.a[7] + 2);
+                        self.x68k_dos_calls.push((op, a0, a1));
+                        self.d[0] = 0;
+                    }
+                }
                 continue;
             }
 

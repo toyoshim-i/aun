@@ -244,7 +244,7 @@ fn parse_build_args(args: &[String]) -> Result<BuildArgs, String> {
                 output_format = Some(OutputFormat::parse(next_flag_val(
                     args,
                     &mut i,
-                    "a format name (`bin`, `sdasz80`, `md`, `com`, `darwin-s`, `elf-s`, `wasm`, or `wasm-o`)",
+                    "a format name (`bin`, `sdasz80`, `md`, `x`, `com`, `darwin-s`, `elf-s`, `wasm`, or `wasm-o`)",
                 )?)?);
             }
             a if a.starts_with("--format=") => {

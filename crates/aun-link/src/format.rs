@@ -539,6 +539,114 @@ pub fn to_md_rom(img: &LinkedImage, cfg: &MdHeaderConfig) -> Result<Vec<u8>, Str
     Ok(rom)
 }
 
+/// Input segments and 32-bit relocation offsets for Sharp X68000 / Human68k `.X` packaging.
+#[derive(Debug, Clone, Copy)]
+pub struct X68kExecInput<'a> {
+    /// Link base address (typically `0x0000_0000` for relocatable `.X` executables).
+    pub base_addr: u32,
+    /// Execution entry address relative to `base_addr` (typically `0x0000_0000`).
+    pub entry_addr: u32,
+    /// `.text` segment bytes (must be even-aligned when `data` is non-empty).
+    pub text: &'a [u8],
+    /// `.data` segment bytes (loaded immediately after `.text`).
+    pub data: &'a [u8],
+    /// `.bss` size in bytes (allocated and zeroed by Human68k; not stored in the `.X` file).
+    pub bss_size: u32,
+    /// Byte offsets within `.text` + `.data` of 32-bit big-endian relocatable addresses.
+    pub reloc_offsets: &'a [u32],
+}
+
+/// Packages relocatable M68k `.text`, `.data`, `.bss` size, and 32-bit relocation offsets
+/// into a standard Sharp X68000 Human68k `.X` (`HU`) executable:
+/// - 64-byte (`0x40`) big-endian `HU` header (`0x4855`, `base_addr`, `entry_addr`,
+///   `text_size`, `data_size`, `bss_size`, `reloc_size`, `sym_size = 0`).
+/// - Contiguous `.text` + `.data` payload (`.bss` is NOT stored in the file).
+/// - Human68k delta-encoded relocation table:
+///   - 16-bit even delta (`0x0000..=0xFFFE`) for 32-bit relocations within 64 KiB.
+///   - `0x0001` escape word followed by a 32-bit big-endian even delta for larger gaps.
+pub fn to_x68k_x(input: &X68kExecInput<'_>) -> Result<Vec<u8>, String> {
+    if !input.data.is_empty() && (input.text.len() & 1) != 0 {
+        return Err(format!(
+            "Human68k .X `.text` size ({}) must be even when `.data` is non-empty",
+            input.text.len()
+        ));
+    }
+    let text_len = (input.text.len() + 1) & !1;
+    let data_len = (input.data.len() + 1) & !1;
+    let bss_len = input
+        .bss_size
+        .checked_add(1)
+        .map(|v| v & !1)
+        .ok_or_else(|| "Human68k .X `.bss` size overflow".to_string())?;
+    let image_len = text_len
+        .checked_add(data_len)
+        .ok_or_else(|| "Human68k .X image size overflow".to_string())?;
+    let image_len_u32 = u32::try_from(image_len)
+        .map_err(|_| "Human68k .X image exceeds 32-bit size".to_string())?;
+
+    let mut offsets: Vec<u32> = input.reloc_offsets.to_vec();
+    offsets.sort_unstable();
+    let mut reloc_bytes = Vec::with_capacity(offsets.len() * 2);
+    let mut cur: u32 = 0;
+    for (idx, &off) in offsets.iter().enumerate() {
+        if (off & 1) != 0 {
+            return Err(format!(
+                "Human68k .X 32-bit relocation at odd offset 0x{off:08X} is invalid on 68000"
+            ));
+        }
+        if off.checked_add(4).is_none_or(|end| end > image_len_u32) {
+            return Err(format!(
+                "Human68k .X relocation offset 0x{off:08X} out of bounds (image size 0x{image_len_u32:08X})"
+            ));
+        }
+        if idx > 0 && off == cur {
+            return Err(format!(
+                "Human68k .X duplicate relocation entry at offset 0x{off:08X}"
+            ));
+        }
+        let delta = off - cur;
+        if delta <= 0xFFFE {
+            reloc_bytes.extend_from_slice(&(delta as u16).to_be_bytes());
+        } else {
+            reloc_bytes.extend_from_slice(&0x0001u16.to_be_bytes());
+            reloc_bytes.extend_from_slice(&delta.to_be_bytes());
+        }
+        cur = off;
+    }
+
+    let text_size_u32 = u32::try_from(text_len)
+        .map_err(|_| "Human68k .X `.text` exceeds 32-bit size".to_string())?;
+    let data_size_u32 = u32::try_from(data_len)
+        .map_err(|_| "Human68k .X `.data` exceeds 32-bit size".to_string())?;
+    let reloc_size_u32 = u32::try_from(reloc_bytes.len())
+        .map_err(|_| "Human68k .X relocation table exceeds 32-bit size".to_string())?;
+
+    let mut header = [0u8; 64];
+    header[0x00..0x02].copy_from_slice(b"HU");
+    header[0x02] = 0x00; // reserved
+    header[0x03] = 0x00; // load mode: normal
+    header[0x04..0x08].copy_from_slice(&input.base_addr.to_be_bytes());
+    header[0x08..0x0C].copy_from_slice(&input.entry_addr.to_be_bytes());
+    header[0x0C..0x10].copy_from_slice(&text_size_u32.to_be_bytes());
+    header[0x10..0x14].copy_from_slice(&data_size_u32.to_be_bytes());
+    header[0x14..0x18].copy_from_slice(&bss_len.to_be_bytes());
+    header[0x18..0x1C].copy_from_slice(&reloc_size_u32.to_be_bytes());
+    // 0x1C..0x40: sym_size (0), SCD debug sizes (0), reserved (0), bind_list (0).
+
+    let mut out = Vec::with_capacity(64 + text_len + data_len + reloc_bytes.len());
+    out.extend_from_slice(&header);
+    out.extend_from_slice(input.text);
+    if text_len > input.text.len() {
+        out.push(0);
+    }
+    out.extend_from_slice(input.data);
+    if data_len > input.data.len() {
+        out.push(0);
+    }
+    out.extend_from_slice(&reloc_bytes);
+    Ok(out)
+}
+
 /// Packages a [`LinkedImage`] into a headerless DOS `.COM` image loaded at `ORG 0x0100`
 /// (Tiny model: `CS = DS = ES = SS`, maximum 65,280 bytes).
 pub fn to_dos_com(img: &LinkedImage) -> Result<Vec<u8>, String> {

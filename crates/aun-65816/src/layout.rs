@@ -234,7 +234,9 @@ pub fn compute_layout(
         if f.name == "main" {
             main_fn = Some(idx);
         }
-        if let Some(src) = &f.interrupt_source {
+        if let Some(src) = &f.interrupt_source
+            && !src.is_empty()
+        {
             let src_up = src.to_ascii_uppercase();
             if src_up.contains("NMI") {
                 nmi_fn = Some(idx);

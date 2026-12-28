@@ -6,7 +6,7 @@ use aun_asm_core::{
     eval_expr_u32_opt, link_fixed_segments, split_csv as core_split_csv,
     strip_comment as core_strip_comment, strip_labels,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone)]
 pub struct AssembledOutput {
@@ -14,6 +14,9 @@ pub struct AssembledOutput {
     pub elf_bytes: Vec<u8>,
     pub md_rom: Option<Vec<u8>>,
     pub symbols: HashMap<String, u32>,
+    /// Byte offsets (relative to `code_origin`) of 32-bit big-endian absolute addresses
+    /// referencing relocatable label symbols.
+    pub relocs: Vec<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -60,8 +63,9 @@ enum Ea {
     PostInc(u16),
     PreDec(u16),
     Disp(u16, i16),
-    AbsL(u32),
-    Imm(u32),
+    PcDisp(i16),
+    AbsL(u32, bool),
+    Imm(u32, bool),
 }
 
 impl Ea {
@@ -73,32 +77,248 @@ impl Ea {
             Ea::PostInc(r) => (3, r),
             Ea::PreDec(r) => (4, r),
             Ea::Disp(r, _) => (5, r),
-            Ea::AbsL(_) => (7, 1),
-            Ea::Imm(_) => (7, 4),
+            Ea::PcDisp(_) => (7, 2),
+            Ea::AbsL(_, _) => (7, 1),
+            Ea::Imm(_, _) => (7, 4),
         }
     }
     fn bits(&self) -> u16 {
         let (m, r) = self.mode_reg();
         (m << 3) | r
     }
-    fn emit_ext(&self, sz: Size, out: &mut Vec<u16>) {
+    fn emit_ext(
+        &self,
+        sz: Size,
+        out: &mut Vec<u16>,
+        inst_pc: u32,
+        relocs: Option<&mut Vec<u32>>,
+    ) -> Result<(), String> {
         match *self {
-            Ea::Disp(_, d) => out.push(d as u16),
-            Ea::AbsL(a) => {
+            Ea::Disp(_, d) | Ea::PcDisp(d) => out.push(d as u16),
+            Ea::AbsL(a, is_reloc) => {
+                if is_reloc && let Some(r) = relocs {
+                    r.push(inst_pc + (out.len() * 2) as u32);
+                }
                 out.push((a >> 16) as u16);
                 out.push((a & 0xFFFF) as u16);
             }
-            Ea::Imm(v) => match sz {
-                Size::B => out.push((v & 0xFF) as u16),
-                Size::W => out.push((v & 0xFFFF) as u16),
-                Size::L => {
-                    out.push((v >> 16) as u16);
-                    out.push((v & 0xFFFF) as u16);
+            Ea::Imm(v, is_reloc) => {
+                if is_reloc {
+                    if sz != Size::L {
+                        return Err(
+                            "relocatable m68k immediate requires 32-bit `.L` operand size"
+                                .to_string(),
+                        );
+                    }
+                    if let Some(r) = relocs {
+                        r.push(inst_pc + (out.len() * 2) as u32);
+                    }
                 }
-            },
+                match sz {
+                    Size::B => out.push((v & 0xFF) as u16),
+                    Size::W => out.push((v & 0xFFFF) as u16),
+                    Size::L => {
+                        out.push((v >> 16) as u16);
+                        out.push((v & 0xFFFF) as u16);
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+fn strip_outer_parens(mut s: &str) -> &str {
+    loop {
+        let t = s.trim();
+        if t.starts_with('(') && t.ends_with(')') {
+            let mut depth = 0i32;
+            let mut wraps_all = true;
+            for (i, ch) in t.char_indices() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 && i + 1 < t.len() {
+                            wraps_all = false;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if wraps_all && depth == 0 {
+                s = &t[1..t.len() - 1];
+                continue;
+            }
+        }
+        return t;
+    }
+}
+
+fn term_contains_reloc_sym(term: &str, reloc_syms: &HashSet<String>) -> bool {
+    let bytes = term.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'$' {
+            // Skip M68k `$HEX` literal.
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'0' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'x' | b'X' | b'b' | b'B') {
+            i += 2;
+            while i < bytes.len() && (bytes[i].is_ascii_hexdigit() || bytes[i] == b'_') {
+                i += 1;
+            }
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if reloc_syms.contains(&term[start..i]) {
+                return true;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Computes the net relocation multiplicity of an assembly expression (`0` = absolute constant,
+/// `1` = single relocatable base-relative address). Rejects non-linear uses of relocatable
+/// labels (e.g. `sym * 2` or `sym1 + sym2`).
+fn expr_reloc_delta(expr: &str, reloc_syms: &HashSet<String>) -> Result<i32, String> {
+    let s = strip_outer_parens(expr);
+    if s.is_empty() {
+        return Ok(0);
+    }
+    if reloc_syms.contains(s) {
+        return Ok(1);
+    }
+    // Split into top-level additive (`+` / `-`) terms outside parentheses.
+    let bytes = s.as_bytes();
+    let mut depth = 0i32;
+    let mut terms: Vec<(i32, &str)> = Vec::new();
+    let mut cur_sign = 1i32;
+    let mut start = 0usize;
+    let mut prev_non_ws: Option<u8> = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' => {
+                depth += 1;
+                prev_non_ws = Some(b);
+            }
+            b')' => {
+                depth -= 1;
+                prev_non_ws = Some(b);
+            }
+            b'+' | b'-' if depth == 0 => {
+                let is_unary = matches!(
+                    prev_non_ws,
+                    None | Some(
+                        b'+' | b'-' | b'*' | b'/' | b'(' | b'&' | b'|' | b'^' | b'<' | b'>'
+                    )
+                );
+                if !is_unary {
+                    terms.push((cur_sign, s[start..i].trim()));
+                    cur_sign = if b == b'-' { -1 } else { 1 };
+                    start = i + 1;
+                }
+                prev_non_ws = Some(b);
+            }
+            c if !c.is_ascii_whitespace() => {
+                prev_non_ws = Some(c);
+            }
             _ => {}
         }
     }
+    terms.push((cur_sign, s[start..].trim()));
+
+    if terms.len() == 1 {
+        let (sign, raw) = terms[0];
+        let trimmed = raw.trim();
+        if let Some(rest) = trimmed.strip_prefix('+') {
+            return Ok(sign * expr_reloc_delta(rest, reloc_syms)?);
+        }
+        if let Some(rest) = trimmed.strip_prefix('-') {
+            return Ok(-sign * expr_reloc_delta(rest, reloc_syms)?);
+        }
+        if trimmed.starts_with('(') && trimmed.ends_with(')') {
+            return Ok(sign * expr_reloc_delta(trimmed, reloc_syms)?);
+        }
+        if reloc_syms.contains(trimmed) {
+            return Ok(sign);
+        }
+        if term_contains_reloc_sym(trimmed, reloc_syms) {
+            return Err(format!(
+                "unsupported non-linear relocatable m68k expression `{expr}`"
+            ));
+        }
+        return Ok(0);
+    }
+
+    let mut total = 0i32;
+    for (sign, term) in terms {
+        total += sign * expr_reloc_delta(term, reloc_syms)?;
+    }
+    Ok(total)
+}
+
+fn expr_is_relocatable(expr: &str, reloc_syms: &HashSet<String>) -> Result<bool, String> {
+    match expr_reloc_delta(expr, reloc_syms)? {
+        0 => Ok(false),
+        1 => Ok(true),
+        other => Err(format!(
+            "invalid m68k relocatable expression `{expr}` (relocation multiplicity {other})"
+        )),
+    }
+}
+
+fn parse_movem_reg_idx(tok: &str) -> Option<u16> {
+    if let Some(d) = parse_dreg(tok) {
+        Some(d)
+    } else {
+        parse_areg(tok).map(|a| 8 + a)
+    }
+}
+
+/// Parses an M68k `MOVEM` register list (e.g. `D0-D7/A0-A6`, `D0-D2/A0-A1`, `A0/A1`)
+/// into the standard normal-order bitmask (`bit 0 = D0 .. bit 7 = D7, bit 8 = A0 .. bit 15 = A7`).
+fn parse_movem_reglist(s: &str) -> Option<u16> {
+    let t = s.trim();
+    if t.is_empty() || t.contains('(') || t.contains('#') {
+        return None;
+    }
+    let mut mask = 0u16;
+    for part in t.split('/') {
+        let p = part.trim();
+        if p.is_empty() {
+            return None;
+        }
+        if let Some((lo_s, hi_s)) = p.split_once('-') {
+            let lo = parse_movem_reg_idx(lo_s)?;
+            let hi = parse_movem_reg_idx(hi_s)?;
+            if lo > hi {
+                return None;
+            }
+            for bit in lo..=hi {
+                mask |= 1u16 << bit;
+            }
+        } else {
+            let bit = parse_movem_reg_idx(p)?;
+            mask |= 1u16 << bit;
+        }
+    }
+    (mask != 0).then_some(mask)
 }
 
 fn strip_comment(line: &str) -> &str {
@@ -140,7 +360,13 @@ fn parse_areg(s: &str) -> Option<u16> {
     None
 }
 
-fn parse_ea(op: &str, pc: u32, syms: &HashMap<String, u32>, pass2: bool) -> Result<Ea, String> {
+fn parse_ea(
+    op: &str,
+    pc: u32,
+    syms: &HashMap<String, u32>,
+    reloc_syms: &HashSet<String>,
+    pass2: bool,
+) -> Result<Ea, String> {
     let t = op.trim();
     if let Some(d) = parse_dreg(t) {
         return Ok(Ea::Dn(d));
@@ -149,14 +375,17 @@ fn parse_ea(op: &str, pc: u32, syms: &HashMap<String, u32>, pass2: bool) -> Resu
         return Ok(Ea::An(a));
     }
     if let Some(imm) = t.strip_prefix('#') {
-        let v = if pass2 {
-            eval_expr_opt(imm.trim(), pc, syms)
+        let imm_expr = imm.trim();
+        let (v, is_reloc) = if pass2 {
+            let v = eval_expr_opt(imm_expr, pc, syms)
                 .ok_or_else(|| format!("cannot evaluate m68k immediate `{imm}`"))?
-                as u32
+                as u32;
+            let r = expr_is_relocatable(imm_expr, reloc_syms)?;
+            (v, r)
         } else {
-            eval_expr_opt(imm.trim(), pc, syms).unwrap_or(0) as u32
+            (eval_expr_opt(imm_expr, pc, syms).unwrap_or(0) as u32, false)
         };
-        return Ok(Ea::Imm(v));
+        return Ok(Ea::Imm(v, is_reloc));
     }
     if let Some(inner) = t.strip_prefix("-(").and_then(|s| s.strip_suffix(')'))
         && let Some(a) = parse_areg(inner)
@@ -173,15 +402,20 @@ fn parse_ea(op: &str, pc: u32, syms: &HashMap<String, u32>, pass2: bool) -> Resu
     {
         return Ok(Ea::Ind(a));
     }
-    // `disp(An)`
+    // `disp(An)` or `label(PC)`
     if let Some(lp) = t.find('(')
         && t.ends_with(')')
         && lp > 0
     {
-        let inner = &t[lp + 1..t.len() - 1];
+        let inner = t[lp + 1..t.len() - 1].trim();
+        let disp_str = t[..lp].trim();
         if let Some(a) = parse_areg(inner) {
-            let disp_str = t[..lp].trim();
             let d = if pass2 {
+                if expr_is_relocatable(disp_str, reloc_syms)? {
+                    return Err(format!(
+                        "relocatable symbol cannot be used as 16-bit displacement `{disp_str}`"
+                    ));
+                }
                 eval_expr_opt(disp_str, pc, syms)
                     .ok_or_else(|| format!("cannot evaluate m68k disp `{disp_str}`"))?
                     as i16
@@ -190,6 +424,26 @@ fn parse_ea(op: &str, pc: u32, syms: &HashMap<String, u32>, pass2: bool) -> Resu
             };
             return Ok(Ea::Disp(a, d));
         }
+        if inner.eq_ignore_ascii_case("PC") {
+            let d = if pass2 {
+                let val = eval_expr_opt(disp_str, pc, syms)
+                    .ok_or_else(|| format!("cannot evaluate m68k PC-relative `{disp_str}`"))?;
+                let rel = if expr_is_relocatable(disp_str, reloc_syms)? {
+                    val - (pc as i64 + 2)
+                } else {
+                    val
+                };
+                if !(-32768..=32767).contains(&rel) {
+                    return Err(format!(
+                        "m68k PC-relative displacement `{disp_str}(pc)` out of 16-bit range ({rel})"
+                    ));
+                }
+                rel as i16
+            } else {
+                0
+            };
+            return Ok(Ea::PcDisp(d));
+        }
     }
     // Strip optional `.L` / `.W` suffix on absolute addresses (always encode as AbsL for 24/32-bit safety).
     let raw = t
@@ -197,13 +451,15 @@ fn parse_ea(op: &str, pc: u32, syms: &HashMap<String, u32>, pass2: bool) -> Resu
         .or_else(|| t.strip_suffix(".l"))
         .unwrap_or(t)
         .trim();
-    let addr = if pass2 {
-        eval_expr_opt(raw, pc, syms)
-            .ok_or_else(|| format!("cannot evaluate m68k address `{raw}`"))? as u32
+    let (addr, is_reloc) = if pass2 {
+        let a = eval_expr_opt(raw, pc, syms)
+            .ok_or_else(|| format!("cannot evaluate m68k address `{raw}`"))? as u32;
+        let r = expr_is_relocatable(raw, reloc_syms)?;
+        (a, r)
     } else {
-        eval_expr_opt(raw, pc, syms).unwrap_or(0) as u32
+        (eval_expr_opt(raw, pc, syms).unwrap_or(0) as u32, false)
     };
-    Ok(Ea::AbsL(addr))
+    Ok(Ea::AbsL(addr, is_reloc))
 }
 
 fn split_mnem_size(mnem: &str) -> (&str, Option<Size>) {
@@ -248,7 +504,9 @@ fn encode_inst(
     ops: &[String],
     pc: u32,
     syms: &HashMap<String, u32>,
+    reloc_syms: &HashSet<String>,
     pass2: bool,
+    mut relocs: Option<&mut Vec<u32>>,
 ) -> Result<Vec<u16>, String> {
     let (base, sz_opt) = split_mnem_size(mnem);
     let sz = sz_opt.unwrap_or(Size::W);
@@ -261,43 +519,157 @@ fn encode_inst(
         "RTS" => w.push(0x4E75),
         "RTE" => w.push(0x4E73),
         "ILLEGAL" => w.push(0x4AFC),
+        "TRAP" => {
+            let vec = match parse_ea(o0, pc, syms, reloc_syms, pass2)? {
+                Ea::Imm(v, false) => v,
+                _ => return Err(format!("TRAP requires constant #0..#15, got `{o0}`")),
+            };
+            if pass2 && vec > 15 {
+                return Err(format!("TRAP vector #{vec} out of range 0..=15"));
+            }
+            w.push(0x4E40 | ((vec & 0x0F) as u16));
+        }
+        "STOP" => {
+            let imm = match parse_ea(o0, pc, syms, reloc_syms, pass2)? {
+                Ea::Imm(v, false) => v as u16,
+                _ => return Err(format!("STOP requires #imm, got `{o0}`")),
+            };
+            w.push(0x4E72);
+            w.push(imm);
+        }
+        "LINK" => {
+            let an = parse_areg(o0).ok_or_else(|| format!("LINK requires An, got `{o0}`"))?;
+            let disp = match parse_ea(o1, pc, syms, reloc_syms, pass2)? {
+                Ea::Imm(v, false) => v as i16 as u16,
+                _ => return Err(format!("LINK requires #disp16, got `{o1}`")),
+            };
+            w.push(0x4E50 | an);
+            w.push(disp);
+        }
+        "UNLK" => {
+            let an = parse_areg(o0).ok_or_else(|| format!("UNLK requires An, got `{o0}`"))?;
+            w.push(0x4E58 | an);
+        }
+        "EXG" => {
+            if let (Some(dx), Some(dy)) = (parse_dreg(o0), parse_dreg(o1)) {
+                w.push(0xC140 | (dx << 9) | dy);
+            } else if let (Some(ax), Some(ay)) = (parse_areg(o0), parse_areg(o1)) {
+                w.push(0xC148 | (ax << 9) | ay);
+            } else if let (Some(dx), Some(ay)) = (parse_dreg(o0), parse_areg(o1)) {
+                w.push(0xC188 | (dx << 9) | ay);
+            } else if let (Some(ax), Some(dy)) = (parse_areg(o0), parse_dreg(o1)) {
+                w.push(0xC188 | (dy << 9) | ax);
+            } else {
+                return Err(format!("unsupported EXG operands `{o0}, {o1}`"));
+            }
+        }
+        "PEA" => {
+            let ea = parse_ea(o0, pc, syms, reloc_syms, pass2)?;
+            if !matches!(
+                ea,
+                Ea::Ind(_) | Ea::Disp(_, _) | Ea::PcDisp(_) | Ea::AbsL(_, _)
+            ) {
+                return Err(format!("invalid PEA effective address `{o0}`"));
+            }
+            w.push(0x4840 | ea.bits());
+            ea.emit_ext(Size::L, &mut w, pc, relocs)?;
+        }
         "MOVEM" => {
-            // Fixed ISR save/restore forms used by Aun:
-            // `MOVEM.L D0-D7/A0-A6, -(SP)` -> 0x48E7 0xFFFE
-            // `MOVEM.L (SP)+, D0-D7/A0-A6` -> 0x4CDF 0x7FFF
-            let u0 = o0.trim().to_ascii_uppercase();
-            let u1 = o1.trim().to_ascii_uppercase();
-            if u0 == "D0-D7/A0-A6" && (u1 == "-(SP)" || u1 == "-(A7)") {
-                w.push(0x48E7);
-                w.push(0xFFFE);
-            } else if (u0 == "(SP)+" || u0 == "(A7)+") && u1 == "D0-D7/A0-A6" {
-                w.push(0x4CDF);
-                w.push(0x7FFF);
+            let sz_bit = match sz {
+                Size::W => 0x0000u16,
+                Size::L => 0x0040u16,
+                Size::B => return Err("MOVEM.B is invalid on 68000".to_string()),
+            };
+            if let Some(mask) = parse_movem_reglist(o0) {
+                let ea = parse_ea(o1, pc, syms, reloc_syms, pass2)?;
+                if !matches!(
+                    ea,
+                    Ea::Ind(_) | Ea::PreDec(_) | Ea::Disp(_, _) | Ea::AbsL(_, _)
+                ) {
+                    return Err(format!("invalid MOVEM destination `{o1}`"));
+                }
+                let final_mask = if matches!(ea, Ea::PreDec(_)) {
+                    mask.reverse_bits()
+                } else {
+                    mask
+                };
+                w.push(0x4880 | sz_bit | ea.bits());
+                w.push(final_mask);
+                ea.emit_ext(Size::L, &mut w, pc, relocs)?;
+            } else if let Some(mask) = parse_movem_reglist(o1) {
+                let ea = parse_ea(o0, pc, syms, reloc_syms, pass2)?;
+                if !matches!(
+                    ea,
+                    Ea::Ind(_) | Ea::PostInc(_) | Ea::Disp(_, _) | Ea::PcDisp(_) | Ea::AbsL(_, _)
+                ) {
+                    return Err(format!("invalid MOVEM source `{o0}`"));
+                }
+                w.push(0x4C80 | sz_bit | ea.bits());
+                w.push(mask);
+                ea.emit_ext(Size::L, &mut w, pc, relocs)?;
             } else {
                 return Err(format!("unsupported MOVEM form `{o0}, {o1}`"));
             }
         }
         "MOVE" | "MOVEA" => {
-            let src = parse_ea(o0, pc, syms, pass2)?;
-            let dst = parse_ea(o1, pc, syms, pass2)?;
+            if base == "MOVE" {
+                if o0.trim().eq_ignore_ascii_case("SR") {
+                    let dst = parse_ea(o1, pc, syms, reloc_syms, pass2)?;
+                    w.push(0x40C0 | dst.bits());
+                    dst.emit_ext(Size::W, &mut w, pc, relocs)?;
+                    return Ok(w);
+                }
+                if o0.trim().eq_ignore_ascii_case("CCR") {
+                    let dst = parse_ea(o1, pc, syms, reloc_syms, pass2)?;
+                    w.push(0x42C0 | dst.bits());
+                    dst.emit_ext(Size::W, &mut w, pc, relocs)?;
+                    return Ok(w);
+                }
+                if o1.trim().eq_ignore_ascii_case("CCR") {
+                    let src = parse_ea(o0, pc, syms, reloc_syms, pass2)?;
+                    w.push(0x44C0 | src.bits());
+                    src.emit_ext(Size::W, &mut w, pc, relocs)?;
+                    return Ok(w);
+                }
+                if o1.trim().eq_ignore_ascii_case("SR") {
+                    let src = parse_ea(o0, pc, syms, reloc_syms, pass2)?;
+                    w.push(0x46C0 | src.bits());
+                    src.emit_ext(Size::W, &mut w, pc, relocs)?;
+                    return Ok(w);
+                }
+                if o1.trim().eq_ignore_ascii_case("USP") {
+                    let an = parse_areg(o0)
+                        .ok_or_else(|| format!("MOVE to USP requires An, got `{o0}`"))?;
+                    w.push(0x4E60 | an);
+                    return Ok(w);
+                }
+                if o0.trim().eq_ignore_ascii_case("USP") {
+                    let an = parse_areg(o1)
+                        .ok_or_else(|| format!("MOVE from USP requires An, got `{o1}`"))?;
+                    w.push(0x4E68 | an);
+                    return Ok(w);
+                }
+            }
+            let src = parse_ea(o0, pc, syms, reloc_syms, pass2)?;
+            let dst = parse_ea(o1, pc, syms, reloc_syms, pass2)?;
             let (dm, dr) = dst.mode_reg();
             w.push((sz.move_bits() << 12) | (dr << 9) | (dm << 6) | src.bits());
-            src.emit_ext(sz, &mut w);
-            dst.emit_ext(sz, &mut w);
+            src.emit_ext(sz, &mut w, pc, relocs.as_deref_mut())?;
+            dst.emit_ext(sz, &mut w, pc, relocs)?;
         }
         "MOVEQ" => {
-            let imm = match parse_ea(o0, pc, syms, pass2)? {
-                Ea::Imm(v) => v as u8,
+            let imm = match parse_ea(o0, pc, syms, reloc_syms, pass2)? {
+                Ea::Imm(v, false) => v as u8,
                 _ => return Err(format!("MOVEQ requires #imm, got `{o0}`")),
             };
             let dn = parse_dreg(o1).ok_or_else(|| format!("MOVEQ requires Dn, got `{o1}`"))?;
             w.push(0x7000 | (dn << 9) | (imm as u16));
         }
         "LEA" => {
-            let src = parse_ea(o0, pc, syms, pass2)?;
+            let src = parse_ea(o0, pc, syms, reloc_syms, pass2)?;
             let an = parse_areg(o1).ok_or_else(|| format!("LEA requires An, got `{o1}`"))?;
             w.push(0x41C0 | (an << 9) | src.bits());
-            src.emit_ext(Size::L, &mut w);
+            src.emit_ext(Size::L, &mut w, pc, relocs)?;
         }
         "CLR" | "NEG" | "NOT" | "TST" => {
             let base_op = match base {
@@ -306,9 +678,9 @@ fn encode_inst(
                 "NOT" => 0x4600u16,
                 _ => 0x4A00u16,
             };
-            let ea = parse_ea(o0, pc, syms, pass2)?;
+            let ea = parse_ea(o0, pc, syms, reloc_syms, pass2)?;
             w.push(base_op | (sz.std_bits() << 6) | ea.bits());
-            ea.emit_ext(sz, &mut w);
+            ea.emit_ext(sz, &mut w, pc, relocs)?;
         }
         "EXT" => {
             let dn = parse_dreg(o0).ok_or_else(|| format!("EXT requires Dn, got `{o0}`"))?;
@@ -324,17 +696,20 @@ fn encode_inst(
             w.push(0x4840 | dn);
         }
         "JMP" | "JSR" => {
-            let ea = parse_ea(o0, pc, syms, pass2)?;
+            let ea = parse_ea(o0, pc, syms, reloc_syms, pass2)?;
             let op = if base == "JMP" { 0x4EC0 } else { 0x4E80 };
             w.push(op | ea.bits());
-            ea.emit_ext(Size::L, &mut w);
+            ea.emit_ext(Size::L, &mut w, pc, relocs)?;
         }
         "ORI" | "ANDI" | "SUBI" | "ADDI" | "EORI" | "CMPI" => {
-            let imm_val = match parse_ea(o0, pc, syms, pass2)? {
-                Ea::Imm(v) => v,
+            let (imm_val, imm_reloc) = match parse_ea(o0, pc, syms, reloc_syms, pass2)? {
+                Ea::Imm(v, r) => (v, r),
                 _ => return Err(format!("{base} requires #imm, got `{o0}`")),
             };
             if o1.trim().eq_ignore_ascii_case("SR") {
+                if imm_reloc {
+                    return Err(format!("{base} to SR cannot use relocatable immediate"));
+                }
                 let op = match base {
                     "ORI" => 0x007Cu16,
                     "ANDI" => 0x027Cu16,
@@ -343,6 +718,18 @@ fn encode_inst(
                 };
                 w.push(op);
                 w.push((imm_val & 0xFFFF) as u16);
+            } else if o1.trim().eq_ignore_ascii_case("CCR") {
+                if imm_reloc {
+                    return Err(format!("{base} to CCR cannot use relocatable immediate"));
+                }
+                let op = match base {
+                    "ORI" => 0x003Cu16,
+                    "ANDI" => 0x023Cu16,
+                    "EORI" => 0x0A3Cu16,
+                    _ => return Err(format!("{base} to CCR is invalid")),
+                };
+                w.push(op);
+                w.push((imm_val & 0xFF) as u16);
             } else {
                 let base_op = match base {
                     "ORI" => 0x0000u16,
@@ -352,29 +739,55 @@ fn encode_inst(
                     "EORI" => 0x0A00u16,
                     _ => 0x0C00u16,
                 };
-                let dst = parse_ea(o1, pc, syms, pass2)?;
+                let dst = parse_ea(o1, pc, syms, reloc_syms, pass2)?;
                 w.push(base_op | (sz.std_bits() << 6) | dst.bits());
-                Ea::Imm(imm_val).emit_ext(sz, &mut w);
-                dst.emit_ext(sz, &mut w);
+                Ea::Imm(imm_val, imm_reloc).emit_ext(sz, &mut w, pc, relocs.as_deref_mut())?;
+                dst.emit_ext(sz, &mut w, pc, relocs)?;
+            }
+        }
+        "BTST" | "BCHG" | "BCLR" | "BSET" => {
+            let sub = match base {
+                "BTST" => 0u16,
+                "BCHG" => 1u16,
+                "BCLR" => 2u16,
+                _ => 3u16,
+            };
+            let dst = parse_ea(o1, pc, syms, reloc_syms, pass2)?;
+            if let Some(dn) = parse_dreg(o0) {
+                w.push(0x0100 | (dn << 9) | (sub << 6) | dst.bits());
+                dst.emit_ext(Size::B, &mut w, pc, relocs)?;
+            } else if let Ea::Imm(bit, false) = parse_ea(o0, pc, syms, reloc_syms, pass2)? {
+                w.push(0x0800 | (sub << 6) | dst.bits());
+                w.push((bit & 0xFF) as u16);
+                dst.emit_ext(Size::B, &mut w, pc, relocs)?;
+            } else {
+                return Err(format!("{base} requires Dn or #bit, got `{o0}`"));
             }
         }
         "ADDQ" | "SUBQ" => {
-            let q = match parse_ea(o0, pc, syms, pass2)? {
-                Ea::Imm(v) => v,
-                _ => return Err(format!("{base} requires #imm, got `{o0}`")),
+            let q = match parse_ea(o0, pc, syms, reloc_syms, pass2)? {
+                Ea::Imm(v, false) => v,
+                _ => return Err(format!("{base} requires constant #1..#8, got `{o0}`")),
             };
-            let dst = parse_ea(o1, pc, syms, pass2)?;
+            if pass2 && !(1..=8).contains(&q) {
+                return Err(format!("{base} immediate #{q} out of range 1..=8"));
+            }
+            let dst = parse_ea(o1, pc, syms, reloc_syms, pass2)?;
             let bit8 = if base == "SUBQ" { 0x0100 } else { 0x0000 };
             w.push(0x5000 | bit8 | (((q & 7) as u16) << 9) | (sz.std_bits() << 6) | dst.bits());
-            dst.emit_ext(sz, &mut w);
+            dst.emit_ext(sz, &mut w, pc, relocs)?;
         }
-        "ADDA" | "SUBA" => {
-            let src = parse_ea(o0, pc, syms, pass2)?;
+        "ADDA" | "SUBA" | "CMPA" => {
+            let src = parse_ea(o0, pc, syms, reloc_syms, pass2)?;
             let an = parse_areg(o1).ok_or_else(|| format!("{base} requires An, got `{o1}`"))?;
-            let base_op = if base == "ADDA" { 0xD000 } else { 0x9000 };
+            let base_op = match base {
+                "ADDA" => 0xD000u16,
+                "SUBA" => 0x9000u16,
+                _ => 0xB000u16,
+            };
             let opmode = if sz == Size::L { 7u16 } else { 3u16 };
             w.push(base_op | (an << 9) | (opmode << 6) | src.bits());
-            src.emit_ext(sz, &mut w);
+            src.emit_ext(sz, &mut w, pc, relocs)?;
         }
         "ADD" | "SUB" | "AND" | "OR" => {
             let base_op = match base {
@@ -384,31 +797,31 @@ fn encode_inst(
                 _ => 0x8000u16,
             };
             if let Some(dn) = parse_dreg(o1) {
-                let src = parse_ea(o0, pc, syms, pass2)?;
+                let src = parse_ea(o0, pc, syms, reloc_syms, pass2)?;
                 w.push(base_op | (dn << 9) | (sz.std_bits() << 6) | src.bits());
-                src.emit_ext(sz, &mut w);
+                src.emit_ext(sz, &mut w, pc, relocs)?;
             } else if let Some(dn) = parse_dreg(o0) {
-                let dst = parse_ea(o1, pc, syms, pass2)?;
+                let dst = parse_ea(o1, pc, syms, reloc_syms, pass2)?;
                 w.push(base_op | (dn << 9) | ((sz.std_bits() + 4) << 6) | dst.bits());
-                dst.emit_ext(sz, &mut w);
+                dst.emit_ext(sz, &mut w, pc, relocs)?;
             } else {
                 return Err(format!("{base} requires a Dn operand: `{o0}, {o1}`"));
             }
         }
         "EOR" => {
             let dn = parse_dreg(o0).ok_or_else(|| format!("EOR source must be Dn, got `{o0}`"))?;
-            let dst = parse_ea(o1, pc, syms, pass2)?;
+            let dst = parse_ea(o1, pc, syms, reloc_syms, pass2)?;
             w.push(0xB000 | (dn << 9) | ((sz.std_bits() + 4) << 6) | dst.bits());
-            dst.emit_ext(sz, &mut w);
+            dst.emit_ext(sz, &mut w, pc, relocs)?;
         }
         "CMP" => {
-            let src = parse_ea(o0, pc, syms, pass2)?;
+            let src = parse_ea(o0, pc, syms, reloc_syms, pass2)?;
             let dn = parse_dreg(o1).ok_or_else(|| format!("CMP dest must be Dn, got `{o1}`"))?;
             w.push(0xB000 | (dn << 9) | (sz.std_bits() << 6) | src.bits());
-            src.emit_ext(sz, &mut w);
+            src.emit_ext(sz, &mut w, pc, relocs)?;
         }
         "MULU" | "MULS" | "DIVU" | "DIVS" => {
-            let src = parse_ea(o0, pc, syms, pass2)?;
+            let src = parse_ea(o0, pc, syms, reloc_syms, pass2)?;
             let dn = parse_dreg(o1).ok_or_else(|| format!("{base} dest must be Dn, got `{o1}`"))?;
             let op = match base {
                 "MULU" => 0xC0C0u16,
@@ -417,7 +830,7 @@ fn encode_inst(
                 _ => 0x81C0u16,
             };
             w.push(op | (dn << 9) | src.bits());
-            src.emit_ext(Size::W, &mut w);
+            src.emit_ext(Size::W, &mut w, pc, relocs)?;
         }
         "LSL" | "LSR" | "ASL" | "ASR" => {
             let dir = if base.ends_with('L') { 1u16 } else { 0u16 };
@@ -425,7 +838,10 @@ fn encode_inst(
             let dn = parse_dreg(o1).ok_or_else(|| format!("{base} dest must be Dn, got `{o1}`"))?;
             if let Some(dm) = parse_dreg(o0) {
                 w.push(0xE020 | (dm << 9) | (dir << 8) | (sz.std_bits() << 6) | (kind << 3) | dn);
-            } else if let Ea::Imm(cnt) = parse_ea(o0, pc, syms, pass2)? {
+            } else if let Ea::Imm(cnt, false) = parse_ea(o0, pc, syms, reloc_syms, pass2)? {
+                if pass2 && !(1..=8).contains(&cnt) {
+                    return Err(format!("{base} immediate count #{cnt} out of range 1..=8"));
+                }
                 w.push(
                     0xE000
                         | (((cnt & 7) as u16) << 9)
@@ -541,12 +957,14 @@ pub fn assemble_m68k(
         }
     }
 
-    // Pass 1: record label addresses.
+    // Pass 1: record label addresses and collect relocatable label symbols.
+    let mut reloc_syms: HashSet<String> = HashSet::new();
     let mut pc = code_origin;
     for st in &stmts {
         match st {
             Stmt::Label(name) => {
                 syms.insert(name.clone(), pc);
+                reloc_syms.insert(name.clone());
             }
             Stmt::Org(addr) => pc = *addr,
             Stmt::Align(a) => pc += align_pad(pc, *a),
@@ -555,14 +973,15 @@ pub fn assemble_m68k(
             Stmt::Long(items) => pc += (items.len() * 4) as u32,
             Stmt::Res(n) => pc += *n as u32,
             Stmt::Inst { mnem, ops } => {
-                let words = encode_inst(mnem, ops, pc, &syms, false)?;
+                let words = encode_inst(mnem, ops, pc, &syms, &reloc_syms, false, None)?;
                 pc += (words.len() * 2) as u32;
             }
         }
     }
 
-    // Pass 2: emit big-endian segments.
+    // Pass 2: emit big-endian segments and collect 32-bit relocation offsets.
     let mut emitter = SegmentEmitter::new(code_origin);
+    let mut relocs: Vec<u32> = Vec::new();
     for st in &stmts {
         match st {
             Stmt::Label(_) => {}
@@ -570,6 +989,9 @@ pub fn assemble_m68k(
             Stmt::Align(a) => emitter.align(*a, 0),
             Stmt::Byte(items) => {
                 for it in items {
+                    if expr_is_relocatable(it, &reloc_syms)? {
+                        return Err(format!("relocatable symbol `{it}` invalid in .byte"));
+                    }
                     let v = eval_expr_opt(it, emitter.pc(), &syms)
                         .ok_or_else(|| format!("cannot evaluate .byte `{it}`"))?
                         as u8;
@@ -578,6 +1000,9 @@ pub fn assemble_m68k(
             }
             Stmt::Word(items) => {
                 for it in items {
+                    if expr_is_relocatable(it, &reloc_syms)? {
+                        return Err(format!("relocatable symbol `{it}` invalid in .word"));
+                    }
                     let v = eval_expr_opt(it, emitter.pc(), &syms)
                         .ok_or_else(|| format!("cannot evaluate .word `{it}`"))?
                         as u16;
@@ -586,6 +1011,9 @@ pub fn assemble_m68k(
             }
             Stmt::Long(items) => {
                 for it in items {
+                    if expr_is_relocatable(it, &reloc_syms)? {
+                        relocs.push(emitter.pc().saturating_sub(code_origin));
+                    }
                     let v = eval_expr_opt(it, emitter.pc(), &syms)
                         .ok_or_else(|| format!("cannot evaluate .long `{it}`"))?
                         as u32;
@@ -594,7 +1022,20 @@ pub fn assemble_m68k(
             }
             Stmt::Res(n) => emitter.reserve(*n, 0),
             Stmt::Inst { mnem, ops } => {
-                let words = encode_inst(mnem, ops, emitter.pc(), &syms, true)?;
+                let inst_pc = emitter.pc();
+                let mut inst_relocs = Vec::new();
+                let words = encode_inst(
+                    mnem,
+                    ops,
+                    inst_pc,
+                    &syms,
+                    &reloc_syms,
+                    true,
+                    Some(&mut inst_relocs),
+                )?;
+                for r in inst_relocs {
+                    relocs.push(r.saturating_sub(code_origin));
+                }
                 for word in words {
                     emitter.push_u16_be(word);
                 }
@@ -640,6 +1081,7 @@ pub fn assemble_m68k(
         elf_bytes,
         md_rom,
         symbols: syms,
+        relocs,
     })
 }
 
@@ -669,5 +1111,64 @@ mod tests {
         assert_eq!(&md[0x100..0x110], b"SEGA MEGA DRIVE ");
         // Initial PC at $000004 == $00000200 big-endian
         assert_eq!(&md[4..8], &[0x00, 0x00, 0x02, 0x00]);
+    }
+
+    #[test]
+    fn assembles_trap_movem_pea_sr_and_tracks_relocations_accurately() {
+        let asm = "\
+        __aun_start:
+            trap #15
+            movem.l d0-d2/a0-a1, -(sp)
+            pea target_fn
+            lea target_fn(pc), a0
+            move.l #target_fn+4, d0
+            move.l $00E80000.L, d1
+            move.l #(__end - __aun_start), d2
+            movem.l (sp)+, d0-d2/a0-a1
+            move.w sr, d0
+            btst #3, d0
+            .word $FF00
+        target_fn:
+            rts
+            .long target_fn
+            .long $00C00000
+        __end:
+        ";
+        let out = assemble_m68k(asm, 0, 0xFFFF, None).expect("assemble");
+        // First word: `trap #15` == 0x4E4F.
+        assert_eq!(&out.bin[0..2], &[0x4E, 0x4F]);
+        // Second instruction: `movem.l d0-d2/a0-a1, -(sp)` == 0x48E7 0xE0C0.
+        assert_eq!(&out.bin[2..6], &[0x48, 0xE7, 0xE0, 0xC0]);
+        // Only 3 relocatable 32-bit sites:
+        // 1. `pea target_fn` (AbsL)
+        // 2. `move.l #target_fn+4, d0` (Imm.L)
+        // 3. `.long target_fn`
+        // NOT: `lea target_fn(pc), a0` (PC-rel), `$00E80000.L` (MMIO), `__end - __aun_start` (diff), `.long $00C00000` (const).
+        assert_eq!(out.relocs.len(), 3, "unexpected relocs: {:?}", out.relocs);
+        let target_addr = out.symbols["target_fn"];
+        assert_eq!(
+            u32::from_be_bytes(
+                out.bin[out.relocs[0] as usize..out.relocs[0] as usize + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            target_addr
+        );
+        assert_eq!(
+            u32::from_be_bytes(
+                out.bin[out.relocs[1] as usize..out.relocs[1] as usize + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            target_addr + 4
+        );
+        assert_eq!(
+            u32::from_be_bytes(
+                out.bin[out.relocs[2] as usize..out.relocs[2] as usize + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            target_addr
+        );
     }
 }

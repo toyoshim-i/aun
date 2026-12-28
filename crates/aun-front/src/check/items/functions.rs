@@ -642,7 +642,17 @@ impl Checker {
             })
         };
         let interrupt_attr = f.attrs.iter().find(|a| a.name == "interrupt");
-        let interrupt_source = interrupt_attr.and_then(|a| a.args.first().cloned());
+        let interrupt_source = interrupt_attr.map(|a| match a.args.first() {
+            Some(first)
+                if !first.starts_with("prio=")
+                    && !first.starts_with("prio(")
+                    && !first.starts_with("using(")
+                    && !first.starts_with("using=") =>
+            {
+                first.clone()
+            }
+            _ => String::new(),
+        });
         let isr_priority = interrupt_attr.and_then(|attr| parse_prio(&attr.args));
         let isr_entry = f
             .attrs
@@ -730,7 +740,8 @@ impl Checker {
         }
         let mut isr_using: Option<u8> = None;
         if let Some(ia) = interrupt_attr {
-            for arg in ia.args.iter().skip(1) {
+            let skip_n = usize::from(interrupt_source.as_deref().is_some_and(|s| !s.is_empty()));
+            for arg in ia.args.iter().skip(skip_n) {
                 if let Some(raw) = arg
                     .strip_prefix("using(")
                     .and_then(|s| s.strip_suffix(')'))
@@ -824,14 +835,19 @@ impl Checker {
         }
         if let Some(ref src_name) = interrupt_source {
             if !sig_params.is_empty() || ret_ty != IrType::Unit {
+                let attr_disp = if src_name.is_empty() {
+                    "#[interrupt]".to_string()
+                } else {
+                    format!("#[interrupt({src_name})]")
+                };
                 self.error(
-                    format!(
-                        "`#[interrupt({src_name})]` handler `{sig_name}` must have signature `fn()`"
-                    ),
+                    format!("`{attr_disp}` handler `{sig_name}` must have signature `fn()`"),
                     f.span,
                 );
             }
-            if let Some(target) = &self.program.target {
+            if !src_name.is_empty()
+                && let Some(target) = &self.program.target
+            {
                 let exists = target
                     .interrupt_controllers
                     .iter()
@@ -2090,7 +2106,11 @@ impl Checker {
         let mut work = std::collections::VecDeque::new();
         for (i, f) in self.program.functions.iter().enumerate() {
             if let Some(ref src) = f.interrupt_source {
-                isr_reachers[i].insert(src.clone());
+                if src.is_empty() {
+                    isr_reachers[i].insert(format!("interrupt:{}", f.name));
+                } else {
+                    isr_reachers[i].insert(src.clone());
+                }
                 work.push_back(i);
             } else if f.isr_entry.is_some() {
                 isr_reachers[i].insert(format!("isr_entry:{}", f.name));

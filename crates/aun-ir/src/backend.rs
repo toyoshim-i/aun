@@ -127,6 +127,7 @@ pub enum OutputFormat {
     Bin,
     Sdasz80,
     Md,
+    X,
     Com,
     DarwinS,
     ElfS,
@@ -140,13 +141,14 @@ impl OutputFormat {
             "sdasz80" => Ok(Self::Sdasz80),
             "bin" => Ok(Self::Bin),
             "md" | "megadrive" | "genesis" => Ok(Self::Md),
+            "x" | "x68k" | "human68k" => Ok(Self::X),
             "com" | "dos" => Ok(Self::Com),
             "darwin-s" | "macos-s" => Ok(Self::DarwinS),
             "elf-s" | "linux-s" => Ok(Self::ElfS),
             "wasm" => Ok(Self::Wasm),
             "wasm-o" | "wasm-obj" => Ok(Self::WasmObj),
             other => Err(format!(
-                "unknown format `{other}` (expected `bin`, `sdasz80`, `md`, `com`, `darwin-s`, `elf-s`, `wasm`, or `wasm-o`)"
+                "unknown format `{other}` (expected `bin`, `sdasz80`, `md`, `x`, `com`, `darwin-s`, `elf-s`, `wasm`, or `wasm-o`)"
             )),
         }
     }
@@ -156,6 +158,7 @@ impl OutputFormat {
             Self::Bin => "bin",
             Self::Sdasz80 => "sdasz80",
             Self::Md => "md",
+            Self::X => "x",
             Self::Com => "com",
             Self::DarwinS => "darwin-s",
             Self::ElfS => "elf-s",
@@ -574,7 +577,7 @@ static SPEC_SPC700: TargetSpec = TargetSpec {
 static SPEC_M68K: TargetSpec = TargetSpec {
     arch: TargetArch::M68k,
     default_format: OutputFormat::Bin,
-    supported_formats: &[OutputFormat::Bin, OutputFormat::Md],
+    supported_formats: &[OutputFormat::Bin, OutputFormat::Md, OutputFormat::X],
     supports_code_origin: true,
     supports_ram_base: false,
     supports_external_asm: false,

@@ -6,8 +6,12 @@ use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GlobalLoc {
-    /// Fixed or allocated 32-bit RAM / MMIO address.
+    /// Fixed or bare-metal allocated 32-bit RAM / MMIO address (never relocated).
     Ram(u32),
+    /// Relocatable initialized `.data` offset (Human68k `.X`).
+    Data(u32),
+    /// Relocatable zero-initialized `.bss` offset (Human68k `.X`).
+    Bss(u32),
     /// ROM constant table label (`__aun_rom_g<N>`).
     Rom(usize),
 }
@@ -21,6 +25,7 @@ pub struct RamInit {
 #[derive(Debug, Clone)]
 pub struct LayoutM68k {
     pub variant: M68kVariant,
+    pub x68k_exec: bool,
     pub code_origin: u32,
     pub code_end: u32,
     pub ram_start: u32,
@@ -32,14 +37,21 @@ pub struct LayoutM68k {
     pub global_locs: HashMap<usize, GlobalLoc>,
     pub rom_inits: HashMap<usize, Vec<u8>>,
     pub ram_inits: Vec<RamInit>,
-    /// Per-function local/param slot RAM addresses: `slot_addrs[fn_idx][slot_idx]`.
+    /// Contiguous initialized `.data` payload for Human68k `.X` (even-padded).
+    pub data_bytes: Vec<u8>,
+    /// Total zero-initialized `.bss` byte size for Human68k `.X` (4-byte aligned).
+    pub bss_size: u32,
+    /// Per-function local/param slot RAM addresses (or `.bss` offsets in `.X` mode).
     pub slot_addrs: Vec<Vec<u32>>,
-    /// Per-function SSA value RAM addresses: `(fn_idx, value_id) -> addr`.
+    /// Per-function SSA value RAM addresses (or `.bss` offsets in `.X` mode).
     pub val_addrs: HashMap<(u32, ValueId), u32>,
     /// Per-function SSA value byte sizes: `(fn_idx, value_id) -> size`.
     pub val_sizes: HashMap<(u32, ValueId), u16>,
-    /// Hardware autovector IRQ handlers: index 0..=6 corresponds to Level 1..=7 (vectors 25..=31).
+    /// Hardware autovector IRQ handlers (bare-metal): index 0..=6 -> Level 1..=7 (vectors 25..=31).
     pub irq_levels: [Option<usize>; 7],
+    /// Functions emitted as direct `movem.l ...; rte` entries (all `#[interrupt]` in `.X` mode,
+    /// plus bare `#[interrupt]` in bare-metal mode).
+    pub rte_isrs: HashSet<usize>,
     /// Static RAM return buffer for functions returning 3 bytes or > 4 bytes (0 if unused).
     pub ret_buf_addr: u32,
 }
@@ -76,6 +88,7 @@ fn align_up(addr: u32, align: u32) -> u32 {
 pub fn compute_layout(
     program: &aun_ir::pipeline::PreparedIr,
     default_code_origin: u32,
+    x68k_exec: bool,
 ) -> Result<LayoutM68k, String> {
     let variant = match program.target.as_ref().map(|t| t.resolved_cpu()) {
         Some(Ok(TargetCpu::M68k(v))) => v,
@@ -89,34 +102,42 @@ pub fn compute_layout(
         None => M68kVariant::M68000,
     };
 
-    let mut code_origin: u32 = default_code_origin;
-    let mut code_end: u32 = 0x003F_FFFF;
-    let mut ram_start: u32 = 0x00FF_0000;
-    let mut ram_limit: u32 = 0x00FF_F7FF;
+    let mut code_origin: u32 = if x68k_exec { 0 } else { default_code_origin };
+    let mut code_end: u32 = if x68k_exec { 0x00FF_FFFF } else { 0x003F_FFFF };
+    let mut ram_start: u32 = if x68k_exec { 0 } else { 0x00FF_0000 };
+    let mut ram_limit: u32 = if x68k_exec { 0x00BF_FFFF } else { 0x00FF_F7FF };
     let mut stack_top: u32 = 0x00FF_FFFE;
-    let mut stack_budget: u32 = 2048;
+    let mut stack_budget: u32 = if x68k_exec { 4096 } else { 2048 };
     let mut named_spaces: HashMap<String, (u32, u32)> = HashMap::new();
 
     if let Some(t) = &program.target {
         for sp in &t.spaces {
             named_spaces.insert(sp.name.clone(), (sp.start, sp.end));
             match sp.kind {
-                aun_ir::IrAddrSpace::Code => {
+                aun_ir::IrAddrSpace::Code if !x68k_exec => {
                     code_origin = sp.start;
                     code_end = sp.end;
                 }
                 aun_ir::IrAddrSpace::Ram | aun_ir::IrAddrSpace::Data => {
-                    ram_start = sp.start;
-                    ram_limit = sp.end;
+                    if x68k_exec {
+                        ram_limit = sp.end.saturating_sub(sp.start);
+                    } else {
+                        ram_start = sp.start;
+                        ram_limit = sp.end;
+                    }
                 }
                 _ => match sp.name.as_str() {
-                    "Rom" | "PrgRom" | "Code" => {
+                    "Rom" | "PrgRom" | "Code" if !x68k_exec => {
                         code_origin = sp.start;
                         code_end = sp.end;
                     }
                     "Ram" | "WorkRam" | "MainRam" | "WRam" => {
-                        ram_start = sp.start;
-                        ram_limit = sp.end;
+                        if x68k_exec {
+                            ram_limit = sp.end.saturating_sub(sp.start);
+                        } else {
+                            ram_start = sp.start;
+                            ram_limit = sp.end;
+                        }
                     }
                     _ => {}
                 },
@@ -138,6 +159,7 @@ pub fn compute_layout(
     let mut global_locs = HashMap::new();
     let mut rom_inits = HashMap::new();
     let mut ram_inits = Vec::new();
+    let mut data_bytes: Vec<u8> = Vec::new();
 
     for (idx, g) in program.globals.iter().enumerate() {
         if let Some(fixed) = g.fixed_addr {
@@ -153,6 +175,26 @@ pub fn compute_layout(
         // 68000 requires even alignment for 16-bit/32-bit accesses.
         let min_align = if sz >= 2 { 2 } else { 1 };
         let align = (g.align as u32).max(min_align);
+        if x68k_exec {
+            let init = eval_init_bytes_be(program, g);
+            if !is_zero_bytes(&init) {
+                let off = align_up(data_bytes.len() as u32, align);
+                data_bytes.resize(off as usize, 0);
+                data_bytes.extend_from_slice(&init);
+                global_locs.insert(idx, GlobalLoc::Data(off));
+            } else {
+                let a = align_up(ram_cur, align);
+                if u64::from(a) + u64::from(sz) > u64::from(ram_limit) + 1 {
+                    return Err(format!(
+                        "global `{}` ({sz}B) overflows .bss RAM budget (0x{ram_limit:06X})",
+                        g.name
+                    ));
+                }
+                ram_cur = a + sz;
+                global_locs.insert(idx, GlobalLoc::Bss(a));
+            }
+            continue;
+        }
         let addr = match g.space.as_deref() {
             Some(sp_name)
                 if sp_name != "Ram"
@@ -201,38 +243,50 @@ pub fn compute_layout(
             ram_inits.push(RamInit { addr, bytes: init });
         }
     }
+    if x68k_exec && (data_bytes.len() & 1) != 0 {
+        data_bytes.push(0);
+    }
 
-    // Discover main, IRQ level handlers, and call graph.
+    // Discover main, IRQ handlers, dynamic RTE ISRs, and call graph.
     let mut irq_levels: [Option<usize>; 7] = [None; 7];
+    let mut rte_isrs: HashSet<usize> = HashSet::new();
+    let mut isr_roots: Vec<usize> = Vec::new();
     let mut main_fn = None;
     for (idx, f) in program.functions.iter().enumerate() {
         if f.name == "main" {
             main_fn = Some(idx);
         }
         if let Some(src) = &f.interrupt_source {
-            let u = src.to_ascii_uppercase();
-            let lvl = if u.contains("VBLANK") || u.contains("IRQ6") || u.contains("LEVEL6") {
-                6usize
-            } else if u.contains("HBLANK") || u.contains("IRQ4") || u.contains("LEVEL4") {
-                4usize
-            } else if u.contains("EXT") || u.contains("IRQ2") || u.contains("LEVEL2") {
-                2usize
-            } else if u.contains("NMI") || u.contains("IRQ7") || u.contains("LEVEL7") {
-                7usize
-            } else if u.contains("IRQ5") || u.contains("LEVEL5") {
-                5usize
-            } else if u.contains("IRQ3") || u.contains("LEVEL3") {
-                3usize
+            if x68k_exec || src.is_empty() {
+                rte_isrs.insert(idx);
+                isr_roots.push(idx);
             } else {
-                1usize
-            };
-            irq_levels[lvl - 1] = Some(idx);
+                let u = src.to_ascii_uppercase();
+                let lvl = if u.contains("VBLANK") || u.contains("IRQ6") || u.contains("LEVEL6") {
+                    6usize
+                } else if u.contains("HBLANK") || u.contains("IRQ4") || u.contains("LEVEL4") {
+                    4usize
+                } else if u.contains("EXT") || u.contains("IRQ2") || u.contains("LEVEL2") {
+                    2usize
+                } else if u.contains("NMI") || u.contains("IRQ7") || u.contains("LEVEL7") {
+                    7usize
+                } else if u.contains("IRQ5") || u.contains("LEVEL5") {
+                    5usize
+                } else if u.contains("IRQ3") || u.contains("LEVEL3") {
+                    3usize
+                } else {
+                    1usize
+                };
+                irq_levels[lvl - 1] = Some(idx);
+                isr_roots.push(idx);
+            }
+        } else if f.isr_entry.is_some() {
+            isr_roots.push(idx);
         }
     }
 
     let callees = aun_ir::call_graph::build_call_graph(program);
     let main_roots: Vec<usize> = main_fn.into_iter().collect();
-    let isr_roots: Vec<usize> = irq_levels.into_iter().flatten().collect();
     aun_ir::call_graph::validate_disjoint_isr_reachability(
         program,
         &callees,
@@ -335,7 +389,18 @@ pub fn compute_layout(
         }
     }
 
-    let max_stack_bytes = max_main_stack + isr_stack + 16;
+    let max_asm_out_stack = program
+        .functions
+        .iter()
+        .flat_map(|f| f.blocks.iter())
+        .flat_map(|bb| bb.insts.iter())
+        .filter_map(|inst| match inst {
+            aun_ir::IrInst::InlineAsm(asm) => Some((asm.outputs.len() as u32) * 4),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    let max_stack_bytes = max_main_stack + isr_stack + max_asm_out_stack + 16;
     if max_stack_bytes > stack_budget {
         return Err(format!(
             "m68k stack overflow: worst-case {max_stack_bytes} bytes exceeds budget {stack_budget} bytes"
@@ -354,23 +419,34 @@ pub fn compute_layout(
         }
     }
 
+    let ram_used_end = if x68k_exec {
+        align_up(ram_peak, 4)
+    } else {
+        ram_peak
+    };
+    let bss_size = if x68k_exec { ram_used_end } else { 0 };
+
     Ok(LayoutM68k {
         variant,
+        x68k_exec,
         code_origin,
         code_end,
         ram_start,
         ram_end: ram_limit,
-        ram_used_end: ram_peak,
+        ram_used_end,
         stack_top,
         stack_budget,
         max_stack_bytes,
         global_locs,
         rom_inits,
         ram_inits,
+        data_bytes,
+        bss_size,
         slot_addrs,
         val_addrs,
         val_sizes,
         irq_levels,
+        rte_isrs,
         ret_buf_addr,
     })
 }

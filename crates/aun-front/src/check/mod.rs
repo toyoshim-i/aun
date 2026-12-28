@@ -732,7 +732,11 @@ impl<'a> FnLowerer<'a> {
             }
         }
         let irq_disabled = checker.program.is_isr_root(func) || func.requires_di;
-        let current_isr_source = func.interrupt_source.clone();
+        let current_isr_source = func
+            .interrupt_source
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         Self {
             checker,
             match_views: HashMap::new(),
