@@ -35,6 +35,21 @@ impl Codegen<'_> {
             for bb in &f.blocks {
                 for inst in &bb.insts {
                     match inst {
+                        IrInst::ConstInt { dst, val, .. } => {
+                            if (*val & 1) == 0 && even_ptrs.insert(*dst) {
+                                changed = true;
+                            }
+                        }
+                        IrInst::Cast {
+                            dst,
+                            val,
+                            to_ty: IrType::Ref { .. },
+                            ..
+                        } => {
+                            if even_ptrs.contains(val) && even_ptrs.insert(*dst) {
+                                changed = true;
+                            }
+                        }
                         IrInst::AddrLocal { dst, slot } => {
                             if (self.slot_addr(fid, *slot) & 1) == 0 && even_ptrs.insert(*dst) {
                                 changed = true;
@@ -144,7 +159,98 @@ impl Codegen<'_> {
         even_ptrs
     }
 
+    pub(super) fn emit_remat_addr(
+        &mut self,
+        reg: &str,
+        fid: u32,
+        addr: super::regalloc::RematAddr,
+    ) {
+        let is_a = reg.starts_with('a') || reg.starts_with('A');
+        match addr {
+            super::regalloc::RematAddr::Global(global) => {
+                match self.layout.global_locs[&(global as usize)] {
+                    GlobalLoc::Ram(a) => {
+                        if is_a {
+                            let _ = writeln!(self.asm, "    movea.l #${a:08X}, {reg}");
+                        } else {
+                            self.emit_load_imm32(reg, a);
+                        }
+                    }
+                    GlobalLoc::Data(off) => {
+                        let imm = self.fmt_data_imm(off);
+                        if is_a {
+                            let _ = writeln!(self.asm, "    movea.l {imm}, {reg}");
+                        } else {
+                            let _ = writeln!(self.asm, "    move.l {imm}, {reg}");
+                        }
+                    }
+                    GlobalLoc::Bss(off) => {
+                        if let Some(disp) = self.bss_a5_disp(off) {
+                            if is_a {
+                                if disp == 0 {
+                                    let _ = writeln!(self.asm, "    movea.l a5, {reg}");
+                                } else {
+                                    let _ = writeln!(self.asm, "    lea {disp}(a5), {reg}");
+                                }
+                            } else if disp == 0 {
+                                let _ = writeln!(self.asm, "    move.l a5, {reg}");
+                            } else {
+                                let _ = writeln!(
+                                    self.asm,
+                                    "    lea {disp}(a5), a0\n    move.l a0, {reg}"
+                                );
+                            }
+                        } else {
+                            let imm = self.fmt_bss_imm(off);
+                            if is_a {
+                                let _ = writeln!(self.asm, "    movea.l {imm}, {reg}");
+                            } else {
+                                let _ = writeln!(self.asm, "    move.l {imm}, {reg}");
+                            }
+                        }
+                    }
+                    GlobalLoc::Rom(gid) => {
+                        if is_a {
+                            let _ = writeln!(self.asm, "    lea __aun_rom_g{gid}, {reg}");
+                        } else {
+                            let _ = writeln!(
+                                self.asm,
+                                "    lea __aun_rom_g{gid}, a0\n    move.l a0, {reg}"
+                            );
+                        }
+                    }
+                }
+            }
+            super::regalloc::RematAddr::Local(slot) => {
+                let off = self.slot_addr(fid, slot);
+                if let Some(disp) = self.bss_a5_disp(off) {
+                    if is_a {
+                        if disp == 0 {
+                            let _ = writeln!(self.asm, "    movea.l a5, {reg}");
+                        } else {
+                            let _ = writeln!(self.asm, "    lea {disp}(a5), {reg}");
+                        }
+                    } else if disp == 0 {
+                        let _ = writeln!(self.asm, "    move.l a5, {reg}");
+                    } else {
+                        let _ = writeln!(self.asm, "    lea {disp}(a5), a0\n    move.l a0, {reg}");
+                    }
+                } else {
+                    let a_imm = self.fmt_bss_imm(off);
+                    if is_a {
+                        let _ = writeln!(self.asm, "    movea.l {a_imm}, {reg}");
+                    } else {
+                        let _ = writeln!(self.asm, "    move.l {a_imm}, {reg}");
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn emit_addr_global(&mut self, fid: u32, dst: ValueId, global: u32) {
+        if self.dst_reg(dst).is_none() && self.fn_remat_addrs.contains_key(&dst) {
+            return;
+        }
         if let Some(dst_r) = self.dst_reg(dst) {
             match self.layout.global_locs[&(global as usize)] {
                 GlobalLoc::Ram(a) => {
@@ -288,6 +394,9 @@ impl Codegen<'_> {
         elem_size: u16,
         len: u32,
     ) {
+        if self.cur_folded_index_addrs.contains_key(&dst) {
+            return;
+        }
         let idx_sz = self.val_size(fid, index);
         let idx_signed = self.fn_val_signed.get(&index).copied().unwrap_or(false);
         let dst_r = self.dst_reg(dst);
@@ -329,9 +438,58 @@ impl Codegen<'_> {
         }
     }
 
-    /// Resolves `addr` to `(base_areg, disp16)` for `LoadPtr`/`StorePtr`, folding any
-    /// `FieldAddr` displacement directly into 68000 `d16(An)` addressing (#993).
-    fn resolve_ptr_base_disp(&mut self, fid: u32, addr: ValueId) -> (&'static str, i16) {
+    /// Materializes a folded `FieldAddr` `(base, disp)` into `reg` (`An` or `Dn`) via `lea` (#1005).
+    pub(super) fn emit_materialize_folded_field(
+        &mut self,
+        reg: &str,
+        fid: u32,
+        base: ValueId,
+        disp: i16,
+    ) {
+        let base_reg = if let Some(ar) = self.addr_in_areg(base) {
+            ar
+        } else if let Some(&slot) = self.fn_imm_ref_slots.get(&base) {
+            if let Some(&slot_r) = self.cur_slot_regs.get(&slot) {
+                if slot_r.starts_with('a') {
+                    slot_r
+                } else {
+                    let _ = writeln!(self.asm, "    movea.l {slot_r}, a0");
+                    "a0"
+                }
+            } else {
+                let ea = self.fmt_bss_ea(self.slot_addr(fid, slot));
+                let _ = writeln!(self.asm, "    movea.l {ea}, a0");
+                "a0"
+            }
+        } else {
+            self.emit_load_ptr("a0", fid, base);
+            "a0"
+        };
+        if reg.starts_with('a') || reg.starts_with('A') {
+            if disp == 0 {
+                if reg != base_reg {
+                    let _ = writeln!(self.asm, "    movea.l {base_reg}, {reg}");
+                }
+            } else {
+                let _ = writeln!(self.asm, "    lea {disp}({base_reg}), {reg}");
+            }
+        } else if disp == 0 {
+            let _ = writeln!(self.asm, "    move.l {base_reg}, {reg}");
+        } else {
+            let _ = writeln!(
+                self.asm,
+                "    lea {disp}({base_reg}), a0\n    move.l a0, {reg}"
+            );
+        }
+    }
+
+    /// Resolves `addr` to `(base_areg, disp16)` using `scratch_a` if loading from memory.
+    pub(super) fn resolve_ptr_base_disp_with(
+        &mut self,
+        fid: u32,
+        addr: ValueId,
+        scratch_a: &'static str,
+    ) -> (&'static str, i16) {
         if let Some(&(base, disp)) = self.cur_folded_fields.get(&addr) {
             let base_reg = if let Some(ar) = self.addr_in_areg(base) {
                 ar
@@ -340,25 +498,92 @@ impl Codegen<'_> {
                     if slot_r.starts_with('a') {
                         slot_r
                     } else {
-                        let _ = writeln!(self.asm, "    movea.l {slot_r}, a0");
-                        "a0"
+                        let _ = writeln!(self.asm, "    movea.l {slot_r}, {scratch_a}");
+                        scratch_a
                     }
                 } else {
                     let ea = self.fmt_bss_ea(self.slot_addr(fid, slot));
-                    let _ = writeln!(self.asm, "    movea.l {ea}, a0");
-                    "a0"
+                    let _ = writeln!(self.asm, "    movea.l {ea}, {scratch_a}");
+                    scratch_a
                 }
             } else {
-                self.emit_load_ptr("a0", fid, base);
-                "a0"
+                self.emit_load_ptr(scratch_a, fid, base);
+                scratch_a
             };
             (base_reg, disp)
         } else if let Some(ar) = self.addr_in_areg(addr) {
             (ar, 0)
         } else {
-            self.emit_load_ptr("a0", fid, addr);
-            ("a0", 0)
+            self.emit_load_ptr(scratch_a, fid, addr);
+            (scratch_a, 0)
         }
+    }
+
+    /// Resolves `addr` to a 68000 effective-address operand string — supporting folded
+    /// `IndexAddr` (`d8(An, Xn.w/l)`, #1002), folded `FieldAddr` (`d16(An)`, #993), pinned `An`
+    /// (`(An)`), or freshly loaded `scratch_a` (`(a0)`/`(a1)`).
+    pub(super) fn resolve_ptr_ea(
+        &mut self,
+        fid: u32,
+        addr: ValueId,
+        scratch_a: &'static str,
+        scratch_d: &'static str,
+    ) -> String {
+        if let Some(&fia) = self.cur_folded_index_addrs.get(&addr) {
+            let base_reg = if let Some(ar) = self.addr_in_areg(fia.base) {
+                ar
+            } else if let Some(&slot) = self.fn_imm_ref_slots.get(&fia.base) {
+                if let Some(&slot_r) = self.cur_slot_regs.get(&slot) {
+                    if slot_r.starts_with('a') {
+                        slot_r
+                    } else {
+                        let _ = writeln!(self.asm, "    movea.l {slot_r}, {scratch_a}");
+                        scratch_a
+                    }
+                } else {
+                    let ea = self.fmt_bss_ea(self.slot_addr(fid, slot));
+                    let _ = writeln!(self.asm, "    movea.l {ea}, {scratch_a}");
+                    scratch_a
+                }
+            } else {
+                self.emit_load_ptr(scratch_a, fid, fia.base);
+                scratch_a
+            };
+            let idx_sz = self.val_size(fid, fia.index);
+            let idx_signed = self.fn_val_signed.get(&fia.index).copied().unwrap_or(false);
+            let (idx_reg, is_long) = if let Some(dr) = self.val_reg(fia.index)
+                && !dr.starts_with('a')
+            {
+                if idx_sz == 4 {
+                    (dr, true)
+                } else if idx_sz == 2 && idx_signed {
+                    (dr, false)
+                } else if !idx_signed
+                    && self
+                        .zext_reg_bits
+                        .get(&fia.index)
+                        .is_some_and(|&zb| zb <= (idx_sz * 8) as u8)
+                {
+                    (dr, true)
+                } else {
+                    self.emit_load_val_reg(scratch_d, fid, fia.index, idx_sz, idx_signed);
+                    (scratch_d, true)
+                }
+            } else {
+                self.emit_load_val_reg(scratch_d, fid, fia.index, idx_sz, idx_signed);
+                (scratch_d, true)
+            };
+            let suf = if is_long { "l" } else { "w" };
+            return format!("{}({base_reg}, {idx_reg}.{suf})", fia.disp8);
+        }
+        let (ptr_reg, disp) = self.resolve_ptr_base_disp_with(fid, addr, scratch_a);
+        Self::fmt_areg_disp(ptr_reg, disp)
+    }
+
+    /// Resolves `addr` to `(base_areg, disp16)` for `LoadPtr`/`StorePtr`, folding any
+    /// `FieldAddr` displacement directly into 68000 `d16(An)` addressing (#993).
+    pub(super) fn resolve_ptr_base_disp(&mut self, fid: u32, addr: ValueId) -> (&'static str, i16) {
+        self.resolve_ptr_base_disp_with(fid, addr, "a0")
     }
 
     fn fmt_areg_disp(reg: &str, disp: i16) -> String {
@@ -367,6 +592,375 @@ impl Codegen<'_> {
         } else {
             format!("{disp}({reg})")
         }
+    }
+
+    /// Returns `true` if `a1` and `a2` statically refer to the exact same effective address.
+    fn same_ptr_addr(&self, a1: ValueId, a2: ValueId) -> bool {
+        if a1 == a2 {
+            return true;
+        }
+        if let (Some(&f1), Some(&f2)) = (
+            self.cur_folded_fields.get(&a1),
+            self.cur_folded_fields.get(&a2),
+        ) && f1 == f2
+        {
+            return true;
+        }
+        if let (Some(&i1), Some(&i2)) = (
+            self.cur_folded_index_addrs.get(&a1),
+            self.cur_folded_index_addrs.get(&a2),
+        ) && i1 == i2
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Returns `true` if `inst` emits zero assembly instructions (elided constant, folded
+    /// `FieldAddr`/`IndexAddr`, zero-copy aliased `LoadLocal`, or rematerialized static address).
+    pub(super) fn is_elided_inst(&self, inst: &IrInst) -> bool {
+        match inst {
+            IrInst::ConstInt { dst, .. }
+            | IrInst::ConstBool { dst, .. }
+            | IrInst::Cast { dst, .. } => self.elided_consts.contains(dst),
+            IrInst::FieldAddr { dst, .. } => self.cur_folded_fields.contains_key(dst),
+            IrInst::IndexAddr { dst, .. } => self.cur_folded_index_addrs.contains_key(dst),
+            IrInst::LoadLocal { dst, .. } => self.zero_copy_load_vals.contains(dst),
+            IrInst::AddrGlobal { dst, .. } | IrInst::AddrLocal { dst, .. } => {
+                self.dst_reg(*dst).is_none() && self.fn_remat_addrs.contains_key(dst)
+            }
+            _ => false,
+        }
+    }
+
+    fn next_non_elided(&self, insts: &[IrInst], mut idx: usize, limit: usize) -> Option<usize> {
+        while idx < limit && self.is_elided_inst(&insts[idx]) {
+            idx += 1;
+        }
+        (idx < limit).then_some(idx)
+    }
+
+    /// Fuses non-volatile memory read-modify-write patterns (`LoadPtr` + ALU/UnOp + `StorePtr`
+    /// or non-register `LoadLocal` + ALU/UnOp + `StoreLocal`) into single 68000 memory RMW
+    /// instructions (`addq`/`subq`/`addi`/`subi`/`andi`/`ori`/`eori`/`bset`/`bclr`/`bchg`/
+    /// `add`/`sub`/`and`/`or`/`eor`/`not`/`neg`) (#1003). Returns number of instructions consumed.
+    pub(super) fn try_emit_mem_rmw(
+        &mut self,
+        fid: u32,
+        insts: &[IrInst],
+        ii: usize,
+        emit_end: usize,
+        total_uses: &HashMap<ValueId, usize>,
+        cross_bb_vals: &HashSet<ValueId>,
+    ) -> usize {
+        if ii + 2 >= emit_end {
+            return 0;
+        }
+        // Check LoadPtr or non-register LoadLocal at `ii`.
+        enum RmwTarget {
+            Ptr(ValueId),
+            Slot(SlotId),
+        }
+        let (v_ld, target, ty) = match &insts[ii] {
+            IrInst::LoadPtr {
+                dst,
+                addr,
+                ty,
+                volatile: false,
+            } => (*dst, RmwTarget::Ptr(*addr), ty),
+            IrInst::LoadLocal { dst, slot, ty } if !self.cur_slot_regs.contains_key(slot) => {
+                (*dst, RmwTarget::Slot(*slot), ty)
+            }
+            _ => return 0,
+        };
+        let sz = type_size(self.program, ty);
+        if !matches!(sz, 1 | 2 | 4)
+            || total_uses.get(&v_ld).copied().unwrap_or(0) != 1
+            || cross_bb_vals.contains(&v_ld)
+        {
+            return 0;
+        }
+        if let RmwTarget::Ptr(a1) = target
+            && sz > 1
+            && !self.fn_even_ptrs.contains(&a1)
+        {
+            return 0;
+        }
+
+        // Skip any elided zero-cost instructions (e.g. `ConstInt`, folded `FieldAddr`)
+        // between Load -> Op and Op -> Store.
+        let Some(op_idx) = self.next_non_elided(insts, ii + 1, emit_end) else {
+            return 0;
+        };
+        let Some(store_idx) = self.next_non_elided(insts, op_idx + 1, emit_end) else {
+            return 0;
+        };
+        let op_dst = match &insts[op_idx] {
+            IrInst::BinOp {
+                dst,
+                op:
+                    aun_ir::IrBinOp::Add
+                    | aun_ir::IrBinOp::Sub
+                    | aun_ir::IrBinOp::BitAnd
+                    | aun_ir::IrBinOp::BitOr
+                    | aun_ir::IrBinOp::BitXor,
+                ty: op_ty,
+                ..
+            } if op_ty == ty => *dst,
+            IrInst::UnOp {
+                dst,
+                op: aun_ir::IrUnOp::Not | aun_ir::IrUnOp::Neg,
+                val,
+                ty: op_ty,
+                ..
+            } if *val == v_ld && op_ty == ty => *dst,
+            _ => return 0,
+        };
+        if total_uses.get(&op_dst).copied().unwrap_or(0) != 1 || cross_bb_vals.contains(&op_dst) {
+            return 0;
+        }
+
+        let store_matches = match (&target, &insts[store_idx]) {
+            (
+                RmwTarget::Ptr(a1),
+                IrInst::StorePtr {
+                    addr: a2,
+                    val,
+                    ty: st_ty,
+                    volatile: false,
+                },
+            ) => *val == op_dst && st_ty == ty && self.same_ptr_addr(*a1, *a2),
+            (
+                RmwTarget::Slot(s1),
+                IrInst::StoreLocal {
+                    slot: s2,
+                    val,
+                    ty: st_ty,
+                },
+            ) => *val == op_dst && st_ty == ty && s1 == s2,
+            _ => false,
+        };
+        if !store_matches {
+            return 0;
+        }
+
+        let sf = sz_suf(sz);
+        match &insts[op_idx] {
+            IrInst::UnOp { op, .. } => {
+                let mem_ea = match target {
+                    RmwTarget::Ptr(a1) => self.resolve_ptr_ea(fid, a1, "a0", "d0"),
+                    RmwTarget::Slot(s1) => self.fmt_bss_ea(self.slot_addr(fid, s1)),
+                };
+                match op {
+                    aun_ir::IrUnOp::Not if matches!(ty, IrType::Bool) => {
+                        let _ = writeln!(self.asm, "    bchg #0, {mem_ea}");
+                    }
+                    aun_ir::IrUnOp::Not => {
+                        let _ = writeln!(self.asm, "    not.{sf} {mem_ea}");
+                    }
+                    aun_ir::IrUnOp::Neg => {
+                        let _ = writeln!(self.asm, "    neg.{sf} {mem_ea}");
+                    }
+                }
+                store_idx - ii + 1
+            }
+            IrInst::BinOp { op, lhs, rhs, .. } => {
+                let is_comm = matches!(
+                    op,
+                    aun_ir::IrBinOp::Add
+                        | aun_ir::IrBinOp::BitAnd
+                        | aun_ir::IrBinOp::BitOr
+                        | aun_ir::IrBinOp::BitXor
+                );
+                let other = if *lhs == v_ld && *rhs != v_ld {
+                    *rhs
+                } else if is_comm && *rhs == v_ld && *lhs != v_ld {
+                    *lhs
+                } else {
+                    return 0;
+                };
+                if let Some(&(c, _)) = self.fn_consts.get(&other) {
+                    let mem_ea = match target {
+                        RmwTarget::Ptr(a1) => self.resolve_ptr_ea(fid, a1, "a0", "d0"),
+                        RmwTarget::Slot(s1) => self.fmt_bss_ea(self.slot_addr(fid, s1)),
+                    };
+                    let mask = match sz {
+                        1 => 0xFFu32,
+                        2 => 0xFFFFu32,
+                        _ => 0xFFFF_FFFFu32,
+                    };
+                    let c32 = (c as u32) & mask;
+                    match op {
+                        aun_ir::IrBinOp::Add if (1..=8).contains(&c32) => {
+                            let _ = writeln!(self.asm, "    addq.{sf} #{c32}, {mem_ea}");
+                        }
+                        aun_ir::IrBinOp::Sub if (1..=8).contains(&c32) => {
+                            let _ = writeln!(self.asm, "    subq.{sf} #{c32}, {mem_ea}");
+                        }
+                        aun_ir::IrBinOp::Add => {
+                            let _ = writeln!(self.asm, "    addi.{sf} #${c32:08X}, {mem_ea}");
+                        }
+                        aun_ir::IrBinOp::Sub => {
+                            let _ = writeln!(self.asm, "    subi.{sf} #${c32:08X}, {mem_ea}");
+                        }
+                        aun_ir::IrBinOp::BitOr if sz == 1 && c32.is_power_of_two() => {
+                            let bit = c32.trailing_zeros();
+                            let _ = writeln!(self.asm, "    bset #{bit}, {mem_ea}");
+                        }
+                        aun_ir::IrBinOp::BitOr => {
+                            let _ = writeln!(self.asm, "    ori.{sf} #${c32:08X}, {mem_ea}");
+                        }
+                        aun_ir::IrBinOp::BitAnd if sz == 1 && ((!c32) & 0xFF).is_power_of_two() => {
+                            let bit = ((!c32) & 0xFF).trailing_zeros();
+                            let _ = writeln!(self.asm, "    bclr #{bit}, {mem_ea}");
+                        }
+                        aun_ir::IrBinOp::BitAnd => {
+                            let _ = writeln!(self.asm, "    andi.{sf} #${c32:08X}, {mem_ea}");
+                        }
+                        aun_ir::IrBinOp::BitXor if sz == 1 && c32.is_power_of_two() => {
+                            let bit = c32.trailing_zeros();
+                            let _ = writeln!(self.asm, "    bchg #{bit}, {mem_ea}");
+                        }
+                        aun_ir::IrBinOp::BitXor => {
+                            let _ = writeln!(self.asm, "    eori.{sf} #${c32:08X}, {mem_ea}");
+                        }
+                        _ => unreachable!(),
+                    }
+                    return store_idx - ii + 1;
+                }
+                if let Some(dr) = self.val_reg(other)
+                    && !dr.starts_with('a')
+                {
+                    let mem_ea = match target {
+                        RmwTarget::Ptr(a1) => self.resolve_ptr_ea(fid, a1, "a0", "d0"),
+                        RmwTarget::Slot(s1) => self.fmt_bss_ea(self.slot_addr(fid, s1)),
+                    };
+                    let mn = match op {
+                        aun_ir::IrBinOp::Add => "add",
+                        aun_ir::IrBinOp::Sub => "sub",
+                        aun_ir::IrBinOp::BitAnd => "and",
+                        aun_ir::IrBinOp::BitOr => "or",
+                        aun_ir::IrBinOp::BitXor => "eor",
+                        _ => unreachable!(),
+                    };
+                    let _ = writeln!(self.asm, "    {mn}.{sf} {dr}, {mem_ea}");
+                    return store_idx - ii + 1;
+                }
+                0
+            }
+            _ => 0,
+        }
+    }
+
+    /// Fuses non-volatile single-use `LoadPtr`/`LoadLocal` immediately followed by
+    /// `StorePtr`/`StoreLocal` into a single 68000 memory-to-memory `move.{b,w,l} ea1, ea2` (#1003).
+    pub(super) fn try_emit_mem_to_mem(
+        &mut self,
+        fid: u32,
+        insts: &[IrInst],
+        ii: usize,
+        emit_end: usize,
+        total_uses: &HashMap<ValueId, usize>,
+        cross_bb_vals: &HashSet<ValueId>,
+    ) -> usize {
+        let Some(store_idx) = self.next_non_elided(insts, ii + 1, emit_end) else {
+            return 0;
+        };
+        match (&insts[ii], &insts[store_idx]) {
+            (
+                IrInst::LoadPtr {
+                    dst: v_ld,
+                    addr: src_addr,
+                    ty,
+                    volatile: false,
+                },
+                IrInst::StorePtr {
+                    addr: dst_addr,
+                    val,
+                    ty: st_ty,
+                    volatile: false,
+                },
+            ) => {
+                let sz = type_size(self.program, ty);
+                if *val == *v_ld
+                    && st_ty == ty
+                    && matches!(sz, 1 | 2 | 4)
+                    && total_uses.get(v_ld).copied().unwrap_or(0) == 1
+                    && !cross_bb_vals.contains(v_ld)
+                    && (sz == 1
+                        || (self.fn_even_ptrs.contains(src_addr)
+                            && self.fn_even_ptrs.contains(dst_addr)))
+                {
+                    let src_ea = self.resolve_ptr_ea(fid, *src_addr, "a0", "d0");
+                    let dst_ea = self.resolve_ptr_ea(fid, *dst_addr, "a1", "d1");
+                    let sf = sz_suf(sz);
+                    let _ = writeln!(self.asm, "    move.{sf} {src_ea}, {dst_ea}");
+                    return store_idx - ii + 1;
+                }
+            }
+            (
+                IrInst::LoadLocal {
+                    dst: v_ld,
+                    slot,
+                    ty,
+                },
+                IrInst::StorePtr {
+                    addr: dst_addr,
+                    val,
+                    ty: st_ty,
+                    volatile: false,
+                },
+            ) if !self.cur_slot_regs.contains_key(slot) => {
+                let sz = type_size(self.program, ty);
+                if *val == *v_ld
+                    && st_ty == ty
+                    && matches!(sz, 1 | 2 | 4)
+                    && total_uses.get(v_ld).copied().unwrap_or(0) == 1
+                    && !cross_bb_vals.contains(v_ld)
+                    && (sz == 1
+                        || ((self.slot_addr(fid, *slot) & 1) == 0
+                            && self.fn_even_ptrs.contains(dst_addr)))
+                {
+                    let src_ea = self.fmt_bss_ea(self.slot_addr(fid, *slot));
+                    let dst_ea = self.resolve_ptr_ea(fid, *dst_addr, "a0", "d0");
+                    let sf = sz_suf(sz);
+                    let _ = writeln!(self.asm, "    move.{sf} {src_ea}, {dst_ea}");
+                    return store_idx - ii + 1;
+                }
+            }
+            (
+                IrInst::LoadPtr {
+                    dst: v_ld,
+                    addr: src_addr,
+                    ty,
+                    volatile: false,
+                },
+                IrInst::StoreLocal {
+                    slot,
+                    val,
+                    ty: st_ty,
+                },
+            ) if !self.cur_slot_regs.contains_key(slot) => {
+                let sz = type_size(self.program, ty);
+                if *val == *v_ld
+                    && st_ty == ty
+                    && matches!(sz, 1 | 2 | 4)
+                    && total_uses.get(v_ld).copied().unwrap_or(0) == 1
+                    && !cross_bb_vals.contains(v_ld)
+                    && (sz == 1
+                        || (self.fn_even_ptrs.contains(src_addr)
+                            && (self.slot_addr(fid, *slot) & 1) == 0))
+                {
+                    let src_ea = self.resolve_ptr_ea(fid, *src_addr, "a0", "d0");
+                    let dst_ea = self.fmt_bss_ea(self.slot_addr(fid, *slot));
+                    let sf = sz_suf(sz);
+                    let _ = writeln!(self.asm, "    move.{sf} {src_ea}, {dst_ea}");
+                    return store_idx - ii + 1;
+                }
+            }
+            _ => {}
+        }
+        0
     }
 
     pub(super) fn emit_load_ptr_inst(
@@ -381,6 +975,22 @@ impl Codegen<'_> {
         let dst_r = self.dst_reg(dst);
         let even_ok = self.fn_even_ptrs.contains(&addr)
             && (dst_r.is_some() || (self.val_addr(fid, dst) & 1) == 0);
+        if self.cur_folded_index_addrs.contains_key(&addr) {
+            let mem_ea = self.resolve_ptr_ea(fid, addr, "a0", "d0");
+            if let Some(r) = dst_r {
+                if r.starts_with('a') {
+                    let _ = writeln!(self.asm, "    movea.l {mem_ea}, {r}");
+                } else {
+                    let s = sz_suf(sz);
+                    let _ = writeln!(self.asm, "    move.{s} {mem_ea}, {r}");
+                }
+            } else {
+                let s = sz_suf(sz);
+                let d_ea = self.fmt_bss_ea(self.val_addr(fid, dst));
+                let _ = writeln!(self.asm, "    move.{s} {mem_ea}, {d_ea}");
+            }
+            return;
+        }
         let (ptr_reg, disp) = self.resolve_ptr_base_disp(fid, addr);
         if sz == 1 || ((sz == 2 || sz == 4) && (volatile || even_ok)) {
             let mem_ea = Self::fmt_areg_disp(ptr_reg, disp);
@@ -425,6 +1035,25 @@ impl Codegen<'_> {
         let is_const = self.fn_consts.contains_key(&val);
         let even_ok = self.fn_even_ptrs.contains(&addr)
             && (is_const || self.val_reg(val).is_some() || (self.val_addr(fid, val) & 1) == 0);
+        if self.cur_folded_index_addrs.contains_key(&addr) {
+            let s = sz_suf(sz);
+            let mem_ea = self.resolve_ptr_ea(fid, addr, "a0", "d0");
+            if !volatile && let Some(&(c, _)) = self.fn_consts.get(&val) {
+                let masked = (c as u32)
+                    & match sz {
+                        1 => 0xFF,
+                        2 => 0xFFFF,
+                        _ => 0xFFFF_FFFF,
+                    };
+                if masked == 0 {
+                    let _ = writeln!(self.asm, "    clr.{s} {mem_ea}");
+                    return;
+                }
+            }
+            let v_ea = self.val_ea(fid, val);
+            let _ = writeln!(self.asm, "    move.{s} {v_ea}, {mem_ea}");
+            return;
+        }
         let (ptr_reg, disp) = self.resolve_ptr_base_disp(fid, addr);
         if sz == 1 || ((sz == 2 || sz == 4) && (volatile || even_ok)) {
             let s = sz_suf(sz);

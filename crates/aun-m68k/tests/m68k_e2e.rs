@@ -1980,8 +1980,13 @@ fn m68k_e2e_issue992_elides_redundant_tst_and_preserves_signed_overflow_cmp() {
     let nz_end = out.asm_listing.find("__fn_wrapped_add_is_neg:").unwrap();
     let nz_asm = &out.asm_listing[nz_start..nz_end];
     assert!(
-        !nz_asm.contains("tst.b"),
-        "redundant tst.b after move.b / andi.b should be elided in nz_flags:\n{nz_asm}"
+        !nz_asm.contains("andi.b #$00000080") && nz_asm.contains("bmi "),
+        "bit-7 sign test in nz_flags should lower directly to tst.b + bmi (#1001):\n{nz_asm}"
+    );
+    let bb0_end = nz_asm.find("__fn_nz_flags_bb1:").unwrap();
+    assert!(
+        !nz_asm[..bb0_end].contains("tst.b"),
+        "redundant tst.b after move.b should be elided in nz_flags_bb0 (#992):\n{nz_asm}"
     );
 
     let x = out.x68k_x.as_ref().expect("x68k_x");
@@ -2140,10 +2145,11 @@ fn m68k_e2e_issue993_folds_field_addr_to_d16_an_and_pins_base_ptrs() {
         .find("__fn_touch_with_asm_clobber:")
         .unwrap();
     let step_asm = &out.asm_listing[step_start..step_end];
-    // `cpu` (`&mut CpuState`) must be pinned in callee-saved `a6` and its fields accessed
-    // directly via native `d16(a6)` displacement addressing without `addi.l` pointer math.
+    // `cpu` (`&mut CpuState`) must be pinned in callee-saved `a6` (saved via `move.l` or
+    // `movem.l` #1004) and its fields accessed directly via native `d16(a6)` displacement
+    // addressing without `addi.l` pointer math.
     assert!(
-        step_asm.contains("move.l a6, -(sp)")
+        (step_asm.contains("move.l a6, -(sp)") || step_asm.contains("a6, -(sp)"))
             && step_asm.contains("2(a6)")
             && step_asm.contains("6(a6)"),
         "expected callee-saved a6 base pointer with d16(a6) field accesses in cpu_step:\n{step_asm}"

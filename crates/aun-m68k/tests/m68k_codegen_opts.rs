@@ -1,0 +1,576 @@
+mod support;
+
+use aun_m68k::{CompileOptions, compile_m68k};
+use support::m68k_vm::{M68kVm, StopReason};
+
+#[test]
+fn m68k_e2e_u16_loop_index_preserves_32bit_global_address() {
+    // Regression for #1006: `aun-ir::loop_opt::bias_global_array_index_slots` must use
+    // `pointer_bytes` (u32 on m68k) instead of hardcoding u16 when biasing a global array
+    // base pointer into a loop-carried pointer slot.
+    let src = r#"
+        target x68000 : m68k {
+            space Ram @ 0x000000..0x1FFFFF;
+            stack UserStack @ 0x000000..0x003FFF;
+        }
+
+        static mut NIBBLE_BUF: [u8; 400] = [0u8; 400];
+        static mut SRC_BUF: [u8; 256] = [0u8; 256];
+
+        #[inline(never)]
+        fn encode_sector(src: &[u8; 256]) {
+            let mut out_idx: u16 = 0u16;
+            let mut i: u16 = 0u16;
+            while i < 256u16 {
+                NIBBLE_BUF[out_idx] = src[i] ^ 0x5Au8;
+                out_idx = out_idx +% 1u16;
+                i = i +% 1u16;
+            }
+        }
+
+        #[inline(never)]
+        fn fill_tail(seed: u8) {
+            let mut idx: u16 = 256u16;
+            let mut cnt: u8 = 32u8;
+            while cnt > 0u8 {
+                NIBBLE_BUF[idx] = seed +% cnt;
+                idx = idx +% 1u16;
+                cnt = cnt -% 1u8;
+            }
+        }
+
+        pub fn main() -> u16 {
+            let mut i: u16 = 0u16;
+            while i < 256u16 {
+                SRC_BUF[i] = (i & 0xFFu16) as u8;
+                i = i +% 1u16;
+            }
+            encode_sector(&SRC_BUF);
+            fill_tail(0x10u8);
+
+            let mut j: u16 = 0u16;
+            while j < 256u16 {
+                let expected: u8 = ((j & 0xFFu16) as u8) ^ 0x5Au8;
+                if NIBBLE_BUF[j] != expected {
+                    return 1u16 +% j;
+                }
+                j = j +% 1u16;
+            }
+            let mut k: u16 = 0u16;
+            while k < 32u16 {
+                let expected: u8 = 0x10u8 +% (32u8 -% (k as u8));
+                if NIBBLE_BUF[256u16 +% k] != expected {
+                    return 300u16 +% k;
+                }
+                k = k +% 1u16;
+            }
+            0u16
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile #1006");
+    let mut opts = CompileOptions::release();
+    opts.x68k_exec = true;
+    opts.code_origin = 0;
+    let out = compile_m68k(&prog, opts).expect("compile #1006");
+
+    let enc_start = out.asm_listing.find("__fn_encode_sector:").unwrap();
+    let enc_end = out.asm_listing.find("__fn_fill_tail:").unwrap();
+    let enc_asm = &out.asm_listing[enc_start..enc_end];
+    assert!(
+        enc_asm.contains("addq.l #1,"),
+        "expected 32-bit pointer increment in encode_sector:\n{enc_asm}"
+    );
+
+    let x = out.x68k_x.as_ref().expect("x68k_x");
+    // Load well above 0xFFFF so any 16-bit pointer truncation immediately corrupts RAM / faults.
+    for load_base in [0x0001_0000u32, 0x0007_0000u32] {
+        let mut vm = M68kVm::new();
+        vm.load_x68k_x(x, load_base).expect("load #1006 .X");
+        assert_eq!(
+            vm.run(2_000_000),
+            StopReason::DosExit(0),
+            "#1006 relocated execution failed at load_base=0x{load_base:08X}:\n{enc_asm}"
+        );
+    }
+}
+
+#[test]
+fn m68k_e2e_folded_field_addr_nested_struct_and_method_call() {
+    // Regression for #1005: folded `FieldAddr` values passed as arguments across calls or
+    // chained past 8 hops must materialize cleanly without panicking in `val_addr`.
+    let src = r#"
+        target x68000 : m68k {
+            space Ram @ 0x000000..0x1FFFFF;
+            stack UserStack @ 0x000000..0x003FFF;
+        }
+
+        struct L0 { v: u8 }
+        struct L1 { pad: u8, n: L0 }
+        struct L2 { pad: u8, n: L1 }
+        struct L3 { pad: u8, n: L2 }
+        struct L4 { pad: u8, n: L3 }
+        struct L5 { pad: u8, n: L4 }
+        struct L6 { pad: u8, n: L5 }
+        struct L7 { pad: u8, n: L6 }
+        struct L8 { pad: u8, n: L7 }
+        struct L9 { pad: u8, n: L8 }
+
+        struct DiskCtrl {
+            latch: u8,
+            track: u8,
+            deep: L9,
+        }
+
+        struct Mmu {
+            ram: [u8; 64],
+            disk: DiskCtrl,
+            page: u8,
+        }
+
+        static mut MMU: Mmu = Mmu {
+            ram: [0u8; 64],
+            disk: DiskCtrl {
+                latch: 0u8,
+                track: 0u8,
+                deep: L9 { pad: 0u8, n: L8 { pad: 0u8, n: L7 { pad: 0u8, n: L6 { pad: 0u8,
+                    n: L5 { pad: 0u8, n: L4 { pad: 0u8, n: L3 { pad: 0u8, n: L2 { pad: 0u8,
+                    n: L1 { pad: 0u8, n: L0 { v: 0u8 } } } } } } } } } },
+            },
+            page: 0u8,
+        };
+
+        #[inline(never)]
+        fn disk_io(d: &mut DiskCtrl, op: u8, val: u8) -> u8 {
+            if op == 0u8 {
+                d.latch = val;
+                d.deep.n.n.n.n.n.n.n.n.n.v = val +% 1u8;
+                d.track = d.track +% 1u8;
+                return d.latch;
+            }
+            d.latch ^ d.deep.n.n.n.n.n.n.n.n.n.v
+        }
+
+        #[inline(never)]
+        fn mmu_dispatch(m: &mut Mmu, addr: u16, val: u8, write: bool) -> u8 {
+            if addr < 64u16 {
+                if write {
+                    m.ram[addr] = val;
+                    return 0u8;
+                }
+                return m.ram[addr];
+            }
+            if addr == 0xC0E0u16 {
+                m.page = val;
+                let r: u8 = disk_io(&mut m.disk, 0u8, val);
+                return r +% m.disk.deep.n.n.n.n.n.n.n.n.n.v;
+            }
+            // Tail-call forwarding a folded nested field pointer `&mut m.disk`.
+            disk_io(&mut m.disk, 1u8, val)
+        }
+
+        pub fn main() -> u16 {
+            let _ = mmu_dispatch(&mut MMU, 10u16, 0x42u8, true);
+            if mmu_dispatch(&mut MMU, 10u16, 0u8, false) != 0x42u8 {
+                return 1u16;
+            }
+            // latch = 0x20, deep.v = 0x21 -> returns 0x41
+            if mmu_dispatch(&mut MMU, 0xC0E0u16, 0x20u8, true) != 0x41u8 {
+                return 2u16;
+            }
+            // 0x20 ^ 0x21 = 0x01
+            if mmu_dispatch(&mut MMU, 0xC0ECu16, 0u8, false) != 0x01u8 {
+                return 3u16;
+            }
+            if MMU.disk.track != 1u8 || MMU.page != 0x20u8 {
+                return 4u16;
+            }
+            0u16
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile #1005");
+    for release in [false, true] {
+        let mut opts = if release {
+            CompileOptions::release()
+        } else {
+            CompileOptions::debug()
+        };
+        opts.x68k_exec = true;
+        opts.code_origin = 0;
+        let out = compile_m68k(&prog, opts).expect("compile #1005");
+        let x = out.x68k_x.as_ref().expect("x68k_x");
+        let mut vm = M68kVm::new();
+        vm.load_x68k_x(x, 0x0003_0000).expect("load #1005 .X");
+        assert_eq!(
+            vm.run(500_000),
+            StopReason::DosExit(0),
+            "#1005 execution failed (release={release})"
+        );
+    }
+}
+
+#[test]
+fn m68k_e2e_moveq_zext_narrow_alu_and_mmio_remat() {
+    // Covers #996 (clr.l dN -> moveq #0, dN), #997 (zext without shuffle/pingpong),
+    // #998 (narrow byte/word ALU without dead moveq #0), and #999 (const MMIO pointer remat).
+    let src = r#"
+        target md_board : m68k {
+            space Rom @ 0x000000..0x03FFFF;
+            space Ram @ 0xFF0000..0xFFF7FF;
+            stack Ssp @ 0xFFF800..0xFFFFFE;
+        }
+
+        static mut SCRATCH: [u8; 16] @ 0xFF0500;
+        static mut OUT16: [u16; 8] @ 0xFF0520;
+        static mut OUT32: [u32; 4] @ 0xFF0540;
+
+        #[inline(never)]
+        fn fetch_u8(p: &u8) -> u8 {
+            *p
+        }
+
+        #[inline(never)]
+        fn fetch_u16_le(lo: &u8, hi: &u8) -> u16 {
+            let l: u16 = fetch_u8(lo) as u16;
+            let h: u16 = fetch_u8(hi) as u16;
+            l | (h << 8u16)
+        }
+
+        #[inline(never)]
+        fn narrow_alu(a: u8, b: u8) -> u8 {
+            let s: u8 = a +% b;
+            let x: u8 = s ^ 0x5Au8;
+            x & 0x7Fu8
+        }
+
+        #[inline(never)]
+        fn write_mmio_const(v: u16) {
+            unsafe {
+                mem_write_u16(0x00C00000u32, v);
+            }
+        }
+
+        #[inline(never)]
+        fn zero_and_sum(n: u16) -> u32 {
+            let mut acc: u32 = 0u32;
+            let mut i: u16 = 0u16;
+            while i < n {
+                acc = acc +% (i as u32);
+                i = i +% 1u16;
+            }
+            acc
+        }
+
+        pub fn main() {
+            SCRATCH[0] = 0xFEu8;
+            SCRATCH[1] = 0x81u8;
+            OUT16[0] = fetch_u16_le(&SCRATCH[0], &SCRATCH[1]); // 0x81FE
+            OUT16[1] = narrow_alu(0xF0u8, 0x25u8) as u16;      // ((0x15)^0x5A)&0x7F = 0x4F
+            write_mmio_const(0xCAFEu16);
+            OUT32[0] = zero_and_sum(10u16);                    // 45
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile #996-#999");
+    let mut opts = CompileOptions::release();
+    opts.md_header = Some(aun_link::MdHeaderConfig::new("AUN M68K OPTS"));
+    let out = compile_m68k(&prog, opts).expect("compile #996-#999");
+
+    // #996: no `clr.l dN` anywhere in generated assembly.
+    for reg in ["d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7"] {
+        assert!(
+            !out.asm_listing.contains(&format!("clr.l {reg}")),
+            "#996 unexpected clr.l {reg} in listing:\n{}",
+            out.asm_listing
+        );
+    }
+
+    // #997: fetch_u16_le should not emit redundant `andi.l #$000000FF` on zext'd return.
+    let f16_start = out.asm_listing.find("__fn_fetch_u16_le:").unwrap();
+    let f16_end = out.asm_listing.find("__fn_narrow_alu:").unwrap();
+    let f16_asm = &out.asm_listing[f16_start..f16_end];
+    assert!(
+        !f16_asm.contains("andi.l #$000000FF"),
+        "#997 redundant andi.l #$FF in fetch_u16_le:\n{f16_asm}"
+    );
+
+    // #998: narrow_alu should not waste `moveq #0` before pure `.b` ALU ops (only the ABI
+    // return zero-extension `moveq #0, d0` is needed).
+    let na_start = out.asm_listing.find("__fn_narrow_alu:").unwrap();
+    let na_end = out.asm_listing.find("__fn_write_mmio_const:").unwrap();
+    let na_asm = &out.asm_listing[na_start..na_end];
+    assert!(
+        !na_asm.contains("moveq #0, d2"),
+        "#998 dead moveq #0, d2 before narrow ALU in narrow_alu:\n{na_asm}"
+    );
+
+    // #999: write_mmio_const loads #$00C00000 directly into aN without spilling to -N(a5).
+    let mmio_start = out.asm_listing.find("__fn_write_mmio_const:").unwrap();
+    let mmio_end = out.asm_listing.find("__fn_zero_and_sum:").unwrap();
+    let mmio_asm = &out.asm_listing[mmio_start..mmio_end];
+    assert!(
+        mmio_asm.contains("movea.l #$00C00000") && !mmio_asm.contains("(a5)"),
+        "#999 expected direct MMIO remat without a5 spill:\n{mmio_asm}"
+    );
+
+    let md = out.md_rom.as_ref().expect("md_rom");
+    let mut vm = M68kVm::new();
+    vm.load_rom(md).expect("load rom");
+    assert!(matches!(vm.run(200_000), StopReason::HaltLoop(_)));
+    assert_eq!(vm.read16(0xFF0520), 0x81FE);
+    assert_eq!(vm.read16(0xFF0522), 0x004F);
+    assert_eq!(vm.read32(0xFF0540), 45);
+    assert!(
+        vm.vdp_writes
+            .iter()
+            .any(|&(a, v, sz)| a == 0x00C00000 && v == 0xCAFE && sz == 2)
+    );
+}
+
+#[test]
+fn m68k_e2e_regalloc_bits_indexed_rmw_movem_and_tail_call() {
+    // Covers #1000 (cross-block d3..d7), #1001 (tst+bmi/bpl & btst #k),
+    // #1002 (indexed d8(An, dM.l/w) including u16 >= 0x8000!),
+    // #1003 (memory RMW addq/subq/bset/bclr/bchg/ori & mem-to-mem move),
+    // #1004 (movem.l for >= 3 saved regs & tail-call bra).
+    let src = r#"
+        target x68000 : m68k {
+            space Ram @ 0x000000..0x1FFFFF;
+            stack UserStack @ 0x000000..0x003FFF;
+        }
+
+        struct Dev {
+            flags: u8,
+            flags_clr: u8,
+            flags_xor: u8,
+            flags_or: u8,
+            src_b: u8,
+            dst_b: u8,
+            count: u16,
+            src_w: u16,
+            dst_w: u16,
+            cycles: u32,
+            ram: [u8; 33000],
+        }
+
+        static mut DEV: Dev = Dev {
+            flags: 0u8,
+            flags_clr: 0u8,
+            flags_xor: 0u8,
+            flags_or: 0u8,
+            src_b: 0u8,
+            dst_b: 0u8,
+            count: 0u16,
+            src_w: 0u16,
+            dst_w: 0u16,
+            cycles: 0u32,
+            ram: [0u8; 33000],
+        };
+
+        #[inline(never)]
+        fn bit_branch_check(b: u8, w: u16, dev: &Dev) -> u8 {
+            let mut score: u8 = 0u8;
+            if (b & 0x80u8) != 0u8 {
+                score = score +% 1u8;
+            }
+            if (b & 0x08u8) != 0u8 {
+                score = score +% 2u8;
+            }
+            if (w & 0x8000u16) != 0u16 {
+                score = score +% 4u8;
+            }
+            if (w & 0x0400u16) != 0u16 {
+                score = score +% 8u8;
+            }
+            if (dev.flags & 0x04u8) != 0u8 {
+                score = score +% 16u8;
+            }
+            if (b & 0x01u8) == 0u8 {
+                score = score +% 32u8;
+            }
+            score
+        }
+
+        #[inline(never)]
+        fn rmw_and_m2m(dev: &mut Dev) {
+            dev.cycles = dev.cycles +% 3u32;
+            dev.count = dev.count -% 1u16;
+            dev.flags = dev.flags | 0x04u8;
+            dev.flags_clr = dev.flags_clr & 0xFDu8;
+            dev.flags_xor = dev.flags_xor ^ 0x10u8;
+            dev.flags_or = dev.flags_or | 0x03u8;
+            dev.dst_b = dev.src_b;
+            dev.dst_w = dev.src_w;
+        }
+
+        #[inline(never)]
+        fn io_fallback(dev: &mut Dev, addr: u16) -> u8 {
+            dev.flags ^ ((addr & 0xFFu16) as u8)
+        }
+
+        #[inline(never)]
+        fn dev_read(dev: &mut Dev, addr: u16) -> u8 {
+            if addr < 33000u16 {
+                return dev.ram[addr];
+            }
+            if addr == 0xC000u16 {
+                return dev.flags;
+            }
+            // Tail call with saved registers restored prior to `bra`.
+            io_fallback(dev, addr)
+        }
+
+        #[inline(never)]
+        fn dev_write(dev: &mut Dev, addr: u16, val: u8) {
+            if addr < 33000u16 {
+                dev.ram[addr] = val;
+                return;
+            }
+            dev.flags = val;
+        }
+
+        #[inline(never)]
+        fn multi_live_helper(a: u16, b: u16, c: u16) -> u16 {
+            let x: u16 = a +% 1u16;
+            let y: u16 = b +% 2u16;
+            let z: u16 = c +% 3u16;
+            let w: u16 = dev_read(&mut DEV, x) as u16;
+            let u: u16 = dev_read(&mut DEV, y) as u16;
+            let v: u16 = dev_read(&mut DEV, z) as u16;
+            x +% y +% z +% w +% u +% v
+        }
+
+        #[inline(never)]
+        fn tail_leaf_forward(a: u16, b: u16, c: u16) -> u16 {
+            multi_live_helper(a, b, c)
+        }
+
+        pub fn main() -> u16 {
+            // #1002: test unsigned u16 index >= 0x8000 (32769) so any .w sign-extension fails.
+            dev_write(&mut DEV, 0x0010u16, 0x33u8);
+            dev_write(&mut DEV, 0x8001u16, 0xA7u8);
+            if dev_read(&mut DEV, 0x0010u16) != 0x33u8 { return 1u16; }
+            if dev_read(&mut DEV, 0x8001u16) != 0xA7u8 { return 2u16; }
+
+            // #1003: RMW + mem-to-mem move.
+            DEV.cycles = 10u32;
+            DEV.count = 5u16;
+            DEV.flags = 0x01u8;
+            DEV.flags_clr = 0xFFu8;
+            DEV.flags_xor = 0x12u8;
+            DEV.flags_or = 0x80u8;
+            DEV.src_b = 0x7Eu8;
+            DEV.src_w = 0x1357u16;
+            rmw_and_m2m(&mut DEV);
+            if DEV.cycles != 13u32
+                || DEV.count != 4u16
+                || DEV.flags != 0x05u8
+                || DEV.flags_clr != 0xFDu8
+                || DEV.flags_xor != 0x02u8
+                || DEV.flags_or != 0x83u8
+            {
+                return 3u16;
+            }
+            if DEV.dst_b != 0x7Eu8 || DEV.dst_w != 0x1357u16 { return 4u16; }
+
+            // #1001: single-bit branch checks (all combinations of true/false).
+            // b=0x88 (bits 7,3 set; bit 0 clear -> +1+2+32=35), w=0x8400 (bits 15,10 -> +4+8=12), dev.flags=0x05 (bit 2 -> +16) => 63
+            if bit_branch_check(0x88u8, 0x8400u16, &DEV) != 63u8 { return 5u16; }
+            // b=0x01 (only bit 0 set -> 0), w=0x0000 -> 0, dev.flags=0x05 (bit 2 -> +16) => 16
+            if bit_branch_check(0x01u8, 0x0000u16, &DEV) != 16u8 { return 6u16; }
+            // b=0x81 (bit 7,0 -> +1), w=0x0400 (bit 10 -> +8), dev.flags bit 2 -> +16 => 25
+            if bit_branch_check(0x81u8, 0x0400u16, &DEV) != 25u8 { return 7u16; }
+
+            // #1004 tail call through dev_read -> io_fallback: flags(0x05) ^ 0x42 = 0x47
+            if dev_read(&mut DEV, 0xD042u16) != 0x47u8 { return 8u16; }
+
+            // #1004 movem.l + tail_leaf_forward
+            dev_write(&mut DEV, 2u16, 10u8);
+            dev_write(&mut DEV, 4u16, 20u8);
+            dev_write(&mut DEV, 6u16, 30u8);
+            // x=2, y=4, z=6, w=10, u=20, v=30 -> sum = 72
+            if tail_leaf_forward(1u16, 2u16, 3u16) != 72u16 { return 9u16; }
+
+            0u16
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile #1000-#1004");
+    let mut opts = CompileOptions::release();
+    opts.x68k_exec = true;
+    opts.code_origin = 0;
+    let out = compile_m68k(&prog, opts).expect("compile #1000-#1004");
+
+    // #1001: check tst.{b,w}+bmi/bpl and btst #k in bit_branch_check.
+    let bb_start = out.asm_listing.find("__fn_bit_branch_check:").unwrap();
+    let bb_end = out.asm_listing.find("__fn_rmw_and_m2m:").unwrap();
+    let bb_asm = &out.asm_listing[bb_start..bb_end];
+    assert!(
+        bb_asm.contains("bmi ") || bb_asm.contains("bpl "),
+        "#1001 expected bmi/bpl for bit 7/15:\n{bb_asm}"
+    );
+    assert!(
+        bb_asm.contains("btst #3,") && bb_asm.contains("btst #10,") && bb_asm.contains("btst #2,"),
+        "#1001 expected btst #3/#10/#2:\n{bb_asm}"
+    );
+
+    // #1003: check memory RMW and mem-to-mem move in rmw_and_m2m.
+    let rmw_start = out.asm_listing.find("__fn_rmw_and_m2m:").unwrap();
+    let rmw_end = out.asm_listing.find("__fn_io_fallback:").unwrap();
+    let rmw_asm = &out.asm_listing[rmw_start..rmw_end];
+    assert!(
+        rmw_asm.contains("addq.l #3,")
+            && rmw_asm.contains("subq.w #1,")
+            && rmw_asm.contains("bset #2,")
+            && rmw_asm.contains("bclr #1,")
+            && rmw_asm.contains("bchg #4,")
+            && rmw_asm.contains("ori.b #$00000003,"),
+        "#1003 expected in-place RMW ops:\n{rmw_asm}"
+    );
+    assert!(
+        rmw_asm.contains("move.b 4(a") && rmw_asm.contains("move.w 8(a"),
+        "#1003 expected direct mem-to-mem move:\n{rmw_asm}"
+    );
+
+    // #1002 & #1004: check indexed addressing (with `.l` for u16!) and tail-call `bra` in dev_read.
+    let dr_start = out.asm_listing.find("__fn_dev_read:").unwrap();
+    let dr_end = out.asm_listing.find("__fn_dev_write:").unwrap();
+    let dr_asm = &out.asm_listing[dr_start..dr_end];
+    assert!(
+        dr_asm.contains(".l)"),
+        "#1002 expected 68000 indexed addressing with .l index in dev_read:\n{dr_asm}"
+    );
+    assert!(
+        dr_asm.contains("bra __fn_io_fallback"),
+        "#1004 expected tail-call bra __fn_io_fallback in dev_read:\n{dr_asm}"
+    );
+
+    // #1004: movem.l in multi_live_helper and direct tail-call bra in tail_leaf_forward.
+    let ml_start = out.asm_listing.find("__fn_multi_live_helper:").unwrap();
+    let ml_end = out.asm_listing.find("__fn_tail_leaf_forward:").unwrap();
+    let ml_asm = &out.asm_listing[ml_start..ml_end];
+    assert!(
+        ml_asm.contains("movem.l "),
+        "#1004 expected movem.l save/restore in multi_live_helper:\n{ml_asm}"
+    );
+    let tf_start = out.asm_listing.find("__fn_tail_leaf_forward:").unwrap();
+    let tf_rest = &out.asm_listing[tf_start..];
+    let tf_end = tf_rest
+        .find("\n    .align 2")
+        .map(|off| tf_start + off)
+        .unwrap_or(out.asm_listing.len());
+    let tf_asm = &out.asm_listing[tf_start..tf_end];
+    assert!(
+        tf_asm.contains("bra __fn_multi_live_helper")
+            && !tf_asm.contains("bsr __fn_multi_live_helper"),
+        "#1004 expected tail-call bra in tail_leaf_forward:\n{tf_asm}"
+    );
+
+    let x = out.x68k_x.as_ref().expect("x68k_x");
+    for load_base in [0x0001_0000u32, 0x0005_0000u32] {
+        let mut vm = M68kVm::new();
+        vm.load_x68k_x(x, load_base).expect("load #1000-#1004 .X");
+        assert_eq!(
+            vm.run(2_000_000),
+            StopReason::DosExit(0),
+            "#1000-#1004 execution failed at load_base=0x{load_base:08X}"
+        );
+    }
+}

@@ -33,6 +33,32 @@ fn clobbers_a5(
 }
 
 impl Codegen<'_> {
+    /// Emits a direct tail call (`bra {target}`) after passing arguments and restoring any
+    /// callee-saved registers (which never clobbers `d0..d2` argument registers) (#1004).
+    pub(super) fn emit_tail_call(&mut self, fid: u32, func: u32, args: &[ValueId]) {
+        let callee = &self.program.functions[func as usize];
+        let param_tys: Vec<IrType> = (0..args.len())
+            .map(|i| callee.locals[i].ty.clone())
+            .collect();
+        let (locs, _) = assign_indirect_param_locs(self.program, &param_tys);
+        for (i, loc) in locs.iter().enumerate() {
+            if matches!(loc, IndirectArgLoc::Stack { .. }) {
+                let p_sz = type_size(self.program, &param_tys[i]);
+                let p_addr = self.slot_addr(func, i as SlotId);
+                self.emit_copy_val_to_addr(p_addr, fid, args[i], p_sz);
+            }
+        }
+        for (i, loc) in locs.iter().enumerate() {
+            if let IndirectArgLoc::Reg(reg) = *loc {
+                let p_sz = type_size(self.program, &param_tys[i]);
+                self.emit_load_val_reg(reg, fid, args[i], p_sz, is_signed_ty(&param_tys[i]));
+            }
+        }
+        self.emit_epilogue_restore();
+        let target = fn_label(self.program, func);
+        let _ = writeln!(self.asm, "    bra {target}");
+    }
+
     pub(super) fn emit_call(
         &mut self,
         fid: u32,
@@ -66,7 +92,19 @@ impl Codegen<'_> {
         if let Some(d_vid) = dst {
             let ret_sz = type_size(self.program, &callee.ret_ty);
             if ret_sz == 1 || ret_sz == 2 || ret_sz == 4 {
-                self.emit_store_val_from_reg("d0", fid, d_vid, ret_sz);
+                if (ret_sz == 1 || ret_sz == 2)
+                    && let Some(dst_r) = self.dst_reg(d_vid)
+                    && !dst_r.starts_with('a')
+                {
+                    // Callee's Return always 32-bit zero-extends 1/2B scalar returns in `d0`;
+                    // copying all 32 bits preserves zero-extension at identical 4-cycle cost (#997).
+                    if dst_r != "d0" {
+                        let _ = writeln!(self.asm, "    move.l d0, {dst_r}");
+                    }
+                    self.zext_reg_bits.insert(d_vid, (ret_sz * 8) as u8);
+                } else {
+                    self.emit_store_val_from_reg("d0", fid, d_vid, ret_sz);
+                }
             } else if ret_sz > 0 {
                 let d_addr = self.val_addr(fid, d_vid);
                 self.emit_copy_bytes(d_addr, self.layout.ret_buf_addr, ret_sz);
@@ -491,7 +529,19 @@ impl Codegen<'_> {
         if let Some(d_vid) = dst {
             let ret_sz = type_size(self.program, &callee.ret_ty);
             if ret_sz == 1 || ret_sz == 2 || ret_sz == 4 {
-                self.emit_store_val_from_reg("d0", fid, d_vid, ret_sz);
+                if (ret_sz == 1 || ret_sz == 2)
+                    && let Some(dst_r) = self.dst_reg(d_vid)
+                    && !dst_r.starts_with('a')
+                {
+                    // Callee's Return always 32-bit zero-extends 1/2B scalar returns in `d0`;
+                    // copying all 32 bits preserves zero-extension at identical 4-cycle cost (#997).
+                    if dst_r != "d0" {
+                        let _ = writeln!(self.asm, "    move.l d0, {dst_r}");
+                    }
+                    self.zext_reg_bits.insert(d_vid, (ret_sz * 8) as u8);
+                } else {
+                    self.emit_store_val_from_reg("d0", fid, d_vid, ret_sz);
+                }
             } else if ret_sz > 0 {
                 let d_addr = self.val_addr(fid, d_vid);
                 self.emit_copy_bytes(d_addr, self.layout.ret_buf_addr, ret_sz);

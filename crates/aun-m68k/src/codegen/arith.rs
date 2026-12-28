@@ -3,10 +3,219 @@
 use super::{Codegen, sz_suf};
 use crate::layout::type_size;
 use aun_ir::codegen_util::is_signed_ty;
-use aun_ir::{IntType, IrBinOp, IrType, IrUnOp, ValueId};
+use aun_ir::{
+    BasicBlock, IntType, IrBinOp, IrInst, IrProgram, IrType, IrUnOp, Terminator, ValueId,
+};
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
+/// Fused single-bit test feeding `Terminator::Branch` lowered directly to `tst.{b,w,l}` + `bmi`/`bpl`
+/// (sign bit) or `btst #k, <ea>` + `bne`/`beq` (#1001).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct FusedBitBranch {
+    /// Trailing instructions in `bb` absorbed (starting from the earliest absorbed instruction).
+    pub(super) absorbed: usize,
+    pub(super) val: ValueId,
+    pub(super) load_addr: Option<ValueId>,
+    pub(super) sz: u16,
+    pub(super) bit: u8,
+    pub(super) branch_if_set: bool,
+}
+
+pub(super) fn detect_fused_bit_branch(
+    program: &IrProgram,
+    bb: &BasicBlock,
+    total_uses: &HashMap<ValueId, usize>,
+    fn_consts: &HashMap<ValueId, (u64, u16)>,
+    elided_consts: &HashSet<ValueId>,
+) -> Option<FusedBitBranch> {
+    let Terminator::Branch { cond, .. } = bb.term else {
+        return None;
+    };
+    if total_uses.get(&cond).copied().unwrap_or(0) != 1 || bb.insts.len() < 2 {
+        return None;
+    }
+    let is_elided_const = |inst: &IrInst| matches!(inst, IrInst::ConstInt { dst, .. } | IrInst::ConstBool { dst, .. } if elided_consts.contains(dst));
+    let prev_non_const = |mut idx: usize| -> Option<usize> {
+        while idx > 0 {
+            idx -= 1;
+            if !is_elided_const(&bb.insts[idx]) {
+                return Some(idx);
+            }
+        }
+        None
+    };
+
+    let n = bb.insts.len();
+    let cmp_idx = prev_non_const(n)?;
+    let IrInst::BinOp {
+        dst: cmp_dst,
+        op: cmp_op @ (IrBinOp::Eq | IrBinOp::Ne),
+        lhs: cmp_lhs,
+        rhs: cmp_rhs,
+        ty: cmp_ty,
+        ..
+    } = &bb.insts[cmp_idx]
+    else {
+        return None;
+    };
+    if *cmp_dst != cond {
+        return None;
+    }
+    let sz = type_size(program, cmp_ty);
+    if !matches!(sz, 1 | 2 | 4) {
+        return None;
+    }
+    let and_idx = prev_non_const(cmp_idx)?;
+    let IrInst::BinOp {
+        dst: and_dst,
+        op: IrBinOp::BitAnd,
+        lhs: a_lhs,
+        rhs: a_rhs,
+        ty: a_ty,
+        ..
+    } = &bb.insts[and_idx]
+    else {
+        return None;
+    };
+    if total_uses.get(and_dst).copied().unwrap_or(0) != 1 || type_size(program, a_ty) != sz {
+        return None;
+    }
+    let cmp_c = if *cmp_lhs == *and_dst {
+        fn_consts.get(cmp_rhs).map(|&(c, _)| c)?
+    } else if *cmp_rhs == *and_dst {
+        fn_consts.get(cmp_lhs).map(|&(c, _)| c)?
+    } else {
+        return None;
+    };
+    let (val, raw_mask) = if let Some(&(m, _)) = fn_consts.get(a_rhs) {
+        (*a_lhs, m)
+    } else if let Some(&(m, _)) = fn_consts.get(a_lhs) {
+        (*a_rhs, m)
+    } else {
+        return None;
+    };
+    let width_mask = match sz {
+        1 => 0xFFu32,
+        2 => 0xFFFFu32,
+        _ => 0xFFFF_FFFFu32,
+    };
+    let mask = (raw_mask as u32) & width_mask;
+    if !mask.is_power_of_two() {
+        return None;
+    }
+    let bit = mask.trailing_zeros() as u8;
+    let cmp_v = (cmp_c as u32) & width_mask;
+    let branch_if_set = if cmp_v == 0 {
+        *cmp_op == IrBinOp::Ne
+    } else if cmp_v == mask {
+        *cmp_op == IrBinOp::Eq
+    } else {
+        return None;
+    };
+
+    let mut first_absorbed = and_idx;
+    let mut load_addr = None;
+    if sz == 1
+        && total_uses.get(&val).copied().unwrap_or(0) == 1
+        && let Some(ld_idx) = prev_non_const(and_idx)
+        && let IrInst::LoadPtr {
+            dst: ld_dst,
+            addr,
+            ty: ld_ty,
+            volatile: false,
+        } = &bb.insts[ld_idx]
+        && *ld_dst == val
+        && type_size(program, ld_ty) == 1
+    {
+        first_absorbed = ld_idx;
+        load_addr = Some(*addr);
+    }
+
+    Some(FusedBitBranch {
+        absorbed: n - first_absorbed,
+        val,
+        load_addr,
+        sz,
+        bit,
+        branch_if_set,
+    })
+}
+
 impl Codegen<'_> {
+    /// Emits a single-bit branch test (`tst.{b,w,l}` + `bmi`/`bpl` for sign bit, or `btst #k, ea`
+    /// + `bne`/`beq` for other single bits) (#1001). Returns `(br_true, br_false)`.
+    pub(super) fn emit_fused_bit_branch(
+        &mut self,
+        fid: u32,
+        fb: FusedBitBranch,
+    ) -> (&'static str, &'static str) {
+        let is_sign = (fb.sz == 1 && fb.bit == 7)
+            || (fb.sz == 2 && fb.bit == 15)
+            || (fb.sz == 4 && fb.bit == 31);
+        if let Some(addr) = fb.load_addr {
+            let mem_ea = self.resolve_ptr_ea(fid, addr, "a0", "d0");
+            if is_sign {
+                let _ = writeln!(self.asm, "    tst.b {mem_ea}");
+                return if fb.branch_if_set {
+                    ("bmi", "bpl")
+                } else {
+                    ("bpl", "bmi")
+                };
+            }
+            let _ = writeln!(self.asm, "    btst #{}, {mem_ea}", fb.bit);
+            return if fb.branch_if_set {
+                ("bne", "beq")
+            } else {
+                ("beq", "bne")
+            };
+        }
+
+        let sf = sz_suf(fb.sz);
+        if is_sign {
+            let can_direct_tst = !self.fn_consts.contains_key(&fb.val)
+                && !self.val_reg(fb.val).is_some_and(|r| r.starts_with('a'))
+                && !self.cur_folded_fields.contains_key(&fb.val)
+                && !self.fn_remat_addrs.contains_key(&fb.val);
+            if can_direct_tst {
+                let ea = self.val_ea(fid, fb.val);
+                let _ = writeln!(self.asm, "    tst.{sf} {ea}");
+            } else {
+                self.emit_load_val_reg("d0", fid, fb.val, fb.sz, false);
+                let _ = writeln!(self.asm, "    tst.{sf} d0");
+            }
+            return if fb.branch_if_set {
+                ("bmi", "bpl")
+            } else {
+                ("bpl", "bmi")
+            };
+        }
+
+        if let Some(dr) = self.val_reg(fb.val)
+            && !dr.starts_with('a')
+        {
+            let _ = writeln!(self.asm, "    btst #{}, {dr}", fb.bit);
+        } else if !self.fn_consts.contains_key(&fb.val)
+            && self.val_reg(fb.val).is_none()
+            && !self.cur_folded_fields.contains_key(&fb.val)
+            && !self.fn_remat_addrs.contains_key(&fb.val)
+        {
+            // Memory `btst #k, ea` tests a single byte (bits 0..7); compute the exact big-endian
+            // byte address for 1/2/4-byte `.bss` slots.
+            let byte_off = u32::from(fb.sz) - 1 - u32::from(fb.bit / 8);
+            let sub_bit = fb.bit & 7;
+            let ea = self.fmt_bss_ea(self.val_addr(fid, fb.val) + byte_off);
+            let _ = writeln!(self.asm, "    btst #{sub_bit}, {ea}");
+        } else {
+            self.emit_load_val_reg("d0", fid, fb.val, fb.sz, false);
+            let _ = writeln!(self.asm, "    btst #{}, d0", fb.bit);
+        }
+        if fb.branch_if_set {
+            ("bne", "beq")
+        } else {
+            ("beq", "bne")
+        }
+    }
     pub(super) fn emit_fixed_int(
         &mut self,
         fid: u32,
@@ -68,6 +277,9 @@ impl Codegen<'_> {
         from_ty: &IrType,
         to_ty: &IrType,
     ) {
+        if self.elided_consts.contains(&dst) {
+            return;
+        }
         let from_sz = type_size(self.program, from_ty);
         let to_sz = type_size(self.program, to_ty);
         match (from_ty, to_ty) {
@@ -129,8 +341,44 @@ impl Codegen<'_> {
                 }
             }
             _ => {
-                self.emit_load_val_reg("d0", fid, val, from_sz, is_signed_ty(from_ty));
-                self.emit_store_val_from_reg("d0", fid, dst, to_sz);
+                let from_signed = is_signed_ty(from_ty);
+                if let Some(dst_r) = self.dst_reg(dst) {
+                    if dst_r.starts_with('a') {
+                        self.emit_load_val_reg(dst_r, fid, val, from_sz, from_signed);
+                    } else if from_sz >= to_sz {
+                        // Truncating or same-width cast directly into `dst_r` (#997/#998).
+                        if let Some(src_r) = self.val_reg(val) {
+                            if src_r != dst_r {
+                                let sf = sz_suf(to_sz);
+                                let _ = writeln!(self.asm, "    move.{sf} {src_r}, {dst_r}");
+                            }
+                        } else if let Some(&(c, _)) = self.fn_consts.get(&val) {
+                            let masked = (c as u32)
+                                & match to_sz {
+                                    1 => 0xFF,
+                                    2 => 0xFFFF,
+                                    _ => 0xFFFF_FFFF,
+                                };
+                            self.emit_load_imm32(dst_r, masked);
+                            if to_sz < 4 {
+                                self.zext_reg_bits.insert(dst, (to_sz * 8) as u8);
+                            }
+                        } else {
+                            let sf = sz_suf(to_sz);
+                            let v_ea = self.val_ea(fid, val);
+                            let _ = writeln!(self.asm, "    move.{sf} {v_ea}, {dst_r}");
+                        }
+                    } else {
+                        // Widening cast directly into `dst_r` without bouncing through `d0` (#997).
+                        self.emit_load_val_reg(dst_r, fid, val, from_sz, from_signed);
+                        if !from_signed {
+                            self.zext_reg_bits.insert(dst, (from_sz * 8) as u8);
+                        }
+                    }
+                } else {
+                    self.emit_load_val_reg("d0", fid, val, from_sz, from_signed);
+                    self.emit_store_val_from_reg("d0", fid, dst, to_sz);
+                }
             }
         }
     }
@@ -148,6 +396,18 @@ impl Codegen<'_> {
     ) {
         let sz = type_size(self.program, ty);
         let sf = sz_suf(sz);
+        let is_comm = matches!(
+            op,
+            IrBinOp::Add | IrBinOp::BitAnd | IrBinOp::BitOr | IrBinOp::BitXor
+        );
+        let (lhs, rhs) = if is_comm
+            && self.val_reg(rhs) == Some(dst_reg)
+            && self.val_reg(lhs) != Some(dst_reg)
+        {
+            (rhs, lhs)
+        } else {
+            (lhs, rhs)
+        };
         let l_reg = self.val_reg(lhs);
         let r_reg = self.val_reg(rhs);
         let l_ea = self.val_ea(fid, lhs);
@@ -158,9 +418,6 @@ impl Codegen<'_> {
                 if self.fn_consts.contains_key(&lhs) {
                     self.emit_load_val_reg(dst_reg, fid, lhs, sz, false);
                 } else {
-                    if sz < 4 {
-                        let _ = writeln!(self.asm, "    moveq #0, {dst_reg}");
-                    }
                     let _ = writeln!(self.asm, "    move.{sf} {l_ea}, {dst_reg}");
                 }
             }
@@ -213,9 +470,6 @@ impl Codegen<'_> {
         }
 
         if acc != dst_reg {
-            if sz < 4 {
-                let _ = writeln!(self.asm, "    moveq #0, {dst_reg}");
-            }
             let _ = writeln!(self.asm, "    move.{sf} {acc}, {dst_reg}");
         }
     }
@@ -316,16 +570,37 @@ impl Codegen<'_> {
                         }
                         let _ = writeln!(self.asm, "    move.l d0, {d_ea}");
                     } else if sh <= 8 {
-                        let _ = writeln!(
-                            self.asm,
-                            "    move.{sf} {l_ea}, d0\n    {mn}.{sf} #{sh}, d0\n    move.{sf} d0, {d_ea}"
-                        );
+                        if let Some(dst_r) = self.dst_reg(dst)
+                            && !dst_r.starts_with('a')
+                        {
+                            if l_ea != dst_r {
+                                let _ = writeln!(self.asm, "    move.{sf} {l_ea}, {dst_r}");
+                            }
+                            let _ = writeln!(self.asm, "    {mn}.{sf} #{sh}, {dst_r}");
+                        } else {
+                            let _ = writeln!(
+                                self.asm,
+                                "    move.{sf} {l_ea}, d0\n    {mn}.{sf} #{sh}, d0\n    move.{sf} d0, {d_ea}"
+                            );
+                        }
                     } else if sh <= 16 {
                         let rem = sh - 8;
-                        let _ = writeln!(
-                            self.asm,
-                            "    move.{sf} {l_ea}, d0\n    {mn}.{sf} #8, d0\n    {mn}.{sf} #{rem}, d0\n    move.{sf} d0, {d_ea}"
-                        );
+                        if let Some(dst_r) = self.dst_reg(dst)
+                            && !dst_r.starts_with('a')
+                        {
+                            if l_ea != dst_r {
+                                let _ = writeln!(self.asm, "    move.{sf} {l_ea}, {dst_r}");
+                            }
+                            let _ = writeln!(
+                                self.asm,
+                                "    {mn}.{sf} #8, {dst_r}\n    {mn}.{sf} #{rem}, {dst_r}"
+                            );
+                        } else {
+                            let _ = writeln!(
+                                self.asm,
+                                "    move.{sf} {l_ea}, d0\n    {mn}.{sf} #8, d0\n    {mn}.{sf} #{rem}, d0\n    move.{sf} d0, {d_ea}"
+                            );
+                        }
                     } else {
                         let _ = writeln!(
                             self.asm,
@@ -676,7 +951,7 @@ impl Codegen<'_> {
                     "    swap {reg}\n    ext.l {reg}\n    asr.l #8, {reg}\n    asr.l #7, {reg}"
                 );
             } else {
-                let _ = writeln!(self.asm, "    clr.l {reg}");
+                let _ = writeln!(self.asm, "    moveq #0, {reg}");
             }
             return;
         }
@@ -764,7 +1039,7 @@ impl Codegen<'_> {
         let fb_m1 = u32::from(fb) - 1;
         let _ = writeln!(
             self.asm,
-            "    clr.l d2\n    clr.l d4\n    moveq #31, d3\n{lp1}:\n    lsl.l #1, d4\n    tst.l d2\n    bmi {ge1}\n    lsl.l #1, d2\n    tst.l d0\n    bge {nm1}\n    addq.l #1, d2\n{nm1}:\n    lsl.l #1, d0\n    cmp.l d1, d2\n    bcs {ns1}\n    sub.l d1, d2\n    addq.l #1, d4\n    bra {ns1}\n{ge1}:\n    lsl.l #1, d2\n    tst.l d0\n    bge {nm1b}\n    addq.l #1, d2\n{nm1b}:\n    lsl.l #1, d0\n    sub.l d1, d2\n    addq.l #1, d4\n{ns1}:\n    dbra d3, {lp1}\n    moveq #{fb_m1}, d3\n{lp2}:\n    lsl.l #1, d4\n    tst.l d2\n    bmi {ge2}\n    lsl.l #1, d2\n    cmp.l d1, d2\n    bcs {ns2}\n    sub.l d1, d2\n    addq.l #1, d4\n    bra {ns2}\n{ge2}:\n    lsl.l #1, d2\n    sub.l d1, d2\n    addq.l #1, d4\n{ns2}:\n    dbra d3, {lp2}\n    move.l d4, d0"
+            "    moveq #0, d2\n    moveq #0, d4\n    moveq #31, d3\n{lp1}:\n    lsl.l #1, d4\n    tst.l d2\n    bmi {ge1}\n    lsl.l #1, d2\n    tst.l d0\n    bge {nm1}\n    addq.l #1, d2\n{nm1}:\n    lsl.l #1, d0\n    cmp.l d1, d2\n    bcs {ns1}\n    sub.l d1, d2\n    addq.l #1, d4\n    bra {ns1}\n{ge1}:\n    lsl.l #1, d2\n    tst.l d0\n    bge {nm1b}\n    addq.l #1, d2\n{nm1b}:\n    lsl.l #1, d0\n    sub.l d1, d2\n    addq.l #1, d4\n{ns1}:\n    dbra d3, {lp1}\n    moveq #{fb_m1}, d3\n{lp2}:\n    lsl.l #1, d4\n    tst.l d2\n    bmi {ge2}\n    lsl.l #1, d2\n    cmp.l d1, d2\n    bcs {ns2}\n    sub.l d1, d2\n    addq.l #1, d4\n    bra {ns2}\n{ge2}:\n    lsl.l #1, d2\n    sub.l d1, d2\n    addq.l #1, d4\n{ns2}:\n    dbra d3, {lp2}\n    move.l d4, d0"
         );
         if signed {
             let qp = self.fresh_lbl("fd32_qp");

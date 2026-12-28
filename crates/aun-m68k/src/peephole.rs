@@ -50,6 +50,34 @@ fn opt_chunk(chunk: &str) -> String {
                 continue;
             }
 
+            // 1b. Replace `clr.l dN` (6 cyc) with `moveq #0, dN` (4 cyc, identical CCR) (#996).
+            if let Some(dst) = trimmed.strip_prefix("clr.l ")
+                && is_dreg(dst.trim())
+            {
+                out.push(format!("    moveq #0, {}", dst.trim()));
+                changed = true;
+                i += 1;
+                continue;
+            }
+
+            // 1c. Eliminate back-to-back reg-to-reg pingpong `move.{s} dA, dB; move.{s} dB, dA` (#997).
+            // Both instructions set identical N/Z/V=0/C=0 flags for width `{s}`.
+            if i + 1 < lines.len()
+                && let Some((sz, a, b)) = parse_two_op_sized(trimmed, "move")
+                && is_dreg(a)
+                && is_dreg(b)
+                && a != b
+                && let Some((nsz, na, nb)) = parse_two_op_sized(lines[i + 1].trim(), "move")
+                && nsz == sz
+                && na == b
+                && nb == a
+            {
+                out.push(lines[i].clone());
+                changed = true;
+                i += 2;
+                continue;
+            }
+
             // 2. Fold `move.l #imm, dN` -> `moveq #imm, dN` when imm fits signed 8-bit.
             if let Some((src, dst)) = parse_two_op(trimmed, "move.l ")
                 && is_dreg(dst)
@@ -76,6 +104,20 @@ fn opt_chunk(chunk: &str) -> String {
                 }
             }
 
+            // 3b. Direct tail-call optimization: `bsr <target>; rts` -> `bra <target>` (#1004).
+            // Restrict to compiler-emitted function/runtime symbols so hand-written `asm!`
+            // tricks that inspect `(sp)` are never rewritten.
+            if let Some(target) = trimmed.strip_prefix("bsr ")
+                && (target.trim().starts_with("__fn_") || target.trim().starts_with("__aun_"))
+                && i + 1 < lines.len()
+                && lines[i + 1].trim() == "rts"
+            {
+                out.push(format!("    bra {}", target.trim()));
+                changed = true;
+                i += 2;
+                continue;
+            }
+
             // 4. Eliminate dead `moveq #0, dN` immediately overwritten by `moveq #k, dN` or
             //    `move.l src, dN` (when `src` does not reference `dN`).
             if let Some((src, dst)) = parse_two_op(trimmed, "moveq ")
@@ -95,8 +137,11 @@ fn opt_chunk(chunk: &str) -> String {
                 }
             }
 
-            // 5. Immediate store-to-reload cleanup on non-volatile `a5`-relative `.bss`/RAM:
-            //    `move.{s} r1, d16(a5)` followed by `move.{s} d16(a5), r2` (or `movea.l`).
+            // 5. Immediate store-to-reload cleanup on non-volatile `a5`-relative `.bss`/RAM (#999):
+            //    (a) `move.{s} r1, d16(a5)` followed by `move.{s} d16(a5), r2` (or `movea.l`).
+            //    (b) `move.{s} #imm, d16(a5)` followed by `move.{s} d16(a5), r2` (or `movea.l`).
+            //    (c) `move.{s} mem_src, d16(a5)` followed by `move.{s} d16(a5), dN` -> load `dN`
+            //        directly from `mem_src` then store `dN` to `d16(a5)` (saves 1 memory read).
             if let Some((sz, r1, ea)) = parse_move_reg_to_a5(trimmed)
                 && i + 1 < lines.len()
             {
@@ -126,6 +171,42 @@ fn opt_chunk(chunk: &str) -> String {
                         i += 2;
                         continue;
                     }
+                }
+            }
+            if i + 1 < lines.len()
+                && let Some((sz, src, ea)) = parse_two_op_sized(trimmed, "move")
+                && is_a5_ea(ea)
+                && let Some((nsz, nea, r2)) = parse_move_a5_to_reg(lines[i + 1].trim())
+                && nsz == sz
+                && nea == ea
+            {
+                if src.starts_with('#') {
+                    if is_areg(r2) && sz == "l" && r2 != "a5" {
+                        out.push(lines[i].clone());
+                        out.push(format!("    movea.l {src}, {r2}"));
+                        changed = true;
+                        i += 2;
+                        continue;
+                    }
+                    if is_dreg(r2) {
+                        out.push(lines[i].clone());
+                        out.push(format!("    move.{sz} {src}, {r2}"));
+                        changed = true;
+                        i += 2;
+                        continue;
+                    }
+                } else if is_dreg(r2)
+                    && !is_dreg(src)
+                    && !is_areg(src)
+                    && !src.contains(r2)
+                    && !src.ends_with(")+")
+                    && !src.starts_with("-(")
+                {
+                    out.push(format!("    move.{sz} {src}, {r2}"));
+                    out.push(format!("    move.{sz} {r2}, {ea}"));
+                    changed = true;
+                    i += 2;
+                    continue;
                 }
             }
 
@@ -527,6 +608,66 @@ __fn_tst_cases_bb2:
             got.matches("tst.l d0").count(),
             3,
             "tst.l d0 after movea/adda/addq An must remain:\n{got}"
+        );
+    }
+
+    #[test]
+    fn folds_clr_l_pingpong_a5_reloads_and_tail_call_safely() {
+        let asm = "\
+__fn_peephole_opts:
+    clr.l d0
+    clr.w d1
+    clr.l (a0)
+    move.w d0, d3
+    move.w d3, d0
+    move.b d1, d2
+    move.w d2, d1
+    move.l #$00C00000, -4(a5)
+    movea.l -4(a5), a0
+    move.w (a1), -8(a5)
+    move.w -8(a5), d4
+    bsr __fn_callee
+    rts
+";
+        let got = optimize_asm(asm);
+        // #996: `clr.l d0` -> `moveq #0, d0`, while `clr.w d1` and `clr.l (a0)` remain.
+        assert!(
+            got.contains("moveq #0, d0"),
+            "expected moveq #0, d0:\n{got}"
+        );
+        assert!(!got.contains("clr.l d0"), "clr.l d0 should fold:\n{got}");
+        assert!(got.contains("clr.w d1"), "clr.w d1 must remain:\n{got}");
+        assert!(got.contains("clr.l (a0)"), "clr.l (a0) must remain:\n{got}");
+        // #997: same-size pingpong eliminated; mismatched widths preserved.
+        assert!(
+            !got.contains("move.w d3, d0"),
+            "pingpong move.w d3, d0 should elide:\n{got}"
+        );
+        assert!(
+            got.contains("move.w d2, d1"),
+            "mismatched move.b/move.w must remain:\n{got}"
+        );
+        // #999: immediate & mem-src store-to-reload on d16(a5).
+        assert!(
+            got.contains("movea.l #$00C00000, a0"),
+            "expected direct imm load to a0:\n{got}"
+        );
+        assert!(
+            !got.contains("movea.l -4(a5), a0"),
+            "redundant -4(a5) reload should fold:\n{got}"
+        );
+        assert!(
+            got.contains("move.w (a1), d4") && got.contains("move.w d4, -8(a5)"),
+            "expected mem-src load directly into d4:\n{got}"
+        );
+        assert!(
+            !got.contains("move.w -8(a5), d4"),
+            "redundant -8(a5) reload should fold:\n{got}"
+        );
+        // #1004: `bsr __fn_callee; rts` -> `bra __fn_callee`.
+        assert!(
+            got.contains("bra __fn_callee") && !got.contains("bsr __fn_callee"),
+            "expected tail-call bra __fn_callee:\n{got}"
         );
     }
 }

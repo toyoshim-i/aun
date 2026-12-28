@@ -612,7 +612,7 @@ impl M68kVm {
                 continue;
             }
 
-            // ORI / ANDI / SUBI / ADDI / EORI / CMPI
+            // ORI / ANDI / SUBI / ADDI / EORI / CMPI / BTST / BCHG / BCLR / BSET
             if top4 == 0 {
                 if op == 0x007C {
                     let imm = self.fetch16();
@@ -622,6 +622,49 @@ impl M68kVm {
                 if op == 0x027C {
                     let imm = self.fetch16();
                     self.sr &= imm;
+                    continue;
+                }
+                let is_static_bit = (op & 0xFF00) == 0x0800;
+                let is_dyn_bit = (op & 0x0100) != 0 && ((op >> 3) & 7) != 1;
+                if is_static_bit || is_dyn_bit {
+                    let bit_num = if is_static_bit {
+                        (self.fetch16() & 0xFF) as u32
+                    } else {
+                        self.d[((op >> 9) & 7) as usize]
+                    };
+                    let sub = (op >> 6) & 3;
+                    let m = (op >> 3) & 7;
+                    let r = op & 7;
+                    if m == 0 {
+                        let mask = 1u32 << (bit_num & 31);
+                        let cur = self.d[r as usize];
+                        if (cur & mask) == 0 {
+                            self.sr |= FLAG_Z;
+                        } else {
+                            self.sr &= !FLAG_Z;
+                        }
+                        match sub {
+                            1 => self.d[r as usize] = cur ^ mask,
+                            2 => self.d[r as usize] = cur & !mask,
+                            3 => self.d[r as usize] = cur | mask,
+                            _ => {}
+                        }
+                    } else {
+                        let mask = 1u8 << (bit_num & 7);
+                        let addr = self.resolve_ea_addr(m, r, 1);
+                        let cur = self.read8(addr);
+                        if (cur & mask) == 0 {
+                            self.sr |= FLAG_Z;
+                        } else {
+                            self.sr &= !FLAG_Z;
+                        }
+                        match sub {
+                            1 => self.write8(addr, cur ^ mask),
+                            2 => self.write8(addr, cur & !mask),
+                            3 => self.write8(addr, cur | mask),
+                            _ => {}
+                        }
+                    }
                     continue;
                 }
                 let kind = (op >> 9) & 7;
