@@ -1,0 +1,577 @@
+//! Pre-coloring ABI boundary, operand register-class, and two-address normalization.
+
+use super::super::liveness::{VmirCfg, VmirLiveness};
+use super::super::*;
+use super::{RegAllocConfig, fixed_class_for, is_acc_class};
+
+fn tighten_class(func: &mut VmirFunction, v: VReg, req: RegClass) {
+    let info = &mut func.vregs[v.0 as usize];
+    if let Some(inter) = info.class.intersect(req) {
+        info.class = inter;
+    }
+}
+
+/// Tightens every instruction operand's [`RegClass`] to satisfy Z80 hardware encoding rules,
+/// inserting `Mov8`/`Mov16` decouplers whenever an instruction requires a class disjoint from
+/// the operand's existing class (e.g. `Index16` vs `Gpr16` on a pointer also split or copied).
+pub(super) fn enforce_inst_operand_classes(func: &mut VmirFunction, cfg: &RegAllocConfig) {
+    let mut updates: Vec<(VReg, RegClass)> = Vec::new();
+    for &(v, loc) in &func.entry_params {
+        match loc {
+            PhysLoc::Reg8(r) => updates.push((v, RegClass::Fixed8(r))),
+            PhysLoc::Reg16(r) => updates.push((v, RegClass::Fixed16(r))),
+            PhysLoc::Frame(_) => {}
+        }
+    }
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            match *inst {
+                VmirInst::Alu8 { dst, lhs, rhs, .. } => {
+                    updates.push((lhs, RegClass::Acc8));
+                    if let Some(d) = dst {
+                        updates.push((d, RegClass::Acc8));
+                    }
+                    match rhs {
+                        VOp8::VReg(rv)
+                            if rv != lhs && !is_acc_class(func.vregs[rv.0 as usize].class) =>
+                        {
+                            updates.push((rv, RegClass::Gpr8));
+                        }
+                        VOp8::Ind { base, disp } => {
+                            updates.push((
+                                base,
+                                if disp != 0 {
+                                    RegClass::Index16
+                                } else {
+                                    RegClass::Ptr16
+                                },
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                VmirInst::Neg { dst, src }
+                | VmirInst::Cpl { dst, src }
+                | VmirInst::Rlca { dst, src }
+                | VmirInst::Rrca { dst, src }
+                | VmirInst::Rla { dst, src }
+                | VmirInst::Rra { dst, src } => {
+                    updates.push((dst, RegClass::Acc8));
+                    updates.push((src, RegClass::Acc8));
+                }
+                VmirInst::LoadFrame8 { dst, .. }
+                | VmirInst::LoadMem8 { dst, .. }
+                | VmirInst::PortIn { dst, .. } => updates.push((dst, RegClass::Acc8)),
+                VmirInst::StoreFrame8 { src, .. }
+                | VmirInst::StoreMem8 { src, .. }
+                | VmirInst::PortOut { src, .. } => updates.push((src, RegClass::Acc8)),
+                VmirInst::LoadInd8 { dst, base, disp } => {
+                    if disp != 0 {
+                        updates.push((base, RegClass::Index16));
+                    } else if is_acc_class(func.vregs[dst.0 as usize].class)
+                        || matches!(
+                            func.vregs[base.0 as usize].class,
+                            RegClass::Fixed16(
+                                PhysReg16::BC | PhysReg16::DE | PhysReg16::BCAlt | PhysReg16::DEAlt
+                            )
+                        )
+                    {
+                        // `(bc)` / `(de)` are legal when dst is `A`/`A'`.
+                        updates.push((base, RegClass::Any16));
+                    } else {
+                        updates.push((base, RegClass::Ptr16));
+                    }
+                }
+                VmirInst::StoreInd8 { base, disp, src } => {
+                    if disp != 0 {
+                        updates.push((base, RegClass::Index16));
+                    } else {
+                        let is_acc_src = matches!(
+                            src,
+                            VOp8::VReg(v) if is_acc_class(func.vregs[v.0 as usize].class)
+                        );
+                        if !is_acc_src {
+                            updates.push((base, RegClass::Ptr16));
+                        }
+                    }
+                }
+                VmirInst::LoadInd16 { dst, base, .. } => {
+                    updates.push((dst, RegClass::Gpr16));
+                    updates.push((base, RegClass::Index16));
+                }
+                VmirInst::StoreInd16 { base, src, .. } => {
+                    updates.push((src, RegClass::Gpr16));
+                    updates.push((base, RegClass::Index16));
+                }
+                VmirInst::Add16 { dst, lhs, rhs } => {
+                    let dst_cls = if cfg.has_index_regs {
+                        RegClass::Ptr16
+                    } else {
+                        RegClass::Hl16
+                    };
+                    updates.push((dst, dst_cls));
+                    updates.push((lhs, dst_cls));
+                    if rhs != lhs {
+                        updates.push((rhs, RegClass::BcDe16));
+                    } else {
+                        updates.push((rhs, dst_cls));
+                    }
+                }
+                VmirInst::AdcHl { dst, lhs, rhs } | VmirInst::SbcHl { dst, lhs, rhs } => {
+                    updates.push((dst, RegClass::Hl16));
+                    updates.push((lhs, RegClass::Hl16));
+                    if rhs != lhs {
+                        updates.push((rhs, RegClass::BcDe16));
+                    } else {
+                        updates.push((rhs, RegClass::Hl16));
+                    }
+                }
+                VmirInst::Bit {
+                    target: VOp8::Ind { base, disp },
+                    ..
+                } => {
+                    updates.push((
+                        base,
+                        if disp != 0 {
+                            RegClass::Index16
+                        } else {
+                            RegClass::Ptr16
+                        },
+                    ));
+                }
+                VmirInst::PairSplit { src, .. } => updates.push((src, RegClass::Gpr16)),
+                VmirInst::PairJoin { dst, .. } => updates.push((dst, RegClass::Gpr16)),
+                _ => {}
+            }
+        }
+        if let VmirTerm::Djnz {
+            counter_in,
+            counter_out,
+            ..
+        } = bb.term
+        {
+            updates.push((counter_in, RegClass::B8));
+            updates.push((counter_out, RegClass::B8));
+        }
+        if let VmirTerm::JpInd(v) = bb.term {
+            updates.push((v, RegClass::Ptr16));
+        }
+    }
+    for (v, req) in updates {
+        tighten_class(func, v, req);
+    }
+
+    // Decouple any operand whose tightened class is still disjoint from an instruction's required
+    // class (e.g. a struct pointer used both in `(ix+d)` and in `PairSplit`/`StoreInd16`).
+    let nb = func.blocks.len();
+    for bi in 0..nb {
+        let needs_fix = func.blocks[bi].insts.iter().any(|inst| match *inst {
+            VmirInst::LoadInd8 { base, disp, .. } if disp != 0 => func.vregs[base.0 as usize]
+                .class
+                .intersect(RegClass::Index16)
+                .is_none(),
+            VmirInst::StoreInd8 { base, disp, .. } if disp != 0 => func.vregs[base.0 as usize]
+                .class
+                .intersect(RegClass::Index16)
+                .is_none(),
+            VmirInst::LoadInd16 { base, .. } => func.vregs[base.0 as usize]
+                .class
+                .intersect(RegClass::Index16)
+                .is_none(),
+            VmirInst::StoreInd16 { base, src, .. } => {
+                func.vregs[base.0 as usize]
+                    .class
+                    .intersect(RegClass::Index16)
+                    .is_none()
+                    || func.vregs[src.0 as usize]
+                        .class
+                        .intersect(RegClass::Gpr16)
+                        .is_none()
+            }
+            VmirInst::PairSplit { src, .. } => func.vregs[src.0 as usize]
+                .class
+                .intersect(RegClass::Gpr16)
+                .is_none(),
+            _ => false,
+        });
+        if !needs_fix {
+            continue;
+        }
+        let old_insts = std::mem::take(&mut func.blocks[bi].insts);
+        let mut new_insts = Vec::with_capacity(old_insts.len() + 2);
+        for mut inst in old_insts {
+            match &mut inst {
+                VmirInst::LoadInd8 { base, disp, .. } | VmirInst::StoreInd8 { base, disp, .. }
+                    if *disp != 0
+                        && func.vregs[base.0 as usize]
+                            .class
+                            .intersect(RegClass::Index16)
+                            .is_none() =>
+                {
+                    let orig = *base;
+                    let tmp = func.new_vreg(RegClass::Index16);
+                    new_insts.push(VmirInst::Mov16 {
+                        dst: tmp,
+                        src: orig,
+                    });
+                    *base = tmp;
+                }
+                VmirInst::LoadInd16 { base, .. }
+                    if func.vregs[base.0 as usize]
+                        .class
+                        .intersect(RegClass::Index16)
+                        .is_none() =>
+                {
+                    let orig = *base;
+                    let tmp = func.new_vreg(RegClass::Index16);
+                    new_insts.push(VmirInst::Mov16 {
+                        dst: tmp,
+                        src: orig,
+                    });
+                    *base = tmp;
+                }
+                VmirInst::StoreInd16 { base, src, .. } => {
+                    if func.vregs[base.0 as usize]
+                        .class
+                        .intersect(RegClass::Index16)
+                        .is_none()
+                    {
+                        let orig = *base;
+                        let tmp = func.new_vreg(RegClass::Index16);
+                        new_insts.push(VmirInst::Mov16 {
+                            dst: tmp,
+                            src: orig,
+                        });
+                        *base = tmp;
+                    }
+                    if func.vregs[src.0 as usize]
+                        .class
+                        .intersect(RegClass::Gpr16)
+                        .is_none()
+                    {
+                        let orig = *src;
+                        let tmp = func.new_vreg(RegClass::Gpr16);
+                        new_insts.push(VmirInst::Mov16 {
+                            dst: tmp,
+                            src: orig,
+                        });
+                        *src = tmp;
+                    }
+                }
+                VmirInst::PairSplit { src, .. }
+                    if func.vregs[src.0 as usize]
+                        .class
+                        .intersect(RegClass::Gpr16)
+                        .is_none() =>
+                {
+                    let orig = *src;
+                    let tmp = func.new_vreg(RegClass::Gpr16);
+                    new_insts.push(VmirInst::Mov16 {
+                        dst: tmp,
+                        src: orig,
+                    });
+                    *src = tmp;
+                }
+                _ => {}
+            }
+            new_insts.push(inst);
+        }
+        func.blocks[bi].insts = new_insts;
+    }
+}
+
+fn emit_mov(width: VRegWidth, dst: VReg, src: VReg) -> VmirInst {
+    match width {
+        VRegWidth::W8 => VmirInst::Mov8 { dst, src },
+        VRegWidth::W16 => VmirInst::Mov16 { dst, src },
+    }
+}
+
+/// Inserts decoupled fixed-class virtual registers at entry-param, `Call`, `CallInd`,
+/// `InlineAsm`, and `Ret` ABI boundaries (with hints on user vregs so coalescing removes
+/// zero-cost copies) so values crossing clobbering calls or multi-call sites never get trapped
+/// in contradictory fixed-class constraints.
+pub(super) fn normalize_abi_boundaries(func: &mut VmirFunction) {
+    // Decouple entry parameters into fixed-class entry vregs + initial moves at `bb0` start.
+    if !func.entry_params.is_empty() && !func.blocks.is_empty() {
+        let mut entry_moves = Vec::new();
+        let mut entry_params = std::mem::take(&mut func.entry_params);
+        for (v, loc) in &mut entry_params {
+            if let Some(fcls) = fixed_class_for(*loc)
+                && func.vregs[v.0 as usize].class != fcls
+            {
+                let orig = *v;
+                if func.vregs[orig.0 as usize].hint.is_none() {
+                    func.vregs[orig.0 as usize].hint = Some(*loc);
+                }
+                let tmp = func.new_vreg(fcls);
+                entry_moves.push(emit_mov(fcls.width(), orig, tmp));
+                *v = tmp;
+            }
+        }
+        func.entry_params = entry_params;
+        if !entry_moves.is_empty() {
+            let old = std::mem::take(&mut func.blocks[0].insts);
+            entry_moves.extend(old);
+            func.blocks[0].insts = entry_moves;
+        }
+    }
+
+    let nb = func.blocks.len();
+    for bi in 0..nb {
+        let old_insts = std::mem::take(&mut func.blocks[bi].insts);
+        let mut new_insts = Vec::with_capacity(old_insts.len());
+        for mut inst in old_insts {
+            let mut post_moves = Vec::new();
+            match &mut inst {
+                VmirInst::Call { args, rets, .. }
+                | VmirInst::CallInd { args, rets, .. }
+                | VmirInst::InlineAsm {
+                    uses: args,
+                    defs: rets,
+                    ..
+                } => {
+                    for (v, loc) in args.iter_mut() {
+                        if let Some(fcls) = fixed_class_for(*loc)
+                            && func.vregs[v.0 as usize].class != fcls
+                        {
+                            let orig = *v;
+                            if func.vregs[orig.0 as usize].hint.is_none() {
+                                func.vregs[orig.0 as usize].hint = Some(*loc);
+                            }
+                            let tmp = func.new_vreg(fcls);
+                            new_insts.push(emit_mov(fcls.width(), tmp, orig));
+                            *v = tmp;
+                        }
+                    }
+                    for (v, loc) in rets.iter_mut() {
+                        if let Some(fcls) = fixed_class_for(*loc)
+                            && func.vregs[v.0 as usize].class != fcls
+                        {
+                            let orig = *v;
+                            if func.vregs[orig.0 as usize].hint.is_none() {
+                                func.vregs[orig.0 as usize].hint = Some(*loc);
+                            }
+                            let tmp = func.new_vreg(fcls);
+                            post_moves.push(emit_mov(fcls.width(), orig, tmp));
+                            *v = tmp;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            new_insts.push(inst);
+            new_insts.extend(post_moves);
+        }
+
+        let mut term = std::mem::replace(&mut func.blocks[bi].term, VmirTerm::Unreachable);
+        if let VmirTerm::Ret { vals, .. } = &mut term {
+            for (v, loc) in vals.iter_mut() {
+                if let Some(fcls) = fixed_class_for(*loc)
+                    && func.vregs[v.0 as usize].class != fcls
+                {
+                    let orig = *v;
+                    if func.vregs[orig.0 as usize].hint.is_none() {
+                        func.vregs[orig.0 as usize].hint = Some(*loc);
+                    }
+                    let tmp = func.new_vreg(fcls);
+                    new_insts.push(emit_mov(fcls.width(), tmp, orig));
+                    *v = tmp;
+                }
+            }
+        }
+        func.blocks[bi].term = term;
+        func.blocks[bi].insts = new_insts;
+    }
+}
+
+/// Inserts a copy before any two-address hard-tied instruction (`Alu8`, `Add16`, `AdcHl`, `SbcHl`,
+/// `Neg`, `Cpl`, rotates, `Djnz`) whenever `lhs` is still live after the instruction (and `lhs !=
+/// dst`) or `lhs` has an incompatible register class with `dst` (or the op's required class).
+/// Also decouples `Add16`/`AdcHl`/`SbcHl` `rhs` when `rhs != lhs` is constrained to `HL`/`IX`/`IY`
+/// so Z80 never hits an uncolorable `add ix, hl` or `add hl, ix` conflict.
+pub(super) fn normalize_two_address_ops(func: &mut VmirFunction, cfg: &RegAllocConfig) {
+    let vcfg = VmirCfg::build(func);
+    let liveness = VmirLiveness::compute(func, &vcfg);
+    let add16_dst_cls = if cfg.has_index_regs {
+        RegClass::Ptr16
+    } else {
+        RegClass::Hl16
+    };
+
+    let nb = func.blocks.len();
+    for bi in 0..nb {
+        // Compute live-after for every instruction in `bi` via a quick reverse pass.
+        let n_insts = func.blocks[bi].insts.len();
+        let mut live = liveness.live_out[bi].clone();
+        let mut djnz_needs_copy = false;
+        if let VmirTerm::Djnz {
+            counter_in,
+            counter_out,
+            ..
+        } = func.blocks[bi].term
+        {
+            let ci = counter_in.0 as usize;
+            let co = counter_out.0 as usize;
+            if ci != co && live.contains(ci) {
+                djnz_needs_copy = true;
+            }
+            live.remove(co);
+            live.insert(ci);
+        } else {
+            func.blocks[bi].term.for_each_use(|v| {
+                live.insert(v.0 as usize);
+            });
+        }
+
+        let mut need_pre_copy = vec![false; n_insts];
+        let mut need_rhs_copy = vec![false; n_insts];
+        for ii in (0..n_insts).rev() {
+            let inst = &func.blocks[bi].insts[ii];
+            let hard_req: Option<(VReg, VReg, RegClass)> = match *inst {
+                VmirInst::Alu8 {
+                    dst: Some(d), lhs, ..
+                }
+                | VmirInst::Neg { dst: d, src: lhs }
+                | VmirInst::Cpl { dst: d, src: lhs }
+                | VmirInst::Rlca { dst: d, src: lhs }
+                | VmirInst::Rrca { dst: d, src: lhs }
+                | VmirInst::Rla { dst: d, src: lhs }
+                | VmirInst::Rra { dst: d, src: lhs } => Some((d, lhs, RegClass::Acc8)),
+                VmirInst::Add16 { dst: d, lhs, rhs } => {
+                    if rhs != lhs
+                        && func.vregs[rhs.0 as usize]
+                            .class
+                            .intersect(RegClass::BcDe16)
+                            .is_none()
+                    {
+                        need_rhs_copy[ii] = true;
+                    }
+                    Some((d, lhs, add16_dst_cls))
+                }
+                VmirInst::AdcHl { dst: d, lhs, rhs } | VmirInst::SbcHl { dst: d, lhs, rhs } => {
+                    if rhs != lhs
+                        && func.vregs[rhs.0 as usize]
+                            .class
+                            .intersect(RegClass::BcDe16)
+                            .is_none()
+                    {
+                        need_rhs_copy[ii] = true;
+                    }
+                    Some((d, lhs, RegClass::Hl16))
+                }
+                _ => None,
+            };
+            if let Some((d, lhs, req_cls)) = hard_req {
+                let di = d.0 as usize;
+                let li = lhs.0 as usize;
+                let d_eff = func.vregs[di].class.intersect(req_cls).unwrap_or(req_cls);
+                let class_conflict = d_eff.intersect(func.vregs[li].class).is_none();
+                if (li != di && live.contains(li)) || class_conflict {
+                    need_pre_copy[ii] = true;
+                }
+            }
+            inst.for_each_def(|v| {
+                live.remove(v.0 as usize);
+            });
+            inst.for_each_use(|v| {
+                live.insert(v.0 as usize);
+            });
+        }
+
+        if need_pre_copy.iter().any(|&b| b) || need_rhs_copy.iter().any(|&b| b) || djnz_needs_copy {
+            let old_insts = std::mem::take(&mut func.blocks[bi].insts);
+            let mut new_insts = Vec::with_capacity(old_insts.len() + 2);
+            for (ii, mut inst) in old_insts.into_iter().enumerate() {
+                if need_pre_copy[ii] {
+                    match &mut inst {
+                        VmirInst::Alu8 {
+                            dst: Some(d), lhs, ..
+                        }
+                        | VmirInst::Neg { dst: d, src: lhs }
+                        | VmirInst::Cpl { dst: d, src: lhs }
+                        | VmirInst::Rlca { dst: d, src: lhs }
+                        | VmirInst::Rrca { dst: d, src: lhs }
+                        | VmirInst::Rla { dst: d, src: lhs }
+                        | VmirInst::Rra { dst: d, src: lhs } => {
+                            let dcls = func.vregs[d.0 as usize]
+                                .class
+                                .intersect(RegClass::Acc8)
+                                .unwrap_or(RegClass::Acc8);
+                            let orig = *lhs;
+                            let tmp = func.new_vreg(dcls);
+                            new_insts.push(VmirInst::Mov8 {
+                                dst: tmp,
+                                src: orig,
+                            });
+                            *lhs = tmp;
+                        }
+                        VmirInst::Add16 { dst: d, lhs, .. } => {
+                            let dcls = func.vregs[d.0 as usize]
+                                .class
+                                .intersect(add16_dst_cls)
+                                .unwrap_or(add16_dst_cls);
+                            let orig = *lhs;
+                            let tmp = func.new_vreg(dcls);
+                            new_insts.push(VmirInst::Mov16 {
+                                dst: tmp,
+                                src: orig,
+                            });
+                            *lhs = tmp;
+                        }
+                        VmirInst::AdcHl { dst: d, lhs, .. }
+                        | VmirInst::SbcHl { dst: d, lhs, .. } => {
+                            let dcls = func.vregs[d.0 as usize]
+                                .class
+                                .intersect(RegClass::Hl16)
+                                .unwrap_or(RegClass::Hl16);
+                            let orig = *lhs;
+                            let tmp = func.new_vreg(dcls);
+                            new_insts.push(VmirInst::Mov16 {
+                                dst: tmp,
+                                src: orig,
+                            });
+                            *lhs = tmp;
+                        }
+                        _ => {}
+                    }
+                }
+                if need_rhs_copy[ii] {
+                    match &mut inst {
+                        VmirInst::Add16 { rhs, .. }
+                        | VmirInst::AdcHl { rhs, .. }
+                        | VmirInst::SbcHl { rhs, .. } => {
+                            let orig = *rhs;
+                            let tmp = func.new_vreg(RegClass::BcDe16);
+                            new_insts.push(VmirInst::Mov16 {
+                                dst: tmp,
+                                src: orig,
+                            });
+                            *rhs = tmp;
+                        }
+                        _ => {}
+                    }
+                }
+                new_insts.push(inst);
+            }
+            if djnz_needs_copy
+                && let VmirTerm::Djnz {
+                    counter_in,
+                    counter_out,
+                    ..
+                } = func.blocks[bi].term
+            {
+                let dcls = func.vregs[counter_out.0 as usize].class;
+                let tmp = func.new_vreg(dcls);
+                new_insts.push(VmirInst::Mov8 {
+                    dst: tmp,
+                    src: counter_in,
+                });
+                if let VmirTerm::Djnz { counter_in: ci, .. } = &mut func.blocks[bi].term {
+                    *ci = tmp;
+                }
+            }
+            func.blocks[bi].insts = new_insts;
+        }
+    }
+}

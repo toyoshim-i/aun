@@ -1,0 +1,584 @@
+//! Spill/rematerialization rewriting for uncolorable virtual registers.
+
+use super::super::liveness::{RematOp, VmirCfg, VmirLiveness};
+use super::super::*;
+use super::{RegAllocStats, fixed_class_for, is_acc_class, is_pure_flagless_inst};
+use std::collections::{HashMap, HashSet};
+
+/// Rewrites every spilled virtual register via rematerialization or explicit abstract
+/// `FrameSlotId` loads/stores (choosing `Alu8` `(hl)` folding or `FrameAddr`+`LoadInd8` whenever
+/// `A` is occupied so zero hidden clobbers are introduced).
+pub(super) fn rewrite_spills(
+    func: &mut VmirFunction,
+    vcfg: &VmirCfg,
+    liveness: &VmirLiveness,
+    spilled: &[VReg],
+    stats: &mut RegAllocStats,
+) -> Result<(), String> {
+    let spill_set: HashSet<VReg> = spilled.iter().copied().collect();
+    let mut remat_map: HashMap<VReg, RematOp> = HashMap::new();
+    let mut slot_map: HashMap<VReg, FrameSlotId> = HashMap::new();
+
+    // Count actual uses so a dead spilled vreg never allocates a RAM spill slot.
+    let mut use_counts: HashMap<VReg, usize> = HashMap::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            inst.for_each_use(|u| {
+                *use_counts.entry(u).or_insert(0) += 1;
+            });
+        }
+        bb.term.for_each_use(|u| {
+            *use_counts.entry(u).or_insert(0) += 1;
+        });
+    }
+
+    for &v in spilled {
+        if use_counts.get(&v).copied().unwrap_or(0) == 0 {
+            continue;
+        }
+        if let Some(op) = liveness.is_rematerializable(v) {
+            remat_map.insert(v, op.clone());
+            stats.remats += 1;
+        } else {
+            let sid = if let Some(home) = func.vregs[v.0 as usize].home_slot {
+                home
+            } else {
+                let sz = match func.vregs[v.0 as usize].width {
+                    VRegWidth::W8 => 1,
+                    VRegWidth::W16 => 2,
+                };
+                func.new_frame_slot(sz, FrameSlotKind::Spill, format!("spill_v{}", v.0), false)
+            };
+            slot_map.insert(v, sid);
+            stats.spills += 1;
+        }
+    }
+
+    // If an entry parameter is spilled, store it into its frame slot at entry block 0.
+    let mut entry_spills: Vec<(VReg, FrameSlotId, VRegWidth)> = Vec::new();
+    let mut entry_params = std::mem::take(&mut func.entry_params);
+    for (v, loc) in &mut entry_params {
+        if let Some(&sid) = slot_map.get(v) {
+            let w = func.vregs[v.0 as usize].width;
+            let fcls = fixed_class_for(*loc).unwrap_or(func.vregs[v.0 as usize].class);
+            let tmp = func.new_vreg(fcls);
+            *v = tmp;
+            entry_spills.push((tmp, sid, w));
+        }
+    }
+    func.entry_params = entry_params;
+
+    let nb = func.blocks.len();
+    for bi in 0..nb {
+        // Compute whether any `Acc8` vreg is live across each instruction in `bi`, and which
+        // spilled defs are actually live after their defining instruction (preventing dead stores).
+        let n_insts = func.blocks[bi].insts.len();
+        let mut acc_live_after = vec![false; n_insts];
+        let mut spilled_defs_live = vec![Vec::<VReg>::new(); n_insts];
+        let mut live = liveness.live_out[bi].clone();
+        func.blocks[bi].term.for_each_def(|v| {
+            live.remove(v.0 as usize);
+        });
+        func.blocks[bi].term.for_each_use(|v| {
+            live.insert(v.0 as usize);
+        });
+        for ii in (0..n_insts).rev() {
+            let inst = &func.blocks[bi].insts[ii];
+            let mut has_acc = false;
+            for vi in live.iter() {
+                if !spill_set.contains(&VReg(vi as u32))
+                    && matches!(
+                        func.vregs[vi].class,
+                        RegClass::Acc8 | RegClass::Fixed8(PhysReg8::A | PhysReg8::AAlt)
+                    )
+                {
+                    has_acc = true;
+                    break;
+                }
+            }
+            acc_live_after[ii] = has_acc;
+            inst.for_each_def(|v| {
+                if slot_map.contains_key(&v) && live.contains(v.0 as usize) {
+                    spilled_defs_live[ii].push(v);
+                }
+            });
+            inst.for_each_def(|v| {
+                live.remove(v.0 as usize);
+            });
+            inst.for_each_use(|v| {
+                live.insert(v.0 as usize);
+            });
+        }
+
+        let old_insts = std::mem::take(&mut func.blocks[bi].insts);
+        let mut new_insts = Vec::with_capacity(old_insts.len() + 8);
+
+        if bi == 0 {
+            for (tmp, sid, w) in &entry_spills {
+                emit_spill_store(func, &mut new_insts, *tmp, *sid, *w, false);
+            }
+        }
+
+        for (ii, mut inst) in old_insts.into_iter().enumerate() {
+            // Drop original definitions of rematerializable vregs (uses will rematerialize locally).
+            let mut is_remat_def = false;
+            inst.for_each_def(|d| {
+                if remat_map.contains_key(&d) {
+                    is_remat_def = true;
+                }
+            });
+            if is_remat_def {
+                continue;
+            }
+
+            // Special fast Z80 folding: `Alu8 { lhs, rhs: VOp8::VReg(v) }` with spilled or
+            // global-remat `v != lhs` folds directly into `Imm(k)` / `FrameAddr`/`Const16` + `(hl)`.
+            if let VmirInst::Alu8 {
+                lhs,
+                rhs: rhs @ VOp8::VReg(_),
+                ..
+            } = &mut inst
+                && let VOp8::VReg(rv) = *rhs
+                && rv != *lhs
+            {
+                if let Some(RematOp::Const8(k)) = remat_map.get(&rv) {
+                    *rhs = VOp8::Imm(*k);
+                } else if let Some(RematOp::LoadMem8(sym)) = remat_map.get(&rv) {
+                    let v_ptr = func.new_unspillable_vreg(RegClass::Ptr16);
+                    new_insts.push(VmirInst::Const16 {
+                        dst: v_ptr,
+                        val: sym.clone(),
+                    });
+                    *rhs = VOp8::Ind {
+                        base: v_ptr,
+                        disp: 0,
+                    };
+                } else if let Some(&sid) = slot_map.get(&rv) {
+                    let v_ptr = func.new_unspillable_vreg(RegClass::Ptr16);
+                    new_insts.push(VmirInst::FrameAddr {
+                        dst: v_ptr,
+                        slot: sid,
+                        offset: 0,
+                    });
+                    *rhs = VOp8::Ind {
+                        base: v_ptr,
+                        disp: 0,
+                    };
+                }
+            }
+
+            let inst_uses_acc = matches!(
+                inst,
+                VmirInst::Alu8 { .. }
+                    | VmirInst::Neg { .. }
+                    | VmirInst::Cpl { .. }
+                    | VmirInst::Rlca { .. }
+                    | VmirInst::Rrca { .. }
+                    | VmirInst::Rla { .. }
+                    | VmirInst::Rra { .. }
+                    | VmirInst::LoadFrame8 { .. }
+                    | VmirInst::StoreFrame8 { .. }
+                    | VmirInst::LoadMem8 { .. }
+                    | VmirInst::StoreMem8 { .. }
+                    | VmirInst::PortIn { .. }
+                    | VmirInst::PortOut { .. }
+            );
+            let a_busy = acc_live_after[ii] || inst_uses_acc;
+
+            // Reload every spilled/remat USE into a fresh tiny-live-range vreg.
+            let mut use_repl: HashMap<VReg, VReg> = HashMap::new();
+            let mut uses_list = Vec::new();
+            inst.for_each_use(|u| uses_list.push(u));
+            for u in uses_list {
+                if !spill_set.contains(&u) || use_repl.contains_key(&u) {
+                    continue;
+                }
+                let u_cls = func.vregs[u.0 as usize].class;
+                let u_w = func.vregs[u.0 as usize].width;
+                let tmp = func.new_unspillable_vreg(u_cls);
+                if let Some(op) = remat_map.get(&u) {
+                    emit_remat(func, &mut new_insts, tmp, op, a_busy);
+                } else if let Some(&sid) = slot_map.get(&u) {
+                    let via_ptr = a_busy && u_w == VRegWidth::W8 && u_cls != RegClass::Acc8;
+                    emit_spill_load(func, &mut new_insts, tmp, sid, u_w, via_ptr);
+                }
+                use_repl.insert(u, tmp);
+            }
+
+            // Drop pure definitions whose only def is dead and spilled.
+            if is_pure_flagless_inst(&inst) {
+                let mut any_live_def = false;
+                let mut any_def = false;
+                inst.for_each_def(|d| {
+                    any_def = true;
+                    if !spill_set.contains(&d) || spilled_defs_live[ii].contains(&d) {
+                        any_live_def = true;
+                    }
+                });
+                if any_def && !any_live_def {
+                    continue;
+                }
+            }
+
+            // Prepare fresh tiny-live-range vregs for every spilled DEF.
+            let mut def_repl: HashMap<VReg, (VReg, FrameSlotId, VRegWidth, bool)> = HashMap::new();
+            let mut defs_list = Vec::new();
+            inst.for_each_def(|d| defs_list.push(d));
+            for d in defs_list {
+                if let Some(&sid) = slot_map.get(&d)
+                    && !def_repl.contains_key(&d)
+                {
+                    let d_cls = func.vregs[d.0 as usize].class;
+                    let d_w = func.vregs[d.0 as usize].width;
+                    let tmp = if let Some(&u_tmp) = use_repl.get(&d) {
+                        u_tmp
+                    } else {
+                        func.new_unspillable_vreg(d_cls)
+                    };
+                    let is_live = spilled_defs_live[ii].contains(&d);
+                    def_repl.insert(d, (tmp, sid, d_w, is_live));
+                }
+            }
+
+            rewrite_inst_vregs(&mut inst, &use_repl, &def_repl);
+            new_insts.push(inst);
+
+            for (_, (tmp, sid, w, is_live)) in def_repl {
+                if !is_live {
+                    continue;
+                }
+                let t_cls = func.vregs[tmp.0 as usize].class;
+                let via_ptr = acc_live_after[ii] && w == VRegWidth::W8 && t_cls != RegClass::Acc8;
+                emit_spill_store(func, &mut new_insts, tmp, sid, w, via_ptr);
+            }
+        }
+
+        // Rewrite spilled/remat uses in the block terminator.
+        let mut term_uses = Vec::new();
+        func.blocks[bi].term.for_each_use(|u| term_uses.push(u));
+        let mut term_repl: HashMap<VReg, VReg> = HashMap::new();
+        for u in term_uses {
+            if !spill_set.contains(&u) || term_repl.contains_key(&u) {
+                continue;
+            }
+            let u_cls = func.vregs[u.0 as usize].class;
+            let u_w = func.vregs[u.0 as usize].width;
+            let tmp = func.new_unspillable_vreg(u_cls);
+            if let Some(op) = remat_map.get(&u) {
+                emit_remat(func, &mut new_insts, tmp, op, false);
+            } else if let Some(&sid) = slot_map.get(&u) {
+                emit_spill_load(func, &mut new_insts, tmp, sid, u_w, false);
+            }
+            term_repl.insert(u, tmp);
+        }
+        if !term_repl.is_empty() {
+            match &mut func.blocks[bi].term {
+                VmirTerm::Djnz {
+                    counter_in,
+                    counter_out,
+                    ..
+                } => {
+                    if let Some(&t) = term_repl.get(counter_in) {
+                        *counter_in = t;
+                    }
+                    if let Some(&t) = term_repl.get(counter_out) {
+                        *counter_out = t;
+                    }
+                }
+                VmirTerm::Ret { vals, .. } => {
+                    for (v, _) in vals.iter_mut() {
+                        if let Some(&t) = term_repl.get(v) {
+                            *v = t;
+                        }
+                    }
+                }
+                VmirTerm::JpInd(v) => {
+                    if let Some(&t) = term_repl.get(v) {
+                        *v = t;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        func.blocks[bi].insts = new_insts;
+    }
+
+    let _ = vcfg;
+    Ok(())
+}
+
+fn emit_remat(
+    func: &mut VmirFunction,
+    out: &mut Vec<VmirInst>,
+    dst: VReg,
+    op: &RematOp,
+    a_busy: bool,
+) {
+    match op {
+        RematOp::Const8(val) => out.push(VmirInst::Const8 { dst, val: *val }),
+        RematOp::Const16(val) => out.push(VmirInst::Const16 {
+            dst,
+            val: val.clone(),
+        }),
+        RematOp::FrameAddr(slot, offset) => out.push(VmirInst::FrameAddr {
+            dst,
+            slot: *slot,
+            offset: *offset,
+        }),
+        RematOp::LoadMem8(addr) => {
+            if is_acc_class(func.vregs[dst.0 as usize].class) {
+                out.push(VmirInst::LoadMem8 {
+                    dst,
+                    addr: addr.clone(),
+                });
+            } else if a_busy {
+                let ptr = func.new_unspillable_vreg(RegClass::Ptr16);
+                out.push(VmirInst::Const16 {
+                    dst: ptr,
+                    val: addr.clone(),
+                });
+                out.push(VmirInst::LoadInd8 {
+                    dst,
+                    base: ptr,
+                    disp: 0,
+                });
+            } else {
+                let acc = func.new_unspillable_vreg(RegClass::Acc8);
+                out.push(VmirInst::LoadMem8 {
+                    dst: acc,
+                    addr: addr.clone(),
+                });
+                out.push(VmirInst::Mov8 { dst, src: acc });
+            }
+        }
+        RematOp::LoadMem16(addr) => out.push(VmirInst::LoadMem16 {
+            dst,
+            addr: addr.clone(),
+        }),
+    }
+}
+
+fn emit_spill_load(
+    func: &mut VmirFunction,
+    out: &mut Vec<VmirInst>,
+    dst: VReg,
+    slot: FrameSlotId,
+    width: VRegWidth,
+    via_ptr: bool,
+) {
+    match width {
+        VRegWidth::W16 => out.push(VmirInst::LoadFrame16 {
+            dst,
+            slot,
+            offset: 0,
+        }),
+        VRegWidth::W8 => {
+            if func.vregs[dst.0 as usize].class == RegClass::Acc8 {
+                out.push(VmirInst::LoadFrame8 {
+                    dst,
+                    slot,
+                    offset: 0,
+                });
+            } else if via_ptr {
+                let ptr = func.new_unspillable_vreg(RegClass::Ptr16);
+                out.push(VmirInst::FrameAddr {
+                    dst: ptr,
+                    slot,
+                    offset: 0,
+                });
+                out.push(VmirInst::LoadInd8 {
+                    dst,
+                    base: ptr,
+                    disp: 0,
+                });
+            } else {
+                let acc = func.new_unspillable_vreg(RegClass::Acc8);
+                out.push(VmirInst::LoadFrame8 {
+                    dst: acc,
+                    slot,
+                    offset: 0,
+                });
+                out.push(VmirInst::Mov8 { dst, src: acc });
+            }
+        }
+    }
+}
+
+fn emit_spill_store(
+    func: &mut VmirFunction,
+    out: &mut Vec<VmirInst>,
+    src: VReg,
+    slot: FrameSlotId,
+    width: VRegWidth,
+    via_ptr: bool,
+) {
+    match width {
+        VRegWidth::W16 => out.push(VmirInst::StoreFrame16 {
+            slot,
+            offset: 0,
+            src,
+        }),
+        VRegWidth::W8 => {
+            if func.vregs[src.0 as usize].class == RegClass::Acc8 {
+                out.push(VmirInst::StoreFrame8 {
+                    slot,
+                    offset: 0,
+                    src,
+                });
+            } else if via_ptr {
+                let ptr = func.new_unspillable_vreg(RegClass::Ptr16);
+                out.push(VmirInst::FrameAddr {
+                    dst: ptr,
+                    slot,
+                    offset: 0,
+                });
+                out.push(VmirInst::StoreInd8 {
+                    base: ptr,
+                    disp: 0,
+                    src: VOp8::VReg(src),
+                });
+            } else {
+                let acc = func.new_unspillable_vreg(RegClass::Acc8);
+                out.push(VmirInst::Mov8 { dst: acc, src });
+                out.push(VmirInst::StoreFrame8 {
+                    slot,
+                    offset: 0,
+                    src: acc,
+                });
+            }
+        }
+    }
+}
+
+fn rewrite_inst_vregs(
+    inst: &mut VmirInst,
+    use_repl: &HashMap<VReg, VReg>,
+    def_repl: &HashMap<VReg, (VReg, FrameSlotId, VRegWidth, bool)>,
+) {
+    let ru = |v: &mut VReg| {
+        if let Some(&t) = use_repl.get(v) {
+            *v = t;
+        }
+    };
+    let rd = |v: &mut VReg| {
+        if let Some(&(t, _, _, _)) = def_repl.get(v) {
+            *v = t;
+        }
+    };
+    let rop = |op: &mut VOp8| match op {
+        VOp8::VReg(v) => ru(v),
+        VOp8::Ind { base, .. } => ru(base),
+        VOp8::Imm(_) => {}
+    };
+    match inst {
+        VmirInst::Mov8 { dst, src }
+        | VmirInst::Mov16 { dst, src }
+        | VmirInst::Inc8 { dst, src }
+        | VmirInst::Dec8 { dst, src }
+        | VmirInst::Inc16 { dst, src }
+        | VmirInst::Dec16 { dst, src }
+        | VmirInst::Shift8 { dst, src, .. }
+        | VmirInst::Set { dst, src, .. }
+        | VmirInst::Res { dst, src, .. }
+        | VmirInst::Neg { dst, src }
+        | VmirInst::Cpl { dst, src }
+        | VmirInst::Rlca { dst, src }
+        | VmirInst::Rrca { dst, src }
+        | VmirInst::Rla { dst, src }
+        | VmirInst::Rra { dst, src } => {
+            ru(src);
+            rd(dst);
+        }
+        VmirInst::Const8 { dst, .. }
+        | VmirInst::Const16 { dst, .. }
+        | VmirInst::FrameAddr { dst, .. }
+        | VmirInst::LoadFrame8 { dst, .. }
+        | VmirInst::LoadFrame16 { dst, .. }
+        | VmirInst::LoadMem8 { dst, .. }
+        | VmirInst::LoadMem16 { dst, .. }
+        | VmirInst::Pop16(dst)
+        | VmirInst::PortIn { dst, .. } => rd(dst),
+        VmirInst::StoreFrame8 { src, .. }
+        | VmirInst::StoreFrame16 { src, .. }
+        | VmirInst::StoreMem8 { src, .. }
+        | VmirInst::StoreMem16 { src, .. }
+        | VmirInst::Push16(src)
+        | VmirInst::PortOut { src, .. } => ru(src),
+        VmirInst::LoadInd8 { dst, base, .. } | VmirInst::LoadInd16 { dst, base, .. } => {
+            ru(base);
+            rd(dst);
+        }
+        VmirInst::StoreInd8 { base, src, .. } => {
+            ru(base);
+            rop(src);
+        }
+        VmirInst::StoreInd16 { base, src, .. } => {
+            ru(base);
+            ru(src);
+        }
+        VmirInst::Alu8 { dst, lhs, rhs, .. } => {
+            ru(lhs);
+            rop(rhs);
+            if let Some(d) = dst {
+                rd(d);
+            }
+        }
+        VmirInst::Add16 { dst, lhs, rhs }
+        | VmirInst::AdcHl { dst, lhs, rhs }
+        | VmirInst::SbcHl { dst, lhs, rhs } => {
+            ru(lhs);
+            ru(rhs);
+            rd(dst);
+        }
+        VmirInst::Bit { target, .. } => rop(target),
+        VmirInst::PairSplit { hi, lo, src } => {
+            ru(src);
+            rd(hi);
+            rd(lo);
+        }
+        VmirInst::PairJoin { dst, hi, lo } => {
+            ru(hi);
+            ru(lo);
+            rd(dst);
+        }
+        VmirInst::Call { args, rets, .. } => {
+            for (v, _) in args.iter_mut() {
+                ru(v);
+            }
+            for (v, _) in rets.iter_mut() {
+                rd(v);
+            }
+        }
+        VmirInst::CallInd {
+            target, args, rets, ..
+        } => {
+            ru(target);
+            for (v, _) in args.iter_mut() {
+                ru(v);
+            }
+            for (v, _) in rets.iter_mut() {
+                rd(v);
+            }
+        }
+        VmirInst::InlineAsm { uses, defs, .. } => {
+            for (v, _) in uses.iter_mut() {
+                ru(v);
+            }
+            for (v, _) in defs.iter_mut() {
+                rd(v);
+            }
+        }
+        VmirInst::PushAf(_)
+        | VmirInst::PopAf(_)
+        | VmirInst::ClearCarry
+        | VmirInst::ExAf
+        | VmirInst::Exx
+        | VmirInst::ExDeHl
+        | VmirInst::Ldi
+        | VmirInst::Ldir
+        | VmirInst::Di
+        | VmirInst::Ei
+        | VmirInst::Nop => {}
+    }
+}
