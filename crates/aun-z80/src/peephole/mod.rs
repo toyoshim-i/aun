@@ -707,8 +707,17 @@ fn optimize_chunk_intra(
         let (next, changed1) = run_pass(&lines);
         let (next, changed1_bit) = bit_ops::run_pass(&next);
         let changed1 = changed1 || changed1_bit;
-        let (next, changed1a) = eliminate_redundant_index_reg_copies(&next);
-        let (next, changed1a2) = rewrite_live_ix_ram_reloads(&next);
+        let has_idx = context::ChunkFeatures::scan(&next).has_index_reg;
+        let (next, changed1a) = if has_idx {
+            eliminate_redundant_index_reg_copies(&next)
+        } else {
+            (next, false)
+        };
+        let (next, changed1a2) = if has_idx {
+            rewrite_live_ix_ram_reloads(&next)
+        } else {
+            (next, false)
+        };
         let (next, changed1a3) = fuse_bool_materialization_branches(&next);
         let (next, changed1a6) =
             opt_wave::eliminate_ram_pair_bounces(&next, fn_private_ranges, fn_sb_ranges);

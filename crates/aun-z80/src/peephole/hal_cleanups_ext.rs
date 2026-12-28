@@ -756,29 +756,43 @@ pub(super) fn cleanup_hal_714_patterns(
         out.push(lines[cursor].clone());
         cursor += 1;
     }
-    let out = super::hal_cleanups_742::demote_sequential_ix_reads_to_hl(
-        &out,
-        size_mode,
-        &fn_clobbers,
-        &fn_no_hl_input,
-    );
-    let out = super::hal_cleanups_742::hoist_invariant_ram_byte_in_call_loop(
-        &out,
-        fn_private_ranges,
-        &fn_clobbers,
-        &fn_kills_a,
-        &fn_no_hl_input,
-        &fn_no_mem_write,
-    );
-    let out = super::hal_cleanups_742::keep_outer_loop_idx_cursor_via_push_pop(
-        &out,
-        fn_private_ranges,
-        &fn_clobbers,
-        &fn_kills_a,
-        &fn_no_hl_input,
-        &fn_no_mem_write,
-    );
-    super::hal_cleanups_742::eliminate_leaf_ram_word_spills(&out, fn_private_ranges, no_bc_fns)
+    let feat = super::context::ChunkFeatures::scan(&out);
+    if feat.has_index_reg {
+        out = super::hal_cleanups_742::demote_sequential_ix_reads_to_hl(
+            &out,
+            size_mode,
+            &fn_clobbers,
+            &fn_no_hl_input,
+        );
+    }
+    if feat.has_backedge && !fn_private_ranges.is_empty() {
+        out = super::hal_cleanups_742::hoist_invariant_ram_byte_in_call_loop(
+            &out,
+            fn_private_ranges,
+            &fn_clobbers,
+            &fn_kills_a,
+            &fn_no_hl_input,
+            &fn_no_mem_write,
+        );
+        if super::context::ChunkFeatures::scan(&out).has_index_reg {
+            out = super::hal_cleanups_742::keep_outer_loop_idx_cursor_via_push_pop(
+                &out,
+                fn_private_ranges,
+                &fn_clobbers,
+                &fn_kills_a,
+                &fn_no_hl_input,
+                &fn_no_mem_write,
+            );
+        }
+    }
+    if !fn_private_ranges.is_empty() {
+        out = super::hal_cleanups_742::eliminate_leaf_ram_word_spills(
+            &out,
+            fn_private_ranges,
+            no_bc_fns,
+        );
+    }
+    out
 }
 
 /// Issue #721: sinks a redundant `ld (M), hl` store after a zero-guarded `u16` decrement
@@ -786,6 +800,14 @@ pub(super) fn cleanup_hal_714_patterns(
 /// above `L:` so the saturated zero path skips the no-op store and `optimize_cfg` can fold
 /// `jr z, L; ...; L: ret` into `ret z`.
 pub(super) fn sink_sat16_store_above_zero_join(lines: &[LirLine]) -> (LineBuffer, bool) {
+    if !lines.iter().any(|l| {
+        matches!(
+            l.item,
+            LirItem::Inst(LirInst::St16Mem { src: Reg16::HL, .. })
+        )
+    }) {
+        return (lines.to_vec().into(), false);
+    }
     // Count all references to every label across the module so we only sink past a label
     // targeted exclusively by the zero-check branch.
     let mut label_refs: HashMap<&str, usize> = HashMap::new();

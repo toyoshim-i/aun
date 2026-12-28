@@ -6,6 +6,12 @@ use std::collections::{HashMap, HashSet, VecDeque};
 /// fast entry path up to an early return never touches `IX` (or calls any function), saving
 /// 29 T-states (`push ix` 15T + `pop ix` 14T) on every fast-path return (#649).
 pub(super) fn shrink_wrap_cold_push_pop_ix(lines: &[LirLine]) -> (LineBuffer, bool) {
+    if !lines
+        .iter()
+        .any(|l| matches!(l.item, LirItem::Inst(LirInst::Push(Reg16::IX))))
+    {
+        return (lines.to_vec().into(), false);
+    }
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let mut fn_spans: Vec<(usize, usize, Option<&str>)> = Vec::new();
     let mut cur_start = 0usize;

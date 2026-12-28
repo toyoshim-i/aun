@@ -208,11 +208,20 @@ pub(super) fn cleanup_hal_leftovers(
     no_bc_fns: &HashSet<String>,
     size_mode: bool,
 ) -> LineBuffer {
-    let lines = strip_dead_ix_iy_saves(lines);
-    let lines = simplify_ex_de_hl_and_de_spill(&lines, fn_private_ranges);
-    let lines = promote_invariant_u8_ram_slot(&lines, fn_private_ranges);
-    let lines = fold_u16_hi_lo_build_and_hl_push_pop(&lines);
-    let lines = super::hal_cleanups_ext::cleanup_hal_714_patterns(
+    let feat = super::context::ChunkFeatures::scan(lines);
+    let mut lines: LineBuffer = if feat.has_index_reg {
+        strip_dead_ix_iy_saves(lines)
+    } else {
+        lines.to_vec().into()
+    };
+    if feat.has_ex_de_hl || !fn_private_ranges.is_empty() {
+        lines = simplify_ex_de_hl_and_de_spill(&lines, fn_private_ranges);
+    }
+    if !fn_private_ranges.is_empty() {
+        lines = promote_invariant_u8_ram_slot(&lines, fn_private_ranges);
+    }
+    lines = fold_u16_hi_lo_build_and_hl_push_pop(&lines);
+    lines = super::hal_cleanups_ext::cleanup_hal_714_patterns(
         &lines,
         fn_private_ranges,
         no_bc_fns,
