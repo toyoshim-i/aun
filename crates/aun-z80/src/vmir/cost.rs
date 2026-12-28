@@ -513,6 +513,22 @@ pub(crate) fn isr_shadow_save_cost(shadow_mask: RegMask) -> (u32, u64) {
     (bytes, ts)
 }
 
+/// Strict Pareto-dominance adoption gate for main-bank-only VMIR (zero shadow register clobbers,
+/// zero `exx`/`ex af, af'` switches, zero ISR shadow-save overhead). Guarantees zero code-size or
+/// loop-speed regression in both `--no-shadow-regs` and default-ON modes.
+pub(crate) fn should_adopt_vmir_main_only(
+    legacy: FnLirCost,
+    vmir: FnLirCost,
+    goal: OptGoal,
+) -> bool {
+    debug_assert_eq!(vmir.shadow_switches, 0);
+    if goal == OptGoal::Size {
+        return vmir.bytes < legacy.bytes && vmir.weighted_tstates <= legacy.weighted_tstates;
+    }
+    (vmir.bytes <= legacy.bytes && vmir.weighted_tstates < legacy.weighted_tstates)
+        || (vmir.bytes < legacy.bytes && vmir.weighted_tstates <= legacy.weighted_tstates)
+}
+
 /// Decides whether to adopt VMIR over Legacy based on exact post-peephole costs, optimization
 /// goal (`OptGoal`), and whether shadow registers were enabled by default, target, or per-function.
 pub(crate) fn should_adopt_vmir(
@@ -904,6 +920,96 @@ fn measure_lir_cost(items: &[LirItem], frame_bytes: u16) -> FnLirCost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn main_only_gate_enforces_strict_pareto_dominance() {
+        let legacy = FnLirCost {
+            bytes: 100,
+            weighted_tstates: 1000,
+            frame_bytes: 4,
+            shadow_switches: 0,
+        };
+        let tie = FnLirCost {
+            bytes: 100,
+            weighted_tstates: 1000,
+            frame_bytes: 0,
+            shadow_switches: 0,
+        };
+        assert!(!should_adopt_vmir_main_only(legacy, tie, OptGoal::Size));
+        assert!(!should_adopt_vmir_main_only(legacy, tie, OptGoal::Speed));
+
+        // Faster but larger: rejected in BOTH modes (strict Pareto, zero bloat).
+        let faster_larger = FnLirCost {
+            bytes: 101,
+            weighted_tstates: 600,
+            frame_bytes: 0,
+            shadow_switches: 0,
+        };
+        assert!(!should_adopt_vmir_main_only(
+            legacy,
+            faster_larger,
+            OptGoal::Size
+        ));
+        assert!(!should_adopt_vmir_main_only(
+            legacy,
+            faster_larger,
+            OptGoal::Speed
+        ));
+
+        // Smaller but slower: rejected in BOTH modes (zero loop speed regression).
+        let smaller_slower = FnLirCost {
+            bytes: 90,
+            weighted_tstates: 1001,
+            frame_bytes: 0,
+            shadow_switches: 0,
+        };
+        assert!(!should_adopt_vmir_main_only(
+            legacy,
+            smaller_slower,
+            OptGoal::Size
+        ));
+        assert!(!should_adopt_vmir_main_only(
+            legacy,
+            smaller_slower,
+            OptGoal::Speed
+        ));
+
+        // Equal bytes, strictly faster: accepted in Speed, rejected in Size.
+        let same_bytes_faster = FnLirCost {
+            bytes: 100,
+            weighted_tstates: 950,
+            frame_bytes: 0,
+            shadow_switches: 0,
+        };
+        assert!(!should_adopt_vmir_main_only(
+            legacy,
+            same_bytes_faster,
+            OptGoal::Size
+        ));
+        assert!(should_adopt_vmir_main_only(
+            legacy,
+            same_bytes_faster,
+            OptGoal::Speed
+        ));
+
+        // Strictly smaller, equal or faster T-states: accepted in BOTH modes.
+        let smaller_same_ts = FnLirCost {
+            bytes: 98,
+            weighted_tstates: 1000,
+            frame_bytes: 0,
+            shadow_switches: 0,
+        };
+        assert!(should_adopt_vmir_main_only(
+            legacy,
+            smaller_same_ts,
+            OptGoal::Size
+        ));
+        assert!(should_adopt_vmir_main_only(
+            legacy,
+            smaller_same_ts,
+            OptGoal::Speed
+        ));
+    }
 
     #[test]
     fn size_goal_never_permits_code_bloat_under_any_scope() {

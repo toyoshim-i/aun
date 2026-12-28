@@ -1765,24 +1765,19 @@ fn z80_e2e_issue551_ix_store_forward_bit_extract_and_dense_jump_table() {
     let out =
         aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 #551");
 
-    let slice_fn = |name: &str| -> String {
-        let header = format!("{name}:");
-        out.asm_listing
-            .lines()
-            .skip_while(|l| l.trim() != header)
-            .skip(1)
-            .take_while(|l| {
-                let t = l.trim();
-                !t.ends_with(':') || t.starts_with(&format!("{name}_"))
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-
-    let hit_asm = slice_fn("on_target_hit");
+    let hit_asm: String = out
+        .asm_listing
+        .lines()
+        .skip_while(|l| l.trim() != "on_target_hit:")
+        .skip(1)
+        .take_while(|l| !l.trim().ends_with(':') || l.trim().starts_with("on_target_hit_"))
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(
-        hit_asm.contains("srl a") && hit_asm.contains("rla") && !hit_asm.contains("__aun_ram"),
-        "expected srl+rla bit extraction with zero RAM spills in on_target_hit:\n{hit_asm}"
+        ((hit_asm.contains("srl a") && hit_asm.contains("rla"))
+            || (hit_asm.contains("srl c") && hit_asm.contains("and 0x01")))
+            && !hit_asm.contains("__aun_ram"),
+        "expected compact register bit extraction with zero RAM spills in on_target_hit:\n{hit_asm}"
     );
     assert!(
         hit_asm.contains("__aun_jt_0") && out.asm_listing.contains("__aun_jtbl_dispatch"),

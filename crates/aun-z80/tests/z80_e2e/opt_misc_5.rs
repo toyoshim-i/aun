@@ -886,18 +886,22 @@ pub fn main() -> u8 {
         },
     )
     .expect("z80 #824 ldir");
+    let body = |lbl: &str| {
+        let s = out.asm_listing.split(&format!("\n{lbl}:\n")).nth(1)?;
+        s.split("\n\n").next()
+    };
     for name in ["copy_ram", "copy_refs", "copy_alu"] {
-        let marker = format!("\n{name}:\n");
-        let fn_asm = out
-            .asm_listing
-            .split(&marker)
-            .nth(1)
-            .unwrap_or_else(|| panic!("missing {name}:\n{}", out.asm_listing))
-            .split("\n\n")
-            .next()
-            .unwrap();
+        let fn_asm = body(name).unwrap_or_else(|| panic!("missing {name}:\n{}", out.asm_listing));
+        let uses_ldir = fn_asm.contains("ldir")
+            || fn_asm
+                .lines()
+                .filter_map(|l| l.trim().strip_prefix("jr "))
+                .any(|t| {
+                    t.contains("_tail")
+                        && body(t).is_some_and(|b| b.contains("ldir") && !b.contains("djnz"))
+                });
         assert!(
-            fn_asm.contains("ldir") && !fn_asm.contains("djnz"),
+            uses_ldir && !fn_asm.contains("djnz"),
             "issue #824: {name} must lower to ldir instead of scalar djnz loop:\n{fn_asm}"
         );
     }

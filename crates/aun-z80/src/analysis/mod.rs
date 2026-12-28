@@ -1686,14 +1686,13 @@ impl ProgramAnalysis {
                 truthy_only_params,
             };
 
-            // Phase 4.4.3d / Issue #990: When shadow registers are available (default-ON on
-            // standard `z80` unless `--no-shadow-regs` or `using(shadow)`, or explicitly opted in
-            // via target `allow_regs(...)` / per-function `#[allow_regs(...)]`), compile eligible
-            // functions bottom-up via unified VMIR + shadow-bank allocation and gate adoption by
-            // exact post-peephole LIR `(bytes, weighted_tstates, frame_bytes)` comparison against
-            // legacy codegen, feeding exact 16-bit clobbers back into WPO-IPRA.
+            // Phase 4.4.3d / 4.4.4d / #990 / #995: Compile eligible functions bottom-up via
+            // unified VMIR + graph-coloring allocation (both shadow-bank when permitted and
+            // Pareto-strict main-bank-only in `--release` / `--no-shadow-regs` / `z80(sm83)`),
+            // gating adoption by exact post-peephole LIR `(bytes, weighted_tstates, frame_bytes)`
+            // comparison against legacy codegen and feeding exact 16-bit clobbers back into IPRA.
             if let Ok(features) = crate::features::Z80FeatureSet::resolve(program, opts)
-                && features.any_fn_allows_shadow(program)
+                && (features.any_fn_allows_shadow(program) || opts.release)
             {
                 let pre_vmir_clobbers = analysis.fn_clobbers.clone();
                 let ix_reserved = program
@@ -1756,21 +1755,16 @@ impl ProgramAnalysis {
                 for &fi in &postorder {
                     let func = &program.functions[fi];
                     let fn_shadow_mask = features.fn_allowed_shadow_mask(func);
-                    if fn_shadow_mask == RegMask::NONE {
-                        continue;
-                    }
                     let scope = features.fn_shadow_opt_in_scope(func);
-                    // Preserve `fn(...) clobbers(AF, BC, DE, HL)` ABI contracts for address-taken
-                    // functions unless the user explicitly opted into shadow regs.
-                    if scope == crate::features::ShadowOptIn::Default
-                        && addr_taken_fns.contains(&fi)
-                    {
+                    if fn_shadow_mask == RegMask::NONE && !opts.release {
                         continue;
                     }
-                    // Fast pre-filter under default-ON mode: try VMIR on any function with a
-                    // natural loop (including `IX`/`IY` indexed loops!) or significant legacy RAM
-                    // spill pressure, leaving the final decision to the exact LIR cost probe.
-                    if scope == crate::features::ShadowOptIn::Default {
+                    // Fast pre-filter for default / main-bank-only candidates: try VMIR on any
+                    // function with a natural loop or significant legacy RAM spill pressure,
+                    // leaving the final decision to the exact LIR cost probe.
+                    if scope == crate::features::ShadowOptIn::Default
+                        || fn_shadow_mask == RegMask::NONE
+                    {
                         let has_loop = func.blocks.len() >= 2
                             && !aun_ir::cfg::Cfg::build(func).natural_loops().is_empty();
                         let fa = &analysis.fns[fi];
@@ -1802,13 +1796,20 @@ impl ProgramAnalysis {
                             continue;
                         }
                     }
-                    let cfg = crate::vmir::regalloc::RegAllocConfig::from_features_for_fn(
+                    let mut cfg = crate::vmir::regalloc::RegAllocConfig::from_features_for_fn(
                         features,
                         func,
                         ix_reserved,
                         must_preserve_ix[fi],
                         iy_reserved || !can_use_iy[fi],
                     );
+                    // Preserve `fn(...) clobbers(AF, BC, DE, HL)` ABI contracts for address-taken
+                    // functions unless the user explicitly opted into shadow regs.
+                    if scope == crate::features::ShadowOptIn::Default
+                        && addr_taken_fns.contains(&fi)
+                    {
+                        cfg.allowed_shadow_mask = RegMask::NONE;
+                    }
                     // Legacy `compute_fn_clobbers` tracks `{B, C, D, E, IX, IY}` + shadow masks,
                     // implicitly assuming legacy codegen always clobbers `A` and `HL`. Union
                     // `A | HL` onto any non-VMIR callee so VMIR callers never keep live values in
@@ -1836,39 +1837,55 @@ impl ProgramAnalysis {
                         opts.check_overflow,
                     );
                     if let Ok(Some((compiled, _astats, _sstats))) = compiled_opt
-                        && compiled.clobber_mask.intersects(RegMask::SHADOW_ALL)
                         && let Some((legacy_cost, mut vmir_cost)) =
                             cost_probe.compare_fn(program, &analysis, opts, fi, &compiled)
                     {
                         let goal = program.fn_opt_goal(func.id);
-                        if (goal == aun_ir::OptGoal::Size
-                            || scope != crate::features::ShadowOptIn::Function)
-                            && let Some(reaching_isrs) = normal_isrs_reaching.get(&fi)
-                        {
-                            let cand_sh = RegMask(compiled.clobber_mask.0 & RegMask::SHADOW_ALL.0);
-                            let mut isr_extra_bytes = 0u32;
-                            let mut isr_extra_ts = 0u64;
-                            for &isr_idx in reaching_isrs {
-                                let old_sh = RegMask(
-                                    analysis.fn_clobbers[isr_idx].0 & RegMask::SHADOW_ALL.0,
-                                );
-                                let new_sh = old_sh.union(cand_sh);
-                                if new_sh != old_sh {
-                                    let (ob, ot) = crate::vmir::cost::isr_shadow_save_cost(old_sh);
-                                    let (nb, nt) = crate::vmir::cost::isr_shadow_save_cost(new_sh);
-                                    isr_extra_bytes =
-                                        isr_extra_bytes.saturating_add(nb.saturating_sub(ob));
-                                    isr_extra_ts =
-                                        isr_extra_ts.saturating_add(nt.saturating_sub(ot));
+                        let uses_shadow = compiled.clobber_mask.intersects(RegMask::SHADOW_ALL);
+                        let adopt = if uses_shadow {
+                            if (goal == aun_ir::OptGoal::Size
+                                || scope != crate::features::ShadowOptIn::Function)
+                                && let Some(reaching_isrs) = normal_isrs_reaching.get(&fi)
+                            {
+                                let cand_sh =
+                                    RegMask(compiled.clobber_mask.0 & RegMask::SHADOW_ALL.0);
+                                let mut isr_extra_bytes = 0u32;
+                                let mut isr_extra_ts = 0u64;
+                                for &isr_idx in reaching_isrs {
+                                    let old_sh = RegMask(
+                                        analysis.fn_clobbers[isr_idx].0 & RegMask::SHADOW_ALL.0,
+                                    );
+                                    let new_sh = old_sh.union(cand_sh);
+                                    if new_sh != old_sh {
+                                        let (ob, ot) =
+                                            crate::vmir::cost::isr_shadow_save_cost(old_sh);
+                                        let (nb, nt) =
+                                            crate::vmir::cost::isr_shadow_save_cost(new_sh);
+                                        isr_extra_bytes =
+                                            isr_extra_bytes.saturating_add(nb.saturating_sub(ob));
+                                        isr_extra_ts =
+                                            isr_extra_ts.saturating_add(nt.saturating_sub(ot));
+                                    }
                                 }
+                                vmir_cost.bytes = vmir_cost.bytes.saturating_add(isr_extra_bytes);
+                                vmir_cost.weighted_tstates = vmir_cost
+                                    .weighted_tstates
+                                    .saturating_add(isr_extra_ts.saturating_mul(10));
                             }
-                            vmir_cost.bytes = vmir_cost.bytes.saturating_add(isr_extra_bytes);
-                            vmir_cost.weighted_tstates = vmir_cost
-                                .weighted_tstates
-                                .saturating_add(isr_extra_ts.saturating_mul(10));
-                        }
-                        if crate::vmir::cost::should_adopt_vmir(legacy_cost, vmir_cost, goal, scope)
-                        {
+                            crate::vmir::cost::should_adopt_vmir(
+                                legacy_cost,
+                                vmir_cost,
+                                goal,
+                                scope,
+                            )
+                        } else {
+                            crate::vmir::cost::should_adopt_vmir_main_only(
+                                legacy_cost,
+                                vmir_cost,
+                                goal,
+                            )
+                        };
+                        if adopt {
                             vmir_clobber_overrides.insert(func.id, compiled.clobber_mask);
                             analysis.fn_clobbers = regalloc::compute_fn_clobbers_with_overrides(
                                 program,

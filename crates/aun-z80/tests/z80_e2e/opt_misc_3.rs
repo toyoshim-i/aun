@@ -808,9 +808,18 @@ fn z80_e2e_issue627_callee_keeps_untouched_d_and_tail_call_reg_args() {
         spr_u8_spills, 0,
         "issue #627: draw_spr16 must not spill D (u8) to __aun_ram:\n{spr_body}"
     );
+    let d_clobbered_before_tail = spr_body
+        .lines()
+        .take_while(|l| l.trim() != "ld a, d")
+        .any(|l| {
+            let t = l.trim();
+            t.starts_with("ld d,") || t.starts_with("ld de,") || t.starts_with("pop de")
+        });
     assert!(
-        spr_body.contains("ld a, d\n    jp push_xor_mask"),
-        "issue #627: draw_spr16 should keep color in D until tail call:\n{spr_body}"
+        spr_body.contains("ld a, d")
+            && spr_body.contains("jp push_xor_mask")
+            && !d_clobbered_before_tail,
+        "issue #627: draw_spr16 should keep color in D untouched until tail call:\n{spr_body}"
     );
 
     // 2. `tele_push_sec`: ZERO spills before `ret nc`, NO stack gymnastics `ex (sp), hl`,

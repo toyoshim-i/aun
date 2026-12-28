@@ -458,6 +458,31 @@ fn issue976_static_base_broadened_cost_model_and_beats_tiny_local_loop() {
             let w: u16 = (ST.aux_a as u16) +% (ST.aux_b as u16);
             r +% (w as u8)
         }
+
+        // Heavy RMW static-struct update where `ix_static_base` (`inc/dec/set (ix+d)`) beats even
+        // zero-spill direct-address main-bank VMIR on code size.
+        #[inline(never)]
+        pub fn update_state_heavy_rmw(mode: u8, delta: u8) -> u8 {
+            let mut sum: u8 = 0;
+            for i in 0..4u8 {
+                sum = sum +% ST.arr[i as u16];
+            }
+            if (ST.flags & 0x04u8) != 0u8 {
+                ST.timer = ST.timer +% 1u8;
+                ST.phase = ST.phase +% 1u8;
+                ST.step = ST.step -% 1u8;
+                ST.aux_a = ST.aux_a +% 1u8;
+                ST.flags = ST.flags | 0x08u8;
+            }
+            if ST.aux_b == delta {
+                ST.aux_b = mode;
+                ST.flags = ST.flags | 0x10u8;
+                ST.timer = ST.timer +% 1u8;
+            }
+            let r = sink(sum, ST.timer) +% sink(ST.phase, ST.step);
+            let w: u16 = (ST.aux_a as u16) +% (ST.aux_b as u16);
+            r +% (w as u8)
+        }
     "#;
     let raw_prog = aun_front::compile_str(0, src).expect("front #976");
     let prep = aun_ir::pipeline::prepare(
@@ -489,7 +514,7 @@ fn issue976_static_base_broadened_cost_model_and_beats_tiny_local_loop() {
         .expect("release compile #976");
     let fn_asm = out
         .asm_listing
-        .split("\nupdate_state:\n")
+        .split("\nupdate_state_heavy_rmw:\n")
         .nth(1)
         .unwrap()
         .split("\n\n")
@@ -497,7 +522,7 @@ fn issue976_static_base_broadened_cost_model_and_beats_tiny_local_loop() {
         .unwrap();
     assert!(
         fn_asm.contains("ld ix,") && fn_asm.contains("(ix +"),
-        "issue #976: update_state should use IX static base addressing:\n{fn_asm}"
+        "issue #976: update_state_heavy_rmw should use IX static base addressing:\n{fn_asm}"
     );
     assert!(
         fn_asm.contains("inc (ix +"),

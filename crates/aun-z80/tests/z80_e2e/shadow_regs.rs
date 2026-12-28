@@ -1154,14 +1154,247 @@ fn aun_vmir_shadow_four_streams_beats_non_shadow_on_z80_vm() {
     let (res_sh, ts_sh) = run(&out_sh);
     assert_eq!(res_main, expected, "main wrong result:\n{asm_main}");
     assert_eq!(res_sh, expected, "shadow wrong result:\n{asm_sh}");
+    // Main-bank VMIR (Step 4) already holds all 4 pointers in {HL, DE, IX, IY} with 0B RAM frame;
+    // shadow-bank VMIR still beats it on BOTH code size (no push/pop IX/IY + (ix+0)/(iy+0) prefix
+    // overhead) and runtime T-states!
+    assert_eq!(
+        frame_main, 0,
+        "main-bank VMIR four-stream frame ({frame_main}B) should achieve 0B RAM spills\nmain:\n{asm_main}"
+    );
+    assert_eq!(
+        frame_sh, 0,
+        "shadow four-stream frame ({frame_sh}B) should achieve 0B RAM spills\nshadow:\n{asm_sh}"
+    );
     assert!(
-        frame_sh < frame_main,
-        "shadow four-stream frame ({frame_sh}B) must shrink vs main ({frame_main}B)\nmain:\n{asm_main}\nshadow:\n{asm_sh}"
+        out_sh.resident_bin.len() < out_main.resident_bin.len(),
+        "shadow four-stream code ({}B) must be smaller than main ({}B)\nmain:\n{asm_main}\nshadow:\n{asm_sh}",
+        out_sh.resident_bin.len(),
+        out_main.resident_bin.len()
     );
     assert!(
         ts_sh < ts_main,
         "shadow four-stream must run faster ({ts_sh}T vs {ts_main}T)\nmain:\n{asm_main}\nshadow:\n{asm_sh}"
     );
+}
+
+#[test]
+fn aun_vmir_shadow_five_streams_shrinks_frame_vs_main_vmir_on_z80_vm() {
+    // 5 simultaneous 16-bit stream pointers exceed main-bank capacity ({HL, DE, IX, IY} when `B`
+    // holds the `djnz` counter and `C` holds the accumulator temp), so `--no-shadow-regs` must
+    // spill while shadow registers keep all 5 streams in registers with 0B RAM frame.
+    let body = r#"
+        static mut A_BUF: [u8; 64] = [0; 64];
+        static mut B_BUF: [u8; 64] = [0; 64];
+        static mut C_BUF: [u8; 64] = [0; 64];
+        static mut D_BUF: [u8; 64] = [0; 64];
+        static mut OUT_BUF: [u8; 64] = [0; 64];
+
+        #[inline(never)]
+        pub fn mix_five_streams(n: u8) {
+            let mut pa: u16 = 0u16;
+            let mut pb: u16 = 0u16;
+            let mut pc: u16 = 0u16;
+            let mut pd: u16 = 0u16;
+            let mut po: u16 = 0u16;
+            for _i in 0u8..n {
+                let v = A_BUF[pa] ^ B_BUF[pb] ^ C_BUF[pc] ^ D_BUF[pd];
+                OUT_BUF[po] = v;
+                pa = pa +% 1u16;
+                pb = pb +% 2u16;
+                pc = pc +% 3u16;
+                pd = pd +% 1u16;
+                po = po +% 1u16;
+            }
+        }
+
+        pub fn main() -> u8 {
+            for i in 0u8..64u8 {
+                A_BUF[i] = i +% 1u8;
+                B_BUF[i] = i *% 3u8;
+                C_BUF[i] = i ^ 0x55u8;
+                D_BUF[i] = i +% 7u8;
+            }
+            mix_five_streams(16u8);
+            OUT_BUF[0] +% OUT_BUF[1] +% OUT_BUF[15]
+        }
+    "#;
+    let src_main = format!(
+        "target pc88 : z80 {{ space MainRam @ 0x0100..0x7FFF; stack MainStack @ 0xF000..0xF0FF; }}\n{body}"
+    );
+    let src_sh = format!(
+        "target pc88 : z80 {{ space MainRam @ 0x0100..0x7FFF; stack MainStack @ 0xF000..0xF0FF; allow_regs(AF', BC', DE', HL'); }}\n{body}"
+    );
+
+    let prog_main = aun_front::compile_str(0, &src_main).expect("front main 5-stream");
+    let prog_sh = aun_front::compile_str(0, &src_sh).expect("front shadow 5-stream");
+    let opts = CompileOptions {
+        code_origin: 0x0100,
+        ram_base: 0x8000,
+        ..CompileOptions::release()
+    };
+    let out_main = aun_z80::compile_z80_with_options(
+        &prog_main,
+        &[],
+        CompileOptions {
+            no_shadow_regs: true,
+            ..opts.clone()
+        },
+    )
+    .expect("main 5-stream");
+    let out_sh = aun_z80::compile_z80_with_options(&prog_sh, &[], opts).expect("shadow 5-stream");
+
+    let asm_main = extract_fn_asm(&out_main.asm_listing, "mix_five_streams");
+    let asm_sh = extract_fn_asm(&out_sh.asm_listing, "mix_five_streams");
+    assert!(
+        !asm_main.contains("exx"),
+        "non-shadow must not emit exx:\n{asm_main}"
+    );
+    assert!(
+        asm_sh.contains("exx"),
+        "shadow 5-stream must use shadow regs:\n{asm_sh}"
+    );
+
+    let frame_main = out_main
+        .fn_frames
+        .iter()
+        .find(|f| f.name == "mix_five_streams")
+        .map(|f| f.locals_size + f.scratch_size)
+        .unwrap_or(0);
+    let frame_sh = out_sh
+        .fn_frames
+        .iter()
+        .find(|f| f.name == "mix_five_streams")
+        .map(|f| f.locals_size + f.scratch_size)
+        .unwrap_or(0);
+
+    let run = |out: &aun_z80::LinkOutput| -> (u8, u64) {
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        cpu.call(&mut hal, out.code_origin, 0, 500_000);
+        let res = cpu.a;
+        let t0 = cpu.tstates;
+        cpu.a = 16;
+        cpu.call(&mut hal, out.symbols["mix_five_streams"], 0, 500_000);
+        (res, cpu.tstates - t0)
+    };
+    let calc = |k: u8| -> u8 {
+        let a = k.wrapping_add(1);
+        let b = (k.wrapping_mul(2)).wrapping_mul(3);
+        let c = (k.wrapping_mul(3)) ^ 0x55;
+        let d = k.wrapping_add(7);
+        a ^ b ^ c ^ d
+    };
+    let expected = calc(0).wrapping_add(calc(1)).wrapping_add(calc(15));
+    let (res_main, ts_main) = run(&out_main);
+    let (res_sh, ts_sh) = run(&out_sh);
+    assert_eq!(
+        res_main, expected,
+        "main 5-stream wrong result:\n{asm_main}"
+    );
+    assert_eq!(res_sh, expected, "shadow 5-stream wrong result:\n{asm_sh}");
+    assert!(
+        frame_sh < frame_main,
+        "shadow 5-stream frame ({frame_sh}B) must shrink vs main ({frame_main}B)\nmain:\n{asm_main}\nshadow:\n{asm_sh}"
+    );
+    assert!(
+        ts_sh < ts_main,
+        "shadow 5-stream must run faster ({ts_sh}T vs {ts_main}T)\nmain:\n{asm_main}\nshadow:\n{asm_sh}"
+    );
+}
+
+#[test]
+fn aun_vmir_state_dispatch_canonical_param_slots_on_z80_vm() {
+    // Regression test: VMIR-lowered multi-state `StateDispatch` methods MUST read their memory
+    // parameters from Uchiguri's authoritative `layout.slot_addrs` (canonical shared param slots),
+    // not `locals_base + rel_off`, in both shadow-enabled and `--no-shadow-regs` builds!
+    let src = r#"
+        static mut LAST_TAG: u8 = 0u8;
+        static mut LAST_VAL: u16 = 0u16;
+
+        #[dispatch(patchable)]
+        machine Mode {
+            state Alpha { bias: u8 };
+            state Beta { bias: u8 };
+
+            transitions {
+                Alpha -> Beta;
+                Beta -> Alpha;
+            }
+
+            on Alpha {
+                #[allow_regs(BC', DE', HL')]
+                fn apply(&mut self, tag: u8, base: u16) -> u16 {
+                    LAST_TAG = tag;
+                    LAST_VAL = base;
+                    let mut acc: u16 = base;
+                    let mut i: u8 = 0u8;
+                    while i < 4u8 {
+                        acc = acc +% (tag as u16) +% (self.bias as u16);
+                        i = i +% 1u8;
+                    }
+                    acc
+                }
+            }
+
+            on Beta {
+                #[allow_regs(BC', DE', HL')]
+                fn apply(&mut self, tag: u8, base: u16) -> u16 {
+                    LAST_TAG = tag;
+                    LAST_VAL = base;
+                    let mut acc: u16 = base;
+                    let mut i: u8 = 0u8;
+                    while i < 3u8 {
+                        acc = acc +% ((tag as u16) << 1u16) +% (self.bias as u16);
+                        i = i +% 1u8;
+                    }
+                    acc
+                }
+            }
+        }
+
+        static mut G_MODE: Mode;
+
+        pub fn main() -> u16 {
+            G_MODE = Mode::new();
+            G_MODE.goto(Alpha { bias: 2u8 });
+            let r0: u16 = G_MODE.apply(5u8, 0x1000u16);
+            if LAST_TAG != 5u8 || LAST_VAL != 0x1000u16 || r0 != 0x101Cu16 {
+                return 1u16;
+            }
+            G_MODE.goto(Beta { bias: 3u8 });
+            let r1: u16 = G_MODE.apply(6u8, 0x2000u16);
+            if LAST_TAG != 6u8 || LAST_VAL != 0x2000u16 || r1 != 0x202Du16 {
+                return 2u16;
+            }
+            0u16
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front state dispatch vmir");
+    for no_shadow_regs in [false, true] {
+        let out = aun_z80::compile_z80_with_options(
+            &prog,
+            &[],
+            CompileOptions {
+                no_shadow_regs,
+                ..CompileOptions::release()
+            },
+        )
+        .expect("compile state dispatch vmir");
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        cpu.call(&mut hal, out.symbols["main"], 0, 500_000);
+        assert_eq!(
+            cpu.hl(),
+            0,
+            "state dispatch canonical param slot failed (no_shadow_regs={no_shadow_regs}) at check {}:\n{}",
+            cpu.hl(),
+            out.asm_listing
+        );
+    }
 }
 
 #[test]
