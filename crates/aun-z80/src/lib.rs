@@ -6,6 +6,7 @@ pub mod asm;
 pub mod backend;
 pub mod codegen;
 pub mod cost_model;
+pub mod features;
 pub mod jumptable;
 pub mod lir;
 pub mod loop_opt;

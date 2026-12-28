@@ -1397,7 +1397,12 @@ pub(crate) fn expand_hot_ldir_to_ldi8(
     }
 
     let ancestor_uses_iy = |target_idx: usize| -> bool {
-        if any_indirect_caller_uses_iy {
+        if any_indirect_caller_uses_iy
+            || program
+                .functions
+                .get(target_idx)
+                .is_some_and(|f| f.isr_using == Some(aun_ir::ISR_USING_SHADOW))
+        {
             return true;
         }
         let mut visited = vec![false; n_fns];
@@ -1410,6 +1415,10 @@ pub(crate) fn expand_hot_ldir_to_ldi8(
                         .fns
                         .get(c)
                         .is_some_and(crate::analysis::FnAnalysis::uses_iy)
+                        || program
+                            .functions
+                            .get(c)
+                            .is_some_and(|f| f.isr_using == Some(aun_ir::ISR_USING_SHADOW))
                     {
                         return true;
                     }

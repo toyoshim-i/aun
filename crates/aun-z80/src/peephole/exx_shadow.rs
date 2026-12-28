@@ -91,8 +91,15 @@ fn body_is_shadow_safe(
 pub(crate) fn build_di_leaf_fns(
     program: &aun_ir::IrProgram,
     analysis: &crate::analysis::ProgramAnalysis,
+    opts: &crate::CompileOptions,
 ) -> HashSet<String> {
     let mut out = HashSet::new();
+    let Ok(features) = crate::features::Z80FeatureSet::resolve(program, opts) else {
+        return out;
+    };
+    if !features.allow_legacy_di_exx_shadow() {
+        return out;
+    }
     for (i, f) in program.functions.iter().enumerate() {
         if f.requires_di
             && f.interrupt_source.is_none()

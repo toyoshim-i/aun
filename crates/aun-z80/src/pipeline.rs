@@ -184,6 +184,7 @@ fn prepare_z80_mir<'a>(
     is_whole_program_bin: bool,
 ) -> Result<(aun_ir::pipeline::PreparedIr, HashSet<&'a str>), String> {
     validate_fixed32_arithmetic(program)?;
+    crate::features::Z80FeatureSet::resolve(program, opts)?;
     let is_release = !opts.check_bounds && !opts.check_transitions && !opts.check_overflow;
     let mut prep = aun_ir::pipeline::PrepareOptions::from_checks(
         is_release,
@@ -299,7 +300,7 @@ pub fn compile_z80_sdasz80(
     let res_protected = pipeline_overlay::external_smc_table_syms(program, &opt_asm);
     let opt_asm = peephole::collapse_smc_forwarding_stubs(opt_asm, program, &res_protected);
     let opt_asm = peephole::fold_identical_isr_clones(opt_asm, program, &layout, &HashSet::new());
-    let di_leaf_fns = peephole::build_di_leaf_fns(program, &analysis);
+    let di_leaf_fns = peephole::build_di_leaf_fns(program, &analysis, &opts);
     let opt_asm = peephole::promote_di_leaf_spills_to_exx(
         opt_asm,
         &di_leaf_fns,
@@ -544,7 +545,7 @@ impl<'a> PipelineEnv<'a> {
             peephole::collapse_smc_forwarding_stubs(opt_asm, self.program, &res_protected);
         let opt_asm =
             peephole::fold_identical_isr_clones(opt_asm, self.program, cur_layout, &HashSet::new());
-        let di_leaf_fns = peephole::build_di_leaf_fns(self.program, &self.analysis);
+        let di_leaf_fns = peephole::build_di_leaf_fns(self.program, &self.analysis, cur_opts);
         let opt_asm = peephole::promote_di_leaf_spills_to_exx(
             opt_asm,
             &di_leaf_fns,
@@ -855,7 +856,6 @@ pub fn compile_z80_with_external_asms(
     external_asms: &[ExternalAsm],
     mut opts: CompileOptions,
 ) -> Result<LinkOutput, String> {
-    validate_fixed32_arithmetic(program)?;
     if opts.overlay_load_align != 0 && !opts.overlay_load_align.is_power_of_two() {
         return Err(format!(
             "invalid overlay_load_align `{}` (must be a power of two)",

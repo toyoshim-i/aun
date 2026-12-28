@@ -1149,7 +1149,7 @@ pub(super) fn collect_entry_direct_params(
     let p0_load_dst = eligible.get(&0).map(|&(_, _, d, _)| d);
 
     // Pass 1: resolve all non-A candidates (E, C, B, D) by walking bb0 prefix.
-    let all_regs = RegMask(0xFF);
+    let all_regs = RegMask::ALL;
     let mut clobbered_regs = RegMask::NONE;
     let mut accepted_non_a: HashSet<SlotId> = HashSet::new();
     let max_use_ii = eligible.values().map(|&(_, _, _, u)| u).max().unwrap_or(0);

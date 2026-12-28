@@ -5,11 +5,21 @@ use crate::analysis::FnAnalysis;
 use aun_ir::*;
 use std::collections::BTreeSet;
 
-/// Computes bottom-up interprocedural clobber masks (`B`, `C`, `IX`, `D`, `E`) for every function.
+/// Computes bottom-up interprocedural 16-bit clobber masks (`A, B, C, D, E, H, L, IX, IY` plus
+/// Z80 shadow registers `AF', BC', DE', HL'`) for every function.
 pub fn compute_fn_clobbers(program: &IrProgram, fns: &[FnAnalysis]) -> Vec<RegMask> {
     let n = program.functions.len();
     let mut clobbers = vec![RegMask::NONE; n];
     let mut callees: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+    let iy_reserved = program
+        .target
+        .as_ref()
+        .is_some_and(|t| t.reserved_regs.iter().any(|r| r.eq_ignore_ascii_case("iy")));
+    let on_swap_fn_id = program
+        .target
+        .as_ref()
+        .and_then(|t| t.on_swap_fn.as_deref())
+        .and_then(|name| program.functions.iter().position(|f| f.name == name));
 
     for (i, func) in program.functions.iter().enumerate() {
         if fns[i].is_abs_i16_leaf {
@@ -39,6 +49,14 @@ pub fn compute_fn_clobbers(program: &IrProgram, fns: &[FnAnalysis]) -> Vec<RegMa
             } else {
                 RegMask::BC.union(RegMask::DE)
             });
+            if !iy_reserved {
+                // Unrolled `ldi` Duff's device computes entry jump in `IY` (`jp (iy)`).
+                mask = mask.union(RegMask::IY);
+            }
+        }
+        if !iy_reserved && func.unroll_hints.values().any(|&p| p > 0) {
+            // `expand_hot_ldir_to_ldi8` may expand unrolled `ldir` loops using `IY`.
+            mask = mask.union(RegMask::IY);
         }
         if !func.is_pub
             && (func.name.starts_with("__aun_bcd_to_ascii_")
@@ -69,8 +87,49 @@ pub fn compute_fn_clobbers(program: &IrProgram, fns: &[FnAnalysis]) -> Vec<RegMa
 
         for bb in &func.blocks {
             for inst in &bb.insts {
-                if let IrInst::Call { func: cid, .. } = inst {
-                    callees[i].insert(*cid as usize);
+                match inst {
+                    IrInst::Call { func: cid, .. } => {
+                        callees[i].insert(*cid as usize);
+                    }
+                    IrInst::CallIndirect { .. } => {
+                        if !iy_reserved {
+                            // Indirect call helper uses `jp (iy)` when `IY` is not reserved.
+                            clobbers[i] = clobbers[i].union(RegMask::IY);
+                        }
+                    }
+                    IrInst::StateDispatch {
+                        machine_id, method, ..
+                    } => {
+                        if !iy_reserved {
+                            clobbers[i] = clobbers[i].union(RegMask::IY);
+                        }
+                        if let Some(m) = program.machines.get(*machine_id as usize) {
+                            for st in &m.states {
+                                if let Some(&mid) = st.methods.get(method) {
+                                    callees[i].insert(mid as usize);
+                                }
+                            }
+                        }
+                    }
+                    IrInst::StateTransition { machine_id, .. } => {
+                        if !iy_reserved {
+                            clobbers[i] = clobbers[i].union(RegMask::IY);
+                        }
+                        if let Some(m) = program.machines.get(*machine_id as usize) {
+                            for st in &m.states {
+                                if let Some(eid) = st.on_enter {
+                                    callees[i].insert(eid as usize);
+                                }
+                                if let Some(xid) = st.on_exit {
+                                    callees[i].insert(xid as usize);
+                                }
+                            }
+                        }
+                        if let Some(swap_id) = on_swap_fn_id {
+                            callees[i].insert(swap_id);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }

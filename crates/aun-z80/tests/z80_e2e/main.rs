@@ -36,4 +36,5 @@ mod tracking_bench;
 mod issue659_665;
 #[path = "../support/lir_effects.rs"]
 mod lir_effects;
+mod shadow_regs;
 mod volatile_copy;

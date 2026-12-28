@@ -1,0 +1,485 @@
+use super::*;
+
+fn extract_fn_asm(listing: &str, label: &str) -> String {
+    let hdr = format!("{label}:");
+    let mut out = String::new();
+    let mut active = false;
+    for line in listing.lines() {
+        let trimmed = line.trim();
+        if trimmed == hdr {
+            active = true;
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        if active {
+            if !trimmed.is_empty()
+                && !line.starts_with(' ')
+                && !line.starts_with('\t')
+                && !trimmed.starts_with(';')
+                && !trimmed.starts_with('.')
+                && trimmed.ends_with(':')
+                && !trimmed.starts_with(&format!("{label}_"))
+            {
+                break;
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+#[test]
+fn using_shadow_isr_executes_with_zero_main_stack_pushes_and_preserves_main_regs() {
+    let src = r#"
+        target pc88 : z80 {
+            space MainRam @ 0x0100..0x7FFF;
+            stack MainStack @ 0xF000..0xF0FF;
+            interrupt_controller Ic {
+                source Vrtc @ im2(0xF302) { rearm => io_out(0xF3, 0x05); }
+            }
+        }
+        static mut TICK: u8 = 0u8;
+        static mut EXT_VAL: u8 = 0u8;
+        extern "asm" {
+            #[stack(0)]
+            fn ext_bump(v: u8 in A) -> u8 in A clobbers(AF, BC, DE, HL);
+        }
+        #[inline(never)]
+        fn helper_step(v: u8) -> u8 {
+            ext_bump(v) +% 3u8
+        }
+        #[interrupt(Vrtc, using(shadow))]
+        fn on_vrtc() {
+            let n: u8 = helper_step(TICK);
+            TICK = n;
+            EXT_VAL = n ^ 0x5Au8;
+        }
+        pub fn main() -> u8 { TICK }
+    "#;
+    let ext_s = r#"
+        .area _CODE
+        ext_bump::
+            ld b, #0x11
+            ld c, #0x22
+            ld d, #0x33
+            ld e, #0x44
+            ld h, #0x55
+            ld l, #0x66
+            add a, #7
+            ret
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front using(shadow)");
+    let out = aun_z80::compile_z80_with_options(&prog, &[ext_s], CompileOptions::release())
+        .expect("z80 using(shadow)");
+
+    let isr_asm = extract_fn_asm(&out.asm_listing, "on_vrtc");
+    assert!(
+        isr_asm.contains("ex af, af'") && isr_asm.contains("exx"),
+        "using(shadow) ISR must emit `ex af, af'` and `exx`:\n{isr_asm}"
+    );
+    for forbidden in [
+        "push af", "push bc", "push de", "push hl", "push ix", "push iy",
+    ] {
+        assert!(
+            !isr_asm.contains(forbidden),
+            "using(shadow) ISR without IX/IY clobber must not emit `{forbidden}`:\n{isr_asm}"
+        );
+    }
+
+    // Execute the ISR on the Z80 VM and verify every main register survives untouched.
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.a = 0x42;
+    cpu.f = 0xA5;
+    cpu.set_bc(0x1234);
+    cpu.set_de(0x5678);
+    cpu.set_hl(0x9ABC);
+    cpu.ix = 0xDEAD;
+    cpu.iy = 0xBEEF;
+    cpu.call(&mut hal, out.symbols["on_vrtc"], 0x9ABC, 100_000);
+
+    assert_eq!(cpu.a, 0x42, "main A must be preserved by using(shadow) ISR");
+    assert_eq!(cpu.f, 0xA5, "main F must be preserved by using(shadow) ISR");
+    assert_eq!(cpu.bc(), 0x1234, "main BC must be preserved");
+    assert_eq!(cpu.de(), 0x5678, "main DE must be preserved");
+    assert_eq!(cpu.hl(), 0x9ABC, "main HL must be preserved");
+    assert_eq!(cpu.ix, 0xDEAD, "IX must be preserved");
+    assert_eq!(cpu.iy, 0xBEEF, "IY must be preserved");
+
+    let tick_addr = out.globals.iter().find(|g| g.name == "TICK").unwrap().addr as usize;
+    let ext_addr = out
+        .globals
+        .iter()
+        .find(|g| g.name == "EXT_VAL")
+        .unwrap()
+        .addr as usize;
+    assert_eq!(cpu.ram[tick_addr], 10, "TICK = 0 + 7 + 3 = 10");
+    assert_eq!(cpu.ram[ext_addr], 10 ^ 0x5A);
+    assert_eq!(
+        hal.ack_count, 1,
+        "rearm port write 0xF3 <- 0x05 must execute once before reti"
+    );
+}
+
+#[test]
+fn using_shadow_isr_saves_ix_or_iy_only_when_clobbered() {
+    // Case A: callee clobbers IX only -> ISR pushes/pops IX, NOT IY or AF/BC/DE/HL.
+    let src_ix = r#"
+        target pc88 : z80 {
+            space MainRam @ 0x0100..0x7FFF;
+            stack MainStack @ 0xF000..0xF0FF;
+            interrupt_controller Ic { source Vrtc @ im2(0xF302) {} }
+        }
+        extern "asm" {
+            #[stack(0)]
+            fn touch_ix() clobbers(AF, IX);
+        }
+        #[interrupt(Vrtc, using(shadow))]
+        fn on_vrtc() { touch_ix(); }
+        pub fn main() {}
+    "#;
+    let ext_ix = ".area _CODE\ntouch_ix::\n    ld ix, #0xCAFE\n    ret\n";
+    let prog_ix = aun_front::compile_str(0, src_ix).unwrap();
+    let out_ix =
+        aun_z80::compile_z80_with_options(&prog_ix, &[ext_ix], CompileOptions::release()).unwrap();
+    let asm_ix = extract_fn_asm(&out_ix.asm_listing, "on_vrtc");
+    assert!(
+        asm_ix.contains("push ix") && asm_ix.contains("pop ix"),
+        "{asm_ix}"
+    );
+    assert!(
+        !asm_ix.contains("push iy") && !asm_ix.contains("push af"),
+        "{asm_ix}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out_ix.code_origin as usize..out_ix.code_origin as usize + out_ix.resident_bin.len()]
+        .copy_from_slice(&out_ix.resident_bin);
+    cpu.ix = 0x1111;
+    cpu.iy = 0x2222;
+    cpu.a = 0x77;
+    cpu.call(&mut hal, out_ix.symbols["on_vrtc"], 0xF0FE, 100_000);
+    assert_eq!(
+        cpu.ix, 0x1111,
+        "IX must be saved and restored by using(shadow) ISR"
+    );
+    assert_eq!(cpu.iy, 0x2222);
+    assert_eq!(cpu.a, 0x77);
+
+    // Case B: callee clobbers IY only -> ISR pushes/pops IY, NOT IX.
+    let src_iy = r#"
+        target pc88 : z80 {
+            space MainRam @ 0x0100..0x7FFF;
+            stack MainStack @ 0xF000..0xF0FF;
+            interrupt_controller Ic { source Vrtc @ im2(0xF302) {} }
+        }
+        extern "asm" {
+            #[stack(0)]
+            fn touch_iy() clobbers(AF, IY);
+        }
+        #[interrupt(Vrtc, using(shadow))]
+        fn on_vrtc() { touch_iy(); }
+        pub fn main() {}
+    "#;
+    let ext_iy = ".area _CODE\ntouch_iy::\n    ld iy, #0xBABE\n    ret\n";
+    let prog_iy = aun_front::compile_str(0, src_iy).unwrap();
+    let out_iy =
+        aun_z80::compile_z80_with_options(&prog_iy, &[ext_iy], CompileOptions::release()).unwrap();
+    let asm_iy = extract_fn_asm(&out_iy.asm_listing, "on_vrtc");
+    assert!(
+        asm_iy.contains("push iy") && asm_iy.contains("pop iy"),
+        "{asm_iy}"
+    );
+    assert!(
+        !asm_iy.contains("push ix") && !asm_iy.contains("push af"),
+        "{asm_iy}"
+    );
+
+    let mut cpu = Z80::new();
+    cpu.ram[out_iy.code_origin as usize..out_iy.code_origin as usize + out_iy.resident_bin.len()]
+        .copy_from_slice(&out_iy.resident_bin);
+    cpu.ix = 0x3333;
+    cpu.iy = 0x4444;
+    cpu.call(&mut hal, out_iy.symbols["on_vrtc"], 0xF0FE, 100_000);
+    assert_eq!(cpu.ix, 0x3333);
+    assert_eq!(
+        cpu.iy, 0x4444,
+        "IY must be saved and restored by using(shadow) ISR"
+    );
+}
+
+#[test]
+fn using_shadow_isr_rejects_shadow_clobbers_and_omitted_clobbers() {
+    for (label, src) in [
+        (
+            "explicit shadow clobber in extern asm",
+            r#"
+                target pc88 : z80 {
+                    space MainRam @ 0x0100..0x7FFF;
+                    interrupt_controller Ic { source Vrtc @ im2(0xF302) {} }
+                }
+                extern "asm" { fn clob_alt() @ 0x8000 clobbers(AF'); }
+                #[interrupt(Vrtc, using(shadow))]
+                fn on_vrtc() { clob_alt(); }
+                pub fn main() {}
+            "#,
+        ),
+        (
+            "omitted clobbers on extern asm (conservative F2 clobbers shadow)",
+            r#"
+                target pc88 : z80 {
+                    space MainRam @ 0x0100..0x7FFF;
+                    interrupt_controller Ic { source Vrtc @ im2(0xF302) {} }
+                }
+                extern "asm" { fn opaque_ext() @ 0x8000; }
+                #[interrupt(Vrtc, using(shadow))]
+                fn on_vrtc() { opaque_ext(); }
+                pub fn main() {}
+            "#,
+        ),
+        (
+            "omitted clobbers on non-trivial inline asm",
+            r#"
+                target pc88 : z80 {
+                    space MainRam @ 0x0100..0x7FFF;
+                    interrupt_controller Ic { source Vrtc @ im2(0xF302) {} }
+                }
+                #[interrupt(Vrtc, using(shadow))]
+                fn on_vrtc() { unsafe { asm!("ld a, 1\n"); } }
+                pub fn main() {}
+            "#,
+        ),
+    ] {
+        let prog = aun_front::compile_str(0, src).expect(label);
+        let err = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+            .expect_err(&format!("expected compile error for `{label}`"));
+        assert!(
+            err.contains("using(shadow)") && err.contains("shadow"),
+            "`{label}` unexpected error: {err}"
+        );
+    }
+
+    // Known clobber-free `asm!("nop")` inside `using(shadow)` ISR succeeds cleanly.
+    let ok_src = r#"
+        target pc88 : z80 {
+            space MainRam @ 0x0100..0x7FFF;
+            interrupt_controller Ic { source Vrtc @ im2(0xF302) {} }
+        }
+        #[interrupt(Vrtc, using(shadow))]
+        fn on_vrtc() { unsafe { asm!("nop\n"); } }
+        pub fn main() {}
+    "#;
+    let prog = aun_front::compile_str(0, ok_src).unwrap();
+    aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("clobber-free nop asm! in using(shadow) must succeed");
+}
+
+#[test]
+fn normal_isr_emits_minimal_shadow_save_and_restores_all_shadow_regs() {
+    // 1. Transitive callee clobbers AF' and BC' -> normal ISR saves ONLY AF' and BC' (not DE'/HL').
+    let src = r#"
+        target pc88 : z80 {
+            space MainRam @ 0x0100..0x7FFF;
+            stack MainStack @ 0xF000..0xF0FF;
+            interrupt_controller Ic { source Vrtc @ im2(0xF302) {} }
+        }
+        extern "asm" {
+            #[stack(0)]
+            fn ext_shadow_af_bc() clobbers(AF, AF', BC');
+        }
+        #[inline(never)]
+        fn helper() {
+            ext_shadow_af_bc();
+        }
+        #[interrupt(Vrtc)]
+        fn on_vrtc() {
+            helper();
+        }
+        pub fn main() {}
+    "#;
+    let ext_s = r#"
+        .area _CODE
+        ext_shadow_af_bc::
+            ex af, af'
+            ld a, #0xEE
+            or a
+            ex af, af'
+            exx
+            ld bc, #0x7777
+            exx
+            ret
+    "#;
+    let prog = aun_front::compile_str(0, src).unwrap();
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[ext_s], CompileOptions::release()).unwrap();
+    let isr_asm = extract_fn_asm(&out.asm_listing, "on_vrtc");
+
+    // Verify exact shadow prologue/epilogue: AF' and BC' saved, DE' and HL' NOT saved inside exx!
+    assert_eq!(
+        isr_asm.matches("ex af, af'").count(),
+        4,
+        "expected 2 prologue + 2 epilogue `ex af, af'`:\n{isr_asm}"
+    );
+    assert_eq!(
+        isr_asm.matches("exx").count(),
+        4,
+        "expected 2 prologue + 2 epilogue `exx`:\n{isr_asm}"
+    );
+    assert_eq!(
+        isr_asm.matches("push bc").count(),
+        2,
+        "expected main + shadow `push bc`:\n{isr_asm}"
+    );
+    assert_eq!(
+        isr_asm.matches("push de").count(),
+        1,
+        "DE' untouched -> only 1 main `push de`:\n{isr_asm}"
+    );
+    assert_eq!(
+        isr_asm.matches("push hl").count(),
+        1,
+        "HL' untouched -> only 1 main `push hl`:\n{isr_asm}"
+    );
+
+    // Execute on Z80 VM with sentinels in EVERY main AND shadow register.
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.a = 0x11;
+    cpu.f = 0x22;
+    cpu.set_bc(0x3344);
+    cpu.set_de(0x5566);
+    cpu.set_hl(0x7788);
+    cpu.ix = 0x99AA;
+    cpu.iy = 0xBBCC;
+    cpu.a_alt = 0xA1;
+    cpu.f_alt = 0x55;
+    cpu.b_alt = 0xB2;
+    cpu.c_alt = 0xC3;
+    cpu.d_alt = 0xD4;
+    cpu.e_alt = 0xE5;
+    cpu.h_alt = 0xF6;
+    cpu.l_alt = 0x07;
+
+    cpu.call(&mut hal, out.symbols["on_vrtc"], 0x7788, 100_000);
+
+    assert_eq!((cpu.a, cpu.f), (0x11, 0x22), "main AF preserved");
+    assert_eq!(cpu.bc(), 0x3344, "main BC preserved");
+    assert_eq!(cpu.de(), 0x5566, "main DE preserved");
+    assert_eq!(cpu.hl(), 0x7788, "main HL preserved");
+    assert_eq!((cpu.ix, cpu.iy), (0x99AA, 0xBBCC), "IX/IY preserved");
+    assert_eq!((cpu.a_alt, cpu.f_alt), (0xA1, 0x55), "shadow AF' restored");
+    assert_eq!((cpu.b_alt, cpu.c_alt), (0xB2, 0xC3), "shadow BC' restored");
+    assert_eq!((cpu.d_alt, cpu.e_alt), (0xD4, 0xE5), "shadow DE' untouched");
+    assert_eq!((cpu.h_alt, cpu.l_alt), (0xF6, 0x07), "shadow HL' untouched");
+
+    // 2. Explicit F2 `clobbers(AF, BC)` without shadow regs -> ZERO `ex af, af'` or `exx`.
+    let clean_src = r#"
+        target pc88 : z80 {
+            space MainRam @ 0x0100..0x7FFF;
+            interrupt_controller Ic { source Vrtc @ im2(0xF302) {} }
+        }
+        extern "asm" { fn main_only() @ 0x8000 clobbers(AF, BC); }
+        #[interrupt(Vrtc)]
+        fn on_vrtc() { main_only(); }
+        pub fn main() {}
+    "#;
+    let clean_prog = aun_front::compile_str(0, clean_src).unwrap();
+    let clean_out =
+        aun_z80::compile_z80_with_options(&clean_prog, &[], CompileOptions::release()).unwrap();
+    let clean_asm = extract_fn_asm(&clean_out.asm_listing, "on_vrtc");
+    assert!(
+        !clean_asm.contains("ex af, af'") && !clean_asm.contains("exx"),
+        "F2 explicit main-only clobbers must emit zero shadow save overhead:\n{clean_asm}"
+    );
+}
+
+#[test]
+fn no_shadow_regs_flag_disables_all_shadow_emission_and_rejects_opt_ins() {
+    // 1. Omitted-clobbers extern in normal ISR under `--no-shadow-regs` emits ZERO shadow saves.
+    let src_opaque = r#"
+        target pc88 : z80 {
+            space MainRam @ 0x0100..0x7FFF;
+            interrupt_controller Ic { source Vrtc @ im2(0xF302) {} }
+        }
+        extern "asm" { fn legacy_ext() @ 0x8000; }
+        #[interrupt(Vrtc)]
+        fn on_vrtc() { legacy_ext(); }
+        pub fn main() {}
+    "#;
+    let prog = aun_front::compile_str(0, src_opaque).unwrap();
+    let mut no_shadow = CompileOptions::release();
+    no_shadow.no_shadow_regs = true;
+    let out = aun_z80::compile_z80_with_options(&prog, &[], no_shadow.clone()).unwrap();
+    let isr_asm = extract_fn_asm(&out.asm_listing, "on_vrtc");
+    assert!(
+        !isr_asm.contains("ex af, af'") && !isr_asm.contains("exx"),
+        "--no-shadow-regs must suppress shadow save/restore:\n{isr_asm}"
+    );
+
+    // 2. Legacy DI-leaf EXX promotion (#827) is suppressed under `--no-shadow-regs`.
+    let src_di = r#"
+        static mut A: [u8; 32] = [0u8; 32];
+        static mut B: [u8; 32] = [0u8; 32];
+        static mut C: [u8; 32] = [0u8; 32];
+        #[requires(di)]
+        #[inline(never)]
+        pub fn mix(n: u8) -> u8 {
+            let mut s: u8 = 0u8;
+            let mut i: u8 = 0u8;
+            while i < n {
+                let x: u8 = A[i];
+                let y: u8 = B[i];
+                C[i] = x ^ y;
+                s = s +% x +% y;
+                i = i +% 1u8;
+            }
+            s
+        }
+        pub fn main() -> u8 { critical { mix(16u8) } }
+    "#;
+    let prog_di = aun_front::compile_str(0, src_di).unwrap();
+    let out_di = aun_z80::compile_z80_with_options(&prog_di, &[], no_shadow.clone()).unwrap();
+    assert!(
+        !out_di.asm_listing.contains("exx"),
+        "--no-shadow-regs must disable legacy exx_shadow promotion:\n{}",
+        out_di.asm_listing
+    );
+
+    // 3. Rejects target `allow_regs(AF')` and `using(shadow)`.
+    let src_allow = r#"
+        target pc88 : z80 {
+            space MainRam @ 0x0100..0x7FFF;
+            allow_regs(AF');
+        }
+        pub fn main() {}
+    "#;
+    let prog_allow = aun_front::compile_str(0, src_allow).unwrap();
+    assert!(
+        aun_z80::compile_z80_with_options(&prog_allow, &[], no_shadow.clone())
+            .unwrap_err()
+            .contains("--no-shadow-regs")
+    );
+
+    let src_isr = r#"
+        target pc88 : z80 {
+            space MainRam @ 0x0100..0x7FFF;
+            interrupt_controller Ic { source Vrtc @ im2(0xF302) {} }
+        }
+        #[interrupt(Vrtc, using(shadow))]
+        fn on_vrtc() {}
+        pub fn main() {}
+    "#;
+    let prog_isr = aun_front::compile_str(0, src_isr).unwrap();
+    assert!(
+        aun_z80::compile_z80_with_options(&prog_isr, &[], no_shadow)
+            .unwrap_err()
+            .contains("--no-shadow-regs")
+    );
+}

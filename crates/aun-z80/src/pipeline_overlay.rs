@@ -298,6 +298,7 @@ fn compute_blob_disk_key(
     h.update_bool(o.max_pack_effort);
     h.update_u16(o.overlay_load_align);
     h.update_bool(o.relocatable_ram);
+    h.update_bool(o.no_shadow_regs);
     h.update_str(o.symbol_prefix.as_deref().unwrap_or(""));
 
     // 3. Target, type definitions, externs, fn_ptr_sigs, opt_goal
@@ -1090,7 +1091,7 @@ fn synthesize_overlay_blob_stage1(
         peephole::collapse_smc_forwarding_stubs(ovl_opt_asm, env.program, &ovl_protected);
     let ovl_opt_asm =
         peephole::fold_identical_isr_clones(ovl_opt_asm, env.program, env.layout, &ovl_protected);
-    let di_leaf_fns = peephole::build_di_leaf_fns(env.program, env.analysis);
+    let di_leaf_fns = peephole::build_di_leaf_fns(env.program, env.analysis, env.opts);
     let ovl_opt_asm = peephole::promote_di_leaf_spills_to_exx(
         ovl_opt_asm,
         &di_leaf_fns,

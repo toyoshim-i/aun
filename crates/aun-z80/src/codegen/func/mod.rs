@@ -10,10 +10,101 @@ use prepass::*;
 use super::{BitPackAction, EmitCtx, EmitGlobalEnv, RuntimeNeeds, U8PackTerm, fmt_uchiguri_mem};
 use crate::analysis::{count_val_uses, is_signed_ty, z80_sym};
 use crate::lir::builder as b;
-use crate::lir::{LirEmission, Reg8, Reg16};
-use crate::regalloc::RegLoc;
+use crate::lir::{LirEmission, LirInst, Reg8, Reg16};
+use crate::regalloc::{RegLoc, RegMask};
 use aun_ir::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
+
+/// Resolved prologue/epilogue save plan for a Z80 `#[interrupt]` handler.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct IsrFramePlan {
+    pub(super) using_shadow: bool,
+    pub(super) save_ix: bool,
+    pub(super) save_iy: bool,
+    pub(super) save_shadow_af: bool,
+    pub(super) save_shadow_bc: bool,
+    pub(super) save_shadow_de: bool,
+    pub(super) save_shadow_hl: bool,
+}
+
+impl IsrFramePlan {
+    pub(super) fn emit_prologue(self, asm: &mut LirEmission) {
+        if self.using_shadow {
+            asm.emit_instruction(LirInst::ExAf).unwrap();
+            asm.emit_instruction(LirInst::Exx).unwrap();
+            if self.save_ix {
+                emit_inst!(asm, Push, b::r16(Reg16::IX)).unwrap();
+            }
+            if self.save_iy {
+                emit_inst!(asm, Push, b::r16(Reg16::IY)).unwrap();
+            }
+            return;
+        }
+        // Preserve main registers + IY (even when only a transitive callee or runtime helper writes it).
+        emit_inst!(asm, Push, b::r16(Reg16::AF)).unwrap();
+        emit_inst!(asm, Push, b::r16(Reg16::BC)).unwrap();
+        emit_inst!(asm, Push, b::r16(Reg16::DE)).unwrap();
+        emit_inst!(asm, Push, b::r16(Reg16::HL)).unwrap();
+        emit_inst!(asm, Push, b::r16(Reg16::IX)).unwrap();
+        emit_inst!(asm, Push, b::r16(Reg16::IY)).unwrap();
+        if self.save_shadow_af {
+            asm.emit_instruction(LirInst::ExAf).unwrap();
+            emit_inst!(asm, Push, b::r16(Reg16::AF)).unwrap();
+            asm.emit_instruction(LirInst::ExAf).unwrap();
+        }
+        if self.save_shadow_bc || self.save_shadow_de || self.save_shadow_hl {
+            asm.emit_instruction(LirInst::Exx).unwrap();
+            if self.save_shadow_bc {
+                emit_inst!(asm, Push, b::r16(Reg16::BC)).unwrap();
+            }
+            if self.save_shadow_de {
+                emit_inst!(asm, Push, b::r16(Reg16::DE)).unwrap();
+            }
+            if self.save_shadow_hl {
+                emit_inst!(asm, Push, b::r16(Reg16::HL)).unwrap();
+            }
+            asm.emit_instruction(LirInst::Exx).unwrap();
+        }
+    }
+
+    pub(super) fn emit_epilogue(self, asm: &mut LirEmission) {
+        if self.using_shadow {
+            if self.save_iy {
+                emit_inst!(asm, Pop, b::r16(Reg16::IY)).unwrap();
+            }
+            if self.save_ix {
+                emit_inst!(asm, Pop, b::r16(Reg16::IX)).unwrap();
+            }
+            asm.emit_instruction(LirInst::Exx).unwrap();
+            asm.emit_instruction(LirInst::ExAf).unwrap();
+            return;
+        }
+        if self.save_shadow_bc || self.save_shadow_de || self.save_shadow_hl {
+            asm.emit_instruction(LirInst::Exx).unwrap();
+            if self.save_shadow_hl {
+                emit_inst!(asm, Pop, b::r16(Reg16::HL)).unwrap();
+            }
+            if self.save_shadow_de {
+                emit_inst!(asm, Pop, b::r16(Reg16::DE)).unwrap();
+            }
+            if self.save_shadow_bc {
+                emit_inst!(asm, Pop, b::r16(Reg16::BC)).unwrap();
+            }
+            asm.emit_instruction(LirInst::Exx).unwrap();
+        }
+        if self.save_shadow_af {
+            asm.emit_instruction(LirInst::ExAf).unwrap();
+            emit_inst!(asm, Pop, b::r16(Reg16::AF)).unwrap();
+            asm.emit_instruction(LirInst::ExAf).unwrap();
+        }
+        emit_inst!(asm, Pop, b::r16(Reg16::IY)).unwrap();
+        emit_inst!(asm, Pop, b::r16(Reg16::IX)).unwrap();
+        emit_inst!(asm, Pop, b::r16(Reg16::HL)).unwrap();
+        emit_inst!(asm, Pop, b::r16(Reg16::DE)).unwrap();
+        emit_inst!(asm, Pop, b::r16(Reg16::BC)).unwrap();
+        emit_inst!(asm, Pop, b::r16(Reg16::AF)).unwrap();
+    }
+}
 
 pub(super) fn emit_function(
     env: &EmitGlobalEnv<'_>,
@@ -41,17 +132,42 @@ pub(super) fn emit_function(
         .copied()
         .unwrap_or(crate::regalloc::RegMask::BC.union(crate::regalloc::RegMask::DE));
 
-    if func.interrupt_source.is_some() {
-        // Preserve IY even when only a transitive callee or runtime helper writes it.
-        emit_inst!(asm, Push, b::r16(Reg16::AF)).unwrap();
-        emit_inst!(asm, Push, b::r16(Reg16::BC)).unwrap();
-        emit_inst!(asm, Push, b::r16(Reg16::DE)).unwrap();
-        emit_inst!(asm, Push, b::r16(Reg16::HL)).unwrap();
-        emit_inst!(asm, Push, b::r16(Reg16::IX)).unwrap();
-        emit_inst!(asm, Push, b::r16(Reg16::IY)).unwrap();
-    }
-
     let fa = &analysis.fns[func.id as usize];
+    let isr_frame = if func.interrupt_source.is_some() {
+        let features = crate::features::Z80FeatureSet::resolve(program, &env.opts)?;
+        let plan = if func.isr_using == Some(aun_ir::ISR_USING_SHADOW) {
+            if fn_clobber_mask.intersects(RegMask::SHADOW_ALL) {
+                return Err(format!(
+                    "`#[interrupt(..., using(shadow))]` handler `{}` (or its callees) clobbers shadow registers, which hold the interrupted context's main registers; add explicit `clobbers(...)` on any `extern \"asm\"` or `asm!` that preserves shadow registers",
+                    func.name
+                ));
+            }
+            IsrFramePlan {
+                using_shadow: true,
+                save_ix: fn_clobber_mask.intersects(RegMask::IX) || fa.uses_ix(),
+                save_iy: fn_clobber_mask.intersects(RegMask::IY) || fa.uses_iy(),
+                ..Default::default()
+            }
+        } else {
+            IsrFramePlan {
+                using_shadow: false,
+                save_ix: true,
+                save_iy: true,
+                save_shadow_af: features.has_shadow_regs
+                    && fn_clobber_mask.intersects(RegMask::SHADOW_AF),
+                save_shadow_bc: features.has_shadow_regs
+                    && fn_clobber_mask.intersects(RegMask::BC_ALT),
+                save_shadow_de: features.has_shadow_regs
+                    && fn_clobber_mask.intersects(RegMask::DE_ALT),
+                save_shadow_hl: features.has_shadow_regs
+                    && fn_clobber_mask.intersects(RegMask::HL_ALT),
+            }
+        };
+        plan.emit_prologue(asm);
+        plan
+    } else {
+        IsrFramePlan::default()
+    };
     if fa.is_abs_i16_leaf {
         emit_inst!(asm, Bit, b::imm(7), b::r8(Reg8::H)).unwrap();
         emit_inst!(asm, Ret, b::arg("z")).unwrap();
@@ -2265,6 +2381,7 @@ pub(super) fn emit_function(
         fname: &fname,
         fn_clobber_mask,
         save_iy,
+        isr_frame,
         nonneg_ix_blocks: &nonneg_ix_blocks,
         countdown_branches: &countdown_branches,
         fn_consts: &fn_consts,

@@ -14,6 +14,7 @@ pub(super) struct FuncBodyEnv<'b> {
     pub(super) fname: &'b str,
     pub(super) fn_clobber_mask: RegMask,
     pub(super) save_iy: bool,
+    pub(super) isr_frame: super::IsrFramePlan,
     pub(super) nonneg_ix_blocks: &'b HashMap<BlockId, i8>,
     pub(super) countdown_branches: &'b [Option<CountdownBranch>],
     pub(super) fn_consts: &'b HashMap<ValueId, i64>,
@@ -789,12 +790,7 @@ impl<'a> EmitCtx<'a> {
                                 }
                             }
                         }
-                        emit_inst!(self.asm, Pop, b::r16(Reg16::IY)).unwrap();
-                        emit_inst!(self.asm, Pop, b::r16(Reg16::IX)).unwrap();
-                        emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
-                        emit_inst!(self.asm, Pop, b::r16(Reg16::DE)).unwrap();
-                        emit_inst!(self.asm, Pop, b::r16(Reg16::BC)).unwrap();
-                        emit_inst!(self.asm, Pop, b::r16(Reg16::AF)).unwrap();
+                        env.isr_frame.emit_epilogue(self.asm);
                         emit_inst!(self.asm, Ei).unwrap();
                         emit_inst!(self.asm, Reti).unwrap();
                     } else if !self.tail_jumped_trampoline {
