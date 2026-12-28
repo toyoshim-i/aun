@@ -615,9 +615,16 @@ fn vmir_shadow_bank_hoists_switches_out_of_pure_alt_loop_and_preserves_condjump_
         "ExAf must be hoisted out of pure-Alt loop bb1: {:?}",
         loop_bb.insts
     );
-    assert!(
-        sw.split_edges >= 1,
-        "exit edge must split to preserve NZ flag"
+    // Because bb2 begins by reading `A'` (`ld b, a`), weighted CFG entry-state optimization enters
+    // bb2 in Alt AF directly: zero ExAf before CondJump, zero split-edge trampolines, and only 2
+    // total ExAf switches (preheader entry + exit restore before `ret`)!
+    assert_eq!(
+        sw.split_edges, 0,
+        "Alt-AF exit block reading A' needs zero trampoline splits: {sw:?}"
+    );
+    assert_eq!(
+        sw.ex_af_inserted, 2,
+        "expected exactly 2 ExAf switches (preheader + bb2 exit): {sw:?}"
     );
 
     let mut asm = LirEmission::new();
@@ -994,8 +1001,9 @@ fn issue990_vmir_eliminates_dead_stores_and_avoids_alt_djnz_trampolines() {
     lower::lower_vmir_to_lir(&f, &HashMap::new(), &mut asm).expect("lower");
     let text = asm.into_text();
     assert!(
-        text.contains("exx\n    dec b\n    exx\n    jp nz, reticle_like_bb1"),
-        "expected compact flag-preserving `exx; dec b; exx; jp nz` latch:\n{text}"
+        text.contains("exx\n    djnz reticle_like_bb1")
+            || text.contains("exx\n    dec b\n    exx\n    jp nz, reticle_like_bb1"),
+        "expected compact zero-trampoline Alt-counter latch:\n{text}"
     );
     assert!(
         !text.contains("__aun_ram"),

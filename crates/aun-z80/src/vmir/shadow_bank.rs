@@ -85,11 +85,15 @@ pub fn run_shadow_mode_switching(
     // `(Option<RegBank>, Option<RegBank>)` requirement.
     lower_cross_bank_moves(func, allowed_shadow_mask, &mut stats);
 
-    // Step 2: pick loop-friendly per-block entry bank states.
+    // Step 2: schedule independent instructions within each barrier-free region to batch
+    // same-bank operations and align region tails with the block terminator's bank.
+    schedule_blocks_for_bank_cohesion(func);
+
+    // Step 3: solve weighted global per-block entry bank states across the CFG.
     let vcfg = VmirCfg::build(func);
     let entry_states = compute_block_entry_states(func, &vcfg);
 
-    // Step 3: lazily insert ExAf / Exx inside blocks and split any conflicting edges cleanly.
+    // Step 4: lazily insert ExAf / Exx inside blocks and split any conflicting edges cleanly.
     insert_lazy_switches(func, &vcfg, &entry_states, &mut stats)?;
 
     func.bank_switched = true;
@@ -301,82 +305,572 @@ fn term_bank_need(func: &VmirFunction, term: &VmirTerm) -> (Option<RegBank>, Opt
     }
 }
 
-/// Chooses per-block canonical entry [`BankState`]s so pure-`Alt` loops and blocks stay in `Alt`
-/// without redundant `ex af, af'` / `exx` inside hot loops, while avoiding pulling a `Main`-bank
-/// loop's latch block into `Alt` solely for a shadow `djnz` counter.
+/// Returns `true` if `inst` acts as a scheduling barrier (calls, stack ops, explicit bank
+/// switches, port/block I/O, interrupt control, or inline assembly).
+fn is_sched_barrier(inst: &VmirInst) -> bool {
+    matches!(
+        inst,
+        VmirInst::Call { .. }
+            | VmirInst::CallInd { .. }
+            | VmirInst::InlineAsm { .. }
+            | VmirInst::Push16(_)
+            | VmirInst::Pop16(_)
+            | VmirInst::PushAf(_)
+            | VmirInst::PopAf(_)
+            | VmirInst::ExAf
+            | VmirInst::Exx
+            | VmirInst::ExDeHl
+            | VmirInst::Ldi
+            | VmirInst::Ldir
+            | VmirInst::Di
+            | VmirInst::Ei
+            | VmirInst::PortIn { .. }
+            | VmirInst::PortOut { .. }
+            | VmirInst::Nop
+    )
+}
+
+fn inst_reads_mem(inst: &VmirInst) -> bool {
+    matches!(
+        inst,
+        VmirInst::LoadFrame8 { .. }
+            | VmirInst::LoadFrame16 { .. }
+            | VmirInst::LoadMem8 { .. }
+            | VmirInst::LoadMem16 { .. }
+            | VmirInst::LoadInd8 { .. }
+            | VmirInst::LoadInd16 { .. }
+            | VmirInst::Alu8 {
+                rhs: VOp8::Ind { .. },
+                ..
+            }
+            | VmirInst::Bit {
+                target: VOp8::Ind { .. },
+                ..
+            }
+    )
+}
+
+fn inst_writes_mem(inst: &VmirInst) -> bool {
+    matches!(
+        inst,
+        VmirInst::StoreFrame8 { .. }
+            | VmirInst::StoreFrame16 { .. }
+            | VmirInst::StoreMem8 { .. }
+            | VmirInst::StoreMem16 { .. }
+            | VmirInst::StoreInd8 { .. }
+            | VmirInst::StoreInd16 { .. }
+    )
+}
+
+fn inst_reads_flags(inst: &VmirInst) -> bool {
+    matches!(
+        inst,
+        VmirInst::AdcHl { .. }
+            | VmirInst::SbcHl { .. }
+            | VmirInst::Rla { .. }
+            | VmirInst::Rra { .. }
+            | VmirInst::Alu8 {
+                op: AluOp8::Adc | AluOp8::Sbc,
+                ..
+            }
+    )
+}
+
+fn inst_writes_flags(inst: &VmirInst) -> bool {
+    matches!(
+        inst,
+        VmirInst::Alu8 { .. }
+            | VmirInst::Inc8 { .. }
+            | VmirInst::Dec8 { .. }
+            | VmirInst::Add16 { .. }
+            | VmirInst::AdcHl { .. }
+            | VmirInst::SbcHl { .. }
+            | VmirInst::Shift8 { .. }
+            | VmirInst::Bit { .. }
+            | VmirInst::Neg { .. }
+            | VmirInst::Cpl { .. }
+            | VmirInst::Rlca { .. }
+            | VmirInst::Rrca { .. }
+            | VmirInst::Rla { .. }
+            | VmirInst::Rra { .. }
+            | VmirInst::ClearCarry
+    )
+}
+
+/// Counts total `(ex af, af' + exx)` bank transitions and final GPR bank across `order`.
+fn simulate_region_switches(
+    order: &[usize],
+    needs: &[(Option<RegBank>, Option<RegBank>)],
+    init_af: Option<RegBank>,
+    init_gpr: Option<RegBank>,
+) -> (u32, Option<RegBank>, Option<RegBank>) {
+    let mut cur_af = init_af;
+    let mut cur_gpr = init_gpr;
+    let mut sw = 0u32;
+    for &idx in order {
+        let (naf, ngpr) = needs[idx];
+        if let Some(a) = naf {
+            if let Some(ca) = cur_af
+                && ca != a
+            {
+                sw += 1;
+            }
+            cur_af = Some(a);
+        }
+        if let Some(g) = ngpr {
+            if let Some(cg) = cur_gpr
+                && cg != g
+            {
+                sw += 1;
+            }
+            cur_gpr = Some(g);
+        }
+    }
+    (sw, cur_af, cur_gpr)
+}
+
+/// Reorders independent instructions inside each barrier-free scheduling region (`<= 64` insts)
+/// using exact physical `RegMask` RAW/WAR/WAW, conservative memory (Load<->Store / Store<->Store),
+/// and flag-order dependencies to batch same-bank operations and eliminate mid-block `exx` flips.
+/// Strictly monotone: leaves a region unchanged unless switch count strictly decreases (or ties
+/// while aligning the final GPR bank with the block terminator).
+fn schedule_blocks_for_bank_cohesion(func: &mut VmirFunction) {
+    const MAX_REGION: usize = 64;
+    let nb = func.blocks.len();
+    for bi in 0..nb {
+        let n = func.blocks[bi].insts.len();
+        if n < 2 {
+            continue;
+        }
+        let term_end_gpr = term_bank_need(func, &func.blocks[bi].term).1;
+        let mut prev_af = if bi == 0 { Some(RegBank::Main) } else { None };
+        let mut prev_gpr = if bi == 0 { Some(RegBank::Main) } else { None };
+
+        let mut pos = 0usize;
+        while pos < n {
+            if is_sched_barrier(&func.blocks[bi].insts[pos]) {
+                let inst = &func.blocks[bi].insts[pos];
+                match inst {
+                    VmirInst::ExAf => {
+                        prev_af = prev_af.map(|b| match b {
+                            RegBank::Main => RegBank::Alt,
+                            _ => RegBank::Main,
+                        });
+                    }
+                    VmirInst::Exx => {
+                        prev_gpr = prev_gpr.map(|b| match b {
+                            RegBank::Main => RegBank::Alt,
+                            _ => RegBank::Main,
+                        });
+                    }
+                    _ => {
+                        let (naf, ngpr) = inst_bank_need(func, inst);
+                        if naf.is_some() {
+                            prev_af = naf;
+                        }
+                        if ngpr.is_some() {
+                            prev_gpr = ngpr;
+                        }
+                    }
+                }
+                pos += 1;
+                continue;
+            }
+            let start = pos;
+            while pos < n
+                && pos - start < MAX_REGION
+                && !is_sched_barrier(&func.blocks[bi].insts[pos])
+            {
+                pos += 1;
+            }
+            let end = pos;
+            let m = end - start;
+            if m < 2 {
+                let (naf, ngpr) = inst_bank_need(func, &func.blocks[bi].insts[start]);
+                if naf.is_some() {
+                    prev_af = naf;
+                }
+                if ngpr.is_some() {
+                    prev_gpr = ngpr;
+                }
+                continue;
+            }
+
+            let mut needs = Vec::with_capacity(m);
+            let mut has_main_gpr = false;
+            let mut has_alt_gpr = false;
+            let mut has_main_af = false;
+            let mut has_alt_af = false;
+            for inst in &func.blocks[bi].insts[start..end] {
+                let (naf, ngpr) = inst_bank_need(func, inst);
+                if naf == Some(RegBank::Main) {
+                    has_main_af = true;
+                } else if naf == Some(RegBank::Alt) {
+                    has_alt_af = true;
+                }
+                if ngpr == Some(RegBank::Main) {
+                    has_main_gpr = true;
+                } else if ngpr == Some(RegBank::Alt) {
+                    has_alt_gpr = true;
+                }
+                needs.push((naf, ngpr));
+            }
+            let is_last_region = end == n;
+            let region_mixed = (has_main_gpr && has_alt_gpr) || (has_main_af && has_alt_af);
+            if !region_mixed {
+                let orig_order: Vec<usize> = (0..m).collect();
+                let (_, end_af, end_gpr) =
+                    simulate_region_switches(&orig_order, &needs, prev_af, prev_gpr);
+                prev_af = end_af;
+                prev_gpr = end_gpr;
+                continue;
+            }
+
+            let mut uses_m = vec![RegMask::NONE; m];
+            let mut defs_m = vec![RegMask::NONE; m];
+            let mut rmem = vec![false; m];
+            let mut wmem = vec![false; m];
+            let mut rflg = vec![false; m];
+            let mut wflg = vec![false; m];
+            for (k, inst) in func.blocks[bi].insts[start..end].iter().enumerate() {
+                inst.for_each_use(|v| {
+                    if let Some(&loc) = func.allocated.get(&v) {
+                        uses_m[k] = uses_m[k].union(loc.mask());
+                    }
+                });
+                inst.for_each_def(|v| {
+                    if let Some(&loc) = func.allocated.get(&v) {
+                        defs_m[k] = defs_m[k].union(loc.mask());
+                    }
+                });
+                rmem[k] = inst_reads_mem(inst);
+                wmem[k] = inst_writes_mem(inst);
+                rflg[k] = inst_reads_flags(inst);
+                wflg[k] = inst_writes_flags(inst);
+            }
+
+            let mut succ_mask = [0u64; MAX_REGION];
+            let mut in_deg = [0u8; MAX_REGION];
+            for i in 0..m {
+                for j in (i + 1)..m {
+                    let reg_dep = defs_m[i].intersects(uses_m[j])
+                        || uses_m[i].intersects(defs_m[j])
+                        || defs_m[i].intersects(defs_m[j]);
+                    let mem_dep = (wmem[i] && (rmem[j] || wmem[j])) || (rmem[i] && wmem[j]);
+                    let flg_dep = (wflg[i] && (rflg[j] || wflg[j])) || (rflg[i] && wflg[j]);
+                    if reg_dep || mem_dep || flg_dep {
+                        succ_mask[i] |= 1u64 << j;
+                        in_deg[j] += 1;
+                    }
+                }
+            }
+
+            let mut ready: u64 = 0;
+            for (k, &deg) in in_deg.iter().enumerate().take(m) {
+                if deg == 0 {
+                    ready |= 1u64 << k;
+                }
+            }
+            let mut cur_af = prev_af;
+            let mut cur_gpr = prev_gpr;
+            let mut sched = Vec::with_capacity(m);
+            for _ in 0..m {
+                let mut best_k = usize::MAX;
+                let mut best_key = (u8::MAX, u8::MAX, usize::MAX);
+                let mut rem = ready;
+                while rem != 0 {
+                    let k = rem.trailing_zeros() as usize;
+                    rem &= rem - 1;
+                    let (naf, ngpr) = needs[k];
+                    let af_sw = u8::from(naf.is_some() && cur_af.is_some() && naf != cur_af);
+                    let gpr_sw = u8::from(ngpr.is_some() && cur_gpr.is_some() && ngpr != cur_gpr);
+                    let sw = af_sw + gpr_sw;
+                    let defer_term = u8::from(
+                        sw > 0 && is_last_region && term_end_gpr.is_some() && ngpr == term_end_gpr,
+                    );
+                    let key = (sw, defer_term, k);
+                    if key < best_key {
+                        best_key = key;
+                        best_k = k;
+                    }
+                }
+                debug_assert!(best_k < m);
+                ready &= !(1u64 << best_k);
+                sched.push(best_k);
+                let (naf, ngpr) = needs[best_k];
+                if naf.is_some() {
+                    cur_af = naf;
+                }
+                if ngpr.is_some() {
+                    cur_gpr = ngpr;
+                }
+                let mut sm = succ_mask[best_k];
+                while sm != 0 {
+                    let s = sm.trailing_zeros() as usize;
+                    sm &= sm - 1;
+                    in_deg[s] -= 1;
+                    if in_deg[s] == 0 {
+                        ready |= 1u64 << s;
+                    }
+                }
+            }
+
+            let orig_order: Vec<usize> = (0..m).collect();
+            let (orig_sw, orig_end_af, orig_end_gpr) =
+                simulate_region_switches(&orig_order, &needs, prev_af, prev_gpr);
+            let (sched_sw, sched_end_af, sched_end_gpr) =
+                simulate_region_switches(&sched, &needs, prev_af, prev_gpr);
+            let better_tail = sched_sw == orig_sw
+                && is_last_region
+                && term_end_gpr.is_some()
+                && sched_end_gpr == term_end_gpr
+                && orig_end_gpr != term_end_gpr;
+            if sched_sw < orig_sw || better_tail {
+                let snapshot: Vec<VmirInst> = func.blocks[bi].insts[start..end].to_vec();
+                for (dst_off, &src_k) in sched.iter().enumerate() {
+                    func.blocks[bi].insts[start + dst_off] = snapshot[src_k].clone();
+                }
+                prev_af = sched_end_af;
+                prev_gpr = sched_end_gpr;
+            } else {
+                prev_af = orig_end_af;
+                prev_gpr = orig_end_gpr;
+            }
+        }
+    }
+}
+
+/// Solves weighted per-block canonical entry [`BankState`]s across `func`'s CFG so both pure-`Alt`
+/// loops and mixed-bank loops whose entry/back-edge use `Alt` avoid redundant `exx` / `ex af, af'`
+/// switches on hot edges, while keeping `bb0 == Main` and avoiding unnecessary conditional edge
+/// splits or pulling Main-bank `Djnz` latches into `Alt`.
 fn compute_block_entry_states(func: &VmirFunction, vcfg: &VmirCfg) -> Vec<BankState> {
     let nb = func.blocks.len();
     let mut states = vec![BankState::MAIN; nb];
-    let mut djnz_alt_candidates: Vec<(usize, VBlockId)> = Vec::new();
-    for (bi, bb) in func.blocks.iter().enumerate() {
-        if bi == 0 {
-            continue;
-        }
-        let mut uses_main_af = false;
-        let mut uses_alt_af = false;
-        let mut uses_main_gpr = false;
-        let mut uses_alt_gpr = false;
-        let mut first_af = None;
-        let mut first_gpr = None;
+    if nb <= 1 {
+        return states;
+    }
 
+    let mut first_af: Vec<Option<RegBank>> = vec![None; nb];
+    let mut last_af: Vec<Option<RegBank>> = vec![None; nb];
+    let mut first_gpr: Vec<Option<RegBank>> = vec![None; nb];
+    let mut last_gpr: Vec<Option<RegBank>> = vec![None; nb];
+    let mut forbid_alt_af = vec![false; nb];
+    let mut has_explicit_switch = vec![false; nb];
+
+    for (bi, bb) in func.blocks.iter().enumerate() {
         for inst in &bb.insts {
+            if matches!(inst, VmirInst::ExAf | VmirInst::Exx) {
+                has_explicit_switch[bi] = true;
+            }
             let (af, gpr) = inst_bank_need(func, inst);
             if let Some(b) = af {
-                first_af.get_or_insert(b);
-                if b == RegBank::Main {
-                    uses_main_af = true;
-                } else if b == RegBank::Alt {
-                    uses_alt_af = true;
-                }
+                first_af[bi].get_or_insert(b);
+                last_af[bi] = Some(b);
             }
             if let Some(b) = gpr {
-                first_gpr.get_or_insert(b);
-                if b == RegBank::Main {
-                    uses_main_gpr = true;
-                } else if b == RegBank::Alt {
-                    uses_alt_gpr = true;
+                first_gpr[bi].get_or_insert(b);
+                last_gpr[bi] = Some(b);
+            }
+        }
+        match bb.term {
+            VmirTerm::Ret { cond, .. } => {
+                if cond.is_some() {
+                    forbid_alt_af[bi] = true;
+                }
+                first_af[bi].get_or_insert(RegBank::Main);
+                last_af[bi] = Some(RegBank::Main);
+                first_gpr[bi].get_or_insert(RegBank::Main);
+                last_gpr[bi] = Some(RegBank::Main);
+            }
+            VmirTerm::Reti => {
+                first_af[bi].get_or_insert(RegBank::Main);
+                last_af[bi] = Some(RegBank::Main);
+                first_gpr[bi].get_or_insert(RegBank::Main);
+                last_gpr[bi] = Some(RegBank::Main);
+            }
+            VmirTerm::Djnz { .. } => {
+                // `Djnz` counter bank is modeled explicitly on outgoing edges so a Main-bank
+                // loop with an Alt `B'` counter still emits the zero-trampoline `exx; dec b; exx`.
+            }
+            _ => {
+                let (taf, tgpr) = term_bank_need(func, &bb.term);
+                if let Some(b) = taf {
+                    first_af[bi].get_or_insert(b);
+                    last_af[bi] = Some(b);
+                }
+                if let Some(b) = tgpr {
+                    first_gpr[bi].get_or_insert(b);
+                    last_gpr[bi] = Some(b);
                 }
             }
         }
-        if let VmirTerm::Djnz { target, .. } = bb.term {
-            let (_, tgpr) = term_bank_need(func, &bb.term);
-            if !uses_main_gpr && !uses_alt_gpr && tgpr == Some(RegBank::Alt) {
-                // Only enter a Djnz-only latch in Alt if the loop target itself runs in Alt.
-                djnz_alt_candidates.push((bi, target));
-            }
-        } else {
-            let (taf, tgpr) = term_bank_need(func, &bb.term);
-            if let Some(b) = taf {
-                first_af.get_or_insert(b);
-                if b == RegBank::Main {
-                    uses_main_af = true;
-                } else if b == RegBank::Alt {
-                    uses_alt_af = true;
-                }
-            }
-            if let Some(b) = tgpr {
-                first_gpr.get_or_insert(b);
-                if b == RegBank::Main {
-                    uses_main_gpr = true;
-                } else if b == RegBank::Alt {
-                    uses_alt_gpr = true;
-                }
-            }
-        }
+    }
 
-        // Pure-Alt blocks (especially inner loops!) enter in Alt so bank switches hoist out!
-        if uses_alt_af && !uses_main_af && first_af == Some(RegBank::Alt) {
+    // Seed pure-Alt blocks to `Alt` first so loop back-edge fixed-point starts from the natural
+    // Alt basin rather than getting trapped in a local all-Main minimum.
+    for bi in 1..nb {
+        if has_explicit_switch[bi] {
+            continue;
+        }
+        if !forbid_alt_af[bi]
+            && first_af[bi] == Some(RegBank::Alt)
+            && last_af[bi] == Some(RegBank::Alt)
+        {
             states[bi].af = RegBank::Alt;
         }
-        if uses_alt_gpr && !uses_main_gpr && first_gpr == Some(RegBank::Alt) {
+        if first_gpr[bi] == Some(RegBank::Alt) && last_gpr[bi] == Some(RegBank::Alt) {
             states[bi].gpr = RegBank::Alt;
         }
     }
-    for (bi, target) in djnz_alt_candidates {
-        if states[vcfg.block_idx[&target]].gpr == RegBank::Alt {
-            states[bi].gpr = RegBank::Alt;
+
+    // Bounded fixed-point refinement (max 8 passes, O(E) per pass).
+    for _ in 0..8 {
+        let mut changed = false;
+        for bi in 1..nb {
+            if has_explicit_switch[bi] {
+                continue;
+            }
+            let bw = vcfg.block_weight(bi);
+
+            // 1. Optimize GPR entry bank (`Main` vs `Alt`).
+            let gpr_cost = |cand: RegBank, cur_states: &[BankState]| -> u64 {
+                let mut cost = 0u64;
+                if let Some(fg) = first_gpr[bi]
+                    && fg != cand
+                {
+                    cost = cost.saturating_add(bw);
+                }
+                for &p in &vcfg.preds[bi] {
+                    let pw = vcfg.block_weight(p);
+                    let p_entry = if p == bi { cand } else { cur_states[p].gpr };
+                    match func.blocks[p].term {
+                        VmirTerm::Jump(_) => {
+                            let out_g = last_gpr[p].unwrap_or(p_entry);
+                            if out_g != cand {
+                                cost = cost.saturating_add(pw);
+                            }
+                        }
+                        VmirTerm::CondJump {
+                            then_bb, else_bb, ..
+                        } => {
+                            let out_g = last_gpr[p].unwrap_or(p_entry);
+                            if out_g != cand {
+                                let ti = vcfg.block_idx[&then_bb];
+                                let ei = vcfg.block_idx[&else_bb];
+                                let other_i = if ti == bi { ei } else { ti };
+                                let other_g = if other_i == bi {
+                                    cand
+                                } else {
+                                    cur_states[other_i].gpr
+                                };
+                                // When both targets agree on `cand`, one pre-branch `exx` serves
+                                // both edges (1x); otherwise a split-edge trampoline is required (4x).
+                                let mult = if other_g == cand { 1 } else { 4 };
+                                cost = cost.saturating_add(pw.saturating_mul(mult));
+                            }
+                        }
+                        VmirTerm::Djnz {
+                            counter_in,
+                            target,
+                            fallthrough,
+                            ..
+                        } => {
+                            let out_g = last_gpr[p].unwrap_or(p_entry);
+                            let need_g = func
+                                .allocated
+                                .get(&counter_in)
+                                .and_then(|l| l.gpr_bank())
+                                .filter(|&b| b != RegBank::Shared)
+                                .unwrap_or(out_g);
+                            let ti = vcfg.block_idx[&target];
+                            let fi = vcfg.block_idx[&fallthrough];
+                            let t_g = if ti == bi { cand } else { cur_states[ti].gpr };
+                            let f_g = if fi == bi { cand } else { cur_states[fi].gpr };
+                            if need_g != t_g && t_g == f_g {
+                                // Compact `exx; dec b; exx; jr nz` lowering: 2 switches, 0 splits.
+                                cost = cost.saturating_add(pw.saturating_mul(2));
+                            } else if need_g != cand {
+                                // Forces trampoline on a `Djnz` edge (4x).
+                                cost = cost.saturating_add(pw.saturating_mul(4));
+                            }
+                        }
+                        _ => {
+                            let out_g = last_gpr[p].unwrap_or(p_entry);
+                            if out_g != cand {
+                                cost = cost.saturating_add(pw);
+                            }
+                        }
+                    }
+                }
+                if first_gpr[bi].is_none() {
+                    // Pass-through block (e.g. Djnz-only latch or empty merge): respect successors.
+                    for &s in &vcfg.succs[bi] {
+                        if s != bi && cur_states[s].gpr != cand {
+                            cost = cost.saturating_add(bw);
+                        }
+                    }
+                }
+                cost
+            };
+            let next_gpr = if gpr_cost(RegBank::Alt, &states) < gpr_cost(RegBank::Main, &states) {
+                RegBank::Alt
+            } else {
+                RegBank::Main
+            };
+            if next_gpr != states[bi].gpr {
+                states[bi].gpr = next_gpr;
+                changed = true;
+            }
+
+            // 2. Optimize AF entry bank (`Main` vs `Alt`), respecting Z80's F-flag rule.
+            if !forbid_alt_af[bi] && (first_af[bi] == Some(RegBank::Alt) || first_af[bi].is_none())
+            {
+                let af_cost = |cand: RegBank, cur_states: &[BankState]| -> u64 {
+                    let mut cost = 0u64;
+                    if let Some(fa) = first_af[bi]
+                        && fa != cand
+                    {
+                        cost = cost.saturating_add(bw);
+                    }
+                    for &p in &vcfg.preds[bi] {
+                        let pw = vcfg.block_weight(p);
+                        let p_entry = if p == bi { cand } else { cur_states[p].af };
+                        let out_a = last_af[p].unwrap_or(p_entry);
+                        if out_a != cand {
+                            let mult = if matches!(func.blocks[p].term, VmirTerm::CondJump { .. }) {
+                                6
+                            } else {
+                                1
+                            };
+                            cost = cost.saturating_add(pw.saturating_mul(mult));
+                        }
+                    }
+                    if first_af[bi].is_none() {
+                        for &s in &vcfg.succs[bi] {
+                            if s != bi && cur_states[s].af != cand {
+                                cost = cost.saturating_add(bw);
+                            }
+                        }
+                    }
+                    cost
+                };
+                let next_af = if af_cost(RegBank::Alt, &states) < af_cost(RegBank::Main, &states) {
+                    RegBank::Alt
+                } else {
+                    RegBank::Main
+                };
+                if next_af != states[bi].af {
+                    states[bi].af = next_af;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
         }
     }
+
     states
 }
 
