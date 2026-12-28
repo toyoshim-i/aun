@@ -77,6 +77,14 @@ Every backend must use the shared target-independent primitives in `aun-ir` so s
   - Keep address-independent LIR synthesis separate from address-dependent assembly (`origin` / resolved symbol tables), cache synthesized blobs in `aun_ir::blob_synth::BlobSynthCache`, and schedule HSM overlay waves via `aun_ir::blob_synth::partition_hsm_depth_waves`.
 - **Deterministic parallelism (`aun_ir::parallel`)**:
   - Always use `aun_ir::parallel::{par_map_indexed, par_map_into, par_for_each_mut_vec}` so `--jobs 1` and `--jobs N` produce bit-for-bit identical outputs and nested workers never oversubscribe.
+- **Time complexity ($O(N)$ / $O(N \log N)$ per pass)**:
+  - Keep per-function analyses and rewrites linear or $O(N \log N)$ with bounded constant iterations. Never rebuild CFG, liveness, `rule_view`, or linear scans inside an inner loop over instructions or basic blocks ($O(N^2)$).
+  - Use worklists or change-set tracking with an explicit maximum iteration cap on every fixed-point loop (dataflow, optimization, inlining, register allocation).
+- **Space complexity & dense matrix bounds**:
+  - Prefer sparse representations (adjacency lists, sorted `Vec`, compact maps) over dense $O(N^2)$ matrices (such as $V \times V$ interference bitsets) whenever $N$ can grow dynamically across rewrite passes.
+  - Whenever a dense representation is used, enforce an explicit hard element/memory budget (e.g., `MAX_VREGS` / node cap) that fails fast with an error rather than allocating unbounded memory.
+- **Termination & bounded growth for iterative rewrites**:
+  - Iterative rewrite loops (spill rewriting, CFG transforms, inlining, specialization) must enforce both a non-re-rewritable invariant (e.g., marking tiny spill temporaries `unspillable`) and an explicit node/instruction growth cap so exponential IR blowup and OOM are structurally impossible.
 
 ---
 
