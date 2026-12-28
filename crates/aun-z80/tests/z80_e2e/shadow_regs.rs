@@ -319,7 +319,8 @@ fn normal_isr_emits_minimal_shadow_save_and_restores_all_shadow_regs() {
         aun_z80::compile_z80_with_options(&prog, &[ext_s], CompileOptions::release()).unwrap();
     let isr_asm = extract_fn_asm(&out.asm_listing, "on_vrtc");
 
-    // Verify exact shadow prologue/epilogue: AF' and BC' saved, DE' and HL' NOT saved inside exx!
+    // Verify exact prologue/epilogue: AF' and BC' saved, DE' and HL' NOT saved inside exx,
+    // and untouched main BC/DE/IX/IY are pruned (#979)!
     assert_eq!(
         isr_asm.matches("ex af, af'").count(),
         4,
@@ -332,18 +333,23 @@ fn normal_isr_emits_minimal_shadow_save_and_restores_all_shadow_regs() {
     );
     assert_eq!(
         isr_asm.matches("push bc").count(),
-        2,
-        "expected main + shadow `push bc`:\n{isr_asm}"
+        1,
+        "expected only shadow `push bc` (main BC untouched, #979):\n{isr_asm}"
     );
     assert_eq!(
         isr_asm.matches("push de").count(),
-        1,
-        "DE' untouched -> only 1 main `push de`:\n{isr_asm}"
+        0,
+        "DE and DE' untouched -> 0 `push de` (#979):\n{isr_asm}"
     );
     assert_eq!(
         isr_asm.matches("push hl").count(),
-        1,
-        "HL' untouched -> only 1 main `push hl`:\n{isr_asm}"
+        0,
+        "HL and HL' untouched (helper inlined, ext only clobbers AF/AF'/BC') -> 0 `push hl` (#979):\n{isr_asm}"
+    );
+    assert_eq!(
+        isr_asm.matches("push ix").count() + isr_asm.matches("push iy").count(),
+        0,
+        "IX and IY untouched -> 0 index pushes (#979):\n{isr_asm}"
     );
 
     // Execute on Z80 VM with sentinels in EVERY main AND shadow register.
@@ -1163,4 +1169,86 @@ fn aun_vmir_struct_fields_bit_set_res_signed_cmp_and_port_io_on_z80_vm() {
     // flags = (0x09 | 0x04) & 0xFE = 0x0C.
     assert_eq!(cpu.a, 97, "step_state wrong sum:\n{fn_asm}");
     assert_eq!(hal.last_tb, 0x0C, "port_out(0xF1) wrong flags:\n{fn_asm}");
+}
+
+#[test]
+fn issue979_normal_isr_prunes_unused_main_register_saves_on_z80_vm() {
+    // A minimal VSync ISR touching only `HL` (16-bit volatile tick increment) and `AF`
+    // (port_out rearm) must save ONLY `AF` and `HL` (dropping `BC`, `DE`, `IX`, `IY`),
+    // while preserving ALL 6 main and ALL 4 shadow registers on the Z80 VM.
+    let src = r#"
+        target pc88 : z80 {
+            space MainRam @ 0x0100..0x7FFF;
+            stack MainStack @ 0xF000..0xF0FF;
+            interrupt_controller Ic { source Vrtc @ im2(0xF302) {} }
+        }
+        #[owned_by(Vrtc)]
+        volatile static mut TICK: u16 = 0u16;
+        #[owned_by(Vrtc)]
+        static mut IRQ_LVL: u8 = 0x5Au8;
+
+        #[interrupt(Vrtc)]
+        fn vrtc_isr() {
+            TICK = TICK +% 1u16;
+            unsafe {
+                io_out(0xF1u8, IRQ_LVL);
+            }
+        }
+
+        pub fn main() -> u8 { 0u8 }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #979");
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 #979");
+
+    let isr_asm = extract_fn_asm(&out.asm_listing, "vrtc_isr");
+    assert!(
+        isr_asm.contains("push af") && isr_asm.contains("push hl"),
+        "vrtc_isr must save touched AF and HL:\n{isr_asm}"
+    );
+    assert!(
+        !isr_asm.contains("push bc")
+            && !isr_asm.contains("push de")
+            && !isr_asm.contains("push ix")
+            && !isr_asm.contains("push iy"),
+        "vrtc_isr must prune untouched BC/DE/IX/IY saves (#979):\n{isr_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.code_origin, 0, 100_000);
+
+    cpu.a = 0x11;
+    cpu.f = 0x22;
+    cpu.set_bc(0x3344);
+    cpu.set_de(0x5566);
+    cpu.set_hl(0x7788);
+    cpu.ix = 0x99AA;
+    cpu.iy = 0xBBCC;
+    cpu.a_alt = 0xA1;
+    cpu.f_alt = 0x55;
+    cpu.b_alt = 0xB2;
+    cpu.c_alt = 0xC3;
+    cpu.d_alt = 0xD4;
+    cpu.e_alt = 0xE5;
+    cpu.h_alt = 0xF6;
+    cpu.l_alt = 0x07;
+
+    cpu.call(&mut hal, out.symbols["vrtc_isr"], 0x7788, 100_000);
+
+    assert_eq!((cpu.a, cpu.f), (0x11, 0x22), "main AF preserved");
+    assert_eq!(cpu.bc(), 0x3344, "main BC preserved");
+    assert_eq!(cpu.de(), 0x5566, "main DE preserved");
+    assert_eq!(cpu.hl(), 0x7788, "main HL preserved");
+    assert_eq!((cpu.ix, cpu.iy), (0x99AA, 0xBBCC), "IX/IY preserved");
+    assert_eq!((cpu.a_alt, cpu.f_alt), (0xA1, 0x55), "shadow AF' preserved");
+    assert_eq!((cpu.b_alt, cpu.c_alt), (0xB2, 0xC3), "shadow BC' preserved");
+    assert_eq!((cpu.d_alt, cpu.e_alt), (0xD4, 0xE5), "shadow DE' preserved");
+    assert_eq!((cpu.h_alt, cpu.l_alt), (0xF6, 0x07), "shadow HL' preserved");
+    assert_eq!(hal.last_tb, 0x5A, "IRQ_LVL written to port 0xF1");
+    let tick_addr = out.globals.iter().find(|g| g.name == "TICK").unwrap().addr as usize;
+    let tick = u16::from_le_bytes([cpu.ram[tick_addr], cpu.ram[tick_addr + 1]]);
+    assert_eq!(tick, 1, "TICK must increment to 1:\n{isr_asm}");
 }

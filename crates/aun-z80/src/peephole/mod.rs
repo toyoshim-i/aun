@@ -21,7 +21,7 @@ mod hal_cleanups_742;
 mod hal_cleanups_ext;
 mod isr_dedup;
 mod late_peep;
-pub(crate) use isr_dedup::fold_identical_isr_clones;
+pub(crate) use isr_dedup::{fold_identical_isr_clones, prune_unused_isr_main_saves};
 mod view;
 pub(crate) use view::instruction_view;
 use view::{Operand, OperandValue};

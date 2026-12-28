@@ -1089,6 +1089,7 @@ fn synthesize_overlay_blob_stage1(
         overlay_protected_smc_syms(env.program, blob.machine_id, blob.state_id, &ovl_opt_asm);
     let ovl_opt_asm =
         peephole::collapse_smc_forwarding_stubs(ovl_opt_asm, env.program, &ovl_protected);
+    let ovl_opt_asm = peephole::prune_unused_isr_main_saves(ovl_opt_asm, env.program, env.analysis);
     let ovl_opt_asm =
         peephole::fold_identical_isr_clones(ovl_opt_asm, env.program, env.layout, &ovl_protected);
     let ovl_opt_asm = peephole::expand_hot_ldir_to_ldi8(ovl_opt_asm, env.program, env.analysis);

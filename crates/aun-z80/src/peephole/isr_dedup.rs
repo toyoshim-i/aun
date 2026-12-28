@@ -720,3 +720,439 @@ pub(crate) fn fold_identical_isr_clones(
 
     LirEmission::from_lines(lines)
 }
+
+/// Post-peephole exact main-register save pruning for normal (non-`using(shadow)`) `#[interrupt]`
+/// handlers (#979).
+///
+/// `IsrFramePlan` emits full `push af; push bc; push de; push hl; push ix; push iy` prologues and
+/// mirrored epilogues so intermediate peepholes can never silently clobber an unsaved register.
+/// Once all peepholes finish, this pass inspects every post-peephole LIR instruction in each
+/// normal ISR body (via typed `LirInst::effects()` plus exact whole-program callee clobber masks)
+/// and strips `push`/`pop` pairs for any main register pair (`AF`, `BC`, `DE`, `HL`, `IX`, `IY`)
+/// proven untouched by the ISR body, its `rearm` hook, and all transitive callees.
+pub(crate) fn prune_unused_isr_main_saves(
+    asm: LirEmission,
+    program: &aun_ir::IrProgram,
+    analysis: &crate::analysis::ProgramAnalysis,
+) -> LirEmission {
+    use crate::analysis::z80_sym;
+    use crate::lir::{FlagSet, Reg8, Reg16, RegSet};
+    use crate::regalloc::{RegMask, extern_clobber_mask};
+
+    const PRO_REGS: [Reg16; 6] = [
+        Reg16::AF,
+        Reg16::BC,
+        Reg16::DE,
+        Reg16::HL,
+        Reg16::IX,
+        Reg16::IY,
+    ];
+    const EPI_REGS: [Reg16; 6] = [
+        Reg16::IY,
+        Reg16::IX,
+        Reg16::HL,
+        Reg16::DE,
+        Reg16::BC,
+        Reg16::AF,
+    ];
+
+    let mut isr_syms: HashMap<String, usize> = HashMap::new();
+    for (i, func) in program.functions.iter().enumerate() {
+        if !func.is_test
+            && func.interrupt_source.is_some()
+            && func.isr_using != Some(aun_ir::ISR_USING_SHADOW)
+        {
+            isr_syms.insert(z80_sym(&func.name), i);
+        }
+    }
+    if isr_syms.is_empty() {
+        return asm;
+    }
+
+    let mut sym_clobbers: HashMap<String, RegMask> = HashMap::new();
+    for (i, func) in program.functions.iter().enumerate() {
+        let mut mask = analysis.fn_clobbers.get(i).copied().unwrap_or(RegMask::ALL);
+        if !analysis.vmir_fns.contains_key(&func.id) {
+            mask = mask.union(RegMask::A).union(RegMask::HL);
+        }
+        let sym = z80_sym(&func.name);
+        if analysis
+            .fns
+            .get(i)
+            .is_some_and(|fa| fa.has_ix_static_fast_entry)
+        {
+            sym_clobbers.insert(format!("{sym}__ix"), mask);
+        }
+        sym_clobbers.insert(sym, mask);
+    }
+    for ef in &program.externs {
+        sym_clobbers.insert(ef.name.clone(), extern_clobber_mask(ef));
+    }
+
+    let lines = asm.into_lines();
+    let mut drop_line = vec![false; lines.len()];
+    let mut any_dropped = false;
+
+    // Partition top-level function spans in O(N).
+    let mut spans: Vec<(String, usize, usize)> = Vec::new();
+    let mut cur_span: Option<(String, usize)> = None;
+    for (idx, line) in lines.iter().enumerate() {
+        let cur_name = cur_span.as_ref().map(|(s, _)| s.as_str());
+        if let LirItem::Label(lbl) = &line.item
+            && !is_intra_fn_label(lbl, cur_name)
+        {
+            if let Some((prev_lbl, prev_start)) = cur_span.take() {
+                spans.push((prev_lbl, prev_start, idx));
+            }
+            cur_span = Some((lbl.clone(), idx));
+        }
+    }
+    if let Some((prev_lbl, prev_start)) = cur_span {
+        spans.push((prev_lbl, prev_start, lines.len()));
+    }
+
+    for (fn_lbl, start, end) in spans {
+        let Some(&isr_fn_idx) = isr_syms.get(&fn_lbl) else {
+            continue;
+        };
+
+        // 1. Match the exact 6-push prologue sequence right after the ISR entry label.
+        let mut cursor = start + 1;
+        let mut pro_idx = [0usize; 6];
+        let mut pro_ok = true;
+        for (slot, &want_reg) in PRO_REGS.iter().enumerate() {
+            while cursor < end && is_trivia(&lines[cursor]) {
+                cursor += 1;
+            }
+            if cursor < end
+                && matches!(lines[cursor].item, LirItem::Inst(LirInst::Push(r)) if r == want_reg)
+            {
+                pro_idx[slot] = cursor;
+                cursor += 1;
+            } else {
+                pro_ok = false;
+                break;
+            }
+        }
+        if !pro_ok {
+            continue;
+        }
+
+        // Collect all intra-function labels and skip lines belonging to prologue/epilogue frames
+        // (including IsrFramePlan's balanced shadow-save `ex af, af'; push af; ex af, af'` and
+        // `exx; push ...; exx` wrappers so they don't look like opaque main-bank clobbers).
+        let mut local_labels: HashSet<&str> = HashSet::new();
+        local_labels.insert(&fn_lbl);
+        for line in &lines[start + 1..end] {
+            if let LirItem::Label(lbl) = &line.item {
+                local_labels.insert(lbl.as_str());
+            }
+        }
+
+        let mut frame_line = vec![false; end - start];
+        for &pi in &pro_idx {
+            frame_line[pi - start] = true;
+        }
+
+        // Skip optional prologue shadow-AF wrapper: `ex af, af'; push af; ex af, af'`.
+        let next_non_trivia = |mut p: usize| {
+            while p < end && is_trivia(&lines[p]) {
+                p += 1;
+            }
+            p
+        };
+        let p0 = next_non_trivia(cursor);
+        if p0 < end && matches!(lines[p0].item, LirItem::Inst(LirInst::ExAf)) {
+            let p1 = next_non_trivia(p0 + 1);
+            let p2 = next_non_trivia(p1 + 1);
+            if p1 < end
+                && p2 < end
+                && matches!(lines[p1].item, LirItem::Inst(LirInst::Push(Reg16::AF)))
+                && matches!(lines[p2].item, LirItem::Inst(LirInst::ExAf))
+            {
+                frame_line[p0 - start] = true;
+                frame_line[p1 - start] = true;
+                frame_line[p2 - start] = true;
+                cursor = p2 + 1;
+            }
+        }
+        // Skip optional prologue shadow-GPR wrapper: `exx; push (bc|de|hl)+; exx`.
+        let g0 = next_non_trivia(cursor);
+        if g0 < end && matches!(lines[g0].item, LirItem::Inst(LirInst::Exx)) {
+            let mut gp = next_non_trivia(g0 + 1);
+            let mut sh_pushes = Vec::new();
+            while gp < end
+                && matches!(
+                    lines[gp].item,
+                    LirItem::Inst(LirInst::Push(Reg16::BC | Reg16::DE | Reg16::HL))
+                )
+            {
+                sh_pushes.push(gp);
+                gp = next_non_trivia(gp + 1);
+            }
+            if !sh_pushes.is_empty()
+                && gp < end
+                && matches!(lines[gp].item, LirItem::Inst(LirInst::Exx))
+            {
+                frame_line[g0 - start] = true;
+                for sp in sh_pushes {
+                    frame_line[sp - start] = true;
+                }
+                frame_line[gp - start] = true;
+            }
+        }
+
+        // 2. Match every `reti` epilogue in the function (exact reverse 6-pop sequence).
+        let mut epi_pops: Vec<[usize; 6]> = Vec::new();
+        let mut epi_ok = true;
+        let prev_non_trivia = |mut p: usize| -> Option<usize> {
+            while p > start {
+                p -= 1;
+                if !is_trivia(&lines[p]) {
+                    return Some(p);
+                }
+            }
+            None
+        };
+
+        for idx in start + 1..end {
+            match &lines[idx].item {
+                LirItem::Inst(LirInst::Ret(None) | LirInst::Retn) => {
+                    epi_ok = false;
+                    break;
+                }
+                LirItem::Inst(LirInst::Reti) => {
+                    frame_line[idx - start] = true;
+                    let mut p = idx;
+                    if let Some(prev) = prev_non_trivia(p)
+                        && matches!(lines[prev].item, LirItem::Inst(LirInst::Ei))
+                    {
+                        frame_line[prev - start] = true;
+                        p = prev;
+                    }
+                    let mut pops = [0usize; 6];
+                    for (slot, &want_reg) in EPI_REGS.iter().enumerate().rev() {
+                        // Scan backwards from `pop af` (slot 5) up to `pop iy` (slot 0).
+                        let Some(prev) = prev_non_trivia(p) else {
+                            epi_ok = false;
+                            break;
+                        };
+                        if matches!(lines[prev].item, LirItem::Inst(LirInst::Pop(r)) if r == want_reg)
+                        {
+                            pops[slot] = prev;
+                            frame_line[prev - start] = true;
+                            p = prev;
+                        } else {
+                            epi_ok = false;
+                            break;
+                        }
+                    }
+                    if !epi_ok {
+                        break;
+                    }
+                    // Skip optional epilogue shadow-AF restore: `ex af, af'; pop af; ex af, af'`.
+                    if let Some(a2) = prev_non_trivia(p)
+                        && matches!(lines[a2].item, LirItem::Inst(LirInst::ExAf))
+                        && let Some(a1) = prev_non_trivia(a2)
+                        && matches!(lines[a1].item, LirItem::Inst(LirInst::Pop(Reg16::AF)))
+                        && let Some(a0) = prev_non_trivia(a1)
+                        && matches!(lines[a0].item, LirItem::Inst(LirInst::ExAf))
+                    {
+                        frame_line[a2 - start] = true;
+                        frame_line[a1 - start] = true;
+                        frame_line[a0 - start] = true;
+                        p = a0;
+                    }
+                    // Skip optional epilogue shadow-GPR restore: `exx; pop (hl|de|bc)+; exx`.
+                    if let Some(g2) = prev_non_trivia(p)
+                        && matches!(lines[g2].item, LirItem::Inst(LirInst::Exx))
+                    {
+                        let mut gp = g2;
+                        let mut sh_pops = Vec::new();
+                        while let Some(prev) = prev_non_trivia(gp) {
+                            if matches!(
+                                lines[prev].item,
+                                LirItem::Inst(LirInst::Pop(Reg16::BC | Reg16::DE | Reg16::HL))
+                            ) {
+                                sh_pops.push(prev);
+                                gp = prev;
+                            } else {
+                                break;
+                            }
+                        }
+                        if !sh_pops.is_empty()
+                            && let Some(g0) = prev_non_trivia(gp)
+                            && matches!(lines[g0].item, LirItem::Inst(LirInst::Exx))
+                        {
+                            frame_line[g2 - start] = true;
+                            for sp in sh_pops {
+                                frame_line[sp - start] = true;
+                            }
+                            frame_line[g0 - start] = true;
+                        }
+                    }
+                    epi_pops.push(pops);
+                }
+                _ => {}
+            }
+        }
+        if !epi_ok || epi_pops.is_empty() {
+            continue;
+        }
+
+        // 3. Scan every non-frame LIR instruction in the post-peephole ISR body via exact
+        //    `LirInst::effects()` + whole-program callee clobber summaries. (Do NOT pre-seed from
+        //    pre-codegen `fn_clobbers[isr_fn_idx]`, which conservatively marks e.g. `DE` for 16-bit
+        //    `+ 1` before codegen lowers it to `inc hl`; only consult `isr_ipra` for `IX`/`IY`
+        //    inside explicit `AsmBegin` blocks where `annotations.clobbers` only tracks `Reg8`.)
+        let isr_ipra = analysis
+            .fn_clobbers
+            .get(isr_fn_idx)
+            .copied()
+            .unwrap_or(RegMask::ALL);
+        let mut need = [false; 6];
+        let mut sp_sensitive = false;
+        let mut in_asm = false;
+        let mut asm_clobbers_known = false;
+
+        for idx in start + 1..end {
+            if frame_line[idx - start] {
+                continue;
+            }
+            let line = &lines[idx];
+            match &line.item {
+                LirItem::Region(LirRegion::AsmBegin) => {
+                    in_asm = true;
+                    need[4] |= isr_ipra.intersects(RegMask::IX);
+                    need[5] |= isr_ipra.intersects(RegMask::IY);
+                    if let Some(regs) = &line.annotations.clobbers {
+                        asm_clobbers_known = true;
+                        if !regs.is_empty() {
+                            need[0] = true;
+                        }
+                        for &r in regs {
+                            match r {
+                                Reg8::A => need[0] = true,
+                                Reg8::B | Reg8::C => need[1] = true,
+                                Reg8::D | Reg8::E => need[2] = true,
+                                Reg8::H | Reg8::L => need[3] = true,
+                            }
+                        }
+                    } else {
+                        asm_clobbers_known = false;
+                        need = [true; 6];
+                    }
+                }
+                LirItem::Region(LirRegion::AsmEnd) => {
+                    in_asm = false;
+                    asm_clobbers_known = false;
+                }
+                LirItem::Inst(inst) => {
+                    if in_asm && asm_clobbers_known {
+                        // Explicit `clobbers(...)` already merged into `isr_ipra` (for IX/IY/shadow)
+                        // and `AsmBegin` (for A/B/C/D/E/H/L); conservatively preserve flags (`AF`)
+                        // if any instruction inside the asm block modifies flags.
+                        let eff = inst.effects();
+                        if eff.flags_written != FlagSet::NONE || eff.is_reg_opaque() {
+                            need[0] = true;
+                        }
+                        if matches!(
+                            inst,
+                            LirInst::Add16 { src: Reg16::SP, .. }
+                                | LirInst::LdSp(_)
+                                | LirInst::ExSpHl
+                                | LirInst::ExSpIndex(_)
+                        ) {
+                            sp_sensitive = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    match inst {
+                        LirInst::Call { target, .. } => {
+                            need[0] = true; // Any call may clobber F flags.
+                            if let Some(&cm) = sym_clobbers.get(target.as_str()) {
+                                need[1] |= cm.intersects(RegMask::BC);
+                                need[2] |= cm.intersects(RegMask::DE);
+                                need[3] |= cm.intersects(RegMask::HL);
+                                need[4] |= cm.intersects(RegMask::IX);
+                                need[5] |= cm.intersects(RegMask::IY);
+                            } else {
+                                need = [true; 6];
+                            }
+                        }
+                        LirInst::Jp { target, .. } | LirInst::Jr { target, .. }
+                            if !local_labels.contains(target.as_str()) =>
+                        {
+                            need = [true; 6];
+                        }
+                        LirInst::JpInd(_) | LirInst::Raw(_) => {
+                            need = [true; 6];
+                        }
+                        LirInst::Add16 { src: Reg16::SP, .. }
+                        | LirInst::LdSp(_)
+                        | LirInst::ExSpHl
+                        | LirInst::ExSpIndex(_) => {
+                            sp_sensitive = true;
+                            break;
+                        }
+                        _ => {
+                            let eff = inst.effects();
+                            if eff.is_reg_opaque() {
+                                need = [true; 6];
+                            } else {
+                                if eff.writes.intersects(RegSet::r16(Reg16::AF))
+                                    || eff.flags_written != FlagSet::NONE
+                                {
+                                    need[0] = true;
+                                }
+                                if eff.writes.intersects(RegSet::r16(Reg16::BC)) {
+                                    need[1] = true;
+                                }
+                                if eff.writes.intersects(RegSet::r16(Reg16::DE)) {
+                                    need[2] = true;
+                                }
+                                if eff.writes.intersects(RegSet::r16(Reg16::HL)) {
+                                    need[3] = true;
+                                }
+                                if eff.writes.intersects(RegSet::r16(Reg16::IX)) {
+                                    need[4] = true;
+                                }
+                                if eff.writes.intersects(RegSet::r16(Reg16::IY)) {
+                                    need[5] = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if sp_sensitive {
+            continue;
+        }
+
+        // 4. Drop matching prologue `push R` and every epilogue `pop R` for untouched pairs.
+        //    `PRO_REGS` is `[AF, BC, DE, HL, IX, IY]`; `EPI_REGS` is `[IY, IX, HL, DE, BC, AF]`
+        //    so `PRO_REGS[k] == EPI_REGS[5 - k]`.
+        for (k, &needed) in need.iter().enumerate() {
+            if !needed {
+                drop_line[pro_idx[k]] = true;
+                for pops in &epi_pops {
+                    drop_line[pops[5 - k]] = true;
+                }
+                any_dropped = true;
+            }
+        }
+    }
+
+    if !any_dropped {
+        return LirEmission::from_lines(lines);
+    }
+    let filtered = lines
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, l)| (!drop_line[i]).then_some(l))
+        .collect();
+    LirEmission::from_lines(filtered)
+}

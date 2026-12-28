@@ -292,6 +292,7 @@ pub fn compile_z80_sdasz80(
     );
     let res_protected = pipeline_overlay::external_smc_table_syms(program, &opt_asm);
     let opt_asm = peephole::collapse_smc_forwarding_stubs(opt_asm, program, &res_protected);
+    let opt_asm = peephole::prune_unused_isr_main_saves(opt_asm, program, &analysis);
     let opt_asm = peephole::fold_identical_isr_clones(opt_asm, program, &layout, &HashSet::new());
     let opt_asm = peephole::expand_hot_ldir_to_ldi8(opt_asm, program, &analysis);
     let mut items = sdasz80::prepare_sdasz80_emission(opt_asm, program);
@@ -529,6 +530,7 @@ impl<'a> PipelineEnv<'a> {
         let res_protected = pipeline_overlay::external_smc_table_syms(self.program, &opt_asm);
         let opt_asm =
             peephole::collapse_smc_forwarding_stubs(opt_asm, self.program, &res_protected);
+        let opt_asm = peephole::prune_unused_isr_main_saves(opt_asm, self.program, &self.analysis);
         let opt_asm =
             peephole::fold_identical_isr_clones(opt_asm, self.program, cur_layout, &HashSet::new());
         let opt_asm = peephole::expand_hot_ldir_to_ldi8(opt_asm, self.program, &self.analysis);
