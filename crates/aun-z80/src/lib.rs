@@ -20,6 +20,7 @@ pub mod sdasz80;
 pub mod stack_depth;
 pub mod superopt;
 pub mod uchiguri;
+pub mod vmir;
 pub mod wcet;
 
 pub mod pipeline;

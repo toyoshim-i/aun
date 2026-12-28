@@ -1,0 +1,686 @@
+//! Lowers an allocated, bank-switched [`VmirFunction`] + resolved *Uchiguri* frame addresses
+//! into pure typed [`LirEmission`].
+
+use super::*;
+use crate::lir::{LirEmission, LirInst, LirItem, Op8};
+use std::collections::HashMap;
+
+fn sym_with_offset(base: &SymExpr, delta: i16) -> SymExpr {
+    if delta == 0 {
+        return base.clone();
+    }
+    match base {
+        SymExpr::Addr(a) => SymExpr::Addr(a.wrapping_add(delta as u16)),
+        SymExpr::Sym(s) => SymExpr::SymOffset(s.clone(), delta),
+        SymExpr::SymOffset(s, off) => {
+            let sum = off.wrapping_add(delta);
+            if sum == 0 {
+                SymExpr::Sym(s.clone())
+            } else {
+                SymExpr::SymOffset(s.clone(), sum)
+            }
+        }
+    }
+}
+
+fn reg8_of(func: &VmirFunction, v: VReg) -> Result<Reg8, String> {
+    match func.allocated.get(&v) {
+        Some(PhysLoc::Reg8(r)) => Ok(r.base_lir()),
+        other => Err(format!(
+            "{}: expected Reg8 for {:?}, found {:?}",
+            func.name, v, other
+        )),
+    }
+}
+
+fn reg16_of(func: &VmirFunction, v: VReg) -> Result<PhysReg16, String> {
+    match func.allocated.get(&v) {
+        Some(PhysLoc::Reg16(r)) => Ok(*r),
+        other => Err(format!(
+            "{}: expected Reg16 for {:?}, found {:?}",
+            func.name, v, other
+        )),
+    }
+}
+
+fn op8_of(func: &VmirFunction, op: VOp8) -> Result<Op8, String> {
+    match op {
+        VOp8::VReg(v) => Ok(Op8::Reg(reg8_of(func, v)?)),
+        VOp8::Imm(b) => Ok(Op8::Imm(b)),
+        VOp8::Ind { base, disp } => match reg16_of(func, base)? {
+            PhysReg16::HL | PhysReg16::HLAlt => {
+                if disp != 0 {
+                    return Err(format!("{}: (hl) with non-zero disp {disp}", func.name));
+                }
+                Ok(Op8::HlInd)
+            }
+            PhysReg16::IX => Ok(Op8::Indexed(IndexReg::IX, disp)),
+            PhysReg16::IY => Ok(Op8::Indexed(IndexReg::IY, disp)),
+            other => Err(format!(
+                "{}: unsupported indirect base {:?} for VOp8::Ind",
+                func.name, other
+            )),
+        },
+    }
+}
+
+fn frame_expr(
+    func: &VmirFunction,
+    frame_addrs: &HashMap<FrameSlotId, SymExpr>,
+    slot: FrameSlotId,
+    offset: i16,
+) -> Result<SymExpr, String> {
+    let base = frame_addrs.get(&slot).ok_or_else(|| {
+        format!(
+            "{}: missing concrete RAM address for frame slot {:?}",
+            func.name, slot
+        )
+    })?;
+    Ok(sym_with_offset(base, offset))
+}
+
+fn emit_mov16(asm: &mut LirEmission, dst: PhysReg16, src: PhysReg16) {
+    let d = dst.base_lir();
+    let s = src.base_lir();
+    if d == s {
+        return;
+    }
+    if let (Some((dh, dl)), Some((sh, sl))) = (dst.halves(), src.halves()) {
+        asm.emit_instruction(LirInst::Ld8 {
+            dst: dh.base_lir(),
+            src: Op8::Reg(sh.base_lir()),
+        })
+        .unwrap();
+        asm.emit_instruction(LirInst::Ld8 {
+            dst: dl.base_lir(),
+            src: Op8::Reg(sl.base_lir()),
+        })
+        .unwrap();
+    } else {
+        asm.emit_instruction(LirInst::Push(s)).unwrap();
+        asm.emit_instruction(LirInst::Pop(d)).unwrap();
+    }
+}
+
+/// Lowers `func` into `asm` using concrete `frame_addrs` resolved after register allocation.
+pub fn lower_vmir_to_lir(
+    func: &VmirFunction,
+    frame_addrs: &HashMap<FrameSlotId, SymExpr>,
+    asm: &mut LirEmission,
+) -> Result<(), String> {
+    if let Err(errs) = verify::verify_vmir(func, true) {
+        return Err(format!(
+            "VMIR verification failed before lowering `{}`:\n{}",
+            func.name,
+            errs.join("\n")
+        ));
+    }
+
+    asm.emit_item(LirItem::Blank).unwrap();
+    asm.emit_item(LirItem::Label(func.sym.clone())).unwrap();
+
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        if bi > 0 {
+            asm.emit_item(LirItem::Label(func.block_label(bb.id)))
+                .unwrap();
+        }
+        let next_bb_id = func.blocks.get(bi + 1).map(|b| b.id);
+
+        for inst in &bb.insts {
+            lower_inst(func, frame_addrs, inst, asm)?;
+        }
+
+        match &bb.term {
+            VmirTerm::Jump(target) => {
+                if next_bb_id != Some(*target) {
+                    asm.emit_instruction(LirInst::Jp {
+                        cond: None,
+                        target: func.block_label(*target),
+                    })
+                    .unwrap();
+                }
+            }
+            VmirTerm::CondJump {
+                cond,
+                then_bb,
+                else_bb,
+            } => {
+                if next_bb_id == Some(*else_bb) {
+                    asm.emit_instruction(LirInst::Jp {
+                        cond: Some(*cond),
+                        target: func.block_label(*then_bb),
+                    })
+                    .unwrap();
+                } else if next_bb_id == Some(*then_bb) {
+                    asm.emit_instruction(LirInst::Jp {
+                        cond: Some(cond.inverted()),
+                        target: func.block_label(*else_bb),
+                    })
+                    .unwrap();
+                } else {
+                    asm.emit_instruction(LirInst::Jp {
+                        cond: Some(*cond),
+                        target: func.block_label(*then_bb),
+                    })
+                    .unwrap();
+                    asm.emit_instruction(LirInst::Jp {
+                        cond: None,
+                        target: func.block_label(*else_bb),
+                    })
+                    .unwrap();
+                }
+            }
+            VmirTerm::Djnz {
+                target,
+                fallthrough,
+                ..
+            } => {
+                asm.emit_instruction(LirInst::Djnz(func.block_label(*target)))
+                    .unwrap();
+                if next_bb_id != Some(*fallthrough) {
+                    asm.emit_instruction(LirInst::Jp {
+                        cond: None,
+                        target: func.block_label(*fallthrough),
+                    })
+                    .unwrap();
+                }
+            }
+            VmirTerm::Ret { cond, .. } => {
+                asm.emit_instruction(LirInst::Ret(*cond)).unwrap();
+            }
+            VmirTerm::Reti => {
+                asm.emit_instruction(LirInst::Reti).unwrap();
+            }
+            VmirTerm::JpInd(v) => {
+                let r = reg16_of(func, *v)?.base_lir();
+                asm.emit_instruction(LirInst::JpInd(r)).unwrap();
+            }
+            VmirTerm::Unreachable => {}
+        }
+    }
+
+    Ok(())
+}
+
+fn lower_inst(
+    func: &VmirFunction,
+    frame_addrs: &HashMap<FrameSlotId, SymExpr>,
+    inst: &VmirInst,
+    asm: &mut LirEmission,
+) -> Result<(), String> {
+    match inst {
+        VmirInst::Mov8 { dst, src } => {
+            let d = reg8_of(func, *dst)?;
+            let s = reg8_of(func, *src)?;
+            if d != s {
+                asm.emit_instruction(LirInst::Ld8 {
+                    dst: d,
+                    src: Op8::Reg(s),
+                })
+                .unwrap();
+            }
+        }
+        VmirInst::Mov16 { dst, src } => {
+            emit_mov16(asm, reg16_of(func, *dst)?, reg16_of(func, *src)?);
+        }
+        VmirInst::Const8 { dst, val } => {
+            let d = reg8_of(func, *dst)?;
+            asm.emit_instruction(LirInst::Ld8 {
+                dst: d,
+                src: Op8::Imm(*val),
+            })
+            .unwrap();
+        }
+        VmirInst::Const16 { dst, val } => {
+            let d = reg16_of(func, *dst)?.base_lir();
+            asm.emit_instruction(LirInst::Ld16Imm {
+                dst: d,
+                val: val.clone(),
+            })
+            .unwrap();
+        }
+        VmirInst::FrameAddr { dst, slot, offset } => {
+            let d = reg16_of(func, *dst)?.base_lir();
+            let expr = frame_expr(func, frame_addrs, *slot, *offset)?;
+            asm.emit_instruction(LirInst::Ld16Imm { dst: d, val: expr })
+                .unwrap();
+        }
+        VmirInst::LoadFrame8 { dst, slot, offset } => {
+            let expr = frame_expr(func, frame_addrs, *slot, *offset)?;
+            emit_load_mem8(func, asm, reg8_of(func, *dst)?, expr)?;
+        }
+        VmirInst::StoreFrame8 { slot, offset, src } => {
+            let expr = frame_expr(func, frame_addrs, *slot, *offset)?;
+            emit_store_mem8(func, asm, expr, reg8_of(func, *src)?)?;
+        }
+        VmirInst::LoadFrame16 { dst, slot, offset } => {
+            let d = reg16_of(func, *dst)?.base_lir();
+            let expr = frame_expr(func, frame_addrs, *slot, *offset)?;
+            asm.emit_instruction(LirInst::Ld16Mem { dst: d, addr: expr })
+                .unwrap();
+        }
+        VmirInst::StoreFrame16 { slot, offset, src } => {
+            let s = reg16_of(func, *src)?.base_lir();
+            let expr = frame_expr(func, frame_addrs, *slot, *offset)?;
+            asm.emit_instruction(LirInst::St16Mem { addr: expr, src: s })
+                .unwrap();
+        }
+        VmirInst::LoadMem8 { dst, addr } => {
+            emit_load_mem8(func, asm, reg8_of(func, *dst)?, addr.clone())?;
+        }
+        VmirInst::StoreMem8 { addr, src } => {
+            emit_store_mem8(func, asm, addr.clone(), reg8_of(func, *src)?)?;
+        }
+        VmirInst::LoadMem16 { dst, addr } => {
+            let d = reg16_of(func, *dst)?.base_lir();
+            asm.emit_instruction(LirInst::Ld16Mem {
+                dst: d,
+                addr: addr.clone(),
+            })
+            .unwrap();
+        }
+        VmirInst::StoreMem16 { addr, src } => {
+            let s = reg16_of(func, *src)?.base_lir();
+            asm.emit_instruction(LirInst::St16Mem {
+                addr: addr.clone(),
+                src: s,
+            })
+            .unwrap();
+        }
+        VmirInst::LoadInd8 { dst, base, disp } => {
+            let d = reg8_of(func, *dst)?;
+            let b = reg16_of(func, *base)?;
+            match b {
+                PhysReg16::HL | PhysReg16::HLAlt => {
+                    asm.emit_instruction(LirInst::Ld8 {
+                        dst: d,
+                        src: Op8::HlInd,
+                    })
+                    .unwrap();
+                }
+                PhysReg16::BC | PhysReg16::BCAlt | PhysReg16::DE | PhysReg16::DEAlt
+                    if d == Reg8::A && *disp == 0 =>
+                {
+                    asm.emit_instruction(LirInst::LdAInd16(b.base_lir()))
+                        .unwrap();
+                }
+                PhysReg16::IX | PhysReg16::IY => {
+                    asm.emit_instruction(LirInst::Ld8 {
+                        dst: d,
+                        src: Op8::Indexed(b.index_reg().unwrap(), *disp),
+                    })
+                    .unwrap();
+                }
+                other => {
+                    return Err(format!(
+                        "{}: illegal LoadInd8 dst={d:?} base={other:?} disp={disp}",
+                        func.name
+                    ));
+                }
+            }
+        }
+        VmirInst::StoreInd8 { base, disp, src } => {
+            let b = reg16_of(func, *base)?;
+            match b {
+                PhysReg16::HL | PhysReg16::HLAlt => {
+                    let s = op8_of(func, *src)?;
+                    asm.emit_instruction(LirInst::StHlInd8 { src: s }).unwrap();
+                }
+                PhysReg16::BC | PhysReg16::BCAlt | PhysReg16::DE | PhysReg16::DEAlt
+                    if *disp == 0
+                        && matches!(src, VOp8::VReg(v) if reg8_of(func, *v).ok() == Some(Reg8::A)) =>
+                {
+                    asm.emit_instruction(LirInst::StInd16A(b.base_lir()))
+                        .unwrap();
+                }
+                PhysReg16::IX | PhysReg16::IY => {
+                    let s = op8_of(func, *src)?;
+                    asm.emit_instruction(LirInst::LdInd8 {
+                        reg: b.index_reg().unwrap(),
+                        disp: *disp,
+                        src: s,
+                    })
+                    .unwrap();
+                }
+                other => {
+                    return Err(format!(
+                        "{}: illegal StoreInd8 base={other:?} disp={disp}",
+                        func.name
+                    ));
+                }
+            }
+        }
+        VmirInst::LoadInd16 { dst, base, disp } => {
+            let d = reg16_of(func, *dst)?;
+            let b = reg16_of(func, *base)?;
+            let Some((dh, dl)) = d.halves() else {
+                return Err(format!("{}: LoadInd16 dst cannot be {d:?}", func.name));
+            };
+            let Some(ir) = b.index_reg() else {
+                return Err(format!(
+                    "{}: LoadInd16 requires IX/IY base, got {b:?}",
+                    func.name
+                ));
+            };
+            let d_hi = disp
+                .checked_add(1)
+                .ok_or_else(|| format!("{}: LoadInd16 disp overflow", func.name))?;
+            asm.emit_instruction(LirInst::Ld8 {
+                dst: dl.base_lir(),
+                src: Op8::Indexed(ir, *disp),
+            })
+            .unwrap();
+            asm.emit_instruction(LirInst::Ld8 {
+                dst: dh.base_lir(),
+                src: Op8::Indexed(ir, d_hi),
+            })
+            .unwrap();
+        }
+        VmirInst::StoreInd16 { base, disp, src } => {
+            let s = reg16_of(func, *src)?;
+            let b = reg16_of(func, *base)?;
+            let Some((sh, sl)) = s.halves() else {
+                return Err(format!("{}: StoreInd16 src cannot be {s:?}", func.name));
+            };
+            let Some(ir) = b.index_reg() else {
+                return Err(format!(
+                    "{}: StoreInd16 requires IX/IY base, got {b:?}",
+                    func.name
+                ));
+            };
+            let d_hi = disp
+                .checked_add(1)
+                .ok_or_else(|| format!("{}: StoreInd16 disp overflow", func.name))?;
+            asm.emit_instruction(LirInst::LdInd8 {
+                reg: ir,
+                disp: *disp,
+                src: Op8::Reg(sl.base_lir()),
+            })
+            .unwrap();
+            asm.emit_instruction(LirInst::LdInd8 {
+                reg: ir,
+                disp: d_hi,
+                src: Op8::Reg(sh.base_lir()),
+            })
+            .unwrap();
+        }
+        VmirInst::Alu8 { op, rhs, .. } => {
+            let r = op8_of(func, *rhs)?;
+            asm.emit_instruction(LirInst::Alu8 { op: *op, src: r })
+                .unwrap();
+        }
+        VmirInst::Inc8 { dst, src } => {
+            let d = reg8_of(func, *dst)?;
+            let s = reg8_of(func, *src)?;
+            if d != s {
+                asm.emit_instruction(LirInst::Ld8 {
+                    dst: d,
+                    src: Op8::Reg(s),
+                })
+                .unwrap();
+            }
+            asm.emit_instruction(LirInst::Inc8(Op8::Reg(d))).unwrap();
+        }
+        VmirInst::Dec8 { dst, src } => {
+            let d = reg8_of(func, *dst)?;
+            let s = reg8_of(func, *src)?;
+            if d != s {
+                asm.emit_instruction(LirInst::Ld8 {
+                    dst: d,
+                    src: Op8::Reg(s),
+                })
+                .unwrap();
+            }
+            asm.emit_instruction(LirInst::Dec8(Op8::Reg(d))).unwrap();
+        }
+        VmirInst::Inc16 { dst, src } => {
+            let d = reg16_of(func, *dst)?;
+            let s = reg16_of(func, *src)?;
+            emit_mov16(asm, d, s);
+            asm.emit_instruction(LirInst::Inc16(d.base_lir())).unwrap();
+        }
+        VmirInst::Dec16 { dst, src } => {
+            let d = reg16_of(func, *dst)?;
+            let s = reg16_of(func, *src)?;
+            emit_mov16(asm, d, s);
+            asm.emit_instruction(LirInst::Dec16(d.base_lir())).unwrap();
+        }
+        VmirInst::Add16 { dst, lhs, rhs } => {
+            let d = reg16_of(func, *dst)?;
+            let l = reg16_of(func, *lhs)?;
+            let r = reg16_of(func, *rhs)?;
+            emit_mov16(asm, d, l);
+            asm.emit_instruction(LirInst::Add16 {
+                dst: d.base_lir(),
+                src: r.base_lir(),
+            })
+            .unwrap();
+        }
+        VmirInst::AdcHl { dst, lhs, rhs } => {
+            let d = reg16_of(func, *dst)?;
+            let l = reg16_of(func, *lhs)?;
+            let r = reg16_of(func, *rhs)?;
+            emit_mov16(asm, d, l);
+            asm.emit_instruction(LirInst::AdcHl { src: r.base_lir() })
+                .unwrap();
+        }
+        VmirInst::SbcHl { dst, lhs, rhs } => {
+            let d = reg16_of(func, *dst)?;
+            let l = reg16_of(func, *lhs)?;
+            let r = reg16_of(func, *rhs)?;
+            emit_mov16(asm, d, l);
+            asm.emit_instruction(LirInst::SbcHl { src: r.base_lir() })
+                .unwrap();
+        }
+        VmirInst::Shift8 { op, dst, src } => {
+            let d = reg8_of(func, *dst)?;
+            let s = reg8_of(func, *src)?;
+            if d != s {
+                asm.emit_instruction(LirInst::Ld8 {
+                    dst: d,
+                    src: Op8::Reg(s),
+                })
+                .unwrap();
+            }
+            asm.emit_instruction(LirInst::Shift8 {
+                op: *op,
+                target: Op8::Reg(d),
+            })
+            .unwrap();
+        }
+        VmirInst::Bit { bit, target } => {
+            let t = op8_of(func, *target)?;
+            asm.emit_instruction(LirInst::Bit {
+                bit: *bit,
+                target: t,
+            })
+            .unwrap();
+        }
+        VmirInst::Set { bit, dst, src } => {
+            let d = reg8_of(func, *dst)?;
+            let s = reg8_of(func, *src)?;
+            if d != s {
+                asm.emit_instruction(LirInst::Ld8 {
+                    dst: d,
+                    src: Op8::Reg(s),
+                })
+                .unwrap();
+            }
+            asm.emit_instruction(LirInst::Set {
+                bit: *bit,
+                target: Op8::Reg(d),
+            })
+            .unwrap();
+        }
+        VmirInst::Res { bit, dst, src } => {
+            let d = reg8_of(func, *dst)?;
+            let s = reg8_of(func, *src)?;
+            if d != s {
+                asm.emit_instruction(LirInst::Ld8 {
+                    dst: d,
+                    src: Op8::Reg(s),
+                })
+                .unwrap();
+            }
+            asm.emit_instruction(LirInst::Res {
+                bit: *bit,
+                target: Op8::Reg(d),
+            })
+            .unwrap();
+        }
+        VmirInst::Neg { .. } => asm.emit_instruction(LirInst::Neg).unwrap(),
+        VmirInst::Cpl { .. } => asm.emit_instruction(LirInst::Cpl).unwrap(),
+        VmirInst::Rlca { .. } => asm.emit_instruction(LirInst::Rlca).unwrap(),
+        VmirInst::Rrca { .. } => asm.emit_instruction(LirInst::Rrca).unwrap(),
+        VmirInst::Rla { .. } => asm.emit_instruction(LirInst::Rla).unwrap(),
+        VmirInst::Rra { .. } => asm.emit_instruction(LirInst::Rra).unwrap(),
+        VmirInst::PairSplit { hi, lo, src } => {
+            let s = reg16_of(func, *src)?;
+            let (sh, sl) = s
+                .halves()
+                .ok_or_else(|| format!("{}: PairSplit src cannot be {s:?}", func.name))?;
+            emit_parallel_mov8_pair(
+                func,
+                asm,
+                (reg8_of(func, *hi)?, reg8_of(func, *lo)?),
+                (sh.base_lir(), sl.base_lir()),
+            )?;
+        }
+        VmirInst::PairJoin { dst, hi, lo } => {
+            let d = reg16_of(func, *dst)?;
+            let (dh, dl) = d
+                .halves()
+                .ok_or_else(|| format!("{}: PairJoin dst cannot be {d:?}", func.name))?;
+            emit_parallel_mov8_pair(
+                func,
+                asm,
+                (dh.base_lir(), dl.base_lir()),
+                (reg8_of(func, *hi)?, reg8_of(func, *lo)?),
+            )?;
+        }
+        VmirInst::Call { target, .. } => {
+            asm.emit_instruction(LirInst::Call {
+                cond: None,
+                target: target.clone(),
+            })
+            .unwrap();
+        }
+        VmirInst::CallInd { helper, .. } => {
+            asm.emit_instruction(LirInst::Call {
+                cond: None,
+                target: helper.clone(),
+            })
+            .unwrap();
+        }
+        VmirInst::Push16(v) => {
+            let r = reg16_of(func, *v)?.base_lir();
+            asm.emit_instruction(LirInst::Push(r)).unwrap();
+        }
+        VmirInst::Pop16(v) => {
+            let r = reg16_of(func, *v)?.base_lir();
+            asm.emit_instruction(LirInst::Pop(r)).unwrap();
+        }
+        VmirInst::ExAf => asm.emit_instruction(LirInst::ExAf).unwrap(),
+        VmirInst::Exx => asm.emit_instruction(LirInst::Exx).unwrap(),
+        VmirInst::ExDeHl => asm.emit_instruction(LirInst::ExDeHl).unwrap(),
+        VmirInst::Ldi => asm.emit_instruction(LirInst::Ldi).unwrap(),
+        VmirInst::Ldir => asm.emit_instruction(LirInst::Ldir).unwrap(),
+        VmirInst::Di => asm.emit_instruction(LirInst::Di).unwrap(),
+        VmirInst::Ei => asm.emit_instruction(LirInst::Ei).unwrap(),
+        VmirInst::Nop => asm.emit_instruction(LirInst::Nop).unwrap(),
+        VmirInst::PortIn { port, .. } => asm.emit_instruction(LirInst::InAImm(*port)).unwrap(),
+        VmirInst::PortOut { port, .. } => asm.emit_instruction(LirInst::OutImmA(*port)).unwrap(),
+        VmirInst::InlineAsm { template, .. } => {
+            for line in template.lines() {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    asm.emit_item(crate::lir::parse_line(trimmed)).unwrap();
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn emit_load_mem8(
+    func: &VmirFunction,
+    asm: &mut LirEmission,
+    dst: Reg8,
+    addr: SymExpr,
+) -> Result<(), String> {
+    if dst != Reg8::A {
+        return Err(format!(
+            "{}: direct LoadMem8/LoadFrame8 requires A/A' (zero hidden clobbers), got {dst:?}",
+            func.name
+        ));
+    }
+    asm.emit_instruction(LirInst::LdMem8 { dst: Reg8::A, addr })
+        .unwrap();
+    Ok(())
+}
+
+fn emit_store_mem8(
+    func: &VmirFunction,
+    asm: &mut LirEmission,
+    addr: SymExpr,
+    src: Reg8,
+) -> Result<(), String> {
+    if src != Reg8::A {
+        return Err(format!(
+            "{}: direct StoreMem8/StoreFrame8 requires A/A' (zero hidden clobbers), got {src:?}",
+            func.name
+        ));
+    }
+    asm.emit_instruction(LirInst::StMem8 { addr, src: Reg8::A })
+        .unwrap();
+    Ok(())
+}
+
+fn emit_parallel_mov8_pair(
+    func: &VmirFunction,
+    asm: &mut LirEmission,
+    (dh, dl): (Reg8, Reg8),
+    (sh, sl): (Reg8, Reg8),
+) -> Result<(), String> {
+    if dh == sh && dl == sl {
+        return Ok(());
+    }
+    if dh == sl && dl == sh {
+        return Err(format!(
+            "{}: illegal in-place cross-swap ({dh:?}, {dl:?}) <- ({sh:?}, {sl:?}) without scratch",
+            func.name
+        ));
+    }
+    if dh != sl {
+        if dh != sh {
+            asm.emit_instruction(LirInst::Ld8 {
+                dst: dh,
+                src: Op8::Reg(sh),
+            })
+            .unwrap();
+        }
+        if dl != sl {
+            asm.emit_instruction(LirInst::Ld8 {
+                dst: dl,
+                src: Op8::Reg(sl),
+            })
+            .unwrap();
+        }
+    } else {
+        if dl != sl {
+            asm.emit_instruction(LirInst::Ld8 {
+                dst: dl,
+                src: Op8::Reg(sl),
+            })
+            .unwrap();
+        }
+        if dh != sh {
+            asm.emit_instruction(LirInst::Ld8 {
+                dst: dh,
+                src: Op8::Reg(sh),
+            })
+            .unwrap();
+        }
+    }
+    Ok(())
+}

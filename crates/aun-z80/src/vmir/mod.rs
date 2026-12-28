@@ -1,0 +1,1018 @@
+//! Structured virtual-register Machine-IR (`vmir`) for `aun-z80` (Phase 4.4.3).
+//!
+//! Decouples Z80 instruction selection from concrete *Uchiguri* RAM addresses and enables unified
+//! register allocation across main (`A, B, C, D, E, H, L, BC, DE, HL, IX, IY`) and opt-in
+//! alternate/shadow (`A', B', C', D', E', H', L', BC', DE', HL'`) banks with lazy mode switching.
+
+pub mod lower;
+pub mod verify;
+
+#[cfg(test)]
+mod tests;
+
+use crate::lir::{AluOp8, Cond, IndexReg, Reg8, Reg16, ShiftOp, SymExpr};
+use crate::regalloc::RegMask;
+use aun_ir::SlotId;
+use std::collections::HashMap;
+
+/// Virtual register identifier scoped to a [`VmirFunction`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct VReg(pub u32);
+
+/// Abstract stack/Uchiguri frame slot identifier resolved to a concrete RAM address only *after*
+/// unified register allocation confirms which slots actually spilled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FrameSlotId(pub u32);
+
+/// Basic block identifier scoped to a [`VmirFunction`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct VBlockId(pub u32);
+
+/// Width of a virtual register.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VRegWidth {
+    W8,
+    W16,
+}
+
+/// Hardware bank ownership of a Z80 physical register.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RegBank {
+    /// Primary Z80 register bank (`AF`, `BC`, `DE`, `HL`).
+    Main,
+    /// Alternate/shadow Z80 register bank (`AF'`, `BC'`, `DE'`, `HL'`).
+    Alt,
+    /// Bank-independent index registers (`IX`, `IY`).
+    Shared,
+}
+
+/// Physical 8-bit Z80 register across both main and alternate banks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum PhysReg8 {
+    A,
+    B,
+    C,
+    D,
+    E,
+    H,
+    L,
+    AAlt,
+    BAlt,
+    CAlt,
+    DAlt,
+    EAlt,
+    HAlt,
+    LAlt,
+}
+
+impl PhysReg8 {
+    pub const ALL_MAIN: [Self; 7] = [
+        Self::A,
+        Self::B,
+        Self::C,
+        Self::D,
+        Self::E,
+        Self::H,
+        Self::L,
+    ];
+    pub const ALL_MAIN_GPR: [Self; 6] = [Self::B, Self::C, Self::D, Self::E, Self::H, Self::L];
+    pub const ALL_ALT_GPR: [Self; 6] = [
+        Self::BAlt,
+        Self::CAlt,
+        Self::DAlt,
+        Self::EAlt,
+        Self::HAlt,
+        Self::LAlt,
+    ];
+
+    pub const fn bank(self) -> RegBank {
+        match self {
+            Self::A | Self::B | Self::C | Self::D | Self::E | Self::H | Self::L => RegBank::Main,
+            Self::AAlt
+            | Self::BAlt
+            | Self::CAlt
+            | Self::DAlt
+            | Self::EAlt
+            | Self::HAlt
+            | Self::LAlt => RegBank::Alt,
+        }
+    }
+
+    pub const fn is_af_bank(self) -> bool {
+        matches!(self, Self::A | Self::AAlt)
+    }
+
+    pub const fn is_gpr_bank(self) -> bool {
+        !self.is_af_bank()
+    }
+
+    /// Underlying hardware register operand emitted into Z80 LIR once the matching bank is active.
+    pub const fn base_lir(self) -> Reg8 {
+        match self {
+            Self::A | Self::AAlt => Reg8::A,
+            Self::B | Self::BAlt => Reg8::B,
+            Self::C | Self::CAlt => Reg8::C,
+            Self::D | Self::DAlt => Reg8::D,
+            Self::E | Self::EAlt => Reg8::E,
+            Self::H | Self::HAlt => Reg8::H,
+            Self::L | Self::LAlt => Reg8::L,
+        }
+    }
+
+    pub const fn mask(self) -> RegMask {
+        match self {
+            Self::A => RegMask::A,
+            Self::B => RegMask::B,
+            Self::C => RegMask::C,
+            Self::D => RegMask::D,
+            Self::E => RegMask::E,
+            Self::H => RegMask::H,
+            Self::L => RegMask::L,
+            Self::AAlt => RegMask::A_ALT,
+            Self::BAlt => RegMask::B_ALT,
+            Self::CAlt => RegMask::C_ALT,
+            Self::DAlt => RegMask::D_ALT,
+            Self::EAlt => RegMask::E_ALT,
+            Self::HAlt => RegMask::H_ALT,
+            Self::LAlt => RegMask::L_ALT,
+        }
+    }
+
+    pub const fn parent_pair(self) -> Option<PhysReg16> {
+        match self {
+            Self::B | Self::C => Some(PhysReg16::BC),
+            Self::D | Self::E => Some(PhysReg16::DE),
+            Self::H | Self::L => Some(PhysReg16::HL),
+            Self::BAlt | Self::CAlt => Some(PhysReg16::BCAlt),
+            Self::DAlt | Self::EAlt => Some(PhysReg16::DEAlt),
+            Self::HAlt | Self::LAlt => Some(PhysReg16::HLAlt),
+            Self::A | Self::AAlt => None,
+        }
+    }
+}
+
+/// Physical 16-bit Z80 register pair across main, alternate, and shared index banks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum PhysReg16 {
+    BC,
+    DE,
+    HL,
+    IX,
+    IY,
+    BCAlt,
+    DEAlt,
+    HLAlt,
+}
+
+impl PhysReg16 {
+    pub const ALL_MAIN_GPR: [Self; 3] = [Self::BC, Self::DE, Self::HL];
+    pub const ALL_INDEX: [Self; 2] = [Self::IX, Self::IY];
+    pub const ALL_ALT_GPR: [Self; 3] = [Self::BCAlt, Self::DEAlt, Self::HLAlt];
+
+    pub const fn bank(self) -> RegBank {
+        match self {
+            Self::BC | Self::DE | Self::HL => RegBank::Main,
+            Self::BCAlt | Self::DEAlt | Self::HLAlt => RegBank::Alt,
+            Self::IX | Self::IY => RegBank::Shared,
+        }
+    }
+
+    pub const fn is_gpr_bank(self) -> bool {
+        !matches!(self, Self::IX | Self::IY)
+    }
+
+    pub const fn base_lir(self) -> Reg16 {
+        match self {
+            Self::BC | Self::BCAlt => Reg16::BC,
+            Self::DE | Self::DEAlt => Reg16::DE,
+            Self::HL | Self::HLAlt => Reg16::HL,
+            Self::IX => Reg16::IX,
+            Self::IY => Reg16::IY,
+        }
+    }
+
+    pub const fn index_reg(self) -> Option<IndexReg> {
+        match self {
+            Self::IX => Some(IndexReg::IX),
+            Self::IY => Some(IndexReg::IY),
+            _ => None,
+        }
+    }
+
+    pub const fn halves(self) -> Option<(PhysReg8, PhysReg8)> {
+        match self {
+            Self::BC => Some((PhysReg8::B, PhysReg8::C)),
+            Self::DE => Some((PhysReg8::D, PhysReg8::E)),
+            Self::HL => Some((PhysReg8::H, PhysReg8::L)),
+            Self::BCAlt => Some((PhysReg8::BAlt, PhysReg8::CAlt)),
+            Self::DEAlt => Some((PhysReg8::DAlt, PhysReg8::EAlt)),
+            Self::HLAlt => Some((PhysReg8::HAlt, PhysReg8::LAlt)),
+            Self::IX | Self::IY => None,
+        }
+    }
+
+    pub const fn mask(self) -> RegMask {
+        match self {
+            Self::BC => RegMask::BC,
+            Self::DE => RegMask::DE,
+            Self::HL => RegMask::HL,
+            Self::IX => RegMask::IX,
+            Self::IY => RegMask::IY,
+            Self::BCAlt => RegMask::BC_ALT,
+            Self::DEAlt => RegMask::DE_ALT,
+            Self::HLAlt => RegMask::HL_ALT,
+        }
+    }
+}
+
+/// Concrete location assigned to a [`VReg`] by unified register allocation or ABI pinning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PhysLoc {
+    Reg8(PhysReg8),
+    Reg16(PhysReg16),
+    Frame(FrameSlotId),
+}
+
+impl PhysLoc {
+    pub const fn mask(self) -> RegMask {
+        match self {
+            Self::Reg8(r) => r.mask(),
+            Self::Reg16(r) => r.mask(),
+            Self::Frame(_) => RegMask::NONE,
+        }
+    }
+
+    pub const fn width(self) -> Option<VRegWidth> {
+        match self {
+            Self::Reg8(_) => Some(VRegWidth::W8),
+            Self::Reg16(_) => Some(VRegWidth::W16),
+            Self::Frame(_) => None,
+        }
+    }
+
+    pub const fn af_bank(self) -> Option<RegBank> {
+        match self {
+            Self::Reg8(r) if r.is_af_bank() => Some(r.bank()),
+            _ => None,
+        }
+    }
+
+    pub const fn gpr_bank(self) -> Option<RegBank> {
+        match self {
+            Self::Reg8(r) if r.is_gpr_bank() => Some(r.bank()),
+            Self::Reg16(r) if r.is_gpr_bank() => Some(r.bank()),
+            _ => None,
+        }
+    }
+}
+
+/// Register class constraint on a [`VReg`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RegClass {
+    /// Any 8-bit register (`A`, `B`, `C`, `D`, `E`, `H`, `L`, plus enabled shadow regs).
+    Any8,
+    /// Accumulator (`A`, or `A'` when AF-bank switching is active).
+    Acc8,
+    /// Any 8-bit GPR (`B`, `C`, `D`, `E`, `H`, `L`, plus enabled shadow GPRs).
+    Gpr8,
+    /// Pinned to a specific 8-bit physical register.
+    Fixed8(PhysReg8),
+    /// Any 16-bit register (`BC`, `DE`, `HL`, `IX`, `IY`, plus enabled shadow GPR pairs).
+    Any16,
+    /// Any 16-bit GPR pair (`BC`, `DE`, `HL`, plus enabled shadow GPR pairs).
+    Gpr16,
+    /// Pointer register usable for indirect `(hl)` or `(ix+d)` / `(iy+d)` addressing.
+    Ptr16,
+    /// Index register (`IX`, `IY`).
+    Index16,
+    /// Pinned to a specific 16-bit physical register.
+    Fixed16(PhysReg16),
+}
+
+impl RegClass {
+    pub const fn width(self) -> VRegWidth {
+        match self {
+            Self::Any8 | Self::Acc8 | Self::Gpr8 | Self::Fixed8(_) => VRegWidth::W8,
+            Self::Any16 | Self::Gpr16 | Self::Ptr16 | Self::Index16 | Self::Fixed16(_) => {
+                VRegWidth::W16
+            }
+        }
+    }
+
+    /// Checks whether `loc` satisfies this register class (ignoring spill slots).
+    pub const fn accepts_reg(self, loc: PhysLoc) -> bool {
+        match (self, loc) {
+            (Self::Any8, PhysLoc::Reg8(_)) => true,
+            (Self::Acc8, PhysLoc::Reg8(PhysReg8::A | PhysReg8::AAlt)) => true,
+            (Self::Gpr8, PhysLoc::Reg8(r)) => r.is_gpr_bank(),
+            (Self::Fixed8(want), PhysLoc::Reg8(got)) => want as u8 == got as u8,
+            (Self::Any16, PhysLoc::Reg16(_)) => true,
+            (Self::Gpr16, PhysLoc::Reg16(r)) => r.is_gpr_bank(),
+            (
+                Self::Ptr16,
+                PhysLoc::Reg16(PhysReg16::HL | PhysReg16::HLAlt | PhysReg16::IX | PhysReg16::IY),
+            ) => true,
+            (Self::Index16, PhysLoc::Reg16(PhysReg16::IX | PhysReg16::IY)) => true,
+            (Self::Fixed16(want), PhysLoc::Reg16(got)) => want as u8 == got as u8,
+            _ => false,
+        }
+    }
+}
+
+/// Metadata for a virtual register in [`VmirFunction`].
+#[derive(Debug, Clone)]
+pub struct VRegInfo {
+    pub width: VRegWidth,
+    pub class: RegClass,
+    /// Optional preferred physical location (e.g. ABI entry/return or copy-coalesce hint).
+    pub hint: Option<PhysLoc>,
+    /// Optional backing abstract frame slot if this vreg mirrors a local variable.
+    pub home_slot: Option<FrameSlotId>,
+}
+
+/// Kind of abstract frame slot before *Uchiguri* concrete RAM assignment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FrameSlotKind {
+    /// Backed by a MIR local variable slot (e.g. aggregate, escaped, or spilled local).
+    Local(SlotId),
+    /// Created by the register allocator when spilling a virtual register.
+    Spill,
+    /// Temporary scratch slot required by multi-byte lowering.
+    Scratch,
+}
+
+/// Abstract frame slot metadata in [`VmirFunction`].
+#[derive(Debug, Clone)]
+pub struct FrameSlotInfo {
+    pub id: FrameSlotId,
+    pub size: u16,
+    pub kind: FrameSlotKind,
+    pub name: String,
+    /// `true` if the slot's address is taken (`FrameAddr`), pinning it in RAM even without spills.
+    pub addr_taken: bool,
+}
+
+/// 8-bit RHS operand in VMIR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VOp8 {
+    VReg(VReg),
+    Imm(u8),
+    /// Indirect 8-bit memory operand (`(hl)` when `disp == 0`, or `(ix+disp)` / `(iy+disp)`).
+    Ind {
+        base: VReg,
+        disp: i8,
+    },
+}
+
+/// Structured virtual-register Z80 machine instruction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VmirInst {
+    Mov8 {
+        dst: VReg,
+        src: VReg,
+    },
+    Mov16 {
+        dst: VReg,
+        src: VReg,
+    },
+    Const8 {
+        dst: VReg,
+        val: u8,
+    },
+    Const16 {
+        dst: VReg,
+        val: SymExpr,
+    },
+    /// Materialize the concrete RAM address of an abstract frame slot + byte offset.
+    FrameAddr {
+        dst: VReg,
+        slot: FrameSlotId,
+        offset: i16,
+    },
+    LoadFrame8 {
+        dst: VReg,
+        slot: FrameSlotId,
+        offset: i16,
+    },
+    StoreFrame8 {
+        slot: FrameSlotId,
+        offset: i16,
+        src: VReg,
+    },
+    LoadFrame16 {
+        dst: VReg,
+        slot: FrameSlotId,
+        offset: i16,
+    },
+    StoreFrame16 {
+        slot: FrameSlotId,
+        offset: i16,
+        src: VReg,
+    },
+    LoadMem8 {
+        dst: VReg,
+        addr: SymExpr,
+    },
+    StoreMem8 {
+        addr: SymExpr,
+        src: VReg,
+    },
+    LoadMem16 {
+        dst: VReg,
+        addr: SymExpr,
+    },
+    StoreMem16 {
+        addr: SymExpr,
+        src: VReg,
+    },
+    LoadInd8 {
+        dst: VReg,
+        base: VReg,
+        disp: i8,
+    },
+    StoreInd8 {
+        base: VReg,
+        disp: i8,
+        src: VOp8,
+    },
+    LoadInd16 {
+        dst: VReg,
+        base: VReg,
+        disp: i8,
+    },
+    StoreInd16 {
+        base: VReg,
+        disp: i8,
+        src: VReg,
+    },
+    /// 8-bit accumulator ALU op (`lhs` in `A`/`A'`; `dst` in `A`/`A'` except `Cp` where `dst == None`).
+    Alu8 {
+        op: AluOp8,
+        dst: Option<VReg>,
+        lhs: VReg,
+        rhs: VOp8,
+    },
+    Inc8 {
+        dst: VReg,
+        src: VReg,
+    },
+    Dec8 {
+        dst: VReg,
+        src: VReg,
+    },
+    Inc16 {
+        dst: VReg,
+        src: VReg,
+    },
+    Dec16 {
+        dst: VReg,
+        src: VReg,
+    },
+    Add16 {
+        dst: VReg,
+        lhs: VReg,
+        rhs: VReg,
+    },
+    AdcHl {
+        dst: VReg,
+        lhs: VReg,
+        rhs: VReg,
+    },
+    SbcHl {
+        dst: VReg,
+        lhs: VReg,
+        rhs: VReg,
+    },
+    Shift8 {
+        op: ShiftOp,
+        dst: VReg,
+        src: VReg,
+    },
+    Bit {
+        bit: u8,
+        target: VOp8,
+    },
+    Set {
+        bit: u8,
+        dst: VReg,
+        src: VReg,
+    },
+    Res {
+        bit: u8,
+        dst: VReg,
+        src: VReg,
+    },
+    Neg {
+        dst: VReg,
+        src: VReg,
+    },
+    Cpl {
+        dst: VReg,
+        src: VReg,
+    },
+    Rlca {
+        dst: VReg,
+        src: VReg,
+    },
+    Rrca {
+        dst: VReg,
+        src: VReg,
+    },
+    Rla {
+        dst: VReg,
+        src: VReg,
+    },
+    Rra {
+        dst: VReg,
+        src: VReg,
+    },
+    /// Split a 16-bit GPR pair into its `(hi, lo)` 8-bit halves.
+    PairSplit {
+        hi: VReg,
+        lo: VReg,
+        src: VReg,
+    },
+    /// Compose `(hi, lo)` 8-bit registers into a 16-bit GPR pair.
+    PairJoin {
+        dst: VReg,
+        hi: VReg,
+        lo: VReg,
+    },
+    Call {
+        target: String,
+        args: Vec<(VReg, PhysLoc)>,
+        rets: Vec<(VReg, PhysLoc)>,
+        clobbers: RegMask,
+    },
+    CallInd {
+        target: VReg,
+        helper: String,
+        args: Vec<(VReg, PhysLoc)>,
+        rets: Vec<(VReg, PhysLoc)>,
+        clobbers: RegMask,
+    },
+    Push16(VReg),
+    Pop16(VReg),
+    ExAf,
+    Exx,
+    ExDeHl,
+    Ldi,
+    Ldir,
+    Di,
+    Ei,
+    Nop,
+    PortIn {
+        port: u8,
+        dst: VReg,
+    },
+    PortOut {
+        port: u8,
+        src: VReg,
+    },
+    InlineAsm {
+        template: String,
+        uses: Vec<(VReg, PhysLoc)>,
+        defs: Vec<(VReg, PhysLoc)>,
+        clobbers: RegMask,
+    },
+}
+
+impl VmirInst {
+    /// Visits every [`VReg`] read by this instruction.
+    pub fn for_each_use(&self, mut f: impl FnMut(VReg)) {
+        match self {
+            Self::Mov8 { src, .. }
+            | Self::Mov16 { src, .. }
+            | Self::StoreFrame8 { src, .. }
+            | Self::StoreFrame16 { src, .. }
+            | Self::StoreMem8 { src, .. }
+            | Self::StoreMem16 { src, .. }
+            | Self::Inc8 { src, .. }
+            | Self::Dec8 { src, .. }
+            | Self::Inc16 { src, .. }
+            | Self::Dec16 { src, .. }
+            | Self::Shift8 { src, .. }
+            | Self::Set { src, .. }
+            | Self::Res { src, .. }
+            | Self::Neg { src, .. }
+            | Self::Cpl { src, .. }
+            | Self::Rlca { src, .. }
+            | Self::Rrca { src, .. }
+            | Self::Rla { src, .. }
+            | Self::Rra { src, .. }
+            | Self::PairSplit { src, .. }
+            | Self::Push16(src)
+            | Self::PortOut { src, .. } => f(*src),
+            Self::LoadInd8 { base, .. } | Self::LoadInd16 { base, .. } => f(*base),
+            Self::StoreInd8 { base, src, .. } => {
+                f(*base);
+                match *src {
+                    VOp8::VReg(v) => f(v),
+                    VOp8::Ind { base: ib, .. } => f(ib),
+                    VOp8::Imm(_) => {}
+                }
+            }
+            Self::StoreInd16 { base, src, .. } => {
+                f(*base);
+                f(*src);
+            }
+            Self::Alu8 { lhs, rhs, .. } => {
+                f(*lhs);
+                match *rhs {
+                    VOp8::VReg(v) => f(v),
+                    VOp8::Ind { base: ib, .. } => f(ib),
+                    VOp8::Imm(_) => {}
+                }
+            }
+            Self::Add16 { lhs, rhs, .. }
+            | Self::AdcHl { lhs, rhs, .. }
+            | Self::SbcHl { lhs, rhs, .. } => {
+                f(*lhs);
+                f(*rhs);
+            }
+            Self::Bit { target, .. } => match *target {
+                VOp8::VReg(v) => f(v),
+                VOp8::Ind { base: ib, .. } => f(ib),
+                VOp8::Imm(_) => {}
+            },
+            Self::PairJoin { hi, lo, .. } => {
+                f(*hi);
+                f(*lo);
+            }
+            Self::Call { args, .. } => {
+                for &(v, _) in args {
+                    f(v);
+                }
+            }
+            Self::CallInd { target, args, .. } => {
+                f(*target);
+                for &(v, _) in args {
+                    f(v);
+                }
+            }
+            Self::InlineAsm { uses, .. } => {
+                for &(v, _) in uses {
+                    f(v);
+                }
+            }
+            Self::Const8 { .. }
+            | Self::Const16 { .. }
+            | Self::FrameAddr { .. }
+            | Self::LoadFrame8 { .. }
+            | Self::LoadFrame16 { .. }
+            | Self::LoadMem8 { .. }
+            | Self::LoadMem16 { .. }
+            | Self::Pop16(_)
+            | Self::ExAf
+            | Self::Exx
+            | Self::ExDeHl
+            | Self::Ldi
+            | Self::Ldir
+            | Self::Di
+            | Self::Ei
+            | Self::Nop
+            | Self::PortIn { .. } => {}
+        }
+    }
+
+    /// Visits every [`VReg`] written by this instruction.
+    pub fn for_each_def(&self, mut f: impl FnMut(VReg)) {
+        match self {
+            Self::Mov8 { dst, .. }
+            | Self::Mov16 { dst, .. }
+            | Self::Const8 { dst, .. }
+            | Self::Const16 { dst, .. }
+            | Self::FrameAddr { dst, .. }
+            | Self::LoadFrame8 { dst, .. }
+            | Self::LoadFrame16 { dst, .. }
+            | Self::LoadMem8 { dst, .. }
+            | Self::LoadMem16 { dst, .. }
+            | Self::LoadInd8 { dst, .. }
+            | Self::LoadInd16 { dst, .. }
+            | Self::Inc8 { dst, .. }
+            | Self::Dec8 { dst, .. }
+            | Self::Inc16 { dst, .. }
+            | Self::Dec16 { dst, .. }
+            | Self::Add16 { dst, .. }
+            | Self::AdcHl { dst, .. }
+            | Self::SbcHl { dst, .. }
+            | Self::Shift8 { dst, .. }
+            | Self::Set { dst, .. }
+            | Self::Res { dst, .. }
+            | Self::Neg { dst, .. }
+            | Self::Cpl { dst, .. }
+            | Self::Rlca { dst, .. }
+            | Self::Rrca { dst, .. }
+            | Self::Rla { dst, .. }
+            | Self::Rra { dst, .. }
+            | Self::PairJoin { dst, .. }
+            | Self::Pop16(dst)
+            | Self::PortIn { dst, .. } => f(*dst),
+            Self::Alu8 { dst: Some(d), .. } => f(*d),
+            Self::PairSplit { hi, lo, .. } => {
+                f(*hi);
+                f(*lo);
+            }
+            Self::Call { rets, .. } | Self::CallInd { rets, .. } => {
+                for &(v, _) in rets {
+                    f(v);
+                }
+            }
+            Self::InlineAsm { defs, .. } => {
+                for &(v, _) in defs {
+                    f(v);
+                }
+            }
+            Self::Alu8 { dst: None, .. }
+            | Self::StoreFrame8 { .. }
+            | Self::StoreFrame16 { .. }
+            | Self::StoreMem8 { .. }
+            | Self::StoreMem16 { .. }
+            | Self::StoreInd8 { .. }
+            | Self::StoreInd16 { .. }
+            | Self::Bit { .. }
+            | Self::Push16(_)
+            | Self::ExAf
+            | Self::Exx
+            | Self::ExDeHl
+            | Self::Ldi
+            | Self::Ldir
+            | Self::Di
+            | Self::Ei
+            | Self::Nop
+            | Self::PortOut { .. } => {}
+        }
+    }
+
+    /// Visits `(dst, src)` pairs that represent two-address in-place Z80 updates where `dst` and
+    /// `src` should ideally share the same physical register.
+    pub fn for_each_tied_pair(&self, mut f: impl FnMut(VReg, VReg)) {
+        match self {
+            Self::Alu8 {
+                dst: Some(d), lhs, ..
+            }
+            | Self::Add16 { dst: d, lhs, .. }
+            | Self::AdcHl { dst: d, lhs, .. }
+            | Self::SbcHl { dst: d, lhs, .. } => f(*d, *lhs),
+            Self::Inc8 { dst, src }
+            | Self::Dec8 { dst, src }
+            | Self::Inc16 { dst, src }
+            | Self::Dec16 { dst, src }
+            | Self::Shift8 { dst, src, .. }
+            | Self::Set { dst, src, .. }
+            | Self::Res { dst, src, .. }
+            | Self::Neg { dst, src }
+            | Self::Cpl { dst, src }
+            | Self::Rlca { dst, src }
+            | Self::Rrca { dst, src }
+            | Self::Rla { dst, src }
+            | Self::Rra { dst, src } => f(*dst, *src),
+            _ => {}
+        }
+    }
+
+    /// Returns any abstract [`FrameSlotId`] referenced directly by this instruction.
+    pub fn referenced_frame_slot(&self) -> Option<FrameSlotId> {
+        match self {
+            Self::FrameAddr { slot, .. }
+            | Self::LoadFrame8 { slot, .. }
+            | Self::StoreFrame8 { slot, .. }
+            | Self::LoadFrame16 { slot, .. }
+            | Self::StoreFrame16 { slot, .. } => Some(*slot),
+            _ => None,
+        }
+    }
+
+    /// Extra physical register clobbers not already implied by explicit defs (e.g. calls, `ldir`).
+    pub fn extra_clobbers(&self) -> RegMask {
+        match self {
+            Self::Call { clobbers, .. }
+            | Self::CallInd { clobbers, .. }
+            | Self::InlineAsm { clobbers, .. } => *clobbers,
+            Self::Ldi | Self::Ldir => RegMask::BC.union(RegMask::DE).union(RegMask::HL),
+            Self::ExDeHl => RegMask::DE.union(RegMask::HL),
+            _ => RegMask::NONE,
+        }
+    }
+
+    /// `true` when this instruction requires both `AF` and GPR banks to be in `Main` before execution.
+    pub fn requires_main_bank(&self) -> bool {
+        matches!(
+            self,
+            Self::Call { .. }
+                | Self::CallInd { .. }
+                | Self::InlineAsm { .. }
+                | Self::Ldi
+                | Self::Ldir
+        )
+    }
+}
+
+/// Control-flow terminator of a [`VmirBlock`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VmirTerm {
+    Jump(VBlockId),
+    CondJump {
+        cond: Cond,
+        then_bb: VBlockId,
+        else_bb: VBlockId,
+    },
+    /// Z80 `djnz`: decrements `counter_in` (in `B`/`B'`) into `counter_out` and branches to `target` if non-zero.
+    Djnz {
+        counter_in: VReg,
+        counter_out: VReg,
+        target: VBlockId,
+        fallthrough: VBlockId,
+    },
+    Ret {
+        cond: Option<Cond>,
+        vals: Vec<(VReg, PhysLoc)>,
+    },
+    Reti,
+    JpInd(VReg),
+    Unreachable,
+}
+
+impl VmirTerm {
+    pub fn for_each_succ(&self, mut f: impl FnMut(VBlockId)) {
+        match self {
+            Self::Jump(t) => f(*t),
+            Self::CondJump {
+                then_bb, else_bb, ..
+            } => {
+                f(*then_bb);
+                f(*else_bb);
+            }
+            Self::Djnz {
+                target,
+                fallthrough,
+                ..
+            } => {
+                f(*target);
+                f(*fallthrough);
+            }
+            Self::Ret { .. } | Self::Reti | Self::JpInd(_) | Self::Unreachable => {}
+        }
+    }
+
+    pub fn for_each_use(&self, mut f: impl FnMut(VReg)) {
+        match self {
+            Self::Djnz { counter_in, .. } => f(*counter_in),
+            Self::Ret { vals, .. } => {
+                for &(v, _) in vals {
+                    f(v);
+                }
+            }
+            Self::JpInd(v) => f(*v),
+            Self::Jump(_) | Self::CondJump { .. } | Self::Reti | Self::Unreachable => {}
+        }
+    }
+
+    pub fn for_each_def(&self, mut f: impl FnMut(VReg)) {
+        if let Self::Djnz { counter_out, .. } = self {
+            f(*counter_out);
+        }
+    }
+}
+
+/// Single basic block inside a [`VmirFunction`].
+#[derive(Debug, Clone)]
+pub struct VmirBlock {
+    pub id: VBlockId,
+    /// Optional explicit assembly label (defaults to `{sym}_bb{id}`).
+    pub label: Option<String>,
+    pub insts: Vec<VmirInst>,
+    pub term: VmirTerm,
+}
+
+/// Structured Z80 virtual-register function ready for unified register allocation,
+/// shadow-bank mode switching, post-regalloc Uchiguri frame binding, and LIR lowering.
+#[derive(Debug, Clone)]
+pub struct VmirFunction {
+    pub func_id: u32,
+    pub name: String,
+    pub sym: String,
+    pub blocks: Vec<VmirBlock>,
+    pub vregs: Vec<VRegInfo>,
+    pub frame_slots: Vec<FrameSlotInfo>,
+    pub entry_params: Vec<(VReg, PhysLoc)>,
+    /// Populated by the unified register allocator (`4.4.3b`/`4.4.3c`).
+    pub allocated: HashMap<VReg, PhysLoc>,
+    /// Full 16-bit physical clobber mask computed from actual allocation + callee clobbers.
+    pub clobber_mask: RegMask,
+    /// `true` once lazy bank-switching (`ExAf`/`Exx`) has been inserted (`4.4.3c`).
+    pub bank_switched: bool,
+}
+
+impl VmirFunction {
+    pub fn new(func_id: u32, name: impl Into<String>, sym: impl Into<String>) -> Self {
+        Self {
+            func_id,
+            name: name.into(),
+            sym: sym.into(),
+            blocks: Vec::new(),
+            vregs: Vec::new(),
+            frame_slots: Vec::new(),
+            entry_params: Vec::new(),
+            allocated: HashMap::new(),
+            clobber_mask: RegMask::NONE,
+            bank_switched: false,
+        }
+    }
+
+    pub fn new_vreg(&mut self, class: RegClass) -> VReg {
+        let id = VReg(self.vregs.len() as u32);
+        self.vregs.push(VRegInfo {
+            width: class.width(),
+            class,
+            hint: None,
+            home_slot: None,
+        });
+        id
+    }
+
+    pub fn new_vreg_with_hint(&mut self, class: RegClass, hint: PhysLoc) -> VReg {
+        let id = VReg(self.vregs.len() as u32);
+        self.vregs.push(VRegInfo {
+            width: class.width(),
+            class,
+            hint: Some(hint),
+            home_slot: None,
+        });
+        id
+    }
+
+    pub fn new_frame_slot(
+        &mut self,
+        size: u16,
+        kind: FrameSlotKind,
+        name: impl Into<String>,
+        addr_taken: bool,
+    ) -> FrameSlotId {
+        let id = FrameSlotId(self.frame_slots.len() as u32);
+        self.frame_slots.push(FrameSlotInfo {
+            id,
+            size,
+            kind,
+            name: name.into(),
+            addr_taken,
+        });
+        id
+    }
+
+    pub fn block_label(&self, bid: VBlockId) -> String {
+        if let Some(bb) = self.blocks.iter().find(|b| b.id == bid)
+            && let Some(ref lbl) = bb.label
+        {
+            return lbl.clone();
+        }
+        format!("{}_vbb{}", self.sym, bid.0)
+    }
+
+    /// Returns the sorted list of abstract [`FrameSlotId`]s still referenced after allocation
+    /// (including any `addr_taken` slots and any spilled `VReg` frame assignments), so *Uchiguri*
+    /// allocates concrete RAM strictly for slots that actually need RAM.
+    pub fn live_frame_slots(&self) -> Vec<FrameSlotId> {
+        let mut live = std::collections::BTreeSet::new();
+        for slot in &self.frame_slots {
+            if slot.addr_taken {
+                live.insert(slot.id);
+            }
+        }
+        for bb in &self.blocks {
+            for inst in &bb.insts {
+                if let Some(sid) = inst.referenced_frame_slot() {
+                    live.insert(sid);
+                }
+            }
+        }
+        for &loc in self.allocated.values() {
+            if let PhysLoc::Frame(sid) = loc {
+                live.insert(sid);
+            }
+        }
+        live.into_iter().collect()
+    }
+
+    /// Computes the exact 16-bit physical register clobber mask of this allocated function
+    /// (covering both main and alternate/shadow registers).
+    pub fn compute_allocated_clobbers(&self) -> RegMask {
+        let mut mask = RegMask::NONE;
+        for bb in &self.blocks {
+            for inst in &bb.insts {
+                mask = mask.union(inst.extra_clobbers());
+                inst.for_each_def(|v| {
+                    if let Some(&loc) = self.allocated.get(&v) {
+                        mask = mask.union(loc.mask());
+                    }
+                });
+            }
+            bb.term.for_each_def(|v| {
+                if let Some(&loc) = self.allocated.get(&v) {
+                    mask = mask.union(loc.mask());
+                }
+            });
+        }
+        mask
+    }
+}
