@@ -1595,3 +1595,98 @@ fn z80_shadow_regs_using_shadow_and_sm83_validation() {
         "valid shadow #[allow_regs]/reserved_regs must emit zero warnings: {wdiags:?}"
     );
 }
+
+#[test]
+fn issue984_forward_nested_structs_oversized_structs_and_cycles_never_panic() {
+    // 1. Exact #984 forward/cross-module nested struct containing arrays:
+    //    `Mmu` declared BEFORE `TextDirty` must still compute full size 76 (not 24)
+    //    and propagate inner `#[align(4)]` cleanly without panicking in struct_init/const_eval.
+    let forward_nested = r#"
+        target x68000 : m68k {
+            space Ram @ 0x000000..0x1FFFFF;
+        }
+        pub struct SoftSwitches {
+            a: u32,
+            b: u32,
+            c: u32,
+            d: u32,
+            e: u32,
+            f: u32,
+        }
+        pub struct Mmu {
+            sw: SoftSwitches,
+            dirty_text_main: TextDirty,
+        }
+        #[align(4)]
+        pub struct TextDirty {
+            bitmap: u32,
+            min_col: [u8; 24],
+            max_col: [u8; 24],
+        }
+        impl SoftSwitches {
+            pub fn new() -> SoftSwitches { SoftSwitches { .. } }
+        }
+        impl TextDirty {
+            pub fn new() -> TextDirty { TextDirty { .. } }
+        }
+        static mut MMU: Mmu;
+        pub fn main() -> u8 {
+            MMU = Mmu {
+                sw: SoftSwitches::new(),
+                dirty_text_main: TextDirty::new(),
+            };
+            MMU.dirty_text_main.min_col[23u8]
+        }
+    "#;
+    let prog =
+        crate::compile_str(0, forward_nested).expect("forward nested struct layout should succeed");
+    let mmu_def = prog
+        .structs
+        .iter()
+        .find(|s| s.name == "Mmu")
+        .expect("Mmu struct");
+    assert_eq!(mmu_def.size, 76, "expected full Mmu size 24 + 52 = 76");
+
+    // 2. Exact #984 >64 KiB struct literal & static default init: must emit a clean
+    //    compile-time error instead of wrapping u16 and panicking!
+    let huge_struct = r#"
+        target x68000 : m68k {
+            space Ram @ 0x000000..0x1FFFFF;
+        }
+        pub struct HugeMmu {
+            main_ram: [u8; 49152],
+            aux_ram: [u8; 49152],
+            rom: [u8; 45056],
+        }
+        static mut HUGE: HugeMmu;
+        pub fn main() {
+            HUGE = HugeMmu { .. };
+            HUGE = HugeMmu {
+                main_ram: [0u8; 49152],
+                aux_ram: [0u8; 49152],
+                rom: [0u8; 45056],
+            };
+        }
+    "#;
+    let errs = crate::compile_str(0, huge_struct).expect_err("oversized >64KB struct must error");
+    assert!(
+        errs.iter()
+            .any(|e| e.message.contains("exceeds maximum struct layout size")
+                && e.message.contains("143360")),
+        "expected clean 143360-byte size diagnostic, got: {errs:?}"
+    );
+
+    // 3. Recursive struct cycle must emit a clean diagnostic instead of infinite recursion / 0 size.
+    let cyclic = r#"
+        struct A { b: B }
+        struct B { a: A }
+        static mut X: A;
+        pub fn main() {}
+    "#;
+    let errs = crate::compile_str(0, cyclic).expect_err("recursive struct cycle must error");
+    assert!(
+        errs.iter()
+            .any(|e| e.message.contains("recursive type definition cycle")),
+        "expected cycle diagnostic, got: {errs:?}"
+    );
+}

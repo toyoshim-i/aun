@@ -101,7 +101,7 @@ impl<'a> FnLowerer<'a> {
                     slot: tmp_slot,
                 });
                 let esize = self.checker.program.type_size(&elem_ty);
-                self.emit_repeat_into(base_addr, v, &elem_ty, esize, *len as u16);
+                self.emit_repeat_into(base_addr, v, &elem_ty, esize, *len);
                 Some((base_addr, arr_ty))
             }
             ExprKind::Match { scrutinee, arms } => {

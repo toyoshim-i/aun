@@ -7,11 +7,12 @@ impl<'a> FnLowerer<'a> {
         elem_val: ValueId,
         elem_ty: &IrType,
         esize: u16,
-        len: u16,
+        len: u32,
     ) {
         if len == 0 {
             return;
         }
+        let total_bytes = u32::from(esize).saturating_mul(len);
         if esize == 1 && len >= 6 {
             let fill_val = if elem_ty.is_scalar() {
                 elem_val
@@ -25,12 +26,29 @@ impl<'a> FnLowerer<'a> {
                 });
                 byte_val
             };
-            self.emit(IrInst::MemSet {
-                dst_addr,
-                val: fill_val,
-                len,
-            });
-        } else if elem_ty.is_scalar() && len * esize >= 6 {
+            // Chunk >64 KiB repeats into <=32 KiB MemSet steps so `MemSet::len` and
+            // `FieldAddr::byte_offset` never truncate or wrap `u16`.
+            let mut rem = len;
+            let mut cur_addr = dst_addr;
+            while rem > 0 {
+                let chunk = rem.min(32768) as u16;
+                self.emit(IrInst::MemSet {
+                    dst_addr: cur_addr,
+                    val: fill_val,
+                    len: chunk,
+                });
+                rem -= u32::from(chunk);
+                if rem > 0 {
+                    let next = self.fresh_val();
+                    self.emit(IrInst::FieldAddr {
+                        dst: next,
+                        base: cur_addr,
+                        byte_offset: chunk,
+                    });
+                    cur_addr = next;
+                }
+            }
+        } else if elem_ty.is_scalar() && total_bytes >= 6 && len <= u32::from(u16::MAX) {
             self.emit(IrInst::StorePtr {
                 addr: dst_addr,
                 val: elem_val,
@@ -40,10 +58,10 @@ impl<'a> FnLowerer<'a> {
             self.emit(IrInst::MemFill {
                 dst_addr,
                 elem_size: esize,
-                count: len,
+                count: len as u16,
             });
-        } else if elem_ty.is_scalar() {
-            for i in 0..len {
+        } else if elem_ty.is_scalar() && len <= u32::from(u16::MAX) {
+            for i in 0..len as u16 {
                 let off = i * esize;
                 let eaddr = if off == 0 {
                     dst_addr
@@ -63,17 +81,48 @@ impl<'a> FnLowerer<'a> {
                     volatile: false,
                 });
             }
+        } else if elem_ty.is_scalar() {
+            // Large non-byte scalar array (`len > 65535`): chunk into <=32768-element MemFill steps.
+            let mut rem = len;
+            let mut cur_addr = dst_addr;
+            let max_chunk_elems = (32768u32 / u32::from(esize.max(1))).max(1);
+            while rem > 0 {
+                let chunk = rem.min(max_chunk_elems) as u16;
+                self.emit(IrInst::StorePtr {
+                    addr: cur_addr,
+                    val: elem_val,
+                    ty: elem_ty.clone(),
+                    volatile: false,
+                });
+                if chunk > 1 {
+                    self.emit(IrInst::MemFill {
+                        dst_addr: cur_addr,
+                        elem_size: esize,
+                        count: chunk,
+                    });
+                }
+                rem -= u32::from(chunk);
+                if rem > 0 {
+                    let next = self.fresh_val();
+                    self.emit(IrInst::FieldAddr {
+                        dst: next,
+                        base: cur_addr,
+                        byte_offset: chunk * esize,
+                    });
+                    cur_addr = next;
+                }
+            }
         } else {
             self.emit_aggregate_copy_to_addr(dst_addr, elem_val, elem_ty);
             if len > 1 {
-                if (len - 1) * esize >= 4 {
+                if u32::from(esize).saturating_mul(len - 1) >= 4 && len <= u32::from(u16::MAX) {
                     self.emit(IrInst::MemFill {
                         dst_addr,
                         elem_size: esize,
-                        count: len,
+                        count: len as u16,
                     });
-                } else {
-                    for i in 1..len {
+                } else if len <= u32::from(u16::MAX) {
+                    for i in 1..len as u16 {
                         let eaddr = self.fresh_val();
                         self.emit(IrInst::FieldAddr {
                             dst: eaddr,
@@ -814,10 +863,13 @@ impl<'a> FnLowerer<'a> {
                         continue;
                     };
                     let off = offset as usize;
-                    let fsz = self.checker.program.type_size(&fty) as usize;
+                    let fsz = self.checker.program.type_size_u32(&fty) as usize;
+                    let end = off.saturating_add(fsz);
                     if kept_self_fields.contains(fname.as_str()) {
-                        for b in &mut kept_mask[off..off + fsz] {
-                            *b = true;
+                        if end <= total_sz {
+                            for b in &mut kept_mask[off..end] {
+                                *b = true;
+                            }
                         }
                         pre_scalars.push(None);
                         continue;
@@ -826,8 +878,8 @@ impl<'a> FnLowerer<'a> {
                         .checker
                         .eval_const_bytes(fexpr, &fty)
                         .is_some_and(|b| b.iter().all(|&x| x == 0));
-                    if is_const_zero {
-                        for b in &mut zero_mask[off..off + fsz] {
+                    if is_const_zero && end <= total_sz {
+                        for b in &mut zero_mask[off..end] {
                             *b = true;
                         }
                     }
@@ -843,9 +895,13 @@ impl<'a> FnLowerer<'a> {
                     for (fname, fty, offset) in &sdef.fields {
                         if !explicit_names.contains(fname.as_str()) {
                             let off = *offset as usize;
-                            let fsz = self.checker.program.type_size(fty) as usize;
-                            if db[off..off + fsz].iter().all(|&x| x == 0) {
-                                for b in &mut zero_mask[off..off + fsz] {
+                            let fsz = self.checker.program.type_size_u32(fty) as usize;
+                            let end = off.saturating_add(fsz);
+                            if end <= db.len()
+                                && end <= total_sz
+                                && db[off..end].iter().all(|&x| x == 0)
+                            {
+                                for b in &mut zero_mask[off..end] {
                                     *b = true;
                                 }
                             }
@@ -930,8 +986,12 @@ impl<'a> FnLowerer<'a> {
                             continue;
                         }
                         let off = *offset as usize;
-                        let fsz = self.checker.program.type_size(fty) as usize;
-                        let slice = &db[off..off + fsz];
+                        let fsz = self.checker.program.type_size_u32(fty) as usize;
+                        let end = off.saturating_add(fsz);
+                        if end > db.len() || end > covered_by_memset.len() {
+                            continue;
+                        }
+                        let slice = &db[off..end];
                         if slice
                             .iter()
                             .enumerate()
@@ -1000,8 +1060,12 @@ impl<'a> FnLowerer<'a> {
                     }
                     if let Some((fty, offset, v, is_const_zero)) = pre {
                         let off = offset as usize;
-                        let fsz = self.checker.program.type_size(&fty) as usize;
-                        if is_const_zero && covered_by_memset[off..off + fsz].iter().all(|&c| c) {
+                        let fsz = self.checker.program.type_size_u32(&fty) as usize;
+                        let end = off.saturating_add(fsz);
+                        if is_const_zero
+                            && end <= covered_by_memset.len()
+                            && covered_by_memset[off..end].iter().all(|&c| c)
+                        {
                             continue;
                         }
                         let faddr = if offset == 0 {
@@ -1025,8 +1089,10 @@ impl<'a> FnLowerer<'a> {
                         sdef.fields.iter().find(|(n, _, _)| n == fname).cloned()
                     {
                         let off = offset as usize;
-                        let fsz = self.checker.program.type_size(&fty) as usize;
-                        if covered_by_memset[off..off + fsz].iter().all(|&c| c)
+                        let fsz = self.checker.program.type_size_u32(&fty) as usize;
+                        let end = off.saturating_add(fsz);
+                        if end <= covered_by_memset.len()
+                            && covered_by_memset[off..end].iter().all(|&c| c)
                             && self
                                 .checker
                                 .eval_const_bytes(fexpr, &fty)
@@ -1117,7 +1183,7 @@ impl<'a> FnLowerer<'a> {
                     );
                     raw_v
                 };
-                self.emit_repeat_into(dst_addr, v, elem, esize, *len as u16);
+                self.emit_repeat_into(dst_addr, v, elem, esize, *len);
                 Some(())
             }
             _ => {

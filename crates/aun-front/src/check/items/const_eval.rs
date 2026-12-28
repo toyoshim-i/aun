@@ -505,7 +505,10 @@ impl Checker {
                     let fdef = sdef.fields.iter().find(|f| &f.0 == fname)?;
                     let fb = self.eval_const_bytes(fexpr, &fdef.1)?;
                     let off = fdef.2 as usize;
-                    let fsz = self.program.type_size(&fdef.1) as usize;
+                    let fsz = self.program.type_size_u32(&fdef.1) as usize;
+                    if off.saturating_add(fsz) > out.len() || fsz > fb.len() {
+                        return None;
+                    }
                     out[off..off + fsz].copy_from_slice(&fb[..fsz]);
                 }
                 Some(out)
@@ -527,7 +530,19 @@ impl Checker {
         ty: &IrType,
         range: Option<IntRange>,
     ) -> Option<Vec<u8>> {
-        let total_size = self.program.type_size(ty) as usize;
+        self.default_bytes_for_type_depth(ty, range, 0)
+    }
+
+    fn default_bytes_for_type_depth(
+        &self,
+        ty: &IrType,
+        range: Option<IntRange>,
+        depth: usize,
+    ) -> Option<Vec<u8>> {
+        if depth > 64 {
+            return None;
+        }
+        let total_size = self.program.type_size_u32(ty) as usize;
         match ty {
             IrType::Unit => Some(Vec::new()),
             IrType::Bool => Some(vec![0u8]),
@@ -553,7 +568,7 @@ impl Checker {
                 Some(encode_int_le(first_val, *repr))
             }
             IrType::Array { elem, len } => {
-                let eb = self.default_bytes_for_type(elem, None)?;
+                let eb = self.default_bytes_for_type_depth(elem, None, depth + 1)?;
                 let mut out = Vec::with_capacity(eb.len() * (*len as usize));
                 for _ in 0..*len {
                     out.extend_from_slice(&eb);
@@ -570,7 +585,7 @@ impl Checker {
                         {
                             decl.clone()
                         } else {
-                            self.default_bytes_for_type(&bf.ty, bf.declared_range)?
+                            self.default_bytes_for_type_depth(&bf.ty, bf.declared_range, depth + 1)?
                         };
                         let mask = ((1u16 << bf.bit_width) - 1) as u8;
                         let val = (fb.first().copied().unwrap_or(0) & mask) << bf.bit_offset;
@@ -590,10 +605,13 @@ impl Checker {
                             .struct_field_ranges
                             .get(&(*sid, fname.clone()))
                             .copied();
-                        self.default_bytes_for_type(fty, frange)?
+                        self.default_bytes_for_type_depth(fty, frange, depth + 1)?
                     };
                     let off = *offset as usize;
-                    let fsz = self.program.type_size(fty) as usize;
+                    let fsz = self.program.type_size_u32(fty) as usize;
+                    if off.saturating_add(fsz) > out.len() || fsz > fb.len() {
+                        return None;
+                    }
                     out[off..off + fsz].copy_from_slice(&fb[..fsz]);
                 }
                 Some(out)
@@ -611,9 +629,12 @@ impl Checker {
                         .machine_shared_field_ranges
                         .get(&(*mid, fname))
                         .copied();
-                    let fb = self.default_bytes_for_type(&fty, frange)?;
+                    let fb = self.default_bytes_for_type_depth(&fty, frange, depth + 1)?;
                     let off = offset as usize;
-                    let fsz = self.program.type_size(&fty) as usize;
+                    let fsz = self.program.type_size_u32(&fty) as usize;
+                    if off.saturating_add(fsz) > out.len() || fsz > fb.len() {
+                        return None;
+                    }
                     out[off..off + fsz].copy_from_slice(&fb[..fsz]);
                 }
                 Some(out)
