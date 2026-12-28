@@ -674,12 +674,20 @@ fn vmir_shadow_bank_executes_identically_and_reduces_spills_and_tstates_on_z80_v
         let mut pre_insts = Vec::new();
         for i in 0..8u8 {
             let acc = f.new_vreg(RegClass::Acc8);
+            let mixed = f.new_vreg(RegClass::Acc8);
             let v = f.new_vreg(RegClass::Any8);
             pre_insts.push(VmirInst::LoadMem8 {
                 dst: acc,
                 addr: SymExpr::Addr(0xD000 + i as u16),
             });
-            pre_insts.push(VmirInst::Mov8 { dst: v, src: acc });
+            // Non-rematerializable transform so main-only genuinely exercises RAM spilling.
+            pre_insts.push(VmirInst::Alu8 {
+                op: AluOp8::Add,
+                dst: Some(mixed),
+                lhs: acc,
+                rhs: VOp8::Imm(1),
+            });
+            pre_insts.push(VmirInst::Mov8 { dst: v, src: mixed });
             vs.push(v);
         }
         let v_cnt = f.new_vreg(RegClass::B8);
@@ -771,7 +779,7 @@ fn vmir_shadow_bank_executes_identically_and_reduces_spills_and_tstates_on_z80_v
 
     let expected: u8 = [3u8, 5, 7, 11, 13, 17, 19, 23]
         .iter()
-        .fold(0u8, |acc, &x| acc.wrapping_add(x))
+        .fold(0u8, |acc, &x| acc.wrapping_add(x.wrapping_add(1)))
         .wrapping_mul(16);
 
     // 1. Main-only mode: spills excess values to RAM, zero shadow clobbers.
@@ -791,6 +799,7 @@ fn vmir_shadow_bank_executes_identically_and_reduces_spills_and_tstates_on_z80_v
             reserved_ix: false,
             save_ix_if_used: false,
             reserved_iy: false,
+            save_iy_if_used: false,
             allowed_shadow_mask: RegMask::SHADOW_ALL,
         });
     assert_eq!(res_sh, expected, "shadow-mode wrong result:\n{asm_sh}");
@@ -1423,4 +1432,345 @@ fn issue979_normal_isr_prunes_unused_main_register_saves_on_z80_vm() {
     let tick_addr = out.globals.iter().find(|g| g.name == "TICK").unwrap().addr as usize;
     let tick = u16::from_le_bytes([cpu.ram[tick_addr], cpu.ram[tick_addr + 1]]);
     assert_eq!(tick, 1, "TICK must increment to 1:\n{isr_asm}");
+}
+
+#[test]
+fn issue990_default_on_adopts_ix_iy_hot_loop_and_beats_legacy_on_z80_vm() {
+    // Issue #990: default-ON shadow regs (NO explicit `allow_regs` anywhere) must NOT
+    // blanket-skip functions that use `IX`/`IY` struct-field accesses, and must beat
+    // `--no-shadow-regs` on T-states without bloating code size on the Z80 VM.
+    let src = r#"
+        target pc88 : z80 {
+            space MainRam @ 0x0100..0x7FFF;
+            stack MainStack @ 0xF000..0xF0FF;
+        }
+        struct Actor {
+            x: u8,
+            y: u8,
+            vx: u8,
+            vy: u8,
+            hp: u8,
+            flags: u8,
+        }
+        static mut ACTORS: [Actor; 6] = [
+            Actor { x: 1u8, y: 2u8, vx: 3u8, vy: 4u8, hp: 5u8, flags: 1u8 },
+            Actor { x: 6u8, y: 7u8, vx: 8u8, vy: 9u8, hp: 10u8, flags: 2u8 },
+            Actor { x: 11u8, y: 12u8, vx: 13u8, vy: 14u8, hp: 15u8, flags: 3u8 },
+            Actor { x: 16u8, y: 17u8, vx: 18u8, vy: 19u8, hp: 20u8, flags: 4u8 },
+            Actor { x: 21u8, y: 22u8, vx: 23u8, vy: 24u8, hp: 25u8, flags: 5u8 },
+            Actor { x: 26u8, y: 27u8, vx: 28u8, vy: 29u8, hp: 30u8, flags: 6u8 },
+        ];
+        static mut MASK_LUT: [u8; 6] = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66];
+
+        #[inline(never)]
+        pub fn step_actors(a: &mut Actor, n: u8, bias: u8) -> u8 {
+            let k0: u8 = MASK_LUT[0] +% bias;
+            let k1: u8 = MASK_LUT[1] +% bias;
+            let k2: u8 = MASK_LUT[2] +% bias;
+            let k3: u8 = MASK_LUT[3] +% bias;
+            let k4: u8 = MASK_LUT[4] +% bias;
+            let k5: u8 = MASK_LUT[5] +% bias;
+            let mut acc: u8 = 0u8;
+            let mut i: u8 = n;
+            while i > 0u8 {
+                a.x = a.x +% a.vx +% k0;
+                a.y = a.y +% a.vy +% k1;
+                a.hp = a.hp ^ k2;
+                a.flags = a.flags +% k3;
+                acc = acc +% a.x +% a.y +% a.hp +% a.flags +% k4 +% k5;
+                i = i -% 1u8;
+            }
+            acc
+        }
+
+        pub fn main() -> u8 {
+            step_actors(&mut ACTORS[0], 8u8, 3u8)
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #990 default-on ix");
+    let opts_def = CompileOptions {
+        code_origin: 0x0100,
+        ram_base: 0x8000,
+        ..CompileOptions::release()
+    };
+    let opts_no_sh = CompileOptions {
+        no_shadow_regs: true,
+        ..opts_def.clone()
+    };
+    let out_def = aun_z80::compile_z80_with_options(&prog, &[], opts_def).expect("default-on");
+    let out_no = aun_z80::compile_z80_with_options(&prog, &[], opts_no_sh).expect("no-shadow");
+
+    let asm_def = extract_fn_asm(&out_def.asm_listing, "step_actors");
+    let asm_no = extract_fn_asm(&out_no.asm_listing, "step_actors");
+    assert!(
+        !asm_no.contains("exx"),
+        "--no-shadow-regs must not emit exx:\n{asm_no}"
+    );
+    assert!(
+        asm_def.contains("exx"),
+        "default-ON shadow regs must adopt IX/IY hot loop `step_actors` (#990):\n{asm_def}"
+    );
+    assert!(
+        !asm_def.contains("_tr_"),
+        "step_actors must not emit Alt-bank djnz trampolines:\n{asm_def}"
+    );
+
+    let run = |out: &aun_z80::LinkOutput| -> (u8, u64) {
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        let t0 = cpu.tstates;
+        cpu.call(&mut hal, out.code_origin, 0, 500_000);
+        (cpu.a, cpu.tstates - t0)
+    };
+    let (res_no, ts_no) = run(&out_no);
+    let (res_def, ts_def) = run(&out_def);
+    assert_eq!(
+        res_def, res_no,
+        "default-ON must match --no-shadow-regs result:\n{asm_def}"
+    );
+    assert!(
+        ts_def < ts_no,
+        "default-ON IX loop must run faster than --no-shadow-regs ({ts_def}T vs {ts_no}T)\nno-shadow:\n{asm_no}\ndefault-on:\n{asm_def}"
+    );
+}
+
+#[test]
+fn issue990_target_allow_regs_does_not_bloat_blitter_or_size_goal_on_z80_vm() {
+    // Issue #990 Cases A & B + OptGoal::Size:
+    // `target { allow_regs(AF', BC', DE', HL'); }` must NEVER blindly force VMIR when Legacy
+    // is smaller/better (sp_xor8-like blitter, restore_reticles-like helper loop, or #[opt(size)]).
+    let body = r#"
+        static mut VRAM: [u8; 640] = [0u8; 640];
+        static mut GLYPH: [u8; 8] = [0x18u8, 0x3C, 0x7E, 0xFF, 0xFF, 0x7E, 0x3C, 0x18];
+        static mut RETICLES: [u8; 4] = [1u8, 0u8, 1u8, 1u8];
+        static mut RESTORED: u8 = 0u8;
+
+        #[inline(never)]
+        pub fn sp_xor8_like(base: u16) {
+            let mut off: u16 = base;
+            for row in 0u8..8u8 {
+                let g: u8 = GLYPH[row];
+                VRAM[off] = VRAM[off] ^ g;
+                off = off +% 80u16;
+            }
+        }
+
+        #[inline(never)]
+        fn restore_one(idx: u8) {
+            if RETICLES[idx] != 0u8 {
+                RESTORED = RESTORED +% idx +% 1u8;
+                RETICLES[idx] = 0u8;
+            }
+        }
+
+        #[inline(never)]
+        pub fn restore_all_like() {
+            for i in 0u8..4u8 {
+                restore_one(i);
+            }
+        }
+
+        #[inline(never)]
+        pub fn size_guarded_mix(n: u8) -> u8 {
+            let mut s: u8 = 0u8;
+            let mut i: u8 = n;
+            while i > 0u8 {
+                s = s +% GLYPH[i & 7u8] ^ (i +% 3u8);
+                i = i -% 1u8;
+            }
+            s
+        }
+
+        pub fn main() -> u8 {
+            sp_xor8_like(3u16);
+            restore_all_like();
+            VRAM[3] ^ VRAM[243] ^ RESTORED ^ size_guarded_mix(12u8)
+        }
+    "#;
+    let src_allow = format!(
+        "target pc88 : z80 {{ space MainRam @ 0x0100..0x7FFF; stack MainStack @ 0xF000..0xF0FF; allow_regs(AF', BC', DE', HL'); }}\n{body}"
+    );
+    let src_plain = format!(
+        "target pc88 : z80 {{ space MainRam @ 0x0100..0x7FFF; stack MainStack @ 0xF000..0xF0FF; }}\n{body}"
+    );
+    let prog_allow = aun_front::compile_str(0, &src_allow).expect("front allow");
+    let prog_plain = aun_front::compile_str(0, &src_plain).expect("front plain");
+    let opts = CompileOptions {
+        code_origin: 0x0100,
+        ram_base: 0x8000,
+        ..CompileOptions::release()
+    };
+    let out_allow =
+        aun_z80::compile_z80_with_options(&prog_allow, &[], opts.clone()).expect("allow");
+    let out_no = aun_z80::compile_z80_with_options(
+        &prog_plain,
+        &[],
+        CompileOptions {
+            no_shadow_regs: true,
+            ..opts.clone()
+        },
+    )
+    .expect("no-shadow");
+
+    // Resident code binary must NOT bloat wildly under target-level allow_regs!
+    assert!(
+        out_allow.resident_bin.len() <= out_no.resident_bin.len() + 4,
+        "target allow_regs bloated resident binary ({}B vs {}B)\nallow:\n{}\nno-shadow:\n{}",
+        out_allow.resident_bin.len(),
+        out_no.resident_bin.len(),
+        out_allow.asm_listing,
+        out_no.asm_listing
+    );
+
+    // Under OptGoal::Size, target-level allow_regs must guarantee ZERO code-size bloat!
+    let mut prog_allow_sz = prog_allow.clone();
+    prog_allow_sz.opt_goal = aun_ir::OptGoal::Size;
+    let mut prog_plain_sz = prog_plain.clone();
+    prog_plain_sz.opt_goal = aun_ir::OptGoal::Size;
+    let out_allow_sz =
+        aun_z80::compile_z80_with_options(&prog_allow_sz, &[], opts.clone()).expect("allow size");
+    let out_no_sz = aun_z80::compile_z80_with_options(
+        &prog_plain_sz,
+        &[],
+        CompileOptions {
+            no_shadow_regs: true,
+            ..opts
+        },
+    )
+    .expect("no-shadow size");
+    assert!(
+        out_allow_sz.resident_bin.len() <= out_no_sz.resident_bin.len(),
+        "OptGoal::Size target allow_regs must have ZERO byte bloat ({}B vs {}B)\nallow:\n{}\nno-shadow:\n{}",
+        out_allow_sz.resident_bin.len(),
+        out_no_sz.resident_bin.len(),
+        out_allow_sz.asm_listing,
+        out_no_sz.asm_listing
+    );
+
+    let run = |out: &aun_z80::LinkOutput| -> u8 {
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        cpu.call(&mut hal, out.code_origin, 0, 500_000);
+        cpu.a
+    };
+    let expected = run(&out_no);
+    assert_eq!(run(&out_allow), expected);
+    assert_eq!(run(&out_allow_sz), expected);
+    assert_eq!(run(&out_no_sz), expected);
+}
+
+#[test]
+fn issue990_vmir_executes_ix_in_reg_switch_mem_params_extern_memcpy_and_asm_on_z80_vm() {
+    // End-to-end Z80 VM verification of all expanded VMIR isel constructs (Step 3 of #990):
+    // - `ix_in_reg` struct pointer + callee-saved `IX` preservation across calls
+    // - `Terminator::Switch` (`match` with 4 arms)
+    // - 5-argument call with memory-passed arguments
+    // - `MemSet` / `MemCopy` (`ldir`)
+    // - `InlineAsm` (`nop`)
+    // - 16-bit materialized comparisons (`<`, `==`, `!=`)
+    let src = r#"
+        target pc88 : z80 {
+            space MainRam @ 0x0100..0x7FFF;
+            stack MainStack @ 0xF000..0xF0FF;
+        }
+        struct Rec {
+            tag: u8,
+            a: u16,
+            b: u16,
+        }
+        static mut SRC: [u8; 4] = [10u8, 20u8, 30u8, 40u8];
+        static mut DST: [u8; 4] = [0u8; 4];
+        static mut K: [u8; 6] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8];
+        static mut R: Rec = Rec { tag: 2u8, a: 300u16, b: 500u16 };
+
+        #[inline(never)]
+        pub fn sum6(a: u8, b: u8, c: u8, d: u8, e: u8, f: u8) -> u8 {
+            a +% b +% c +% d +% e +% f
+        }
+
+        #[inline(never)]
+        #[allow_regs(AF', BC', DE', HL')]
+        pub fn run_all(r: &mut Rec, n: u8) -> u8 {
+            let k0: u8 = K[0] +% n;
+            let k1: u8 = K[1] +% n;
+            let k2: u8 = K[2] +% n;
+            let k3: u8 = K[3] +% n;
+            let k4: u8 = K[4] +% n;
+            let k5: u8 = K[5] +% n;
+            let is_lt: bool = r.a < r.b;
+            let is_eq: bool = r.a == 300u16;
+            let mut acc: u8 = if is_lt && is_eq { 7u8 } else { 0u8 };
+            let mut i: u8 = n;
+            while i > 0u8 {
+                let step: u8 = match r.tag {
+                    0u8 => k0,
+                    1u8 => k1,
+                    2u8 => sum6(k0, k1, k2, k3, k4, k5),
+                    _ => k5,
+                };
+                acc = acc +% step +% k0 +% k1 +% k2 +% k3 +% k4 +% k5;
+                i = i -% 1u8;
+            }
+            DST = SRC;
+            unsafe {
+                asm!("nop", clobbers());
+            }
+            acc +% DST[0] +% DST[3]
+        }
+
+        pub fn main() -> u8 {
+            run_all(&mut R, 3u8)
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #990 isel e2e");
+    let opts = CompileOptions {
+        code_origin: 0x0100,
+        ram_base: 0x8000,
+        ..CompileOptions::release()
+    };
+    let out_vmir = aun_z80::compile_z80_with_options(&prog, &[], opts.clone()).expect("vmir");
+    let out_no = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            no_shadow_regs: true,
+            ..opts
+        },
+    )
+    .expect("no-shadow");
+
+    let run = |out: &aun_z80::LinkOutput| -> (u8, u16) {
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        cpu.ix = 0xCAFE;
+        cpu.call(&mut hal, out.code_origin, 0, 500_000);
+        (cpu.a, cpu.ix)
+    };
+    let (res_no, _) = run(&out_no);
+    let (res_vmir, ix_after) = run(&out_vmir);
+    let run_all_asm = extract_fn_asm(&out_vmir.asm_listing, "run_all");
+    assert!(
+        run_all_asm.contains("exx"),
+        "run_all must compile via VMIR shadow path:\n{run_all_asm}"
+    );
+    // k0..k5 = 4,5,6,7,8,9 (sum=39); sum6 = 39; 3 * (39 + 39) = 234; + 7 (lt && eq) + 10 + 40 = 35 (mod 256).
+    let expected: u8 = 7u8
+        .wrapping_add(3u8.wrapping_mul(39u8.wrapping_add(39u8)))
+        .wrapping_add(10u8)
+        .wrapping_add(40u8);
+    assert_eq!(res_no, expected, "legacy baseline wrong");
+    assert_eq!(
+        res_vmir, expected,
+        "VMIR run_all wrong result:\n{run_all_asm}"
+    );
+    assert_eq!(
+        ix_after, 0xCAFE,
+        "callee-saved IX must be preserved across VMIR run_all:\n{run_all_asm}"
+    );
 }

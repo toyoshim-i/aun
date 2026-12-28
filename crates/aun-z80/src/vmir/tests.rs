@@ -320,13 +320,20 @@ fn vmir_regalloc_high_pressure_8bit_spills_fold_alu_and_pack_frame_slots() {
     let mut insts = Vec::new();
     for i in 0..9u8 {
         let v = f.new_vreg(RegClass::Any8);
-        // Load from distinct memory addresses so they cannot be trivially constant-rematerialized.
+        // Compute non-rematerializable values so excess values must spill to frame RAM.
         let acc = f.new_vreg(RegClass::Acc8);
         insts.push(VmirInst::LoadMem8 {
             dst: acc,
             addr: SymExpr::Addr(0xD000 + i as u16),
         });
-        insts.push(VmirInst::Mov8 { dst: v, src: acc });
+        let mixed = f.new_vreg(RegClass::Acc8);
+        insts.push(VmirInst::Alu8 {
+            op: AluOp8::Xor,
+            dst: Some(mixed),
+            lhs: acc,
+            rhs: VOp8::Imm(i + 1),
+        });
+        insts.push(VmirInst::Mov8 { dst: v, src: mixed });
         vs.push(v);
     }
     let mut cur = f.new_vreg(RegClass::Acc8);
@@ -438,7 +445,14 @@ fn vmir_shadow_bank_eliminates_spills_and_respects_partial_allow_regs() {
                 dst: acc,
                 addr: SymExpr::Addr(0xD000 + i as u16),
             });
-            insts.push(VmirInst::Mov8 { dst: v, src: acc });
+            let mixed = f.new_vreg(RegClass::Acc8);
+            insts.push(VmirInst::Alu8 {
+                op: AluOp8::Xor,
+                dst: Some(mixed),
+                lhs: acc,
+                rhs: VOp8::Imm(i + 1),
+            });
+            insts.push(VmirInst::Mov8 { dst: v, src: mixed });
             vs.push(v);
         }
         let mut cur = f.new_vreg(RegClass::Acc8);
@@ -487,6 +501,7 @@ fn vmir_shadow_bank_eliminates_spills_and_respects_partial_allow_regs() {
         reserved_ix: false,
         save_ix_if_used: false,
         reserved_iy: false,
+        save_iy_if_used: false,
         allowed_shadow_mask: RegMask::SHADOW_ALL,
     };
     let (a_sh, s_sh) = shadow_bank::allocate_and_switch(&mut f_sh, &cfg_all).expect("shadow alloc");
@@ -510,6 +525,7 @@ fn vmir_shadow_bank_eliminates_spills_and_respects_partial_allow_regs() {
         reserved_ix: false,
         save_ix_if_used: false,
         reserved_iy: false,
+        save_iy_if_used: false,
         allowed_shadow_mask: allowed_part,
     };
     let (a_part, _) =
@@ -588,6 +604,7 @@ fn vmir_shadow_bank_hoists_switches_out_of_pure_alt_loop_and_preserves_condjump_
         reserved_ix: false,
         save_ix_if_used: false,
         reserved_iy: false,
+        save_iy_if_used: false,
         allowed_shadow_mask: RegMask::SHADOW_AF,
     };
     let (_, sw) = shadow_bank::allocate_and_switch(&mut f, &cfg).expect("alt loop switch");
@@ -679,6 +696,7 @@ fn vmir_isel_lowers_real_aun_high_pressure_loop_in_both_modes() {
             reserved_ix: false,
             save_ix_if_used: false,
             reserved_iy: false,
+            save_iy_if_used: false,
             allowed_shadow_mask: RegMask::SHADOW_ALL,
         },
     )
@@ -690,8 +708,14 @@ fn vmir_isel_lowers_real_aun_high_pressure_loop_in_both_modes() {
     )
     .expect("main-only alloc on mix_loop");
     assert!(
-        ash.spills < am.spills,
-        "shadow alloc must spill less than main-only ({ash:?} vs {am:?})"
+        ash.spills + ash.remats < am.spills + am.remats,
+        "shadow alloc must eliminate spills/remats vs main-only ({ash:?} vs {am:?})"
+    );
+    assert_eq!(ash.spills, 0, "shadow alloc must have 0 spills: {ash:?}");
+    assert_eq!(ash.remats, 0, "shadow alloc must have 0 remats: {ash:?}");
+    assert!(
+        am.remats >= 6,
+        "pure-read main-only should rematerialize LoadMem8 values: {am:?}"
     );
     assert!(v_sh.clobber_mask.intersects(RegMask::SHADOW_ALL));
 }
@@ -952,6 +976,7 @@ fn issue990_vmir_eliminates_dead_stores_and_avoids_alt_djnz_trampolines() {
         reserved_ix: true,
         save_ix_if_used: false,
         reserved_iy: false,
+        save_iy_if_used: false,
         allowed_shadow_mask: RegMask::SHADOW_ALL,
     };
     let (astats, sstats) = shadow_bank::allocate_and_switch(&mut f, &cfg).expect("alloc+switch");
@@ -990,8 +1015,8 @@ fn issue990_vmir_isel_covers_switch_mem_params_extern_call_memset_memcpy_and_inl
             #[stack(0)]
             fn ext_add(a: u8 in A, b: u8 in E) -> u8 in A clobbers(AF);
         }
-        static mut BUF1: [u8; 8] = [0u8; 8];
-        static mut BUF2: [u8; 8] = [0u8; 8];
+        static mut BUF1: [u8; 16] = [0u8; 16];
+        static mut BUF2: [u8; 16] = [0u8; 16];
 
         #[inline(never)]
         pub fn wide_callee(a: u8, b: u8, c: u8, d: u8, e: u16) -> u8 {
@@ -1000,7 +1025,7 @@ fn issue990_vmir_isel_covers_switch_mem_params_extern_call_memset_memcpy_and_inl
 
         #[inline(never)]
         pub fn dispatch_and_copy(tag: u8, iters: u8) -> u8 {
-            BUF1 = [0x11u8; 8];
+            BUF1 = [0x11u8; 16];
             BUF2 = BUF1;
             let mut acc: u8 = BUF2[3];
             let mut i: u8 = iters;
@@ -1056,6 +1081,7 @@ fn issue990_vmir_isel_covers_switch_mem_params_extern_call_memset_memcpy_and_inl
             reserved_ix: false,
             save_ix_if_used: true,
             reserved_iy: false,
+            save_iy_if_used: false,
             allowed_shadow_mask: RegMask::SHADOW_ALL,
         },
         false,

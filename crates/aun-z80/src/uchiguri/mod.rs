@@ -1305,7 +1305,7 @@ pub fn allocate_uchiguri_with_overlay_plan(
 /// - Non-address-taken scalar/local slots are interval-colored across flattened instruction
 ///   positions (conservatively extended over enclosing loop back-edges) so disjoint `if`/`else`
 ///   and sequential scopes share the exact same Uchiguri RAM bytes.
-fn color_fn_locals(
+pub(crate) fn color_fn_locals(
     program: &IrProgram,
     func: &IrFunction,
     fa: &crate::analysis::FnAnalysis,
@@ -1593,7 +1593,7 @@ fn color_fn_locals(
 /// - Single-block `ValueId`s are byte-range interval-colored per block and share a tiny scratch pool.
 ///
 /// Returns `(val_offsets, total_scratch_bytes, dedicated_bytes)`.
-fn color_fn_scratch(
+pub(crate) fn color_fn_scratch(
     program: &IrProgram,
     func: &IrFunction,
     fa: &crate::analysis::FnAnalysis,

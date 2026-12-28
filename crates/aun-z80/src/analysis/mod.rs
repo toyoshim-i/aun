@@ -1651,17 +1651,51 @@ impl ProgramAnalysis {
                 prev_clobbers = Some(fn_clobbers);
                 fn_clobbers = next_clobbers;
             }
-            unlock_bc_for_intra_block_16bit_spills(program, &fns, &mut fn_clobbers);
 
-            // Phase 4.4.3d / Shadow-default: When shadow registers are available (default-ON on
+            // Populate direct-reg, global-remat, and entry-param metadata before VMIR cost
+            // probing so single-function legacy probes emit the exact optimized legacy LIR.
+            let refresh_legacy_derived = |fns: &mut Vec<FnAnalysis>,
+                                          skip_vmir: Option<
+                &HashMap<u32, crate::vmir::isel::VmirCompiledFn>,
+            >| {
+                let smc_ref = &smc_self_dropped;
+                aun_ir::parallel::par_for_each_mut_vec(fns, |i, fa| {
+                    let func = &program.functions[i];
+                    if skip_vmir.is_some_and(|m| m.contains_key(&func.id)) {
+                        return;
+                    }
+                    fa.direct_reg_dsts = collect_direct_reg_dsts(program, func, &fa.reg_alloc);
+                    let (remat_slots, remat_vals, remat_dead_loads) =
+                        collect_remat_global_slots(program, func, fa);
+                    fa.remat_global_slots = remat_slots;
+                    fa.remat_global_vals = remat_vals;
+                    fa.remat_dead_loads = remat_dead_loads;
+                    fa.entry_direct_params =
+                        collect_entry_direct_params(program, func, fa, smc_ref);
+                });
+            };
+            refresh_legacy_derived(&mut fns, None);
+            let truthy_only_params =
+                compute_truthy_only_params(program, &addr_taken_fns, &machine_method_fns);
+
+            let mut analysis = Self {
+                fns,
+                fn_clobbers,
+                vmir_fns: HashMap::new(),
+                smc_self_dropped,
+                truthy_only_params,
+            };
+
+            // Phase 4.4.3d / Issue #990: When shadow registers are available (default-ON on
             // standard `z80` unless `--no-shadow-regs` or `using(shadow)`, or explicitly opted in
             // via target `allow_regs(...)` / per-function `#[allow_regs(...)]`), compile eligible
-            // high-pressure functions in bottom-up call-graph order via unified VMIR + shadow-bank
-            // allocation, feeding exact 16-bit clobbers back into WPO-IPRA.
-            let mut vmir_fns: HashMap<u32, crate::vmir::isel::VmirCompiledFn> = HashMap::new();
+            // functions bottom-up via unified VMIR + shadow-bank allocation and gate adoption by
+            // exact post-peephole LIR `(bytes, weighted_tstates, frame_bytes)` comparison against
+            // legacy codegen, feeding exact 16-bit clobbers back into WPO-IPRA.
             if let Ok(features) = crate::features::Z80FeatureSet::resolve(program, opts)
                 && features.any_fn_allows_shadow(program)
             {
+                let pre_vmir_clobbers = analysis.fn_clobbers.clone();
                 let ix_reserved = program
                     .target
                     .as_ref()
@@ -1693,38 +1727,53 @@ impl ProgramAnalysis {
                     }
                 }
                 let mut vmir_clobber_overrides: HashMap<u32, RegMask> = HashMap::new();
+                let mut cost_probe = crate::vmir::cost::VmirCostProbe::new(program, opts);
                 for &fi in &postorder {
                     let func = &program.functions[fi];
                     let fn_shadow_mask = features.fn_allowed_shadow_mask(func);
                     if fn_shadow_mask == RegMask::NONE {
                         continue;
                     }
-                    let explicit_opt_in = features.fn_has_explicit_shadow_opt_in(func);
+                    let scope = features.fn_shadow_opt_in_scope(func);
                     // Preserve `fn(...) clobbers(AF, BC, DE, HL)` ABI contracts for address-taken
                     // functions unless the user explicitly opted into shadow regs.
-                    if !explicit_opt_in && addr_taken_fns.contains(&fi) {
+                    if scope == crate::features::ShadowOptIn::Default
+                        && addr_taken_fns.contains(&fi)
+                    {
                         continue;
                     }
-                    // Under default-ON shadow mode, only consider hot loop functions without
-                    // specialized legacy `ldir` / `ix_static_*` / `iy_*` idioms that VMIR does
-                    // not yet lower directly.
-                    let fa = &fns[fi];
-                    let mut loop_bbs: HashSet<BlockId> = HashSet::new();
-                    if !explicit_opt_in {
-                        if func.blocks.len() >= 2 {
-                            let cfg = aun_ir::cfg::Cfg::build(func);
-                            for lp in cfg.natural_loops() {
-                                loop_bbs.extend(lp.body.iter().copied());
-                            }
-                        }
-                        // Under default-ON shadow mode, only adopt VMIR+shadow for functions with
-                        // a real loop that do not already rely on mature legacy IX/IY/LDIR
-                        // lowering (which VMIR does not yet emit directly).
-                        if loop_bbs.is_empty()
-                            || fa.uses_ix()
-                            || fa.uses_iy()
-                            || !fa.byte_copy_loops.is_empty()
-                        {
+                    // Fast pre-filter under default-ON mode: try VMIR on any function with a
+                    // natural loop (including `IX`/`IY` indexed loops!) or significant legacy RAM
+                    // spill pressure, leaving the final decision to the exact LIR cost probe.
+                    if scope == crate::features::ShadowOptIn::Default {
+                        let has_loop = func.blocks.len() >= 2
+                            && !aun_ir::cfg::Cfg::build(func).natural_loops().is_empty();
+                        let fa = &analysis.fns[fi];
+                        let legacy_spilled_bytes: u16 = if has_loop {
+                            0
+                        } else {
+                            func.locals
+                                .iter()
+                                .enumerate()
+                                .filter(|&(s, l)| {
+                                    let sid = s as SlotId;
+                                    let sz = program.type_size(&l.ty);
+                                    sz > 0
+                                        && sz <= 2
+                                        && !fa.escaped_locals.get(s).copied().unwrap_or(true)
+                                        && fa.reg_alloc.slot_reg(sid).is_none()
+                                        && !fa.is_ix_slot(sid)
+                                        && !fa.is_ix_alias_slot(sid)
+                                        && fa.iy_param_slot != Some(sid)
+                                        && !fa.is_iy_alias_slot(sid)
+                                        && !fa.is_iy_stepped_slot(sid)
+                                        && !fa.entry_direct_params.contains_key(&sid)
+                                        && !fa.remat_global_slots.contains_key(&sid)
+                                })
+                                .map(|(_, l)| program.type_size(&l.ty))
+                                .sum()
+                        };
+                        if !has_loop && legacy_spilled_bytes < 4 {
                             continue;
                         }
                     }
@@ -1739,7 +1788,8 @@ impl ProgramAnalysis {
                     // implicitly assuming legacy codegen always clobbers `A` and `HL`. Union
                     // `A | HL` onto any non-VMIR callee so VMIR callers never keep live values in
                     // main `A`/`H`/`L` across legacy calls.
-                    let vmir_call_clobbers: Vec<RegMask> = fn_clobbers
+                    let vmir_call_clobbers: Vec<RegMask> = analysis
+                        .fn_clobbers
                         .iter()
                         .enumerate()
                         .map(|(ci, &m)| {
@@ -1750,111 +1800,51 @@ impl ProgramAnalysis {
                             }
                         })
                         .collect();
-                    if let Ok(Some((compiled, astats, sstats))) =
-                        crate::vmir::isel::compile_mir_fn_via_vmir(
-                            program,
-                            func,
-                            fa,
-                            &fns,
-                            &vmir_call_clobbers,
-                            &cfg,
-                            opts.check_bounds,
-                            opts.check_overflow,
-                        )
+                    let compiled_opt = crate::vmir::isel::compile_mir_fn_via_vmir(
+                        program,
+                        func,
+                        &analysis.fns[fi],
+                        &analysis.fns,
+                        &vmir_call_clobbers,
+                        &cfg,
+                        opts.check_bounds,
+                        opts.check_overflow,
+                    );
+                    if let Ok(Some((compiled, _astats, _sstats))) = compiled_opt
                         && compiled.clobber_mask.intersects(RegMask::SHADOW_ALL)
+                        && let Some((legacy_cost, vmir_cost)) =
+                            cost_probe.compare_fn(program, &analysis, opts, fi, &compiled)
+                        && crate::vmir::cost::should_adopt_vmir(
+                            legacy_cost,
+                            vmir_cost,
+                            program.fn_opt_goal(func.id),
+                            scope,
+                        )
                     {
-                        let profitable = if explicit_opt_in {
-                            true
-                        } else {
-                            // Measure non-escaping 1-2B local bytes actively read/written INSIDE
-                            // a natural loop that legacy register allocation left spilled in RAM,
-                            // distinguishing loop-carried (mutated) spills from read-only invariants.
-                            let mut loop_used_slots: HashSet<SlotId> = HashSet::new();
-                            let mut loop_mutated_slots: HashSet<SlotId> = HashSet::new();
-                            for bb in &func.blocks {
-                                if !loop_bbs.contains(&bb.id) {
-                                    continue;
-                                }
-                                for inst in &bb.insts {
-                                    match inst {
-                                        IrInst::LoadLocal { slot, .. } => {
-                                            loop_used_slots.insert(*slot);
-                                        }
-                                        IrInst::StoreLocal { slot, .. } => {
-                                            loop_used_slots.insert(*slot);
-                                            loop_mutated_slots.insert(*slot);
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            }
-                            let is_legacy_spilled = |s: usize, l: &LocalSlot| -> bool {
-                                let sid = s as SlotId;
-                                let sz = program.type_size(&l.ty);
-                                sz > 0
-                                    && sz <= 2
-                                    && !fa.escaped_locals.get(s).copied().unwrap_or(true)
-                                    && fa.reg_alloc.slot_reg(sid).is_none()
-                                    && !fa.is_ix_slot(sid)
-                                    && !fa.is_ix_alias_slot(sid)
-                                    && fa.iy_param_slot != Some(sid)
-                                    && !fa.is_iy_alias_slot(sid)
-                                    && !fa.is_iy_stepped_slot(sid)
-                                    && !fa.entry_direct_params.contains_key(&sid)
-                                    && !fa.remat_global_slots.contains_key(&sid)
-                            };
-                            let legacy_loop_spilled_bytes: u16 = func
-                                .locals
-                                .iter()
-                                .enumerate()
-                                .filter(|&(s, l)| {
-                                    loop_used_slots.contains(&(s as SlotId))
-                                        && is_legacy_spilled(s, l)
-                                })
-                                .map(|(_, l)| program.type_size(&l.ty))
-                                .sum();
-                            let legacy_loop_mutated_spilled_bytes: u16 = func
-                                .locals
-                                .iter()
-                                .enumerate()
-                                .filter(|&(s, l)| {
-                                    loop_mutated_slots.contains(&(s as SlotId))
-                                        && is_legacy_spilled(s, l)
-                                })
-                                .map(|(_, l)| program.type_size(&l.ty))
-                                .sum();
-                            let saved_bytes =
-                                legacy_loop_spilled_bytes.saturating_sub(compiled.frame_bytes);
-                            let saves_ram = legacy_loop_mutated_spilled_bytes >= 2
-                                && legacy_loop_spilled_bytes >= 3
-                                && ((astats.spills == 0 && saved_bytes >= 2) || saved_bytes >= 3);
-                            // `exx` / `ex af, af'` cost only 1B / 4T vs ~6B / 26T per spilled RAM
-                            // roundtrip; reject pathological bank-switch or cross-bank thrashing.
-                            let low_switch_cost = (sstats.cross_bank_moves_lowered as usize)
-                                <= (saved_bytes as usize).saturating_mul(2) + 2
-                                && (sstats.exx_inserted as usize)
-                                    <= (saved_bytes as usize).saturating_mul(4) + 4;
-                            saves_ram && low_switch_cost
-                        };
-                        if profitable {
-                            vmir_clobber_overrides.insert(func.id, compiled.clobber_mask);
-                            fn_clobbers = regalloc::compute_fn_clobbers_with_overrides(
-                                program,
-                                &fns,
-                                &vmir_clobber_overrides,
-                            );
-                            vmir_fns.insert(func.id, compiled);
-                        }
+                        vmir_clobber_overrides.insert(func.id, compiled.clobber_mask);
+                        analysis.fn_clobbers = regalloc::compute_fn_clobbers_with_overrides(
+                            program,
+                            &analysis.fns,
+                            &vmir_clobber_overrides,
+                        );
+                        analysis.vmir_fns.insert(func.id, compiled);
                     }
                 }
-                // If any VMIR function was adopted, refine legacy callers whose callee clobbers
-                // changed so legacy callers preserve live registers cleanly across VMIR callees.
-                if !vmir_fns.is_empty() {
-                    let clobbers_ref = &fn_clobbers;
-                    let vmir_ref = &vmir_fns;
-                    aun_ir::parallel::par_for_each_mut_vec(&mut fns, |i, fa| {
+                // If any VMIR function was adopted, refine ONLY legacy callers whose callee
+                // clobber mask actually changed so unrelated legacy functions stay untouched.
+                if !analysis.vmir_fns.is_empty() {
+                    let clobbers_ref = &analysis.fn_clobbers;
+                    let prev_ref = &pre_vmir_clobbers;
+                    let callees_ref = &callees;
+                    let vmir_ref = &analysis.vmir_fns;
+                    aun_ir::parallel::par_for_each_mut_vec(&mut analysis.fns, |i, fa| {
                         let func = &program.functions[i];
-                        if fa.is_abs_i16_leaf || vmir_ref.contains_key(&func.id) {
+                        if fa.is_abs_i16_leaf
+                            || vmir_ref.contains_key(&func.id)
+                            || !callees_ref[i]
+                                .iter()
+                                .any(|&c| clobbers_ref[c] != prev_ref[c])
+                        {
                             return;
                         }
                         let ix_excluded = fa.ix_excluded_slots();
@@ -1872,35 +1862,36 @@ impl ProgramAnalysis {
                             &fa.iy_bb_ptrs,
                         );
                     });
-                    fn_clobbers = regalloc::compute_fn_clobbers_with_overrides(
+                    analysis.fn_clobbers = regalloc::compute_fn_clobbers_with_overrides(
                         program,
-                        &fns,
+                        &analysis.fns,
                         &vmir_clobber_overrides,
                     );
+                    let smc_ref = &analysis.smc_self_dropped;
+                    let vmir_ref = &analysis.vmir_fns;
+                    aun_ir::parallel::par_for_each_mut_vec(&mut analysis.fns, |i, fa| {
+                        let func = &program.functions[i];
+                        if vmir_ref.contains_key(&func.id) {
+                            return;
+                        }
+                        fa.direct_reg_dsts = collect_direct_reg_dsts(program, func, &fa.reg_alloc);
+                        let (remat_slots, remat_vals, remat_dead_loads) =
+                            collect_remat_global_slots(program, func, fa);
+                        fa.remat_global_slots = remat_slots;
+                        fa.remat_global_vals = remat_vals;
+                        fa.remat_dead_loads = remat_dead_loads;
+                        fa.entry_direct_params =
+                            collect_entry_direct_params(program, func, fa, smc_ref);
+                    });
                 }
             }
+            unlock_bc_for_intra_block_16bit_spills(
+                program,
+                &analysis.fns,
+                &mut analysis.fn_clobbers,
+            );
 
-            let smc_self_dropped_ref = &smc_self_dropped;
-            aun_ir::parallel::par_for_each_mut_vec(&mut fns, |i, fa| {
-                let func = &program.functions[i];
-                fa.direct_reg_dsts = collect_direct_reg_dsts(program, func, &fa.reg_alloc);
-                let (remat_slots, remat_vals, remat_dead_loads) =
-                    collect_remat_global_slots(program, func, fa);
-                fa.remat_global_slots = remat_slots;
-                fa.remat_global_vals = remat_vals;
-                fa.remat_dead_loads = remat_dead_loads;
-                fa.entry_direct_params =
-                    collect_entry_direct_params(program, func, fa, smc_self_dropped_ref);
-            });
-            let truthy_only_params =
-                compute_truthy_only_params(program, &addr_taken_fns, &machine_method_fns);
-            Self {
-                fns,
-                fn_clobbers,
-                vmir_fns,
-                smc_self_dropped,
-                truthy_only_params,
-            }
+            analysis
         }
     }
 

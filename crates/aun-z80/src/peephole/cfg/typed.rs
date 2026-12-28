@@ -1431,7 +1431,15 @@ pub(super) fn hoist_identical_branch_prefixes(lines: &[LirLine]) -> (Vec<LirLine
             }
 
             // Match maximal identical flag-preserving straight-line prefix across both arms.
+            // Balanced `ex af, af' ... ex af, af'` and `exx ... exx` pairs preserve main `F` and
+            // bank state across the prefix, so track both parities and only commit prefixes that
+            // end with `!af_swapped && !gpr_swapped`.
             let mut pairs: Vec<(usize, usize)> = Vec::new();
+            let mut balanced_len = 0usize;
+            let mut balanced_c1 = br_idx + 1;
+            let mut balanced_c2 = t_lbl_idx + 1;
+            let mut af_swapped = false;
+            let mut gpr_swapped = false;
             let mut c1 = br_idx + 1;
             let mut c2 = t_lbl_idx + 1;
             loop {
@@ -1445,16 +1453,46 @@ pub(super) fn hoist_identical_branch_prefixes(lines: &[LirLine]) -> (Vec<LirLine
                     break;
                 }
                 match (&out[i1].item, &out[i2].item) {
+                    (LirItem::Inst(LirInst::ExAf), LirItem::Inst(LirInst::ExAf)) => {
+                        af_swapped = !af_swapped;
+                        pairs.push((i1, i2));
+                        c1 = i1 + 1;
+                        c2 = i2 + 1;
+                        if !af_swapped && !gpr_swapped {
+                            balanced_len = pairs.len();
+                            balanced_c1 = c1;
+                            balanced_c2 = c2;
+                        }
+                    }
+                    (LirItem::Inst(LirInst::Exx), LirItem::Inst(LirInst::Exx)) => {
+                        gpr_swapped = !gpr_swapped;
+                        pairs.push((i1, i2));
+                        c1 = i1 + 1;
+                        c2 = i2 + 1;
+                        if !af_swapped && !gpr_swapped {
+                            balanced_len = pairs.len();
+                            balanced_c1 = c1;
+                            balanced_c2 = c2;
+                        }
+                    }
                     (LirItem::Inst(inst1), LirItem::Inst(inst2))
                         if inst1 == inst2 && is_hoistable_prefix_inst(inst1, cond) =>
                     {
                         pairs.push((i1, i2));
                         c1 = i1 + 1;
                         c2 = i2 + 1;
+                        if !af_swapped && !gpr_swapped {
+                            balanced_len = pairs.len();
+                            balanced_c1 = c1;
+                            balanced_c2 = c2;
+                        }
                     }
                     _ => break,
                 }
             }
+            pairs.truncate(balanced_len);
+            c1 = balanced_c1;
+            c2 = balanced_c2;
             if pairs.is_empty() {
                 continue;
             }

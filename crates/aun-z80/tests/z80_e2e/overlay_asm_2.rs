@@ -2229,7 +2229,7 @@ fn z80_e2e_issue288_naked_asm_callback_preserves_caller_uchiguri_locals() {
         }
 
         #[naked]
-        pub fn naked_runner(v: u8 in a) clobbers(af, hl) {
+        pub fn naked_runner(v: u8 in a) clobbers(af, de, hl) {
             unsafe {
                 asm!(
                     "push bc",

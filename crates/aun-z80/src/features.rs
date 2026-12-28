@@ -5,6 +5,17 @@ use crate::regalloc::RegMask;
 use aun_ir::backend::is_z80_shadow_reg;
 use aun_ir::{ISR_USING_SHADOW, IrFunction, IrProgram, TargetCpu, Z80Variant};
 
+/// Scope at which Z80 shadow registers were enabled for a function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShadowOptIn {
+    /// Default-ON on standard Z80 (no explicit `allow_regs` on target or function).
+    Default,
+    /// Explicitly enabled at target level (`target { allow_regs(...); }`).
+    Target,
+    /// Explicitly enabled on this specific function (`#[allow_regs(...)]`).
+    Function,
+}
+
 /// Resolved hardware capabilities and shadow-register allocation policy for a Z80 compilation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Z80FeatureSet {
@@ -194,6 +205,17 @@ impl Z80FeatureSet {
     /// `true` when `func` has an explicit shadow opt-in via `#[allow_regs(...)]` or target `allow_regs(...)`.
     pub fn fn_has_explicit_shadow_opt_in(&self, func: &IrFunction) -> bool {
         self.explicit_target_shadow || func.allow_regs.iter().any(|r| is_z80_shadow_reg(r))
+    }
+
+    /// Returns the opt-in scope governing shadow-register adoption for `func`.
+    pub fn fn_shadow_opt_in_scope(&self, func: &IrFunction) -> ShadowOptIn {
+        if func.allow_regs.iter().any(|r| is_z80_shadow_reg(r)) {
+            ShadowOptIn::Function
+        } else if self.explicit_target_shadow {
+            ShadowOptIn::Target
+        } else {
+            ShadowOptIn::Default
+        }
     }
 
     /// `true` when at least one non-test function in `program` may allocate shadow registers.

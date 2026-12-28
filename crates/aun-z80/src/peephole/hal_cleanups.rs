@@ -323,6 +323,11 @@ fn reuse_known_zero_a_after_nz_branch(lines: &[LirLine]) -> LineBuffer {
                         k += 1;
                         continue;
                     }
+                    LirItem::Inst(LirInst::Exx) => {
+                        // `exx` swaps BC/DE/HL with BC'/DE'/HL' and preserves `A == 0x00`.
+                        k += 1;
+                        continue;
+                    }
                     LirItem::Inst(inst) => {
                         let eff = inst.effects();
                         if eff.is_reg_opaque()

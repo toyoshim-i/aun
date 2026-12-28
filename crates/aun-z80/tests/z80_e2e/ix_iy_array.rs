@@ -204,28 +204,27 @@ fn z80_e2e_local_osr_struct_ptr_ix_promotion() {
         }
     "#;
     let prog = aun_front::compile_str(0, src).expect("front compile");
-    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
-        .expect("compile_z80_with_options should succeed");
-
-    let update_start = out
-        .asm_listing
-        .find("\nupdate_entities:")
-        .expect("update_entities label in asm");
-    let update_rest = &out.asm_listing[update_start + 1..];
-    let update_end = update_rest
-        .find("\n\n")
-        .or_else(|| update_rest.find("\ntouch_entity_and_update:"))
-        .or_else(|| update_rest.find("\ntest_caller_ix_preserved:"))
-        .unwrap_or(update_rest.len());
-    let update_asm = &update_rest[..update_end];
-
+    let out_no =
+        aun_z80::compile_z80_with_options(&prog, &[], release_no_shadow()).expect("no-shadow");
+    let update_no = slice_fn(&out_no.asm_listing, "\nupdate_entities:", "\n\n");
     assert!(
-        update_asm.contains("(ix + "),
-        "expected update_entities to access Entity fields via (ix + d):\n{update_asm}"
+        update_no.contains("(ix + "),
+        "expected (ix + d) (--no-shadow-regs):\n{update_no}"
     );
     assert!(
-        update_asm.contains("add ix, de") || update_asm.contains("inc ix"),
-        "expected update_entities to advance promoted IX pointer in-place:\n{update_asm}"
+        update_no.contains("add ix, de") || update_no.contains("inc ix"),
+        "expected IX step:\n{update_no}"
+    );
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("default-on");
+    let update_asm = slice_fn(&out.asm_listing, "\nupdate_entities:", "\n\n");
+    assert!(
+        update_asm.contains("(ix + ") || update_asm.contains("(iy + "),
+        "expected (ix/iy + d):\n{update_asm}"
+    );
+    assert!(
+        out.resident_bin.len() <= out_no.resident_bin.len(),
+        "default-on bloat:\n{update_asm}"
     );
 
     let run_fn = |cpu: &mut Z80, name: &str| -> u16 {

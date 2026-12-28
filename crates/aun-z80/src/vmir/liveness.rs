@@ -261,6 +261,8 @@ pub enum RematOp {
     Const8(u8),
     Const16(SymExpr),
     FrameAddr(FrameSlotId, i16),
+    LoadMem8(SymExpr),
+    LoadMem16(SymExpr),
 }
 
 /// Exact per-block liveness and spill-cost statistics for a [`VmirFunction`].
@@ -284,6 +286,25 @@ impl VmirLiveness {
         let mut def_weight = vec![0u64; nv];
         let mut def_count = vec![0u32; nv];
         let mut remat: Vec<Option<RematOp>> = vec![None; nv];
+        let has_mem_writes = func.blocks.iter().any(|bb| {
+            bb.insts.iter().any(|inst| {
+                matches!(
+                    inst,
+                    VmirInst::StoreMem8 { .. }
+                        | VmirInst::StoreMem16 { .. }
+                        | VmirInst::StoreInd8 { .. }
+                        | VmirInst::StoreInd16 { .. }
+                        | VmirInst::Call { .. }
+                        | VmirInst::CallInd { .. }
+                        | VmirInst::InlineAsm { .. }
+                        | VmirInst::PortOut { .. }
+                        | VmirInst::Ldi
+                        | VmirInst::Ldir
+                        | VmirInst::Di
+                        | VmirInst::Ei
+                )
+            })
+        });
 
         for &(v, _) in &func.entry_params {
             let vi = v.0 as usize;
@@ -309,6 +330,12 @@ impl VmirLiveness {
                     VmirInst::Const16 { val, .. } => Some(RematOp::Const16(val.clone())),
                     VmirInst::FrameAddr { slot, offset, .. } => {
                         Some(RematOp::FrameAddr(*slot, *offset))
+                    }
+                    VmirInst::LoadMem8 { addr, .. } if !has_mem_writes => {
+                        Some(RematOp::LoadMem8(addr.clone()))
+                    }
+                    VmirInst::LoadMem16 { addr, .. } if !has_mem_writes => {
+                        Some(RematOp::LoadMem16(addr.clone()))
                     }
                     _ => None,
                 };
@@ -338,6 +365,33 @@ impl VmirLiveness {
                 def_weight[vi] = def_weight[vi].saturating_add(w);
                 remat[vi] = None;
             });
+        }
+
+        // Propagate rematerializability across single-def register copies (`LoadMem8 -> Mov8`,
+        // `Const8 -> Mov8`, etc.) so spilled copies rematerialize directly without frame RAM.
+        for _ in 0..4 {
+            let mut propagated = false;
+            for bb in &func.blocks {
+                for inst in &bb.insts {
+                    if let VmirInst::Mov8 { dst, src } | VmirInst::Mov16 { dst, src } = inst {
+                        let di = dst.0 as usize;
+                        let si = src.0 as usize;
+                        if di < nv
+                            && si < nv
+                            && def_count[di] == 1
+                            && def_count[si] == 1
+                            && remat[di].is_none()
+                            && let Some(op) = remat[si].clone()
+                        {
+                            remat[di] = Some(op);
+                            propagated = true;
+                        }
+                    }
+                }
+            }
+            if !propagated {
+                break;
+            }
         }
 
         let mut live_in = vec![BitSet::new(nv); nb];

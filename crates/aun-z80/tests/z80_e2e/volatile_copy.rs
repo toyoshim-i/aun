@@ -950,12 +950,14 @@ pub fn main() {
         !vshift_asm.contains("push ix") && !vshift_asm.contains("push iy"),
         "issue #733: vshift must not emit unused push ix/iy:\n{vshift_asm}"
     );
-    // Only the two entry guards (`w == 0`, `h == 0`) should remain; both inner-loop
-    // zero-trip guards (`or a; jr z`) must be folded away using the dominating early return.
+    // Only the two entry guards (`w == 0`, `h == 0`) should remain (as `or a; jr z,` or direct
+    // `ret z`); both inner-loop zero-trip guards must be folded away using the dominating return.
     let or_jr_z_count = vshift_asm.matches("or a\n    jr z,").count();
+    let ret_z_count = vshift_asm.matches("ret z").count();
     assert_eq!(
-        or_jr_z_count, 2,
-        "issue #733: inner loops must reuse dominating w != 0 guard (got {or_jr_z_count}):\n{vshift_asm}"
+        or_jr_z_count + ret_z_count,
+        2,
+        "issue #733: inner loops must reuse dominating w != 0 guard (jr_z={or_jr_z_count}, ret_z={ret_z_count}):\n{vshift_asm}"
     );
 
     // 2. Volatile ALU variant with dominating `if w == 0 || h == 0 { return; }` must skip

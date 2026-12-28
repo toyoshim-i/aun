@@ -75,6 +75,9 @@ pub fn run_shadow_mode_switching(
         if func.save_ix {
             func.clobber_mask = RegMask(func.clobber_mask.0 & !RegMask::IX.0);
         }
+        if func.save_iy {
+            func.clobber_mask = RegMask(func.clobber_mask.0 & !RegMask::IY.0);
+        }
         return Ok(stats);
     }
 
@@ -93,6 +96,9 @@ pub fn run_shadow_mode_switching(
     func.clobber_mask = func.compute_allocated_clobbers();
     if func.save_ix {
         func.clobber_mask = RegMask(func.clobber_mask.0 & !RegMask::IX.0);
+    }
+    if func.save_iy {
+        func.clobber_mask = RegMask(func.clobber_mask.0 & !RegMask::IY.0);
     }
     if let Err(errs) = verify::verify_vmir(func, true) {
         return Err(format!(

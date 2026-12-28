@@ -8,7 +8,7 @@ fn update_sp_state(kind: &RuleKind, sp_depth: &mut isize, sp_unknown: &mut bool)
         return;
     };
     let effects = inst.effects();
-    if effects.is_reg_opaque() {
+    if effects.unknown {
         *sp_unknown = true;
         return;
     }
@@ -164,7 +164,6 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                                     | "retn"
                                     | "rst"
                                     | "halt"
-                                    | "exx"
                                     | "ex"
                             )
                             || inst_writes_a_without_reading(&kinds[i])

@@ -11,6 +11,21 @@ mod z80_vm;
 
 use z80_vm::*;
 
+fn release_no_shadow() -> CompileOptions {
+    CompileOptions {
+        no_shadow_regs: true,
+        ..CompileOptions::release()
+    }
+}
+
+fn slice_fn<'a>(asm: &'a str, label: &str, next_sep: &str) -> &'a str {
+    let start = asm.find(label).expect(label);
+    let end = asm[start + 1..]
+        .find(next_sep)
+        .map_or(asm.len(), |o| start + 1 + o);
+    &asm[start..end]
+}
+
 mod abi_call_layout;
 mod abi_call_layout_2;
 mod arith_bit_bcd;

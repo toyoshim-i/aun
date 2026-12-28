@@ -4,6 +4,7 @@
 //! register allocation across main (`A, B, C, D, E, H, L, BC, DE, HL, IX, IY`) and opt-in
 //! alternate/shadow (`A', B', C', D', E', H', L', BC', DE', HL'`) banks with lazy mode switching.
 
+pub(crate) mod cost;
 pub mod isel;
 pub mod liveness;
 pub mod lower;
@@ -398,7 +399,8 @@ impl RegClass {
             Self::Acc8 | Self::B8 | Self::Hl16 | Self::Index16 => 1,
             Self::Ptr16 | Self::BcDe16 => 2,
             Self::Gpr16 | Self::Any16 => 3,
-            Self::Gpr8 | Self::Any8 => 4,
+            Self::Gpr8 => 4,
+            Self::Any8 => 5,
         }
     }
 }
@@ -1002,6 +1004,8 @@ pub struct VmirFunction {
     pub bank_switched: bool,
     /// When `true`, emit callee-saved `push ix` at function entry and `pop ix` before every `ret`.
     pub save_ix: bool,
+    /// When `true`, emit callee-saved `push iy` at function entry and `pop iy` before every `ret`.
+    pub save_iy: bool,
 }
 
 impl VmirFunction {
@@ -1018,6 +1022,7 @@ impl VmirFunction {
             clobber_mask: RegMask::NONE,
             bank_switched: false,
             save_ix: false,
+            save_iy: false,
         }
     }
 

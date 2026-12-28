@@ -2248,6 +2248,45 @@ pub(crate) fn append_resident_naked_lir_items(
     items.extend(tmp.into_lines().into_iter().map(|l| l.item));
 }
 
+/// Emits a single function through the legacy Z80 codegen path for post-peephole cost
+/// comparison against VMIR in [`crate::vmir::cost`].
+pub(crate) fn emit_legacy_fn_for_probe(
+    program: &IrProgram,
+    analysis: &ProgramAnalysis,
+    layout: &RamLayout,
+    plan: &OverlayPlan,
+    opts: &CompileOptions,
+    func: &IrFunction,
+) -> Result<LirEmission, String> {
+    let empty_muls = BTreeSet::new();
+    let empty_bank_helpers = HashMap::new();
+    let empty_resolved = HashMap::new();
+    let env = EmitGlobalEnv {
+        program,
+        analysis,
+        layout,
+        opts: opts.clone(),
+        shared_muls: &empty_muls,
+        shared_bank_helpers: &empty_bank_helpers,
+        use_cmp_s16_helper: false,
+        use_memzero_helper: false,
+        use_mul16_helper: false,
+        size_bitcount_mask: 0,
+        plan,
+        resolved_overlay_syms: &empty_resolved,
+        pass1_placeholders: false,
+    };
+    let mut runtime_needs = RuntimeNeeds::default();
+    let mut asm = LirEmission::new();
+    asm.emit_item(crate::lir::LirItem::Equ(
+        "__aun_ram".to_string(),
+        layout.ram_base,
+    ))
+    .unwrap();
+    func::emit_function(&env, func, &mut runtime_needs, &mut asm)?;
+    Ok(asm)
+}
+
 fn emit_naked_asm_body(
     asm: &mut LirEmission,
     program: &IrProgram,

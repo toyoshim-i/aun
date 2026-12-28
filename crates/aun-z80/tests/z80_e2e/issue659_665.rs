@@ -590,18 +590,12 @@ fn issue684_byte_cursor_hl_across_call_and_outer_countdown() {
     )
     .unwrap();
     let out = aun_z80::compile_z80_with_options(&p, &[], CompileOptions::release()).unwrap();
-    let asm = &out.asm_listing;
-    let start = asm.find("load:").expect("load");
-    let end = asm[start..]
-        .find("\n_main:")
-        .map_or(asm.len(), |o| start + o);
-    let body = &asm[start..end];
+    let body = slice_fn(&out.asm_listing, "load:", "\n_main:");
     assert!(
         !body.contains("ix"),
         "issue #684: load must demote byte cursor from IX to HL across HL-clean call:\n{body}"
     );
-    let loop_start = body.find("load_bb").expect("load loop");
-    let loop_body = &body[loop_start..];
+    let loop_body = &body[body.find("load_bb").expect("load loop")..];
     assert!(
         !loop_body.contains("__aun_ram"),
         "issue #684: load must count down nsec in a register without reloading bound inside loop:\n{body}"
@@ -1514,32 +1508,35 @@ pub fn main() {
 }
 "#;
     let prog = aun_front::compile_str(0, src).unwrap();
-    let out = aun_z80::compile_z80_with_options(
-        &prog,
-        &[],
-        CompileOptions {
-            ram_base: 0xC000,
-            ..CompileOptions::release()
-        },
-    )
-    .unwrap();
-    let asm = &out.asm_listing;
-    let start = asm.find("tick:").expect("tick");
-    let end = asm[start..]
-        .find("\n_main:")
-        .map_or(asm.len(), |o| start + o);
-    let body = &asm[start..end];
+    let opts_no = CompileOptions {
+        ram_base: 0xC000,
+        ..release_no_shadow()
+    };
+    let out_no = aun_z80::compile_z80_with_options(&prog, &[], opts_no).unwrap();
+    let body_no = slice_fn(&out_no.asm_listing, "tick:", "\n_main:");
     assert!(
-        !body.contains("__aun_ram"),
-        "issue #698: tick should not spill third cursor to __aun_ram:\n{body}"
+        !body_no.contains("__aun_ram")
+            && !body_no.contains("push iy")
+            && !body_no.contains("pop iy"),
+        "issue #698 (--no-shadow-regs):\n{body_no}"
     );
     assert!(
-        !body.contains("push iy") && !body.contains("pop iy"),
-        "issue #698: tick should not save/restore IY:\n{body}"
+        body_no.contains("add ix, bc") && body_no.contains("inc hl") && body_no.contains("inc de"),
+        "issue #698 (--no-shadow-regs):\n{body_no}"
+    );
+    let opts = CompileOptions {
+        ram_base: 0xC000,
+        ..CompileOptions::release()
+    };
+    let out = aun_z80::compile_z80_with_options(&prog, &[], opts).unwrap();
+    let body = slice_fn(&out.asm_listing, "tick:", "\n_main:");
+    assert!(
+        !body.contains("__aun_ram") && !body.contains("push iy") && !body.contains("pop iy"),
+        "issue #698 (default-ON):\n{body}"
     );
     assert!(
-        body.contains("add ix, bc") && body.contains("inc hl") && body.contains("inc de"),
-        "issue #698: tick should use IX + HL + DE cursors:\n{body}"
+        out.resident_bin.len() <= out_no.resident_bin.len(),
+        "issue #698 bloat:\n{body}"
     );
 
     // Execute in Z80 VM to verify runtime behavior.
@@ -2033,23 +2030,25 @@ pub fn main() {
 "#;
     let mut prog = aun_front::compile_str(0, src).unwrap();
     prog.opt_goal = aun_ir::OptGoal::Size;
-    let (asm, _, _) = aun_z80::compile_z80_sdasz80(
-        "issue710",
-        &prog,
-        CompileOptions {
-            ram_base: 0xC000,
-            ..CompileOptions::release()
-        },
-    )
-    .unwrap();
-    let start = asm.find("tick:").expect("tick");
-    let end = asm[start + 1..]
-        .find("\n_main:")
-        .map_or(asm.len(), |o| start + 1 + o);
-    let body = &asm[start..end];
+    let opts_no = CompileOptions {
+        ram_base: 0xC000,
+        ..release_no_shadow()
+    };
+    let (asm_no, _, _) = aun_z80::compile_z80_sdasz80("issue710", &prog, opts_no).unwrap();
+    let body_no = slice_fn(&asm_no, "tick:", "\n_main:");
     assert!(
-        !body.contains("__aun_ram") && !body.contains("iy"),
-        "issue #710: tick() must keep all 3 cursors in IX/HL/DE with no IY or __aun_ram:\n{body}"
+        !body_no.contains("__aun_ram") && !body_no.contains("iy"),
+        "issue #710 (--no-shadow-regs):\n{body_no}"
+    );
+    let opts = CompileOptions {
+        ram_base: 0xC000,
+        ..CompileOptions::release()
+    };
+    let (asm, _, _) = aun_z80::compile_z80_sdasz80("issue710", &prog, opts).unwrap();
+    let body = slice_fn(&asm, "tick:", "\n_main:");
+    assert!(
+        !body.contains("__aun_ram"),
+        "issue #710 (default-ON):\n{body}"
     );
 }
 
@@ -2449,21 +2448,29 @@ pub fn main() {
 "#;
     let mut prog = aun_front::compile_str(0, src).unwrap();
     prog.opt_goal = aun_ir::OptGoal::Size;
-    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).unwrap();
-    let tick_asm = out
-        .asm_listing
-        .split("\ntick:\n")
-        .nth(1)
-        .unwrap()
-        .split("\n\n")
-        .next()
-        .unwrap();
+    let out_no = aun_z80::compile_z80_with_options(&prog, &[], release_no_shadow()).unwrap();
+    let tick_no = slice_fn(&out_no.asm_listing, "\ntick:\n", "\n\n");
     assert!(
-        !tick_asm.contains("iy") && !tick_asm.contains("(__aun_ram"),
-        "issue #734: tick must keep all 3 cursors in IX/HL/DE with no IY or RAM spill:\n{tick_asm}"
+        !tick_no.contains("iy") && !tick_no.contains("(__aun_ram"),
+        "issue #734 (--no-shadow-regs):\n{tick_no}"
     );
     assert!(
-        tick_asm.contains("ld (hl), a\n    ld (de), a"),
+        tick_no.contains("ld (hl), a\n    ld (de), a"),
+        "issue #734 (--no-shadow-regs):\n{tick_no}"
+    );
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).unwrap();
+    let tick_asm = slice_fn(&out.asm_listing, "\ntick:\n", "\n\n");
+    assert!(
+        !tick_asm.contains("iy") && !tick_asm.contains("(__aun_ram"),
+        "issue #734 (default-ON):\n{tick_asm}"
+    );
+    assert!(
+        tick_asm.contains("ld (hl), a\n    ld (de), a")
+            || tick_asm.contains("ld (hl), a\n    exx\n    ld (hl), a"),
         "issue #734: else branch must reuse known-zero A for both stores:\n{tick_asm}"
+    );
+    assert!(
+        out.resident_bin.len() <= out_no.resident_bin.len(),
+        "issue #734 bloat:\n{tick_asm}"
     );
 }

@@ -26,6 +26,9 @@ pub struct RegAllocConfig {
     pub save_ix_if_used: bool,
     /// `true` when `IY` is reserved by target `reserved_regs(IY)` or callers.
     pub reserved_iy: bool,
+    /// `true` when `IY` is callee-saved: allocator may use `IY`, and lowering emits
+    /// `push iy` / `pop iy` whenever `IY` is actually modified.
+    pub save_iy_if_used: bool,
     /// Shadow registers permitted for allocation (`RegMask::NONE` in default / `--no-shadow-regs`).
     pub allowed_shadow_mask: RegMask,
 }
@@ -38,6 +41,7 @@ impl RegAllocConfig {
             reserved_ix: false,
             save_ix_if_used: false,
             reserved_iy,
+            save_iy_if_used: false,
             allowed_shadow_mask: RegMask::NONE,
         }
     }
@@ -54,6 +58,7 @@ impl RegAllocConfig {
             reserved_ix,
             save_ix_if_used: false,
             reserved_iy,
+            save_iy_if_used: false,
             allowed_shadow_mask: eff_shadow,
         }
     }
@@ -72,6 +77,7 @@ impl RegAllocConfig {
             reserved_ix: ix_reserved_by_target,
             save_ix_if_used: !ix_reserved_by_target && must_preserve_ix && features.has_index_regs,
             reserved_iy,
+            save_iy_if_used: !reserved_iy && features.has_index_regs,
             allowed_shadow_mask: features.fn_allowed_shadow_mask(func),
         }
     }
@@ -110,10 +116,12 @@ pub fn allocate_vregs(
         .blocks
         .iter()
         .any(|bb| matches!(bb.term, VmirTerm::Ret { cond: Some(_), .. }));
-    let eff_cfg = if cfg.save_ix_if_used && has_cond_ret {
+    let eff_cfg = if has_cond_ret && (cfg.save_ix_if_used || cfg.save_iy_if_used) {
         RegAllocConfig {
-            reserved_ix: true,
+            reserved_ix: cfg.reserved_ix || cfg.save_ix_if_used,
             save_ix_if_used: false,
+            reserved_iy: cfg.reserved_iy || cfg.save_iy_if_used,
+            save_iy_if_used: false,
             ..*cfg
         }
     } else {
@@ -163,6 +171,12 @@ pub fn allocate_vregs(
             } else {
                 func.save_ix = false;
             }
+            if cfg.save_iy_if_used && func.clobber_mask.contains(RegMask::IY) {
+                func.save_iy = true;
+                func.clobber_mask = RegMask(func.clobber_mask.0 & !RegMask::IY.0);
+            } else {
+                func.save_iy = false;
+            }
             if let Err(errs) = verify::verify_vmir(func, true) {
                 return Err(format!(
                     "post-regalloc VMIR verification failed for `{}`:\n{}",
@@ -174,6 +188,7 @@ pub fn allocate_vregs(
         }
 
         rewrite_spills(func, &vcfg, &liveness, &spilled, &mut stats)?;
+        eliminate_dead_pure_defs(func);
     }
 
     Err(format!(
@@ -216,15 +231,23 @@ fn enforce_inst_operand_classes(func: &mut VmirFunction, cfg: &RegAllocConfig) {
                     if let Some(d) = dst {
                         updates.push((d, RegClass::Acc8));
                     }
-                    if let VOp8::Ind { base, disp } = rhs {
-                        updates.push((
-                            base,
-                            if disp != 0 {
-                                RegClass::Index16
-                            } else {
-                                RegClass::Ptr16
-                            },
-                        ));
+                    match rhs {
+                        VOp8::VReg(rv)
+                            if rv != lhs && !is_acc_class(func.vregs[rv.0 as usize].class) =>
+                        {
+                            updates.push((rv, RegClass::Gpr8));
+                        }
+                        VOp8::Ind { base, disp } => {
+                            updates.push((
+                                base,
+                                if disp != 0 {
+                                    RegClass::Index16
+                                } else {
+                                    RegClass::Ptr16
+                                },
+                            ));
+                        }
+                        _ => {}
                     }
                 }
                 VmirInst::Neg { dst, src }
@@ -886,15 +909,17 @@ pub(crate) fn candidates_for_class(
             if !prefer_acc_first {
                 out.push(PhysLoc::Reg8(PhysReg8::A));
             }
-            // Shadow tier: A' first (1B/4T ex af,af'), then shadow GPR halves.
+            // Shadow tier: shadow GPR halves first (`exx; ld a, r; exx` is 3B/12T with zero
+            // scratch GPR needed), leaving `A'` last because Z80 cannot move `A <-> A'` directly
+            // without clobbering a main GPR or `push/pop af`.
             for r in [
-                PhysReg8::AAlt,
                 PhysReg8::CAlt,
                 PhysReg8::BAlt,
                 PhysReg8::EAlt,
                 PhysReg8::DAlt,
                 PhysReg8::LAlt,
                 PhysReg8::HAlt,
+                PhysReg8::AAlt,
             ] {
                 let loc = PhysLoc::Reg8(r);
                 if allow_shadow(loc) {
@@ -1423,11 +1448,13 @@ fn color_graph(
                     score -= 2_500;
                 }
             }
-            if cfg.save_ix_if_used && cand == PhysLoc::Reg16(PhysReg16::IX) {
-                // Callee-saved `IX` pays `push ix`/`pop ix` (4B/29T) plus DD-prefix costs on
-                // every access: use it freely for `Index16` (`disp != 0`), but prefer shadow
-                // GPRs (`exx` + `(hl)` = 21T vs `(ix+0)` = 29T) before paying `push ix` for
-                // non-indexed values — while still preferring `IX` over spilling to RAM.
+            if (cfg.save_ix_if_used && cand == PhysLoc::Reg16(PhysReg16::IX))
+                || (cfg.save_iy_if_used && cand == PhysLoc::Reg16(PhysReg16::IY))
+            {
+                // Callee-saved `IX`/`IY` pay `push`/`pop` (4B/29T) plus DD/FD-prefix costs on
+                // every access: use them freely for `Index16` (`disp != 0`), but prefer shadow
+                // GPRs (`exx` + `(hl)` = 21T vs `(ix+0)` = 29T) before paying `push ix|iy` for
+                // non-indexed values — while still preferring `IX`/`IY` over spilling to RAM.
                 if b_class[r] == RegClass::Index16 {
                     score -= 40;
                 } else {
@@ -1780,8 +1807,8 @@ fn rewrite_spills(
                 continue;
             }
 
-            // Special fast Z80 folding: `Alu8 { lhs, rhs: VOp8::VReg(v) }` with spilled `v != lhs`
-            // becomes `FrameAddr(v_ptr, sid); Alu8 { lhs, rhs: VOp8::Ind { base: v_ptr, disp: 0 } }`.
+            // Special fast Z80 folding: `Alu8 { lhs, rhs: VOp8::VReg(v) }` with spilled or
+            // global-remat `v != lhs` folds directly into `Imm(k)` / `FrameAddr`/`Const16` + `(hl)`.
             if let VmirInst::Alu8 {
                 lhs,
                 rhs: rhs @ VOp8::VReg(_),
@@ -1789,18 +1816,31 @@ fn rewrite_spills(
             } = &mut inst
                 && let VOp8::VReg(rv) = *rhs
                 && rv != *lhs
-                && let Some(&sid) = slot_map.get(&rv)
             {
-                let v_ptr = func.new_unspillable_vreg(RegClass::Ptr16);
-                new_insts.push(VmirInst::FrameAddr {
-                    dst: v_ptr,
-                    slot: sid,
-                    offset: 0,
-                });
-                *rhs = VOp8::Ind {
-                    base: v_ptr,
-                    disp: 0,
-                };
+                if let Some(RematOp::Const8(k)) = remat_map.get(&rv) {
+                    *rhs = VOp8::Imm(*k);
+                } else if let Some(RematOp::LoadMem8(sym)) = remat_map.get(&rv) {
+                    let v_ptr = func.new_unspillable_vreg(RegClass::Ptr16);
+                    new_insts.push(VmirInst::Const16 {
+                        dst: v_ptr,
+                        val: sym.clone(),
+                    });
+                    *rhs = VOp8::Ind {
+                        base: v_ptr,
+                        disp: 0,
+                    };
+                } else if let Some(&sid) = slot_map.get(&rv) {
+                    let v_ptr = func.new_unspillable_vreg(RegClass::Ptr16);
+                    new_insts.push(VmirInst::FrameAddr {
+                        dst: v_ptr,
+                        slot: sid,
+                        offset: 0,
+                    });
+                    *rhs = VOp8::Ind {
+                        base: v_ptr,
+                        disp: 0,
+                    };
+                }
             }
 
             let inst_uses_acc = matches!(
@@ -1833,7 +1873,7 @@ fn rewrite_spills(
                 let u_w = func.vregs[u.0 as usize].width;
                 let tmp = func.new_unspillable_vreg(u_cls);
                 if let Some(op) = remat_map.get(&u) {
-                    emit_remat(&mut new_insts, tmp, op);
+                    emit_remat(func, &mut new_insts, tmp, op, a_busy);
                 } else if let Some(&sid) = slot_map.get(&u) {
                     let via_ptr = a_busy && u_w == VRegWidth::W8 && u_cls != RegClass::Acc8;
                     emit_spill_load(func, &mut new_insts, tmp, sid, u_w, via_ptr);
@@ -1901,7 +1941,7 @@ fn rewrite_spills(
             let u_w = func.vregs[u.0 as usize].width;
             let tmp = func.new_unspillable_vreg(u_cls);
             if let Some(op) = remat_map.get(&u) {
-                emit_remat(&mut new_insts, tmp, op);
+                emit_remat(func, &mut new_insts, tmp, op, false);
             } else if let Some(&sid) = slot_map.get(&u) {
                 emit_spill_load(func, &mut new_insts, tmp, sid, u_w, false);
             }
@@ -1944,7 +1984,13 @@ fn rewrite_spills(
     Ok(())
 }
 
-fn emit_remat(out: &mut Vec<VmirInst>, dst: VReg, op: &RematOp) {
+fn emit_remat(
+    func: &mut VmirFunction,
+    out: &mut Vec<VmirInst>,
+    dst: VReg,
+    op: &RematOp,
+    a_busy: bool,
+) {
     match op {
         RematOp::Const8(val) => out.push(VmirInst::Const8 { dst, val: *val }),
         RematOp::Const16(val) => out.push(VmirInst::Const16 {
@@ -1955,6 +2001,36 @@ fn emit_remat(out: &mut Vec<VmirInst>, dst: VReg, op: &RematOp) {
             dst,
             slot: *slot,
             offset: *offset,
+        }),
+        RematOp::LoadMem8(addr) => {
+            if is_acc_class(func.vregs[dst.0 as usize].class) {
+                out.push(VmirInst::LoadMem8 {
+                    dst,
+                    addr: addr.clone(),
+                });
+            } else if a_busy {
+                let ptr = func.new_unspillable_vreg(RegClass::Ptr16);
+                out.push(VmirInst::Const16 {
+                    dst: ptr,
+                    val: addr.clone(),
+                });
+                out.push(VmirInst::LoadInd8 {
+                    dst,
+                    base: ptr,
+                    disp: 0,
+                });
+            } else {
+                let acc = func.new_unspillable_vreg(RegClass::Acc8);
+                out.push(VmirInst::LoadMem8 {
+                    dst: acc,
+                    addr: addr.clone(),
+                });
+                out.push(VmirInst::Mov8 { dst, src: acc });
+            }
+        }
+        RematOp::LoadMem16(addr) => out.push(VmirInst::LoadMem16 {
+            dst,
+            addr: addr.clone(),
         }),
     }
 }
@@ -2193,6 +2269,8 @@ fn is_pure_flagless_inst(inst: &VmirInst) -> bool {
             | VmirInst::FrameAddr { .. }
             | VmirInst::LoadFrame8 { .. }
             | VmirInst::LoadFrame16 { .. }
+            | VmirInst::LoadMem8 { .. }
+            | VmirInst::LoadMem16 { .. }
             | VmirInst::PairSplit { .. }
             | VmirInst::PairJoin { .. }
     )

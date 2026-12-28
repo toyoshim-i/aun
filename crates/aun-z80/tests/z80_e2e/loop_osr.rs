@@ -1996,36 +1996,62 @@ pub fn main() -> u8 {
         let cfg = aun_ir::opt::OptConfig::z80();
         aun_ir::opt::optimize_program_with_config(&mut prog, &cfg);
         aun_ir::opt::strip_disabled_asserts(&mut prog, &cfg, |_| false);
-        let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
-            .expect("z80 #592");
-        let body: String = out
-            .asm_listing
-            .lines()
-            .skip_while(|l| l.trim() != "s5b_cap_busy_mask:")
-            .skip(1)
-            .take_while(|l| !l.trim().ends_with(':') || l.trim().starts_with("s5b_cap_busy_mask_"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let djnz_pos = body
+        // Verify `--no-shadow-regs` hoists `ld de, 0x0005` out of the djnz loop and keeps mask in reg.
+        let out_no = aun_z80::compile_z80_with_options(
+            &prog,
+            &[],
+            CompileOptions {
+                no_shadow_regs: true,
+                ..CompileOptions::release()
+            },
+        )
+        .expect("z80 #592 (--no-shadow-regs)");
+        let extract_fn = |asm: &str| -> String {
+            asm.lines()
+                .skip_while(|l| l.trim() != "s5b_cap_busy_mask:")
+                .skip(1)
+                .take_while(|l| {
+                    !l.trim().ends_with(':') || l.trim().starts_with("s5b_cap_busy_mask_")
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let body_no = extract_fn(&out_no.asm_listing);
+        let djnz_no = body_no
             .find("djnz ")
-            .unwrap_or_else(|| panic!("expected djnz loop ({goal:?}):\n{body}"));
-        let loop_lbl = body[djnz_pos + 5..]
+            .unwrap_or_else(|| panic!("expected djnz loop ({goal:?}):\n{body_no}"));
+        let lbl_no = body_no[djnz_no + 5..]
             .lines()
             .next()
             .unwrap()
             .trim()
             .to_string();
-        let hdr_pos = body
-            .find(&format!("{loop_lbl}:"))
-            .unwrap_or_else(|| panic!("missing loop header {loop_lbl}:\n{body}"));
-        let loop_slice = &body[hdr_pos..djnz_pos];
+        let hdr_no = body_no
+            .find(&format!("{lbl_no}:"))
+            .unwrap_or_else(|| panic!("missing loop header {lbl_no}:\n{body_no}"));
         assert!(
-            !loop_slice.contains("ld de, 0x0005"),
-            "issue #592 ({goal:?}): ld de, 0x0005 must be hoisted out of loop:\n{body}"
+            !body_no[hdr_no..djnz_no].contains("ld de, 0x0005"),
+            "issue #592 ({goal:?}, --no-shadow-regs): ld de, 0x0005 must be hoisted out of loop:\n{body_no}"
         );
         assert!(
-            !body.contains("ld (__aun_ram") && !body.contains("ld hl, __aun_ram"),
-            "issue #592 ({goal:?}): mask accumulator must live in a register, not __aun_ram:\n{body}"
+            !body_no.contains("ld (__aun_ram") && !body_no.contains("ld hl, __aun_ram"),
+            "issue #592 ({goal:?}, --no-shadow-regs): mask accumulator must live in a register:\n{body_no}"
+        );
+
+        // Default-ON shadow mode must never bloat vs `--no-shadow-regs`, keep mask in registers,
+        // and execute identically on the Z80 VM.
+        let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+            .expect("z80 #592");
+        let body = extract_fn(&out.asm_listing);
+        assert!(
+            !body.contains("ld (__aun_ram"),
+            "issue #592 ({goal:?}, default-ON): mask accumulator must not spill to __aun_ram:\n{body}"
+        );
+        assert!(
+            out.resident_bin.len() <= out_no.resident_bin.len(),
+            "issue #592 ({goal:?}): default-ON ({}B) must not bloat vs --no-shadow-regs ({}B):\n{body}",
+            out.resident_bin.len(),
+            out_no.resident_bin.len()
         );
         let mut cpu = Z80::new();
         let mut hal = MockHal::default();

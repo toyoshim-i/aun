@@ -247,6 +247,9 @@ pub fn lower_vmir_to_lir(
     if func.save_ix {
         asm.emit_instruction(LirInst::Push(Reg16::IX)).unwrap();
     }
+    if func.save_iy {
+        asm.emit_instruction(LirInst::Push(Reg16::IY)).unwrap();
+    }
 
     // Track exact emitted byte offsets per block so backward `Djnz` never overflows Z80's
     // signed 8-bit displacement (`-128..=+127`); out-of-range latches fall back to
@@ -353,6 +356,9 @@ pub fn lower_vmir_to_lir(
                 }
             }
             VmirTerm::Ret { cond, .. } => {
+                if func.save_iy {
+                    asm.emit_instruction(LirInst::Pop(Reg16::IY)).unwrap();
+                }
                 if func.save_ix {
                     asm.emit_instruction(LirInst::Pop(Reg16::IX)).unwrap();
                 }

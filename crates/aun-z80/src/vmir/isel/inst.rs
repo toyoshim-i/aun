@@ -703,6 +703,11 @@ impl<'a> IselCtx<'a> {
                 if *len == 0 {
                     return Some(());
                 }
+                // Short constant fills (2..16B) are smaller and faster as a `djnz` loop in
+                // legacy codegen than 13B `ldir` setup; only emit `ldir` for len >= 16.
+                if *len >= 2 && *len < 16 {
+                    return None;
+                }
                 let dst = self.materialize_vreg(*dst_addr, insts)?;
                 let vop = self.materialize_vop8(*val)?;
                 insts.push(VmirInst::StoreInd8 {
