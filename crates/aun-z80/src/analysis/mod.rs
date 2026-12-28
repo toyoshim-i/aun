@@ -1662,6 +1662,10 @@ impl ProgramAnalysis {
             if let Ok(features) = crate::features::Z80FeatureSet::resolve(program, opts)
                 && features.any_fn_allows_shadow(program)
             {
+                let ix_reserved = program
+                    .target
+                    .as_ref()
+                    .is_some_and(|t| t.reserved_regs.iter().any(|r| r.eq_ignore_ascii_case("ix")));
                 let iy_reserved = program
                     .target
                     .as_ref()
@@ -1727,6 +1731,7 @@ impl ProgramAnalysis {
                     let cfg = crate::vmir::regalloc::RegAllocConfig::from_features_for_fn(
                         features,
                         func,
+                        ix_reserved,
                         must_preserve_ix[fi],
                         iy_reserved || !can_use_iy[fi],
                     );

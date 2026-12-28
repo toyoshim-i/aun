@@ -148,6 +148,14 @@ pub fn emit_vmir_compiled_fn(
             uchiguri_addr_to_sym(base.wrapping_add(off as u16))
         }
     });
+    resolved.resolve_callee_param_syms(|cfid, csid| {
+        let addr = layout
+            .slot_addrs
+            .get(&(cfid, csid))
+            .copied()
+            .unwrap_or(layout.ram_end);
+        uchiguri_addr_to_sym(addr)
+    });
 
     let locals_base = layout
         .fn_frames
@@ -236,6 +244,9 @@ pub fn lower_vmir_to_lir(
 
     asm.emit_item(LirItem::Blank).unwrap();
     asm.emit_item(LirItem::Label(func.sym.clone())).unwrap();
+    if func.save_ix {
+        asm.emit_instruction(LirInst::Push(Reg16::IX)).unwrap();
+    }
 
     // Track exact emitted byte offsets per block so backward `Djnz` never overflows Z80's
     // signed 8-bit displacement (`-128..=+127`); out-of-range latches fall back to
@@ -342,6 +353,9 @@ pub fn lower_vmir_to_lir(
                 }
             }
             VmirTerm::Ret { cond, .. } => {
+                if func.save_ix {
+                    asm.emit_instruction(LirInst::Pop(Reg16::IX)).unwrap();
+                }
                 asm.emit_instruction(LirInst::Ret(*cond)).unwrap();
             }
             VmirTerm::Reti => {

@@ -485,6 +485,7 @@ fn vmir_shadow_bank_eliminates_spills_and_respects_partial_allow_regs() {
     let cfg_all = regalloc::RegAllocConfig {
         has_index_regs: true,
         reserved_ix: false,
+        save_ix_if_used: false,
         reserved_iy: false,
         allowed_shadow_mask: RegMask::SHADOW_ALL,
     };
@@ -507,6 +508,7 @@ fn vmir_shadow_bank_eliminates_spills_and_respects_partial_allow_regs() {
     let cfg_part = regalloc::RegAllocConfig {
         has_index_regs: true,
         reserved_ix: false,
+        save_ix_if_used: false,
         reserved_iy: false,
         allowed_shadow_mask: allowed_part,
     };
@@ -584,6 +586,7 @@ fn vmir_shadow_bank_hoists_switches_out_of_pure_alt_loop_and_preserves_condjump_
     let cfg = regalloc::RegAllocConfig {
         has_index_regs: true,
         reserved_ix: false,
+        save_ix_if_used: false,
         reserved_iy: false,
         allowed_shadow_mask: RegMask::SHADOW_AF,
     };
@@ -674,6 +677,7 @@ fn vmir_isel_lowers_real_aun_high_pressure_loop_in_both_modes() {
         &regalloc::RegAllocConfig {
             has_index_regs: true,
             reserved_ix: false,
+            save_ix_if_used: false,
             reserved_iy: false,
             allowed_shadow_mask: RegMask::SHADOW_ALL,
         },
@@ -946,6 +950,7 @@ fn issue990_vmir_eliminates_dead_stores_and_avoids_alt_djnz_trampolines() {
     let cfg = regalloc::RegAllocConfig {
         has_index_regs: true,
         reserved_ix: true,
+        save_ix_if_used: false,
         reserved_iy: false,
         allowed_shadow_mask: RegMask::SHADOW_ALL,
     };
@@ -970,5 +975,101 @@ fn issue990_vmir_eliminates_dead_stores_and_avoids_alt_djnz_trampolines() {
     assert!(
         !text.contains("__aun_ram"),
         "expected zero RAM traffic:\n{text}"
+    );
+}
+
+#[test]
+fn issue990_vmir_isel_covers_switch_mem_params_extern_call_memset_memcpy_and_inline_asm() {
+    let src = r#"
+        target pc88 : z80 {
+            space MainRam @ 0x0100..0x7FFF;
+            stack MainStack @ 0xF000..0xF0FF;
+            allow_regs(AF', BC', DE', HL');
+        }
+        extern "asm" {
+            #[stack(0)]
+            fn ext_add(a: u8 in A, b: u8 in E) -> u8 in A clobbers(AF);
+        }
+        static mut BUF1: [u8; 8] = [0u8; 8];
+        static mut BUF2: [u8; 8] = [0u8; 8];
+
+        #[inline(never)]
+        pub fn wide_callee(a: u8, b: u8, c: u8, d: u8, e: u16) -> u8 {
+            a +% b +% c +% d +% (e as u8)
+        }
+
+        #[inline(never)]
+        pub fn dispatch_and_copy(tag: u8, iters: u8) -> u8 {
+            BUF1 = [0x11u8; 8];
+            BUF2 = BUF1;
+            let mut acc: u8 = BUF2[3];
+            let mut i: u8 = iters;
+            while i > 0u8 {
+                let k: u8 = (acc ^ tag) & 7u8;
+                let step: u8 = match k {
+                    0u8 => ext_add(acc, 1u8),
+                    1u8 => ext_add(acc, 2u8),
+                    2u8 => ext_add(acc, 3u8),
+                    3u8 => ext_add(acc, 4u8),
+                    4u8 => wide_callee(acc, 1u8, 2u8, 3u8, 4u16),
+                    _ => acc +% 5u8,
+                };
+                unsafe {
+                    asm!("nop", clobbers());
+                }
+                acc = step;
+                i = i -% 1u8;
+            }
+            acc
+        }
+
+        pub fn main() -> u8 { dispatch_and_copy(4u8, 2u8) }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front");
+    let mut prep = aun_ir::pipeline::PrepareOptions::from_checks(
+        true, false, false, false, false, false, false,
+    );
+    prep.internalize_whole_program_pub_fns = true;
+    let prepared = aun_ir::pipeline::prepare(&prog, aun_ir::TargetArch::Z80, &prep);
+    let opt_prog = prepared.as_program();
+    let fi = opt_prog
+        .functions
+        .iter()
+        .position(|f| f.name == "dispatch_and_copy")
+        .expect("dispatch_and_copy");
+    let func = &opt_prog.functions[fi];
+    let analysis = crate::analysis::ProgramAnalysis::analyze_with_options(
+        opt_prog,
+        &crate::CompileOptions {
+            no_shadow_regs: true,
+            ..crate::CompileOptions::release()
+        },
+    );
+    let compiled_opt = isel::compile_mir_fn_via_vmir(
+        opt_prog,
+        func,
+        &analysis.fns[fi],
+        &analysis.fns,
+        &analysis.fn_clobbers,
+        &regalloc::RegAllocConfig {
+            has_index_regs: true,
+            reserved_ix: false,
+            save_ix_if_used: true,
+            reserved_iy: false,
+            allowed_shadow_mask: RegMask::SHADOW_ALL,
+        },
+        false,
+        false,
+    )
+    .expect("compile_mir_fn_via_vmir err");
+    let (compiled, _, _) = compiled_opt.unwrap_or_else(|| {
+        panic!(
+            "dispatch_and_copy bailed out! fa.ix_in_reg={} has_fast={} blocks={:#?}",
+            analysis.fns[fi].ix_in_reg, analysis.fns[fi].has_ix_static_fast_entry, func.blocks
+        )
+    });
+    assert!(
+        !compiled.vmir.blocks.is_empty(),
+        "expected lowered VMIR blocks"
     );
 }

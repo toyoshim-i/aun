@@ -432,6 +432,147 @@ impl<'a> IselCtx<'a> {
             }
         }
     }
+
+    pub(super) fn lower_switch(
+        &mut self,
+        sw: &SwitchTerm,
+        insts: &mut Vec<VmirInst>,
+    ) -> Option<VmirTerm> {
+        let default_vbb = self.bb_map[&sw.default_bb];
+        if sw.cases.is_empty() {
+            return Some(VmirTerm::Jump(default_vbb));
+        }
+        let w = is_scalar_1_or_2(self.program, &sw.ty)?;
+        let alloc_vbb = |this: &mut Self| -> VBlockId {
+            let id = VBlockId(this.next_vbid);
+            this.next_vbid += 1;
+            id
+        };
+
+        match w {
+            VRegWidth::W8 => {
+                let discr_v = self.materialize_vreg(sw.discr, insts)?;
+                let n = sw.cases.len();
+                let mut next_ids = Vec::with_capacity(n);
+                for i in 0..n {
+                    if i + 1 < n {
+                        next_ids.push(alloc_vbb(self));
+                    } else {
+                        next_ids.push(default_vbb);
+                    }
+                }
+                let mut first_term = None;
+                for (i, &(val, tgt)) in sw.cases.iter().enumerate() {
+                    let tgt_vbb = self.bb_map[&tgt];
+                    let else_vbb = next_ids[i];
+                    let a = self.vmir.new_vreg(RegClass::Acc8);
+                    let cmp_insts = vec![
+                        VmirInst::Mov8 {
+                            dst: a,
+                            src: discr_v,
+                        },
+                        VmirInst::Alu8 {
+                            op: AluOp8::Cp,
+                            dst: None,
+                            lhs: a,
+                            rhs: VOp8::Imm(val as u8),
+                        },
+                    ];
+                    let term = VmirTerm::CondJump {
+                        cond: Cond::Z,
+                        then_bb: tgt_vbb,
+                        else_bb: else_vbb,
+                    };
+                    if i == 0 {
+                        insts.extend(cmp_insts);
+                        first_term = Some(term);
+                    } else {
+                        self.extra_blocks.push(VmirBlock {
+                            id: next_ids[i - 1],
+                            label: None,
+                            insts: cmp_insts,
+                            term,
+                        });
+                    }
+                }
+                first_term
+            }
+            VRegWidth::W16 => {
+                let discr_v = self.materialize_vreg(sw.discr, insts)?;
+                let hi = self.vmir.new_vreg(RegClass::Gpr8);
+                let lo = self.vmir.new_vreg(RegClass::Gpr8);
+                insts.push(VmirInst::PairSplit {
+                    hi,
+                    lo,
+                    src: discr_v,
+                });
+                let n = sw.cases.len();
+                let mut next_ids = Vec::with_capacity(n);
+                for i in 0..n {
+                    if i + 1 < n {
+                        next_ids.push(alloc_vbb(self));
+                    } else {
+                        next_ids.push(default_vbb);
+                    }
+                }
+                let mut first_term = None;
+                for (i, &(val, tgt)) in sw.cases.iter().enumerate() {
+                    let tgt_vbb = self.bb_map[&tgt];
+                    let else_vbb = next_ids[i];
+                    let hi_vbb = alloc_vbb(self);
+                    let w16 = val as u16;
+                    let a_lo = self.vmir.new_vreg(RegClass::Acc8);
+                    let lo_insts = vec![
+                        VmirInst::Mov8 { dst: a_lo, src: lo },
+                        VmirInst::Alu8 {
+                            op: AluOp8::Cp,
+                            dst: None,
+                            lhs: a_lo,
+                            rhs: VOp8::Imm((w16 & 0xFF) as u8),
+                        },
+                    ];
+                    let lo_term = VmirTerm::CondJump {
+                        cond: Cond::Z,
+                        then_bb: hi_vbb,
+                        else_bb: else_vbb,
+                    };
+                    let a_hi = self.vmir.new_vreg(RegClass::Acc8);
+                    let hi_insts = vec![
+                        VmirInst::Mov8 { dst: a_hi, src: hi },
+                        VmirInst::Alu8 {
+                            op: AluOp8::Cp,
+                            dst: None,
+                            lhs: a_hi,
+                            rhs: VOp8::Imm((w16 >> 8) as u8),
+                        },
+                    ];
+                    let hi_term = VmirTerm::CondJump {
+                        cond: Cond::Z,
+                        then_bb: tgt_vbb,
+                        else_bb: else_vbb,
+                    };
+                    if i == 0 {
+                        insts.extend(lo_insts);
+                        first_term = Some(lo_term);
+                    } else {
+                        self.extra_blocks.push(VmirBlock {
+                            id: next_ids[i - 1],
+                            label: None,
+                            insts: lo_insts,
+                            term: lo_term,
+                        });
+                    }
+                    self.extra_blocks.push(VmirBlock {
+                        id: hi_vbb,
+                        label: None,
+                        insts: hi_insts,
+                        term: hi_term,
+                    });
+                }
+                first_term
+            }
+        }
+    }
 }
 
 pub(super) struct FusedBranchCmp {

@@ -435,11 +435,98 @@ impl<'a> IselCtx<'a> {
     ) -> Option<()> {
         let w = is_scalar_1_or_2(self.program, ty)?;
         let signed = is_signed_int(ty);
-        if signed && w != VRegWidth::W8 {
-            return None;
+        self.val_width.insert(dst, VRegWidth::W8);
+
+        // Branchless `Eq` / `Ne` for both 8-bit and 16-bit values.
+        if matches!(op, IrBinOp::Eq | IrBinOp::Ne) {
+            let diff_a = match w {
+                VRegWidth::W8 => {
+                    let a = self.materialize_acc8(lhs, insts)?;
+                    let b = self.materialize_vop8(rhs)?;
+                    if matches!(b, VOp8::Imm(0)) {
+                        a
+                    } else {
+                        let d = self.vmir.new_vreg(RegClass::Acc8);
+                        insts.push(VmirInst::Alu8 {
+                            op: AluOp8::Xor,
+                            dst: Some(d),
+                            lhs: a,
+                            rhs: b,
+                        });
+                        d
+                    }
+                }
+                VRegWidth::W16 => {
+                    let vl = self.materialize_vreg(lhs, insts)?;
+                    let vr = self.materialize_vreg(rhs, insts)?;
+                    let hl = self.vmir.new_vreg(RegClass::Hl16);
+                    insts.push(VmirInst::Mov16 { dst: hl, src: vl });
+                    let rr = self.vmir.new_vreg(RegClass::BcDe16);
+                    insts.push(VmirInst::Mov16 { dst: rr, src: vr });
+                    insts.push(VmirInst::ClearCarry);
+                    let diff16 = self.vmir.new_vreg(RegClass::Hl16);
+                    insts.push(VmirInst::SbcHl {
+                        dst: diff16,
+                        lhs: hl,
+                        rhs: rr,
+                    });
+                    let hi = self.vmir.new_vreg(RegClass::Gpr8);
+                    let lo = self.vmir.new_vreg(RegClass::Gpr8);
+                    insts.push(VmirInst::PairSplit {
+                        hi,
+                        lo,
+                        src: diff16,
+                    });
+                    let a0 = self.vmir.new_vreg(RegClass::Acc8);
+                    insts.push(VmirInst::Mov8 { dst: a0, src: hi });
+                    let d = self.vmir.new_vreg(RegClass::Acc8);
+                    insts.push(VmirInst::Alu8 {
+                        op: AluOp8::Or,
+                        dst: Some(d),
+                        lhs: a0,
+                        rhs: VOp8::VReg(lo),
+                    });
+                    d
+                }
+            };
+            // `cp 1` sets C=1 iff `diff_a == 0` (`Eq`); `neg` sets C=1 iff `diff_a != 0` (`Ne`).
+            let flag_a = if op == IrBinOp::Eq {
+                insts.push(VmirInst::Alu8 {
+                    op: AluOp8::Cp,
+                    dst: None,
+                    lhs: diff_a,
+                    rhs: VOp8::Imm(1),
+                });
+                diff_a
+            } else {
+                let n = self.vmir.new_vreg(RegClass::Acc8);
+                insts.push(VmirInst::Neg {
+                    dst: n,
+                    src: diff_a,
+                });
+                n
+            };
+            let mask = self.vmir.new_vreg(RegClass::Acc8);
+            insts.push(VmirInst::Alu8 {
+                op: AluOp8::Sbc,
+                dst: Some(mask),
+                lhs: flag_a,
+                rhs: VOp8::VReg(flag_a),
+            });
+            let bit = self.vmir.new_vreg(RegClass::Acc8);
+            insts.push(VmirInst::Alu8 {
+                op: AluOp8::And,
+                dst: Some(bit),
+                lhs: mask,
+                rhs: VOp8::Imm(1),
+            });
+            let out = self.vmir.new_vreg(RegClass::Any8);
+            insts.push(VmirInst::Mov8 { dst: out, src: bit });
+            self.vals.insert(dst, ValBinding::VReg(out));
+            return Some(());
         }
-        // Only handle `<` / `>=` / `>` / `<=` branchlessly via `sbc a, a` (`C` flag)
-        // to avoid splitting mid-block CFGs inside `lower_inst`.
+
+        // Branchless ordered comparisons `<` / `>=` / `>` / `<=` via `C` flag (`sbc a, a`).
         let (a_val, b_val, invert) = match op {
             IrBinOp::Lt => (lhs, rhs, false),
             IrBinOp::Ge => (lhs, rhs, true),
@@ -447,7 +534,6 @@ impl<'a> IselCtx<'a> {
             IrBinOp::Le => (rhs, lhs, true),
             _ => return None,
         };
-        self.val_width.insert(dst, VRegWidth::W8);
         match w {
             VRegWidth::W8 => {
                 let (a, b) = if signed {
@@ -517,7 +603,84 @@ impl<'a> IselCtx<'a> {
                 self.vals.insert(dst, ValBinding::VReg(out));
                 Some(())
             }
-            VRegWidth::W16 => None,
+            VRegWidth::W16 => {
+                // Convert signed i16 to order-preserving unsigned u16 by flipping bit 15 (`^ 0x8000`).
+                let bias_sign16 = |this: &mut Self, v: VReg, insts: &mut Vec<VmirInst>| -> VReg {
+                    if !signed {
+                        return v;
+                    }
+                    let hi = this.vmir.new_vreg(RegClass::Gpr8);
+                    let lo = this.vmir.new_vreg(RegClass::Gpr8);
+                    insts.push(VmirInst::PairSplit { hi, lo, src: v });
+                    let a0 = this.vmir.new_vreg(RegClass::Acc8);
+                    insts.push(VmirInst::Mov8 { dst: a0, src: hi });
+                    let ax = this.vmir.new_vreg(RegClass::Acc8);
+                    insts.push(VmirInst::Alu8 {
+                        op: AluOp8::Xor,
+                        dst: Some(ax),
+                        lhs: a0,
+                        rhs: VOp8::Imm(0x80),
+                    });
+                    let hi2 = this.vmir.new_vreg(RegClass::Gpr8);
+                    insts.push(VmirInst::Mov8 { dst: hi2, src: ax });
+                    let out = this.vmir.new_vreg(RegClass::Gpr16);
+                    insts.push(VmirInst::PairJoin {
+                        dst: out,
+                        hi: hi2,
+                        lo,
+                    });
+                    out
+                };
+                let va = self.materialize_vreg(a_val, insts)?;
+                let vb = self.materialize_vreg(b_val, insts)?;
+                let va_u = bias_sign16(self, va, insts);
+                let vb_u = bias_sign16(self, vb, insts);
+                let hl = self.vmir.new_vreg(RegClass::Hl16);
+                insts.push(VmirInst::Mov16 { dst: hl, src: va_u });
+                let rr = self.vmir.new_vreg(RegClass::BcDe16);
+                insts.push(VmirInst::Mov16 { dst: rr, src: vb_u });
+                // Materialize `dummy = 1` BEFORE `ClearCarry`/`SbcHl` so:
+                // 1) `shadow_bank` switches `AF` to `dummy`'s bank before `SbcHl` sets `C`,
+                //    guaranteeing zero `ex af, af'` between `SbcHl` and `sbc a, a`.
+                // 2) `val = 1` (never `0`) prevents any peephole `ld a, 0 -> xor a` carry clobber.
+                let dummy = self.vmir.new_vreg(RegClass::Acc8);
+                insts.push(VmirInst::Const8 { dst: dummy, val: 1 });
+                insts.push(VmirInst::ClearCarry);
+                let diff16 = self.vmir.new_vreg(RegClass::Hl16);
+                insts.push(VmirInst::SbcHl {
+                    dst: diff16,
+                    lhs: hl,
+                    rhs: rr,
+                });
+                let mask = self.vmir.new_vreg(RegClass::Acc8);
+                insts.push(VmirInst::Alu8 {
+                    op: AluOp8::Sbc,
+                    dst: Some(mask),
+                    lhs: dummy,
+                    rhs: VOp8::VReg(dummy),
+                });
+                let mut bit = self.vmir.new_vreg(RegClass::Acc8);
+                insts.push(VmirInst::Alu8 {
+                    op: AluOp8::And,
+                    dst: Some(bit),
+                    lhs: mask,
+                    rhs: VOp8::Imm(1),
+                });
+                if invert {
+                    let inv = self.vmir.new_vreg(RegClass::Acc8);
+                    insts.push(VmirInst::Alu8 {
+                        op: AluOp8::Xor,
+                        dst: Some(inv),
+                        lhs: bit,
+                        rhs: VOp8::Imm(1),
+                    });
+                    bit = inv;
+                }
+                let out = self.vmir.new_vreg(RegClass::Any8);
+                insts.push(VmirInst::Mov8 { dst: out, src: bit });
+                self.vals.insert(dst, ValBinding::VReg(out));
+                Some(())
+            }
         }
     }
 

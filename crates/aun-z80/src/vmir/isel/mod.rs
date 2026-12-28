@@ -102,6 +102,9 @@ fn abi_param_loc(
     param_idx: usize,
 ) -> Option<PhysLoc> {
     let sz = program.type_size(&func.locals[param_idx].ty);
+    if fa.ix_in_reg && fa.ix_param_slot == Some(param_idx as SlotId) && sz == 2 {
+        return Some(PhysLoc::Reg16(PhysReg16::IX));
+    }
     if param_idx == 0 {
         return match sz {
             1 => Some(PhysLoc::Reg8(PhysReg8::A)),
@@ -188,6 +191,10 @@ struct IselCtx<'a> {
     direct_load_vals: HashSet<ValueId>,
     /// Memory-passed non-escaping parameters `(slot, pinned_frame_slot, vreg)` loaded at `bb0`.
     mem_param_slots: Vec<(SlotId, FrameSlotId, VReg)>,
+    /// Next synthetic block ID for multi-block lowerings (e.g. `Terminator::Switch`).
+    next_vbid: u32,
+    /// Additional synthetic blocks generated during terminator lowering.
+    extra_blocks: Vec<VmirBlock>,
 }
 
 /// Lowers `func` from MIR to an unallocated [`VmirFunction`], returning `None` if `func` uses
@@ -231,7 +238,6 @@ pub fn lower_mir_to_vmir_with_index(
         || func.is_fixed_abi
         || !func.fixed_abi_stack_params.is_empty()
         || fa.is_abs_i16_leaf
-        || fa.ix_in_reg
         || fa.has_ix_static_fast_entry
         || func.name.starts_with("__aun_bcd_")
     {
@@ -260,11 +266,14 @@ pub fn lower_mir_to_vmir_with_index(
                 *use_counts.entry(v).or_insert(0) += 1;
             });
         }
-        match bb.term {
+        match &bb.term {
             Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
-                *use_counts.entry(v).or_insert(0) += 1;
+                *use_counts.entry(*v).or_insert(0) += 1;
             }
-            Terminator::Switch(_) => return None,
+            Terminator::Switch(sw) => {
+                is_scalar_1_or_2(program, &sw.ty)?;
+                *use_counts.entry(sw.discr).or_insert(0) += 1;
+            }
             _ => {}
         }
     }
@@ -390,10 +399,15 @@ pub fn lower_mir_to_vmir_with_index(
                 }
             });
         }
-        match bb.term {
+        match &bb.term {
             Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
-                if def_bb.get(&v).copied() != Some(bi) {
-                    used_outside_def_bb.insert(v);
+                if def_bb.get(v).copied() != Some(bi) {
+                    used_outside_def_bb.insert(*v);
+                }
+            }
+            Terminator::Switch(sw) => {
+                if def_bb.get(&sw.discr).copied() != Some(bi) {
+                    used_outside_def_bb.insert(sw.discr);
                 }
             }
             _ => {}
@@ -407,9 +421,12 @@ pub fn lower_mir_to_vmir_with_index(
                 last_use.insert(v, ii);
             });
         }
-        match bb.term {
+        match &bb.term {
             Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
-                last_use.insert(v, bb.insts.len());
+                last_use.insert(*v, bb.insts.len());
+            }
+            Terminator::Switch(sw) => {
+                last_use.insert(sw.discr, bb.insts.len());
             }
             _ => {}
         }
@@ -457,6 +474,7 @@ pub fn lower_mir_to_vmir_with_index(
         }
     }
 
+    let next_vbid = func.blocks.len() as u32;
     let mut ctx = IselCtx {
         program,
         func,
@@ -475,6 +493,8 @@ pub fn lower_mir_to_vmir_with_index(
         use_counts,
         direct_load_vals,
         mem_param_slots,
+        next_vbid,
+        extra_blocks: Vec::new(),
     };
 
     ctx.lower_all_blocks()?;
@@ -742,6 +762,7 @@ impl<'a> IselCtx<'a> {
         }
 
         self.vmir.blocks = lowered.into_iter().flatten().collect();
+        self.vmir.blocks.append(&mut self.extra_blocks);
         Some(())
     }
 
@@ -750,14 +771,14 @@ impl<'a> IselCtx<'a> {
         term: &Terminator,
         insts: &mut Vec<VmirInst>,
     ) -> Option<VmirTerm> {
-        match *term {
-            Terminator::Goto(target) => Some(VmirTerm::Jump(self.bb_map[&target])),
+        match term {
+            Terminator::Goto(target) => Some(VmirTerm::Jump(self.bb_map[target])),
             Terminator::Branch {
                 cond,
                 then_bb,
                 else_bb,
             } => {
-                let a = self.materialize_acc8(cond, insts)?;
+                let a = self.materialize_acc8(*cond, insts)?;
                 insts.push(VmirInst::Alu8 {
                     op: AluOp8::Or,
                     dst: None,
@@ -766,13 +787,13 @@ impl<'a> IselCtx<'a> {
                 });
                 Some(VmirTerm::CondJump {
                     cond: Cond::NZ,
-                    then_bb: self.bb_map[&then_bb],
-                    else_bb: self.bb_map[&else_bb],
+                    then_bb: self.bb_map[then_bb],
+                    else_bb: self.bb_map[else_bb],
                 })
             }
             Terminator::Return(val) => {
                 let mut vals = Vec::new();
-                if let Some(v) = val {
+                if let Some(v) = *val {
                     let loc = abi_ret_loc(self.program, &self.func.ret_ty)??;
                     let vr = self.materialize_vreg(v, insts)?;
                     vals.push((vr, loc));
@@ -780,7 +801,7 @@ impl<'a> IselCtx<'a> {
                 Some(VmirTerm::Ret { cond: None, vals })
             }
             Terminator::Unreachable => Some(VmirTerm::Unreachable),
-            Terminator::Switch(_) => None,
+            Terminator::Switch(sw) => self.lower_switch(sw, insts),
         }
     }
 }

@@ -19,8 +19,11 @@ use std::collections::{HashMap, HashSet};
 pub struct RegAllocConfig {
     /// `true` when `IX`/`IY` exist (`false` on `z80(sm83)`).
     pub has_index_regs: bool,
-    /// `true` when `IX` must be preserved for callers (e.g. legacy caller holds live `IX`).
+    /// `true` when `IX` is completely forbidden (e.g. target `reserved_regs(IX)`).
     pub reserved_ix: bool,
+    /// `true` when `IX` is callee-saved: allocator may use `IX`, and lowering emits
+    /// `push ix` / `pop ix` whenever `IX` is actually modified.
+    pub save_ix_if_used: bool,
     /// `true` when `IY` is reserved by target `reserved_regs(IY)` or callers.
     pub reserved_iy: bool,
     /// Shadow registers permitted for allocation (`RegMask::NONE` in default / `--no-shadow-regs`).
@@ -33,6 +36,7 @@ impl RegAllocConfig {
         Self {
             has_index_regs,
             reserved_ix: false,
+            save_ix_if_used: false,
             reserved_iy,
             allowed_shadow_mask: RegMask::NONE,
         }
@@ -48,21 +52,25 @@ impl RegAllocConfig {
         Self {
             has_index_regs: features.has_index_regs,
             reserved_ix,
+            save_ix_if_used: false,
             reserved_iy,
             allowed_shadow_mask: eff_shadow,
         }
     }
 
-    /// Derives allocator capabilities for a specific `func`, honoring per-function `#[allow_regs(...)]`.
+    /// Derives allocator capabilities for a specific `func`, honoring per-function `#[allow_regs(...)]`
+    /// and callee-saved `IX` preservation (`must_preserve_ix`) without banning `IX`.
     pub fn from_features_for_fn(
         features: Z80FeatureSet,
         func: &aun_ir::IrFunction,
-        reserved_ix: bool,
+        ix_reserved_by_target: bool,
+        must_preserve_ix: bool,
         reserved_iy: bool,
     ) -> Self {
         Self {
             has_index_regs: features.has_index_regs,
-            reserved_ix,
+            reserved_ix: ix_reserved_by_target,
+            save_ix_if_used: !ix_reserved_by_target && must_preserve_ix && features.has_index_regs,
             reserved_iy,
             allowed_shadow_mask: features.fn_allowed_shadow_mask(func),
         }
@@ -98,6 +106,20 @@ pub fn allocate_vregs(
     }
 
     let mut stats = RegAllocStats::default();
+    let has_cond_ret = func
+        .blocks
+        .iter()
+        .any(|bb| matches!(bb.term, VmirTerm::Ret { cond: Some(_), .. }));
+    let eff_cfg = if cfg.save_ix_if_used && has_cond_ret {
+        RegAllocConfig {
+            reserved_ix: true,
+            save_ix_if_used: false,
+            ..*cfg
+        }
+    } else {
+        *cfg
+    };
+    let cfg = &eff_cfg;
     normalize_abi_boundaries(func);
     eliminate_dead_pure_defs(func);
 
@@ -135,6 +157,12 @@ pub fn allocate_vregs(
                 .filter(|loc| loc.mask().intersects(RegMask::SHADOW_ALL))
                 .count() as u32;
             func.clobber_mask = func.compute_allocated_clobbers();
+            if cfg.save_ix_if_used && func.clobber_mask.contains(RegMask::IX) {
+                func.save_ix = true;
+                func.clobber_mask = RegMask(func.clobber_mask.0 & !RegMask::IX.0);
+            } else {
+                func.save_ix = false;
+            }
             if let Err(errs) = verify::verify_vmir(func, true) {
                 return Err(format!(
                     "post-regalloc VMIR verification failed for `{}`:\n{}",
@@ -1393,6 +1421,17 @@ fn color_graph(
                     score -= 6_000;
                 } else {
                     score -= 2_500;
+                }
+            }
+            if cfg.save_ix_if_used && cand == PhysLoc::Reg16(PhysReg16::IX) {
+                // Callee-saved `IX` pays `push ix`/`pop ix` (4B/29T) plus DD-prefix costs on
+                // every access: use it freely for `Index16` (`disp != 0`), but prefer shadow
+                // GPRs (`exx` + `(hl)` = 21T vs `(ix+0)` = 29T) before paying `push ix` for
+                // non-indexed values — while still preferring `IX` over spilling to RAM.
+                if b_class[r] == RegClass::Index16 {
+                    score -= 40;
+                } else {
+                    score -= 3_000;
                 }
             }
             // Prefer HL/DE/BC over IX/IY for low-weight non-indexed pointers so one-shot

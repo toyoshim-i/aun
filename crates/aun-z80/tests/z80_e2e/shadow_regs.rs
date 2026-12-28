@@ -789,6 +789,7 @@ fn vmir_shadow_bank_executes_identically_and_reduces_spills_and_tstates_on_z80_v
         run_variant(RegAllocConfig {
             has_index_regs: true,
             reserved_ix: false,
+            save_ix_if_used: false,
             reserved_iy: false,
             allowed_shadow_mask: RegMask::SHADOW_ALL,
         });

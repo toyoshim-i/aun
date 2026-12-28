@@ -560,16 +560,32 @@ impl<'a> IselCtx<'a> {
                 let callee_fa = self.all_fns.get(*func as usize)?;
                 if callee.is_fixed_abi
                     || !callee.fixed_abi_stack_params.is_empty()
-                    || callee_fa.ix_in_reg
-                    || callee_fa.has_ix_static_fast_entry
+                    || callee_fa.uses_ix_static_only_fast(self.check_bounds)
                 {
                     return None;
                 }
                 let mut v_args = Vec::with_capacity(args.len());
                 for (pi, &av) in args.iter().enumerate() {
-                    let loc = abi_param_loc(self.program, callee, callee_fa, pi)?;
-                    let vr = self.materialize_vreg(av, insts)?;
-                    v_args.push((vr, loc));
+                    if let Some(loc) = abi_param_loc(self.program, callee, callee_fa, pi) {
+                        let vr = self.materialize_vreg(av, insts)?;
+                        v_args.push((vr, loc));
+                    } else {
+                        // Memory-passed parameter written directly to callee's Uchiguri param slot.
+                        let p_local = callee.locals.get(pi)?;
+                        let pw = is_scalar_1_or_2(self.program, &p_local.ty)?;
+                        let addr =
+                            SymExpr::Sym(format!("__aun_vmir_p{}_{}", callee.id, p_local.id));
+                        match pw {
+                            VRegWidth::W8 => {
+                                let a = self.materialize_acc8(av, insts)?;
+                                insts.push(VmirInst::StoreMem8 { addr, src: a });
+                            }
+                            VRegWidth::W16 => {
+                                let vr = self.materialize_vreg(av, insts)?;
+                                insts.push(VmirInst::StoreMem16 { addr, src: vr });
+                            }
+                        }
+                    }
                 }
                 let mut v_rets = Vec::new();
                 if let Some(d) = *dst {
@@ -594,6 +610,190 @@ impl<'a> IselCtx<'a> {
                     rets: v_rets,
                     clobbers: clob,
                 });
+                Some(())
+            }
+            IrInst::ExternCall {
+                dst,
+                extern_fn,
+                args,
+            } => {
+                let ef = self.program.externs.get(*extern_fn as usize)?;
+                if args.len() != ef.params.len() {
+                    return None;
+                }
+                let mut v_args = Vec::with_capacity(args.len());
+                for (i, &av) in args.iter().enumerate() {
+                    let (_, ref pty, ref preg) = ef.params[i];
+                    let pw = is_scalar_1_or_2(self.program, pty)?;
+                    let loc = parse_z80_phys_loc(preg, pw)?;
+                    let vr = self.materialize_vreg(av, insts)?;
+                    v_args.push((vr, loc));
+                }
+                let mut v_rets = Vec::new();
+                if let Some(d) = *dst {
+                    let (rty, rreg) = ef.ret.as_ref()?;
+                    let rw = is_scalar_1_or_2(self.program, rty)?;
+                    let rloc = parse_z80_phys_loc(rreg, rw)?;
+                    self.val_width.insert(d, rw);
+                    let rv = self.vmir.new_vreg(match rw {
+                        VRegWidth::W8 => RegClass::Any8,
+                        VRegWidth::W16 => RegClass::Any16,
+                    });
+                    v_rets.push((rv, rloc));
+                    self.vals.insert(d, ValBinding::VReg(rv));
+                }
+                let target = if let Some(addr) = ef.fixed_addr {
+                    format!("0x{:04X}", addr as u16)
+                } else {
+                    ef.name.clone()
+                };
+                let clob = crate::regalloc::extern_clobber_mask(ef);
+                insts.push(VmirInst::Call {
+                    target,
+                    args: v_args,
+                    rets: v_rets,
+                    clobbers: clob,
+                });
+                Some(())
+            }
+            IrInst::MemCopy {
+                dst_addr,
+                src_addr,
+                len,
+            } => {
+                if *len == 0 {
+                    return Some(());
+                }
+                if *len == 1 {
+                    let src = self.materialize_vreg(*src_addr, insts)?;
+                    let dst = self.materialize_vreg(*dst_addr, insts)?;
+                    let tmp = self.vmir.new_vreg(RegClass::Acc8);
+                    insts.push(VmirInst::LoadInd8 {
+                        dst: tmp,
+                        base: src,
+                        disp: 0,
+                    });
+                    insts.push(VmirInst::StoreInd8 {
+                        base: dst,
+                        disp: 0,
+                        src: VOp8::VReg(tmp),
+                    });
+                    return Some(());
+                }
+                let src = self.materialize_vreg(*src_addr, insts)?;
+                let dst = self.materialize_vreg(*dst_addr, insts)?;
+                let cnt = self.vmir.new_vreg(RegClass::Any16);
+                insts.push(VmirInst::Const16 {
+                    dst: cnt,
+                    val: SymExpr::Addr(*len),
+                });
+                insts.push(VmirInst::InlineAsm {
+                    template: "ldir".to_string(),
+                    uses: vec![
+                        (src, PhysLoc::Reg16(PhysReg16::HL)),
+                        (dst, PhysLoc::Reg16(PhysReg16::DE)),
+                        (cnt, PhysLoc::Reg16(PhysReg16::BC)),
+                    ],
+                    defs: Vec::new(),
+                    clobbers: RegMask::BC.union(RegMask::DE).union(RegMask::HL),
+                });
+                Some(())
+            }
+            IrInst::MemSet { dst_addr, val, len } => {
+                if *len == 0 {
+                    return Some(());
+                }
+                let dst = self.materialize_vreg(*dst_addr, insts)?;
+                let vop = self.materialize_vop8(*val)?;
+                insts.push(VmirInst::StoreInd8 {
+                    base: dst,
+                    disp: 0,
+                    src: vop,
+                });
+                if *len >= 2 {
+                    let dst1 = self.emit_ptr_add_const(dst, 1, insts);
+                    let cnt = self.vmir.new_vreg(RegClass::Any16);
+                    insts.push(VmirInst::Const16 {
+                        dst: cnt,
+                        val: SymExpr::Addr(*len - 1),
+                    });
+                    insts.push(VmirInst::InlineAsm {
+                        template: "ldir".to_string(),
+                        uses: vec![
+                            (dst, PhysLoc::Reg16(PhysReg16::HL)),
+                            (dst1, PhysLoc::Reg16(PhysReg16::DE)),
+                            (cnt, PhysLoc::Reg16(PhysReg16::BC)),
+                        ],
+                        defs: Vec::new(),
+                        clobbers: RegMask::BC.union(RegMask::DE).union(RegMask::HL),
+                    });
+                }
+                Some(())
+            }
+            IrInst::InlineAsm(asm) => {
+                if !asm.outputs.is_empty() {
+                    return None;
+                }
+                // Keep branch/label-bearing inline asm on legacy codegen.
+                if asm.template.contains(':') {
+                    return None;
+                }
+                let mut uses = Vec::with_capacity(asm.inputs.len());
+                for (reg, val, ty) in &asm.inputs {
+                    let w = is_scalar_1_or_2(self.program, ty)?;
+                    let loc = parse_z80_phys_loc(reg, w)?;
+                    let vr = self.materialize_vreg(*val, insts)?;
+                    uses.push((vr, loc));
+                }
+                let mut defs = Vec::new();
+                if let Some((reg, out_v, ty)) = &asm.dst {
+                    let w = is_scalar_1_or_2(self.program, ty)?;
+                    let loc = parse_z80_phys_loc(reg, w)?;
+                    self.val_width.insert(*out_v, w);
+                    let rv = self.vmir.new_vreg(match w {
+                        VRegWidth::W8 => RegClass::Any8,
+                        VRegWidth::W16 => RegClass::Any16,
+                    });
+                    defs.push((rv, loc));
+                    self.vals.insert(*out_v, ValBinding::VReg(rv));
+                }
+                let clobbers = crate::regalloc::inline_asm_clobber_mask(
+                    &asm.template,
+                    &asm.inputs,
+                    &asm.outputs,
+                    &asm.dst,
+                    &asm.clobbers,
+                );
+                insts.push(VmirInst::InlineAsm {
+                    template: asm.template.clone(),
+                    uses,
+                    defs,
+                    clobbers,
+                });
+                Some(())
+            }
+            IrInst::CriticalEnter => {
+                let has_custom = self.program.target.as_ref().is_some_and(|t| {
+                    t.interrupt_controllers
+                        .iter()
+                        .any(|ic| !ic.disable_asm.is_empty())
+                });
+                if has_custom {
+                    return None;
+                }
+                insts.push(VmirInst::Di);
+                Some(())
+            }
+            IrInst::CriticalExit => {
+                let has_custom = self.program.target.as_ref().is_some_and(|t| {
+                    t.interrupt_controllers
+                        .iter()
+                        .any(|ic| !ic.enable_asm.is_empty())
+                });
+                if has_custom {
+                    return None;
+                }
+                insts.push(VmirInst::Ei);
                 Some(())
             }
             IrInst::PortIn { dst, port } => {
@@ -622,5 +822,24 @@ impl<'a> IselCtx<'a> {
             }
             _ => None,
         }
+    }
+}
+
+fn parse_z80_phys_loc(reg: &str, w: VRegWidth) -> Option<PhysLoc> {
+    let r = reg.trim().to_ascii_lowercase();
+    match (w, r.as_str()) {
+        (VRegWidth::W8, "a") => Some(PhysLoc::Reg8(PhysReg8::A)),
+        (VRegWidth::W8, "b") => Some(PhysLoc::Reg8(PhysReg8::B)),
+        (VRegWidth::W8, "c") => Some(PhysLoc::Reg8(PhysReg8::C)),
+        (VRegWidth::W8, "d") => Some(PhysLoc::Reg8(PhysReg8::D)),
+        (VRegWidth::W8, "e") => Some(PhysLoc::Reg8(PhysReg8::E)),
+        (VRegWidth::W8, "h") => Some(PhysLoc::Reg8(PhysReg8::H)),
+        (VRegWidth::W8, "l") => Some(PhysLoc::Reg8(PhysReg8::L)),
+        (VRegWidth::W16, "bc") => Some(PhysLoc::Reg16(PhysReg16::BC)),
+        (VRegWidth::W16, "de") => Some(PhysLoc::Reg16(PhysReg16::DE)),
+        (VRegWidth::W16, "hl") => Some(PhysLoc::Reg16(PhysReg16::HL)),
+        (VRegWidth::W16, "ix") => Some(PhysLoc::Reg16(PhysReg16::IX)),
+        (VRegWidth::W16, "iy") => Some(PhysLoc::Reg16(PhysReg16::IY)),
+        _ => None,
     }
 }

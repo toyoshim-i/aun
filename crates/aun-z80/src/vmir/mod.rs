@@ -1000,6 +1000,8 @@ pub struct VmirFunction {
     pub clobber_mask: RegMask,
     /// `true` once lazy bank-switching (`ExAf`/`Exx`) has been inserted (`4.4.3c`).
     pub bank_switched: bool,
+    /// When `true`, emit callee-saved `push ix` at function entry and `pop ix` before every `ret`.
+    pub save_ix: bool,
 }
 
 impl VmirFunction {
@@ -1015,6 +1017,7 @@ impl VmirFunction {
             allocated: HashMap::new(),
             clobber_mask: RegMask::NONE,
             bank_switched: false,
+            save_ix: false,
         }
     }
 
@@ -1145,6 +1148,48 @@ impl VmirFunction {
             };
             if let Some((gid, off)) = parsed {
                 *expr = resolve(gid, off);
+            }
+        };
+        for bb in &mut self.blocks {
+            for inst in &mut bb.insts {
+                match inst {
+                    VmirInst::Const16 { val, .. } => rewrite_sym(val),
+                    VmirInst::LoadMem8 { addr, .. }
+                    | VmirInst::StoreMem8 { addr, .. }
+                    | VmirInst::LoadMem16 { addr, .. }
+                    | VmirInst::StoreMem16 { addr, .. } => rewrite_sym(addr),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Rewrites abstract callee memory-parameter placeholders (`__aun_vmir_p{fid}_{slot}`) into
+    /// concrete *Uchiguri* parameter slot addresses once layout is finalized.
+    pub fn resolve_callee_param_syms(&mut self, mut resolve: impl FnMut(u32, u32) -> SymExpr) {
+        let mut rewrite_sym = |expr: &mut SymExpr| {
+            let parsed = match expr {
+                SymExpr::Sym(s) => s.strip_prefix("__aun_vmir_p").and_then(|rest| {
+                    let (f, sl) = rest.split_once('_')?;
+                    Some((f.parse::<u32>().ok()?, sl.parse::<u32>().ok()?, 0i16))
+                }),
+                SymExpr::SymOffset(s, off) => s.strip_prefix("__aun_vmir_p").and_then(|rest| {
+                    let (f, sl) = rest.split_once('_')?;
+                    Some((f.parse::<u32>().ok()?, sl.parse::<u32>().ok()?, *off))
+                }),
+                SymExpr::Addr(_) => None,
+            };
+            if let Some((fid, sid, off)) = parsed {
+                let base = resolve(fid, sid);
+                *expr = if off == 0 {
+                    base
+                } else {
+                    match base {
+                        SymExpr::Addr(a) => SymExpr::Addr(a.wrapping_add(off as u16)),
+                        SymExpr::Sym(s) => SymExpr::SymOffset(s, off),
+                        SymExpr::SymOffset(s, o2) => SymExpr::SymOffset(s, o2.wrapping_add(off)),
+                    }
+                };
             }
         };
         for bb in &mut self.blocks {
