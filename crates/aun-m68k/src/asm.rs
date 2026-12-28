@@ -65,6 +65,13 @@ enum Ea {
     PostInc(u16),
     PreDec(u16),
     Disp(u16, i16),
+    Idx {
+        an: u16,
+        xn_is_a: bool,
+        xn: u16,
+        is_long: bool,
+        disp8: i8,
+    },
     PcDisp(i16),
     AbsL(u32, bool),
     Imm(u32, bool),
@@ -79,6 +86,7 @@ impl Ea {
             Ea::PostInc(r) => (3, r),
             Ea::PreDec(r) => (4, r),
             Ea::Disp(r, _) => (5, r),
+            Ea::Idx { an, .. } => (6, an),
             Ea::PcDisp(_) => (7, 2),
             Ea::AbsL(_, _) => (7, 1),
             Ea::Imm(_, _) => (7, 4),
@@ -97,6 +105,19 @@ impl Ea {
     ) -> Result<(), String> {
         match *self {
             Ea::Disp(_, d) | Ea::PcDisp(d) => out.push(d as u16),
+            Ea::Idx {
+                xn_is_a,
+                xn,
+                is_long,
+                disp8,
+                ..
+            } => {
+                let ext = (u16::from(xn_is_a) << 15)
+                    | ((xn & 7) << 12)
+                    | (u16::from(is_long) << 11)
+                    | u16::from(disp8 as u8);
+                out.push(ext);
+            }
             Ea::AbsL(a, is_reloc) => {
                 if is_reloc && let Some(r) = relocs {
                     r.push(inst_pc + (out.len() * 2) as u32);
@@ -404,6 +425,64 @@ fn parse_ea(
     {
         return Ok(Ea::Ind(a));
     }
+    // `d8(An, Xn.W|L)` or `(An, Xn.W|L)`
+    if let Some(lp) = t.find('(')
+        && t.ends_with(')')
+    {
+        let inner = t[lp + 1..t.len() - 1].trim();
+        let disp_str = t[..lp].trim();
+        if let Some((base_s, idx_s)) = inner.split_once(',')
+            && let Some(an) = parse_areg(base_s)
+        {
+            let idx_trim = idx_s.trim();
+            let (idx_reg_s, is_long) = if let Some(r) = idx_trim
+                .strip_suffix(".L")
+                .or_else(|| idx_trim.strip_suffix(".l"))
+            {
+                (r.trim(), true)
+            } else if let Some(r) = idx_trim
+                .strip_suffix(".W")
+                .or_else(|| idx_trim.strip_suffix(".w"))
+            {
+                (r.trim(), false)
+            } else {
+                (idx_trim, false)
+            };
+            let (xn_is_a, xn) = if let Some(d) = parse_dreg(idx_reg_s) {
+                (false, d)
+            } else if let Some(a) = parse_areg(idx_reg_s) {
+                (true, a)
+            } else {
+                return Err(format!("invalid m68k index register `{idx_s}`"));
+            };
+            let disp8 = if disp_str.is_empty() {
+                0i8
+            } else if pass2 {
+                if expr_is_relocatable(disp_str, reloc_syms)? {
+                    return Err(format!(
+                        "relocatable symbol cannot be used as 8-bit index displacement `{disp_str}`"
+                    ));
+                }
+                let v = eval_expr_opt(disp_str, pc, syms)
+                    .ok_or_else(|| format!("cannot evaluate m68k index disp `{disp_str}`"))?;
+                if !(-128..=127).contains(&v) {
+                    return Err(format!(
+                        "m68k index displacement `{disp_str}` out of 8-bit signed range ({v})"
+                    ));
+                }
+                v as i8
+            } else {
+                0i8
+            };
+            return Ok(Ea::Idx {
+                an,
+                xn_is_a,
+                xn,
+                is_long,
+                disp8,
+            });
+        }
+    }
     // `disp(An)` or `label(PC)`
     if let Some(lp) = t.find('(')
         && t.ends_with(')')
@@ -582,7 +661,7 @@ fn encode_inst(
             let ea = parse_ea(o0, pc, syms, reloc_syms, pass2)?;
             if !matches!(
                 ea,
-                Ea::Ind(_) | Ea::Disp(_, _) | Ea::PcDisp(_) | Ea::AbsL(_, _)
+                Ea::Ind(_) | Ea::Disp(_, _) | Ea::Idx { .. } | Ea::PcDisp(_) | Ea::AbsL(_, _)
             ) {
                 return Err(format!("invalid PEA effective address `{o0}`"));
             }
@@ -599,7 +678,7 @@ fn encode_inst(
                 let ea = parse_ea(o1, pc, syms, reloc_syms, pass2)?;
                 if !matches!(
                     ea,
-                    Ea::Ind(_) | Ea::PreDec(_) | Ea::Disp(_, _) | Ea::AbsL(_, _)
+                    Ea::Ind(_) | Ea::PreDec(_) | Ea::Disp(_, _) | Ea::Idx { .. } | Ea::AbsL(_, _)
                 ) {
                     return Err(format!("invalid MOVEM destination `{o1}`"));
                 }
@@ -615,7 +694,12 @@ fn encode_inst(
                 let ea = parse_ea(o0, pc, syms, reloc_syms, pass2)?;
                 if !matches!(
                     ea,
-                    Ea::Ind(_) | Ea::PostInc(_) | Ea::Disp(_, _) | Ea::PcDisp(_) | Ea::AbsL(_, _)
+                    Ea::Ind(_)
+                        | Ea::PostInc(_)
+                        | Ea::Disp(_, _)
+                        | Ea::Idx { .. }
+                        | Ea::PcDisp(_)
+                        | Ea::AbsL(_, _)
                 ) {
                     return Err(format!("invalid MOVEM source `{o0}`"));
                 }
@@ -1381,5 +1465,23 @@ mod tests {
             "unexpected warning: {}",
             out.warnings[0]
         );
+    }
+
+    #[test]
+    fn assembles_indexed_addressing_modes() {
+        let asm = "\
+        __aun_start:
+            movea.l (a0, d0.w), a0
+            move.w 4(a1, d2.l), d3
+            move.b -2(a2, a3.w), d1
+        ";
+        let out = assemble_m68k(asm, 0, 0xFFFF, None).expect("assemble indexed EAs");
+        // movea.l (a0, d0.w), a0 -> 0x2070 0x0000
+        assert_eq!(&out.bin[0..4], &[0x20, 0x70, 0x00, 0x00]);
+        // move.w 4(a1, d2.l), d3 -> op=(3<<12)|(3<<9)|(0<<6)|(6<<3)|1 = 0x3631, ext=(0<<15)|(2<<12)|(1<<11)|4 = 0x2804
+        assert_eq!(&out.bin[4..8], &[0x36, 0x31, 0x28, 0x04]);
+        // move.b -2(a2, a3.w), d1 -> op=(1<<12)|(1<<9)|(0<<6)|(6<<3)|2 = 0x1232, ext=(1<<15)|(3<<12)|(0<<11)|0xFE = 0xB0FE
+        assert_eq!(&out.bin[8..12], &[0x12, 0x32, 0xB0, 0xFE]);
+        assert!(out.relocs.is_empty());
     }
 }

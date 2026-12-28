@@ -237,7 +237,7 @@ impl TargetArch {
                 max_native_select_bytes: 0,
                 select_form_mode: SelectFormMode::Basic,
                 scalar_schedule_mode: ScalarScheduleMode::None,
-                has_native_switch: false,
+                has_native_switch: true,
                 native_bitcount: NativeBitCountSupport::NONE,
                 default_target_variant: None,
             },
@@ -716,6 +716,24 @@ where
                 crate::opt::optimize_function_for_goal(func, &opt_config, fn_goal);
             });
             crate::opt::eliminate_dead_whole_program_bin(&mut prog, &empty_syms, None);
+        }
+    }
+
+    if profile.has_native_switch {
+        let _t = crate::timings::phase("ir::promote_switches");
+        if crate::switch_detect::promote_dense_u8_switches(&mut prog, 4, 256) > 0
+            && cfg!(debug_assertions)
+        {
+            for func in &prog.functions {
+                if !func.blocks.is_empty()
+                    && let Err(errs) = crate::verify::verify_function(&prog, func)
+                {
+                    panic!(
+                        "MIR verification failed after switch promotion for `{arch:?}`:\n{}",
+                        errs.join("\n")
+                    );
+                }
+            }
         }
     }
 

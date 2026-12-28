@@ -444,6 +444,20 @@ impl M68kVm {
                 let d = self.fetch16() as i16 as i32 as u32;
                 self.a[r].wrapping_add(d)
             }
+            6 => {
+                let ext = self.fetch16();
+                let is_a = (ext & 0x8000) != 0;
+                let xn = ((ext >> 12) & 7) as usize;
+                let is_long = (ext & 0x0800) != 0;
+                let raw_idx = if is_a { self.a[xn] } else { self.d[xn] };
+                let idx = if is_long {
+                    raw_idx
+                } else {
+                    raw_idx as u16 as i16 as i32 as u32
+                };
+                let disp8 = (ext & 0xFF) as i8 as i32 as u32;
+                self.a[r].wrapping_add(idx).wrapping_add(disp8)
+            }
             7 if reg == 0 => self.fetch16() as i16 as i32 as u32,
             7 if reg == 1 => self.fetch32(),
             7 if reg == 2 => {

@@ -399,15 +399,15 @@ pub fn promote_dense_u8_switches(
     max_span: usize,
 ) -> usize {
     let mut promoted_total = 0usize;
-    let empty_structs = program.structs.clone();
-    let empty_machines = program.machines.clone();
-    let data_layout = program.data_layout();
     for fi in 0..program.functions.len() {
         let f = &program.functions[fi];
         if f.blocks.len() < min_arms + 1 {
             continue;
         }
-        let order: Vec<usize> = (0..f.blocks.len()).collect();
+        // Visit blocks in Reverse Postorder so switch heads are always discovered
+        // before any dominated chain comparison blocks.
+        let cfg = crate::cfg::Cfg::build(f);
+        let order = cfg.rpo_indices();
         let mut const_vals: HashMap<ValueId, i64> = HashMap::new();
         let mut use_counts: HashMap<ValueId, u32> = HashMap::new();
         let mut pred_counts: HashMap<BlockId, usize> = HashMap::new();
@@ -429,7 +429,7 @@ pub fn promote_dense_u8_switches(
         let switches = detect_dense_u8_switches(
             program,
             f,
-            &order,
+            order,
             &const_vals,
             &use_counts,
             &pred_counts,
@@ -438,12 +438,14 @@ pub fn promote_dense_u8_switches(
             max_span,
             |inst| !matches!(inst, IrInst::ConstInt { .. } | IrInst::ConstBool { .. }),
             |_, _, _| true,
-            |dst| use_counts.get(&dst).copied().unwrap_or(0) <= 1,
+            // Allow GVN-shared constants in absorbed chain blocks; any constant
+            // still referenced outside the absorbed comparisons is hoisted into
+            // `head_bb` (which strictly dominates every absorbed block).
+            |_| true,
         );
         if switches.is_empty() {
             continue;
         }
-        let _ = (&empty_structs, &empty_machines, data_layout);
 
         let f = &mut program.functions[fi];
         let mut absorbed_all: HashSet<BlockId> = HashSet::new();
@@ -480,8 +482,59 @@ pub fn promote_dense_u8_switches(
             let Some(&head_idx) = bid_to_idx.get(&sw.head_bb) else {
                 continue;
             };
-            // Drop the head block's dead comparison instruction.
+
+            // Hoist any `ConstInt`/`ConstBool` from absorbed blocks that may still be
+            // referenced by switch arms or downstream blocks (e.g. GVN-deduplicated constants).
+            let mut hoisted_consts: Vec<IrInst> = Vec::new();
+            for &abs_id in &sw.absorbed_blocks {
+                let Some(&abs_idx) = bid_to_idx.get(&abs_id) else {
+                    continue;
+                };
+                let abs_bb = &f.blocks[abs_idx];
+                let Terminator::Branch { cond: c_cond, .. } = abs_bb.term else {
+                    continue;
+                };
+                let mut cmp_operands: (Option<ValueId>, Option<ValueId>) = (None, None);
+                for inst in &abs_bb.insts {
+                    if let IrInst::BinOp { dst, lhs, rhs, .. } = inst
+                        && *dst == c_cond
+                    {
+                        cmp_operands = (Some(*lhs), Some(*rhs));
+                        break;
+                    }
+                }
+                for inst in &abs_bb.insts {
+                    if let IrInst::ConstInt { dst, .. } | IrInst::ConstBool { dst, .. } = inst {
+                        let uses = use_counts.get(dst).copied().unwrap_or(0);
+                        let sole_cmp_use = uses == 1
+                            && (cmp_operands.0 == Some(*dst) || cmp_operands.1 == Some(*dst));
+                        if uses > 0 && !sole_cmp_use {
+                            hoisted_consts.push(inst.clone());
+                        }
+                    }
+                }
+            }
+
+            // Preserve the exact 1-byte scrutinee type and drop the head block's dead
+            // comparison (plus its single-use constant operand, if defined in `head_bb`).
+            let (switch_ty, dead_head_const) = match &f.blocks[head_idx].insts[sw.cond_idx] {
+                IrInst::BinOp { ty, lhs, rhs, .. } => {
+                    let k_val = if *lhs == sw.scrutinee_val { *rhs } else { *lhs };
+                    let dead_k =
+                        (use_counts.get(&k_val).copied().unwrap_or(0) == 1).then_some(k_val);
+                    (ty.clone(), dead_k)
+                }
+                _ => (IrType::Int(IntType::U8), None),
+            };
             f.blocks[head_idx].insts.remove(sw.cond_idx);
+            if let Some(dk) = dead_head_const {
+                f.blocks[head_idx].insts.retain(|inst| {
+                    !(matches!(inst, IrInst::ConstInt { .. } | IrInst::ConstBool { .. })
+                        && inst.dst() == Some(dk))
+                });
+            }
+            f.blocks[head_idx].insts.extend(hoisted_consts);
+
             let mut cases: Vec<(i64, BlockId)> = Vec::new();
             for (off, &tgt) in sw.targets.iter().enumerate() {
                 if tgt != sw.default_bb {
@@ -490,7 +543,7 @@ pub fn promote_dense_u8_switches(
             }
             f.blocks[head_idx].term = Terminator::Switch(Box::new(SwitchTerm {
                 discr: sw.scrutinee_val,
-                ty: IrType::Int(IntType::U8),
+                ty: switch_ty,
                 cases,
                 default_bb: sw.default_bb,
             }));
@@ -684,5 +737,154 @@ mod tests {
                 .any(|b| matches!(b.term, Terminator::Switch(_)))
         );
         verify_program(&prog).expect("lowered Switch branch chain must verify");
+    }
+
+    #[test]
+    fn promote_dense_u8_switches_hoists_gvn_shared_constants_into_head_bb() {
+        let u8t = IrType::Int(IntType::U8);
+        let mut prog = IrProgram::default();
+        prog.functions.push(IrFunction {
+            id: 0,
+            name: "gvn_switch".into(),
+            param_count: 1,
+            locals: vec![LocalSlot::new(0, "op".into(), u8t.clone(), false)],
+            ret_ty: u8t.clone(),
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    insts: vec![
+                        IrInst::LoadLocal {
+                            dst: 0,
+                            slot: 0,
+                            ty: u8t.clone(),
+                        },
+                        IrInst::ConstInt {
+                            dst: 1,
+                            ty: u8t.clone(),
+                            val: 0,
+                        },
+                        IrInst::BinOp {
+                            dst: 2,
+                            op: IrBinOp::Eq,
+                            mode: ArithMode::Wrapping,
+                            ty: u8t.clone(),
+                            lhs: 0,
+                            rhs: 1,
+                            site_id: 0,
+                        },
+                    ],
+                    term: Terminator::Branch {
+                        cond: 2,
+                        then_bb: 10,
+                        else_bb: 1,
+                    },
+                },
+                BasicBlock {
+                    id: 1,
+                    insts: vec![
+                        // Simulates GVN sharing `v3 = ConstInt(1)` between bb1's Eq and arm bb11!
+                        IrInst::ConstInt {
+                            dst: 3,
+                            ty: u8t.clone(),
+                            val: 1,
+                        },
+                        IrInst::BinOp {
+                            dst: 4,
+                            op: IrBinOp::Eq,
+                            mode: ArithMode::Wrapping,
+                            ty: u8t.clone(),
+                            lhs: 0,
+                            rhs: 3,
+                            site_id: 0,
+                        },
+                    ],
+                    term: Terminator::Branch {
+                        cond: 4,
+                        then_bb: 11,
+                        else_bb: 2,
+                    },
+                },
+                BasicBlock {
+                    id: 2,
+                    insts: vec![
+                        IrInst::ConstInt {
+                            dst: 5,
+                            ty: u8t.clone(),
+                            val: 2,
+                        },
+                        IrInst::BinOp {
+                            dst: 6,
+                            op: IrBinOp::Eq,
+                            mode: ArithMode::Wrapping,
+                            ty: u8t.clone(),
+                            lhs: 0,
+                            rhs: 5,
+                            site_id: 0,
+                        },
+                    ],
+                    term: Terminator::Branch {
+                        cond: 6,
+                        then_bb: 12,
+                        else_bb: 13,
+                    },
+                },
+                BasicBlock {
+                    id: 10,
+                    insts: vec![IrInst::ConstInt {
+                        dst: 10,
+                        ty: u8t.clone(),
+                        val: 40,
+                    }],
+                    term: Terminator::Return(Some(10)),
+                },
+                BasicBlock {
+                    id: 11,
+                    insts: vec![IrInst::BinOp {
+                        dst: 11,
+                        op: IrBinOp::Add,
+                        mode: ArithMode::Wrapping,
+                        ty: u8t.clone(),
+                        lhs: 0,
+                        rhs: 3, // references v3 defined in absorbed bb1!
+                        site_id: 0,
+                    }],
+                    term: Terminator::Return(Some(11)),
+                },
+                BasicBlock {
+                    id: 12,
+                    insts: vec![IrInst::ConstInt {
+                        dst: 12,
+                        ty: u8t.clone(),
+                        val: 60,
+                    }],
+                    term: Terminator::Return(Some(12)),
+                },
+                BasicBlock {
+                    id: 13,
+                    insts: vec![IrInst::ConstInt {
+                        dst: 13,
+                        ty: u8t,
+                        val: 99,
+                    }],
+                    term: Terminator::Return(Some(13)),
+                },
+            ],
+            next_val: 14,
+            ..IrFunction::default()
+        });
+
+        assert_eq!(promote_dense_u8_switches(&mut prog, 3, 16), 1);
+        assert!(matches!(
+            prog.functions[0].blocks[0].term,
+            Terminator::Switch(_)
+        ));
+        // v3 must have been hoisted into bb0 so bb11's use still dominates & verifies.
+        assert!(
+            prog.functions[0].blocks[0]
+                .insts
+                .iter()
+                .any(|i| matches!(i, IrInst::ConstInt { dst: 3, val: 1, .. }))
+        );
+        verify_program(&prog).expect("Switch with hoisted GVN constant must verify");
     }
 }

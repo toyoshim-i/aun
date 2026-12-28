@@ -375,7 +375,7 @@ pub fn mem2reg(func: &mut IrFunction) -> bool {
         v
     }
 
-    fn rename_bb(ctx: &mut RenameCtx<'_>, bb_id: BlockId) {
+    fn rename_bb(ctx: &mut RenameCtx<'_>, bb_id: BlockId) -> Vec<u32> {
         let bb = &ctx.func.blocks[ctx.bb_map[&bb_id]];
         let mut drops = vec![false; bb.insts.len()];
         let mut pushed: Vec<u32> = Vec::new();
@@ -433,13 +433,7 @@ pub fn mem2reg(func: &mut IrFunction) -> bool {
             }
         }
 
-        for &child in ctx.cfg.dom_children(bb_id) {
-            rename_bb(ctx, child);
-        }
-
-        for slot in pushed.into_iter().rev() {
-            ctx.stacks.get_mut(&slot).unwrap().pop();
-        }
+        pushed
     }
 
     let mut ctx = RenameCtx {
@@ -454,7 +448,27 @@ pub fn mem2reg(func: &mut IrFunction) -> bool {
         drop_insts: &mut drop_insts,
         phi_incoming_adds: &mut phi_incoming_adds,
     };
-    rename_bb(&mut ctx, entry_id);
+    enum RenameWork {
+        Enter(BlockId),
+        Exit(Vec<u32>),
+    }
+    let mut work = vec![RenameWork::Enter(entry_id)];
+    while let Some(item) = work.pop() {
+        match item {
+            RenameWork::Exit(pushed) => {
+                for slot in pushed.into_iter().rev() {
+                    ctx.stacks.get_mut(&slot).unwrap().pop();
+                }
+            }
+            RenameWork::Enter(bb_id) => {
+                let pushed = rename_bb(&mut ctx, bb_id);
+                work.push(RenameWork::Exit(pushed));
+                for &child in ctx.cfg.dom_children(bb_id).iter().rev() {
+                    work.push(RenameWork::Enter(child));
+                }
+            }
+        }
+    }
 
     // Apply Phi incoming lists, drop promoted LoadLocal/StoreLocal instructions, and remap uses.
     for bb in &mut func.blocks {

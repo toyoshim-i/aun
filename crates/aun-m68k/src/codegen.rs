@@ -38,6 +38,7 @@ struct Codegen<'a> {
     program: &'a IrProgram,
     layout: &'a LayoutM68k,
     asm: String,
+    fn_jump_tables: String,
     lbl_counter: u32,
     lbl_scope: Option<u32>,
     fn_consts: std::collections::HashMap<ValueId, (u64, u16)>,
@@ -59,6 +60,7 @@ impl<'a> Codegen<'a> {
             program,
             layout,
             asm: String::new(),
+            fn_jump_tables: String::new(),
             lbl_counter: 0,
             lbl_scope,
             fn_consts: std::collections::HashMap::new(),
@@ -572,14 +574,11 @@ impl<'a> Codegen<'a> {
             for inst in &bb.insts {
                 inst.for_each_use(|v| *total_uses.entry(v).or_default() += 1);
             }
-            match bb.term {
-                Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
-                    *total_uses.entry(v).or_default() += 1;
-                }
-                _ => {}
-            }
+            bb.term
+                .for_each_use(|v| *total_uses.entry(v).or_default() += 1);
         }
 
+        self.fn_jump_tables.clear();
         let emit_order = aun_ir::cfg::compute_bb_emit_order(f);
         for (pos, &bi) in emit_order.iter().enumerate() {
             let bb = &f.blocks[bi];
@@ -595,6 +594,10 @@ impl<'a> Codegen<'a> {
                 self.emit_inst(fid, inst)?;
             }
             self.emit_term(fid, &lbl, bb.id, next_bb, &bb.term, &phi_copies, fused_cmp);
+        }
+        if !self.fn_jump_tables.is_empty() {
+            self.asm.push_str(&self.fn_jump_tables);
+            self.fn_jump_tables.clear();
         }
         Ok(())
     }
@@ -719,11 +722,107 @@ impl<'a> Codegen<'a> {
                     let _ = writeln!(self.asm, "    rts");
                 }
             }
-            Terminator::Switch(_) => {
-                unreachable!(
-                    "Terminator::Switch must be lowered by aun_ir::pipeline before codegen"
-                )
+            Terminator::Switch(sw) => {
+                self.emit_switch(fid, fn_lbl, bb_id, next_bb, sw, phi_copies);
             }
+        }
+    }
+
+    fn emit_switch(
+        &mut self,
+        fid: u32,
+        fn_lbl: &str,
+        bb_id: BlockId,
+        next_bb: Option<BlockId>,
+        sw: &SwitchTerm,
+        phi_copies: &PhiCopyMap,
+    ) {
+        // Resolve each distinct target block to either its direct block label or a
+        // per-edge Phi trampoline emitted in `fn_jump_tables` when Phi copies exist.
+        let mut target_lbls: std::collections::HashMap<BlockId, String> =
+            std::collections::HashMap::new();
+        let mut resolve_target = |this: &mut Self, tgt: BlockId| -> String {
+            if let Some(existing) = target_lbls.get(&tgt) {
+                return existing.clone();
+            }
+            let lbl = if let Some(moves) = phi_copies.get(&(bb_id, tgt))
+                && !moves.is_empty()
+            {
+                let tramp = this.fresh_lbl("swphi");
+                let _ = writeln!(this.fn_jump_tables, "    .align 2");
+                let _ = writeln!(this.fn_jump_tables, "{tramp}:");
+                let saved_asm = std::mem::take(&mut this.asm);
+                this.emit_phi_moves(bb_id, tgt, phi_copies);
+                let _ = writeln!(this.asm, "    bra.w {fn_lbl}_bb{tgt}");
+                let body = std::mem::replace(&mut this.asm, saved_asm);
+                this.fn_jump_tables.push_str(&body);
+                tramp
+            } else {
+                format!("{fn_lbl}_bb{tgt}")
+            };
+            target_lbls.insert(tgt, lbl.clone());
+            lbl
+        };
+
+        let discr_sz = self.val_size(fid, sw.discr);
+        let discr_ea = self.fmt_bss_ea(self.val_addr(fid, sw.discr));
+        let default_lbl = resolve_target(self, sw.default_bb);
+
+        let all_u8 = !sw.cases.is_empty()
+            && discr_sz == 1
+            && sw.cases.iter().all(|&(v, _)| (0..=255).contains(&v));
+        if all_u8 {
+            let min_v = sw.cases.iter().map(|&(v, _)| v as u8).min().unwrap();
+            let max_v = sw.cases.iter().map(|&(v, _)| v as u8).max().unwrap();
+            let span = (max_v as usize - min_v as usize) + 1;
+            if sw.cases.len() >= 4 && sw.cases.len() * 2 >= span {
+                // O(1) 32-bit absolute jump table (automatically relocated in Human68k `.X`
+                // and free of ±32 KiB displacement limits).
+                let mut tbl_targets = vec![sw.default_bb; span];
+                for &(v, tgt) in &sw.cases {
+                    tbl_targets[(v as u8 - min_v) as usize] = tgt;
+                }
+                let tbl_lbl = self.fresh_lbl("swtbl");
+                let _ = writeln!(self.asm, "    moveq #0, d0");
+                let _ = writeln!(self.asm, "    move.b {discr_ea}, d0");
+                if min_v > 0 {
+                    let _ = writeln!(self.asm, "    subi.w #${:04X}, d0", u16::from(min_v));
+                    let _ = writeln!(self.asm, "    bcs.w {default_lbl}");
+                }
+                if max_v < 255 {
+                    let max_off = u16::from(max_v - min_v);
+                    let _ = writeln!(self.asm, "    cmpi.w #${max_off:04X}, d0");
+                    let _ = writeln!(self.asm, "    bhi.w {default_lbl}");
+                }
+                let _ = writeln!(self.asm, "    add.w d0, d0");
+                let _ = writeln!(self.asm, "    add.w d0, d0");
+                let _ = writeln!(self.asm, "    lea {tbl_lbl}, a0");
+                let _ = writeln!(self.asm, "    movea.l (a0, d0.w), a0");
+                let _ = writeln!(self.asm, "    jmp (a0)");
+
+                let _ = writeln!(self.fn_jump_tables, "    .align 2");
+                let _ = writeln!(self.fn_jump_tables, "{tbl_lbl}:");
+                for tgt in tbl_targets {
+                    let t_lbl = resolve_target(self, tgt);
+                    let _ = writeln!(self.fn_jump_tables, "    .long {t_lbl}");
+                }
+                return;
+            }
+        }
+
+        // Portable fallback for sparse or non-u8 Switch terminators.
+        let csf = sz_suf(discr_sz);
+        let _ = writeln!(self.asm, "    move.{csf} {discr_ea}, d0");
+        for &(val, tgt) in &sw.cases {
+            let t_lbl = resolve_target(self, tgt);
+            let _ = writeln!(self.asm, "    cmpi.{csf} #${:08X}, d0", val as u32);
+            let _ = writeln!(self.asm, "    beq.w {t_lbl}");
+        }
+        let default_has_phi = phi_copies
+            .get(&(bb_id, sw.default_bb))
+            .is_some_and(|v| !v.is_empty());
+        if default_has_phi || next_bb != Some(sw.default_bb) {
+            let _ = writeln!(self.asm, "    bra.w {default_lbl}");
         }
     }
 

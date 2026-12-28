@@ -704,7 +704,7 @@ pub(crate) fn gvn_with_shifted_operands(func: &mut IrFunction, shifted_operands:
         }
     }
 
-    fn visit_bb(ctx: &mut GvnCtx<'_>, bb_id: BlockId) {
+    fn process_bb(ctx: &mut GvnCtx<'_>, bb_id: BlockId) -> Vec<ExprKey> {
         let mut scope_keys: Vec<ExprKey> = Vec::new();
         let bb_idx = ctx.bb_map[&bb_id];
         let inst_len = ctx.func.blocks[bb_idx].insts.len();
@@ -994,15 +994,7 @@ pub(crate) fn gvn_with_shifted_operands(func: &mut IrFunction, shifted_operands:
         }
 
         ctx.drops.insert(bb_id, drop);
-
-        let children: Vec<BlockId> = ctx.cfg.dom_children(bb_id).to_vec();
-        for child in children {
-            visit_bb(ctx, child);
-        }
-
-        for k in scope_keys {
-            ctx.table.remove(&k);
-        }
+        scope_keys
     }
 
     let n_slots = func.locals.len();
@@ -1091,7 +1083,27 @@ pub(crate) fn gvn_with_shifted_operands(func: &mut IrFunction, shifted_operands:
         drops: HashMap::new(),
         changed: false,
     };
-    visit_bb(&mut ctx, entry_id);
+    enum GvnWork {
+        Enter(BlockId),
+        Exit(Vec<ExprKey>),
+    }
+    let mut work = vec![GvnWork::Enter(entry_id)];
+    while let Some(item) = work.pop() {
+        match item {
+            GvnWork::Exit(scope_keys) => {
+                for k in scope_keys {
+                    ctx.table.remove(&k);
+                }
+            }
+            GvnWork::Enter(bb_id) => {
+                let scope_keys = process_bb(&mut ctx, bb_id);
+                work.push(GvnWork::Exit(scope_keys));
+                for &child in ctx.cfg.dom_children(bb_id).iter().rev() {
+                    work.push(GvnWork::Enter(child));
+                }
+            }
+        }
+    }
 
     let changed = ctx.changed;
     let drops = ctx.drops;

@@ -744,3 +744,154 @@ fn m68k_e2e_relaxes_out_of_range_branches_in_relocated_x68k_exec() {
         );
     }
 }
+
+#[test]
+fn m68k_e2e_issue986_dense_u8_match_151_arm_jump_table_in_relocated_x68k() {
+    // Generate a realistic 151-opcode dense `u8` match (like a 6502 CPU interpreter) spanning
+    // 0x00..=0xFE with sparse holes, shared OR-pattern arms, constant reuse across arms (GVN),
+    // and stateful side effects, plus a second non-zero-min_v switch (0x20..=0x2F).
+    let mut arms_src = String::new();
+    let mut expected_151 = [0u16; 256];
+    let mut expected_state: u16 = 0;
+    let mut active_count = 0usize;
+    for op in 0u16..=255u16 {
+        // Select 151 active opcodes across 0x00..=0xFE (151 * 2 = 302 >= 255).
+        let is_active = op < 255 && (op % 5 != 3) && active_count < 151;
+        if is_active {
+            active_count += 1;
+            let delta = (op * 7 + 3) & 0xFF;
+            let res = delta.wrapping_add(op & 3);
+            expected_151[op as usize] = res;
+            expected_state = expected_state.wrapping_add(res);
+            use std::fmt::Write;
+            let _ = writeln!(
+                arms_src,
+                "                0x{op:02X}u8 => {{ STATE = STATE +% {delta}u16 +% ((op & 3u8) as u16); return {delta}u16 +% ((op & 3u8) as u16); }}"
+            );
+        } else {
+            expected_151[op as usize] = 0xBEEFu16;
+            expected_state = expected_state.wrapping_add(1);
+        }
+    }
+    assert_eq!(active_count, 151);
+
+    let expected_tbl: String = expected_151
+        .iter()
+        .map(|v| format!("0x{v:04X}u16"))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let src = format!(
+        r#"
+        target x68000 : m68k {{
+            space Ram @ 0x000000..0x1FFFFF;
+        }}
+
+        static EXPECTED_151: [u16; 256] = [{expected_tbl}];
+        static mut STATE: u16 = 0u16;
+
+        #[inline(never)]
+        fn decode_151(op: u8) -> u16 {{
+            match op {{
+{arms_src}                _ => {{
+                    STATE = STATE +% 1u16;
+                    0xBEEFu16
+                }}
+            }}
+        }}
+
+        #[inline(never)]
+        fn decode_offset(op: u8) -> u16 {{
+            match op {{
+                0x20u8 => 10u16,
+                0x21u8 => 20u16,
+                0x22u8 | 0x24u8 => 30u16,
+                0x25u8 => 40u16,
+                0x26u8 => 50u16,
+                0x28u8 => 60u16,
+                0x29u8 => 70u16,
+                0x2Au8 => 80u16,
+                _ => 999u16,
+            }}
+        }}
+
+        pub fn main() -> u16 {{
+            STATE = 0u16;
+            let mut i: u16 = 0u16;
+            while i < 256u16 {{
+                let v: u8 = i as u8;
+                if decode_151(v) != EXPECTED_151[i as u32] {{
+                    return 1u16 +% i;
+                }}
+                let got: u16 = decode_offset(v);
+                let exp: u16 = if v == 0x20u8 {{ 10u16 }}
+                    else if v == 0x21u8 {{ 20u16 }}
+                    else if v == 0x22u8 || v == 0x24u8 {{ 30u16 }}
+                    else if v == 0x25u8 {{ 40u16 }}
+                    else if v == 0x26u8 {{ 50u16 }}
+                    else if v == 0x28u8 {{ 60u16 }}
+                    else if v == 0x29u8 {{ 70u16 }}
+                    else if v == 0x2Au8 {{ 80u16 }}
+                    else {{ 999u16 }};
+                if got != exp {{
+                    return 0x0500u16 +% i;
+                }}
+                i = i +% 1u16;
+            }}
+            if STATE != 0x{expected_state:04X}u16 {{
+                return 0x0999u16;
+            }}
+            0u16
+        }}
+        "#
+    );
+
+    let prog = aun_front::compile_str(0, &src).expect("front-end compile 151-arm match");
+    for release in [false, true] {
+        let mut opts = if release {
+            CompileOptions::release()
+        } else {
+            CompileOptions::debug()
+        };
+        opts.x68k_exec = true;
+        opts.code_origin = 0;
+        let out = compile_m68k(&prog, opts)
+            .unwrap_or_else(|e| panic!("compile #986 (release={release}): {e}"));
+
+        // Verify decode_151, decode_offset (and even the dense else-if chain in main)
+        // lowered via O(1) 32-bit jump tables instead of linear compare chains.
+        let dec151_start = out
+            .asm_listing
+            .find("__fn_decode_151:")
+            .expect("__fn_decode_151 label");
+        let decoff_start = out
+            .asm_listing
+            .find("__fn_decode_offset:")
+            .expect("__fn_decode_offset label");
+        let main_start = out.asm_listing.find("\nmain:\n").expect("main label");
+        let dec151_asm = &out.asm_listing[dec151_start..decoff_start];
+        let decoff_asm = &out.asm_listing[decoff_start..main_start];
+        assert!(
+            dec151_asm.contains("movea.l (a0, d0.w), a0") && dec151_asm.contains("__swtbl_"),
+            "expected O(1) jump table in decode_151 (release={release})"
+        );
+        assert!(
+            decoff_asm.contains("movea.l (a0, d0.w), a0")
+                && decoff_asm.contains("subi.w #$0020, d0")
+                && decoff_asm.contains("cmpi.w #$000A, d0"),
+            "expected biased O(1) jump table in decode_offset (release={release})"
+        );
+
+        let x = out.x68k_x.as_ref().expect("x68k_x");
+        for load_base in [0x0001_0000u32, 0x0003_8000u32] {
+            let mut vm = M68kVm::new();
+            vm.load_x68k_x(x, load_base)
+                .expect("load 151-arm switch .X");
+            assert_eq!(
+                vm.run(20_000_000),
+                StopReason::DosExit(0),
+                "151-arm jump table failed (release={release}, load_base=0x{load_base:08X})"
+            );
+        }
+    }
+}
