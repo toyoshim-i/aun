@@ -426,53 +426,16 @@ impl VmirCostProbe {
             let legacy_cost = measure_lir_cost(&legacy_items, loc_sz.saturating_add(scratch_sz));
 
             // 3. Emit & peephole-optimize VMIR LIR.
-            self.layout.fn_frames[frame_idx].locals_base = fn_base;
-            self.layout.fn_frames[frame_idx].locals_size = compiled.frame_bytes;
-            self.layout.fn_frames[frame_idx].scratch_base =
-                fn_base.saturating_add(compiled.frame_bytes);
-            self.layout.fn_frames[frame_idx].scratch_size = 0;
-            let mut vmir_raw = LirEmission::new();
-            vmir_raw
-                .emit_item(LirItem::Equ("__aun_ram".to_string(), self.layout.ram_base))
-                .ok()?;
-            crate::vmir::lower::emit_vmir_compiled_fn(
+            let vmir_cost = self.emit_and_measure_vmir(
                 program,
-                compiled,
-                &self.layout,
-                &mut vmir_raw,
-            )
-            .ok()?;
-            let mut vmir_lines = vmir_raw.into_lines();
-            vmir_lines.extend(callee_stubs);
-            let vmir_raw = LirEmission::from_lines(vmir_lines);
-            let mut vmir_priv_vec: Vec<(u16, u16)> = Vec::new();
-            for slot in &compiled.vmir.frame_slots {
-                if !slot.addr_taken
-                    && slot.size > 0
-                    && let Some(&rel_off) = compiled.slot_offsets.get(&slot.id)
-                {
-                    let addr = fn_base.saturating_add(rel_off);
-                    vmir_priv_vec.push((addr, addr.saturating_add(slot.size)));
-                }
-            }
-            let mut vmir_priv = HashMap::new();
-            vmir_priv.insert(sym.clone(), vmir_priv_vec);
-            let mut vmir_no_bc = HashSet::new();
-            if !compiled.clobber_mask.contains(RegMask::BC) {
-                vmir_no_bc.insert(sym.clone());
-            }
-            let empty_sb = HashMap::new();
-            let vmir_opt = crate::peephole::optimize_lir_full_with_goal(
-                vmir_raw,
-                &vmir_priv,
-                &empty_sb,
-                &vmir_no_bc,
-                Some(&self.remat_info),
+                opts,
+                func,
+                frame_idx,
+                &sym,
                 size_mode,
-            );
-            let mut vmir_items = extract_and_superopt_fn_items(&sym, vmir_opt, opts.release);
-            relax_jp_to_jr(&mut vmir_items);
-            let vmir_cost = measure_lir_cost(&vmir_items, compiled.frame_bytes);
+                compiled,
+                callee_stubs,
+            )?;
 
             Some((legacy_cost, vmir_cost))
         })();
@@ -484,6 +447,123 @@ impl VmirCostProbe {
         }
         self.layout.fn_frames[frame_idx] = saved_frame;
         legacy_res
+    }
+
+    /// Measures exact post-peephole LIR cost for an alternate VMIR candidate (such as the
+    /// main-bank-only fallback when a shadow-bank candidate is rejected) without re-probing Legacy.
+    pub(crate) fn measure_vmir_only(
+        &mut self,
+        program: &IrProgram,
+        analysis: &ProgramAnalysis,
+        opts: &CompileOptions,
+        fi: usize,
+        compiled: &VmirCompiledFn,
+    ) -> Option<FnLirCost> {
+        let func = &program.functions[fi];
+        let sym = z80_sym(&func.name);
+        let size_mode =
+            program.fn_opt_goal(func.id) == OptGoal::Size && func.cycle_budget.is_none();
+        let frame_idx = *self.frame_idx_by_fn_id.get(&func.id)?;
+        let saved_frame = self.layout.fn_frames[frame_idx].clone();
+        let saved_slots: Vec<(SlotId, u16)> = func
+            .locals
+            .iter()
+            .filter_map(|l| {
+                self.layout
+                    .slot_addrs
+                    .get(&(func.id, l.id))
+                    .map(|&a| (l.id, a))
+            })
+            .collect();
+        let callee_stubs = self.collect_callee_stubs(program, analysis, opts, func);
+        let res = self.emit_and_measure_vmir(
+            program,
+            opts,
+            func,
+            frame_idx,
+            &sym,
+            size_mode,
+            compiled,
+            callee_stubs,
+        );
+        for (sid, addr) in saved_slots {
+            self.layout.slot_addrs.insert((func.id, sid), addr);
+        }
+        self.layout.fn_frames[frame_idx] = saved_frame;
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_and_measure_vmir(
+        &mut self,
+        program: &IrProgram,
+        opts: &CompileOptions,
+        func: &aun_ir::IrFunction,
+        frame_idx: usize,
+        sym: &str,
+        size_mode: bool,
+        compiled: &VmirCompiledFn,
+        callee_stubs: Vec<crate::lir::LirLine>,
+    ) -> Option<FnLirCost> {
+        let fn_base = self.probe_fn_base;
+        self.layout.fn_frames[frame_idx].locals_base = fn_base;
+        self.layout.fn_frames[frame_idx].locals_size = compiled.frame_bytes;
+        self.layout.fn_frames[frame_idx].scratch_base =
+            fn_base.saturating_add(compiled.frame_bytes);
+        self.layout.fn_frames[frame_idx].scratch_size = 0;
+        self.layout.ram_end = self.layout.ram_end.max(
+            fn_base
+                .saturating_add(compiled.frame_bytes)
+                .saturating_add(16),
+        );
+        // Align `layout.slot_addrs` for local frame slots with VMIR's packed frame offsets so
+        // `emit_vmir_compiled_fn` and `vmir_priv_vec` agree on every local address.
+        for slot in &compiled.vmir.frame_slots {
+            if let crate::vmir::FrameSlotKind::Local(lid) = slot.kind
+                && let Some(&rel_off) = compiled.slot_offsets.get(&slot.id)
+            {
+                self.layout
+                    .slot_addrs
+                    .insert((func.id, lid), fn_base.saturating_add(rel_off));
+            }
+        }
+        let mut vmir_raw = LirEmission::new();
+        vmir_raw
+            .emit_item(LirItem::Equ("__aun_ram".to_string(), self.layout.ram_base))
+            .ok()?;
+        crate::vmir::lower::emit_vmir_compiled_fn(program, compiled, &self.layout, &mut vmir_raw)
+            .ok()?;
+        let mut vmir_lines = vmir_raw.into_lines();
+        vmir_lines.extend(callee_stubs);
+        let vmir_raw = LirEmission::from_lines(vmir_lines);
+        let mut vmir_priv_vec: Vec<(u16, u16)> = Vec::new();
+        for slot in &compiled.vmir.frame_slots {
+            if !slot.addr_taken
+                && slot.size > 0
+                && let Some(&rel_off) = compiled.slot_offsets.get(&slot.id)
+            {
+                let addr = fn_base.saturating_add(rel_off);
+                vmir_priv_vec.push((addr, addr.saturating_add(slot.size)));
+            }
+        }
+        let mut vmir_priv = HashMap::new();
+        vmir_priv.insert(sym.to_string(), vmir_priv_vec);
+        let mut vmir_no_bc = HashSet::new();
+        if !compiled.clobber_mask.contains(RegMask::BC) {
+            vmir_no_bc.insert(sym.to_string());
+        }
+        let empty_sb = HashMap::new();
+        let vmir_opt = crate::peephole::optimize_lir_full_with_goal(
+            vmir_raw,
+            &vmir_priv,
+            &empty_sb,
+            &vmir_no_bc,
+            Some(&self.remat_info),
+            size_mode,
+        );
+        let mut vmir_items = extract_and_superopt_fn_items(sym, vmir_opt, opts.release);
+        relax_jp_to_jr(&mut vmir_items);
+        Some(measure_lir_cost(&vmir_items, compiled.frame_bytes))
     }
 }
 

@@ -1836,64 +1836,146 @@ impl ProgramAnalysis {
                         opts.check_bounds,
                         opts.check_overflow,
                     );
-                    if let Ok(Some((compiled, _astats, _sstats))) = compiled_opt
-                        && let Some((legacy_cost, mut vmir_cost)) =
-                            cost_probe.compare_fn(program, &analysis, opts, fi, &compiled)
-                    {
-                        let goal = program.fn_opt_goal(func.id);
-                        let uses_shadow = compiled.clobber_mask.intersects(RegMask::SHADOW_ALL);
-                        let adopt = if uses_shadow {
-                            if (goal == aun_ir::OptGoal::Size
-                                || scope != crate::features::ShadowOptIn::Function)
-                                && let Some(reaching_isrs) = normal_isrs_reaching.get(&fi)
+                    let goal = program.fn_opt_goal(func.id);
+                    let mut chosen: Option<crate::vmir::isel::VmirCompiledFn> = None;
+                    let mut rejected_shadow_legacy_cost: Option<crate::vmir::cost::FnLirCost> =
+                        None;
+                    match compiled_opt {
+                        Ok(Some((compiled, _astats, _sstats))) => {
+                            if let Some((legacy_cost, mut vmir_cost)) =
+                                cost_probe.compare_fn(program, &analysis, opts, fi, &compiled)
                             {
-                                let cand_sh =
-                                    RegMask(compiled.clobber_mask.0 & RegMask::SHADOW_ALL.0);
-                                let mut isr_extra_bytes = 0u32;
-                                let mut isr_extra_ts = 0u64;
-                                for &isr_idx in reaching_isrs {
-                                    let old_sh = RegMask(
-                                        analysis.fn_clobbers[isr_idx].0 & RegMask::SHADOW_ALL.0,
-                                    );
-                                    let new_sh = old_sh.union(cand_sh);
-                                    if new_sh != old_sh {
-                                        let (ob, ot) =
-                                            crate::vmir::cost::isr_shadow_save_cost(old_sh);
-                                        let (nb, nt) =
-                                            crate::vmir::cost::isr_shadow_save_cost(new_sh);
-                                        isr_extra_bytes =
-                                            isr_extra_bytes.saturating_add(nb.saturating_sub(ob));
-                                        isr_extra_ts =
-                                            isr_extra_ts.saturating_add(nt.saturating_sub(ot));
+                                let uses_shadow =
+                                    compiled.clobber_mask.intersects(RegMask::SHADOW_ALL);
+                                let adopt = if uses_shadow {
+                                    if (goal == aun_ir::OptGoal::Size
+                                        || scope != crate::features::ShadowOptIn::Function)
+                                        && let Some(reaching_isrs) = normal_isrs_reaching.get(&fi)
+                                    {
+                                        let cand_sh = RegMask(
+                                            compiled.clobber_mask.0 & RegMask::SHADOW_ALL.0,
+                                        );
+                                        let mut isr_extra_bytes = 0u32;
+                                        let mut isr_extra_ts = 0u64;
+                                        for &isr_idx in reaching_isrs {
+                                            let old_sh = RegMask(
+                                                analysis.fn_clobbers[isr_idx].0
+                                                    & RegMask::SHADOW_ALL.0,
+                                            );
+                                            let new_sh = old_sh.union(cand_sh);
+                                            if new_sh != old_sh {
+                                                let (ob, ot) =
+                                                    crate::vmir::cost::isr_shadow_save_cost(old_sh);
+                                                let (nb, nt) =
+                                                    crate::vmir::cost::isr_shadow_save_cost(new_sh);
+                                                isr_extra_bytes = isr_extra_bytes
+                                                    .saturating_add(nb.saturating_sub(ob));
+                                                isr_extra_ts = isr_extra_ts
+                                                    .saturating_add(nt.saturating_sub(ot));
+                                            }
+                                        }
+                                        vmir_cost.bytes =
+                                            vmir_cost.bytes.saturating_add(isr_extra_bytes);
+                                        vmir_cost.weighted_tstates = vmir_cost
+                                            .weighted_tstates
+                                            .saturating_add(isr_extra_ts.saturating_mul(10));
                                     }
+                                    crate::vmir::cost::should_adopt_vmir(
+                                        legacy_cost,
+                                        vmir_cost,
+                                        goal,
+                                        scope,
+                                    )
+                                } else {
+                                    crate::vmir::cost::should_adopt_vmir_main_only(
+                                        legacy_cost,
+                                        vmir_cost,
+                                        goal,
+                                    )
+                                };
+                                if adopt {
+                                    chosen = Some(compiled);
+                                } else if uses_shadow && opts.release {
+                                    // Shadow candidate was rejected (e.g. due to `OptGoal::Size`
+                                    // `exx` outlining margin or normal-ISR save cost); fall back
+                                    // to evaluating main-bank-only VMIR so default-ON never trails
+                                    // `--no-shadow-regs`.
+                                    rejected_shadow_legacy_cost = Some(legacy_cost);
                                 }
-                                vmir_cost.bytes = vmir_cost.bytes.saturating_add(isr_extra_bytes);
-                                vmir_cost.weighted_tstates = vmir_cost
-                                    .weighted_tstates
-                                    .saturating_add(isr_extra_ts.saturating_mul(10));
                             }
-                            crate::vmir::cost::should_adopt_vmir(
-                                legacy_cost,
-                                vmir_cost,
-                                goal,
-                                scope,
-                            )
-                        } else {
-                            crate::vmir::cost::should_adopt_vmir_main_only(
-                                legacy_cost,
-                                vmir_cost,
-                                goal,
-                            )
-                        };
-                        if adopt {
-                            vmir_clobber_overrides.insert(func.id, compiled.clobber_mask);
-                            analysis.fn_clobbers = regalloc::compute_fn_clobbers_with_overrides(
-                                program,
-                                &analysis.fns,
-                                &vmir_clobber_overrides,
-                            );
-                            analysis.vmir_fns.insert(func.id, compiled);
                         }
+                        Err(_) if cfg.allowed_shadow_mask != RegMask::NONE && opts.release => {
+                            let mut main_cfg = cfg;
+                            main_cfg.allowed_shadow_mask = RegMask::NONE;
+                            if let Ok(Some((main_compiled, _, _))) =
+                                crate::vmir::isel::compile_mir_fn_via_vmir(
+                                    program,
+                                    func,
+                                    &analysis.fns[fi],
+                                    &analysis.fns,
+                                    &vmir_call_clobbers,
+                                    &main_cfg,
+                                    opts.check_bounds,
+                                    opts.check_overflow,
+                                )
+                                && let Some((legacy_cost, main_cost)) = cost_probe.compare_fn(
+                                    program,
+                                    &analysis,
+                                    opts,
+                                    fi,
+                                    &main_compiled,
+                                )
+                                && crate::vmir::cost::should_adopt_vmir_main_only(
+                                    legacy_cost,
+                                    main_cost,
+                                    goal,
+                                )
+                            {
+                                chosen = Some(main_compiled);
+                            }
+                        }
+                        _ => {}
+                    }
+                    if chosen.is_none()
+                        && let Some(legacy_cost) = rejected_shadow_legacy_cost
+                    {
+                        let mut main_cfg = cfg;
+                        main_cfg.allowed_shadow_mask = RegMask::NONE;
+                        if let Ok(Some((main_compiled, _, _))) =
+                            crate::vmir::isel::compile_mir_fn_via_vmir(
+                                program,
+                                func,
+                                &analysis.fns[fi],
+                                &analysis.fns,
+                                &vmir_call_clobbers,
+                                &main_cfg,
+                                opts.check_bounds,
+                                opts.check_overflow,
+                            )
+                            && let Some(main_cost) = cost_probe.measure_vmir_only(
+                                program,
+                                &analysis,
+                                opts,
+                                fi,
+                                &main_compiled,
+                            )
+                            && crate::vmir::cost::should_adopt_vmir_main_only(
+                                legacy_cost,
+                                main_cost,
+                                goal,
+                            )
+                        {
+                            chosen = Some(main_compiled);
+                        }
+                    }
+                    if let Some(compiled) = chosen {
+                        vmir_clobber_overrides.insert(func.id, compiled.clobber_mask);
+                        analysis.fn_clobbers = regalloc::compute_fn_clobbers_with_overrides(
+                            program,
+                            &analysis.fns,
+                            &vmir_clobber_overrides,
+                        );
+                        analysis.vmir_fns.insert(func.id, compiled);
                     }
                 }
                 // If any VMIR function was adopted, refine ONLY legacy callers whose callee
