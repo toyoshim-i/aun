@@ -651,17 +651,29 @@ impl<'a> EmitCtx<'a> {
     }
 
     pub(super) fn emit_bitpack_action(&mut self, dst: ValueId, action: BitPackAction) {
+        let clobber_de_tracking = |ctx: &mut Self| {
+            ctx.val_in_reg
+                .retain(|_, &mut vr| !vr.mask().intersects(crate::regalloc::RegMask::DE));
+            ctx.index_cse.retain(|(_, ik, _), _| match *ik {
+                super::IndexKey::Reg(rk) => !rk.mask().intersects(crate::regalloc::RegMask::DE),
+                super::IndexKey::Mem(..) | super::IndexKey::Const(_) => true,
+            });
+        };
         match action {
             BitPackAction::U8Term { pre_other, term } => {
                 if let Some(other) = pre_other {
                     self.emit_other16_into_de(other);
+                    clobber_de_tracking(self);
                 }
                 self.emit_u8_term_into_de(term);
+                clobber_de_tracking(self);
             }
             BitPackAction::Other16 { val, val2 } => {
                 self.emit_other16_into_de(val);
+                clobber_de_tracking(self);
                 if let Some(v2) = val2 {
                     self.emit_other16_into_de(v2);
+                    clobber_de_tracking(self);
                 }
             }
             BitPackAction::Finish {
