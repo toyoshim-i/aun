@@ -68,6 +68,7 @@ static mut G_ENV: Env = Env::new();
 static mut G_PHASE: u32 = 0u32;
 static mut G_STEP: u32 = 1u32;
 
+#[export]
 pub fn note_on(step: u32, atk_rate: q8_8) {
     G_STEP = step;
     G_PHASE = 0u32;
@@ -75,6 +76,7 @@ pub fn note_on(step: u32, atk_rate: q8_8) {
 }
 
 // Renders `out.len()` 16-bit PCM samples into linear memory and returns peak absolute sample.
+#[export]
 pub fn render_block(out: &mut [i16]) -> i32 {
     let mut peak: i32 = 0i32;
     let mut i: u32 = 0u32;

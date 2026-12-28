@@ -1227,11 +1227,11 @@ fn z80_e2e_static_struct_array_ix_promotion_bin_and_sdasz80() {
 #[test]
 fn z80_e2e_external_asm_private_label_scoping_and_symbol_prefix() {
     let src = r#"
-#[export_name = "_custom_state"]
+#[export("_custom_state")]
 pub static mut STATE: u8 = 0x05u8;
 pub static mut BASE_VAL: u16 = 0x0100u16;
 
-#[export_name = "_stage1_on_target_hit"]
+#[export("_stage1_on_target_hit")]
 pub fn hit_bonus() -> u16 {
     BASE_VAL + 7u16
 }

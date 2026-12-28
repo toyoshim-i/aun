@@ -156,7 +156,19 @@ impl Parser {
                 }
             };
             let mut args = Vec::new();
+            if name == "export_name" {
+                self.diagnostics.push(Diagnostic::error(
+                    "use `#[export(\"...\")]` instead of `#[export_name = \"...\"]`",
+                    start,
+                ));
+            }
             if self.eat(&TokenKind::Eq) {
+                if name == "export" {
+                    self.diagnostics.push(Diagnostic::error(
+                        "use `#[export(\"...\")]` instead of `#[export = \"...\"]`",
+                        start,
+                    ));
+                }
                 let t = self.bump();
                 match t.kind {
                     TokenKind::StrLit(s) | TokenKind::Ident(s) => args.push(s),
@@ -175,59 +187,92 @@ impl Parser {
                     }
                 }
             } else if self.eat(&TokenKind::LParen) {
-                if name == "export_name" {
-                    self.diagnostics.push(Diagnostic::error(
-                        "use `#[export_name = \"...\"]` instead of `#[export_name(\"...\")]`",
-                        start,
-                    ));
-                }
-                while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
-                    let mut arg = String::new();
-                    let mut depth = 0usize;
-                    while !self.check(&TokenKind::Eof) {
-                        if depth == 0
-                            && matches!(self.peek_kind(), TokenKind::Comma | TokenKind::RParen)
-                        {
-                            break;
-                        }
-                        let t = self.bump();
-                        match t.kind {
-                            TokenKind::LParen => {
-                                depth += 1;
-                                arg.push('(');
-                            }
-                            TokenKind::RParen => {
-                                depth -= 1;
-                                arg.push(')');
-                            }
-                            TokenKind::Ident(s) => arg.push_str(&s),
-                            TokenKind::Bank => arg.push_str("bank"),
-                            TokenKind::Pipe => arg.push('|'),
-                            TokenKind::Target => arg.push_str("target"),
-                            TokenKind::StrLit(s) => arg.push_str(&s),
-                            TokenKind::ColonColon => arg.push_str("::"),
-                            TokenKind::IntLit { value, suffix } => {
-                                arg.push_str(&value.to_string());
-                                if let Some(suf) = suffix {
-                                    arg.push_str(&suf);
+                if name == "export" {
+                    if self.check(&TokenKind::RParen) {
+                        self.diagnostics.push(Diagnostic::error(
+                            "`#[export(...)]` expects a non-empty symbol name string; use `#[export]` without parentheses to export under the item's own name",
+                            start,
+                        ));
+                    } else {
+                        let tok = self.bump();
+                        match tok.kind {
+                            TokenKind::StrLit(s) => {
+                                if s.is_empty() {
+                                    self.diagnostics.push(Diagnostic::error(
+                                        "`#[export(\"...\")]` expects a non-empty symbol name string",
+                                        tok.span,
+                                    ));
+                                } else {
+                                    args.push(s);
                                 }
                             }
-                            TokenKind::Eq => arg.push('='),
-                            TokenKind::Comma => arg.push(','),
-                            TokenKind::Percent => arg.push('%'),
-                            TokenKind::Plus => arg.push('+'),
-                            TokenKind::Minus => arg.push('-'),
-                            _ => {}
+                            _ => {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "`#[export(...)]` expects a string literal symbol name: `#[export(\"name\")]`",
+                                    tok.span,
+                                ));
+                            }
+                        }
+                        if self.eat(&TokenKind::Comma) {
+                            self.diagnostics.push(Diagnostic::error(
+                                "`#[export(\"...\")]` accepts at most one symbol name argument",
+                                self.peek().span,
+                            ));
+                            while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
+                                self.bump();
+                            }
                         }
                     }
-                    if !arg.is_empty() {
-                        args.push(arg);
+                    self.expect(&TokenKind::RParen, "expected `)` in attribute");
+                } else {
+                    while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
+                        let mut arg = String::new();
+                        let mut depth = 0usize;
+                        while !self.check(&TokenKind::Eof) {
+                            if depth == 0
+                                && matches!(self.peek_kind(), TokenKind::Comma | TokenKind::RParen)
+                            {
+                                break;
+                            }
+                            let t = self.bump();
+                            match t.kind {
+                                TokenKind::LParen => {
+                                    depth += 1;
+                                    arg.push('(');
+                                }
+                                TokenKind::RParen => {
+                                    depth -= 1;
+                                    arg.push(')');
+                                }
+                                TokenKind::Ident(s) => arg.push_str(&s),
+                                TokenKind::Bank => arg.push_str("bank"),
+                                TokenKind::Pipe => arg.push('|'),
+                                TokenKind::Target => arg.push_str("target"),
+                                TokenKind::StrLit(s) => arg.push_str(&s),
+                                TokenKind::ColonColon => arg.push_str("::"),
+                                TokenKind::IntLit { value, suffix } => {
+                                    arg.push_str(&value.to_string());
+                                    if let Some(suf) = suffix {
+                                        arg.push_str(&suf);
+                                    }
+                                }
+                                TokenKind::Eq => arg.push('='),
+                                TokenKind::Comma => arg.push(','),
+                                TokenKind::Percent => arg.push('%'),
+                                TokenKind::Plus => arg.push('+'),
+                                TokenKind::Minus => arg.push('-'),
+                                _ => {}
+                            }
+                        }
+                        if !arg.is_empty() {
+                            args.push(arg);
+                        }
+                        if !self.eat(&TokenKind::Comma) {
+                            break;
+                        }
                     }
-                    if !self.eat(&TokenKind::Comma) {
-                        break;
-                    }
+                    self.expect(&TokenKind::RParen, "expected `)` in attribute");
                 }
-                self.expect(&TokenKind::RParen, "expected `)` in attribute");
             }
             let end = self
                 .expect(&TokenKind::RBracket, "expected `]` after attribute")

@@ -399,9 +399,9 @@ impl<'a> Codegen<'a> {
             self.emit_context_init();
         }
 
-        // Emit exported AAPCS64 C wrappers for every `pub fn`.
+        // Emit exported AAPCS64 C wrappers for every `pub` / `#[export]` function.
         for (idx, f) in self.program.functions.iter().enumerate() {
-            if f.is_test || f.blocks.is_empty() || !f.is_pub {
+            if f.is_test || f.blocks.is_empty() || !(f.is_pub || f.export_name.is_some()) {
                 continue;
             }
             self.emit_export_wrapper(idx as u32)?;

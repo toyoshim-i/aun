@@ -54,7 +54,7 @@ impl Checker {
             }
             None => (None, IrType::Unit),
         };
-        let export_name = self.parse_export_name(&f.attrs, "function");
+        let export_name = self.parse_export_attr(&f.attrs, sig_name, "function");
         let asm_sym = export_name.clone().unwrap_or_else(|| sig_name.to_string());
         let mut requires_di = false;
         let mut requires_banks = Vec::new();
@@ -110,7 +110,7 @@ impl Checker {
                         }
                     }
                 }
-                "naked" | "export_name" | "cfg" => {}
+                "naked" | "export" | "cfg" => {}
                 other => {
                     self.error(
                         format!(
@@ -505,7 +505,7 @@ impl Checker {
             let has_disallowed_attr = f.attrs.iter().any(|a| {
                 matches!(
                     a.name.as_str(),
-                    "export_name" | "interrupt" | "isr_entry" | "entry" | "pre_init" | "naked"
+                    "export" | "interrupt" | "isr_entry" | "entry" | "pre_init" | "naked"
                 )
             });
             if is_c_export || has_disallowed_attr {
@@ -902,7 +902,13 @@ impl Checker {
                 }
             }
         }
-        let export_name = self.parse_export_name(&f.attrs, "function");
+        let export_name = self.parse_export_attr(&f.attrs, sig_name, "function");
+        if is_test && export_name.is_some() {
+            self.error(
+                format!("`#[export]` cannot be combined with `#[test]` on `{sig_name}`"),
+                f.span,
+            );
+        }
 
         let mut seen_inline_always = false;
         let mut seen_inline_never = false;
@@ -1036,8 +1042,8 @@ impl Checker {
                     track_caller = true;
                 }
                 "test" | "should_panic" | "reentrant" | "interrupt" | "isr_entry" | "entry"
-                | "pre_init" | "mock" | "budget" | "requires" | "export_name"
-                | "fixed_rounding" | "cfg" => {}
+                | "pre_init" | "mock" | "budget" | "requires" | "export" | "fixed_rounding"
+                | "cfg" => {}
                 other => {
                     self.error(
                         format!(
@@ -1227,7 +1233,7 @@ impl Checker {
                 self.error(format!("unknown target address space `{sname}`"), c.span);
             }
             if let Some(init) = self.eval_const_bytes(&c.value, &ty) {
-                let export_name = self.parse_export_name(&c.attrs, "const");
+                let export_name = self.parse_export_attr(&c.attrs, &c.name, "const");
                 let mut align = 1u16;
                 for attr in &c.attrs {
                     if attr.name == "layout" {
@@ -1893,24 +1899,56 @@ impl Checker {
         id
     }
 
-    pub(super) fn parse_export_name(&mut self, attrs: &[Attr], item_kind: &str) -> Option<String> {
-        let attr = attrs.iter().find(|a| a.name == "export_name")?;
-        if attr.args.len() != 1 || attr.args[0].is_empty() {
+    pub(super) fn parse_export_attr(
+        &mut self,
+        attrs: &[Attr],
+        default_name: &str,
+        item_kind: &str,
+    ) -> Option<String> {
+        for attr in attrs {
+            if attr.name == "export_name" {
+                self.error(
+                    "use `#[export(\"...\")]` instead of `#[export_name = \"...\"]`",
+                    attr.span,
+                );
+            }
+        }
+        let export_attrs: Vec<&Attr> = attrs.iter().filter(|a| a.name == "export").collect();
+        let attr = *export_attrs.first()?;
+        if export_attrs.len() > 1 {
             self.error(
-                format!("`#[export_name]` on {item_kind} expects a non-empty symbol name string"),
+                format!("duplicate `#[export]` attribute on {item_kind}"),
+                export_attrs[1].span,
+            );
+        }
+        let sym = if attr.args.is_empty() {
+            default_name.replace("::", "__")
+        } else if attr.args.len() == 1 && !attr.args[0].is_empty() {
+            attr.args[0].clone()
+        } else {
+            self.error(
+                format!(
+                    "`#[export]` on {item_kind} takes either no arguments or a single non-empty symbol name string: `#[export(\"name\")]`"
+                ),
+                attr.span,
+            );
+            return None;
+        };
+        if sym.contains(char::is_whitespace) || sym.starts_with(|c: char| c.is_ascii_digit()) {
+            self.error(
+                format!("invalid `#[export(\"{sym}\")]` symbol identifier"),
                 attr.span,
             );
             return None;
         }
-        let name = &attr.args[0];
-        if name.contains(char::is_whitespace) || name.starts_with(|c: char| c.is_ascii_digit()) {
-            self.error(
-                format!("invalid `#[export_name = \"{name}\"]` symbol identifier"),
-                attr.span,
-            );
-            return None;
+        if self
+            .exported_symbols
+            .insert(sym.clone(), attr.span)
+            .is_some()
+        {
+            self.error(format!("duplicate exported symbol `{sym}`"), attr.span);
         }
-        Some(name.clone())
+        Some(sym)
     }
 
     pub(super) fn parse_export_asm_layout(&mut self, attrs: &[Attr]) -> Option<String> {

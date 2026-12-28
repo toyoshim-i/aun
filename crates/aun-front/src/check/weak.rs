@@ -27,7 +27,7 @@ pub(super) fn prepare(file: &File) -> Result<(Cow<'_, File>, Vec<Hook>), Vec<Dia
                 || f.attrs.iter().any(|b| {
                     matches!(
                         b.name.as_str(),
-                        "naked" | "entry" | "pre_init" | "interrupt" | "isr_entry" | "export_name"
+                        "naked" | "entry" | "pre_init" | "interrupt" | "isr_entry" | "export"
                     )
                 })
             {

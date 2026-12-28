@@ -258,7 +258,11 @@ pub fn compute_layout(
         .functions
         .iter()
         .enumerate()
-        .filter(|(_, f)| !f.is_test && !f.blocks.is_empty() && (f.is_pub || f.name == "main"))
+        .filter(|(_, f)| {
+            !f.is_test
+                && !f.blocks.is_empty()
+                && (f.is_pub || f.export_name.is_some() || f.name == "main")
+        })
         .map(|(i, _)| i)
         .collect();
     if let Some(eid) = program.entry_fn

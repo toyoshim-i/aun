@@ -1795,36 +1795,132 @@ fn non_zero_static_mut_rejected_on_banked_and_state_scoped() {
 }
 
 #[test]
-fn export_name_attribute_eq_form_and_reject_call_form() {
+fn export_attribute_bare_alias_modules_and_rejections() {
     let ok_src = r#"
-            #[export_name = "_custom_g"]
+            #[export("_custom_g")]
             pub static mut G: u16 = 0x1234u16;
 
-            #[export_name = "stage1_on_target_hit"]
+            #[export]
+            static mut RAW_FLAG: u8 = 1u8;
+
+            #[export]
+            const LUT: [u8; 2] = [10u8, 20u8];
+
+            #[export("stage1_on_target_hit")]
             pub fn on_hit() -> u16 { G }
 
+            #[export]
+            fn private_entry() -> u8 { RAW_FLAG +% LUT[0] }
+
+            mod sub {
+                #[export]
+                fn sub_exported() -> u8 { 7u8 }
+
+                #[export("sub_alias")]
+                pub fn sub_aliased() -> u8 { 8u8 }
+            }
+
             fn main() {}
         "#;
-    let f = Parser::parse_str(0, ok_src).expect("should parse");
-    let prog = Checker::check_and_lower(&f).expect("should lower export_name");
+    let prog = crate::compile_str(0, ok_src).expect("should compile #[export]");
     let g = prog.globals.iter().find(|g| g.name == "G").unwrap();
     assert_eq!(g.export_name.as_deref(), Some("_custom_g"));
-    let func = prog.functions.iter().find(|f| f.name == "on_hit").unwrap();
-    assert_eq!(func.export_name.as_deref(), Some("stage1_on_target_hit"));
-
-    assert!(
-        Parser::parse_str(0, "#[export_name(\"old_call\")] pub fn bad() {}").is_err(),
-        "retired #[export_name(\"...\")] call form must be rejected"
+    let rf = prog.globals.iter().find(|g| g.name == "RAW_FLAG").unwrap();
+    assert_eq!(rf.export_name.as_deref(), Some("RAW_FLAG"));
+    let lut = prog.globals.iter().find(|g| g.name == "LUT").unwrap();
+    assert_eq!(lut.export_name.as_deref(), Some("LUT"));
+    let on_hit = prog.functions.iter().find(|f| f.name == "on_hit").unwrap();
+    assert_eq!(on_hit.export_name.as_deref(), Some("stage1_on_target_hit"));
+    let priv_fn = prog
+        .functions
+        .iter()
+        .find(|f| f.name == "private_entry")
+        .unwrap();
+    assert_eq!(priv_fn.export_name.as_deref(), Some("private_entry"));
+    assert!(!priv_fn.is_pub);
+    let sub_exp = prog
+        .functions
+        .iter()
+        .find(|f| f.name == "sub__sub_exported")
+        .unwrap();
+    assert_eq!(
+        sub_exp.export_name.as_deref(),
+        Some("sub_exported"),
+        "bare #[export] inside submodule must export unmangled item name"
     );
+    let sub_alias = prog
+        .functions
+        .iter()
+        .find(|f| f.name == "sub__sub_aliased")
+        .unwrap();
+    assert_eq!(sub_alias.export_name.as_deref(), Some("sub_alias"));
 
-    let bad_src = r#"
-            #[export_name = ""]
-            pub fn bad() {}
-            fn main() {}
-        "#;
-    let f_bad = Parser::parse_str(0, bad_src).expect("should parse");
-    let errs = Checker::check_and_lower(&f_bad).unwrap_err();
-    assert!(!errs.is_empty());
+    // Multi-unit resolution also preserves unmangled names for bare #[export].
+    let u0 = Parser::parse_str(0, "#[export] fn init() -> u8 { 1u8 }").expect("parse u0");
+    let u1 = Parser::parse_str(1, "pub fn helper() -> u8 { 2u8 }").expect("parse u1");
+    let merged = crate::resolve::resolve_units(vec![("wasm".into(), u0), ("lib".into(), u1)])
+        .expect("resolve_units");
+    let mprog = Checker::check_and_lower(&merged).expect("check multi-unit");
+    let init_fn = mprog
+        .functions
+        .iter()
+        .find(|f| f.export_name.as_deref() == Some("init"))
+        .expect("bare #[export] in multi-unit must export `init`");
+    assert_eq!(init_fn.name, "wasm__init");
+
+    // Retired and malformed export forms must be rejected.
+    for (label, bad_src) in [
+        (
+            "retired #[export_name = \"...\"]",
+            "#[export_name = \"old\"] pub fn bad() {}",
+        ),
+        (
+            "retired #[export_name(\"...\")]",
+            "#[export_name(\"old_call\")] pub fn bad() {}",
+        ),
+        (
+            "equals form #[export = \"...\"]",
+            "#[export = \"bad\"] pub fn bad() {}",
+        ),
+        ("empty parens #[export()]", "#[export()] pub fn bad() {}"),
+        (
+            "empty string #[export(\"\")]",
+            "#[export(\"\")] pub fn bad() {}",
+        ),
+        (
+            "non-string #[export(foo)]",
+            "#[export(foo)] pub fn bad() {}",
+        ),
+        (
+            "multiple args #[export(\"a\", \"b\")]",
+            "#[export(\"a\", \"b\")] pub fn bad() {}",
+        ),
+        (
+            "invalid identifier #[export(\"1bad\")]",
+            "#[export(\"1bad\")] pub fn bad() {}",
+        ),
+        (
+            "duplicate exported symbol across functions",
+            "#[export(\"dup\")] fn a() {} #[export(\"dup\")] fn b() {}",
+        ),
+        (
+            "duplicate exported symbol bare vs alias",
+            "#[export] fn foo() {} #[export(\"foo\")] fn bar() {}",
+        ),
+        (
+            "#[export] combined with #[test]",
+            "#[export] #[test] fn t() {}",
+        ),
+        (
+            "#[export] on scalar const",
+            "#[export] const X: u8 = 1u8; fn main() {}",
+        ),
+    ] {
+        assert!(
+            crate::compile_str(0, bad_src).is_err(),
+            "expected compile error for `{label}`"
+        );
+    }
 }
 
 #[test]

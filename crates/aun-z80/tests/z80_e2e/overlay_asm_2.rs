@@ -1427,7 +1427,7 @@ _a_step::
         jp _a_on_hit
 "#;
     {
-        let extra_attr = "#[export_name = \"_a_on_hit\"]";
+        let extra_attr = "#[export(\"_a_on_hit\")]";
         let src = format!(
             r#"
             target t : z80 {{
@@ -1593,7 +1593,7 @@ fn z80_e2e_issue179_probe_blob_emits_overlay_pub_fn_aliases() {
     // Regression for reopened #179: when a machine has a multi-space sibling state
     // (`#[swap_boundary(MainRam, HighMainRam)]`), `probe_blob` assembles overlay blobs
     // during multi-space spill sizing and must inject `ovl_fn_aliases` (`_name` and
-    // `#[export_name]`) before assembling `[overlay_asm]`.
+    // `#[export]`) before assembling `[overlay_asm]`.
     let src = r#"
         target t : z80 {
             space MainRam     @ 0x0100..0x0600;
@@ -1610,12 +1610,12 @@ fn z80_e2e_issue179_probe_blob_emits_overlay_pub_fn_aliases() {
                 fn _s1_step() clobbers(A, B, C, D, E, H, L, F);
             }
 
-            #[export_name = "_stage1_asm_on_target_hit"]
+            #[export("_stage1_asm_on_target_hit")]
             fn stage1_asm_on_target_hit(v: u8) {
                 HITS = HITS +% v;
             }
 
-            #[export_name = "_stage1_exp_hit"]
+            #[export("_stage1_exp_hit")]
             fn stage1_exp_hit_impl(v: u8) {
                 HITS = HITS +% v;
             }
@@ -1684,7 +1684,7 @@ fn z80_e2e_issue179_probe_blob_emits_overlay_pub_fn_aliases() {
             ..CompileOptions::release()
         },
     )
-    .expect("reopened #179: probe_blob must emit overlay pub fn and #[export_name] aliases");
+    .expect("reopened #179: probe_blob must emit overlay pub fn and #[export] aliases");
     assert!(
         out.overlays
             .iter()
@@ -2182,7 +2182,7 @@ fn z80_e2e_issue283_static_field_interpolation_no_outer_parens() {
 fn z80_e2e_issue286_align_on_immutable_rom_table_emits_bndry() {
     let src = r#"
         #[align(256)]
-        #[export_name = "_QSQ_LO0"]
+        #[export("_QSQ_LO0")]
         pub static QSQ_LUT: [u8; 16] = [
             0u8, 1u8, 4u8, 9u8, 16u8, 25u8, 36u8, 49u8,
             64u8, 81u8, 100u8, 121u8, 144u8, 169u8, 196u8, 225u8,
@@ -2219,7 +2219,7 @@ fn z80_e2e_issue288_naked_asm_callback_preserves_caller_uchiguri_locals() {
         static mut LOG: u16 = 0u16;
 
         #[inline(never)]
-        #[export_name = "_on_hit_cb"]
+        #[export("_on_hit_cb")]
         pub fn on_hit_cb(x: u8) {
             // Multiple locals that would overwrite caller's Uchiguri frame if callback edge is missed.
             let mut a: u16 = (x as u16) +% 0x1111u16;

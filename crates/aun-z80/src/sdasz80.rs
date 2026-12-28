@@ -485,7 +485,7 @@ pub(crate) fn emit_sdasz80_lir_with_size(
     let mut emitted_globl: HashSet<String> = HashSet::new();
     for (eid, ext) in program.externs.iter().enumerate() {
         if let Some(naked) = program.naked_bodies.get(&(eid as u32)) {
-            if naked.is_pub {
+            if naked.is_pub || naked.export_name.is_some() {
                 let sym = naked
                     .export_name
                     .clone()
@@ -514,7 +514,7 @@ pub(crate) fn emit_sdasz80_lir_with_size(
         }
     }
 
-    // Exported Aun-placed statics & ROM tables (pub static / pub const / #[export_asm_layout] / #[export_name]) (#159)
+    // Exported Aun-placed statics & ROM tables (pub static / pub const / #[export_asm_layout] / #[export]) (#159)
     let mut exported_global_defs: Vec<(String, String)> = Vec::new();
     let mut exported_global_syms: HashSet<String> = HashSet::new();
     let mut pub_rom_globals: HashMap<String, Option<String>> = HashMap::new();

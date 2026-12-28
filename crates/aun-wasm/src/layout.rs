@@ -213,14 +213,18 @@ pub fn compute_layout(program: &IrProgram) -> Result<LayoutWasm, String> {
         fn_val_rel.push(fl.val_offs);
     }
 
-    // 4. Overlay call trees from every exported root (`pub fn`, `main`, `entry_fn`).
+    // 4. Overlay call trees from every exported root (`#[export]`, `main`, `#[entry]`).
     let frame_base = align_up(ram_off, 4);
     let callees = aun_ir::call_graph::build_call_graph(program);
     let mut roots: Vec<usize> = program
         .functions
         .iter()
         .enumerate()
-        .filter(|(_, f)| !f.is_test && !f.blocks.is_empty() && (f.is_pub || f.name == "main"))
+        .filter(|(_, f)| {
+            !f.is_test
+                && !f.blocks.is_empty()
+                && (f.export_name.is_some() || f.name == "main" || program.entry_fn == Some(f.id))
+        })
         .map(|(i, _)| i)
         .collect();
     if let Some(eid) = program.entry_fn

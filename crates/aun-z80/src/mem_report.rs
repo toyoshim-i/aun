@@ -972,7 +972,7 @@ mod tests {
                     #[space(HighMainRam)]
                     static mut S5A_PAD: [u8; 12];
                     #[space(HighMainRam)]
-                    #[export_name = "S5A_FUSION_CHS"]
+                    #[export("S5A_FUSION_CHS")]
                     static mut S5A_BUF: [u8; 32];
                 }
                 #[swap_boundary(HighMainRam)]

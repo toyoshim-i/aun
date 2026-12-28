@@ -200,7 +200,7 @@ fn issue673_coalesce_adjacent_and_loop_with_bank_regions() {
     let p = aun_front::compile_str(
         0,
         r#"
-        #[export_name = "_g_level"]
+        #[export("_g_level")]
         static mut G_LEVEL: u8 = 0u8;
 
         target demo : z80 {
@@ -481,7 +481,7 @@ fn issue682_reuse_bank_array_element_addr_and_zero_a() {
     let p = aun_front::compile_str(
         0,
         r#"
-        #[export_name = "_g_level"]
+        #[export("_g_level")]
         static mut G_LEVEL: u8 = 0u8;
         static mut G_G: u16 = 3u16;
         static mut G_V: [u8; 3] = [1u8, 2u8, 3u8];
@@ -517,7 +517,7 @@ fn issue682_reuse_bank_array_element_addr_and_zero_a() {
             with bank(VramG) { GV_G[g] = vg; }
         }
 
-        #[export_name = "_main"]
+        #[export("_main")]
         pub fn main() {
             put3(G_G, G_V[0u8], G_V[1u8], G_V[2u8]);
         }
@@ -582,7 +582,7 @@ fn issue684_byte_cursor_hl_across_call_and_outer_countdown() {
             }
         }
 
-        #[export_name = "_main"]
+        #[export("_main")]
         pub fn main() {
             load(0x8000u16, N);
         }
@@ -634,7 +634,7 @@ fn issue683_derived_iv_and_split_or_accumulators() {
             flags
         }
 
-        #[export_name = "_main"]
+        #[export("_main")]
         pub fn main() {
             io_out(0x53u8, set_pal_flags(&PA, &PB));
         }
@@ -698,7 +698,7 @@ fn issue686_nonconst_accumulator_init_keeps_hl_de_without_spills() {
             flags
         }
 
-        #[export_name = "_main"]
+        #[export("_main")]
         pub fn main() {
             io_out(0x53u8, set_pal_flags(&PA, &PB));
             io_out(0x53u8, set_pal_flags_branch(&PA, &PB));
@@ -732,7 +732,7 @@ fn issue687_hoist_di_and_bank_restore_out_of_multi_plane_loop() {
     let p = aun_front::compile_str(
         0,
         r#"
-        #[export_name = "_g_level"]
+        #[export("_g_level")]
         static mut G_LEVEL: u8 = 0u8;
 
         target demo : z80 {
@@ -797,7 +797,7 @@ fn issue687_hoist_di_and_bank_restore_out_of_multi_plane_loop() {
             }
         }
 
-        #[export_name = "_main"]
+        #[export("_main")]
         pub fn main() {
             blit_row(80u16, 8u8);
             blit_row_cond(80u16, 8u8);
@@ -849,7 +849,7 @@ fn issue690_volatile_store_loops_use_hl_and_continue_across_rows() {
     let p = aun_front::compile_str(
         0,
         r#"
-        #[export_name = "_g_level"]
+        #[export("_g_level")]
         static mut G_LEVEL: u8 = 0u8;
 
         target demo : z80 {
@@ -892,7 +892,7 @@ fn issue690_volatile_store_loops_use_hl_and_continue_across_rows() {
             }
         }
 
-        #[export_name = "_main"]
+        #[export("_main")]
         pub fn main() {
             fill_vol();
             fill_vol_rows();
@@ -963,7 +963,7 @@ fn issue691_struct_field_loops_continue_hl_and_demote_two_store_attr_loop() {
             }
         }
 
-        #[export_name = "_main"]
+        #[export("_main")]
         pub fn main() {
             clear_tv();
         }
@@ -1006,7 +1006,7 @@ fn issue694_hal_pc88_leftovers_dead_ix_iy_read_keys_wait_vsync_start() {
 static mut PAL_A: [u8; 8] = [0u8; 8];
 static mut PAL_B: [u8; 8] = [0u8; 8];
 static mut KEYS: [u8; 15] = [0u8; 15];
-#[export_name = "_g_vrtc_ticks"]
+#[export("_g_vrtc_ticks")]
 volatile static mut G_TICKS: u16 = 0u16;
 
 pub struct DiskRamOp {
@@ -1058,7 +1058,7 @@ pub fn start(op: &DiskRamOp) {
     take(op.nsec, ((op.trk as u16) << 8u16) | (op.sec as u16));
 }
 
-#[export_name = "_main"]
+#[export("_main")]
 pub fn main() {
     io_out(0x10u8, set_pal_flags(&PAL_A, &PAL_B));
     read_keys(&mut KEYS);
@@ -1122,7 +1122,7 @@ pub fn main() {
 #[test]
 fn issue697_fusion_blit_unswitches_front_and_walks_src_osr_pointer() {
     let src = r#"
-#[export_name = "_g_level"]
+#[export("_g_level")]
 static mut G_LEVEL: u8 = 0u8;
 
 target demo : z80 {
@@ -1178,7 +1178,7 @@ pub fn blit_row(g0: u16, n_cols: u8, front: bool, pos: u8) {
     }
 }
 
-#[export_name = "_main"]
+#[export("_main")]
 pub fn main() {
     blit_row(80u16, io_in(0x10u8), io_in(0x11u8) != 0u8, 0u8);
 }
@@ -1296,7 +1296,7 @@ pub fn jitter() {
     OUT = ((RNG & 0x00FFu16) as i16) -% 128i16;
 }
 
-#[export_name = "_main"]
+#[export("_main")]
 pub fn main() {
     io_out(0x10u8, count_free());
     jitter();
@@ -1376,7 +1376,7 @@ static mut G_STATE: State @ 0xD000;
 static mut MIX_RES: [u16; 2] @ 0xD100;
 
 #[inline(never)]
-#[export_name = "_physics_add_flash"]
+#[export("_physics_add_flash")]
 pub fn _physics_add_flash(x_px: u8 in stack, y_px: u16 in stack, color: u8 in stack) {
     let idx: u8 = G_STATE.flash_next;
     G_STATE.flash_next = (idx +% 1u8) & 3u8;
@@ -1388,12 +1388,12 @@ pub fn _physics_add_flash(x_px: u8 in stack, y_px: u16 in stack, color: u8 in st
 }
 
 #[inline(never)]
-#[export_name = "_mix_add"]
+#[export("_mix_add")]
 pub fn _mix_add(a: u8 in A, b: u16 in stack, c: u8 in stack, d: u8 in stack) -> u16 in HL {
     (a as u16) +% b +% (c as u16) +% (d as u16)
 }
 
-#[export_name = "_main"]
+#[export("_main")]
 pub fn main() {
     // 1. Call all-stack fn from Aun
     _physics_add_flash(0x12u8, 0x3456u16, 0x78u8);
@@ -1508,7 +1508,7 @@ pub fn tick() {
     }
 }
 
-#[export_name = "_main"]
+#[export("_main")]
 pub fn main() {
     tick();
 }
@@ -1743,7 +1743,7 @@ fn stateful_mix(idx: u8, seed: u8) -> u8 {
 }
 
 #[isr_entry]
-#[export_name = "_isr_tick"]
+#[export("_isr_tick")]
 pub fn isr_tick(k: u8) {
     for i in 0u8..3u8 {
         write_vol_twice(i, VOL[i]);
@@ -1859,13 +1859,13 @@ static mut ACC: u8 = 0u8;
 fn helper(v: u8) { ACC = ACC +% v; }
 
 #[isr_entry]
-#[export_name = "_isr_tick"]
+#[export("_isr_tick")]
 pub fn isr_tick() { helper(1u8); }
 
-#[export_name = "_on_key"]
+#[export("_on_key")]
 pub fn on_key(v: u8 in A) { ACC = v; }
 
-#[export_name = "_on_noop"]
+#[export("_on_noop")]
 pub fn on_noop() { ACC = ACC +% 4u8; }
 
 fn main() {
@@ -1962,7 +1962,7 @@ fn tick() {
 }
 
 #[isr_entry]
-#[export_name = "_isr_tick"]
+#[export("_isr_tick")]
 pub fn isr_tick() { tick(); }
 
 fn main() {
@@ -2026,7 +2026,7 @@ pub fn tick() {
     }
 }
 
-#[export_name = "_main"]
+#[export("_main")]
 pub fn main() {
     tick();
 }
@@ -2076,7 +2076,7 @@ pub fn lift() {
     }
 }
 
-#[export_name = "_main"]
+#[export("_main")]
 pub fn main() { lift(); }
 "#;
     let mut prog = aun_front::compile_str(0, src).unwrap();
@@ -2109,7 +2109,7 @@ pub fn main() { lift(); }
 #[test]
 fn issue714_hal_pc88_leftovers_fade_in_read_pad_load() {
     let src = r#"
-#[export_name = "_g_vrtc_ticks"]
+#[export("_g_vrtc_ticks")]
 volatile static mut G_TICKS: u16 = 0u16;
 static mut PAL_RB: [u8; 8] = [0u8; 8];
 static mut PAL_G: [u8; 8] = [0u8; 8];
@@ -2189,7 +2189,7 @@ pub fn load(op: &Op) {
     }
 }
 
-#[export_name = "_main"]
+#[export("_main")]
 pub fn main() {
     fade_in(&PAL_RB, &PAL_G);
     io_out(0x20u8, read_pad());
@@ -2442,7 +2442,7 @@ pub fn tick() {
     }
 }
 
-#[export_name = "_main"]
+#[export("_main")]
 pub fn main() {
     tick();
 }

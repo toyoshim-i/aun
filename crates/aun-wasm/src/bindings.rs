@@ -51,7 +51,9 @@ pub fn emit_dts(program: &IrProgram, layout: &LayoutWasm, state_model: StateMode
         s.push_str("  aun_state_init(ctx: number): void;\n");
     }
     for f in &program.functions {
-        if !f.is_pub || f.is_test || f.blocks.is_empty() {
+        let is_exported =
+            f.export_name.is_some() || f.name == "main" || program.entry_fn == Some(f.id);
+        if !is_exported || f.is_test || f.blocks.is_empty() {
             continue;
         }
         let exp = f.export_name.clone().unwrap_or_else(|| wasm_sym(&f.name));
@@ -130,7 +132,9 @@ pub fn emit_rust_ffi(program: &IrProgram, layout: &LayoutWasm, state_model: Stat
         s.push_str("    pub fn aun_state_init(ctx: *mut u8);\n");
     }
     for f in &program.functions {
-        if !f.is_pub || f.is_test || f.blocks.is_empty() {
+        let is_exported =
+            f.export_name.is_some() || f.name == "main" || program.entry_fn == Some(f.id);
+        if !is_exported || f.is_test || f.blocks.is_empty() {
             continue;
         }
         let exp = f.export_name.clone().unwrap_or_else(|| wasm_sym(&f.name));

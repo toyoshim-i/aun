@@ -1694,7 +1694,7 @@ pub(super) fn extra_reg_params(
 }
 
 /// In whole-program binary builds (not `--format sdasz80`), internalizes `pub fn` helpers that
-/// have no `#[export_name]`, are not referenced by external `.s` / `asm!` / function pointers /
+/// have no `#[export]`, are not referenced by external `.s` / `asm!` / function pointers /
 /// overlay hooks, are called internally, and take either `>= 3` args (e.g. 4× `u8`) or a slice
 /// param (e.g. `(u8, &const [u8])`) so `split_slice_params` + register ABI + inline-arg outlining
 /// apply without `__aun_ram` spills (#404).

@@ -1268,7 +1268,7 @@ impl Checker {
                             self.error(format!("unknown target address space `{sname}`"), c.span);
                         }
                         if let Some(init) = self.eval_const_bytes(&c.value, &ty) {
-                            let export_name = self.parse_export_name(&c.attrs, "const");
+                            let export_name = self.parse_export_attr(&c.attrs, &c.name, "const");
                             let mut align = 1u16;
                             for attr in &c.attrs {
                                 if attr.name == "layout" {
@@ -1324,11 +1324,19 @@ impl Checker {
                                 c.span,
                             );
                         }
-                    } else if space_attr.is_some() || c.attrs.iter().any(|a| a.name == "space") {
-                        self.error(
-                            "`#[space(...)]` is only supported on aggregate `const` items (arrays, structs, or `bcd`)",
-                            c.span,
-                        );
+                    } else {
+                        if space_attr.is_some() || c.attrs.iter().any(|a| a.name == "space") {
+                            self.error(
+                                "`#[space(...)]` is only supported on aggregate `const` items (arrays, structs, or `bcd`)",
+                                c.span,
+                            );
+                        }
+                        if let Some(exp_attr) = c.attrs.iter().find(|a| a.name == "export") {
+                            self.error(
+                                "`#[export]` is only supported on functions, statics, and aggregate `const` items",
+                                exp_attr.span,
+                            );
+                        }
                     }
                 }
                 Item::Static(st) => {
@@ -1421,7 +1429,7 @@ impl Checker {
                         .as_ref()
                         .and_then(|e| self.eval_fixed_addr(e, "static"));
                     let owned_by_irq = self.parse_owned_by_irq(&st.attrs, st.is_mut, st.span);
-                    let export_name = self.parse_export_name(&st.attrs, "static");
+                    let export_name = self.parse_export_attr(&st.attrs, &st.name, "static");
                     let _ = self.parse_zero_on_enter(&st.attrs, st.is_mut, false);
                     let export_asm_layout = self.parse_export_asm_layout(&st.attrs);
                     let id = self.program.globals.len() as u32;
@@ -1557,7 +1565,7 @@ impl Checker {
                             }
                             let owned_by_irq =
                                 self.parse_owned_by_irq(&st.attrs, st.is_mut, st.span);
-                            let export_name = self.parse_export_name(&st.attrs, "static");
+                            let export_name = self.parse_export_attr(&st.attrs, &st.name, "static");
                             let zero_on_enter =
                                 self.parse_zero_on_enter(&st.attrs, st.is_mut, true);
                             if st.init.is_none()

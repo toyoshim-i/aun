@@ -918,7 +918,7 @@ fn fmt_owner(program: &IrProgram, owner: OverlayOwner) -> String {
 ///
 /// Helpers with a single minimum ancestor caller (`P ∈ S`, including `Resident ∈ S`), explicit
 /// `#[overlay(Machine::State)]` / state-owned functions, and single-address-required functions
-/// (`pub`, ISR, `#[entry]`, `#[export_name]`, `AddrFn`, or inline-asm/naked call targets) are
+/// (`pub`, ISR, `#[entry]`, `#[export]`, `AddrFn`, or inline-asm/naked call targets) are
 /// never cloned.
 pub fn clone_overlay_helpers(program: &mut IrProgram) -> usize {
     if !program.machines.iter().any(|m| {
@@ -1141,7 +1141,7 @@ pub fn clone_overlay_helpers(program: &mut IrProgram) -> usize {
     // When a private unowned ROM table (`owner_state == None`) is referenced exclusively from
     // incomparable sibling boundaries (`LCA(S) ∉ S`), clone it per minimal covering boundary so
     // the parent overlay / Resident pays 0 bytes while explicit `owner_state` (#849), `pub const`,
-    // `#[export_name]`, and raw-asm-referenced tables keep a single shared copy.
+    // `#[export]`, and raw-asm-referenced tables keep a single shared copy.
     clone_overlay_rom_consts(program, &fn_owner);
     program.functions.len().saturating_sub(orig_fn_count)
 }

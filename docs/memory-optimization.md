@@ -51,14 +51,14 @@ Unlike manually grepping `.asm` or `.sym`, `--memory-report` uses compiler-inter
 
 - Check `warning[W001]` messages: in `--format bin`, Aun automatically eliminates unreferenced functions (including unreferenced `pub fn` not referenced by external `.s`) and unreferenced `const`/`static` globals, reporting the bytes reclaimed.
 - Look for large `const` tables or debug/demo helpers in `--memory-report` that are still reachable only from a single demo/test branch and remove or gate them behind `#[cfg(test)]`.
-- Use `pub(crate)` for helpers shared across Aun modules, and reserve `pub` (or `#[export_name]`) strictly for entry points called from `.s` files or separately built units. `pub` exports a linker symbol and pins the external calling convention, whereas `pub(crate)` keeps the helper eligible for internal WPO calling conventions, inlining, and dead-code elimination.
+- Use `pub(crate)` for helpers shared across Aun modules, and reserve `pub` (or `#[export]` / `#[export("...")]`) strictly for entry points called from `.s` files or separately built units. On explicit-export targets like `wasm32`, only `#[export]` items are exported externally while plain `pub` stays internal to the Aun module tree.
 
 ## Step 3: Fix Resident & Parent FSM Bloat
 
 Every byte in `Resident` (or a parent `#[swap_boundary]` such as `InGame`) shrinks the remaining window for **every** child overlay sharing that `space`.
 
 - Unannotated internal helpers called only from incomparable sibling boundaries (`LCA(S) ∉ S`) are automatically cloned into their minimal covering boundaries so they do not bloat `Resident` or non-calling parents.
-- Inspect the **LCA-promoted to Resident** section of `--memory-report` for remaining Resident items (`pub` / `#[export_name]` / ISR / `AddrFn` / asm-called functions, ROM `const` tables, or helpers also called directly from `Resident`).
+- Inspect the **LCA-promoted to Resident** section of `--memory-report` for remaining Resident items (`pub` / `#[export]` / ISR / `AddrFn` / asm-called functions, ROM `const` tables, or helpers also called directly from `Resident`).
 - Prefer `pub(crate)` or private `fn` over `pub fn` for internal utilities so they are eligible for minimal-cover cloning instead of being pinned in `Resident`.
 - Put state-specific private helpers, ROM `const` tables, and `extern "asm"` declarations in `state S { ... }` or `impl Machine::State { ... }` (rather than pinning them to a parent or `Resident`), and only place a helper in a parent `impl Machine::Parent { ... }` when you intentionally want ROM/disk deduplication across all children of `Parent`.
 - Move scene-specific logic, `const` tables, and external `.s` modules (`[overlay_asm]`) out of Resident / parent states into deeper `#[swap_boundary]` leaf states so siblings reuse the same address window.

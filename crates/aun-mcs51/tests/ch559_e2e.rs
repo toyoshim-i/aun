@@ -805,7 +805,7 @@ fn ch559_e2e_issue44_call_indirect_and_multi_arg_extern() {
         }
 
         // Provide the asm targets via inline assembly in naked exported wrappers.
-        #[export_name = "_combine_regs"]
+        #[export("_combine_regs")]
         #[naked]
         pub unsafe fn asm_combine_regs() {
             asm!(
@@ -824,7 +824,7 @@ fn ch559_e2e_issue44_call_indirect_and_multi_arg_extern() {
             );
         }
 
-        #[export_name = "_add_u32_ext"]
+        #[export("_add_u32_ext")]
         #[naked]
         pub unsafe fn asm_add_u32_ext() {
             asm!(
@@ -1381,7 +1381,7 @@ fn ch559_e2e_issue211_slice_indexing_direct_dptr() {
         ];
         #[space(XData)] static mut STATE: [u8; 16] @ 0x0100;
 
-        #[export_name = "shift_and_sub"]
+        #[export("shift_and_sub")]
         pub fn shift_and_sub(s: &mut [u8]) {
             let t: u8 = s[1];
             s[1] = s[5];
@@ -1452,7 +1452,7 @@ fn ch559_e2e_issue214_fused_cjne_branch() {
 
         #[space(XData)] static mut OUT_X: [u8; 4] @ 0x0100;
 
-        #[export_name = "classify_level"]
+        #[export("classify_level")]
         pub fn classify_level(v: u8, cmp: u8) -> u8 {
             if v == 1u8 {
                 10u8
@@ -1603,7 +1603,7 @@ fn ch559_e2e_issue216_match_or_pattern_const_idents() {
 
         #[space(XData)] static mut OUT_X: [u8; 6] @ 0x0100;
 
-        #[export_name = "handle_req"]
+        #[export("handle_req")]
         pub fn handle_req(req: u8) -> u8 {
             match req {
                 USB_CLEAR_FEATURE | USB_SET_FEATURE | USB_SET_ADDRESS => 1u8,
@@ -1767,7 +1767,7 @@ fn ch559_e2e_issue219_dense_u8_match_jump_table() {
 
         #[space(XData)] static mut OUT_X: [u8; 18] @ 0x0100;
 
-        #[export_name = "dispatch_phase"]
+        #[export("dispatch_phase")]
         pub fn dispatch_phase(p: u8) -> u8 {
             match p {
                 0u8 => 0x10u8,
@@ -1835,12 +1835,12 @@ fn ch559_e2e_issue221_spilled_xdata_slice_codegen_compact() {
         #[space(XData)] static mut BUF: [u8; 8] @ 0x0100;
         #[space(XData)] static mut OUT_X: [u8; 4] @ 0x0110;
 
-        #[export_name = "read_u16_le"]
+        #[export("read_u16_le")]
         pub fn read_u16_le(buf: &[u8], off: u8) -> u16 {
             (buf[off] as u16) | ((buf[off +% 1u8] as u16) << 8u16)
         }
 
-        #[export_name = "write_u16_le"]
+        #[export("write_u16_le")]
         pub fn write_u16_le(buf: &mut [u8], off: u8, val: u16) {
             buf[off] = (val & 0xFFu16) as u8;
             buf[off +% 1u8] = (val >> 8u16) as u8;
@@ -1904,7 +1904,7 @@ fn ch559_e2e_issue222_spare_idata_spill_and_leaf_first_priority() {
         #[space(Data)] static mut IRAM_FILL: [u8; 118];
         #[space(XData)] static mut OUT_X: [u8; 4] @ 0x0100;
 
-        #[export_name = "leaf_sum"]
+        #[export("leaf_sum")]
         pub fn leaf_sum(a: u8, b: u8, c: u8) -> u8 {
             let t: u8 = a +% b;
             t +% c
@@ -1952,7 +1952,7 @@ fn ch559_e2e_issue224_fused_lt_ge_and_idata_eq_branch() {
         #[space(Data)] static mut IRAM_FILL: [u8; 118];
         #[space(XData)] static mut OUT_X: [u8; 6] @ 0x0100;
 
-        #[export_name = "check_bounds"]
+        #[export("check_bounds")]
         pub fn check_bounds(a: u8, b: u8) -> u8 {
             if a == b {
                 1u8
@@ -2023,7 +2023,7 @@ fn ch559_e2e_issue225_pow2_stride_shift_no_mul16() {
         #[space(XData)] static mut ATTRS: [Attr; 4] @ 0x0120;
         #[space(XData)] static mut OUT_X: [u8; 4] @ 0x0160;
 
-        #[export_name = "sum_strides"]
+        #[export("sum_strides")]
         pub fn sum_strides(i: u8) -> u16 {
             WORDS[i] +% ATTRS[i & 3u8].a
         }
@@ -2240,7 +2240,7 @@ fn ch559_e2e_issue228_direct_const_and_slice_call_args() {
         const V_GATT: [u8; 2] = [0x01u8, 0x18u8];
         #[space(XData)] static mut ACC: [u8; 8] @ 0x0100;
 
-        #[export_name = "add_attr"]
+        #[export("add_attr")]
         pub fn add_attr(handle: u16, uuid: u16, data: &[u8], flags: u8) {
             let idx: u8 = flags;
             ACC[idx] = (handle & 0xFFu16) as u8;
@@ -2249,7 +2249,7 @@ fn ch559_e2e_issue228_direct_const_and_slice_call_args() {
             ACC[idx +% 3u8] = data[1];
         }
 
-        #[export_name = "setup_attrs"]
+        #[export("setup_attrs")]
         pub fn setup_attrs() {
             add_attr(0x0001u16, 0x2800u16, &V_GAP, 0u8);
             add_attr(0x0002u16, 0x2803u16, &V_GATT, 4u8);
@@ -2301,12 +2301,12 @@ fn ch559_e2e_issue229_xdata_global_array_base_imm_fold() {
         #[space(XData)] static mut HUB_U16: [u16; 8] @ 0x0480;
         #[space(XData)] static mut OUT_X: [u8; 4] @ 0x0100;
 
-        #[export_name = "step_hub_read"]
+        #[export("step_hub_read")]
         pub fn step_hub_read(hub: u8) -> u8 {
             HUB_ST[hub]
         }
 
-        #[export_name = "step_hub_u16_rw"]
+        #[export("step_hub_u16_rw")]
         pub fn step_hub_u16_rw(hub: u8, v: u16) -> u16 {
             HUB_U16[hub] = v;
             HUB_U16[hub]

@@ -14,6 +14,7 @@ fn wasm32_e2e_dsp_fixed_point_slices_and_static_bss() {
         static mut GAIN: Q16 = 0.5;
         static mut ACC: i32 = 100i32;
 
+        #[export]
         pub fn process_block(out: &mut [i16], n: u32) -> i32 {
             let mut i: u32 = 0u32;
             let mut sum: i32 = 0i32;
@@ -93,11 +94,13 @@ fn wasm32_e2e_context_multi_instance_and_state_machine() {
         static mut G_SYNTH: Synth = Synth::new();
         static mut SEED: i32 = 42i32;
 
+        #[export]
         pub fn trigger(v: i32) -> i32 {
             G_SYNTH.note_on(v +% SEED);
             G_SYNTH.step()
         }
 
+        #[export]
         pub fn tick() -> i32 {
             G_SYNTH.step()
         }
@@ -143,6 +146,7 @@ fn wasm32_e2e_host_extern_import_and_relocatable_obj() {
         static BIAS: [i32; 2] = [10i32, 20i32];
         static mut COUNTER: i32 = 5i32;
 
+        #[export]
         pub fn run_step(x: i32) -> i32 {
             COUNTER = host_add(COUNTER, x +% BIAS[1u32]);
             COUNTER
@@ -226,10 +230,12 @@ fn wasm32_e2e_pool_queue_and_wabt_validation() {
         static mut VOICES: Pool<Voice, 4>;
         static mut EVENTS: Queue<i32, 4>;
 
+        #[export]
         pub fn push_event(v: i32) -> i32 {
             if EVENTS.push(v) { 1i32 } else { 0i32 }
         }
 
+        #[export]
         pub fn pop_event() -> i32 {
             let mut out: i32 = 0i32;
             if EVENTS.pop(&mut out) {
@@ -239,6 +245,7 @@ fn wasm32_e2e_pool_queue_and_wabt_validation() {
             }
         }
 
+        #[export]
         pub fn pool_roundtrip(p: i32, g: i32) -> i32 {
             let h: Handle<Voice> = VOICES.alloc(Voice { pitch: p, gain: g });
             let v: &mut Voice = VOICES.get_mut(h);
@@ -279,6 +286,7 @@ fn wasm32_e2e_relocatable_obj_links_with_lld() {
             x +% TABLE[2u32]
         }
 
+        #[export]
         pub fn accumulate(x: i32) -> i32 {
             ACC = ACC +% helper(x);
             ACC
@@ -399,6 +407,7 @@ target dsp : wasm32 {}
 
 static PCM: [u8; 8] = [0x01, 0x02, 0xFE, 0xFF, 0x34, 0x12, 0x80, 0x7F];
 
+#[export]
 pub fn le16_and_shift(idx: u32, sh: u32) -> i32 {
     let lo: u16 = PCM[idx] as u16;
     let hi: u16 = PCM[idx +% 1u32] as u16;
@@ -406,6 +415,7 @@ pub fn le16_and_shift(idx: u32, sh: u32) -> i32 {
     s >> (sh as i32)
 }
 
+#[export]
 pub fn multi_exit_and_short_circuit(n: u32, limit: u32) -> u32 {
     let mut i: u32 = 0u32;
     let mut acc: u32 = 0u32;
@@ -495,6 +505,7 @@ static mut SAT16_A: [i16; 16] = [0; 16];
 static mut SAT16_B: [i16; 16] = [0; 16];
 static mut PCM16: [i16; 16] = [0; 16];
 
+#[export]
 pub fn seed_arrays() {
     for i in 0u32..16u32 {
         let s: i32 = ((i as i32) -% 7i32) *% 8000i32;
@@ -506,6 +517,7 @@ pub fn seed_arrays() {
 }
 
 #[inline(never)]
+#[export]
 pub fn step_voices(gain: i32) {
     for i in 0u32..16u32 {
         let p: i32 = PHASE[i] +% STEP[i];
@@ -515,6 +527,7 @@ pub fn step_voices(gain: i32) {
 }
 
 #[inline(never)]
+#[export]
 pub fn mix_i16() {
     for i in 0u32..16u32 {
         SAT16_A[i] = SAT16_A[i] +% SAT16_B[i];
@@ -522,6 +535,7 @@ pub fn mix_i16() {
 }
 
 #[inline(never)]
+#[export]
 pub fn clamp_narrow_i32_to_i16() {
     for i in 0u32..16u32 {
         let x: i32 = OUT32[i];
@@ -532,6 +546,7 @@ pub fn clamp_narrow_i32_to_i16() {
 }
 
 #[inline(never)]
+#[export]
 pub fn copy_and_checksum() -> i32 {
     let copy_buf: [i32; 16] = OUT32;
     let mut sum: i32 = 0i32;
@@ -541,6 +556,7 @@ pub fn copy_and_checksum() -> i32 {
     sum
 }
 
+#[export]
 pub fn run_all() -> i32 {
     seed_arrays();
     step_voices(3i32);
@@ -627,6 +643,7 @@ fn wasm32_e2e_issue418_memfill_simd_balanced_stack() {
     let src = r#"
 target dsp : wasm32(simd128) {}
 
+#[export]
 pub fn test_memfill(seed: i32) -> i32 {
     let mut a: [i32; 8] = [seed; 8];
     let mut b: [i32; 8] = [0i32; 8];
@@ -674,6 +691,7 @@ fn mul_shr16_i32(a: i32, b: i32) -> i32 {
     (qa *% qb).raw()
 }
 
+#[export]
 pub fn clear_buses() {
     for n in 0u8..32u8 {
         BUS_L[n] = 0i32;
@@ -683,6 +701,7 @@ pub fn clear_buses() {
     }
 }
 
+#[export]
 pub fn mix_voice(len: u32, p_gl: i32, p_gr: i32, p_gm: i32) {
     let mut n: u32 = 0u32;
     while n < len {
@@ -695,6 +714,7 @@ pub fn mix_voice(len: u32, p_gl: i32, p_gr: i32, p_gm: i32) {
     }
 }
 
+#[export]
 pub fn run_test(len: u32) -> i32 {
     clear_buses();
     for i in 0u8..32u8 {
@@ -766,6 +786,7 @@ static mut BUS: [i32; 32];
 static mut PREV: [i16; 32];
 
 #[inline(never)]
+#[export]
 pub fn mix(len: u32, gain: i32, send: bool) {
     if send {
         for n in 0u32..len {
@@ -779,6 +800,7 @@ pub fn mix(len: u32, gain: i32, send: bool) {
         }
     }
 }
+#[export]
 pub fn check(len: u32, gain: i32) -> i32 {
     for i in 0u32..32u32 {
         OSC[i] = ((i as i32) *% 2048i32 -% 32768i32) as i16;
@@ -843,6 +865,7 @@ fn target_independent_fn_ptr_executes_on_wasm_vm() {
             f(a, b, c)
         }
 
+        #[export]
         pub fn run(sel: u8, a: u32, b: u32, c: u32) -> u32 {
             dispatch(sel, a, b, c)
         }
@@ -879,6 +902,7 @@ fn level1_ref_return_executes_on_wasm_vm() {
             }
         }
 
+        #[export]
         pub fn run(delta: u8) -> u32 {
             let mut v = ByteVec4 { .. };
             v.push(10u8);
@@ -929,6 +953,7 @@ fn step3a_primitives_and_struct_on_exit_execute_on_wasm_vm() {
             }
         }
 
+        #[export]
         pub fn test_bits(x: u8, y: u16) -> u32 {
             const_assert!(TARGET_PTR_BITS == 32 && TARGET_PTR_BYTES == 4);
             const_assert!(enum_count::<Color>() == 3);
@@ -943,6 +968,7 @@ fn step3a_primitives_and_struct_on_exit_execute_on_wasm_vm() {
             (a << 16u32) | (b << 8u32) | (c +% d)
         }
 
+        #[export]
         pub fn test_exits() -> u32 {
             EXIT_COUNT = 0u32;
             let mut v: MiniVec2 = default::<MiniVec2>();
@@ -1030,6 +1056,7 @@ fn step3b_generic_vec_bitset_and_duck_typing_execute_on_wasm_vm() {
             let _ = w.push(b);
         }
 
+        #[export]
         pub fn run(x: u32) -> u32 {
             let mut v: Vec<u32, 4> = Vec::<u32, 4>::new();
             push_pair(&mut v, clamp(x, 10u32, 50u32), 100u32);
@@ -1060,6 +1087,7 @@ fn step4_bundled_containers_and_iterable_execute_on_wasm_vm() {
     let src = r#"
         target dsp : wasm32 {}
 
+        #[export]
         pub fn test_vec_and_iterable() -> u32 {
             let mut v: Vec<u32, 8> = Vec::<u32, 8>::new();
             let _ = v.push(10u32);
@@ -1082,6 +1110,7 @@ fn step4_bundled_containers_and_iterable_execute_on_wasm_vm() {
             sum +% popped // (11 + 31) + 31 = 73
         }
 
+        #[export]
         pub fn test_ring_and_bitset() -> u32 {
             // Power-of-two Ring<u32, 4>
             let mut r: Ring<u32, 4> = Ring::<u32, 4>::new();
@@ -1106,6 +1135,7 @@ fn step4_bundled_containers_and_iterable_execute_on_wasm_vm() {
             latest +% oldest +% bit_sum // 5 + 2 + (2 + 13) = 22
         }
 
+        #[export]
         pub fn test_maps_heap_and_dsu() -> u32 {
             // LinearMap
             let mut lm: LinearMap<u8, u32, 4> = LinearMap::<u8, u32, 4>::new();
@@ -1169,6 +1199,7 @@ fn step5_indexed_heap_sorted_map_and_fenwick_execute_on_wasm_vm() {
     let src = r#"
         target dsp : wasm32 {}
 
+        #[export]
         pub fn run() -> u32 {
             // IndexedHeap: push, decrease_key, remove, pop_min_id
             let mut ih: IndexedHeap<u16, 8> = IndexedHeap::<u16, 8>::new();
@@ -1218,6 +1249,7 @@ fn wasm_e2e_enum_map_and_enum_set() {
 
         enum Dir : u8 { North, East, South, West }
 
+        #[export]
         pub fn run() -> u32 {
             let mut costs: EnumMap<Dir, u16> = EnumMap::<Dir, u16>::new();
             costs.set(Dir::North, 10u16);
@@ -1263,6 +1295,7 @@ fn wasm_e2e_generic_vec_matches_concrete_size() {
             #[inline(always)]
             pub fn get(&self, i: u8) -> &u8 { assert!(i < self.len); &self.buf[i] }
         }
+        #[export]
         pub fn run() -> u32 {
             let mut v: ConcreteVec = ConcreteVec::new();
             let _ = v.push(10u8);
@@ -1272,6 +1305,7 @@ fn wasm_e2e_generic_vec_matches_concrete_size() {
     "#;
     let generic_src = r#"
         target dsp : wasm32 {}
+        #[export]
         pub fn run() -> u32 {
             let mut v: Vec<u8, 8> = Vec::<u8, 8>::new();
             let _ = v.push(10u8);
@@ -1299,6 +1333,7 @@ fn wasm_e2e_hash_set() {
     let src = r#"
         target dsp : wasm32 {}
 
+        #[export]
         pub fn run() -> u32 {
             let mut s: HashSet<u16, 8> = HashSet::<u16, 8>::new();
             let _ = s.insert(10u16);
@@ -1327,6 +1362,7 @@ fn wasm_e2e_hash_map_and_set_byte_array_keys() {
     let src = r#"
         target dsp : wasm32 {}
 
+        #[export]
         pub fn run() -> u32 {
             let k1: [u8; 4] = [1u8, 2u8, 3u8, 4u8];
             let k2: [u8; 4] = [5u8, 6u8, 7u8, 8u8];
@@ -1386,6 +1422,7 @@ fn wasm_e2e_issue964_val_ext_offset_folding_and_local_slice_params() {
         }
 
         #[inline(never)]
+        #[export]
         pub fn sum_slice(s: &[u8]) -> u32 {
             let mut acc: u32 = 0u32;
             let mut i: u16 = 0u16;
@@ -1406,6 +1443,7 @@ fn wasm_e2e_issue964_val_ext_offset_folding_and_local_slice_params() {
             (nx as i32) +% (ny as i32) +% (sh as i32) +% (q as i32) +% (r as i32)
         }
 
+        #[export]
         pub fn run() -> u32 {
             DEV_A.words[1] = 0x1200u16;
             DEV_B.words[2] = 0x3400u16;
@@ -1463,4 +1501,150 @@ fn wasm_e2e_issue964_val_ext_offset_folding_and_local_slice_params() {
     let mut vm = WasmVm::instantiate(&out.wasm_bytes).unwrap();
     let expected = (0x1234u32 + 0x3456u32 + 82u32 + 91u32) as i32;
     assert_eq!(vm.call_export("run", &[]).unwrap(), Some(expected));
+}
+
+#[test]
+fn wasm_e2e_issue964_explicit_export_attribute_and_cross_module_dce() {
+    // Mirrors a multi-unit Wasm build (`wasm.aun` + `controller.aun` + `hid_ds3.aun`) where
+    // library modules expose `pub fn` helpers for cross-module Aun calls, while only
+    // `#[export]` / `#[export("alias")]` symbols should be exported and kept alive.
+    let wasm_unit = aun_front::parser::Parser::parse_str(
+        0,
+        r#"
+            target web : wasm32 {}
+
+            #[export]
+            pub fn init(seed: u32) -> u32 {
+                controller::controller_mix(seed)
+            }
+
+            #[export("step_alias")]
+            pub fn step_internal(x: u32) -> u32 {
+                controller::controller_mix(x +% 10u32)
+            }
+
+            #[export]
+            fn private_exported() -> u32 {
+                77u32
+            }
+
+            pub fn unexported_root_helper(x: u32) -> u32 {
+                x +% 999u32
+            }
+        "#,
+    )
+    .expect("parse wasm unit");
+
+    let controller_unit = aun_front::parser::Parser::parse_str(
+        1,
+        r#"
+            pub fn controller_mix(x: u32) -> u32 {
+                (x *% 3u32) +% 5u32
+            }
+
+            pub fn controller_unused_coin(x: u32) -> u32 {
+                x +% 1234u32
+            }
+        "#,
+    )
+    .expect("parse controller unit");
+
+    let hid_unit = aun_front::parser::Parser::parse_str(
+        2,
+        r#"
+            pub static mut UNUSED_HID_BUF: [u8; 256];
+
+            pub fn hid_ds3_unused(i: u8, v: u8) -> u32 {
+                UNUSED_HID_BUF[i] = v;
+                UNUSED_HID_BUF[i] as u32
+            }
+        "#,
+    )
+    .expect("parse hid unit");
+
+    let merged = aun_front::resolve::resolve_units(vec![
+        ("wasm".into(), wasm_unit),
+        ("controller".into(), controller_unit),
+        ("hid_ds3".into(), hid_unit),
+    ])
+    .expect("resolve_units");
+    let prog = aun_front::check::Checker::check_and_lower(&merged).expect("check multi-unit");
+
+    // 1. Standalone `.wasm`: only `#[export]` / `#[export("alias")]` are exported; unused
+    // `pub fn` helpers and dead globals across linked modules are completely stripped by DCE.
+    let out = compile_wasm(&prog, CompileOptions::release()).expect("compile wasm");
+    validate_with_wabt_if_installed(&out.wasm_bytes, "issue964_explicit_export");
+
+    for expected_export in [
+        "(export \"init\"",
+        "(export \"step_alias\"",
+        "(export \"private_exported\"",
+    ] {
+        assert!(
+            out.wat_text.contains(expected_export),
+            "expected {expected_export} in wat:\n{}",
+            out.wat_text
+        );
+    }
+    for forbidden in [
+        "unexported_root_helper",
+        "controller_unused_coin",
+        "hid_ds3_unused",
+        "(export \"controller_mix\"",
+        "(export \"step_internal\"",
+    ] {
+        assert!(
+            !out.wat_text.contains(forbidden),
+            "unexpected `{forbidden}` leaked into wat:\n{}",
+            out.wat_text
+        );
+    }
+    assert!(
+        out.state_bytes < 256,
+        "dead UNUSED_HID_BUF (256 B) should be stripped by DCE, got state_bytes={}",
+        out.state_bytes
+    );
+
+    // Check `.d.ts` and `.h` match the exact explicit export set.
+    for binding in [&out.dts_text, &out.c_header] {
+        assert!(binding.contains("init("), "missing init in:\n{binding}");
+        assert!(
+            binding.contains("step_alias("),
+            "missing step_alias in:\n{binding}"
+        );
+        assert!(
+            binding.contains("private_exported("),
+            "missing private_exported in:\n{binding}"
+        );
+        for forbidden in [
+            "controller_mix",
+            "controller_unused_coin",
+            "hid_ds3_unused",
+            "unexported_root_helper",
+            "step_internal",
+        ] {
+            assert!(
+                !binding.contains(forbidden),
+                "unexpected `{forbidden}` in generated bindings:\n{binding}"
+            );
+        }
+    }
+
+    // Execute exported symbols on WasmVm and confirm non-exported symbols are unreachable.
+    let mut vm = WasmVm::instantiate(&out.wasm_bytes).expect("instantiate");
+    assert_eq!(vm.call_export("init", &[4]).unwrap(), Some(17));
+    assert_eq!(vm.call_export("step_alias", &[4]).unwrap(), Some(47));
+    assert_eq!(vm.call_export("private_exported", &[]).unwrap(), Some(77));
+    assert!(vm.call_export("controller_mix", &[4]).is_err());
+    assert!(vm.call_export("hid_ds3_unused", &[0, 1]).is_err());
+
+    // 2. Relocatable `wasm-o`: `.rs` FFI also exposes only the explicit exports.
+    let mut obj_opts = CompileOptions::release();
+    obj_opts.format = WasmOutputFormat::RelocatableObj;
+    let obj = compile_wasm(&prog, obj_opts).expect("compile wasm-o");
+    assert!(obj.rust_ffi.contains("pub fn init("));
+    assert!(obj.rust_ffi.contains("pub fn step_alias("));
+    assert!(obj.rust_ffi.contains("pub fn private_exported("));
+    assert!(!obj.rust_ffi.contains("controller_mix"));
+    assert!(!obj.rust_ffi.contains("hid_ds3_unused"));
 }

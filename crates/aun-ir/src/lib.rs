@@ -1045,7 +1045,7 @@ pub struct NakedAsmBody {
     pub template: String,
     /// `true` if declared `pub fn` (exported with `.globl` / `::` in `sdasz80`).
     pub is_pub: bool,
-    /// Optional `#[export_name = "..."]` symbol override.
+    /// Optional `#[export]` / `#[export("...")]` explicit ABI symbol name.
     pub export_name: Option<String>,
 }
 

@@ -157,7 +157,7 @@ pub fn generate_c_header(program: &IrProgram, cfg: &CHeaderConfig<'_>) -> String
     }
 
     for f in &program.functions {
-        if f.is_test || f.blocks.is_empty() || !f.is_pub {
+        if f.is_test || f.blocks.is_empty() || !(f.is_pub || f.export_name.is_some()) {
             continue;
         }
         let export = match &f.export_name {

@@ -95,6 +95,11 @@ pub struct TargetOptProfile {
     /// Run `eliminate_dead_whole_program_bin` by default when `PrepareOptions::whole_program_bin_dce`
     /// is not explicitly overridden.
     pub default_whole_program_bin_dce: bool,
+    /// Only items explicitly marked with `#[export]` / `#[export("...")]` (plus `main`,
+    /// `#[entry]`, `#[pre_init]`, and ISRs) form external ABI boundaries; plain `pub`
+    /// controls Aun module visibility only, leaving non-exported `pub` items eligible for
+    /// whole-program optimization and dead-code elimination (#964).
+    pub explicit_exports_only: bool,
     /// Maximum scalar byte width for MIR `IrInst::Select` if-conversion (`0` = disabled).
     /// Backends that lower `IrInst::Select` natively (e.g. WASM `select`, AArch64 `csel`,
     /// ARM `it`/`ite`) set this to their native scalar width (`4` or `8`).
@@ -130,6 +135,7 @@ impl TargetArch {
                 uses_uchiguri_static_frames: true,
                 disable_inlining_in_debug: false,
                 default_whole_program_bin_dce: false,
+                explicit_exports_only: false,
                 max_native_select_bytes: 0,
                 select_form_mode: SelectFormMode::Basic,
                 scalar_schedule_mode: ScalarScheduleMode::None,
@@ -151,6 +157,7 @@ impl TargetArch {
                 uses_uchiguri_static_frames: true,
                 disable_inlining_in_debug: true,
                 default_whole_program_bin_dce: true,
+                explicit_exports_only: false,
                 max_native_select_bytes: 0,
                 select_form_mode: SelectFormMode::Basic,
                 scalar_schedule_mode: ScalarScheduleMode::None,
@@ -172,6 +179,7 @@ impl TargetArch {
                 uses_uchiguri_static_frames: true,
                 disable_inlining_in_debug: true,
                 default_whole_program_bin_dce: true,
+                explicit_exports_only: false,
                 max_native_select_bytes: 0,
                 select_form_mode: SelectFormMode::Basic,
                 scalar_schedule_mode: ScalarScheduleMode::None,
@@ -189,6 +197,7 @@ impl TargetArch {
                 uses_uchiguri_static_frames: true,
                 disable_inlining_in_debug: true,
                 default_whole_program_bin_dce: true,
+                explicit_exports_only: false,
                 max_native_select_bytes: 0,
                 select_form_mode: SelectFormMode::Basic,
                 scalar_schedule_mode: ScalarScheduleMode::None,
@@ -206,6 +215,7 @@ impl TargetArch {
                 uses_uchiguri_static_frames: true,
                 disable_inlining_in_debug: true,
                 default_whole_program_bin_dce: true,
+                explicit_exports_only: false,
                 max_native_select_bytes: 0,
                 select_form_mode: SelectFormMode::Basic,
                 scalar_schedule_mode: ScalarScheduleMode::None,
@@ -224,6 +234,7 @@ impl TargetArch {
                 uses_uchiguri_static_frames: true,
                 disable_inlining_in_debug: true,
                 default_whole_program_bin_dce: true,
+                explicit_exports_only: false,
                 max_native_select_bytes: 0,
                 select_form_mode: SelectFormMode::Basic,
                 scalar_schedule_mode: ScalarScheduleMode::None,
@@ -242,6 +253,7 @@ impl TargetArch {
                 uses_uchiguri_static_frames: true,
                 disable_inlining_in_debug: true,
                 default_whole_program_bin_dce: true,
+                explicit_exports_only: false,
                 max_native_select_bytes: 0,
                 select_form_mode: SelectFormMode::Basic,
                 scalar_schedule_mode: ScalarScheduleMode::None,
@@ -259,6 +271,7 @@ impl TargetArch {
                 uses_uchiguri_static_frames: true,
                 disable_inlining_in_debug: true,
                 default_whole_program_bin_dce: true,
+                explicit_exports_only: false,
                 max_native_select_bytes: 4,
                 select_form_mode: SelectFormMode::SsaRepromote {
                     use_opt_remat: true,
@@ -280,6 +293,7 @@ impl TargetArch {
                 disable_inlining_in_debug: true,
                 // Hosted library modules export all `pub fn`s without requiring `main`.
                 default_whole_program_bin_dce: false,
+                explicit_exports_only: false,
                 max_native_select_bytes: 8,
                 select_form_mode: SelectFormMode::Basic,
                 scalar_schedule_mode: ScalarScheduleMode::None,
@@ -298,6 +312,7 @@ impl TargetArch {
                 disable_inlining_in_debug: true,
                 // Linkable firmware modules export all `pub fn`s without requiring `main`.
                 default_whole_program_bin_dce: false,
+                explicit_exports_only: false,
                 max_native_select_bytes: 4,
                 select_form_mode: SelectFormMode::SsaRepromote {
                     use_opt_remat: false,
@@ -317,8 +332,10 @@ impl TargetArch {
                 split_slice_params: false,
                 uses_uchiguri_static_frames: true,
                 disable_inlining_in_debug: true,
-                // Standalone/linkable Wasm modules export all `pub fn`s without requiring `main`.
-                default_whole_program_bin_dce: false,
+                // Standalone/linkable Wasm modules export only `#[export]` / `#[export("...")]`,
+                // `main`, and `#[entry]`, enabling whole-program DCE across linked modules (#964).
+                default_whole_program_bin_dce: true,
+                explicit_exports_only: true,
                 max_native_select_bytes: 4,
                 select_form_mode: SelectFormMode::Basic,
                 scalar_schedule_mode: ScalarScheduleMode::None,
@@ -460,6 +477,23 @@ where
     });
     let profile = arch.opt_profile();
     let mut prog = program.clone();
+    if profile.explicit_exports_only {
+        let entry_fn = prog.entry_fn;
+        let pre_init_fn = prog.pre_init_fn;
+        for i in 0..prog.functions.len() {
+            let is_isr = prog.is_isr_root(&prog.functions[i]);
+            let f = &mut prog.functions[i];
+            f.is_pub = f.export_name.is_some()
+                || f.name == "main"
+                || entry_fn == Some(f.id)
+                || pre_init_fn == Some(f.id)
+                || f.interrupt_source.is_some()
+                || is_isr;
+        }
+        for g in &mut prog.globals {
+            g.is_pub = g.export_name.is_some();
+        }
+    }
     if prog.target.is_none()
         && let Some(variant) = profile.default_target_variant
     {

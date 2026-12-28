@@ -610,14 +610,15 @@ pub fn compile_wasm(program: &IrProgram, opts: CompileOptions) -> Result<WasmOut
             live_fns.push(f);
             if relocatable {
                 let sym = f.export_name.clone().unwrap_or_else(|| wasm_sym(&f.name));
-                let is_pub = f.is_pub || f.name == "main" || f.export_name.is_some();
+                let is_exported =
+                    f.export_name.is_some() || f.name == "main" || prog.entry_fn == Some(f.id);
                 let si = link_syms.len() as u32;
                 link_syms.push(LinkSym::Function {
                     name: sym,
                     func_idx: wasm_idx,
                     is_undefined: false,
-                    is_local: !is_pub,
-                    is_exported: is_pub,
+                    is_local: !is_exported,
+                    is_exported,
                 });
                 ctx.func_sym_idx.insert(wasm_idx, si);
             }

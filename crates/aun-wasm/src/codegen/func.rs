@@ -386,7 +386,7 @@ fn emit_structured_node(
 
 pub(super) fn compile_function(ctx: &ModuleCtx<'_>, f: &IrFunction) -> Result<WasmDefFn, String> {
     let program = ctx.program;
-    let is_exported = f.is_pub || f.name == "main" || f.export_name.is_some();
+    let is_exported = f.export_name.is_some() || f.name == "main" || program.entry_fn == Some(f.id);
     let is_addr_taken = ctx.fn_table_slot.contains_key(&ctx.fn_func_idx[&f.id]);
     let locs = FnLocals::build(
         program,
@@ -568,7 +568,7 @@ pub(super) fn compile_function(ctx: &ModuleCtx<'_>, f: &IrFunction) -> Result<Wa
     let ft = ctx.fn_wasm_sig(f);
     let type_idx = ctx.type_map[&ft];
     let sym = wasm_sym(&f.name);
-    let export_name = if f.is_pub || f.name == "main" || f.export_name.is_some() {
+    let export_name = if is_exported {
         Some(f.export_name.clone().unwrap_or_else(|| sym.clone()))
     } else {
         None

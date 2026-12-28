@@ -102,7 +102,7 @@ fn clamp<T>(x: T, lo: T, hi: T) -> T {
 
 - Call-site arguments infer `T` and `const N` automatically; use turbofish (`Vec::<u8, 16>::new()`) when ambiguous.
 - Monomorphization runs at the AST level in deterministic order, preserving `--jobs 1` vs. `--jobs N` bit-for-bit determinism and matching concrete code size byte-for-byte.
-- Generic definitions cannot carry C-ABI `pub fn` exports or hardware ABI attributes (`#[export_name]`, `#[export_asm_layout]`, `#[naked]`, `#[interrupt]`, `#[isr_entry]`, `#[entry]`).
+- Generic definitions cannot carry C-ABI `pub fn` exports or hardware ABI attributes (`#[export]`, `#[export_asm_layout]`, `#[naked]`, `#[interrupt]`, `#[isr_entry]`, `#[entry]`).
 
 ---
 

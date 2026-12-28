@@ -1525,7 +1525,7 @@ pub fn compute_layout(
         }
         if program.is_isr_root(f) {
             isr_roots.push(f.id as usize);
-        } else if f.name == "main" || f.is_pub {
+        } else if f.name == "main" || f.is_pub || f.export_name.is_some() {
             main_roots.push(f.id as usize);
         }
     }

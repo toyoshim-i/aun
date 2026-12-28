@@ -125,7 +125,7 @@ To assemble existing `.s` files directly without manual conversion, the assemble
   - Indexed offset syntax `offset(ix)` / `offset(iy)` alongside `(ix + offset)` / `(iy + offset)`.
   - Local numeric labels (`1$:`, `2$:`) scoped between non-local labels.
   - Hex literals `0xNN` and `$NN`.
-- **Area Mapping, Label Scoping & Startup Linking**: `.area _CODE`, `_DATA`, `_BSS`, `_HEADER`, etc. are mapped to Aun target `space` / `bank` regions via `aun.toml` (with sensible defaults: `_CODE` -> resident code, `_DATA`/`_BSS` -> resident RAM), with optional `startup_asm` / `crt0` files and synthesized linker symbols (`s__INITIALIZER`, `s__INITIALIZED`, `l__INITIALIZER`, `s__DATA`, `l__DATA`, `s__BSS`, `l__BSS`, `__aun_ram_end`, `__aun_ram_size`, plus default `__aun_startup_init` / `__aun_start` when no `startup_asm` is supplied). Single-colon `label:` definitions and local `.equ`s in external `.s` inputs are scoped per file while `::`, `==`, and `.globl` share the global namespace, and `--symbol-prefix` / `symbol_prefix` / `#[export_name]` emit prefixed/aliased symbols for mixed C/ASM builds.
+- **Area Mapping, Label Scoping & Startup Linking**: `.area _CODE`, `_DATA`, `_BSS`, `_HEADER`, etc. are mapped to Aun target `space` / `bank` regions via `aun.toml` (with sensible defaults: `_CODE` -> resident code, `_DATA`/`_BSS` -> resident RAM), with optional `startup_asm` / `crt0` files and synthesized linker symbols (`s__INITIALIZER`, `s__INITIALIZED`, `l__INITIALIZER`, `s__DATA`, `l__DATA`, `s__BSS`, `l__BSS`, `__aun_ram_end`, `__aun_ram_size`, plus default `__aun_startup_init` / `__aun_start` when no `startup_asm` is supplied). Single-colon `label:` definitions and local `.equ`s in external `.s` inputs are scoped per file while `::`, `==`, and `.globl` share the global namespace, and `--symbol-prefix` / `symbol_prefix` / `#[export]` emit prefixed/aliased symbols for mixed C/ASM builds.
 
 ---
 
@@ -252,7 +252,7 @@ and `<stem>.layout.inc` (`--format sdasz80`):
   linked `.s` files in `--format bin` and `<stem>.layout.inc` in
   `--format sdasz80`), plus `<NAME>_SIZE`, and—if its type or array element is
   a `struct`—`<PFX>_SIZE` and `<PFX>_OFF_<FIELD>`. In `--format sdasz80`,
-  `#[export_asm_layout]`, `pub static` / `pub const`, and `#[export_name]`
+  `#[export_asm_layout]`, `pub static` / `pub const`, and `#[export]`
   globals also emit a linker-visible `.globl` symbol (`NAME == ...` for RAM /
   fixed / spaced statics, or `NAME::` for ROM tables) so external assembly and
   other Aun translation units can bind to them at link time.
@@ -282,7 +282,7 @@ Supported patterns for sharing globals across modules/units:
    (`static mut SHARED: T @ 0xC600;`) in each unit.
 3. **Cross-unit `extern` static (Aun-owned or assembly-owned)**:
    - **Aun-owned**: mark the owning declaration in one unit with `pub static` /
-     `pub const`, `#[export_asm_layout]`, or `#[export_name]`. In
+     `pub const`, `#[export_asm_layout]`, or `#[export]`. In
      `--format sdasz80`, the owner emits `.globl NAME` and a linker-visible
      global definition (`NAME == 0x....` for fixed/spaced statics,
      `NAME == __aun_init + 0x....` / `NAME == __aun_ram + 0x....` for

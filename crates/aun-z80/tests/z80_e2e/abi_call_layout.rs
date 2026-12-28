@@ -1936,7 +1936,7 @@ fn z80_e2e_issue594_same_overlay_private_reg_param2_extra_and_ix_in_reg() {
             }
 
             #[inline(never)]
-            #[export_name = "ovl_pub_three"]
+            #[export("ovl_pub_three")]
             fn ovl_pub_three(a: u8, b: u8, c: u8) -> u8 {
                 a +% b +% c
             }

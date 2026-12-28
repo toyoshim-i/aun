@@ -634,7 +634,7 @@ impl<'a> CodegenPi32v2<'a> {
                 continue;
             }
             let space = self.layout.fn_code_space[fid];
-            if f.is_pub {
+            if f.is_pub || f.export_name.is_some() {
                 self.emit_pub_wrapper(fid as u32, space)?;
             }
             self.emit_internal_fn(fid as u32, space)?;

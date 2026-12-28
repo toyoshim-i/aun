@@ -1089,7 +1089,16 @@ impl Resolver {
         locals.pop();
     }
 
+    fn resolve_bare_export_attr(attrs: &mut [Attr], orig_name: &str) {
+        for attr in attrs {
+            if attr.name == "export" && attr.args.is_empty() {
+                attr.args.push(orig_name.to_string());
+            }
+        }
+    }
+
     fn rewrite_fn(&mut self, mod_id: usize, f: &mut FnDecl, include_self: bool, keep_pub: bool) {
+        Self::resolve_bare_export_attr(&mut f.attrs, &f.name);
         f.name = self.mangle(mod_id, &f.name, false, f.is_pub);
         f.is_pub = keep_pub && f.is_pub;
         f.is_exported = keep_pub && f.is_exported;
@@ -1245,6 +1254,7 @@ impl Resolver {
                     }
                 }
                 Item::Static(s) => {
+                    Self::resolve_bare_export_attr(&mut s.attrs, &s.name);
                     s.name = self.mangle(mod_id, &s.name, false, false);
                     self.rewrite_type(mod_id, &mut s.ty, s.span);
                     if let Some(fa) = &mut s.fixed_addr {
@@ -1255,6 +1265,7 @@ impl Resolver {
                     }
                 }
                 Item::Const(c) => {
+                    Self::resolve_bare_export_attr(&mut c.attrs, &c.name);
                     c.name = self.mangle(mod_id, &c.name, false, false);
                     self.rewrite_type(mod_id, &mut c.ty, c.span);
                     self.rewrite_expr(mod_id, &mut c.value, &[]);

@@ -157,6 +157,8 @@ pub struct Checker {
     /// Synthesized outlined dynamic bank-switch helper `__aun_bank_switch_<group>(id: u8)` per
     /// `bank_group`: `group_name -> (fn_id, group_bank_names)` (#833).
     pub(super) dyn_bank_switch_fns: HashMap<String, (u32, Vec<String>)>,
+    /// Explicitly exported ABI symbols (`#[export]` / `#[export("alias")]`) for collision checks.
+    pub(super) exported_symbols: HashMap<String, Span>,
     /// Compiler-checked semantic model populated alongside checking and lowering.
     pub(crate) semantic: crate::semantic::SemanticModel,
 }
@@ -484,6 +486,7 @@ impl Checker {
             sdiv_i64_i32_fn: None,
             dyn_bank_globals: HashMap::new(),
             dyn_bank_switch_fns: HashMap::new(),
+            exported_symbols: HashMap::new(),
             semantic: crate::semantic::SemanticModel::default(),
         };
         checker.collect_items(file);

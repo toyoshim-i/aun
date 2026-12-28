@@ -336,7 +336,7 @@ pub struct EliminatedItem {
 ///
 /// Unlike [`eliminate_unreachable_functions`], this treats plain `pub fn` (used for
 /// cross-module visibility inside `.aun`) as non-roots when the program has at least one
-/// true entry root (`main`, `#[export_name]`, ISR, `on_swap`, `overlay_slot.load_fn`,
+/// true entry root (`main`, `#[export]`, ISR, `on_swap`, `overlay_slot.load_fn`,
 /// or a symbol referenced by an external `.s` module). Also compacts unreferenced
 /// `const` / `static` globals and remaps `IrInst::AddrGlobal` indices.
 pub fn eliminate_dead_whole_program_bin(

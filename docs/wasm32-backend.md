@@ -17,7 +17,7 @@ Matching `aun-aarch64` and `aun-pi32v2`, `aun-wasm` supports two state models:
 
 1. **`StaticBss`** *(default)*:
    - Places immutable ROM tables in `.rodata` (starting at linear-memory address `1024`, preserving a 1 KiB null-guard) and mutable globals + *Uchiguri* static frames in `__aun_ram`.
-   - Exported `pub fn`s keep their exact Aun parameter signatures.
+   - Exported functions (`#[export]` / `#[export("alias")]`, `main`, `#[entry]`) keep their exact Aun parameter signatures. Plain `pub fn` controls Aun module visibility only; non-exported helpers across linked modules are kept internal and eligible for whole-program optimization and DCE.
 2. **`--context`** (`StateModel::Context`):
    - Every function receives `ctx: i32` (linear-memory pointer to a caller-provided state buffer of `total_ram_bytes` bytes) as its first argument.
    - Exports `aun_state_init(ctx: i32)` to initialize non-zero mutable globals and zero-fill the BSS tail, enabling multi-instance and zero-heap AudioWorklet / worker usage.
@@ -36,4 +36,5 @@ Matching `aun-aarch64` and `aun-pi32v2`, `aun-wasm` supports two state models:
 - **32-bit fixed-point (`fixed<i32, N>` / `fixed<u32, N>`)**: lowered to native Wasm `i64` arithmetic (`i64.mul`, `i64.shr_s`/`i64.shr_u`, `i64.div_s`/`i64.div_u`).
 - **Control flow**: structured `if`/`else` and natural `loop` reconstruction via `aun-ir::cfg` dominator/loop analysis, with a universal `loop { block { br_table } }` fallback for irreducible CFGs.
 - **Indirect calls (`fn(...)` pointers)**: lowered via Wasm `funcref` Table + Element section (`call_indirect`).
+- **Explicit Exports & DCE**: Only `#[export]` / `#[export("alias")]`, `main`, `#[entry]` (plus `aun_state_init` under `--context`) are exported in `.wasm` / `.o` / `.d.ts` / `.h` / `.rs`. Unused `pub fn` helpers and dead globals across linked modules are stripped by whole-program DCE.
 - **Imports**: `extern "C"` functions are imported from module `"env"`.

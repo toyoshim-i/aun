@@ -48,13 +48,13 @@ fn ch559_e2e_issue230_direct_load_local_call_args() {
         static mut OUT_X: [u8; 8] @ 0x0100;
 
         #[inline(never)]
-        #[export_name = "read_u16_le"]
+        #[export("read_u16_le")]
         pub fn read_u16_le(buf: &[u8], off: u8) -> u16 {
             (buf[off] as u16) | ((buf[off +% 1u8] as u16) << 8u16)
         }
 
         #[inline(never)]
-        #[export_name = "dispatch_fwd"]
+        #[export("dispatch_fwd")]
         pub fn dispatch_fwd(req: &[u8], start: u8) -> u16 {
             let mut off: u8 = start;
             let a: u16 = read_u16_le(req, off);
@@ -129,7 +129,7 @@ fn ch559_e2e_issue231_struct_array_slice_gep_cse() {
         static mut OUT_X: [u8; 8] @ 0x0100;
 
         #[inline(never)]
-        #[export_name = "sum_attr_fields"]
+        #[export("sum_attr_fields")]
         pub fn sum_attr_fields(db: &[BleAttr], count: u8, want_uuid: u16) -> u16 {
             let mut acc: u16 = 0u16;
             let mut i: u8 = 0u8;
@@ -200,7 +200,7 @@ fn ch559_e2e_issue232_cse_slice_ptr_dptr_fusion() {
         static mut OUT_X: [u8; 16] @ 0x0100;
 
         #[inline(never)]
-        #[export_name = "shift_rows"]
+        #[export("shift_rows")]
         pub fn shift_rows(s: &mut [u8]) {
             let t1: u8 = s[1];
             s[1] = s[5];
@@ -329,7 +329,7 @@ fn ch559_e2e_issue239_u8_indexing_and_u16_for_iv_narrowing() {
         static mut OUT_U16: [u8; 16] @ 0x0110;
 
         #[inline(never)]
-        #[export_name = "xor_u8_idx"]
+        #[export("xor_u8_idx")]
         pub fn xor_u8_idx(dst: &mut [u8], src: &[u8]) {
             for i in 0u8..16u8 {
                 dst[i] = src[i] ^ 0x5Au8;
@@ -337,7 +337,7 @@ fn ch559_e2e_issue239_u8_indexing_and_u16_for_iv_narrowing() {
         }
 
         #[inline(never)]
-        #[export_name = "xor_u16_loop"]
+        #[export("xor_u16_loop")]
         pub fn xor_u16_loop(dst: &mut [u8], src: &[u8]) {
             for i in 0u16..16u16 {
                 dst[i] = src[i] ^ 0xA5u8;
@@ -393,7 +393,7 @@ fn ch559_e2e_issue240_code_sinking_into_sparse_switch_arms() {
         static mut OUT_X: [u8; 4] @ 0x0100;
 
         #[inline(never)]
-        #[export_name = "dispatch_state"]
+        #[export("dispatch_state")]
         pub fn dispatch_state() -> u8 {
             let is_read: bool = (HOST_STATE & 0x80u8) != 0u8;
             match HOST_STATE & 0x7Fu8 {
@@ -567,7 +567,7 @@ fn ch559_e2e_issue237_machine_dispatch_const_fold_singleton_and_inline_switch() 
         static mut OUT_X: [u8; 6] @ 0x0100;
 
         #[inline(never)]
-        #[export_name = "poll_once"]
+        #[export("poll_once")]
         pub fn poll_once() -> u8 {
             let c: u8 = if BLE_TX.can_stage() { 0x80u8 } else { 0u8 };
             c | BLE_TX.step_idle()
@@ -635,7 +635,7 @@ fn ch559_e2e_issue922_conditional_local_slice_binding_no_xdata_spill() {
         static mut SMP_OUT_2: [u8; 16] @ 0x0110;
 
         #[inline(never)]
-        #[export_name = "smp_c1"]
+        #[export("smp_c1")]
         pub fn smp_c1(s: &SmpSession, use_mrand: bool) {
             let r_msb: &[u8] = if use_mrand { &s.mrand } else { &s.srand };
             for i in 0u16..7u16 {
