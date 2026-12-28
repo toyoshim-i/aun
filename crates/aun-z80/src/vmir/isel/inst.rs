@@ -248,21 +248,35 @@ impl<'a> IselCtx<'a> {
                     VRegWidth::W16 => self.materialize_vreg(*index, insts)?,
                 };
                 let shifts = elem_size.trailing_zeros();
-                for _ in 0..shifts {
-                    let next = self.vmir.new_vreg(RegClass::Hl16);
-                    insts.push(VmirInst::Add16 {
-                        dst: next,
-                        lhs: idx16,
-                        rhs: idx16,
+                if shifts > 0 {
+                    let tmp = self.vmir.new_vreg(RegClass::Hl16);
+                    insts.push(VmirInst::Mov16 {
+                        dst: tmp,
+                        src: idx16,
                     });
-                    idx16 = next;
+                    idx16 = tmp;
+                    for _ in 0..shifts {
+                        let next = self.vmir.new_vreg(RegClass::Hl16);
+                        insts.push(VmirInst::Add16 {
+                            dst: next,
+                            lhs: idx16,
+                            rhs: idx16,
+                        });
+                        idx16 = next;
+                    }
                 }
                 let vb = self.materialize_vreg(*base, insts)?;
                 let out = self.vmir.new_vreg(RegClass::Ptr16);
+                insts.push(VmirInst::Mov16 { dst: out, src: vb });
+                let r_idx = self.vmir.new_vreg(RegClass::BcDe16);
+                insts.push(VmirInst::Mov16 {
+                    dst: r_idx,
+                    src: idx16,
+                });
                 insts.push(VmirInst::Add16 {
                     dst: out,
-                    lhs: vb,
-                    rhs: idx16,
+                    lhs: out,
+                    rhs: r_idx,
                 });
                 self.vals.insert(*dst, ValBinding::VReg(out));
                 Some(())

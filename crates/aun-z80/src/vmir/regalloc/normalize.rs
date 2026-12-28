@@ -166,6 +166,11 @@ pub(super) fn enforce_inst_operand_classes(func: &mut VmirFunction, cfg: &RegAll
     let nb = func.blocks.len();
     for bi in 0..nb {
         let needs_fix = func.blocks[bi].insts.iter().any(|inst| match *inst {
+            VmirInst::Alu8 {
+                lhs,
+                rhs: VOp8::VReg(rv),
+                ..
+            } if rv != lhs && is_acc_class(func.vregs[rv.0 as usize].class) => true,
             VmirInst::LoadInd8 { base, disp, .. } if disp != 0 => func.vregs[base.0 as usize]
                 .class
                 .intersect(RegClass::Index16)
@@ -201,6 +206,19 @@ pub(super) fn enforce_inst_operand_classes(func: &mut VmirFunction, cfg: &RegAll
         let mut new_insts = Vec::with_capacity(old_insts.len() + 2);
         for mut inst in old_insts {
             match &mut inst {
+                VmirInst::Alu8 {
+                    lhs,
+                    rhs: VOp8::VReg(rv),
+                    ..
+                } if *rv != *lhs && is_acc_class(func.vregs[rv.0 as usize].class) => {
+                    let orig = *rv;
+                    let tmp = func.new_vreg(RegClass::Gpr8);
+                    new_insts.push(VmirInst::Mov8 {
+                        dst: tmp,
+                        src: orig,
+                    });
+                    *rv = tmp;
+                }
                 VmirInst::LoadInd8 { base, disp, .. } | VmirInst::StoreInd8 { base, disp, .. }
                     if *disp != 0
                         && func.vregs[base.0 as usize]

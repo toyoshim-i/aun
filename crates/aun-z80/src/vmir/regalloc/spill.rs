@@ -254,6 +254,51 @@ pub(super) fn rewrite_spills(
         }
 
         // Rewrite spilled/remat uses in the block terminator.
+        // Special case: a spilled `Djnz` counter MUST write its decremented value back to its
+        // frame slot before branching; lowering to `LoadFrame8; Dec8; StoreFrame8; CondJump(NZ)`
+        // preserves the Z flag (`ld (nn), a` leaves Z80 flags untouched) and guarantees termination.
+        if let VmirTerm::Djnz {
+            counter_in,
+            counter_out,
+            target,
+            fallthrough,
+        } = func.blocks[bi].term
+            && (slot_map.contains_key(&counter_in) || slot_map.contains_key(&counter_out))
+        {
+            let acc = func.new_unspillable_vreg(RegClass::Acc8);
+            if let Some(&sid_in) = slot_map.get(&counter_in) {
+                new_insts.push(VmirInst::LoadFrame8 {
+                    dst: acc,
+                    slot: sid_in,
+                    offset: 0,
+                });
+            } else {
+                new_insts.push(VmirInst::Mov8 {
+                    dst: acc,
+                    src: counter_in,
+                });
+            }
+            new_insts.push(VmirInst::Dec8 { dst: acc, src: acc });
+            if let Some(&sid_out) = slot_map.get(&counter_out) {
+                new_insts.push(VmirInst::StoreFrame8 {
+                    slot: sid_out,
+                    offset: 0,
+                    src: acc,
+                });
+            } else {
+                new_insts.push(VmirInst::Mov8 {
+                    dst: counter_out,
+                    src: acc,
+                });
+            }
+            func.blocks[bi].term = VmirTerm::CondJump {
+                cond: Cond::NZ,
+                then_bb: target,
+                else_bb: fallthrough,
+            };
+            func.blocks[bi].insts = new_insts;
+            continue;
+        }
         let mut term_uses = Vec::new();
         func.blocks[bi].term.for_each_use(|u| term_uses.push(u));
         let mut term_repl: HashMap<VReg, VReg> = HashMap::new();

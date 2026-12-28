@@ -253,7 +253,9 @@ impl<'a> IselCtx<'a> {
                         return Some(());
                     }
                     if k.is_power_of_two() && k.trailing_zeros() <= 4 {
-                        let mut cur = self.materialize_vreg(lhs, insts)?;
+                        let vl = self.materialize_vreg(lhs, insts)?;
+                        let mut cur = self.vmir.new_vreg(RegClass::Hl16);
+                        insts.push(VmirInst::Mov16 { dst: cur, src: vl });
                         for _ in 0..k.trailing_zeros() {
                             let next = self.vmir.new_vreg(RegClass::Hl16);
                             insts.push(VmirInst::Add16 {
@@ -269,13 +271,39 @@ impl<'a> IselCtx<'a> {
                 }
                 match op {
                     IrBinOp::Add => {
+                        if let Some(ValBinding::Const16(k)) = self.vals.get(&rhs).cloned() {
+                            let vl = self.materialize_vreg(lhs, insts)?;
+                            let out = self.emit_ptr_add_const(vl, k, insts);
+                            self.vals.insert(dst, ValBinding::VReg(out));
+                            return Some(());
+                        }
+                        if let Some(ValBinding::Const16(k)) = self.vals.get(&lhs).cloned() {
+                            let vr = self.materialize_vreg(rhs, insts)?;
+                            let out = self.emit_ptr_add_const(vr, k, insts);
+                            self.vals.insert(dst, ValBinding::VReg(out));
+                            return Some(());
+                        }
                         let vl = self.materialize_vreg(lhs, insts)?;
                         let vr = self.materialize_vreg(rhs, insts)?;
+                        // Decouple operands via Mov16 so persistent `Any16` locals (such as outer-
+                        // loop pointers in `BC'`/`DE'`) are never permanently tightened to `Ptr16`
+                        // or `BcDe16`; conservative coalescing eliminates the copy when unnecessary.
                         let out = self.vmir.new_vreg(RegClass::Ptr16);
+                        insts.push(VmirInst::Mov16 { dst: out, src: vl });
+                        let rhs_v = if vl == vr {
+                            out
+                        } else {
+                            let tmp_r = self.vmir.new_vreg(RegClass::BcDe16);
+                            insts.push(VmirInst::Mov16 {
+                                dst: tmp_r,
+                                src: vr,
+                            });
+                            tmp_r
+                        };
                         insts.push(VmirInst::Add16 {
                             dst: out,
-                            lhs: vl,
-                            rhs: vr,
+                            lhs: out,
+                            rhs: rhs_v,
                         });
                         self.vals.insert(dst, ValBinding::VReg(out));
                         Some(())
@@ -284,11 +312,22 @@ impl<'a> IselCtx<'a> {
                         let vl = self.materialize_vreg(lhs, insts)?;
                         let vr = self.materialize_vreg(rhs, insts)?;
                         let out = self.vmir.new_vreg(RegClass::Hl16);
+                        insts.push(VmirInst::Mov16 { dst: out, src: vl });
+                        let rhs_v = if vl == vr {
+                            out
+                        } else {
+                            let tmp_r = self.vmir.new_vreg(RegClass::BcDe16);
+                            insts.push(VmirInst::Mov16 {
+                                dst: tmp_r,
+                                src: vr,
+                            });
+                            tmp_r
+                        };
                         insts.push(VmirInst::ClearCarry);
                         insts.push(VmirInst::SbcHl {
                             dst: out,
-                            lhs: vl,
-                            rhs: vr,
+                            lhs: out,
+                            rhs: rhs_v,
                         });
                         self.vals.insert(dst, ValBinding::VReg(out));
                         Some(())
@@ -362,7 +401,14 @@ impl<'a> IselCtx<'a> {
                         if amt > 4 {
                             return None;
                         }
-                        let mut cur = self.materialize_vreg(lhs, insts)?;
+                        let vl = self.materialize_vreg(lhs, insts)?;
+                        let mut cur = if amt > 0 {
+                            let tmp = self.vmir.new_vreg(RegClass::Hl16);
+                            insts.push(VmirInst::Mov16 { dst: tmp, src: vl });
+                            tmp
+                        } else {
+                            vl
+                        };
                         for _ in 0..amt {
                             let next = self.vmir.new_vreg(RegClass::Hl16);
                             insts.push(VmirInst::Add16 {

@@ -99,28 +99,51 @@ pub(super) fn color_graph(
                     | RegClass::B8
                     | RegClass::Hl16
             );
-            let fixed_mask = if avail == 1 {
-                avail_cands[0].mask()
-            } else {
-                RegMask::NONE
+            let avail_mask = avail_cands
+                .iter()
+                .fold(RegMask::NONE, |acc, c| acc.union(c.mask()));
+            let primary_mask = avail_cands[0].mask();
+            let fixed_pair_mask = match new_cls {
+                RegClass::Fixed8(PhysReg8::B | PhysReg8::C) => RegMask::BC,
+                RegClass::Fixed8(PhysReg8::D | PhysReg8::E) => RegMask::DE,
+                RegClass::Fixed8(PhysReg8::H | PhysReg8::L) => RegMask::HL,
+                RegClass::Fixed8(PhysReg8::BAlt | PhysReg8::CAlt) => RegMask::BC_ALT,
+                RegClass::Fixed8(PhysReg8::DAlt | PhysReg8::EAlt) => RegMask::DE_ALT,
+                RegClass::Fixed8(PhysReg8::HAlt | PhysReg8::LAlt) => RegMask::HL_ALT,
+                RegClass::Fixed16(rr) => rr.mask(),
+                _ => RegMask::NONE,
             };
+            let class_tightened = b_class[ru] != new_cls || b_class[rv] != new_cls;
             let mut merged_deg = 0usize;
+            let mut tight_overlap_nbs = 0usize;
+            let mut has_16bit_pair_conflict = false;
             let mut check_nb = |rn: usize| -> bool {
                 merged_deg += 1;
-                if is_fixed_like && fixed_mask != RegMask::NONE {
+                if is_fixed_like {
                     let nb_cands = candidates_for_class(b_class[rn], cfg, false);
-                    let nb_left = nb_cands
-                        .iter()
-                        .filter(|c| {
-                            !c.mask().intersects(b_clob[rn]) && !c.mask().intersects(fixed_mask)
-                        })
-                        .count();
-                    if nb_left == 0 {
-                        return false;
+                    if fixed_pair_mask != RegMask::NONE
+                        && b_class[rn].width() == VRegWidth::W16
+                        && nb_cands
+                            .iter()
+                            .any(|c| c.mask().intersects(fixed_pair_mask))
+                    {
+                        has_16bit_pair_conflict = true;
                     }
-                    // Even when shadow regs give `nb` an alternate candidate, never force an
-                    // unrelated `Fixed`/`Acc8`/`B8`/`Hl16` neighbor off its primary register by
-                    // eagerly coalescing a long-lived value into a fixed ABI register.
+                    if avail == 1 {
+                        let nb_left = nb_cands
+                            .iter()
+                            .filter(|c| {
+                                !c.mask().intersects(b_clob[rn])
+                                    && !c.mask().intersects(primary_mask)
+                            })
+                            .count();
+                        if nb_left == 0 {
+                            return false;
+                        }
+                    }
+                    // Never force a tight (`Fixed`/`Acc8`/`B8`/`Hl16`) neighbor into spills or
+                    // shadow-bank thrashing by eagerly coalescing a wider bundle into a narrow
+                    // `Acc8`/`B8`/`Hl16`/`Fixed` class.
                     if matches!(
                         b_class[rn],
                         RegClass::Fixed8(_)
@@ -128,9 +151,12 @@ pub(super) fn color_graph(
                             | RegClass::Acc8
                             | RegClass::B8
                             | RegClass::Hl16
-                    ) && nb_cands.iter().any(|c| c.mask().intersects(fixed_mask))
+                    ) && nb_cands.iter().any(|c| c.mask().intersects(avail_mask))
                     {
-                        return false;
+                        tight_overlap_nbs += 1;
+                        if avail == 1 || class_tightened || tight_overlap_nbs >= avail {
+                            return false;
+                        }
                     }
                 }
                 true
@@ -159,12 +185,14 @@ pub(super) fn color_graph(
             // Subset-coalescing (exact George specialization): if merging `rv` into `ru` adds
             // zero new edges and zero tighter class/clobber constraints to `ru` (or vice versa),
             // it strictly reduces move count without ever hurting colorability!
+            // Coalescing into `Fixed8`/`Fixed16` is also safe whenever no interfering 16-bit pair
+            // overlaps the pinned register's pair (avoiding 16-bit pointer starvation in loops
+            // while keeping straight-line ABI params like `D` pinned without extra moves).
             let subset_safe = (rv_only == 0 && new_cls == b_class[ru] && new_clob == b_clob[ru])
                 || (ru_only == 0 && new_cls == b_class[rv] && new_clob == b_clob[rv]);
-            if !subset_safe
-                && merged_deg >= avail
-                && !matches!(new_cls, RegClass::Fixed8(_) | RegClass::Fixed16(_))
-            {
+            let fixed_pair_safe = matches!(new_cls, RegClass::Fixed8(_) | RegClass::Fixed16(_))
+                && !has_16bit_pair_conflict;
+            if !subset_safe && !fixed_pair_safe && merged_deg >= avail {
                 return false;
             }
         }
@@ -443,6 +471,19 @@ pub(super) fn color_graph(
             if !same_af_bank_ok(r, cand, &same_af_rels, &root_color) {
                 continue;
             }
+            // Never place a non-Acc8 bundle in `A'` if it has a loop-hot `Mov8` edge to Main `A`:
+            // Z80 has no direct `A <-> A'` move, so bouncing through `push af; ex af, af'; pop af`
+            // plus conditional split-edge trampolines is strictly worse than a RAM spill.
+            if cand == PhysLoc::Reg8(PhysReg8::AAlt)
+                && !matches!(b_class[r], RegClass::Acc8 | RegClass::Fixed8(_))
+                && copy_aff.get(&r).is_some_and(|affs| {
+                    affs.iter().any(|&(n, w)| {
+                        w >= 10 && root_color.get(&n) == Some(&PhysLoc::Reg8(PhysReg8::A))
+                    })
+                })
+            {
+                continue;
+            }
             let mut score: i64 = if bank_plan.is_some() {
                 10_000 - (idx as i64) * 5
             } else {
@@ -635,24 +676,65 @@ pub(super) fn color_graph(
         // unspillable or fixed/tight bundle fails to color, spill its cheapest spillable neighbor!
         let mut victims = Vec::new();
         for &sr in &spilled_roots {
+            let adj_weight = |n: usize| -> u64 {
+                let w = b_weight[&n];
+                if b_remat[&n] { w / 4 } else { w }
+            };
             let must_delegate = b_unspillable[&sr]
                 || matches!(
                     b_class[sr],
                     RegClass::Fixed8(_) | RegClass::Fixed16(_) | RegClass::Acc8 | RegClass::B8
                 );
-            if must_delegate
-                && let Some(&cheapest_nb) = b_neighbors[&sr]
+            let sr_cand_mask = candidates_for_class(b_class[sr], cfg, false)
+                .into_iter()
+                .fold(RegMask::NONE, |acc, c| acc.union(c.mask()));
+            let blocks_sr = |n: usize| -> bool {
+                if let Some(&nloc) = root_color.get(&n)
+                    && nloc.mask().intersects(sr_cand_mask)
+                {
+                    return true;
+                }
+                same_gpr_rels
                     .iter()
-                    .filter(|&&n| {
+                    .chain(same_af_rels.iter())
+                    .chain(add16_rels.iter())
+                    .any(|&(a, b)| (a == sr && b == n) || (b == sr && a == n))
+                    || pair_rel.iter().any(|&(p, hi, lo, _)| {
+                        (p == sr && (hi == n || lo == n))
+                            || ((hi == sr || lo == sr) && (p == n || hi == n || lo == n))
+                    })
+            };
+            let pick_from = |require_blocker: bool, skip_narrow: bool| {
+                b_neighbors[&sr]
+                    .iter()
+                    .copied()
+                    .filter(|&n| {
                         !b_unspillable[&n]
                             && !matches!(b_class[n], RegClass::Fixed8(_) | RegClass::Fixed16(_))
+                            && (!skip_narrow
+                                || !matches!(
+                                    b_class[n],
+                                    RegClass::Acc8 | RegClass::B8 | RegClass::Hl16
+                                ))
+                            && (!require_blocker || blocks_sr(n))
                     })
-                    .min_by_key(|&&n| {
-                        let w = b_weight[&n];
-                        let adj_w = if b_remat[&n] { w / 4 } else { w };
-                        (adj_w, n)
-                    })
+                    .min_by_key(|&n| (adj_weight(n), n))
+            };
+            if must_delegate {
+                if let Some(cheapest_nb) = pick_from(true, true)
+                    .or_else(|| pick_from(true, false))
+                    .or_else(|| pick_from(false, true))
+                    .or_else(|| pick_from(false, false))
+                {
+                    victims.push(cheapest_nb);
+                    continue;
+                }
+            } else if let Some(cheapest_nb) = pick_from(true, true)
+                && adj_weight(cheapest_nb) < adj_weight(sr)
             {
+                // Chaitin-Briggs spill cost rule: when a hot lower-tier bundle (e.g. a loop
+                // accumulator in `Any8`) is blocked by cooler neighbors, spill the strictly
+                // cheaper blocking neighbor instead of spilling the hot accumulator.
                 victims.push(cheapest_nb);
                 continue;
             }
