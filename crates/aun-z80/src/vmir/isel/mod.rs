@@ -239,6 +239,7 @@ pub fn lower_mir_to_vmir_with_index(
         || !func.fixed_abi_stack_params.is_empty()
         || fa.is_abs_i16_leaf
         || fa.has_ix_static_fast_entry
+        || !fa.byte_copy_loops.is_empty()
         || func.name.starts_with("__aun_bcd_")
     {
         return None;

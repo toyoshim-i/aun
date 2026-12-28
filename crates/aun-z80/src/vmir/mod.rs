@@ -891,6 +891,8 @@ impl VmirInst {
             | Self::InlineAsm { clobbers, .. } => *clobbers,
             Self::Ldi | Self::Ldir => RegMask::BC.union(RegMask::DE).union(RegMask::HL),
             Self::ExDeHl => RegMask::DE.union(RegMask::HL),
+            Self::PopAf(RegBank::Main) => RegMask::A,
+            Self::PopAf(RegBank::Alt) => RegMask::A_ALT,
             _ => RegMask::NONE,
         }
     }
@@ -1121,6 +1123,15 @@ impl VmirFunction {
         for bb in &self.blocks {
             for inst in &bb.insts {
                 mask = mask.union(inst.extra_clobbers());
+                // Entering Alt AF (`ExAf`) or flag-only `Alu8 { dst: None, lhs: A', .. }` clobbers
+                // `AF'` (`A_ALT`) so WPO-IPRA and ISR save analysis always account for it.
+                if matches!(inst, VmirInst::ExAf) {
+                    mask = mask.union(RegMask::A_ALT);
+                } else if let VmirInst::Alu8 { dst: None, lhs, .. } = inst
+                    && self.allocated.get(lhs) == Some(&PhysLoc::Reg8(PhysReg8::AAlt))
+                {
+                    mask = mask.union(RegMask::A_ALT);
+                }
                 inst.for_each_def(|v| {
                     if let Some(&loc) = self.allocated.get(&v) {
                         mask = mask.union(loc.mask());
