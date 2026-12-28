@@ -716,6 +716,14 @@ where
                 crate::opt::optimize_function_for_goal(func, &opt_config, fn_goal);
             });
             crate::opt::eliminate_dead_whole_program_bin(&mut prog, &empty_syms, None);
+            if cfg!(debug_assertions)
+                && let Err(errs) = crate::verify::verify_program(&prog)
+            {
+                panic!(
+                    "MIR verification failed after post-DCE branch folding for `{arch:?}`:\n{}",
+                    errs.join("\n")
+                );
+            }
         }
     }
 

@@ -131,12 +131,9 @@ pub fn remove_dead_pure_insts(func: &mut IrFunction) {
             for inst in &bb.insts {
                 inst.for_each_use(|v| *uses.entry(v).or_insert(0) += 1);
             }
-            match bb.term {
-                Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
-                    *uses.entry(v).or_insert(0) += 1;
-                }
-                _ => {}
-            }
+            bb.term.for_each_use(|v| {
+                *uses.entry(v).or_insert(0) += 1;
+            });
         }
         let mut changed = false;
         for bb in &mut func.blocks {

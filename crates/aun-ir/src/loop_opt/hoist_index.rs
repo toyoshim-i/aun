@@ -306,14 +306,7 @@ pub fn hoist_invariant_static_index_addrs(func: &mut IrFunction, is_release: boo
                 new_insts.push(inst);
             }
             bb.insts = new_insts;
-            match &mut bb.term {
-                Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
-                    if let Some(&nv) = remap.get(v) {
-                        *v = nv;
-                    }
-                }
-                _ => {}
-            }
+            bb.term.remap_uses(|v| remap.get(&v).copied().unwrap_or(v));
         }
         any_changed = true;
     }
@@ -343,10 +336,17 @@ pub fn bias_global_array_index_slots(
     func: &mut IrFunction,
     is_release: bool,
     allow_offset_index: bool,
+    pointer_bytes: u16,
 ) -> bool {
     if !is_release || func.blocks.is_empty() {
         return false;
     }
+    let ptr_int_ty = match pointer_bytes {
+        2 => IntType::U16,
+        4 => IntType::U32,
+        _ => return false,
+    };
+    let ptr_ir_ty = IrType::Int(ptr_int_ty);
 
     let cfg = Cfg::build(func);
     let mut loop_depth: HashMap<BlockId, usize> = HashMap::new();
@@ -373,23 +373,20 @@ pub fn bias_global_array_index_slots(
                 use_sites.entry(v).or_default().push((bi, Some(ii)));
             });
         }
-        match bb.term {
-            Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
-                use_sites.entry(v).or_default().push((bi, None));
-            }
-            _ => {}
-        }
+        bb.term.for_each_use(|v| {
+            use_sites.entry(v).or_default().push((bi, None));
+        });
     }
 
-    // Collect candidate non-escaped u16 local slots (excluding parameters) and group them
+    // Collect candidate non-escaped pointer-width local slots (excluding parameters) and group them
     // into connected components linked by direct copies (`p = row`) or additive transfers
     // (`p = row +%/ -% step`) so multi-slot chains like `row -> p -> GVRAM_ALU[p +% x]`
-    // hoist `+ base` once before the outer loop (#823).
+    // hoist `+ base` once before the outer loop (#823, #1006).
     let mut cand_slots: HashSet<SlotId> = HashSet::new();
     for (slot_idx, local) in func.locals.iter().enumerate() {
         if slot_idx >= func.param_count
             && !escaped.get(slot_idx).copied().unwrap_or(true)
-            && local.ty == IrType::Int(IntType::U16)
+            && local.ty == ptr_ir_ty
         {
             cand_slots.insert(slot_idx as SlotId);
         }
@@ -423,11 +420,12 @@ pub fn bias_global_array_index_slots(
                     && let IrInst::BinOp {
                         op: IrBinOp::Add | IrBinOp::Sub,
                         mode: ArithMode::Wrapping,
-                        ty: IrType::Int(IntType::U16),
+                        ty,
                         lhs,
                         rhs,
                         ..
                     } = &func.blocks[dbi].insts[dii]
+                    && *ty == ptr_ir_ty
                 {
                     let ls = val_to_cand_slot.get(lhs).copied();
                     let rs = val_to_cand_slot.get(rhs).copied();
@@ -517,11 +515,12 @@ pub fn bias_global_array_index_slots(
                     dst: _,
                     op: IrBinOp::Add | IrBinOp::Sub,
                     mode: ArithMode::Wrapping,
-                    ty: IrType::Int(IntType::U16),
+                    ty,
                     lhs,
                     rhs,
                     ..
                 } = &func.blocks[dbi].insts[dii]
+                && *ty == ptr_ir_ty
             {
                 let lhs_is_self = load_vals.contains(lhs);
                 let rhs_is_self = load_vals.contains(rhs);
@@ -595,11 +594,11 @@ pub fn bias_global_array_index_slots(
                         dst,
                         op,
                         mode: ArithMode::Wrapping,
-                        ty: IrType::Int(IntType::U16),
+                        ty,
                         lhs,
                         rhs,
                         ..
-                    } if matches!(op, IrBinOp::Add | IrBinOp::Sub) => {
+                    } if matches!(op, IrBinOp::Add | IrBinOp::Sub) && *ty == ptr_ir_ty => {
                         let lhs_is_self = load_vals.contains(lhs);
                         let rhs_is_self = load_vals.contains(rhs);
                         if lhs_is_self && rhs_is_self {
@@ -779,16 +778,175 @@ pub fn bias_global_array_index_slots(
             }
         }
         bb.insts = new_insts;
-        match &mut bb.term {
-            Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
-                if let Some(&nv) = value_remap.get(v) {
-                    *v = nv;
-                }
-            }
-            _ => {}
-        }
+        bb.term
+            .remap_uses(|v| value_remap.get(&v).copied().unwrap_or(v));
     }
     func.next_val = next_val;
     remove_dead_pure_insts(func);
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bias_global_array_index_slots;
+    use crate::*;
+
+    fn make_index_loop_fn(idx_ty: IntType) -> IrFunction {
+        let ty = IrType::Int(idx_ty);
+        let u8t = IrType::Int(IntType::U8);
+        IrFunction {
+            id: 0,
+            name: "fill_loop".into(),
+            param_count: 1,
+            locals: vec![
+                LocalSlot::new(0, "cnt".into(), u8t.clone(), true),
+                LocalSlot::new(1, "idx".into(), ty.clone(), true),
+            ],
+            ret_ty: IrType::Unit,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    insts: vec![
+                        IrInst::ConstInt {
+                            dst: 0,
+                            ty: ty.clone(),
+                            val: 0,
+                        },
+                        IrInst::StoreLocal {
+                            slot: 1,
+                            val: 0,
+                            ty: ty.clone(),
+                        },
+                    ],
+                    term: Terminator::Goto(1),
+                },
+                BasicBlock {
+                    id: 1,
+                    insts: vec![
+                        IrInst::LoadLocal {
+                            dst: 1,
+                            slot: 1,
+                            ty: ty.clone(),
+                        },
+                        IrInst::AddrGlobal { dst: 2, global: 0 },
+                        IrInst::IndexAddr {
+                            dst: 3,
+                            base: 2,
+                            index: 1,
+                            elem_size: 1,
+                            len: 0,
+                            site_id: 0,
+                        },
+                        IrInst::ConstInt {
+                            dst: 4,
+                            ty: u8t.clone(),
+                            val: 0xAA,
+                        },
+                        IrInst::StorePtr {
+                            addr: 3,
+                            val: 4,
+                            ty: u8t.clone(),
+                            volatile: false,
+                        },
+                        IrInst::ConstInt {
+                            dst: 5,
+                            ty: ty.clone(),
+                            val: 1,
+                        },
+                        IrInst::BinOp {
+                            dst: 6,
+                            op: IrBinOp::Add,
+                            mode: ArithMode::Wrapping,
+                            ty: ty.clone(),
+                            lhs: 1,
+                            rhs: 5,
+                            site_id: 0,
+                        },
+                        IrInst::StoreLocal {
+                            slot: 1,
+                            val: 6,
+                            ty,
+                        },
+                        IrInst::LoadLocal {
+                            dst: 7,
+                            slot: 0,
+                            ty: u8t.clone(),
+                        },
+                        IrInst::ConstInt {
+                            dst: 8,
+                            ty: u8t.clone(),
+                            val: 1,
+                        },
+                        IrInst::BinOp {
+                            dst: 9,
+                            op: IrBinOp::Sub,
+                            mode: ArithMode::Wrapping,
+                            ty: u8t.clone(),
+                            lhs: 7,
+                            rhs: 8,
+                            site_id: 0,
+                        },
+                        IrInst::StoreLocal {
+                            slot: 0,
+                            val: 9,
+                            ty: u8t.clone(),
+                        },
+                        IrInst::ConstInt {
+                            dst: 10,
+                            ty: u8t.clone(),
+                            val: 0,
+                        },
+                        IrInst::BinOp {
+                            dst: 11,
+                            op: IrBinOp::Ne,
+                            mode: ArithMode::Wrapping,
+                            ty: u8t,
+                            lhs: 9,
+                            rhs: 10,
+                            site_id: 0,
+                        },
+                    ],
+                    term: Terminator::Branch {
+                        cond: 11,
+                        then_bb: 1,
+                        else_bb: 2,
+                    },
+                },
+                BasicBlock {
+                    id: 2,
+                    insts: vec![],
+                    term: Terminator::Return(None),
+                },
+            ],
+            next_val: 12,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn issue1006_bias_global_array_index_respects_pointer_bytes() {
+        let mut f_u16_on_32bit = make_index_loop_fn(IntType::U16);
+        assert!(
+            !bias_global_array_index_slots(&mut f_u16_on_32bit, true, true, 4),
+            "must NOT bias u16 index slot into 32-bit pointer target"
+        );
+
+        let mut f_u16_on_16bit = make_index_loop_fn(IntType::U16);
+        assert!(
+            bias_global_array_index_slots(&mut f_u16_on_16bit, true, true, 2),
+            "u16 index slot should bias on 16-bit pointer target"
+        );
+
+        let mut f_u32_on_32bit = make_index_loop_fn(IntType::U32);
+        assert!(
+            bias_global_array_index_slots(&mut f_u32_on_32bit, true, true, 4),
+            "u32 index slot should bias on 32-bit pointer target"
+        );
+
+        let mut f_u32_on_64bit = make_index_loop_fn(IntType::U32);
+        assert!(
+            !bias_global_array_index_slots(&mut f_u32_on_64bit, true, true, 8),
+            "must NOT bias u32 index slot on 64-bit pointer target"
+        );
+    }
 }

@@ -1472,7 +1472,6 @@ pub fn lower_memset_memcpy_loops_with_globals(
             .into_iter()
             .map(|ii| body_bb.insts[ii].clone())
             .collect();
-        let u16t = IrType::Int(IntType::U16);
         for bulk_kind in bulk_items {
             let (dst_base, dst_extra_off) = match &bulk_kind {
                 BulkKind::Copy {
@@ -1489,13 +1488,12 @@ pub fn lower_memset_memcpy_loops_with_globals(
             let eff_dst_base = if let Some(k) = dst_extra_off {
                 let d_v = func.next_val;
                 func.next_val += 1;
-                new_hdr_insts.push(IrInst::BinOp {
+                new_hdr_insts.push(IrInst::IndexAddr {
                     dst: d_v,
-                    op: IrBinOp::Add,
-                    mode: ArithMode::Wrapping,
-                    ty: u16t.clone(),
-                    lhs: dst_base,
-                    rhs: k,
+                    base: dst_base,
+                    index: k,
+                    elem_size: 1,
+                    len: 0,
                     site_id: 0,
                 });
                 d_v
@@ -1511,13 +1509,12 @@ pub fn lower_memset_memcpy_loops_with_globals(
                     let eff_src_base = if let Some(k) = src_extra_off {
                         let s_v = func.next_val;
                         func.next_val += 1;
-                        new_hdr_insts.push(IrInst::BinOp {
+                        new_hdr_insts.push(IrInst::IndexAddr {
                             dst: s_v,
-                            op: IrBinOp::Add,
-                            mode: ArithMode::Wrapping,
-                            ty: u16t.clone(),
-                            lhs: src_base,
-                            rhs: k,
+                            base: src_base,
+                            index: k,
+                            elem_size: 1,
+                            len: 0,
                             site_id: 0,
                         });
                         s_v

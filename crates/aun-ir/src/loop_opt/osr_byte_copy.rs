@@ -500,10 +500,21 @@ fn resolve_aligned256_dst(
     None
 }
 
-pub fn osr_byte_copy_loops(func: &mut IrFunction, globals: &[IrGlobal], is_release: bool) -> bool {
+pub fn osr_byte_copy_loops(
+    func: &mut IrFunction,
+    globals: &[IrGlobal],
+    is_release: bool,
+    pointer_bytes: u16,
+) -> bool {
     if func.blocks.is_empty() {
         return false;
     }
+    let ptr_int_ty = match pointer_bytes {
+        2 => IntType::U16,
+        4 => IntType::U32,
+        _ => return false,
+    };
+    let ptr_ty = IrType::Int(ptr_int_ty);
     let mut any_changed = false;
     let mut processed_headers: HashSet<BlockId> = HashSet::new();
 
@@ -1330,13 +1341,13 @@ pub fn osr_byte_copy_loops(func: &mut IrFunction, globals: &[IrGlobal], is_relea
             id
         };
 
-        let src_slot = alloc_slot("__bcl_src", u16t.clone());
+        let src_slot = alloc_slot("__bcl_src", ptr_ty.clone());
         let dst_slot_prefix = match dst_aligned_kind {
             Some("fixed") => "__bcl_dst256_fixed",
             Some("global") => "__bcl_dst256_global",
             _ => "__bcl_dst",
         };
-        let dst_slot = alloc_slot(dst_slot_prefix, u16t.clone());
+        let dst_slot = alloc_slot(dst_slot_prefix, ptr_ty.clone());
         let cnt_slot = alloc_slot("__bcl_cnt", cnt_ty.clone());
 
         // Split preheader edge if `pre_or_guard_id` ends in a Branch.
@@ -1406,15 +1417,26 @@ pub fn osr_byte_copy_loops(func: &mut IrFunction, globals: &[IrGlobal], is_relea
                 &mut alloc_val,
             );
             let sum = alloc_val();
-            pre_insts.push(IrInst::BinOp {
-                dst: sum,
-                op: IrBinOp::Add,
-                mode: ArithMode::Wrapping,
-                ty: u16t.clone(),
-                lhs: m_src_base,
-                rhs: m_ex,
-                site_id: 0,
-            });
+            if pointer_bytes == 2 {
+                pre_insts.push(IrInst::BinOp {
+                    dst: sum,
+                    op: IrBinOp::Add,
+                    mode: ArithMode::Wrapping,
+                    ty: u16t.clone(),
+                    lhs: m_src_base,
+                    rhs: m_ex,
+                    site_id: 0,
+                });
+            } else {
+                pre_insts.push(IrInst::IndexAddr {
+                    dst: sum,
+                    base: m_src_base,
+                    index: m_ex,
+                    elem_size: 1,
+                    len: 0,
+                    site_id: 0,
+                });
+            }
             sum
         } else {
             m_src_base
@@ -1436,15 +1458,26 @@ pub fn osr_byte_copy_loops(func: &mut IrFunction, globals: &[IrGlobal], is_relea
                 &mut alloc_val,
             );
             let sum = alloc_val();
-            pre_insts.push(IrInst::BinOp {
-                dst: sum,
-                op: IrBinOp::Add,
-                mode: ArithMode::Wrapping,
-                ty: u16t.clone(),
-                lhs: m_dst_base,
-                rhs: m_ex,
-                site_id: 0,
-            });
+            if pointer_bytes == 2 {
+                pre_insts.push(IrInst::BinOp {
+                    dst: sum,
+                    op: IrBinOp::Add,
+                    mode: ArithMode::Wrapping,
+                    ty: u16t.clone(),
+                    lhs: m_dst_base,
+                    rhs: m_ex,
+                    site_id: 0,
+                });
+            } else {
+                pre_insts.push(IrInst::IndexAddr {
+                    dst: sum,
+                    base: m_dst_base,
+                    index: m_ex,
+                    elem_size: 1,
+                    len: 0,
+                    site_id: 0,
+                });
+            }
             sum
         } else {
             m_dst_base
@@ -1464,28 +1497,39 @@ pub fn osr_byte_copy_loops(func: &mut IrFunction, globals: &[IrGlobal], is_relea
         };
         let dst_init_v = if let Some(c0) = col0_u8_opt {
             let cty = func.locals[col_slot.unwrap() as usize].ty.clone();
-            let c0_u16 = if cty == u16t {
-                c0
-            } else {
-                let w = alloc_val();
-                pre_insts.push(IrInst::Cast {
-                    dst: w,
-                    val: c0,
-                    from_ty: cty,
-                    to_ty: u16t.clone(),
-                });
-                w
-            };
             let sum = alloc_val();
-            pre_insts.push(IrInst::BinOp {
-                dst: sum,
-                op: IrBinOp::Add,
-                mode: ArithMode::Wrapping,
-                ty: u16t.clone(),
-                lhs: dst_base_full,
-                rhs: c0_u16,
-                site_id: 0,
-            });
+            if pointer_bytes == 2 {
+                let c0_u16 = if cty == u16t {
+                    c0
+                } else {
+                    let w = alloc_val();
+                    pre_insts.push(IrInst::Cast {
+                        dst: w,
+                        val: c0,
+                        from_ty: cty,
+                        to_ty: u16t.clone(),
+                    });
+                    w
+                };
+                pre_insts.push(IrInst::BinOp {
+                    dst: sum,
+                    op: IrBinOp::Add,
+                    mode: ArithMode::Wrapping,
+                    ty: u16t.clone(),
+                    lhs: dst_base_full,
+                    rhs: c0_u16,
+                    site_id: 0,
+                });
+            } else {
+                pre_insts.push(IrInst::IndexAddr {
+                    dst: sum,
+                    base: dst_base_full,
+                    index: c0,
+                    elem_size: 1,
+                    len: 0,
+                    site_id: 0,
+                });
+            }
             sum
         } else {
             dst_base_full
@@ -1529,28 +1573,28 @@ pub fn osr_byte_copy_loops(func: &mut IrFunction, globals: &[IrGlobal], is_relea
             let tid = alloc_block();
             let p_end = alloc_val();
             let diff = alloc_val();
-            let col_res = if cty == u16t { diff } else { alloc_val() };
+            let col_res = if cty == ptr_ty { diff } else { alloc_val() };
             let mut t_insts = vec![
                 IrInst::LoadLocal {
                     dst: p_end,
                     slot: dst_slot,
-                    ty: u16t.clone(),
+                    ty: ptr_ty.clone(),
                 },
                 IrInst::BinOp {
                     dst: diff,
                     op: IrBinOp::Sub,
                     mode: ArithMode::Wrapping,
-                    ty: u16t.clone(),
+                    ty: ptr_ty.clone(),
                     lhs: p_end,
                     rhs: dst_base_full,
                     site_id: 0,
                 },
             ];
-            if cty != u16t {
+            if cty != ptr_ty {
                 t_insts.push(IrInst::Cast {
                     dst: col_res,
                     val: diff,
-                    from_ty: u16t.clone(),
+                    from_ty: ptr_ty.clone(),
                     to_ty: cty.clone(),
                 });
             }
@@ -1735,12 +1779,12 @@ pub fn osr_byte_copy_loops(func: &mut IrFunction, globals: &[IrGlobal], is_relea
                     IrInst::StoreLocal {
                         slot: src_slot,
                         val: src_init_v,
-                        ty: u16t.clone(),
+                        ty: ptr_ty.clone(),
                     },
                     IrInst::StoreLocal {
                         slot: dst_slot,
                         val: dst_init_v,
-                        ty: u16t.clone(),
+                        ty: ptr_ty.clone(),
                     },
                 ],
                 term: Terminator::Goto(hdr_id),
@@ -1763,12 +1807,12 @@ pub fn osr_byte_copy_loops(func: &mut IrFunction, globals: &[IrGlobal], is_relea
                     IrInst::StoreLocal {
                         slot: src_slot,
                         val: src_init_v,
-                        ty: u16t.clone(),
+                        ty: ptr_ty.clone(),
                     },
                     IrInst::StoreLocal {
                         slot: dst_slot,
                         val: dst_init_v,
-                        ty: u16t.clone(),
+                        ty: ptr_ty.clone(),
                     },
                     IrInst::StoreLocal {
                         slot: cnt_slot,
@@ -1807,12 +1851,12 @@ pub fn osr_byte_copy_loops(func: &mut IrFunction, globals: &[IrGlobal], is_relea
                         IrInst::StoreLocal {
                             slot: src_slot,
                             val: src_init_v,
-                            ty: u16t.clone(),
+                            ty: ptr_ty.clone(),
                         },
                         IrInst::StoreLocal {
                             slot: dst_slot,
                             val: dst_init_v,
-                            ty: u16t.clone(),
+                            ty: ptr_ty.clone(),
                         },
                         IrInst::StoreLocal {
                             slot: cnt_slot,
@@ -1845,7 +1889,7 @@ pub fn osr_byte_copy_loops(func: &mut IrFunction, globals: &[IrGlobal], is_relea
             IrInst::LoadLocal {
                 dst: p_dst,
                 slot: dst_slot,
-                ty: u16t.clone(),
+                ty: ptr_ty.clone(),
             },
             IrInst::StorePtr {
                 addr: p_dst,
@@ -1856,18 +1900,18 @@ pub fn osr_byte_copy_loops(func: &mut IrFunction, globals: &[IrGlobal], is_relea
             IrInst::LoadLocal {
                 dst: s1,
                 slot: src_slot,
-                ty: u16t.clone(),
+                ty: ptr_ty.clone(),
             },
             IrInst::ConstInt {
                 dst: o1,
-                ty: u16t.clone(),
+                ty: ptr_ty.clone(),
                 val: 1,
             },
             IrInst::BinOp {
                 dst: sn,
                 op: IrBinOp::Add,
                 mode: ArithMode::Wrapping,
-                ty: u16t.clone(),
+                ty: ptr_ty.clone(),
                 lhs: s1,
                 rhs: o1,
                 site_id: 0,
@@ -1875,23 +1919,23 @@ pub fn osr_byte_copy_loops(func: &mut IrFunction, globals: &[IrGlobal], is_relea
             IrInst::StoreLocal {
                 slot: src_slot,
                 val: sn,
-                ty: u16t.clone(),
+                ty: ptr_ty.clone(),
             },
             IrInst::LoadLocal {
                 dst: d1,
                 slot: dst_slot,
-                ty: u16t.clone(),
+                ty: ptr_ty.clone(),
             },
             IrInst::ConstInt {
                 dst: o2,
-                ty: u16t.clone(),
+                ty: ptr_ty.clone(),
                 val: 1,
             },
             IrInst::BinOp {
                 dst: dn,
                 op: IrBinOp::Add,
                 mode: ArithMode::Wrapping,
-                ty: u16t.clone(),
+                ty: ptr_ty.clone(),
                 lhs: d1,
                 rhs: o2,
                 site_id: 0,
@@ -1899,7 +1943,7 @@ pub fn osr_byte_copy_loops(func: &mut IrFunction, globals: &[IrGlobal], is_relea
             IrInst::StoreLocal {
                 slot: dst_slot,
                 val: dn,
-                ty: u16t.clone(),
+                ty: ptr_ty.clone(),
             },
             IrInst::LoadLocal {
                 dst: c1,
@@ -1945,7 +1989,7 @@ pub fn osr_byte_copy_loops(func: &mut IrFunction, globals: &[IrGlobal], is_relea
             IrInst::LoadLocal {
                 dst: p_src,
                 slot: src_slot,
-                ty: u16t.clone(),
+                ty: ptr_ty.clone(),
             },
             IrInst::LoadPtr {
                 dst: ch,

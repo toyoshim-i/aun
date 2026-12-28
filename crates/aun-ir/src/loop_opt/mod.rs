@@ -216,8 +216,8 @@ pub fn optimize_mir_loops_for_fns(
             Vec::new()
         };
         if policy.pointer_osr {
-            osr_byte_copy_loops(func, globals, is_release);
-            bias_global_array_index_slots(func, is_release, false);
+            osr_byte_copy_loops(func, globals, is_release, pointer_bytes);
+            bias_global_array_index_slots(func, is_release, false, pointer_bytes);
             reassociate_base_disp_with_ptr_size(func, pointer_bytes);
             hoist_invariant_static_index_addrs(func, is_release);
             hoist_loop_invariant_index_offsets(func, is_release, pointer_bytes);
@@ -271,7 +271,7 @@ pub fn optimize_mir_loops_for_fns(
         }
         nonzero_guard::fold_dominated_nonzero_guards(func);
         countdown_u8_rt::simplify_zero_init_unsigned_guards(func);
-        bias_global_array_index_slots(func, is_release, true);
+        bias_global_array_index_slots(func, is_release, true, pointer_bytes);
         coalesce_phi_copies(func);
         if policy.schedule_loads {
             schedule_loads_near_use_with_layout(
