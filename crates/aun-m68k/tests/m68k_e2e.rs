@@ -1994,3 +1994,173 @@ fn m68k_e2e_issue992_elides_redundant_tst_and_preserves_signed_overflow_cmp() {
         out.asm_listing
     );
 }
+
+#[test]
+fn m68k_e2e_issue993_folds_field_addr_to_d16_an_and_pins_base_ptrs() {
+    let src = r#"
+        target x68000 : m68k {
+            space Ram @ 0x000000..0x1FFFFF;
+            stack UserStack @ 0x000000..0x003FFF;
+        }
+
+        struct SubReg {
+            lo: u8,
+            hi: u8,
+        }
+
+        struct CpuState {
+            pc: u16,
+            a: u8,
+            x: u8,
+            y: u8,
+            sp: u8,
+            p: u8,
+            odd_u16: u16,
+            sub: SubReg,
+            cycles: u32,
+        }
+
+        struct BusState {
+            reads: u32,
+            last_addr: u16,
+            last_val: u8,
+        }
+
+        struct AuxCounters {
+            n0: u16,
+            n1: u16,
+        }
+
+        static mut CPU: CpuState = CpuState {
+            pc: 0x0200u16,
+            a: 0u8,
+            x: 0u8,
+            y: 0u8,
+            sp: 0xFDu8,
+            p: 0x24u8,
+            odd_u16: 0u16,
+            sub: SubReg { lo: 0u8, hi: 0u8 },
+            cycles: 0u32,
+        };
+        static mut BUS: BusState = BusState { reads: 0u32, last_addr: 0u16, last_val: 0u8 };
+        static mut AUX: AuxCounters = AuxCounters { n0: 0u16, n1: 0u16 };
+
+        #[inline(never)]
+        fn bus_read(bus: &mut BusState, addr: u16) -> u8 {
+            bus.reads = bus.reads +% 1u32;
+            bus.last_addr = addr;
+            let v: u8 = ((addr & 0xFFu16) as u8) ^ 0x5Au8;
+            bus.last_val = v;
+            v
+        }
+
+        #[inline(never)]
+        fn cpu_step(cpu: &mut CpuState, bus: &mut BusState, aux: &mut AuxCounters, op: u8) -> u8 {
+            match op {
+                0u8 => {
+                    let v: u8 = bus_read(bus, cpu.pc);
+                    cpu.pc = cpu.pc +% 1u16;
+                    cpu.a = v;
+                    cpu.p = (cpu.p & 0x7Du8) | (if v == 0u8 { 0x02u8 } else { 0u8 }) | (v & 0x80u8);
+                    cpu.cycles = cpu.cycles +% 2u32;
+                    aux.n0 = aux.n0 +% 1u16;
+                }
+                1u8 => {
+                    let v: u8 = bus_read(bus, cpu.pc);
+                    cpu.pc = cpu.pc +% 1u16;
+                    cpu.x = v;
+                    cpu.sub.lo = v;
+                    cpu.sub.hi = cpu.a;
+                    cpu.odd_u16 = (cpu.pc +% 0x0101u16);
+                    cpu.cycles = cpu.cycles +% 3u32;
+                    aux.n1 = aux.n1 +% 2u16;
+                }
+                2u8 => {
+                    cpu.y = cpu.a +% cpu.x;
+                    cpu.sp = cpu.sp -% 1u8;
+                    cpu.cycles = cpu.cycles +% 4u32;
+                }
+                3u8 => {
+                    cpu.a = cpu.sub.lo ^ cpu.sub.hi;
+                    cpu.cycles = cpu.cycles +% 2u32;
+                }
+                _ => {
+                    cpu.cycles = cpu.cycles +% 1u32;
+                }
+            }
+            cpu.a
+        }
+
+        #[inline(never)]
+        fn touch_with_asm_clobber(cpu: &mut CpuState) -> u8 {
+            let before: u8 = cpu.a;
+            unsafe {
+                asm!("movea.l #$12345678, a6\nmovea.l #$87654321, a4", clobbers(a4, a6));
+            }
+            cpu.x +% before
+        }
+
+        pub fn main() -> u16 {
+            // op=0: bus_read(0x0200) -> 0x00 ^ 0x5A = 0x5A
+            if cpu_step(&mut CPU, &mut BUS, &mut AUX, 0u8) != 0x5Au8 { return 1u16; }
+            if CPU.pc != 0x0201u16 || CPU.a != 0x5Au8 || CPU.cycles != 2u32 || AUX.n0 != 1u16 {
+                return 2u16;
+            }
+            // op=1: bus_read(0x0201) -> 0x01 ^ 0x5A = 0x5B; pc -> 0x0202; odd_u16 -> 0x0303
+            if cpu_step(&mut CPU, &mut BUS, &mut AUX, 1u8) != 0x5Au8 { return 3u16; }
+            if CPU.x != 0x5Bu8
+                || CPU.sub.lo != 0x5Bu8
+                || CPU.sub.hi != 0x5Au8
+                || CPU.odd_u16 != 0x0303u16
+                || CPU.cycles != 5u32
+                || AUX.n1 != 2u16
+            {
+                return 4u16;
+            }
+            // op=2: y = 0x5A +% 0x5B = 0xB5; sp = 0xFC; cycles = 9
+            let _ = cpu_step(&mut CPU, &mut BUS, &mut AUX, 2u8);
+            if CPU.y != 0xB5u8 || CPU.sp != 0xFCu8 || CPU.cycles != 9u32 { return 5u16; }
+            // op=3: a = 0x5B ^ 0x5A = 0x01; cycles = 11
+            if cpu_step(&mut CPU, &mut BUS, &mut AUX, 3u8) != 0x01u8 { return 6u16; }
+            if CPU.cycles != 11u32 || BUS.reads != 2u32 { return 7u16; }
+            // asm! clobbering a4/a6 must not corrupt cpu pointer.
+            if touch_with_asm_clobber(&mut CPU) != 0x5Cu8 { return 8u16; }
+            0u16
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile #993");
+    let mut opts = CompileOptions::release();
+    opts.x68k_exec = true;
+    opts.code_origin = 0;
+    let out = compile_m68k(&prog, opts).expect("compile #993");
+
+    let step_start = out.asm_listing.find("__fn_cpu_step:").unwrap();
+    let step_end = out
+        .asm_listing
+        .find("__fn_touch_with_asm_clobber:")
+        .unwrap();
+    let step_asm = &out.asm_listing[step_start..step_end];
+    // `cpu` (`&mut CpuState`) must be pinned in callee-saved `a6` and its fields accessed
+    // directly via native `d16(a6)` displacement addressing without `addi.l` pointer math.
+    assert!(
+        step_asm.contains("move.l a6, -(sp)")
+            && step_asm.contains("2(a6)")
+            && step_asm.contains("6(a6)"),
+        "expected callee-saved a6 base pointer with d16(a6) field accesses in cpu_step:\n{step_asm}"
+    );
+    assert!(
+        !step_asm.contains("addi.l #$00000002") && !step_asm.contains("addi.l #$00000006"),
+        "expected FieldAddr offsets to fold into d16(An) instead of addi.l:\n{step_asm}"
+    );
+
+    let x = out.x68k_x.as_ref().expect("x68k_x");
+    for load_base in [0x0001_0000u32, 0x0003_8000u32] {
+        let mut vm = M68kVm::new();
+        vm.load_x68k_x(x, load_base).expect("load #993 .X");
+        assert_eq!(
+            vm.run(2_000_000),
+            StopReason::DosExit(0),
+            "#993 test failed at load_base=0x{load_base:08X}:\n{step_asm}"
+        );
+    }
+}

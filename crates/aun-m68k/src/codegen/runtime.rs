@@ -150,8 +150,9 @@ impl Codegen<'_> {
                 }
             }
         }
-        // Keep `a5` reserved for biased `.bss`/RAM base addressing.
-        let call_reg = ["a6", "a4", "a3", "a2", "a1", "a0"]
+        // Keep `a5` reserved for biased `.bss`/RAM base addressing and prefer caller-saved
+        // address registers before callee-saved `a4`/`a6`.
+        let call_reg = ["a2", "a3", "a0", "a1", "a4", "a6"]
             .into_iter()
             .find(|&r| !used_aregs.iter().any(|u| u == r))
             .ok_or_else(|| "aun-m68k: no free address register for indirect call".to_string())?;
@@ -304,8 +305,18 @@ impl Codegen<'_> {
         machine_id: u32,
     ) {
         let tag_off = self.program.machines[machine_id as usize].tag_offset as u32;
-        let p_ea = self.val_ea(fid, machine_addr);
         let d_ea = self.dst_ea(fid, dst);
+        if let Some(ar) = self.addr_in_areg(machine_addr)
+            && tag_off <= 32767
+        {
+            if tag_off == 0 {
+                let _ = writeln!(self.asm, "    move.b ({ar}), {d_ea}");
+            } else {
+                let _ = writeln!(self.asm, "    move.b {tag_off}({ar}), {d_ea}");
+            }
+            return;
+        }
+        let p_ea = self.val_ea(fid, machine_addr);
         let _ = writeln!(self.asm, "    movea.l {p_ea}, a0");
         if tag_off != 0 {
             let _ = writeln!(self.asm, "    adda.l #${tag_off:08X}, a0");

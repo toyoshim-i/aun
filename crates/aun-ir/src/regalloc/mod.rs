@@ -315,6 +315,30 @@ pub fn allocate_cross_block_regs_with_caller_saved(
     )
 }
 
+/// Runs function-wide cross-block register allocation for up to `num_regs` callee-saved
+/// registers (`0..num_regs`), excluding any `LocalSlot`s already allocated to another
+/// register class (e.g. Motorola 68000 callee-saved address registers `a4`/`a6`).
+pub fn allocate_cross_block_regs_excluding_slots(
+    program: &IrProgram,
+    func: &IrFunction,
+    val_sizes: &HashMap<ValueId, u16>,
+    max_scalar_bytes: u16,
+    num_regs: u8,
+    excluded_slots: &HashSet<SlotId>,
+) -> CrossBlockRegAlloc {
+    let policy = CrossBlockRegAllocPolicy::for_arch(program.target_arch());
+    allocate_cross_block_regs_impl(
+        program,
+        func,
+        val_sizes,
+        max_scalar_bytes,
+        num_regs,
+        0,
+        policy,
+        Some(excluded_slots),
+    )
+}
+
 /// Runs function-wide cross-block register allocation with an explicit [`CrossBlockRegAllocPolicy`].
 pub fn allocate_cross_block_regs_with_policy(
     program: &IrProgram,
@@ -324,6 +348,29 @@ pub fn allocate_cross_block_regs_with_policy(
     callee_saved_regs: u8,
     caller_saved_regs: u8,
     policy: CrossBlockRegAllocPolicy,
+) -> CrossBlockRegAlloc {
+    allocate_cross_block_regs_impl(
+        program,
+        func,
+        val_sizes,
+        max_scalar_bytes,
+        callee_saved_regs,
+        caller_saved_regs,
+        policy,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn allocate_cross_block_regs_impl(
+    program: &IrProgram,
+    func: &IrFunction,
+    val_sizes: &HashMap<ValueId, u16>,
+    max_scalar_bytes: u16,
+    callee_saved_regs: u8,
+    caller_saved_regs: u8,
+    policy: CrossBlockRegAllocPolicy,
+    excluded_slots: Option<&HashSet<SlotId>>,
 ) -> CrossBlockRegAlloc {
     let num_regs = callee_saved_regs.saturating_add(caller_saved_regs);
     if num_regs == 0 || func.blocks.is_empty() {
@@ -672,7 +719,7 @@ pub fn allocate_cross_block_regs_with_policy(
 
     for (s, loc) in func.locals.iter().enumerate() {
         let sid = s as SlotId;
-        if escaped.contains(&sid) {
+        if escaped.contains(&sid) || excluded_slots.is_some_and(|ex| ex.contains(&sid)) {
             continue;
         }
         let sz = program.type_size(&loc.ty);

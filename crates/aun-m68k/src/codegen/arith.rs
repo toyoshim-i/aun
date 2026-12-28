@@ -108,7 +108,7 @@ impl Codegen<'_> {
             (_, IrType::Bool) => {
                 if let Some(&(c, _)) = self.fn_consts.get(&val) {
                     let b = u8::from(c != 0);
-                    if let Some(&dst_r) = self.bb_dst_regs.get(&dst) {
+                    if let Some(dst_r) = self.dst_reg(dst) {
                         let _ = writeln!(self.asm, "    moveq #{b}, {dst_r}");
                     } else {
                         let d_ea = self.fmt_bss_ea(self.val_addr(fid, dst));
@@ -148,8 +148,8 @@ impl Codegen<'_> {
     ) {
         let sz = type_size(self.program, ty);
         let sf = sz_suf(sz);
-        let l_reg = self.bb_val_regs.get(&lhs).copied();
-        let r_reg = self.bb_val_regs.get(&rhs).copied();
+        let l_reg = self.val_reg(lhs);
+        let r_reg = self.val_reg(rhs);
         let l_ea = self.val_ea(fid, lhs);
         let r_ea = self.val_ea(fid, rhs);
 
@@ -232,7 +232,7 @@ impl Codegen<'_> {
         if matches!(
             op,
             IrBinOp::Add | IrBinOp::Sub | IrBinOp::BitAnd | IrBinOp::BitOr | IrBinOp::BitXor
-        ) && let Some(&dst_r) = self.bb_dst_regs.get(&dst)
+        ) && let Some(dst_r) = self.dst_reg(dst)
         {
             self.emit_alu_binop_to_reg(fid, dst_r, op, lhs, rhs, ty);
             return Ok(());
@@ -284,7 +284,7 @@ impl Codegen<'_> {
                 let _ = writeln!(self.asm, "    move.{sf} {l_ea}, d0");
                 if let Some(&(rc, _)) = self.fn_consts.get(&rhs) {
                     let _ = writeln!(self.asm, "    eori.{sf} #${:08X}, d0", rc as u32);
-                } else if let Some(&rr) = self.bb_val_regs.get(&rhs) {
+                } else if let Some(rr) = self.val_reg(rhs) {
                     let _ = writeln!(self.asm, "    eor.{sf} {rr}, d0");
                 } else {
                     let _ = writeln!(self.asm, "    move.{sf} {r_ea}, d1\n    eor.{sf} d1, d0");
@@ -431,7 +431,7 @@ impl Codegen<'_> {
                     (IrBinOp::Ge, true) => "sge",
                     _ => unreachable!(),
                 };
-                let l_reg = if let Some(&lr) = self.bb_val_regs.get(&lhs)
+                let l_reg = if let Some(lr) = self.val_reg(lhs)
                     && !lr.starts_with('a')
                 {
                     lr
