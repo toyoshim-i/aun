@@ -1929,3 +1929,68 @@ fn m68k_e2e_issue991_elides_dead_const_slot_stores() {
         "expected volatile MMIO zero write"
     );
 }
+
+#[test]
+fn m68k_e2e_issue992_elides_redundant_tst_and_preserves_signed_overflow_cmp() {
+    let src = r#"
+        target x68000 : m68k {
+            space Ram @ 0x000000..0x1FFFFF;
+            stack UserStack @ 0x000000..0x003FFF;
+        }
+
+        static mut LAST_FLAGS: u8 = 0u8;
+
+        #[inline(never)]
+        fn nz_flags(v: u8) -> u8 {
+            let mut f: u8 = 0u8;
+            if v == 0u8 {
+                f = f | 0x02u8;
+            }
+            if (v & 0x80u8) != 0u8 {
+                f = f | 0x80u8;
+            }
+            LAST_FLAGS = f;
+            f
+        }
+
+        #[inline(never)]
+        fn wrapped_add_is_neg(a: i8, b: i8) -> u8 {
+            // 127 +% 1 wraps to -128 (V=1, N=1): `tst.b` MUST NOT be dropped before `blt`/`bge`!
+            let s: i8 = a +% b;
+            if s < 0i8 { 1u8 } else { 0u8 }
+        }
+
+        pub fn main() -> u16 {
+            if nz_flags(0u8) != 0x02u8 { return 1u16; }
+            if nz_flags(0x80u8) != 0x80u8 { return 2u16; }
+            if nz_flags(0x41u8) != 0x00u8 { return 3u16; }
+            if wrapped_add_is_neg(127i8, 1i8) != 1u8 { return 4u16; }
+            if wrapped_add_is_neg(-127i8 -% 1i8, -1i8) != 0u8 { return 5u16; }
+            if wrapped_add_is_neg(10i8, 5i8) != 0u8 { return 6u16; }
+            0u16
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile #992");
+    let mut opts = CompileOptions::release();
+    opts.x68k_exec = true;
+    opts.code_origin = 0;
+    let out = compile_m68k(&prog, opts).expect("compile #992");
+
+    let nz_start = out.asm_listing.find("__fn_nz_flags:").unwrap();
+    let nz_end = out.asm_listing.find("__fn_wrapped_add_is_neg:").unwrap();
+    let nz_asm = &out.asm_listing[nz_start..nz_end];
+    assert!(
+        !nz_asm.contains("tst.b"),
+        "redundant tst.b after move.b / andi.b should be elided in nz_flags:\n{nz_asm}"
+    );
+
+    let x = out.x68k_x.as_ref().expect("x68k_x");
+    let mut vm = M68kVm::new();
+    vm.load_x68k_x(x, 0x0002_0000).expect("load #992 .X");
+    assert_eq!(
+        vm.run(1_000_000),
+        StopReason::DosExit(0),
+        "#992 test failed:\n{}",
+        out.asm_listing
+    );
+}

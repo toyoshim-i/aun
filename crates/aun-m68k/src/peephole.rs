@@ -33,7 +33,7 @@ fn opt_chunk(chunk: &str) -> String {
         return chunk.to_string();
     }
     let mut lines: Vec<String> = chunk.lines().map(ToString::to_string).collect();
-    for _pass in 0..2 {
+    for _pass in 0..3 {
         let mut changed = false;
         let mut out: Vec<String> = Vec::with_capacity(lines.len());
         let mut i = 0usize;
@@ -129,6 +129,29 @@ fn opt_chunk(chunk: &str) -> String {
                 }
             }
 
+            // 6. Elide redundant `tst.{b,w,l} <op>` immediately after an instruction that
+            //    already established the required 68000 condition codes for `<op>` at the same
+            //    width (#992).
+            if i + 1 < lines.len()
+                && let Some((tst_sz, tst_op)) = parse_tst(lines[i + 1].trim())
+            {
+                let elide = match ccr_effect_for_tst(trimmed, tst_sz, tst_op) {
+                    CcrTstMatch::None => false,
+                    CcrTstMatch::FullMatch => true,
+                    CcrTstMatch::NzOnly => {
+                        let c1 = lines.get(i + 2).map(|s| s.trim()).unwrap_or("");
+                        let c2 = lines.get(i + 3).map(|s| s.trim()).unwrap_or("");
+                        is_nz_only_consumer(c1, c2)
+                    }
+                };
+                if elide {
+                    out.push(lines[i].clone());
+                    changed = true;
+                    i += 2;
+                    continue;
+                }
+            }
+
             out.push(lines[i].clone());
             i += 1;
         }
@@ -212,6 +235,204 @@ fn parse_imm_i8(s: &str) -> Option<i8> {
     i8::try_from(s32).ok()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CcrTstMatch {
+    None,
+    /// Previous instruction sets identical `N`, `Z`, `V = 0`, `C = 0` for `(tst_sz, tst_op)`.
+    FullMatch,
+    /// Previous instruction sets identical `N` and `Z`, but may leave `V` or `C` non-zero.
+    NzOnly,
+}
+
+fn parse_tst(trimmed: &str) -> Option<(&'static str, &str)> {
+    for (pref, sz) in [("tst.b ", "b"), ("tst.w ", "w"), ("tst.l ", "l")] {
+        if let Some(op) = trimmed.strip_prefix(pref) {
+            let op = op.trim();
+            if is_dreg(op) || is_a5_ea(op) {
+                return Some((sz, op));
+            }
+        }
+    }
+    None
+}
+
+fn parse_one_op_sized<'a>(trimmed: &'a str, base: &str) -> Option<(&'static str, &'a str)> {
+    let rest = trimmed.strip_prefix(base)?;
+    for (pref, sz) in [(".b ", "b"), (".w ", "w"), (".l ", "l")] {
+        if let Some(op) = rest.strip_prefix(pref) {
+            return Some((sz, op.trim()));
+        }
+    }
+    None
+}
+
+fn parse_two_op_sized<'a>(
+    trimmed: &'a str,
+    base: &str,
+) -> Option<(&'static str, &'a str, &'a str)> {
+    let rest = trimmed.strip_prefix(base)?;
+    for (pref, sz) in [(".b ", "b"), (".w ", "w"), (".l ", "l")] {
+        if let Some(ops) = rest.strip_prefix(pref)
+            && let Some((lhs, rhs)) = ops.split_once(',')
+        {
+            return Some((sz, lhs.trim(), rhs.trim()));
+        }
+    }
+    None
+}
+
+/// Classifies how a 68000 instruction sets CCR relative to an immediately following
+/// `tst.{tst_sz} {tst_op}`. Address-register destinations (`movea`/`adda`/`suba`/`addq An`/
+/// `subq An`) never affect CCR on Motorola 68000 and always return `CcrTstMatch::None`.
+fn ccr_effect_for_tst(prev: &str, tst_sz: &str, tst_op: &str) -> CcrTstMatch {
+    // `move.{sz} src, dst` (excluding `movea` and SR/CCR/USP): sets N/Z at width `sz`, V=0, C=0.
+    if let Some((sz, src, dst)) = parse_two_op_sized(prev, "move")
+        && sz == tst_sz
+        && !is_areg(dst)
+        && !matches!(dst, "sr" | "ccr" | "usp")
+        && !matches!(src, "sr" | "ccr" | "usp")
+        && (dst == tst_op || (src == tst_op && is_dreg(tst_op)))
+    {
+        return CcrTstMatch::FullMatch;
+    }
+
+    // `moveq #imm, dN`: sign-extends 8-bit imm to 32-bit, setting N/Z identically for b/w/l, V=0, C=0.
+    if let Some((_, dst)) = parse_two_op(prev, "moveq ")
+        && is_dreg(dst)
+        && dst == tst_op
+    {
+        return CcrTstMatch::FullMatch;
+    }
+
+    // Bitwise logical ops: set N/Z at width `sz`, clear V=0, C=0.
+    for base in ["andi", "ori", "eori", "and", "or", "eor"] {
+        if let Some((sz, _, dst)) = parse_two_op_sized(prev, base)
+            && sz == tst_sz
+            && dst == tst_op
+            && (is_dreg(dst) || is_a5_ea(dst))
+        {
+            return CcrTstMatch::FullMatch;
+        }
+    }
+
+    // `not.{sz} dst`: sets N/Z at width `sz`, clears V=0, C=0.
+    if let Some((sz, dst)) = parse_one_op_sized(prev, "not")
+        && sz == tst_sz
+        && dst == tst_op
+        && (is_dreg(dst) || is_a5_ea(dst))
+    {
+        return CcrTstMatch::FullMatch;
+    }
+
+    // `clr.{sz} dst`: sets N=0, Z=1, V=0, C=0 (wider `clr` on `Dn` also covers narrower `tst`).
+    if let Some((sz, dst)) = parse_one_op_sized(prev, "clr")
+        && dst == tst_op
+        && (sz == tst_sz || (is_dreg(dst) && (sz == "l" || (sz == "w" && tst_sz == "b"))))
+    {
+        return CcrTstMatch::FullMatch;
+    }
+
+    // `ext.w dN` / `ext.l dN` / `swap dN`: set N/Z, clear V=0, C=0.
+    if let Some((sz, dst)) = parse_one_op_sized(prev, "ext")
+        && sz == tst_sz
+        && dst == tst_op
+        && is_dreg(dst)
+    {
+        return CcrTstMatch::FullMatch;
+    }
+    if let Some(dst) = prev.strip_prefix("swap ")
+        && tst_sz == "l"
+        && dst.trim() == tst_op
+        && is_dreg(tst_op)
+    {
+        return CcrTstMatch::FullMatch;
+    }
+
+    // `mulu.w` / `muls.w <ea>, dN`: 32-bit product in `dN`, sets N/Z (.l), clears V=0, C=0.
+    for pref in ["mulu.w ", "muls.w "] {
+        if let Some((_, dst)) = parse_two_op(prev, pref)
+            && tst_sz == "l"
+            && dst == tst_op
+            && is_dreg(dst)
+        {
+            return CcrTstMatch::FullMatch;
+        }
+    }
+
+    // Arithmetic / shift ops into `Dn` (never `An`): set N/Z at width `sz`, but may set V or C.
+    for base in [
+        "add", "addi", "addq", "sub", "subi", "subq", "lsl", "lsr", "asr",
+    ] {
+        if let Some((sz, _, dst)) = parse_two_op_sized(prev, base)
+            && sz == tst_sz
+            && dst == tst_op
+            && is_dreg(dst)
+        {
+            return CcrTstMatch::NzOnly;
+        }
+    }
+    if let Some((sz, dst)) = parse_one_op_sized(prev, "neg")
+        && sz == tst_sz
+        && dst == tst_op
+        && is_dreg(dst)
+    {
+        return CcrTstMatch::NzOnly;
+    }
+
+    CcrTstMatch::None
+}
+
+fn is_nz_only_consumer(next1: &str, next2: &str) -> bool {
+    let mnem1 = next1.split_whitespace().next().unwrap_or("");
+    let base1 = mnem1.split('.').next().unwrap_or("");
+    if matches!(base1, "beq" | "bne" | "bmi" | "bpl") {
+        // Ensure the fall-through instruction does not also inspect V/C from the old CCR.
+        let mnem2 = next2.split_whitespace().next().unwrap_or("");
+        let base2 = mnem2.split('.').next().unwrap_or("");
+        let next2_reads_ccr = matches!(
+            base2,
+            "bhi"
+                | "bls"
+                | "bcc"
+                | "bhs"
+                | "bcs"
+                | "blo"
+                | "bvc"
+                | "bvs"
+                | "bge"
+                | "blt"
+                | "bgt"
+                | "ble"
+                | "shi"
+                | "sls"
+                | "scc"
+                | "shs"
+                | "scs"
+                | "slo"
+                | "svc"
+                | "svs"
+                | "sge"
+                | "slt"
+                | "sgt"
+                | "sle"
+                | "addx"
+                | "subx"
+                | "negx"
+                | "abcd"
+                | "sbcd"
+                | "roxl"
+                | "roxr"
+        );
+        return !next2_reads_ccr;
+    }
+    if matches!(base1, "seq" | "sne" | "smi" | "spl") {
+        // Scc does not modify CCR; require the next instruction to immediately clobber CCR
+        // (e.g. `seq d0; neg.b d0` from branchless bool materialization).
+        return next2.starts_with("neg.b ");
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::optimize_asm;
@@ -244,5 +465,68 @@ __fn_demo_bb1:
         assert!(got.contains("move.l d2, d3"));
         assert!(got.contains("movea.l d2, a0"));
         assert!(!got.contains("bra __fn_demo_bb1"));
+    }
+
+    #[test]
+    fn elides_redundant_tst_with_strict_68000_ccr_rules() {
+        let asm = "\
+__fn_tst_cases:
+    move.b -32697(a5), d0
+    tst.b d0
+    bne __fn_tst_cases_bb1
+    andi.b #$00000080, d2
+    tst.b d2
+    bne __fn_tst_cases_bb2
+    move.w d1, -4(a5)
+    tst.w d1
+    blt __fn_tst_cases_bb1
+    addq.b #1, d0
+    tst.b d0
+    bne __fn_tst_cases_bb2
+    add.b d1, d0
+    tst.b d0
+    blt __fn_tst_cases_bb1
+    move.b -32697(a5), d0
+    tst.w d0
+    bne __fn_tst_cases_bb1
+    movea.l -8(a5), a0
+    tst.l d0
+    bne __fn_tst_cases_bb1
+    adda.l #4, a0
+    tst.l d0
+    beq __fn_tst_cases_bb1
+    addq.l #1, a0
+    tst.l d0
+    bne __fn_tst_cases_bb1
+__fn_tst_cases_bb1:
+__fn_tst_cases_bb2:
+    rts
+";
+        let got = optimize_asm(asm);
+        // Eliminated: after move.b -> d0, andi.b -> d2, move.w d1 -> -4(a5), addq.b -> d0 + bne.
+        assert!(
+            !got.contains("tst.b d2"),
+            "andi.b + tst.b d2 should elide:\n{got}"
+        );
+        assert!(
+            !got.contains("tst.w d1"),
+            "move.w + tst.w d1 should elide:\n{got}"
+        );
+        // Preserved: add.b + tst.b d0 + blt (V flag matters!), width mismatch move.b + tst.w d0,
+        // and non-flag-setting movea/adda/addq An before tst.l d0.
+        assert_eq!(
+            got.matches("tst.b d0").count(),
+            1,
+            "only add.b + tst.b d0 + blt must remain:\n{got}"
+        );
+        assert!(
+            got.contains("tst.w d0"),
+            "mismatched move.b + tst.w d0 must remain:\n{got}"
+        );
+        assert_eq!(
+            got.matches("tst.l d0").count(),
+            3,
+            "tst.l d0 after movea/adda/addq An must remain:\n{got}"
+        );
     }
 }
