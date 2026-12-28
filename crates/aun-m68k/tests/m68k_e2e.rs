@@ -895,3 +895,204 @@ fn m68k_e2e_issue986_dense_u8_match_151_arm_jump_table_in_relocated_x68k() {
         }
     }
 }
+
+#[test]
+fn m68k_e2e_fixed_point_bool_cast_large_index_and_u32_div() {
+    let src = r#"
+        target x68000 : m68k {
+            space Ram @ 0x000000..0x1FFFFF;
+        }
+
+        struct Tri { a: u8, b: u8, c: u8 }
+
+        static mut BIG_U16: [u16; 70000] = [0u16; 70000];
+        static mut BIG_TRI: [Tri; 70000] = [Tri { a: 0u8, b: 0u8, c: 0u8 }; 70000];
+
+        #[inline(never)]
+        fn check_fixed_16(a: q8_8, b: q8_8) -> i16 {
+            let prod: q8_8 = a *% b;
+            let quot: q8_8 = a / b;
+            let pi: i16 = prod.int();
+            let qi: i16 = quot.int();
+            pi +% (qi *% 10i16)
+        }
+
+        #[inline(never)]
+        #[fixed_rounding(trunc)]
+        fn check_fixed_trunc_16(a: q8_8, b: q8_8) -> i16 {
+            let p: q8_8 = a *% b;
+            p.int()
+        }
+
+        #[inline(never)]
+        fn check_fixed_32(a: fixed<i32, 16>, b: fixed<i32, 16>) -> i32 {
+            let prod: fixed<i32, 16> = a *% b;
+            let quot: fixed<i32, 16> = a / b;
+            let pi: i32 = prod.int();
+            let qi: i32 = quot.int();
+            pi +% (qi *% 100i32)
+        }
+
+        #[inline(never)]
+        #[fixed_rounding(trunc)]
+        fn check_fixed_trunc_32(a: fixed<i32, 16>, b: fixed<i32, 16>) -> i32 {
+            let p: fixed<i32, 16> = a *% b;
+            p.int()
+        }
+
+        #[inline(never)]
+        fn check_bool_casts(x16: u16, x32: u32, z: u16) -> u16 {
+            let b1: bool = x16 as bool;
+            let b2: bool = x32 as bool;
+            let b3: bool = z as bool;
+            let mut acc: u16 = 0u16;
+            if b1 { acc = acc +% 1u16; }
+            if b2 { acc = acc +% 2u16; }
+            if !b3 { acc = acc +% 4u16; }
+            acc
+        }
+
+        #[inline(never)]
+        fn check_large_indices(i: u32) -> u16 {
+            BIG_U16[i] = 0x5A3Cu16;
+            BIG_TRI[i].a = 0x11u8;
+            BIG_TRI[i].b = 0x22u8;
+            BIG_TRI[i].c = 0x33u8;
+            let v: u16 = BIG_U16[i];
+            let s: u16 = (BIG_TRI[i].a as u16) +% (BIG_TRI[i].b as u16) +% (BIG_TRI[i].c as u16);
+            if v == 0x5A3Cu16 && s == 0x66u16 { 1u16 } else { 0u16 }
+        }
+
+        #[inline(never)]
+        fn check_u32_high_div(a: u32, b: u32) -> u32 {
+            (a / b) +% (a % b)
+        }
+
+        pub fn main() -> u16 {
+            // 1. q8_8: a = -3.5 (-896), b = 1.5 (384)
+            //    prod = -5.25 -> .int() = -6 (arithmetic floor >> 8)
+            //    quot = -3.5 / 1.5 = -2.333... (-597) -> .int() = -3
+            let a8: q8_8 = (-7i16 as q8_8) / (2i16 as q8_8);
+            let b8: q8_8 = (3i16 as q8_8) / (2i16 as q8_8);
+            if a8.int() != -4i16 { return 1u16; }
+            if b8.int() != 1i16 { return 2u16; }
+            if check_fixed_16(a8, b8) != -36i16 { return 3u16; }
+
+            // 1b. MulFixedTrunc on q8_8: (-1/256) * (1/256) -> trunc = 0, floor = -1
+            let eps_neg8: q8_8 = ((-1i16 as q8_8) / (16i16 as q8_8)) / (16i16 as q8_8);
+            let eps_pos8: q8_8 = ((1i16 as q8_8) / (16i16 as q8_8)) / (16i16 as q8_8);
+            if check_fixed_trunc_16(eps_neg8, eps_pos8) != 0i16 { return 11u16; }
+
+            // 2. Fixed <-> Fixed and Fixed <-> Int casts
+            let up: fixed<i32, 16> = a8 as fixed<i32, 16>;
+            if up.int() != -4i32 { return 4u16; }
+            let back: q8_8 = up as q8_8;
+            if back.int() != -4i16 { return 5u16; }
+
+            // 3. fixed<i32, 16>: a = -5.5, b = 2.0 -> prod = -11.0 (-11), quot = -2.75 (-3)
+            let a16: fixed<i32, 16> = (-11i32 as fixed<i32, 16>) / (2i32 as fixed<i32, 16>);
+            let b16: fixed<i32, 16> = 2i32 as fixed<i32, 16>;
+            if check_fixed_32(a16, b16) != -311i32 { return 6u16; }
+
+            // 4. Negative tiny fixed<i32, 16> floor vs trunc multiply
+            let neg_tiny: fixed<i32, 16> = (-1i32 as fixed<i32, 16>) / (4i32 as fixed<i32, 16>); // -0.25
+            let pos_tiny: fixed<i32, 16> = (1i32 as fixed<i32, 16>) / (2i32 as fixed<i32, 16>);  // +0.5
+            let floor_p: fixed<i32, 16> = neg_tiny *% pos_tiny; // -0.125 -> .int() = -1
+            if floor_p.int() != -1i32 { return 7u16; }
+            let tiny_neg32: fixed<i32, 16> = ((-1i32 as fixed<i32, 16>) / (256i32 as fixed<i32, 16>)) / (256i32 as fixed<i32, 16>);
+            let tiny_pos32: fixed<i32, 16> = ((1i32 as fixed<i32, 16>) / (256i32 as fixed<i32, 16>)) / (256i32 as fixed<i32, 16>);
+            if check_fixed_trunc_32(tiny_neg32, tiny_pos32) != 0i32 { return 12u16; }
+            let floor_tiny32: fixed<i32, 16> = tiny_neg32 *% tiny_pos32;
+            if floor_tiny32.int() != -1i32 { return 13u16; }
+
+            // 5. Non-zero high-byte values cast to bool must normalize to true (1)
+            if check_bool_casts(0x1200u16, 0x0001_0000u32, 0u16) != 7u16 { return 8u16; }
+
+            // 6. 32-bit IndexAddr >= 65536 for both elem_size=2 (pow2) and elem_size=3 (non-pow2)
+            if check_large_indices(66000u32) != 1u16 { return 9u16; }
+
+            // 7. u32 division with divisor >= 0x8000_0000
+            //    0xFFFF_FFFF / 0x8000_0001 = 1, rem = 0x7FFF_FFFE -> sum = 0x7FFF_FFFF
+            if check_u32_high_div(0xFFFF_FFFFu32, 0x8000_0001u32) != 0x7FFF_FFFFu32 {
+                return 10u16;
+            }
+            0u16
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile fixed/cast/index");
+    for release in [false, true] {
+        let mut opts = if release {
+            CompileOptions::release()
+        } else {
+            CompileOptions::debug()
+        };
+        opts.x68k_exec = true;
+        opts.code_origin = 0;
+        let out = compile_m68k(&prog, opts)
+            .unwrap_or_else(|e| panic!("compile fixed/cast/index (release={release}): {e}"));
+        let x = out.x68k_x.as_ref().expect("x68k_x");
+        let mut vm = M68kVm::new();
+        vm.load_x68k_x(x, 0x0001_0000).expect("load .X");
+        assert_eq!(
+            vm.run(5_000_000),
+            StopReason::DosExit(0),
+            "fixed/cast/index failed (release={release})"
+        );
+    }
+}
+
+#[test]
+fn m68k_e2e_debug_bounds_and_overflow_traps() {
+    let bounds_src = r#"
+        target x68000 : m68k {
+            space Ram @ 0x000000..0x1FFFFF;
+        }
+        static mut ARR: [u16; 4] = [10u16, 20u16, 30u16, 40u16];
+        #[inline(never)]
+        fn read_at(i: u16) -> u16 {
+            ARR[i]
+        }
+        pub fn main() -> u16 {
+            read_at(4u16)
+        }
+    "#;
+    let prog = aun_front::compile_str(0, bounds_src).expect("front-end bounds");
+    let mut opts = CompileOptions::debug();
+    opts.x68k_exec = true;
+    opts.code_origin = 0;
+    let out = compile_m68k(&prog, opts).expect("compile debug bounds");
+    let mut vm = M68kVm::new();
+    vm.load_x68k_x(out.x68k_x.as_ref().unwrap(), 0x0001_0000)
+        .expect("load .X");
+    assert_eq!(
+        vm.run(200_000),
+        StopReason::DosExit(1),
+        "out-of-bounds array index must trap in debug mode"
+    );
+
+    let ovf_src = r#"
+        target x68000 : m68k {
+            space Ram @ 0x000000..0x1FFFFF;
+        }
+        #[inline(never)]
+        fn add_u8(a: u8, b: u8) -> u8 {
+            a + b
+        }
+        pub fn main() -> u16 {
+            add_u8(200u8, 100u8) as u16
+        }
+    "#;
+    let prog = aun_front::compile_str(0, ovf_src).expect("front-end overflow");
+    let mut opts = CompileOptions::debug();
+    opts.x68k_exec = true;
+    opts.code_origin = 0;
+    let out = compile_m68k(&prog, opts).expect("compile debug overflow");
+    let mut vm = M68kVm::new();
+    vm.load_x68k_x(out.x68k_x.as_ref().unwrap(), 0x0001_0000)
+        .expect("load .X");
+    assert_eq!(
+        vm.run(200_000),
+        StopReason::DosExit(1),
+        "checked u8 addition overflow must trap in debug mode"
+    );
+}

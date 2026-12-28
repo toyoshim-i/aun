@@ -37,11 +37,13 @@ type PhiCopyMap = std::collections::HashMap<(BlockId, BlockId), Vec<(u32, u32, u
 struct Codegen<'a> {
     program: &'a IrProgram,
     layout: &'a LayoutM68k,
+    opts: &'a CompileOptions,
     asm: String,
     fn_jump_tables: String,
     lbl_counter: u32,
     lbl_scope: Option<u32>,
     fn_consts: std::collections::HashMap<ValueId, (u64, u16)>,
+    fn_val_signed: std::collections::HashMap<ValueId, bool>,
     cur_slot_regs: std::collections::HashMap<SlotId, &'static str>,
     cur_saved_regs: Vec<&'static str>,
 }
@@ -50,20 +52,27 @@ impl<'a> Codegen<'a> {
     fn new(
         program: &'a aun_ir::pipeline::PreparedIr,
         layout: &'a LayoutM68k,
-        _opts: &'a CompileOptions,
+        opts: &'a CompileOptions,
     ) -> Self {
-        Self::new_raw(program.as_program(), layout, None)
+        Self::new_raw(program.as_program(), layout, opts, None)
     }
 
-    fn new_raw(program: &'a IrProgram, layout: &'a LayoutM68k, lbl_scope: Option<u32>) -> Self {
+    fn new_raw(
+        program: &'a IrProgram,
+        layout: &'a LayoutM68k,
+        opts: &'a CompileOptions,
+        lbl_scope: Option<u32>,
+    ) -> Self {
         Self {
             program,
             layout,
+            opts,
             asm: String::new(),
             fn_jump_tables: String::new(),
             lbl_counter: 0,
             lbl_scope,
             fn_consts: std::collections::HashMap::new(),
+            fn_val_signed: std::collections::HashMap::new(),
             cur_slot_regs: std::collections::HashMap::new(),
             cur_saved_regs: Vec::new(),
         }
@@ -264,9 +273,10 @@ impl<'a> Codegen<'a> {
             aun_ir::timings::phase_detail("m68k::codegen", || format!("{} fns", fids.len()));
         let program = self.program;
         let layout = self.layout;
+        let opts = self.opts;
         let parts: Vec<Result<String, String>> =
             aun_ir::parallel::par_map_indexed(&fids, |_, &fid| {
-                let mut local = Codegen::new_raw(program, layout, Some(fid));
+                let mut local = Codegen::new_raw(program, layout, opts, Some(fid));
                 local.emit_function(fid)?;
                 Ok(local.asm)
             });
@@ -357,9 +367,10 @@ impl<'a> Codegen<'a> {
             aun_ir::timings::phase_detail("m68k::codegen", || format!("{} fns", fids.len()));
         let program = self.program;
         let layout = self.layout;
+        let opts = self.opts;
         let parts: Vec<Result<String, String>> =
             aun_ir::parallel::par_map_indexed(&fids, |_, &fid| {
-                let mut local = Codegen::new_raw(program, layout, Some(fid));
+                let mut local = Codegen::new_raw(program, layout, opts, Some(fid));
                 local.emit_function(fid)?;
                 Ok(local.asm)
             });
@@ -451,11 +462,26 @@ impl<'a> Codegen<'a> {
         for bb in &f.blocks {
             for inst in &bb.insts {
                 match inst {
-                    IrInst::BinOp { op, ty, .. } if type_size(self.program, ty) == 4 => match op {
-                        IrBinOp::Mul | IrBinOp::MulFixedTrunc => has_mul32 = true,
-                        IrBinOp::Div | IrBinOp::Rem => has_div32 = true,
-                        _ => {}
-                    },
+                    IrInst::BinOp { op, ty, .. } => {
+                        let sz = type_size(self.program, ty);
+                        let has_frac =
+                            matches!(ty, IrType::Fixed { frac_bits, .. } if *frac_bits > 0);
+                        match op {
+                            IrBinOp::Mul | IrBinOp::MulFixedTrunc if sz == 4 && has_frac => {
+                                has_div32 = true;
+                            }
+                            IrBinOp::Mul | IrBinOp::MulFixedTrunc if sz == 4 => {
+                                has_mul32 = true;
+                            }
+                            IrBinOp::Div if sz == 4 || has_frac => {
+                                has_div32 = true;
+                            }
+                            IrBinOp::Rem if sz == 4 => {
+                                has_div32 = true;
+                            }
+                            _ => {}
+                        }
+                    }
                     IrInst::StateDispatch { .. } => has_dispatch = true,
                     IrInst::InlineAsm(asm) => {
                         for (r, _, _) in &asm.inputs {
@@ -568,6 +594,55 @@ impl<'a> Codegen<'a> {
             4,
             &std::collections::HashSet::new(),
         );
+        self.fn_val_signed.clear();
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                match inst {
+                    IrInst::ConstInt { dst, ty, .. }
+                    | IrInst::LoadLocal { dst, ty, .. }
+                    | IrInst::LoadPtr { dst, ty, .. }
+                    | IrInst::BinOp { dst, ty, .. }
+                    | IrInst::UnOp { dst, ty, .. }
+                    | IrInst::Phi { dst, ty, .. }
+                    | IrInst::Select { dst, ty, .. } => {
+                        self.fn_val_signed.insert(*dst, is_signed_ty(ty));
+                    }
+                    IrInst::Cast { dst, to_ty, .. } => {
+                        self.fn_val_signed.insert(*dst, is_signed_ty(to_ty));
+                    }
+                    IrInst::FixedInt { dst, base, .. } => {
+                        self.fn_val_signed.insert(*dst, base.is_signed());
+                    }
+                    IrInst::Call {
+                        dst: Some(dst),
+                        func,
+                        ..
+                    } => {
+                        let rty = &self.program.functions[*func as usize].ret_ty;
+                        self.fn_val_signed.insert(*dst, is_signed_ty(rty));
+                    }
+                    IrInst::ExternCall {
+                        dst: Some(dst),
+                        extern_fn,
+                        ..
+                    } => {
+                        if let Some((rty, _)) = &self.program.externs[*extern_fn as usize].ret {
+                            self.fn_val_signed.insert(*dst, is_signed_ty(rty));
+                        }
+                    }
+                    IrInst::CallIndirect {
+                        dst: Some(dst),
+                        sig: Some(sid),
+                        ..
+                    } => {
+                        if let Some((rty, _)) = &self.program.fn_ptr_sigs[*sid as usize].ret {
+                            self.fn_val_signed.insert(*dst, is_signed_ty(rty));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         let mut total_uses: std::collections::HashMap<ValueId, usize> =
             std::collections::HashMap::new();
         for bb in &f.blocks {
@@ -853,20 +928,15 @@ impl<'a> Codegen<'a> {
                 frac_bits,
             } => {
                 let sz = base.byte_size();
-                let s = sz_suf(sz);
-                let d_ea = self.fmt_bss_ea(self.val_addr(fid, *dst));
+                let d = self.val_addr(fid, *dst);
                 let v = self.val_addr(fid, *val);
                 let v_sz = self.val_size(fid, *val);
                 self.emit_load_reg("d0", v, v_sz, base.is_signed());
                 if *frac_bits > 0 {
-                    if *frac_bits <= 8 {
-                        let _ = writeln!(self.asm, "    lsl.{s} #{frac_bits}, d0");
-                    } else {
-                        let _ = writeln!(self.asm, "    move.l #${:08X}, d1", *frac_bits as u32);
-                        let _ = writeln!(self.asm, "    lsl.{s} d1, d0");
-                    }
+                    let mn = if base.is_signed() { "asr" } else { "lsr" };
+                    self.emit_shift_reg_l("d0", mn, *frac_bits);
                 }
-                let _ = writeln!(self.asm, "    move.{s} d0, {d_ea}");
+                self.emit_store_reg("d0", d, sz);
             }
             IrInst::LoadLocal { dst, slot, ty } => {
                 let sz = type_size(self.program, ty);
@@ -953,15 +1023,43 @@ impl<'a> Codegen<'a> {
                 base,
                 index,
                 elem_size,
+                len,
                 ..
             } => {
                 let idx_a = self.val_addr(fid, *index);
                 let idx_sz = self.val_size(fid, *index);
+                let idx_signed = self.fn_val_signed.get(index).copied().unwrap_or(false);
                 let d_ea = self.fmt_bss_ea(self.val_addr(fid, *dst));
                 self.emit_load_ptr("a0", fid, *base);
-                self.emit_load_reg("d0", idx_a, idx_sz, false);
+                self.emit_load_reg("d0", idx_a, idx_sz, idx_signed);
+                if self.opts.check_bounds && *len > 0 {
+                    // Unsigned compare against `len` catches both negative signed indices
+                    // (sign-extended to >= 0x8000_0000) and indices >= len in one branch.
+                    let ok = self.fresh_lbl("idx_ok");
+                    let _ = writeln!(
+                        self.asm,
+                        "    cmpi.l #${:08X}, d0\n    bcs.w {ok}\n    jmp __aun_halt\n{ok}:",
+                        *len
+                    );
+                }
                 if *elem_size > 1 {
-                    let _ = writeln!(self.asm, "    mulu.w #${elem_size:04X}, d0");
+                    if elem_size.is_power_of_two() {
+                        let sh = elem_size.trailing_zeros() as u8;
+                        if sh == 1 {
+                            let _ = writeln!(self.asm, "    add.l d0, d0");
+                        } else {
+                            self.emit_shift_reg_l("d0", "lsl", sh);
+                        }
+                    } else if idx_sz <= 2 && !idx_signed {
+                        let _ = writeln!(self.asm, "    mulu.w #${elem_size:04X}, d0");
+                    } else {
+                        // Exact 32-bit multiply by 16-bit element size:
+                        // (d0_lo * E) + ((d0_hi * E) << 16).
+                        let _ = writeln!(
+                            self.asm,
+                            "    move.l d0, d1\n    mulu.w #${elem_size:04X}, d0\n    swap d1\n    mulu.w #${elem_size:04X}, d1\n    swap d1\n    clr.w d1\n    add.l d1, d0"
+                        );
+                    }
                 }
                 let _ = writeln!(self.asm, "    adda.l d0, a0\n    move.l a0, {d_ea}");
             }
@@ -1122,8 +1220,57 @@ impl<'a> Codegen<'a> {
                 let to_sz = type_size(self.program, to_ty);
                 let s = self.val_addr(fid, *val);
                 let d = self.val_addr(fid, *dst);
-                self.emit_load_reg("d0", s, from_sz, is_signed_ty(from_ty));
-                self.emit_store_reg("d0", d, to_sz);
+                match (from_ty, to_ty) {
+                    (IrType::Int(_), IrType::Fixed { frac_bits, .. }) => {
+                        self.emit_load_reg("d0", s, from_sz, is_signed_ty(from_ty));
+                        if *frac_bits > 0 {
+                            self.emit_shift_reg_l("d0", "lsl", *frac_bits);
+                        }
+                        self.emit_store_reg("d0", d, to_sz);
+                    }
+                    (IrType::Fixed { base, frac_bits }, IrType::Int(_)) => {
+                        self.emit_load_reg("d0", s, from_sz, base.is_signed());
+                        if *frac_bits > 0 {
+                            let mn = if base.is_signed() { "asr" } else { "lsr" };
+                            self.emit_shift_reg_l("d0", mn, *frac_bits);
+                        }
+                        self.emit_store_reg("d0", d, to_sz);
+                    }
+                    (
+                        IrType::Fixed {
+                            base: b1,
+                            frac_bits: f1,
+                        },
+                        IrType::Fixed { frac_bits: f2, .. },
+                    ) => {
+                        self.emit_load_reg("d0", s, from_sz, b1.is_signed());
+                        if f2 > f1 {
+                            self.emit_shift_reg_l("d0", "lsl", f2 - f1);
+                        } else if f1 > f2 {
+                            let mn = if b1.is_signed() { "asr" } else { "lsr" };
+                            self.emit_shift_reg_l("d0", mn, f1 - f2);
+                        }
+                        self.emit_store_reg("d0", d, to_sz);
+                    }
+                    (IrType::Bool, IrType::Bool) => {
+                        self.emit_copy_bytes(d, s, 1);
+                    }
+                    (_, IrType::Bool) => {
+                        let s_ea = self.fmt_bss_ea(s);
+                        let d_ea = self.fmt_bss_ea(d);
+                        let sf = sz_suf(from_sz);
+                        let z_lbl = self.fresh_lbl("bcast_z");
+                        let done_lbl = self.fresh_lbl("bcast_d");
+                        let _ = writeln!(
+                            self.asm,
+                            "    tst.{sf} {s_ea}\n    beq.w {z_lbl}\n    move.b #$01, {d_ea}\n    bra.w {done_lbl}\n{z_lbl}:\n    clr.b {d_ea}\n{done_lbl}:"
+                        );
+                    }
+                    _ => {
+                        self.emit_load_reg("d0", s, from_sz, is_signed_ty(from_ty));
+                        self.emit_store_reg("d0", d, to_sz);
+                    }
+                }
             }
             IrInst::Call {
                 dst, func, args, ..
@@ -1512,15 +1659,10 @@ impl<'a> Codegen<'a> {
                 };
                 let _ = writeln!(self.asm, "    move.{sf} {l_ea}, d0");
                 if let Some(&(rc, _)) = self.fn_consts.get(&rhs)
-                    && let sh = (rc as u32)
-                        & match sz {
-                            1 => 7,
-                            2 => 15,
-                            _ => 31,
-                        }
-                    && (1..=8).contains(&sh)
+                    && rc < (sz as u64) * 8
+                    && (1..=8).contains(&rc)
                 {
-                    let _ = writeln!(self.asm, "    {mn}.{sf} #{sh}, d0");
+                    let _ = writeln!(self.asm, "    {mn}.{sf} #{rc}, d0");
                 } else {
                     let r_sz = self.val_size(fid, rhs);
                     self.emit_load_reg("d1", r, r_sz, false);
@@ -1529,9 +1671,15 @@ impl<'a> Codegen<'a> {
                 let _ = writeln!(self.asm, "    move.{sf} d0, {d_ea}");
             }
             IrBinOp::Mul | IrBinOp::MulFixedTrunc => {
+                let frac_bits = match ty {
+                    IrType::Fixed { frac_bits, .. } => *frac_bits,
+                    _ => 0,
+                };
                 self.emit_load_reg("d0", l, sz, signed);
                 self.emit_load_reg("d1", r, sz, signed);
-                if sz == 4 {
+                if frac_bits > 0 && sz == 4 {
+                    self.emit_fixed_mul32(frac_bits, signed, op == IrBinOp::MulFixedTrunc);
+                } else if sz == 4 {
                     // Full 32x32->32 wrapping multiply:
                     // (A_lo*B_lo) + (((A_hi*B_lo) + (A_lo*B_hi)) << 16)
                     let _ = writeln!(
@@ -1541,45 +1689,35 @@ impl<'a> Codegen<'a> {
                 } else {
                     let mn = if signed { "muls.w" } else { "mulu.w" };
                     let _ = writeln!(self.asm, "    {mn} d1, d0");
+                    if frac_bits > 0 {
+                        if signed && op == IrBinOp::MulFixedTrunc {
+                            let pos_lbl = self.fresh_lbl("fmul_pos");
+                            let bias = (1u32 << frac_bits) - 1;
+                            let _ = writeln!(
+                                self.asm,
+                                "    tst.l d0\n    bge.w {pos_lbl}\n    addi.l #${bias:08X}, d0\n{pos_lbl}:"
+                            );
+                        }
+                        let smn = if signed { "asr" } else { "lsr" };
+                        self.emit_shift_reg_l("d0", smn, frac_bits);
+                    }
                 }
                 self.emit_store_reg("d0", d, sz);
             }
             IrBinOp::Div | IrBinOp::Rem => {
+                let frac_bits = match ty {
+                    IrType::Fixed { frac_bits, .. } => *frac_bits,
+                    _ => 0,
+                };
                 self.emit_load_reg("d0", l, sz, signed);
                 self.emit_load_reg("d1", r, sz, signed);
-                if sz == 4 {
-                    // Full 32/32 software restoring division (68000 DIVU.W/DIVS.W is 32/16->16).
-                    let loop_lbl = self.fresh_lbl("div32_lp");
-                    let no_msb_lbl = self.fresh_lbl("div32_nomsb");
-                    let skip_sub_lbl = self.fresh_lbl("div32_nosub");
-                    if signed {
-                        let d0_pos = self.fresh_lbl("div32_p0");
-                        let d1_pos = self.fresh_lbl("div32_p1");
-                        let _ = writeln!(
-                            self.asm,
-                            "    move.l d0, d4\n    move.l d0, d5\n    eor.l d1, d5\n    tst.l d0\n    bge.w {d0_pos}\n    neg.l d0\n{d0_pos}:\n    tst.l d1\n    bge.w {d1_pos}\n    neg.l d1\n{d1_pos}:"
-                        );
+                if op == IrBinOp::Div && frac_bits > 0 && sz == 4 {
+                    self.emit_fixed_div32(frac_bits, signed);
+                } else if sz == 4 || (op == IrBinOp::Div && frac_bits > 0) {
+                    if op == IrBinOp::Div && frac_bits > 0 {
+                        self.emit_shift_reg_l("d0", "lsl", frac_bits);
                     }
-                    let _ = writeln!(
-                        self.asm,
-                        "    clr.l d2\n    move.l #$00000020, d3\n{loop_lbl}:\n    lsl.l #1, d2\n    tst.l d0\n    bge.w {no_msb_lbl}\n    addq.l #1, d2\n{no_msb_lbl}:\n    lsl.l #1, d0\n    cmp.l d1, d2\n    bcs.w {skip_sub_lbl}\n    sub.l d1, d2\n    addq.l #1, d0\n{skip_sub_lbl}:\n    subq.l #1, d3\n    bne.w {loop_lbl}"
-                    );
-                    if op == IrBinOp::Rem {
-                        let _ = writeln!(self.asm, "    move.l d2, d0");
-                        if signed {
-                            let rem_pos = self.fresh_lbl("div32_rpos");
-                            let _ = writeln!(
-                                self.asm,
-                                "    tst.l d4\n    bge.w {rem_pos}\n    neg.l d0\n{rem_pos}:"
-                            );
-                        }
-                    } else if signed {
-                        let q_pos = self.fresh_lbl("div32_qpos");
-                        let _ = writeln!(
-                            self.asm,
-                            "    tst.l d5\n    bge.w {q_pos}\n    neg.l d0\n{q_pos}:"
-                        );
-                    }
+                    self.emit_div32_inline(signed, op == IrBinOp::Rem);
                 } else {
                     let mn = if signed { "divs.w" } else { "divu.w" };
                     let _ = writeln!(self.asm, "    {mn} d1, d0");
@@ -1614,6 +1752,147 @@ impl<'a> Codegen<'a> {
             }
         }
         Ok(())
+    }
+
+    fn emit_shift_reg_l(&mut self, reg: &str, mn: &str, bits: u8) {
+        if bits >= 32 {
+            if mn == "asr" {
+                let _ = writeln!(
+                    self.asm,
+                    "    asr.l #8, {reg}\n    asr.l #8, {reg}\n    asr.l #8, {reg}\n    asr.l #7, {reg}"
+                );
+            } else {
+                let _ = writeln!(self.asm, "    clr.l {reg}");
+            }
+            return;
+        }
+        let mut rem = bits;
+        while rem > 0 {
+            let step = rem.min(8);
+            let _ = writeln!(self.asm, "    {mn}.l #{step}, {reg}");
+            rem -= step;
+        }
+    }
+
+    /// Full 32/32 software restoring division (`d0 / d1` -> `d0`, or remainder if `is_rem`).
+    /// Uses `d0..d5`; safe for all 32-bit signed and unsigned dividends/divisors including
+    /// divisors >= 0x8000_0000.
+    fn emit_div32_inline(&mut self, signed: bool, is_rem: bool) {
+        let loop_lbl = self.fresh_lbl("div32_lp");
+        let ge_lbl = self.fresh_lbl("div32_ge");
+        let no_msb_lbl = self.fresh_lbl("div32_nomsb");
+        let no_msb2_lbl = self.fresh_lbl("div32_nomsb2");
+        let skip_sub_lbl = self.fresh_lbl("div32_nosub");
+        if signed {
+            let d0_pos = self.fresh_lbl("div32_p0");
+            let d1_pos = self.fresh_lbl("div32_p1");
+            let _ = writeln!(
+                self.asm,
+                "    move.l d0, d4\n    move.l d0, d5\n    eor.l d1, d5\n    tst.l d0\n    bge.w {d0_pos}\n    neg.l d0\n{d0_pos}:\n    tst.l d1\n    bge.w {d1_pos}\n    neg.l d1\n{d1_pos}:"
+            );
+        }
+        let _ = writeln!(
+            self.asm,
+            "    clr.l d2\n    move.l #$00000020, d3\n{loop_lbl}:\n    tst.l d2\n    bmi.w {ge_lbl}\n    lsl.l #1, d2\n    tst.l d0\n    bge.w {no_msb_lbl}\n    addq.l #1, d2\n{no_msb_lbl}:\n    lsl.l #1, d0\n    cmp.l d1, d2\n    bcs.w {skip_sub_lbl}\n    sub.l d1, d2\n    addq.l #1, d0\n    bra.w {skip_sub_lbl}\n{ge_lbl}:\n    lsl.l #1, d2\n    tst.l d0\n    bge.w {no_msb2_lbl}\n    addq.l #1, d2\n{no_msb2_lbl}:\n    lsl.l #1, d0\n    sub.l d1, d2\n    addq.l #1, d0\n{skip_sub_lbl}:\n    subq.l #1, d3\n    bne.w {loop_lbl}"
+        );
+        if is_rem {
+            let _ = writeln!(self.asm, "    move.l d2, d0");
+            if signed {
+                let rem_pos = self.fresh_lbl("div32_rpos");
+                let _ = writeln!(
+                    self.asm,
+                    "    tst.l d4\n    bge.w {rem_pos}\n    neg.l d0\n{rem_pos}:"
+                );
+            }
+        } else if signed {
+            let q_pos = self.fresh_lbl("div32_qpos");
+            let _ = writeln!(
+                self.asm,
+                "    tst.l d5\n    bge.w {q_pos}\n    neg.l d0\n{q_pos}:"
+            );
+        }
+    }
+
+    /// 32x32 -> 64-bit product shifted right by `frac_bits` (`1..=31`) for 32-bit `Fixed`.
+    /// Inputs: `d0 = a`, `d1 = b`; output: `d0`. Uses `d0..d5` and `a0`.
+    fn emit_fixed_mul32(&mut self, frac_bits: u8, signed: bool, trunc_toward_zero: bool) {
+        let fb = frac_bits.clamp(1, 31);
+        if signed {
+            let p0 = self.fresh_lbl("fm32_p0");
+            let p1 = self.fresh_lbl("fm32_p1");
+            let _ = writeln!(
+                self.asm,
+                "    move.l d0, d5\n    eor.l d1, d5\n    movea.l d5, a0\n    tst.l d0\n    bge.w {p0}\n    neg.l d0\n{p0}:\n    tst.l d1\n    bge.w {p1}\n    neg.l d1\n{p1}:"
+            );
+        }
+        // Unsigned 32x32 -> 64-bit product in (HI = d2, LO = d0).
+        let c1 = self.fresh_lbl("fm32_c1");
+        let c2 = self.fresh_lbl("fm32_c2");
+        let _ = writeln!(
+            self.asm,
+            "    move.l d0, d3\n    move.l d0, d4\n    move.l d1, d2\n    mulu.w d1, d0\n    swap d3\n    move.l d3, d5\n    mulu.w d1, d3\n    swap d2\n    mulu.w d2, d4\n    mulu.w d5, d2\n    move.l d3, d5\n    clr.w d5\n    swap d5\n    add.l d5, d2\n    swap d3\n    clr.w d3\n    add.l d3, d0\n    bcc.w {c1}\n    addq.l #1, d2\n{c1}:\n    move.l d4, d5\n    clr.w d5\n    swap d5\n    add.l d5, d2\n    swap d4\n    clr.w d4\n    add.l d4, d0\n    bcc.w {c2}\n    addq.l #1, d2\n{c2}:"
+        );
+        if signed && !trunc_toward_zero {
+            // Preserve discarded low `fb` bits so negative floor shift rounds toward -inf.
+            let mask = (1u32 << fb) - 1;
+            let _ = writeln!(self.asm, "    move.l d0, d5\n    andi.l #${mask:08X}, d5");
+        }
+        if fb == 16 {
+            let _ = writeln!(
+                self.asm,
+                "    clr.w d0\n    swap d0\n    swap d2\n    clr.w d2\n    or.l d2, d0"
+            );
+        } else {
+            self.emit_shift_reg_l("d0", "lsr", fb);
+            self.emit_shift_reg_l("d2", "lsl", 32 - fb);
+            let _ = writeln!(self.asm, "    or.l d2, d0");
+        }
+        if signed {
+            let pos = self.fresh_lbl("fm32_pos");
+            let _ = writeln!(self.asm, "    move.l a0, d3\n    tst.l d3\n    bge.w {pos}");
+            if !trunc_toward_zero {
+                let nornd = self.fresh_lbl("fm32_nr");
+                let _ = writeln!(
+                    self.asm,
+                    "    tst.l d5\n    beq.w {nornd}\n    addq.l #1, d0\n{nornd}:"
+                );
+            }
+            let _ = writeln!(self.asm, "    neg.l d0\n{pos}:");
+        }
+    }
+
+    /// Computes `((a << frac_bits) / b)` for 32-bit `Fixed` via `(32 + frac_bits)`-step
+    /// restoring division. Inputs: `d0 = a`, `d1 = b`; output: `d0`. Uses `d0..d5`.
+    fn emit_fixed_div32(&mut self, frac_bits: u8, signed: bool) {
+        let fb = frac_bits.clamp(1, 31);
+        if signed {
+            let p0 = self.fresh_lbl("fd32_p0");
+            let p1 = self.fresh_lbl("fd32_p1");
+            let _ = writeln!(
+                self.asm,
+                "    move.l d0, d5\n    eor.l d1, d5\n    tst.l d0\n    bge.w {p0}\n    neg.l d0\n{p0}:\n    tst.l d1\n    bge.w {p1}\n    neg.l d1\n{p1}:"
+            );
+        }
+        let lp1 = self.fresh_lbl("fd32_lp1");
+        let ge1 = self.fresh_lbl("fd32_ge1");
+        let nm1 = self.fresh_lbl("fd32_nm1");
+        let nm1b = self.fresh_lbl("fd32_nm1b");
+        let ns1 = self.fresh_lbl("fd32_ns1");
+        let lp2 = self.fresh_lbl("fd32_lp2");
+        let ge2 = self.fresh_lbl("fd32_ge2");
+        let ns2 = self.fresh_lbl("fd32_ns2");
+        let _ = writeln!(
+            self.asm,
+            "    clr.l d2\n    clr.l d4\n    move.l #$00000020, d3\n{lp1}:\n    lsl.l #1, d4\n    tst.l d2\n    bmi.w {ge1}\n    lsl.l #1, d2\n    tst.l d0\n    bge.w {nm1}\n    addq.l #1, d2\n{nm1}:\n    lsl.l #1, d0\n    cmp.l d1, d2\n    bcs.w {ns1}\n    sub.l d1, d2\n    addq.l #1, d4\n    bra.w {ns1}\n{ge1}:\n    lsl.l #1, d2\n    tst.l d0\n    bge.w {nm1b}\n    addq.l #1, d2\n{nm1b}:\n    lsl.l #1, d0\n    sub.l d1, d2\n    addq.l #1, d4\n{ns1}:\n    subq.l #1, d3\n    bne.w {lp1}\n    move.l #${:08X}, d3\n{lp2}:\n    lsl.l #1, d4\n    tst.l d2\n    bmi.w {ge2}\n    lsl.l #1, d2\n    cmp.l d1, d2\n    bcs.w {ns2}\n    sub.l d1, d2\n    addq.l #1, d4\n    bra.w {ns2}\n{ge2}:\n    lsl.l #1, d2\n    sub.l d1, d2\n    addq.l #1, d4\n{ns2}:\n    subq.l #1, d3\n    bne.w {lp2}\n    move.l d4, d0",
+            u32::from(fb)
+        );
+        if signed {
+            let qp = self.fresh_lbl("fd32_qp");
+            let _ = writeln!(
+                self.asm,
+                "    tst.l d5\n    bge.w {qp}\n    neg.l d0\n{qp}:"
+            );
+        }
     }
 }
 
