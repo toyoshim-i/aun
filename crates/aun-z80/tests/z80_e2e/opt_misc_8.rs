@@ -1778,8 +1778,9 @@ impl U16Heavy {
 }
 
 struct U8Heavy {
-    f0: u8, f1: u8, f2: u8, f3: u8, f4: u8,
-    f5: u8, f6: u8, f7: u8, f8: u8, f9: u8,
+    f0: u8, _p0: u8, f1: u8, _p1: u8, f2: u8, _p2: u8, f3: u8, _p3: u8,
+    f4: u8, _p4: u8, f5: u8, _p5: u8, f6: u8, _p6: u8, f7: u8, _p7: u8,
+    f8: u8, f9: u8,
     wide: u16,
 }
 static mut S_BYTE: U8Heavy;
@@ -1851,11 +1852,11 @@ pub fn main() -> u16 {
     assert!(
         reset_asm.contains("ld ix,")
             && reset_asm.contains("ld (ix + 0), 0x01")
-            && reset_asm.contains("inc (ix + 8)"),
+            && reset_asm.contains("inc (ix + 16)"),
         "issue #960: u8-heavy singleton should promote static base to IX for 1-byte ops:\n{reset_asm}"
     );
     assert!(
-        !reset_asm.contains("ld l, (ix + 10)") && !reset_asm.contains("ld h, (ix + 11)"),
+        !reset_asm.contains("ld l, (ix + 18)") && !reset_asm.contains("ld h, (ix + 19)"),
         "issue #960: 2-byte field in u8-heavy singleton must remain on direct ld hl, (abs):\n{reset_asm}"
     );
 

@@ -499,4 +499,106 @@ fn issue976_static_base_broadened_cost_model_and_beats_tiny_local_loop() {
         fn_asm.contains("ld ix,") && fn_asm.contains("(ix +"),
         "issue #976: update_state should use IX static base addressing:\n{fn_asm}"
     );
+    assert!(
+        fn_asm.contains("inc (ix +"),
+        "issue #987: wrapping 1-byte RMW on (ix+d) should fold to `inc (ix + d)`:\n{fn_asm}"
+    );
+}
+
+#[test]
+fn issue987_detect_ix_static_base_accounts_for_ix_in_reg_callees_and_size_sat_dec() {
+    // 1. Caller invoking an `ix_in_reg` callee multiple times must pay +4B/call in `detect_ix_static_base`
+    //    and avoid promoting a marginal static base.
+    // 2. Under `goal = "size"`, saturating `x -| 1u8` decrements outline cleanly on direct addresses
+    //    (`ld hl, abs; call __aun_out_*`, 6B) and must penalize `ix_static_base` (-4B each).
+    let src = r#"
+        struct Buf { a: u8, b: u8, c: u8, d: u8 }
+        struct St { t0: u8, t1: u8, t2: u8, t3: u8, f0: u8, f1: u8, f2: u8, f3: u8 }
+        static mut G_BUF: Buf;
+        static mut G_BUF2: Buf;
+        static mut G_ST: St;
+
+        #[inline(never)]
+        fn touch_buf(p: &mut Buf, v: u8) -> u8 {
+            p.a = v;
+            p.b = v +% 1u8;
+            p.c = p.a +% p.b;
+            p.d = p.c +% 2u8;
+            p.d
+        }
+
+        #[inline(never)]
+        pub fn caller_with_ix_callees(x: u8, y: u8) -> u8 {
+            let mut acc: u8 = touch_buf(&mut G_BUF, x);
+            G_ST.f0 = 1u8;
+            G_ST.f1 = y;
+            acc = acc +% touch_buf(&mut G_BUF2, y);
+            G_ST.f2 = 2u8;
+            G_ST.f3 = x;
+            acc = acc +% touch_buf(&mut G_BUF, acc);
+            G_ST.t0 = 3u8;
+            G_ST.t1 = 4u8;
+            acc +% G_ST.t0 +% G_ST.t1
+        }
+
+        #[inline(never)]
+        pub fn size_sat_dec_fn() -> u8 {
+            G_ST.t0 = G_ST.t0 -| 1u8;
+            G_ST.t1 = G_ST.t1 -| 1u8;
+            G_ST.t2 = G_ST.t2 -| 1u8;
+            G_ST.t3 = G_ST.t3 -| 1u8;
+            G_ST.f0 = 1u8;
+            G_ST.f1 = 2u8;
+            G_ST.f2 = 3u8;
+            G_ST.t0 +% G_ST.t1 +% G_ST.t2 +% G_ST.t3
+        }
+
+        pub fn main() -> u8 {
+            caller_with_ix_callees(3u8, 5u8) +% size_sat_dec_fn()
+        }
+    "#;
+    let mut raw_prog = aun_front::compile_str(0, src).expect("front #987");
+    raw_prog.opt_goal = OptGoal::Size;
+    let prep = aun_ir::pipeline::prepare(
+        &raw_prog,
+        aun_ir::TargetArch::Z80,
+        &aun_ir::pipeline::PrepareOptions::from_checks(
+            true, false, false, false, false, false, false,
+        ),
+    );
+    let mut prog = prep.as_program().clone();
+    crate::loop_opt::optimize_z80_program(&mut prog, true);
+    let an = ProgramAnalysis::analyze(&prog);
+
+    let tb_idx = prog
+        .functions
+        .iter()
+        .position(|f| f.name == "touch_buf")
+        .expect("touch_buf");
+    assert!(
+        an.fns[tb_idx].ix_in_reg,
+        "expected touch_buf to use ix_in_reg ABI"
+    );
+
+    let caller_idx = prog
+        .functions
+        .iter()
+        .position(|f| f.name == "caller_with_ix_callees")
+        .expect("caller_with_ix_callees");
+    assert!(
+        an.fns[caller_idx].ix_static_base.is_none(),
+        "issue #987: caller with 3 ix_in_reg call sites must not over-fire ix_static_base: {:?}",
+        an.fns[caller_idx].ix_static_base
+    );
+
+    let sat_idx = prog
+        .functions
+        .iter()
+        .position(|f| f.name == "size_sat_dec_fn")
+        .expect("size_sat_dec_fn");
+    assert!(
+        an.fns[sat_idx].ix_static_base.is_none(),
+        "issue #987: goal=size saturating decrement function must not over-fire ix_static_base: {:?}",
+        an.fns[sat_idx].ix_static_base
+    );
 }

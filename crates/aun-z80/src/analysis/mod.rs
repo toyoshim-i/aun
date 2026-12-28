@@ -1293,14 +1293,15 @@ impl ProgramAnalysis {
             }
         }
 
-        // #960 / #976: Promote a heavily-mutated static RAM `u8` struct base
+        // #960 / #976 / #987: Promote a heavily-mutated static RAM `u8` struct base
         // (`ld ix, STATIC + base_off`) for 1-byte `(ix + d)` accesses when `IX` is unused, or
         // when it clearly beats a low-value single `ix_local_slot` cursor (letting the inner
         // cursor fall back to `IY` / `HL`).
+        let ix_in_reg_fns: Vec<bool> = fns.iter().map(|fa| fa.ix_in_reg).collect();
         for (i, func) in program.functions.iter().enumerate() {
             if !fns[i].uses_ix() {
                 fns[i].ix_static_base =
-                    detect_ix_static_base(program, func).map(|(g, o, _)| (g, o));
+                    detect_ix_static_base(program, func, &ix_in_reg_fns).map(|(g, o, _)| (g, o));
             } else if let Some(lslot) = fns[i].ix_local_slot
                 && fns[i].ix_param_slot.is_none()
                 && fns[i].ix_static_elem.is_none()
@@ -1308,7 +1309,8 @@ impl ProgramAnalysis {
                 && fns[i].ix_extra_local_slots.is_empty()
                 && fns[i].ix_local_alias_slots.is_empty()
                 && fns[i].ix_loop_lockstep.is_none()
-                && let Some((gid, base_off, static_save)) = detect_ix_static_base(program, func)
+                && let Some((gid, base_off, static_save)) =
+                    detect_ix_static_base(program, func, &ix_in_reg_fns)
             {
                 let (local_save, has_nonzero_disp) =
                     ix_local_slot_byte_savings(program, func, lslot);

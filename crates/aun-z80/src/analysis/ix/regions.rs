@@ -4,13 +4,15 @@ use super::*;
 /// into `IX` (`ld ix, STATIC + base_offset`) when 1-byte accesses within
 /// `[base_offset, base_offset + 127]` yield enough ROM-byte savings (from `ld (ix+d), imm`,
 /// `ld (ix+d), r`, `ld r, (ix+d)`, `inc/dec (ix+d)`, `set/res/bit k, (ix+d)`, and `(ix+d)`
-/// ALU operands) to strictly beat the 8-byte `push ix; ld ix, nn; pop ix` overhead (#960, #976).
+/// ALU operands) to strictly beat the `push ix; ld ix, nn; pop ix` and `ix_in_reg` callee
+/// save/restore overhead (#960, #976, #987).
 ///
 /// Returns `Some((global_id, base_offset, est_byte_savings))`.
 /// 2-byte and 4-byte accesses remain on direct 3 B / 16 T `ld hl, (abs)` addressing.
 pub(in crate::analysis) fn detect_ix_static_base(
     program: &IrProgram,
     func: &IrFunction,
+    ix_in_reg_fns: &[bool],
 ) -> Option<(u32, u16, usize)> {
     if !can_use_ix_in_fn(program, func)
         || func.blocks.is_empty()
@@ -18,12 +20,47 @@ pub(in crate::analysis) fn detect_ix_static_base(
     {
         return None;
     }
+    let is_size_goal = program.fn_opt_goal(func.id) == OptGoal::Size;
+
+    // Count SSA uses and call sites that pass/clobber `IX` via `ix_in_reg` (each forces
+    // `push ix; ...; pop ix` = +4 B when this function holds a static base in `IX`, #987).
+    let mut use_counts: HashMap<ValueId, usize> = HashMap::new();
+    let mut ix_in_reg_call_sites: usize = 0;
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            inst.for_each_use(|v| *use_counts.entry(v).or_default() += 1);
+            match inst {
+                IrInst::Call { func: cid, .. }
+                    if ix_in_reg_fns.get(*cid as usize).copied().unwrap_or(false) =>
+                {
+                    ix_in_reg_call_sites += 1;
+                }
+                IrInst::StateDispatch {
+                    machine_id, method, ..
+                } => {
+                    if let Some(mdef) = program.machines.get(*machine_id as usize)
+                        && mdef.states.iter().any(|st| {
+                            st.methods.get(method).is_some_and(|&mid| {
+                                ix_in_reg_fns.get(mid as usize).copied().unwrap_or(false)
+                            })
+                        })
+                    {
+                        ix_in_reg_call_sites += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        bb.term
+            .for_each_use(|v| *use_counts.entry(v).or_default() += 1);
+    }
+
     // Resolve constant `(global_id, byte_offset)` addresses, constants, and 1-byte load origins.
     let mut addr_map: HashMap<ValueId, (u32, u16)> = HashMap::new();
     let mut const_vals: HashMap<ValueId, i64> = HashMap::new();
     let mut load_origin: HashMap<ValueId, (u32, u16)> = HashMap::new();
-    let mut load_non_a_local: HashSet<ValueId> = HashSet::new();
-    let mut rmw_origin: HashMap<ValueId, ((u32, u16), ValueId, usize)> = HashMap::new();
+    let mut load_non_a_param: HashSet<ValueId> = HashSet::new();
+    let mut rmw_origin: HashMap<ValueId, ((u32, u16), ValueId, i32)> = HashMap::new();
 
     for bb in &func.blocks {
         for inst in &bb.insts {
@@ -34,8 +71,15 @@ pub(in crate::analysis) fn detect_ix_static_base(
                 IrInst::ConstBool { dst, val } => {
                     const_vals.insert(*dst, i64::from(*val));
                 }
-                IrInst::LoadLocal { dst, slot, ty } if program.type_size(ty) == 1 && *slot != 0 => {
-                    load_non_a_local.insert(*dst);
+                // Register-passed 1-byte parameters save 1 B via `ld (ix+d), r` vs
+                // `ld a, r; ld (abs), a`; param 0 arrives in `A` in `bb0`, and moves to a GPR
+                // in subsequent blocks. RAM-spilled non-param locals still load via `A` (#987).
+                IrInst::LoadLocal { dst, slot, ty }
+                    if program.type_size(ty) == 1
+                        && (*slot as usize) < func.param_count
+                        && (*slot != 0 || bb.id != 0) =>
+                {
+                    load_non_a_param.insert(*dst);
                 }
                 IrInst::AddrGlobal { dst, global } => {
                     if let Some(g) = program.globals.get(*global as usize)
@@ -86,6 +130,7 @@ pub(in crate::analysis) fn detect_ix_static_base(
                 IrInst::BinOp {
                     dst,
                     op,
+                    mode,
                     ty,
                     lhs,
                     rhs,
@@ -95,15 +140,29 @@ pub(in crate::analysis) fn detect_ix_static_base(
                         && let Some(&c) = const_vals.get(rhs)
                     {
                         let cv = (c & 0xFF) as u8;
-                        let save = match op {
-                            // `inc/dec (ix+d)` (3B) vs `ld a,(abs); inc a; ld (abs),a` (7B) or `ld hl; inc (hl)` (4B)
-                            IrBinOp::Add | IrBinOp::Sub if cv == 1 => 2,
-                            // `set/res k, (ix+d)` (4B) vs `ld hl, abs; set/res k, (hl)` (5B)
-                            IrBinOp::BitOr if cv.is_power_of_two() => 1,
-                            IrBinOp::BitAnd if (!cv).is_power_of_two() => 1,
+                        let dst_single_use = use_counts.get(dst).copied().unwrap_or(0) == 1;
+                        let save: i32 = match (op, mode) {
+                            // `inc/dec (ix+d)` (3B) vs `ld hl, abs; inc/dec (hl)` (4B) = +1 B.
+                            (IrBinOp::Add | IrBinOp::Sub, ArithMode::Wrapping)
+                                if cv == 1 && dst_single_use =>
+                            {
+                                1
+                            }
+                            // Under `goal = "size"`, direct-addressed `x -| 1` / `x +| 1`
+                            // outlines to `ld hl, abs; call __aun_out_*` (6B), whereas `(ix+d)`
+                            // bakes `d` into the opcode (`ld a,(ix+d); sub 1; adc a,0; ld (ix+d),a`
+                            // = 10B, un-outlineable): -4 B net penalty (#987).
+                            (IrBinOp::Add | IrBinOp::Sub, ArithMode::Saturating)
+                                if cv == 1 && is_size_goal =>
+                            {
+                                -4
+                            }
+                            // `set/res k, (ix+d)` (4B) vs `ld hl, abs; set/res k, (hl)` (5B).
+                            (IrBinOp::BitOr, _) if cv.is_power_of_two() && dst_single_use => 1,
+                            (IrBinOp::BitAnd, _) if (!cv).is_power_of_two() && dst_single_use => 1,
                             _ => 0,
                         };
-                        if save > 0 {
+                        if save != 0 {
                             rmw_origin.insert(*dst, (loc, *lhs, save));
                         }
                     }
@@ -113,12 +172,12 @@ pub(in crate::analysis) fn detect_ix_static_base(
         }
     }
 
-    // Track 1-byte loads already credited via a direct RMW store so they are not double-counted.
+    // Track 1-byte loads already accounted for via a direct RMW store so they are not double-counted.
     let mut rmw_loads: HashSet<ValueId> = HashSet::new();
     let mut credited_loads: HashSet<ValueId> = HashSet::new();
 
-    // Estimate per-(global_id, offset) byte savings from `(ix + d)` over direct `(abs)`.
-    let mut by_global: HashMap<u32, Vec<(u16, usize)>> = HashMap::new();
+    // Estimate per-(global_id, offset) signed byte delta from `(ix + d)` over direct `(abs)` / `HL`.
+    let mut by_global: HashMap<u32, Vec<(u16, i32)>> = HashMap::new();
     for bb in &func.blocks {
         // O(N) intra-block liveness sweep to detect zero-const stores where `A` is under pressure.
         let n_insts = bb.insts.len();
@@ -128,46 +187,70 @@ pub(in crate::analysis) fn detect_ix_static_base(
                 last_use.insert(v, ii);
             });
         }
-        match &bb.term {
-            Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
-                last_use.insert(*v, n_insts);
-            }
-            _ => {}
-        }
+        bb.term.for_each_use(|v| {
+            last_use.insert(v, n_insts);
+        });
         let mut max_live_end: usize = 0;
+        // Track contiguous constant stores to adjacent offsets of the same global within a block:
+        // `ld hl, abs; ld (hl), c0; inc hl; ld (hl), c1` (8B) ties `ld (ix+d), c0; ld (ix+d+1), c1`
+        // (8B), and each additional adjacent store is 3B via HL vs 4B via IX (-1 B, #987).
+        let mut last_const_store: Option<(u32, u16, bool)> = None;
 
         for (ii, inst) in bb.insts.iter().enumerate() {
             let a_live_across = max_live_end > ii;
-            if let IrInst::StorePtr {
-                addr,
-                val,
-                ty,
-                volatile: false,
-            } = inst
-                && program.type_size(ty) == 1
-                && let Some(&(gid, off)) = addr_map.get(addr)
-            {
-                let save = if let Some(&(orig_loc, orig_load, rmw_save)) = rmw_origin.get(val)
-                    && orig_loc == (gid, off)
-                {
-                    rmw_loads.insert(orig_load);
-                    rmw_save
-                } else if let Some(&c) = const_vals.get(val) {
-                    // `ld (ix+d), imm` (4B/19T) vs `ld a, imm; ld (abs), a` (5B/20T),
-                    // or `ld (ix+d), 0` preserving a live `A` vs `xor a; ld (abs), a`.
-                    if (c & 0xFF) != 0 || a_live_across {
-                        1
+            match inst {
+                IrInst::StorePtr {
+                    addr,
+                    val,
+                    ty,
+                    volatile: false,
+                } if program.type_size(ty) == 1 => {
+                    if let Some(&(gid, off)) = addr_map.get(addr) {
+                        let save: i32 = if let Some(&(orig_loc, orig_load, rmw_save)) =
+                            rmw_origin.get(val)
+                            && orig_loc == (gid, off)
+                        {
+                            last_const_store = None;
+                            if use_counts.get(&orig_load).copied().unwrap_or(0) <= 1 {
+                                rmw_loads.insert(orig_load);
+                            }
+                            rmw_save
+                        } else if let Some(&c) = const_vals.get(val) {
+                            let adjacent = last_const_store
+                                .filter(|&(pg, poff, _)| pg == gid && off.abs_diff(poff) == 1);
+                            let s = if let Some((_, _, run_credited)) = adjacent {
+                                if run_credited { -1 } else { 0 }
+                            } else if (c & 0xFF) != 0 || a_live_across {
+                                // Standalone `ld (ix+d), imm` (4B) vs `ld a, imm; ld (abs), a` (5B).
+                                1
+                            } else {
+                                0
+                            };
+                            let next_run_credited = adjacent.is_some() || s > 0;
+                            last_const_store = Some((gid, off, next_run_credited));
+                            s
+                        } else if load_non_a_param.contains(val) {
+                            last_const_store = None;
+                            // `ld (ix+d), r` (3B) vs `ld a, r; ld (abs), a` (4B).
+                            1
+                        } else {
+                            last_const_store = None;
+                            0
+                        };
+                        if save != 0 {
+                            by_global.entry(gid).or_default().push((off, save));
+                        }
                     } else {
-                        0
+                        last_const_store = None;
                     }
-                } else if load_non_a_local.contains(val) {
-                    // `ld (ix+d), r` (3B) vs `ld a, r; ld (abs), a` (4B).
-                    1
-                } else {
-                    0
-                };
-                if save > 0 {
-                    by_global.entry(gid).or_default().push((off, save));
+                }
+                IrInst::ConstInt { .. }
+                | IrInst::ConstBool { .. }
+                | IrInst::AddrGlobal { .. }
+                | IrInst::FieldAddr { .. }
+                | IrInst::IndexAddr { .. } => {}
+                _ => {
+                    last_const_store = None;
                 }
             }
             if let Some(d) = inst.dst()
@@ -183,7 +266,7 @@ pub(in crate::analysis) fn detect_ix_static_base(
     // Credit non-RMW 1-byte loads used in `(ix+d)`-advantaged positions (at most +1B per load):
     // `bit k, (ix+d)`, 2-operand 8-bit ALU/compare `op (ix+d)`, unsigned `u8 -> u16` cast
     // (`ld l, (ix+d); ld h, 0`), and non-`A` call arguments (`ld e/c/b/d, (ix+d)`).
-    let mut credit_load = |v: ValueId, by_global: &mut HashMap<u32, Vec<(u16, usize)>>| -> bool {
+    let mut credit_load = |v: ValueId, by_global: &mut HashMap<u32, Vec<(u16, i32)>>| -> bool {
         if !rmw_loads.contains(&v)
             && let Some(&(gid, off)) = load_origin.get(&v)
         {
@@ -213,26 +296,28 @@ pub(in crate::analysis) fn detect_ix_static_base(
                         }
                     }
                     // 2-operand 1-byte ALU/compare `op (ix+d)` (3B vs 4-5B via `ld hl` / `ld d, a`).
-                    // Z80 ALU instructions take at most one `(ix+d)` memory operand; the other
-                    // operand still loads into `A`, so credit at most one side.
-                    if matches!(
-                        op,
-                        IrBinOp::Add
-                            | IrBinOp::Sub
-                            | IrBinOp::BitAnd
-                            | IrBinOp::BitOr
-                            | IrBinOp::BitXor
-                            | IrBinOp::Eq
-                            | IrBinOp::Ne
-                            | IrBinOp::Lt
-                            | IrBinOp::Le
-                            | IrBinOp::Gt
-                            | IrBinOp::Ge
-                    ) && !const_vals.contains_key(lhs)
-                        && !const_vals.contains_key(rhs)
-                        && !credit_load(*rhs, &mut by_global)
-                    {
-                        credit_load(*lhs, &mut by_global);
+                    // For commutative ops either operand can be `(ix+d)`; for non-commutative
+                    // `Sub`/ordered compares the LHS must still load into `A` (`ld a, (ix+d)` 3B
+                    // vs `ld a, (abs)` 3B = 0 B saved), so only RHS is credited (#987).
+                    if !const_vals.contains_key(lhs) && !const_vals.contains_key(rhs) {
+                        if matches!(
+                            op,
+                            IrBinOp::Add
+                                | IrBinOp::BitAnd
+                                | IrBinOp::BitOr
+                                | IrBinOp::BitXor
+                                | IrBinOp::Eq
+                                | IrBinOp::Ne
+                        ) {
+                            if !credit_load(*rhs, &mut by_global) {
+                                credit_load(*lhs, &mut by_global);
+                            }
+                        } else if matches!(
+                            op,
+                            IrBinOp::Sub | IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge
+                        ) {
+                            credit_load(*rhs, &mut by_global);
+                        }
                     }
                 }
                 IrInst::Cast {
@@ -261,15 +346,15 @@ pub(in crate::analysis) fn detect_ix_static_base(
     }
 
     // Pick the (global_id, base_offset) window [base, base + 127] with highest net savings.
-    // Overhead is 4 B (`ld ix, nn`) + 2 B (`push ix`) + 2 B per return (`pop ix`), capped
-    // because the outliner can share epilogues when a function has many exits.
+    // Overhead is 4 B (`ld ix, nn`) + 2 B (`push ix`) + 2 B per return (`pop ix`, capped
+    // because the outliner can share epilogues) + 4 B per `ix_in_reg` callee call site.
     let ret_count = func
         .blocks
         .iter()
         .filter(|bb| matches!(bb.term, Terminator::Return(_)))
         .count()
         .clamp(1, 4);
-    let min_savings = 6 + 2 * ret_count + 1;
+    let min_savings: i32 = (6 + 2 * ret_count + 4 * ix_in_reg_call_sites + 1) as i32;
     let mut best: Option<(u32, u16, usize)> = None;
     let mut gids: Vec<u32> = by_global.keys().copied().collect();
     gids.sort_unstable();
@@ -280,13 +365,16 @@ pub(in crate::analysis) fn detect_ix_static_base(
         unique_offs.dedup();
         for &base in &unique_offs {
             let hi = base.saturating_add(127);
-            let total: usize = entries
+            let total: i32 = entries
                 .iter()
                 .filter(|&&(o, _)| o >= base && o <= hi)
                 .map(|&(_, s)| s)
                 .sum();
-            if total >= min_savings && best.is_none_or(|(_, _, bs)| total > bs) {
-                best = Some((gid, base, total));
+            if total >= min_savings {
+                let total_u = total as usize;
+                if best.is_none_or(|(_, _, bs)| total_u > bs) {
+                    best = Some((gid, base, total_u));
+                }
             }
         }
     }
