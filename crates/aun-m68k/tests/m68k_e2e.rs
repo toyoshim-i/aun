@@ -676,3 +676,71 @@ fn m68k_e2e_issue983_64kib_and_larger_globals_do_not_clamp_in_layout() {
     );
     assert_eq!(vm.run(5_000_000), StopReason::DosExit(0));
 }
+
+#[test]
+fn m68k_e2e_relaxes_out_of_range_branches_in_relocated_x68k_exec() {
+    // Exercise both taken and not-taken paths of a conditional branch spanning >36 KiB
+    // inside a relocated Human68k `.X` executable, plus propagation of the performance warning.
+    let src = r#"
+        target x68000 : m68k {
+            space Ram @ 0x000000..0x1FFFFF;
+        }
+
+        #[inline(never)]
+        fn far_branch(flag: u8) -> u16 {
+            let mut acc: u16 = 10u16;
+            if flag == 0u8 {
+                acc = acc + 5u16;
+            } else {
+                unsafe {
+                    asm!("bra.w __skip_pad\n.res 36000\n__skip_pad:");
+                }
+                acc = acc + 20u16;
+            }
+            acc
+        }
+
+        pub fn main() -> u16 {
+            let a: u16 = far_branch(0u8);
+            let b: u16 = far_branch(1u8);
+            if a != 15u16 || b != 30u16 {
+                return 1u16;
+            }
+            0u16
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("front-end compile far branch");
+    let mut opts = CompileOptions::release();
+    opts.x68k_exec = true;
+    opts.code_origin = 0;
+    let out = compile_m68k(&prog, opts).expect("compile relaxed .X");
+    assert!(
+        !out.warnings.is_empty() && out.warnings[0].contains("relaxed"),
+        "expected branch relaxation warning, got: {:?}",
+        out.warnings
+    );
+
+    // Also verify TargetBackend::build forwards warnings to BuildArtifacts::warnings.
+    let mut bopts = aun_ir::backend::BuildOptions::release("far_branch");
+    bopts.output_format = Some(aun_ir::backend::OutputFormat::X);
+    let artifacts =
+        aun_ir::backend::TargetBackend::build(&aun_m68k::M68kBackend, &mut prog, &bopts)
+            .expect("TargetBackend::build");
+    assert!(
+        !artifacts.warnings.is_empty() && artifacts.warnings[0].contains("relaxed"),
+        "expected BuildArtifacts::warnings to contain relaxation warning, got: {:?}",
+        artifacts.warnings
+    );
+
+    // Load at two different non-zero base addresses to verify 32-bit relocations on relaxed JMPs.
+    let x = out.x68k_x.as_ref().expect("x68k_x");
+    for load_base in [0x0001_0000u32, 0x0003_4000u32] {
+        let mut vm = M68kVm::new();
+        vm.load_x68k_x(x, load_base).expect("load relaxed .X");
+        assert_eq!(
+            vm.run(5_000_000),
+            StopReason::DosExit(0),
+            "relaxed branches failed at load_base=0x{load_base:08X}"
+        );
+    }
+}

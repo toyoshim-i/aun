@@ -93,6 +93,7 @@ impl TargetBackend for M68kBackend {
         Ok(BuildArtifacts {
             files,
             summary,
+            warnings: out.warnings,
             ..Default::default()
         })
     }

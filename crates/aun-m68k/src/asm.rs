@@ -17,6 +17,8 @@ pub struct AssembledOutput {
     /// Byte offsets (relative to `code_origin`) of 32-bit big-endian absolute addresses
     /// referencing relocatable label symbols.
     pub relocs: Vec<u32>,
+    /// Assembler diagnostics (e.g. out-of-range 16-bit branch relaxation warnings).
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -499,6 +501,18 @@ fn branch_cond(base: &str) -> Option<u16> {
     })
 }
 
+fn branch_target_operand<'a>(mnem: &str, ops: &'a [String]) -> Option<&'a str> {
+    let (base, _) = split_mnem_size(mnem);
+    if matches!(base, "DBRA" | "DBF") {
+        ops.get(1).map(String::as_str)
+    } else if branch_cond(base).is_some() {
+        ops.first().map(String::as_str)
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn encode_inst(
     mnem: &str,
     ops: &[String],
@@ -506,6 +520,7 @@ fn encode_inst(
     syms: &HashMap<String, u32>,
     reloc_syms: &HashSet<String>,
     pass2: bool,
+    relaxed: bool,
     mut relocs: Option<&mut Vec<u32>>,
 ) -> Result<Vec<u16>, String> {
     let (base, sz_opt) = split_mnem_size(mnem);
@@ -856,38 +871,94 @@ fn encode_inst(
         }
         "DBRA" | "DBF" => {
             let dn = parse_dreg(o0).ok_or_else(|| format!("DBRA requires Dn, got `{o0}`"))?;
-            let disp = if pass2 {
-                let target = eval_expr_opt(o1, pc, syms)
-                    .ok_or_else(|| format!("cannot resolve DBRA target `{o1}`"))?;
-                let d = target - (pc as i64 + 2);
-                if !(-32768..=32767).contains(&d) {
-                    return Err(format!("DBRA target `{o1}` out of 16-bit range (disp={d})"));
+            if relaxed {
+                // dbra dn, +4 ; bra.s +6 ; jmp target.L (12 bytes, relocatable in .X)
+                let (addr, is_reloc) = if pass2 {
+                    let target = eval_expr_opt(o1, pc, syms)
+                        .ok_or_else(|| format!("cannot resolve DBRA target `{o1}`"))?
+                        as u32;
+                    let r = expr_is_relocatable(o1, reloc_syms)?;
+                    (target, r)
+                } else {
+                    (0, false)
+                };
+                w.push(0x51C8 | dn);
+                w.push(0x0004);
+                w.push(0x6006);
+                w.push(0x4EF9);
+                if pass2
+                    && is_reloc
+                    && let Some(r) = relocs
+                {
+                    r.push(pc + (w.len() * 2) as u32);
                 }
-                d as i16 as u16
+                w.push((addr >> 16) as u16);
+                w.push((addr & 0xFFFF) as u16);
             } else {
-                0
-            };
-            w.push(0x51C8 | dn);
-            w.push(disp);
-        }
-        _ => {
-            if let Some(cond) = branch_cond(base) {
-                // Always emit 16-bit displacement form (4 bytes, ±32 KiB).
                 let disp = if pass2 {
-                    let target = eval_expr_opt(o0, pc, syms)
-                        .ok_or_else(|| format!("cannot resolve branch target `{o0}`"))?;
+                    let target = eval_expr_opt(o1, pc, syms)
+                        .ok_or_else(|| format!("cannot resolve DBRA target `{o1}`"))?;
                     let d = target - (pc as i64 + 2);
                     if !(-32768..=32767).contains(&d) {
-                        return Err(format!(
-                            "m68k branch `{mnem} {o0}` out of 16-bit range (disp={d})"
-                        ));
+                        return Err(format!("DBRA target `{o1}` out of 16-bit range (disp={d})"));
                     }
                     d as i16 as u16
                 } else {
                     0
                 };
-                w.push(0x6000 | (cond << 8));
+                w.push(0x51C8 | dn);
                 w.push(disp);
+            }
+        }
+        _ => {
+            if let Some(cond) = branch_cond(base) {
+                if relaxed {
+                    let (addr, is_reloc) = if pass2 {
+                        let target = eval_expr_opt(o0, pc, syms)
+                            .ok_or_else(|| format!("cannot resolve branch target `{o0}`"))?
+                            as u32;
+                        let r = expr_is_relocatable(o0, reloc_syms)?;
+                        (target, r)
+                    } else {
+                        (0, false)
+                    };
+                    match cond {
+                        // BRA -> JMP target.L (6 bytes)
+                        0x0 => w.push(0x4EF9),
+                        // BSR -> JSR target.L (6 bytes)
+                        0x1 => w.push(0x4EB9),
+                        // Bcc -> B!cc.S +6 ; JMP target.L (8 bytes)
+                        _ => {
+                            w.push(0x6006 | ((cond ^ 1) << 8));
+                            w.push(0x4EF9);
+                        }
+                    }
+                    if pass2
+                        && is_reloc
+                        && let Some(r) = relocs
+                    {
+                        r.push(pc + (w.len() * 2) as u32);
+                    }
+                    w.push((addr >> 16) as u16);
+                    w.push((addr & 0xFFFF) as u16);
+                } else {
+                    // Standard 16-bit displacement form (4 bytes, ±32 KiB).
+                    let disp = if pass2 {
+                        let target = eval_expr_opt(o0, pc, syms)
+                            .ok_or_else(|| format!("cannot resolve branch target `{o0}`"))?;
+                        let d = target - (pc as i64 + 2);
+                        if !(-32768..=32767).contains(&d) {
+                            return Err(format!(
+                                "m68k branch `{mnem} {o0}` out of 16-bit range (disp={d})"
+                            ));
+                        }
+                        d as i16 as u16
+                    } else {
+                        0
+                    };
+                    w.push(0x6000 | (cond << 8));
+                    w.push(disp);
+                }
             } else {
                 return Err(format!("unsupported m68k instruction `{mnem}`"));
             }
@@ -957,32 +1028,98 @@ pub fn assemble_m68k(
         }
     }
 
-    // Pass 1: record label addresses and collect relocatable label symbols.
+    // Pass 1: monotonic fixed-point label layout and ±32 KiB branch relaxation.
+    const MAX_RELAX_PASSES: usize = 64;
     let mut reloc_syms: HashSet<String> = HashSet::new();
-    let mut pc = code_origin;
     for st in &stmts {
-        match st {
-            Stmt::Label(name) => {
-                syms.insert(name.clone(), pc);
-                reloc_syms.insert(name.clone());
-            }
-            Stmt::Org(addr) => pc = *addr,
-            Stmt::Align(a) => pc += align_pad(pc, *a),
-            Stmt::Byte(items) => pc += items.len() as u32,
-            Stmt::Word(items) => pc += (items.len() * 2) as u32,
-            Stmt::Long(items) => pc += (items.len() * 4) as u32,
-            Stmt::Res(n) => pc += *n as u32,
-            Stmt::Inst { mnem, ops } => {
-                let words = encode_inst(mnem, ops, pc, &syms, &reloc_syms, false, None)?;
-                pc += (words.len() * 2) as u32;
+        if let Stmt::Label(name) = st {
+            reloc_syms.insert(name.clone());
+        }
+    }
+
+    let mut relaxed = vec![false; stmts.len()];
+    let mut stmt_pcs = vec![0u32; stmts.len()];
+    let mut converged = false;
+    for _ in 0..MAX_RELAX_PASSES {
+        let mut pc = code_origin;
+        for (idx, st) in stmts.iter().enumerate() {
+            stmt_pcs[idx] = pc;
+            match st {
+                Stmt::Label(name) => {
+                    syms.insert(name.clone(), pc);
+                }
+                Stmt::Org(addr) => pc = *addr,
+                Stmt::Align(a) => pc += align_pad(pc, *a),
+                Stmt::Byte(items) => pc += items.len() as u32,
+                Stmt::Word(items) => pc += (items.len() * 2) as u32,
+                Stmt::Long(items) => pc += (items.len() * 4) as u32,
+                Stmt::Res(n) => pc += *n as u32,
+                Stmt::Inst { mnem, ops } => {
+                    let words =
+                        encode_inst(mnem, ops, pc, &syms, &reloc_syms, false, relaxed[idx], None)?;
+                    pc += (words.len() * 2) as u32;
+                }
             }
         }
+
+        let mut changed = false;
+        for (idx, st) in stmts.iter().enumerate() {
+            if relaxed[idx] {
+                continue;
+            }
+            if let Stmt::Inst { mnem, ops } = st
+                && let Some(target_expr) = branch_target_operand(mnem, ops)
+                && let Some(target) = eval_expr_opt(target_expr, stmt_pcs[idx], &syms)
+            {
+                let disp = target - (stmt_pcs[idx] as i64 + 2);
+                if !(-32768..=32767).contains(&disp) {
+                    relaxed[idx] = true;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            converged = true;
+            break;
+        }
+    }
+    if !converged {
+        return Err(format!(
+            "m68k branch relaxation did not converge within {MAX_RELAX_PASSES} passes"
+        ));
+    }
+
+    let mut warnings: Vec<String> = Vec::new();
+    let mut relaxed_count = 0usize;
+    let mut sample_branches: Vec<String> = Vec::new();
+    for (idx, st) in stmts.iter().enumerate() {
+        if relaxed[idx]
+            && let Stmt::Inst { mnem, ops } = st
+        {
+            relaxed_count += 1;
+            if sample_branches.len() < 3
+                && let Some(tgt) = branch_target_operand(mnem, ops)
+            {
+                sample_branches.push(format!("`{mnem} {tgt}`"));
+            }
+        }
+    }
+    if relaxed_count > 0 {
+        let samples = sample_branches.join(", ");
+        let more = if relaxed_count > sample_branches.len() {
+            ", ..."
+        } else {
+            ""
+        };
+        warnings.push(format!(
+            "warning: m68k: relaxed {relaxed_count} out-of-range 16-bit branch(es) to 32-bit JMP/JSR ({samples}{more}); relaxed branches add size and cycle overhead — consider splitting large hot functions"
+        ));
     }
 
     // Pass 2: emit big-endian segments and collect 32-bit relocation offsets.
     let mut emitter = SegmentEmitter::new(code_origin);
     let mut relocs: Vec<u32> = Vec::new();
-    for st in &stmts {
+    for (idx, st) in stmts.iter().enumerate() {
         match st {
             Stmt::Label(_) => {}
             Stmt::Org(addr) => emitter.org(*addr),
@@ -1031,6 +1168,7 @@ pub fn assemble_m68k(
                     &syms,
                     &reloc_syms,
                     true,
+                    relaxed[idx],
                     Some(&mut inst_relocs),
                 )?;
                 for r in inst_relocs {
@@ -1082,6 +1220,7 @@ pub fn assemble_m68k(
         md_rom,
         symbols: syms,
         relocs,
+        warnings,
     })
 }
 
@@ -1169,6 +1308,78 @@ mod tests {
                     .unwrap()
             ),
             target_addr
+        );
+        assert!(out.warnings.is_empty());
+    }
+
+    #[test]
+    fn relaxes_out_of_range_branches_with_relocations_and_warning() {
+        let asm = "\
+        __aun_start:
+            bra.w far_target
+            bsr.w far_sub
+            bne.w far_target
+            dbra d0, far_loop
+            .res 36000
+        far_target:
+            nop
+        far_sub:
+            rts
+        far_loop:
+            bra.w __aun_start
+        ";
+        let out = assemble_m68k(asm, 0, 0xFFFF, None).expect("assemble relaxed branches");
+        let far_target = out.symbols["far_target"];
+        let far_sub = out.symbols["far_sub"];
+        let far_loop = out.symbols["far_loop"];
+        let start = out.symbols["__aun_start"];
+        assert!(
+            far_target > 32767,
+            "expected >32 KiB layout, got {far_target}"
+        );
+
+        // 0: BRA.W far_target -> JMP far_target.L (0x4EF9 + u32, 6 bytes)
+        assert_eq!(&out.bin[0..2], &[0x4E, 0xF9]);
+        assert_eq!(
+            u32::from_be_bytes(out.bin[2..6].try_into().unwrap()),
+            far_target
+        );
+        // 6: BSR.W far_sub -> JSR far_sub.L (0x4EB9 + u32, 6 bytes)
+        assert_eq!(&out.bin[6..8], &[0x4E, 0xB9]);
+        assert_eq!(
+            u32::from_be_bytes(out.bin[8..12].try_into().unwrap()),
+            far_sub
+        );
+        // 12: BNE.W far_target -> BEQ.S +6 (0x6706) ; JMP far_target.L (0x4EF9 + u32, 8 bytes)
+        assert_eq!(&out.bin[12..16], &[0x67, 0x06, 0x4E, 0xF9]);
+        assert_eq!(
+            u32::from_be_bytes(out.bin[16..20].try_into().unwrap()),
+            far_target
+        );
+        // 20: DBRA d0, far_loop -> dbra d0,+4 ; bra.s +6 ; jmp far_loop.L (12 bytes)
+        assert_eq!(
+            &out.bin[20..28],
+            &[0x51, 0xC8, 0x00, 0x04, 0x60, 0x06, 0x4E, 0xF9]
+        );
+        assert_eq!(
+            u32::from_be_bytes(out.bin[28..32].try_into().unwrap()),
+            far_loop
+        );
+        // Backward BRA.W __aun_start at far_loop is also relaxed to JMP __aun_start.L.
+        let fl = far_loop as usize;
+        assert_eq!(&out.bin[fl..fl + 2], &[0x4E, 0xF9]);
+        assert_eq!(
+            u32::from_be_bytes(out.bin[fl + 2..fl + 6].try_into().unwrap()),
+            start
+        );
+
+        // All 5 relaxed branch targets must be recorded as 32-bit relocations.
+        assert_eq!(out.relocs, vec![2, 8, 16, 28, far_loop + 2]);
+        assert_eq!(out.warnings.len(), 1);
+        assert!(
+            out.warnings[0].contains("relaxed 5 out-of-range 16-bit branch"),
+            "unexpected warning: {}",
+            out.warnings[0]
         );
     }
 }

@@ -76,6 +76,7 @@ pub struct M68kOutput {
     pub symbols: HashMap<String, u32>,
     pub ram_bytes: u32,
     pub max_stack_bytes: u32,
+    pub warnings: Vec<String>,
 }
 
 pub fn compile_m68k(program: &IrProgram, opts: CompileOptions) -> Result<M68kOutput, String> {

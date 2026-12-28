@@ -1590,5 +1590,6 @@ pub fn compile(program: &IrProgram, opts: CompileOptions) -> Result<M68kOutput, 
         symbols: assembled.symbols,
         ram_bytes,
         max_stack_bytes: layout.max_stack_bytes,
+        warnings: assembled.warnings,
     })
 }
