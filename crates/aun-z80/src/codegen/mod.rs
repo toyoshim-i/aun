@@ -814,12 +814,20 @@ impl<'a> EmitCtx<'a> {
                 HlBase::BcReg => self.val_in_reg.get(&v) == Some(&RegLoc::BC),
                 HlBase::RamPtr(addr) => {
                     !self.const_vals.contains_key(&v)
+                        && !self.const_addrs.contains_key(&v)
+                        && !self.rom_addrs.contains_key(&v)
                         && !self.val_in_reg.contains_key(&v)
                         && !self.ix_val_loads.contains_key(&v)
                         && !self.ix_addrs.contains_key(&v)
                         && !self.iy_addrs.contains_key(&v)
-                        && (self.val_aliases.get(&v) == Some(&addr)
-                            || self.try_val_addr(v) == Some(addr))
+                        && !(self.in_inner_ix_region && self.outer_ix_addrs.contains_key(&v))
+                        && match self.lookup_const_addr_load(v) {
+                            Some((ga, _)) => ga == addr,
+                            None => {
+                                self.val_aliases.get(&v) == Some(&addr)
+                                    || self.try_val_addr(v) == Some(addr)
+                            }
+                        }
                 }
             };
             if matches_hl {
