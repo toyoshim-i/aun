@@ -1,0 +1,780 @@
+//! Address-independent MIR -> [`VmirFunction`] instruction selection (Phase 4.4.3d).
+//!
+//! Lowers eligible scalar/pointer/loop/call Aun MIR functions directly to virtual-register
+//! [`VmirFunction`] without premature concrete RAM addresses:
+//! - Non-escaping 1-byte and 2-byte `LocalSlot`s map directly to persistent [`VReg`]s with
+//!   optional `home_slot`s, so values fitting in main + opt-in shadow registers consume **0 bytes**
+//!   of *Uchiguri* RAM.
+//! - Global addresses stay symbolic (`__aun_vmir_g{gid}`) and constant `FieldAddr`/`IndexAddr`
+//!   offsets fold into direct `LoadMem8`/`StoreMem8`/`LoadMem16`/`StoreMem16`.
+//! - `Cmp` + `Terminator::Branch` fuses into Z80 flag branches, and countdown `u8` loop latches
+//!   fuse directly into `VmirTerm::Djnz`.
+//! - Unsupported MIR constructs cleanly return `None` so callers fall back to legacy codegen.
+
+mod arith;
+mod control;
+mod inst;
+
+use super::liveness::pack_live_frame_slots;
+use super::regalloc::{RegAllocConfig, RegAllocStats};
+use super::shadow_bank::{ShadowSwitchStats, allocate_and_switch};
+use super::*;
+use crate::analysis::{FnAnalysis, z80_sym};
+use crate::regalloc::RegLoc;
+use aun_ir::*;
+use std::collections::{HashMap, HashSet};
+
+/// A fully register-allocated, bank-switched VMIR function with post-regalloc *Uchiguri* frame
+/// offsets and exact 16-bit WPO-IPRA clobber mask.
+#[derive(Debug, Clone)]
+pub struct VmirCompiledFn {
+    pub vmir: VmirFunction,
+    pub slot_offsets: HashMap<FrameSlotId, u16>,
+    pub frame_bytes: u16,
+    pub clobber_mask: RegMask,
+}
+
+/// Lowers `func` from MIR to VMIR, runs unified allocation + lazy shadow mode switching, and packs
+/// surviving live frame slots. Returns `Ok(None)` if `func` uses constructs outside the VMIR subset.
+#[allow(clippy::too_many_arguments)]
+pub fn compile_mir_fn_via_vmir(
+    program: &IrProgram,
+    func: &IrFunction,
+    fa: &FnAnalysis,
+    all_fns: &[FnAnalysis],
+    fn_clobbers: &[RegMask],
+    cfg: &RegAllocConfig,
+    check_bounds: bool,
+    check_overflow: bool,
+) -> Result<Option<(VmirCompiledFn, RegAllocStats, ShadowSwitchStats)>, String> {
+    let can_use_index = cfg.has_index_regs && !(cfg.reserved_ix && cfg.reserved_iy);
+    let Some(mut vmir) = lower_mir_to_vmir_with_index(
+        program,
+        func,
+        fa,
+        all_fns,
+        fn_clobbers,
+        check_bounds,
+        check_overflow,
+        can_use_index,
+    ) else {
+        return Ok(None);
+    };
+    let (alloc_stats, switch_stats) = allocate_and_switch(&mut vmir, cfg)?;
+    let (slot_offsets, frame_bytes) = pack_live_frame_slots(&vmir);
+    let clobber_mask = vmir.clobber_mask;
+    Ok(Some((
+        VmirCompiledFn {
+            vmir,
+            slot_offsets,
+            frame_bytes,
+            clobber_mask,
+        },
+        alloc_stats,
+        switch_stats,
+    )))
+}
+
+fn is_scalar_1_or_2(program: &IrProgram, ty: &IrType) -> Option<VRegWidth> {
+    match ty {
+        IrType::Bool | IrType::Int(IntType::U8 | IntType::I8) | IrType::Handle(_) => {
+            Some(VRegWidth::W8)
+        }
+        IrType::Int(IntType::U16 | IntType::I16) | IrType::Ref { .. } => Some(VRegWidth::W16),
+        IrType::Enum { .. } => match program.type_size(ty) {
+            1 => Some(VRegWidth::W8),
+            2 => Some(VRegWidth::W16),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn is_signed_int(ty: &IrType) -> bool {
+    matches!(ty, IrType::Int(IntType::I8 | IntType::I16))
+}
+
+/// Maps a function's WPO-ABI register parameter slot index to its incoming [`PhysLoc`].
+fn abi_param_loc(
+    program: &IrProgram,
+    func: &IrFunction,
+    fa: &FnAnalysis,
+    param_idx: usize,
+) -> Option<PhysLoc> {
+    let sz = program.type_size(&func.locals[param_idx].ty);
+    if param_idx == 0 {
+        return match sz {
+            1 => Some(PhysLoc::Reg8(PhysReg8::A)),
+            2 => Some(PhysLoc::Reg16(PhysReg16::HL)),
+            _ => None,
+        };
+    }
+    if param_idx == 1 && fa.uses_reg_param1 {
+        return match sz {
+            1 => Some(PhysLoc::Reg8(PhysReg8::E)),
+            2 => Some(PhysLoc::Reg16(PhysReg16::DE)),
+            _ => None,
+        };
+    }
+    if param_idx == 2 && fa.uses_reg_param2 {
+        return match sz {
+            1 => Some(PhysLoc::Reg8(PhysReg8::C)),
+            2 => Some(PhysLoc::Reg16(PhysReg16::BC)),
+            _ => None,
+        };
+    }
+    for &(idx, reg) in &fa.extra_reg_params {
+        if idx == param_idx && sz == 1 {
+            return Some(match reg {
+                RegLoc::B => PhysLoc::Reg8(PhysReg8::B),
+                RegLoc::C => PhysLoc::Reg8(PhysReg8::C),
+                RegLoc::D => PhysLoc::Reg8(PhysReg8::D),
+                RegLoc::E => PhysLoc::Reg8(PhysReg8::E),
+                _ => return None,
+            });
+        }
+    }
+    None
+}
+
+fn abi_ret_loc(program: &IrProgram, ret_ty: &IrType) -> Option<Option<PhysLoc>> {
+    if matches!(ret_ty, IrType::Unit | IrType::Never) {
+        return Some(None);
+    }
+    match is_scalar_1_or_2(program, ret_ty)? {
+        VRegWidth::W8 => Some(Some(PhysLoc::Reg8(PhysReg8::A))),
+        VRegWidth::W16 => Some(Some(PhysLoc::Reg16(PhysReg16::HL))),
+    }
+}
+
+#[derive(Debug, Clone)]
+enum ValBinding {
+    VReg(VReg),
+    Const8(u8),
+    Const16(u16),
+    GlobalAddr(u32, i16),
+    FrameAddr(FrameSlotId, i16),
+    /// Lazy `(ix+d)` / `(iy+d)` struct/array field address (materializes via `Inc16`/`Add16`
+    /// if used as a plain pointer value, or folds into `LoadInd*`/`StoreInd*` if dereferenced).
+    IndexedPtr(VReg, i8),
+}
+
+struct IselCtx<'a> {
+    program: &'a IrProgram,
+    func: &'a IrFunction,
+    all_fns: &'a [FnAnalysis],
+    fn_clobbers: &'a [RegMask],
+    check_bounds: bool,
+    check_overflow: bool,
+    can_use_index: bool,
+    vmir: VmirFunction,
+    /// Non-escaping 1B/2B local slots mapped directly to persistent virtual registers.
+    slot_vreg: HashMap<SlotId, VReg>,
+    /// Slots written at most once (immutable locals / params) can be read directly without a copy.
+    immutable_slots: HashSet<SlotId>,
+    /// Escaped or >2B local slots backed by pinned abstract frame slots.
+    slot_frame: HashMap<SlotId, FrameSlotId>,
+    /// MIR `ValueId` -> current binding (materialized lazily when constant/address).
+    vals: HashMap<ValueId, ValBinding>,
+    /// MIR `ValueId` -> width (for quick checks).
+    val_width: HashMap<ValueId, VRegWidth>,
+    /// MIR `BlockId` -> `VBlockId`.
+    bb_map: HashMap<BlockId, VBlockId>,
+    /// Number of MIR uses per `ValueId` (for branch-compare & djnz fusion).
+    use_counts: HashMap<ValueId, usize>,
+    /// `ValueId`s whose `LoadLocal` can bind directly to the local's persistent `VReg` with
+    /// zero copy because all transitive uses finish within the same block before any
+    /// subsequent `StoreLocal` to that slot.
+    direct_load_vals: HashSet<ValueId>,
+    /// Memory-passed non-escaping parameters `(slot, pinned_frame_slot, vreg)` loaded at `bb0`.
+    mem_param_slots: Vec<(SlotId, FrameSlotId, VReg)>,
+}
+
+/// Lowers `func` from MIR to an unallocated [`VmirFunction`], returning `None` if `func` uses
+/// constructs outside the supported VMIR subset.
+pub fn lower_mir_to_vmir(
+    program: &IrProgram,
+    func: &IrFunction,
+    fa: &FnAnalysis,
+    all_fns: &[FnAnalysis],
+    fn_clobbers: &[RegMask],
+    check_bounds: bool,
+    check_overflow: bool,
+) -> Option<VmirFunction> {
+    lower_mir_to_vmir_with_index(
+        program,
+        func,
+        fa,
+        all_fns,
+        fn_clobbers,
+        check_bounds,
+        check_overflow,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn lower_mir_to_vmir_with_index(
+    program: &IrProgram,
+    func: &IrFunction,
+    fa: &FnAnalysis,
+    all_fns: &[FnAnalysis],
+    fn_clobbers: &[RegMask],
+    check_bounds: bool,
+    check_overflow: bool,
+    can_use_index: bool,
+) -> Option<VmirFunction> {
+    if func.is_test
+        || func.blocks.is_empty()
+        || func.interrupt_source.is_some()
+        || func.is_reentrant
+        || func.is_fixed_abi
+        || !func.fixed_abi_stack_params.is_empty()
+        || fa.is_abs_i16_leaf
+        || fa.ix_in_reg
+        || fa.has_ix_static_fast_entry
+        || func.name.starts_with("__aun_bcd_")
+    {
+        return None;
+    }
+
+    let ret_loc = abi_ret_loc(program, &func.ret_ty)?;
+    let _ = ret_loc;
+
+    let sym = z80_sym(&func.name);
+    let mut vmir = VmirFunction::new(func.id, func.name.clone(), sym);
+
+    // Count local slot stores and identify address-taken locals.
+    let mut addr_taken: HashSet<SlotId> = HashSet::new();
+    let mut store_counts: HashMap<SlotId, usize> = HashMap::new();
+    let mut use_counts: HashMap<ValueId, usize> = HashMap::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let IrInst::AddrLocal { slot, .. } = inst {
+                addr_taken.insert(*slot);
+            }
+            if let IrInst::StoreLocal { slot, .. } = inst {
+                *store_counts.entry(*slot).or_insert(0) += 1;
+            }
+            inst.for_each_use(|v| {
+                *use_counts.entry(v).or_insert(0) += 1;
+            });
+        }
+        match bb.term {
+            Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+                *use_counts.entry(v).or_insert(0) += 1;
+            }
+            Terminator::Switch(_) => return None,
+            _ => {}
+        }
+    }
+
+    let mut slot_vreg = HashMap::new();
+    let mut immutable_slots = HashSet::new();
+    let mut slot_frame = HashMap::new();
+    let mut mem_param_slots: Vec<(SlotId, FrameSlotId, VReg)> = Vec::new();
+
+    for (idx, local) in func.locals.iter().enumerate() {
+        let escaped = addr_taken.contains(&local.id);
+        let is_param = idx < func.param_count;
+        if is_param {
+            let w = is_scalar_1_or_2(program, &local.ty)?;
+            if let Some(loc) = abi_param_loc(program, func, fa, idx) {
+                if escaped {
+                    let fsid = vmir.new_frame_slot(
+                        program.type_size(&local.ty).max(1),
+                        FrameSlotKind::Local(local.id),
+                        local.name.clone(),
+                        true,
+                    );
+                    slot_frame.insert(local.id, fsid);
+                    let pv = vmir.new_vreg(match w {
+                        VRegWidth::W8 => RegClass::Any8,
+                        VRegWidth::W16 => RegClass::Any16,
+                    });
+                    vmir.entry_params.push((pv, loc));
+                    slot_vreg.insert(local.id, pv);
+                } else {
+                    let home = vmir.new_frame_slot(
+                        program.type_size(&local.ty).max(1),
+                        FrameSlotKind::Local(local.id),
+                        local.name.clone(),
+                        false,
+                    );
+                    let v = vmir.new_vreg(match w {
+                        VRegWidth::W8 => RegClass::Any8,
+                        VRegWidth::W16 => RegClass::Any16,
+                    });
+                    vmir.vregs[v.0 as usize].home_slot = Some(home);
+                    vmir.entry_params.push((v, loc));
+                    slot_vreg.insert(local.id, v);
+                    if store_counts.get(&local.id).copied().unwrap_or(0) == 0 {
+                        immutable_slots.insert(local.id);
+                    }
+                }
+            } else {
+                // Parameter passed via Uchiguri memory parameter slot (e.g. param 1+ of `pub fn`).
+                // Pin its frame slot so `uchiguri` exports its exact address in `layout.slot_addrs`.
+                let fsid = vmir.new_frame_slot(
+                    program.type_size(&local.ty).max(1),
+                    FrameSlotKind::Local(local.id),
+                    local.name.clone(),
+                    true,
+                );
+                if escaped {
+                    slot_frame.insert(local.id, fsid);
+                } else {
+                    let v = vmir.new_vreg(match w {
+                        VRegWidth::W8 => RegClass::Any8,
+                        VRegWidth::W16 => RegClass::Any16,
+                    });
+                    vmir.vregs[v.0 as usize].home_slot = Some(fsid);
+                    slot_vreg.insert(local.id, v);
+                    mem_param_slots.push((local.id, fsid, v));
+                    if store_counts.get(&local.id).copied().unwrap_or(0) == 0 {
+                        immutable_slots.insert(local.id);
+                    }
+                }
+            }
+        } else if !escaped && let Some(w) = is_scalar_1_or_2(program, &local.ty) {
+            let home = vmir.new_frame_slot(
+                program.type_size(&local.ty).max(1),
+                FrameSlotKind::Local(local.id),
+                local.name.clone(),
+                false,
+            );
+            let v = vmir.new_vreg(match w {
+                VRegWidth::W8 => RegClass::Any8,
+                VRegWidth::W16 => RegClass::Any16,
+            });
+            vmir.vregs[v.0 as usize].home_slot = Some(home);
+            slot_vreg.insert(local.id, v);
+            // Immutable if stored only once in entry block 0.
+            let stores_in_entry = func.blocks[0]
+                .insts
+                .iter()
+                .filter(|i| matches!(i, IrInst::StoreLocal { slot, .. } if *slot == local.id))
+                .count();
+            if store_counts.get(&local.id).copied().unwrap_or(0) == 1 && stores_in_entry == 1 {
+                immutable_slots.insert(local.id);
+            }
+        } else {
+            let sz = program.type_size(&local.ty).max(1);
+            let fsid =
+                vmir.new_frame_slot(sz, FrameSlotKind::Local(local.id), local.name.clone(), true);
+            slot_frame.insert(local.id, fsid);
+        }
+    }
+
+    let mut bb_map = HashMap::new();
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        bb_map.insert(bb.id, VBlockId(bi as u32));
+    }
+
+    // Identify `LoadLocal` values whose transitive uses stay in the same block and finish
+    // before any later `StoreLocal` to the same slot (enabling zero-copy direct VReg binding).
+    let mut def_bb: HashMap<ValueId, usize> = HashMap::new();
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        for inst in &bb.insts {
+            if let Some(d) = inst.dst() {
+                def_bb.insert(d, bi);
+            }
+        }
+    }
+    let mut used_outside_def_bb: HashSet<ValueId> = HashSet::new();
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        for inst in &bb.insts {
+            inst.for_each_use(|v| {
+                if def_bb.get(&v).copied() != Some(bi) {
+                    used_outside_def_bb.insert(v);
+                }
+            });
+        }
+        match bb.term {
+            Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+                if def_bb.get(&v).copied() != Some(bi) {
+                    used_outside_def_bb.insert(v);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut direct_load_vals: HashSet<ValueId> = HashSet::new();
+    for bb in &func.blocks {
+        let mut last_use: HashMap<ValueId, usize> = HashMap::new();
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            inst.for_each_use(|v| {
+                last_use.insert(v, ii);
+            });
+        }
+        match bb.term {
+            Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+                last_use.insert(v, bb.insts.len());
+            }
+            _ => {}
+        }
+        // Propagate transitive last-use back through lazy/zero-copy bindings (`FieldAddr`,
+        // `IndexAddr`, same-width `Cast`) so a derived `IndexedPtr` never outlives a later store.
+        let mut trans_outside = used_outside_def_bb.clone();
+        for inst in bb.insts.iter().rev() {
+            match inst {
+                IrInst::FieldAddr { dst, base, .. }
+                | IrInst::IndexAddr { dst, base, .. }
+                | IrInst::Cast { dst, val: base, .. } => {
+                    if trans_outside.contains(dst) {
+                        trans_outside.insert(*base);
+                    }
+                    if let Some(&du) = last_use.get(dst) {
+                        let entry = last_use.entry(*base).or_insert(du);
+                        if du > *entry {
+                            *entry = du;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut slot_stores: HashMap<SlotId, Vec<usize>> = HashMap::new();
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            if let IrInst::StoreLocal { slot, .. } = inst {
+                slot_stores.entry(*slot).or_default().push(ii);
+            }
+        }
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            if let IrInst::LoadLocal { dst, slot, .. } = inst
+                && slot_vreg.contains_key(slot)
+                && !slot_frame.contains_key(slot)
+                && !trans_outside.contains(dst)
+            {
+                let lu = last_use.get(dst).copied().unwrap_or(ii);
+                let overwritten_before_lu = slot_stores
+                    .get(slot)
+                    .is_some_and(|st| st.iter().any(|&si| si > ii && si < lu));
+                if !overwritten_before_lu {
+                    direct_load_vals.insert(*dst);
+                }
+            }
+        }
+    }
+
+    let mut ctx = IselCtx {
+        program,
+        func,
+        all_fns,
+        fn_clobbers,
+        check_bounds,
+        check_overflow,
+        can_use_index,
+        vmir,
+        slot_vreg,
+        immutable_slots,
+        slot_frame,
+        vals: HashMap::new(),
+        val_width: HashMap::new(),
+        bb_map,
+        use_counts,
+        direct_load_vals,
+        mem_param_slots,
+    };
+
+    ctx.lower_all_blocks()?;
+    Some(ctx.vmir)
+}
+
+impl<'a> IselCtx<'a> {
+    fn global_sym(&self, gid: u32, offset: i16) -> SymExpr {
+        let g = &self.program.globals[gid as usize];
+        let name = if g.in_rom || g.is_extern {
+            g.name.clone()
+        } else {
+            format!("__aun_vmir_g{gid}")
+        };
+        if offset == 0 {
+            SymExpr::Sym(name)
+        } else {
+            SymExpr::SymOffset(name, offset)
+        }
+    }
+
+    fn materialize_vreg(&mut self, vid: ValueId, insts: &mut Vec<VmirInst>) -> Option<VReg> {
+        let binding = self.vals.get(&vid)?.clone();
+        match binding {
+            ValBinding::VReg(v) => Some(v),
+            ValBinding::Const8(b) => {
+                let dst = self.vmir.new_vreg(RegClass::Any8);
+                insts.push(VmirInst::Const8 { dst, val: b });
+                Some(dst)
+            }
+            ValBinding::Const16(w) => {
+                let dst = self.vmir.new_vreg(RegClass::Any16);
+                insts.push(VmirInst::Const16 {
+                    dst,
+                    val: SymExpr::Addr(w),
+                });
+                Some(dst)
+            }
+            ValBinding::GlobalAddr(gid, off) => {
+                let dst = self.vmir.new_vreg(RegClass::Any16);
+                let sym = self.global_sym(gid, off);
+                insts.push(VmirInst::Const16 { dst, val: sym });
+                Some(dst)
+            }
+            ValBinding::FrameAddr(sid, off) => {
+                let dst = self.vmir.new_vreg(RegClass::Any16);
+                insts.push(VmirInst::FrameAddr {
+                    dst,
+                    slot: sid,
+                    offset: off,
+                });
+                Some(dst)
+            }
+            ValBinding::IndexedPtr(base, disp) => {
+                let off = u16::try_from(disp).ok()?;
+                Some(self.emit_ptr_add_const(base, off, insts))
+            }
+        }
+    }
+
+    fn emit_ptr_add_const(&mut self, base: VReg, off: u16, insts: &mut Vec<VmirInst>) -> VReg {
+        if off == 0 {
+            return base;
+        }
+        if off <= 3 {
+            let mut cur = base;
+            for _ in 0..off {
+                let next = self.vmir.new_vreg(RegClass::Any16);
+                insts.push(VmirInst::Inc16 {
+                    dst: next,
+                    src: cur,
+                });
+                cur = next;
+            }
+            cur
+        } else {
+            let c = self.vmir.new_vreg(RegClass::BcDe16);
+            insts.push(VmirInst::Const16 {
+                dst: c,
+                val: SymExpr::Addr(off),
+            });
+            let out = self.vmir.new_vreg(RegClass::Ptr16);
+            insts.push(VmirInst::Add16 {
+                dst: out,
+                lhs: base,
+                rhs: c,
+            });
+            out
+        }
+    }
+
+    fn const_u8_in_bb(&self, bb: &BasicBlock, vid: ValueId) -> Option<u8> {
+        if let Some(ValBinding::Const8(b)) = self.vals.get(&vid) {
+            return Some(*b);
+        }
+        bb.insts.iter().find_map(|i| match i {
+            IrInst::ConstInt {
+                dst,
+                ty: IrType::Int(IntType::U8 | IntType::I8),
+                val,
+            } if *dst == vid => Some(*val as u8),
+            _ => None,
+        })
+    }
+
+    fn materialize_acc8(&mut self, vid: ValueId, insts: &mut Vec<VmirInst>) -> Option<VReg> {
+        let binding = self.vals.get(&vid)?.clone();
+        match binding {
+            ValBinding::Const8(b) => {
+                let dst = self.vmir.new_vreg(RegClass::Acc8);
+                insts.push(VmirInst::Const8 { dst, val: b });
+                Some(dst)
+            }
+            ValBinding::VReg(v) => {
+                let acc = self.vmir.new_vreg(RegClass::Acc8);
+                insts.push(VmirInst::Mov8 { dst: acc, src: v });
+                Some(acc)
+            }
+            _ => None,
+        }
+    }
+
+    fn materialize_vop8(&mut self, vid: ValueId) -> Option<VOp8> {
+        let binding = self.vals.get(&vid)?.clone();
+        match binding {
+            ValBinding::Const8(b) => Some(VOp8::Imm(b)),
+            ValBinding::VReg(v) => Some(VOp8::VReg(v)),
+            _ => None,
+        }
+    }
+
+    fn lower_all_blocks(&mut self) -> Option<()> {
+        // Initialize any escaped register entry parameters into their pinned frame slots and load
+        // any Uchiguri memory-passed parameters into their persistent VRegs at bb0 start.
+        let mut entry_prefix: Vec<VmirInst> = Vec::new();
+        for local in self.func.locals.iter().take(self.func.param_count) {
+            if let Some(&fsid) = self.slot_frame.get(&local.id)
+                && let Some(&pv) = self.slot_vreg.get(&local.id)
+            {
+                match self.vmir.vregs[pv.0 as usize].width {
+                    VRegWidth::W8 => {
+                        let a = self.vmir.new_vreg(RegClass::Acc8);
+                        entry_prefix.push(VmirInst::Mov8 { dst: a, src: pv });
+                        entry_prefix.push(VmirInst::StoreFrame8 {
+                            slot: fsid,
+                            offset: 0,
+                            src: a,
+                        });
+                    }
+                    VRegWidth::W16 => {
+                        entry_prefix.push(VmirInst::StoreFrame16 {
+                            slot: fsid,
+                            offset: 0,
+                            src: pv,
+                        });
+                    }
+                }
+            }
+        }
+        let mem_params = std::mem::take(&mut self.mem_param_slots);
+        for (_, fsid, v) in mem_params {
+            match self.vmir.vregs[v.0 as usize].width {
+                VRegWidth::W8 => {
+                    let a = self.vmir.new_vreg(RegClass::Acc8);
+                    entry_prefix.push(VmirInst::LoadFrame8 {
+                        dst: a,
+                        slot: fsid,
+                        offset: 0,
+                    });
+                    entry_prefix.push(VmirInst::Mov8 { dst: v, src: a });
+                }
+                VRegWidth::W16 => {
+                    entry_prefix.push(VmirInst::LoadFrame16 {
+                        dst: v,
+                        slot: fsid,
+                        offset: 0,
+                    });
+                }
+            }
+        }
+
+        // Visit reachable blocks in RPO order so dominating SSA ValueIds are always lowered
+        // before their cross-block uses, while preserving block layout order (`blocks[0]` entry).
+        let mir_cfg = aun_ir::cfg::Cfg::build(self.func);
+        let n_blocks = self.func.blocks.len();
+        let mut lowered: Vec<Option<VmirBlock>> = vec![None; n_blocks];
+
+        for &bi in mir_cfg.rpo_indices() {
+            let bb = &self.func.blocks[bi];
+            let vbid = self.bb_map[&bb.id];
+            let mut insts = if bi == 0 {
+                std::mem::take(&mut entry_prefix)
+            } else {
+                Vec::new()
+            };
+
+            let fused_branch_cmp = self.detect_fused_branch_cmp(bb);
+            let fused_djnz = self.detect_fused_djnz(bb);
+            let skip_indices: HashSet<usize> = match &fused_djnz {
+                Some(dj) => dj.skip_insts.iter().copied().collect(),
+                None => match &fused_branch_cmp {
+                    Some(fc) => {
+                        let mut s = HashSet::new();
+                        s.insert(fc.cmp_idx);
+                        if let Some(ai) = fc.bit_and_idx {
+                            s.insert(ai);
+                        }
+                        s
+                    }
+                    None => HashSet::new(),
+                },
+            };
+
+            for (ii, inst) in bb.insts.iter().enumerate() {
+                if skip_indices.contains(&ii) {
+                    continue;
+                }
+                self.lower_inst(inst, &mut insts)?;
+            }
+
+            let term = if let Some(dj) = fused_djnz {
+                let sv = self.slot_vreg[&dj.slot];
+                VmirTerm::Djnz {
+                    counter_in: sv,
+                    counter_out: sv,
+                    target: self.bb_map[&dj.target_bb],
+                    fallthrough: self.bb_map[&dj.fallthrough_bb],
+                }
+            } else if let Some(fc) = fused_branch_cmp {
+                if let Some((val, bit, cond)) = fc.bit_test {
+                    let vx = self.materialize_vreg(val, &mut insts)?;
+                    insts.push(VmirInst::Bit {
+                        bit,
+                        target: VOp8::VReg(vx),
+                    });
+                    VmirTerm::CondJump {
+                        cond,
+                        then_bb: self.bb_map[&fc.then_bb],
+                        else_bb: self.bb_map[&fc.else_bb],
+                    }
+                } else {
+                    self.emit_fused_branch_cmp(
+                        &bb.insts[fc.cmp_idx],
+                        fc.then_bb,
+                        fc.else_bb,
+                        &mut insts,
+                    )?
+                }
+            } else {
+                self.lower_terminator(&bb.term, &mut insts)?
+            };
+
+            lowered[bi] = Some(VmirBlock {
+                id: vbid,
+                label: None,
+                insts,
+                term,
+            });
+        }
+
+        self.vmir.blocks = lowered.into_iter().flatten().collect();
+        Some(())
+    }
+
+    fn lower_terminator(
+        &mut self,
+        term: &Terminator,
+        insts: &mut Vec<VmirInst>,
+    ) -> Option<VmirTerm> {
+        match *term {
+            Terminator::Goto(target) => Some(VmirTerm::Jump(self.bb_map[&target])),
+            Terminator::Branch {
+                cond,
+                then_bb,
+                else_bb,
+            } => {
+                let a = self.materialize_acc8(cond, insts)?;
+                insts.push(VmirInst::Alu8 {
+                    op: AluOp8::Or,
+                    dst: None,
+                    lhs: a,
+                    rhs: VOp8::VReg(a),
+                });
+                Some(VmirTerm::CondJump {
+                    cond: Cond::NZ,
+                    then_bb: self.bb_map[&then_bb],
+                    else_bb: self.bb_map[&else_bb],
+                })
+            }
+            Terminator::Return(val) => {
+                let mut vals = Vec::new();
+                if let Some(v) = val {
+                    let loc = abi_ret_loc(self.program, &self.func.ret_ty)??;
+                    let vr = self.materialize_vreg(v, insts)?;
+                    vals.push((vr, loc));
+                }
+                Some(VmirTerm::Ret { cond: None, vals })
+            }
+            Terminator::Unreachable => Some(VmirTerm::Unreachable),
+            Terminator::Switch(_) => None,
+        }
+    }
+}
