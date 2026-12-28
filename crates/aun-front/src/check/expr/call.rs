@@ -1493,13 +1493,22 @@ impl<'a> FnLowerer<'a> {
             && let Some(target_cs) = &target.clobbers
         {
             // Aun functions may clobber caller-saved registers AF, BC, DE, HL (IX is preserved
-            // for address-taken functions), plus any Z80 shadow registers opted in via target
-            // `allow_regs(...)`.
+            // for address-taken functions), plus any Z80 shadow registers explicitly opted in via
+            // target `allow_regs(...)` or per-function `#[allow_regs(...)]`.
             let mut needed_regs: Vec<String> =
                 vec!["AF".into(), "BC".into(), "DE".into(), "HL".into()];
             if let Some(td) = &self.checker.program.target {
                 for r in &td.allow_regs {
                     if aun_ir::backend::is_z80_shadow_reg(r) {
+                        needed_regs.push(r.clone());
+                    }
+                }
+            }
+            if let Some(f) = self.checker.program.functions.get(fn_sig.id as usize) {
+                for r in &f.allow_regs {
+                    if aun_ir::backend::is_z80_shadow_reg(r)
+                        && !needed_regs.iter().any(|x| x.eq_ignore_ascii_case(r))
+                    {
                         needed_regs.push(r.clone());
                     }
                 }

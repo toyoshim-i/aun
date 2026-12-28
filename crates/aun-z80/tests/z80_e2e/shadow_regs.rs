@@ -407,7 +407,7 @@ fn normal_isr_emits_minimal_shadow_save_and_restores_all_shadow_regs() {
 }
 
 #[test]
-fn no_shadow_regs_flag_disables_all_shadow_emission_and_rejects_opt_ins() {
+fn no_shadow_regs_default_precedence_and_local_overrides_on_z80_vm() {
     // 1. Omitted-clobbers extern in normal ISR under `--no-shadow-regs` emits ZERO shadow saves.
     let src_opaque = r#"
         target pc88 : z80 {
@@ -429,8 +429,7 @@ fn no_shadow_regs_flag_disables_all_shadow_emission_and_rejects_opt_ins() {
         "--no-shadow-regs must suppress shadow save/restore:\n{isr_asm}"
     );
 
-    // 2. Without explicit `allow_regs(...)`, `#[requires(di)]` emits zero `exx` in both default
-    //    and `--no-shadow-regs` builds (legacy automatic DI-leaf `exx` magic is retired).
+    // 2. Under `--no-shadow-regs`, normal code without local overrides emits ZERO `exx`.
     let src_di = r#"
         static mut A: [u8; 32] = [0u8; 32];
         static mut B: [u8; 32] = [0u8; 32];
@@ -452,13 +451,6 @@ fn no_shadow_regs_flag_disables_all_shadow_emission_and_rejects_opt_ins() {
         pub fn main() -> u8 { critical { mix(16u8) } }
     "#;
     let prog_di = aun_front::compile_str(0, src_di).unwrap();
-    let out_di_default =
-        aun_z80::compile_z80_with_options(&prog_di, &[], CompileOptions::release()).unwrap();
-    assert!(
-        !out_di_default.asm_listing.contains("exx"),
-        "default build without allow_regs must not emit automatic DI-leaf exx:\n{}",
-        out_di_default.asm_listing
-    );
     let out_di = aun_z80::compile_z80_with_options(&prog_di, &[], no_shadow.clone()).unwrap();
     assert!(
         !out_di.asm_listing.contains("exx"),
@@ -466,7 +458,8 @@ fn no_shadow_regs_flag_disables_all_shadow_emission_and_rejects_opt_ins() {
         out_di.asm_listing
     );
 
-    // 3. Rejects target `allow_regs(AF')` and `using(shadow)`.
+    // 3. Local overrides (`target allow_regs`, per-fn `#[allow_regs]`, and `using(shadow)`)
+    //    succeed and take precedence locally even when `--no-shadow-regs` sets default main-only!
     let src_allow = r#"
         target pc88 : z80 {
             space MainRam @ 0x0100..0x7FFF;
@@ -475,11 +468,8 @@ fn no_shadow_regs_flag_disables_all_shadow_emission_and_rejects_opt_ins() {
         pub fn main() {}
     "#;
     let prog_allow = aun_front::compile_str(0, src_allow).unwrap();
-    assert!(
-        aun_z80::compile_z80_with_options(&prog_allow, &[], no_shadow.clone())
-            .unwrap_err()
-            .contains("--no-shadow-regs")
-    );
+    aun_z80::compile_z80_with_options(&prog_allow, &[], no_shadow.clone())
+        .expect("target allow_regs overrides --no-shadow-regs");
 
     let src_isr = r#"
         target pc88 : z80 {
@@ -491,11 +481,177 @@ fn no_shadow_regs_flag_disables_all_shadow_emission_and_rejects_opt_ins() {
         pub fn main() {}
     "#;
     let prog_isr = aun_front::compile_str(0, src_isr).unwrap();
+    let out_isr = aun_z80::compile_z80_with_options(&prog_isr, &[], no_shadow.clone())
+        .expect("using(shadow) overrides --no-shadow-regs");
+    let isr_shadow_asm = extract_fn_asm(&out_isr.asm_listing, "on_vrtc");
     assert!(
-        aun_z80::compile_z80_with_options(&prog_isr, &[], no_shadow)
-            .unwrap_err()
-            .contains("--no-shadow-regs")
+        isr_shadow_asm.contains("exx") && isr_shadow_asm.contains("ex af, af'"),
+        "using(shadow) under --no-shadow-regs must still emit shadow bank swap:\n{isr_shadow_asm}"
     );
+
+    // 4. Per-function and module `#[allow_regs(AF', BC', DE', HL')]` override `--no-shadow-regs`
+    //    locally while unannotated siblings stay main-bank only; in default mode (shadow-ON),
+    //    unannotated high-pressure loops also automatically adopt shadow registers!
+    let src_per_fn = r#"
+        target pc88 : z80 {
+            space MainRam @ 0x0100..0x7FFF;
+        }
+
+        #[inline(never)]
+        #[allow_regs(AF', BC', DE', HL')]
+        fn hot_allowed(n: u8) -> u8 {
+            let mut a: u8 = 1u8;
+            let mut b: u8 = 3u8;
+            let mut c: u8 = 5u8;
+            let mut d: u8 = 7u8;
+            let mut e: u8 = 11u8;
+            let mut f: u8 = 13u8;
+            let mut acc: u8 = 0u8;
+            let mut i: u8 = 0u8;
+            while i < n {
+                a = a +% 1u8;
+                b = b +% 2u8;
+                c = c +% 3u8;
+                d = d +% 4u8;
+                e = e +% 5u8;
+                f = f +% 6u8;
+                acc = acc +% (a ^ b) +% (c ^ d) +% (e ^ f);
+                i = i +% 1u8;
+            }
+            acc
+        }
+
+        #[allow_regs(AF', BC', DE', HL')]
+        mod shadow_mod {
+            #[inline(never)]
+            pub fn mod_allowed(n: u8) -> u8 {
+                let mut a: u8 = 1u8;
+                let mut b: u8 = 3u8;
+                let mut c: u8 = 5u8;
+                let mut d: u8 = 7u8;
+                let mut e: u8 = 11u8;
+                let mut f: u8 = 13u8;
+                let mut acc: u8 = 0u8;
+                let mut i: u8 = 0u8;
+                while i < n {
+                    a = a +% 1u8;
+                    b = b +% 2u8;
+                    c = c +% 3u8;
+                    d = d +% 4u8;
+                    e = e +% 5u8;
+                    f = f +% 6u8;
+                    acc = acc +% (a ^ b) +% (c ^ d) +% (e ^ f);
+                    i = i +% 1u8;
+                }
+                acc
+            }
+        }
+
+        #[inline(never)]
+        fn plain_main_only(n: u8) -> u8 {
+            let mut a: u8 = 1u8;
+            let mut b: u8 = 3u8;
+            let mut c: u8 = 5u8;
+            let mut d: u8 = 7u8;
+            let mut e: u8 = 11u8;
+            let mut f: u8 = 13u8;
+            let mut acc: u8 = 0u8;
+            let mut i: u8 = 0u8;
+            while i < n {
+                a = a +% 1u8;
+                b = b +% 2u8;
+                c = c +% 3u8;
+                d = d +% 4u8;
+                e = e +% 5u8;
+                f = f +% 6u8;
+                acc = acc +% (a ^ b) +% (c ^ d) +% (e ^ f);
+                i = i +% 1u8;
+            }
+            acc
+        }
+
+        pub fn main() -> u8 {
+            let r0 = hot_allowed(8u8);
+            let r1 = shadow_mod::mod_allowed(8u8);
+            let r2 = plain_main_only(8u8);
+            if r0 == r1 && r1 == r2 { r0 } else { 0xFFu8 }
+        }
+    "#;
+    let prog_per_fn = aun_front::compile_str(0, src_per_fn).unwrap();
+    let out_per_fn = aun_z80::compile_z80_with_options(
+        &prog_per_fn,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x8000,
+            no_shadow_regs: true,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("per-fn #[allow_regs] under --no-shadow-regs");
+    let hot_asm = extract_fn_asm(&out_per_fn.asm_listing, "hot_allowed");
+    let mod_asm = extract_fn_asm(&out_per_fn.asm_listing, "shadow_mod__mod_allowed");
+    let plain_asm = extract_fn_asm(&out_per_fn.asm_listing, "plain_main_only");
+    assert!(
+        hot_asm.contains("exx") || hot_asm.contains("ex af, af'"),
+        "per-fn #[allow_regs] must override --no-shadow-regs:\n{hot_asm}"
+    );
+    assert!(
+        mod_asm.contains("exx") || mod_asm.contains("ex af, af'"),
+        "module #[allow_regs] must propagate and override --no-shadow-regs:\n{mod_asm}"
+    );
+    assert!(
+        !plain_asm.contains("exx") && !plain_asm.contains("ex af, af'"),
+        "unannotated sibling under --no-shadow-regs must remain main-bank only:\n{plain_asm}"
+    );
+
+    // Default build (no --no-shadow-regs): plain_main_only also automatically benefits from shadow regs!
+    let out_default = aun_z80::compile_z80_with_options(
+        &prog_per_fn,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x8000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("default shadow-ON build");
+    let plain_default_asm = extract_fn_asm(&out_default.asm_listing, "plain_main_only");
+    assert!(
+        plain_default_asm.contains("exx") || plain_default_asm.contains("ex af, af'"),
+        "default shadow-ON build should automatically use shadow regs on high-pressure loop:\n{plain_default_asm}"
+    );
+
+    // Execute both builds on Z80 VM and verify exact identical output.
+    let mut expected: u8 = 0;
+    let (mut a, mut b, mut c, mut d, mut e, mut f) = (1u8, 3u8, 5u8, 7u8, 11u8, 13u8);
+    for _ in 0..8 {
+        a = a.wrapping_add(1);
+        b = b.wrapping_add(2);
+        c = c.wrapping_add(3);
+        d = d.wrapping_add(4);
+        e = e.wrapping_add(5);
+        f = f.wrapping_add(6);
+        expected = expected
+            .wrapping_add(a ^ b)
+            .wrapping_add(c ^ d)
+            .wrapping_add(e ^ f);
+    }
+    for (label, out) in [
+        ("--no-shadow-regs + #[allow_regs]", &out_per_fn),
+        ("default shadow-ON", &out_default),
+    ] {
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        cpu.call(&mut hal, out.code_origin, 0, 200_000);
+        assert_eq!(
+            cpu.a, expected,
+            "{label}: Z80 VM result mismatch:\n{}",
+            out.asm_listing
+        );
+    }
 }
 
 #[test]
@@ -686,8 +842,15 @@ fn aun_allow_regs_shadow_improves_high_pressure_loop_over_non_shadow_on_z80_vm()
     );
 
     let prog_main = aun_front::compile_str(0, &src_main).expect("front main");
-    let out_main = aun_z80::compile_z80_with_options(&prog_main, &[], CompileOptions::release())
-        .expect("z80 main");
+    let out_main = aun_z80::compile_z80_with_options(
+        &prog_main,
+        &[],
+        CompileOptions {
+            no_shadow_regs: true,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 main");
     let prog_sh = aun_front::compile_str(0, &src_shadow).expect("front shadow");
     let out_sh = aun_z80::compile_z80_with_options(&prog_sh, &[], CompileOptions::release())
         .expect("z80 shadow");
@@ -919,7 +1082,15 @@ fn aun_vmir_shadow_four_streams_beats_non_shadow_on_z80_vm() {
         ram_base: 0x8000,
         ..CompileOptions::release()
     };
-    let out_main = aun_z80::compile_z80_with_options(&prog_main, &[], opts.clone()).expect("main");
+    let out_main = aun_z80::compile_z80_with_options(
+        &prog_main,
+        &[],
+        CompileOptions {
+            no_shadow_regs: true,
+            ..opts.clone()
+        },
+    )
+    .expect("main");
     let out_sh = aun_z80::compile_z80_with_options(&prog_sh, &[], opts).expect("shadow");
 
     let asm_main = extract_fn_asm(&out_main.asm_listing, "mix_four_streams");

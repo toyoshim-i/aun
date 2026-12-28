@@ -271,6 +271,7 @@ impl Parser {
                                 TokenKind::Percent => arg.push('%'),
                                 TokenKind::Plus => arg.push('+'),
                                 TokenKind::Minus => arg.push('-'),
+                                TokenKind::Prime => arg.push('\''),
                                 _ => {}
                             }
                         }

@@ -447,6 +447,8 @@ fn compute_blob_disk_key(
         h.update_str(&format!("{sorted_unroll:?}"));
         h.update_str(&format!("{:?}", f.blocks));
         h.update_str(&format!("{:?}", env.program.fn_opt_goal(f.id)));
+        h.update_str(&format!("{:?}", f.allow_regs));
+        h.update_bool(env.opts.no_shadow_regs);
         h.update_bool(f.is_fixed_abi);
         h.update_str(&format!("{:?}", f.fixed_abi_stack_params));
         h.update_str(effective_fn_alias(f).as_deref().unwrap_or(""));

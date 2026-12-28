@@ -52,6 +52,21 @@ impl RegAllocConfig {
             allowed_shadow_mask: eff_shadow,
         }
     }
+
+    /// Derives allocator capabilities for a specific `func`, honoring per-function `#[allow_regs(...)]`.
+    pub fn from_features_for_fn(
+        features: Z80FeatureSet,
+        func: &aun_ir::IrFunction,
+        reserved_ix: bool,
+        reserved_iy: bool,
+    ) -> Self {
+        Self {
+            has_index_regs: features.has_index_regs,
+            reserved_ix,
+            reserved_iy,
+            allowed_shadow_mask: features.fn_allowed_shadow_mask(func),
+        }
+    }
 }
 
 /// Diagnostic counters reported by [`allocate_vregs`].

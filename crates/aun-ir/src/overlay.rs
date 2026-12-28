@@ -1338,6 +1338,7 @@ mod tests {
             requires_di: false,
             interrupt_source: None,
             isr_using: None,
+            allow_regs: Vec::new(),
             cycle_budget: None,
             overlay_state: None,
             owner_state: None,

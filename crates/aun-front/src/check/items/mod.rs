@@ -1,4 +1,5 @@
 mod const_eval;
+mod extern_asm;
 mod functions;
 mod types;
 
@@ -409,10 +410,20 @@ impl Checker {
                                     ),
                                     t.span,
                                 );
+                            } else if aun_ir::backend::is_z80_shadow_reg(reg) {
+                                if !variant.has_shadow_regs() {
+                                    self.error(
+                                        format!(
+                                            "target `z80({})` does not have shadow registers; `reserved_regs({reg})` is not supported",
+                                            aun_ir::TargetCpu::Z80(variant).canonical_variant()
+                                        ),
+                                        t.span,
+                                    );
+                                }
                             } else if !reg.eq_ignore_ascii_case("iy") {
                                 self.error(
                                     format!(
-                                        "z80 backend currently only enforces `reserved_regs(IY)`; reserving `{reg}` is not yet supported"
+                                        "z80 backend currently only enforces `reserved_regs(...)` for `IY` and shadow registers (`AF'`, `BC'`, `DE'`, `HL'`); reserving `{reg}` is not yet supported"
                                     ),
                                     t.span,
                                 );

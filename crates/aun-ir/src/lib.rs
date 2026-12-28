@@ -1403,6 +1403,7 @@ pub struct IrFunction {
     /// Explicit interrupt priority override for `#[interrupt(Src, prio = N)]`.
     pub isr_priority: Option<u8>,
     pub isr_using: Option<u8>,
+    pub allow_regs: Vec<String>,
     pub requires_banks: Vec<String>,
     pub requires_di: bool,
     pub overlay_state: Option<(String, String)>,
@@ -1460,6 +1461,7 @@ impl Default for IrFunction {
             isr_entry: None,
             isr_priority: None,
             isr_using: None,
+            allow_regs: Vec::new(),
             requires_banks: Vec::new(),
             requires_di: false,
             overlay_state: None,

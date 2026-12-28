@@ -200,24 +200,23 @@ impl Resolver {
                         ));
                         continue;
                     };
-                    // Propagate `#[fixed_rounding(...)]` from enclosing `mod` to inner `fn`/`mod`
-                    // items that do not override it.
-                    if let Some(fr_attr) =
-                        attrs.iter().find(|a| a.name == "fixed_rounding").cloned()
-                    {
-                        for it in &mut inner {
-                            match it {
-                                Item::Fn(f)
-                                    if !f.attrs.iter().any(|a| a.name == "fixed_rounding") =>
-                                {
-                                    f.attrs.push(fr_attr.clone());
+                    // Propagate `#[fixed_rounding(...)]` and `#[allow_regs(...)]` from
+                    // enclosing `mod` to inner `fn`/`mod` items that do not override them.
+                    for prop_name in ["fixed_rounding", "allow_regs"] {
+                        if let Some(prop_attr) = attrs.iter().find(|a| a.name == prop_name).cloned()
+                        {
+                            for it in &mut inner {
+                                match it {
+                                    Item::Fn(f) if !f.attrs.iter().any(|a| a.name == prop_name) => {
+                                        f.attrs.push(prop_attr.clone());
+                                    }
+                                    Item::Mod { attrs: mattrs, .. }
+                                        if !mattrs.iter().any(|a| a.name == prop_name) =>
+                                    {
+                                        mattrs.push(prop_attr.clone());
+                                    }
+                                    _ => {}
                                 }
-                                Item::Mod { attrs: mattrs, .. }
-                                    if !mattrs.iter().any(|a| a.name == "fixed_rounding") =>
-                                {
-                                    mattrs.push(fr_attr.clone());
-                                }
-                                _ => {}
                             }
                         }
                     }

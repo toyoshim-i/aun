@@ -1651,14 +1651,14 @@ impl ProgramAnalysis {
             }
             unlock_bc_for_intra_block_16bit_spills(program, &fns, &mut fn_clobbers);
 
-            // Phase 4.4.3d: When target opts into shadow registers via `allow_regs(...)` (and not
-            // `--no-shadow-regs` / `using(shadow)`), compile eligible high-pressure functions in
-            // bottom-up call-graph order via unified VMIR + shadow-bank allocation, feeding exact
-            // 16-bit clobbers back into WPO-IPRA (including normal `#[interrupt]` ISRs).
+            // Phase 4.4.3d / Shadow-default: When shadow registers are available (default-ON on
+            // standard `z80` unless `--no-shadow-regs` or `using(shadow)`, or explicitly opted in
+            // via target `allow_regs(...)` / per-function `#[allow_regs(...)]`), compile eligible
+            // high-pressure functions in bottom-up call-graph order via unified VMIR + shadow-bank
+            // allocation, feeding exact 16-bit clobbers back into WPO-IPRA.
             let mut vmir_fns: HashMap<u32, crate::vmir::isel::VmirCompiledFn> = HashMap::new();
             if let Ok(features) = crate::features::Z80FeatureSet::resolve(program, opts)
-                && features.allowed_shadow_mask != RegMask::NONE
-                && !features.has_using_shadow_isr
+                && features.any_fn_allows_shadow(program)
             {
                 let iy_reserved = program
                     .target
@@ -1689,8 +1689,42 @@ impl ProgramAnalysis {
                 let mut vmir_clobber_overrides: HashMap<u32, RegMask> = HashMap::new();
                 for &fi in &postorder {
                     let func = &program.functions[fi];
-                    let cfg = crate::vmir::regalloc::RegAllocConfig::from_features(
+                    let fn_shadow_mask = features.fn_allowed_shadow_mask(func);
+                    if fn_shadow_mask == RegMask::NONE {
+                        continue;
+                    }
+                    let explicit_opt_in = features.fn_has_explicit_shadow_opt_in(func);
+                    // Preserve `fn(...) clobbers(AF, BC, DE, HL)` ABI contracts for address-taken
+                    // functions unless the user explicitly opted into shadow regs.
+                    if !explicit_opt_in && addr_taken_fns.contains(&fi) {
+                        continue;
+                    }
+                    // Under default-ON shadow mode, only consider hot loop functions without
+                    // specialized legacy `ldir` / `ix_static_*` / `iy_*` idioms that VMIR does
+                    // not yet lower directly.
+                    let fa = &fns[fi];
+                    let mut loop_bbs: HashSet<BlockId> = HashSet::new();
+                    if !explicit_opt_in {
+                        if func.blocks.len() >= 2 {
+                            let cfg = aun_ir::cfg::Cfg::build(func);
+                            for lp in cfg.natural_loops() {
+                                loop_bbs.extend(lp.body.iter().copied());
+                            }
+                        }
+                        // Under default-ON shadow mode, only adopt VMIR+shadow for functions with
+                        // a real loop that do not already rely on mature legacy IX/IY/LDIR
+                        // lowering (which VMIR does not yet emit directly).
+                        if loop_bbs.is_empty()
+                            || fa.uses_ix()
+                            || fa.uses_iy()
+                            || !fa.byte_copy_loops.is_empty()
+                        {
+                            continue;
+                        }
+                    }
+                    let cfg = crate::vmir::regalloc::RegAllocConfig::from_features_for_fn(
                         features,
+                        func,
                         must_preserve_ix[fi],
                         iy_reserved || !can_use_iy[fi],
                     );
@@ -1709,11 +1743,11 @@ impl ProgramAnalysis {
                             }
                         })
                         .collect();
-                    if let Ok(Some((compiled, _astats, _sstats))) =
+                    if let Ok(Some((compiled, astats, sstats))) =
                         crate::vmir::isel::compile_mir_fn_via_vmir(
                             program,
                             func,
-                            &fns[fi],
+                            fa,
                             &fns,
                             &vmir_call_clobbers,
                             &cfg,
@@ -1722,13 +1756,88 @@ impl ProgramAnalysis {
                         )
                         && compiled.clobber_mask.intersects(RegMask::SHADOW_ALL)
                     {
-                        vmir_clobber_overrides.insert(func.id, compiled.clobber_mask);
-                        fn_clobbers = regalloc::compute_fn_clobbers_with_overrides(
-                            program,
-                            &fns,
-                            &vmir_clobber_overrides,
-                        );
-                        vmir_fns.insert(func.id, compiled);
+                        let profitable = if explicit_opt_in {
+                            true
+                        } else {
+                            // Measure non-escaping 1-2B local bytes actively read/written INSIDE
+                            // a natural loop that legacy register allocation left spilled in RAM,
+                            // distinguishing loop-carried (mutated) spills from read-only invariants.
+                            let mut loop_used_slots: HashSet<SlotId> = HashSet::new();
+                            let mut loop_mutated_slots: HashSet<SlotId> = HashSet::new();
+                            for bb in &func.blocks {
+                                if !loop_bbs.contains(&bb.id) {
+                                    continue;
+                                }
+                                for inst in &bb.insts {
+                                    match inst {
+                                        IrInst::LoadLocal { slot, .. } => {
+                                            loop_used_slots.insert(*slot);
+                                        }
+                                        IrInst::StoreLocal { slot, .. } => {
+                                            loop_used_slots.insert(*slot);
+                                            loop_mutated_slots.insert(*slot);
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            let is_legacy_spilled = |s: usize, l: &LocalSlot| -> bool {
+                                let sid = s as SlotId;
+                                let sz = program.type_size(&l.ty);
+                                sz > 0
+                                    && sz <= 2
+                                    && !fa.escaped_locals.get(s).copied().unwrap_or(true)
+                                    && fa.reg_alloc.slot_reg(sid).is_none()
+                                    && !fa.is_ix_slot(sid)
+                                    && !fa.is_ix_alias_slot(sid)
+                                    && fa.iy_param_slot != Some(sid)
+                                    && !fa.is_iy_alias_slot(sid)
+                                    && !fa.is_iy_stepped_slot(sid)
+                                    && !fa.entry_direct_params.contains_key(&sid)
+                                    && !fa.remat_global_slots.contains_key(&sid)
+                            };
+                            let legacy_loop_spilled_bytes: u16 = func
+                                .locals
+                                .iter()
+                                .enumerate()
+                                .filter(|&(s, l)| {
+                                    loop_used_slots.contains(&(s as SlotId))
+                                        && is_legacy_spilled(s, l)
+                                })
+                                .map(|(_, l)| program.type_size(&l.ty))
+                                .sum();
+                            let legacy_loop_mutated_spilled_bytes: u16 = func
+                                .locals
+                                .iter()
+                                .enumerate()
+                                .filter(|&(s, l)| {
+                                    loop_mutated_slots.contains(&(s as SlotId))
+                                        && is_legacy_spilled(s, l)
+                                })
+                                .map(|(_, l)| program.type_size(&l.ty))
+                                .sum();
+                            let saved_bytes =
+                                legacy_loop_spilled_bytes.saturating_sub(compiled.frame_bytes);
+                            let saves_ram = legacy_loop_mutated_spilled_bytes >= 2
+                                && legacy_loop_spilled_bytes >= 3
+                                && ((astats.spills == 0 && saved_bytes >= 2) || saved_bytes >= 3);
+                            // `exx` / `ex af, af'` cost only 1B / 4T vs ~6B / 26T per spilled RAM
+                            // roundtrip; reject pathological bank-switch or cross-bank thrashing.
+                            let low_switch_cost = (sstats.cross_bank_moves_lowered as usize)
+                                <= (saved_bytes as usize).saturating_mul(2) + 2
+                                && (sstats.exx_inserted as usize)
+                                    <= (saved_bytes as usize).saturating_mul(4) + 4;
+                            saves_ram && low_switch_cost
+                        };
+                        if profitable {
+                            vmir_clobber_overrides.insert(func.id, compiled.clobber_mask);
+                            fn_clobbers = regalloc::compute_fn_clobbers_with_overrides(
+                                program,
+                                &fns,
+                                &vmir_clobber_overrides,
+                            );
+                            vmir_fns.insert(func.id, compiled);
+                        }
                     }
                 }
                 // If any VMIR function was adopted, refine legacy callers whose callee clobbers

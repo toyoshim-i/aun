@@ -528,6 +528,7 @@ fn make_test_fn(
         is_reentrant: false,
         interrupt_source: None,
         isr_using: None,
+        allow_regs: Vec::new(),
         requires_banks: Vec::new(),
         requires_di: false,
         overlay_state: None,

@@ -152,18 +152,16 @@ pub(super) fn emit_function(
                 ..Default::default()
             }
         } else {
+            let may_interrupt_shadow = features.any_fn_allows_shadow(program);
             IsrFramePlan {
                 using_shadow: false,
                 save_ix: true,
                 save_iy: true,
-                save_shadow_af: features.has_shadow_regs
+                save_shadow_af: may_interrupt_shadow
                     && fn_clobber_mask.intersects(RegMask::SHADOW_AF),
-                save_shadow_bc: features.has_shadow_regs
-                    && fn_clobber_mask.intersects(RegMask::BC_ALT),
-                save_shadow_de: features.has_shadow_regs
-                    && fn_clobber_mask.intersects(RegMask::DE_ALT),
-                save_shadow_hl: features.has_shadow_regs
-                    && fn_clobber_mask.intersects(RegMask::HL_ALT),
+                save_shadow_bc: may_interrupt_shadow && fn_clobber_mask.intersects(RegMask::BC_ALT),
+                save_shadow_de: may_interrupt_shadow && fn_clobber_mask.intersects(RegMask::DE_ALT),
+                save_shadow_hl: may_interrupt_shadow && fn_clobber_mask.intersects(RegMask::HL_ALT),
             }
         };
         plan.emit_prologue(asm);

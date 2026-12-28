@@ -1701,6 +1701,11 @@ fn inline_functions_with_cost_model_impl(
                     {
                         continue;
                     }
+                    // Preserve per-function `#[allow_regs(...)]` overrides across inlining.
+                    if !callee.allow_regs.is_empty() && caller_snap.allow_regs != callee.allow_regs
+                    {
+                        continue;
+                    }
                     // Avoid auto-inlining a loop-containing callee into a loop-containing
                     // caller (#293): merging two independent loop register sets inflates
                     // cross-block register pressure and spills both loops to RAM.

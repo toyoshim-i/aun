@@ -1470,6 +1470,72 @@ fn z80_shadow_regs_using_shadow_and_sm83_validation() {
             "#,
             "clobbers registers outside",
         ),
+        (
+            "fn #[allow_regs(BC')] + using(shadow) conflict (fn first)",
+            r#"
+                target pc88 : z80 {
+                    space MainRam @ 0x0100..0x7FFF;
+                    interrupt_controller Ic { source Vrtc @ im2(0xF302) {} }
+                }
+                #[allow_regs(BC')]
+                fn hot() {}
+                #[interrupt(Vrtc, using(shadow))]
+                fn on_vrtc() {}
+                pub fn main() { hot(); }
+            "#,
+            "cannot be combined with shadow registers",
+        ),
+        (
+            "fn #[allow_regs(BC')] + using(shadow) conflict (isr first)",
+            r#"
+                target pc88 : z80 {
+                    space MainRam @ 0x0100..0x7FFF;
+                    interrupt_controller Ic { source Vrtc @ im2(0xF302) {} }
+                }
+                #[interrupt(Vrtc, using(shadow))]
+                fn on_vrtc() {}
+                #[allow_regs(BC')]
+                fn hot() {}
+                pub fn main() { hot(); }
+            "#,
+            "cannot be combined with shadow registers",
+        ),
+        (
+            "fn #[allow_regs(BC')] conflicts with target reserved_regs(BC')",
+            r#"
+                target pc88 : z80 {
+                    space MainRam @ 0x0100..0x7FFF;
+                    reserved_regs(BC');
+                }
+                #[allow_regs(BC')]
+                fn hot() {}
+                pub fn main() { hot(); }
+            "#,
+            "cannot appear in both `reserved_regs` and `#[allow_regs(...)]`",
+        ),
+        (
+            "fn #[allow_regs(AF')] on sm83",
+            r#"
+                target gb : z80(sm83) {
+                    space MainRam @ 0xC000..0xDFFF;
+                }
+                #[allow_regs(AF')]
+                fn hot() {}
+                pub fn main() { hot(); }
+            "#,
+            "does not have shadow registers",
+        ),
+        (
+            "reserved_regs(BC') on sm83",
+            r#"
+                target gb : z80(sm83) {
+                    space MainRam @ 0xC000..0xDFFF;
+                    reserved_regs(BC');
+                }
+                pub fn main() {}
+            "#,
+            "does not have shadow registers",
+        ),
     ] {
         let errs = crate::compile_str(0, bad_src)
             .expect_err(&format!("expected compile error for `{label}`"));
@@ -1478,4 +1544,54 @@ fn z80_shadow_regs_using_shadow_and_sm83_validation() {
             "`{label}` expected `{needle}`, got: {errs:?}"
         );
     }
+
+    // Valid per-function and module-level #[allow_regs(...)] propagation + reserved_regs(AF').
+    let ok_mod_src = r#"
+        target pc88 : z80 {
+            space MainRam @ 0x0100..0x7FFF;
+            reserved_regs(AF');
+        }
+        #[allow_regs(BC', DE')]
+        mod dsp {
+            pub fn inherited() {}
+            #[allow_regs(HL')]
+            pub fn overridden() {}
+        }
+        pub fn main() {
+            dsp::inherited();
+            dsp::overridden();
+        }
+    "#;
+    let ok_prog =
+        crate::compile_str(0, ok_mod_src).expect("mod/fn #[allow_regs] and reserved_regs(AF') ok");
+    let inh = ok_prog
+        .functions
+        .iter()
+        .find(|f| f.name == "dsp__inherited")
+        .unwrap();
+    let ovr = ok_prog
+        .functions
+        .iter()
+        .find(|f| f.name == "dsp__overridden")
+        .unwrap();
+    assert_eq!(inh.allow_regs, vec!["BC'", "DE'"]);
+    assert_eq!(ovr.allow_regs, vec!["HL'"]);
+
+    // Verify valid Z80 shadow #[allow_regs] + reserved_regs(AF') emits zero warnings.
+    let warn_check_src = r#"
+        target pc88 : z80 {
+            space MainRam @ 0x0100..0x7FFF;
+            reserved_regs(AF');
+        }
+        #[allow_regs(BC', DE')]
+        pub fn hot() {}
+        pub fn main() { hot(); }
+    "#;
+    let wf = crate::parser::Parser::parse_str(0, warn_check_src).expect("parse warn_check");
+    let (wp, _ws, wdiags) = crate::check::Checker::check_and_lower_with_semantic(&wf);
+    assert!(wp.is_some());
+    assert!(
+        wdiags.is_empty(),
+        "valid shadow #[allow_regs]/reserved_regs must emit zero warnings: {wdiags:?}"
+    );
 }

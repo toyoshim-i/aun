@@ -49,7 +49,7 @@ pub fn command_help(cmd: &str) -> Option<&'static str> {
                --symbol-prefix <prefix>         Prefix exported symbols with <prefix>\n  \
                --entry-fn <name>                Pin entry function <name> at code origin\n  \
                --no-startup                     Omit default Z80 startup stub so entry sits at code origin\n  \
-               --no-shadow-regs                 Disable Z80 alternate/shadow register usage (and reject shadow opt-ins)\n  \
+               --no-shadow-regs                 Default Z80 allocation to main bank only (allow_regs / using(shadow) still override)\n  \
                --sram-section <name>            Override ARM SRAM code section name\n  \
                --context                        Emit LLM/debug context summary alongside build outputs\n  \
                --memory-report                  Print per-state ROM/RAM overlay breakdown (works even on E006)\n  \
