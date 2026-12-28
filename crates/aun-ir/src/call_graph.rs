@@ -458,20 +458,51 @@ pub struct AddrTakenTargets {
 }
 
 fn fn_matches_ptr_sig(func: &IrFunction, sig: &IrFnPtrSig) -> bool {
-    if func.param_count != sig.params.len() {
+    let has_sret = sig
+        .ret
+        .as_ref()
+        .is_some_and(|(rt, rreg)| rreg.is_empty() && rt.is_aggregate());
+    let expected_params = sig.params.len() + usize::from(has_sret);
+    if func.param_count != expected_params {
         return false;
     }
-    for (p, (sig_ty, _)) in sig.params.iter().enumerate() {
-        if func.locals.get(p).is_none_or(|l| l.ty != *sig_ty) {
+    for (p, (sig_ty, reg)) in sig.params.iter().enumerate() {
+        let expected_ty = if reg.is_empty() && sig_ty.is_aggregate() {
+            IrType::Ref {
+                mutable: false,
+                inner: Box::new(sig_ty.clone()),
+            }
+        } else {
+            sig_ty.clone()
+        };
+        if func.locals.get(p).is_none_or(|l| l.ty != expected_ty) {
             return false;
         }
     }
-    let ret_ok = match &sig.ret {
-        None => matches!(func.ret_ty, IrType::Unit | IrType::Never),
-        Some((ret_ty, _)) => func.ret_ty == *ret_ty,
-    };
-    if !ret_ok {
-        return false;
+    if has_sret {
+        let (ret_ty, _) = sig.ret.as_ref().unwrap();
+        let expected_sret = IrType::Ref {
+            mutable: true,
+            inner: Box::new(ret_ty.clone()),
+        };
+        if func
+            .locals
+            .get(sig.params.len())
+            .is_none_or(|l| l.ty != expected_sret)
+        {
+            return false;
+        }
+        if !matches!(func.ret_ty, IrType::Unit | IrType::Never) {
+            return false;
+        }
+    } else {
+        let ret_ok = match &sig.ret {
+            None => matches!(func.ret_ty, IrType::Unit | IrType::Never),
+            Some((ret_ty, _)) => func.ret_ty == *ret_ty,
+        };
+        if !ret_ok {
+            return false;
+        }
     }
     if func.requires_di && !sig.requires_di {
         return false;

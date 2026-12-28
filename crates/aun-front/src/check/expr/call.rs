@@ -1562,8 +1562,8 @@ impl<'a> FnLowerer<'a> {
                 span,
             );
         }
-        let mut arg_vals = Vec::with_capacity(args.len());
-        for (arg, (expected_ty, _reg)) in args.iter().zip(sig.params.iter()) {
+        let mut arg_vals = Vec::with_capacity(args.len() + 1);
+        for (arg, (expected_ty, reg)) in args.iter().zip(sig.params.iter()) {
             let (aval, aty) = self.lower_expr(arg, Some(expected_ty))?;
             let final_val = if let Some((cval, _)) =
                 self.coerce_value(aval, aty.clone(), expected_ty, arg.span)
@@ -1578,7 +1578,40 @@ impl<'a> FnLowerer<'a> {
                 );
                 aval
             };
-            arg_vals.push((final_val, expected_ty.clone()));
+            let mir_ty = if reg.is_empty() && expected_ty.is_aggregate() {
+                IrType::Ref {
+                    mutable: false,
+                    inner: Box::new(expected_ty.clone()),
+                }
+            } else {
+                expected_ty.clone()
+            };
+            arg_vals.push((final_val, mir_ty));
+        }
+        if let Some((rty, rreg)) = &sig.ret
+            && rreg.is_empty()
+            && rty.is_aggregate()
+        {
+            let ret_slot = self.alloc_local_slot("__sret_tmp".into(), rty.clone(), true);
+            let ret_addr = self.fresh_val();
+            self.emit(IrInst::AddrLocal {
+                dst: ret_addr,
+                slot: ret_slot,
+            });
+            arg_vals.push((
+                ret_addr,
+                IrType::Ref {
+                    mutable: true,
+                    inner: Box::new(rty.clone()),
+                },
+            ));
+            self.emit(IrInst::CallIndirect {
+                dst: None,
+                addr: fp_val,
+                args: arg_vals,
+                sig: Some(sig_id),
+            });
+            return Some((ret_addr, rty.clone()));
         }
         let (dst, ret_ty) = match &sig.ret {
             Some((rty, _)) => (Some(self.fresh_val()), rty.clone()),

@@ -54,6 +54,8 @@ pub struct LayoutM68k {
     pub rte_isrs: HashSet<usize>,
     /// Static RAM return buffer for functions returning 3 bytes or > 4 bytes (0 if unused).
     pub ret_buf_addr: u32,
+    /// Functions whose address is taken via `IrInst::AddrFn(IrFnTarget::Fn(fid))`.
+    pub addr_taken_fns: HashSet<usize>,
 }
 
 pub fn type_size(program: &IrProgram, ty: &IrType) -> u16 {
@@ -393,6 +395,44 @@ pub fn compute_layout(
         }
     }
 
+    let mut addr_taken_fns: HashSet<usize> = HashSet::new();
+    let mut max_indirect_arg_stack: u32 = 0;
+    for f in &program.functions {
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                match inst {
+                    aun_ir::IrInst::AddrFn {
+                        target: aun_ir::IrFnTarget::Fn(tfid),
+                        ..
+                    } => {
+                        addr_taken_fns.insert(*tfid as usize);
+                    }
+                    aun_ir::IrInst::CallIndirect {
+                        sig: Some(sid),
+                        args,
+                        ..
+                    } => {
+                        let sd = &program.fn_ptr_sigs[*sid as usize];
+                        if sd.params.iter().all(|(_, r)| r.is_empty()) {
+                            let mut reg_used = 0usize;
+                            let mut stk = 0u32;
+                            for (_, pty) in args {
+                                let sz = type_size(program, pty);
+                                if matches!(sz, 1 | 2 | 4) && reg_used < 3 {
+                                    reg_used += 1;
+                                } else {
+                                    stk += align_up(u32::from(sz.max(2)), 2);
+                                }
+                            }
+                            max_indirect_arg_stack = max_indirect_arg_stack.max(stk);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     let max_asm_out_stack = program
         .functions
         .iter()
@@ -404,7 +444,8 @@ pub fn compute_layout(
         })
         .max()
         .unwrap_or(0);
-    let max_stack_bytes = max_main_stack + isr_stack + max_asm_out_stack + 16;
+    let max_stack_bytes =
+        max_main_stack + isr_stack + max_asm_out_stack + max_indirect_arg_stack + 16;
     if max_stack_bytes > stack_budget {
         return Err(format!(
             "m68k stack overflow: worst-case {max_stack_bytes} bytes exceeds budget {stack_budget} bytes"
@@ -452,5 +493,6 @@ pub fn compute_layout(
         irq_levels,
         rte_isrs,
         ret_buf_addr,
+        addr_taken_fns,
     })
 }

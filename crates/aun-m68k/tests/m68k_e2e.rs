@@ -1096,3 +1096,178 @@ fn m68k_e2e_debug_bounds_and_overflow_traps() {
         "checked u8 addition overflow must trap in debug mode"
     );
 }
+
+#[test]
+fn m68k_e2e_pool_queue_delay_cycles_and_typed_fn_ptrs() {
+    let src = r#"
+        target x68000 : m68k {
+            space Ram @ 0x000000..0x1FFFFF;
+        }
+
+        struct Entity { tag: u8, hp: u16 }
+        struct Event { kind: u8, arg: u16 }
+        struct Big6 { a: u16, b: u16, c: u16 }
+
+        static mut ENTITIES: Pool<Entity, 4>;
+        static mut U16_Q: Queue<u16, 4>;
+        static mut EV_Q: Queue<Event, 4>;
+
+        #[inline(never)]
+        fn op_add(a: u8, b: u16) -> u16 {
+            (a as u16) +% b
+        }
+
+        #[inline(never)]
+        fn op_mul(a: u8, b: u16) -> u16 {
+            (a as u16) *% b
+        }
+
+        #[inline(never)]
+        fn make_big_a(a: u8, b: u16, c: u32, d: u16, e: Event) -> Big6 {
+            Big6 {
+                a: (a as u16) +% b,
+                b: (c as u16) +% d,
+                c: (e.kind as u16) +% e.arg,
+            }
+        }
+
+        #[inline(never)]
+        fn make_big_b(a: u8, b: u16, c: u32, d: u16, e: Event) -> Big6 {
+            Big6 {
+                a: b -% (a as u16),
+                b: d -% (c as u16),
+                c: e.arg -% (e.kind as u16),
+            }
+        }
+
+        #[inline(never)]
+        fn invoke_bin(f: fn(u8, u16) -> u16, x: u8, y: u16) -> u16 {
+            f(x, y)
+        }
+
+        #[inline(never)]
+        fn invoke_big(
+            f: fn(u8, u16, u32, u16, Event) -> Big6,
+            a: u8,
+            b: u16,
+            c: u32,
+            d: u16,
+            e: Event,
+        ) -> Big6 {
+            f(a, b, c, d, e)
+        }
+
+        pub fn main() -> u16 {
+            // 1. Pool<Entity, 4> alloc / get / get_mut / iter_mut / full / free / reuse
+            let h0: Handle<Entity> = ENTITIES.alloc(Entity { tag: 1u8, hp: 100u16 });
+            let h1: Handle<Entity> = ENTITIES.alloc(Entity { tag: 2u8, hp: 200u16 });
+            let h2: Handle<Entity> = ENTITIES.alloc(Entity { tag: 3u8, hp: 300u16 });
+            let h3: Handle<Entity> = ENTITIES.alloc(Entity { tag: 4u8, hp: 400u16 });
+            let hfull: Handle<Entity> = ENTITIES.alloc(Entity { tag: 9u8, hp: 999u16 });
+            if (hfull as u8) != 0xFFu8 { return 1u16; }
+
+            for ent in ENTITIES.iter_mut() {
+                ent.hp = ent.hp +% 10u16;
+            }
+            if ENTITIES.get(h1).hp != 210u16 { return 2u16; }
+            if ENTITIES.get(h3).hp != 410u16 { return 3u16; }
+
+            ENTITIES.free(h1);
+            let h1b: Handle<Entity> = ENTITIES.alloc(Entity { tag: 5u8, hp: 555u16 });
+            if (h1b as u8) == 0xFFu8 { return 4u16; }
+            if ENTITIES.get(h1b).hp != 555u16 { return 5u16; }
+            if ENTITIES.get(h0).hp != 110u16 || ENTITIES.get(h2).hp != 310u16 { return 6u16; }
+
+            // 2. Scalar Queue<u16, 4> wrap-around FIFO
+            if !U16_Q.is_empty() || U16_Q.len() != 0u8 { return 10u16; }
+            if !U16_Q.push(0x1111u16) || !U16_Q.push(0x2222u16) || !U16_Q.push(0x3333u16) {
+                return 11u16;
+            }
+            if U16_Q.push(0x4444u16) { return 12u16; }
+            if U16_Q.is_empty() || U16_Q.len() != 3u8 { return 13u16; }
+            let mut v: u16 = 0u16;
+            if !U16_Q.pop(&mut v) || v != 0x1111u16 { return 14u16; }
+            if !U16_Q.pop(&mut v) || v != 0x2222u16 { return 15u16; }
+            if !U16_Q.push(0x4444u16) || !U16_Q.push(0x5555u16) { return 16u16; }
+            if U16_Q.len() != 3u8 { return 17u16; }
+            if !U16_Q.pop(&mut v) || v != 0x3333u16 { return 18u16; }
+            if !U16_Q.pop(&mut v) || v != 0x4444u16 { return 19u16; }
+            if !U16_Q.pop(&mut v) || v != 0x5555u16 { return 20u16; }
+            if U16_Q.pop(&mut v) || !U16_Q.is_empty() { return 21u16; }
+
+            // 3. Aggregate struct Queue<Event, 4> (odd 3-byte size!)
+            if !EV_Q.push(Event { kind: 7u8, arg: 0xBEEFu16 }) { return 22u16; }
+            if !EV_Q.push(Event { kind: 8u8, arg: 0xCAFEu16 }) { return 23u16; }
+            let mut ev: Event = Event { kind: 0u8, arg: 0u16 };
+            if !EV_Q.pop(&mut ev) || ev.kind != 7u8 || ev.arg != 0xBEEFu16 { return 24u16; }
+            if !EV_Q.pop(&mut ev) || ev.kind != 8u8 || ev.arg != 0xCAFEu16 { return 25u16; }
+            if !EV_Q.is_empty() { return 26u16; }
+
+            // 4. delay_cycles (both small nop path and dbra loop path)
+            delay_cycles(12u32);
+            delay_cycles(200u32);
+
+            // 5. Typed fn(...) indirect calls: 2-arg register + 5-arg register+stack+sret
+            let r1: u16 = invoke_bin(op_add, 7u8, 300u16);
+            let r2: u16 = invoke_bin(op_mul, 7u8, 300u16);
+            if r1 != 307u16 || r2 != 2100u16 { return 30u16; }
+
+            let ev_arg: Event = Event { kind: 5u8, arg: 1000u16 };
+            let b1: Big6 = invoke_big(make_big_a, 10u8, 200u16, 30u32, 400u16, ev_arg);
+            if b1.a != 210u16 || b1.b != 430u16 || b1.c != 1005u16 { return 31u16; }
+            let b2: Big6 = invoke_big(make_big_b, 10u8, 200u16, 30u32, 400u16, ev_arg);
+            if b2.a != 190u16 || b2.b != 370u16 || b2.c != 995u16 { return 32u16; }
+
+            0u16
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile pool/queue/fnptr");
+    for release in [false, true] {
+        let mut opts = if release {
+            CompileOptions::release()
+        } else {
+            CompileOptions::debug()
+        };
+        opts.x68k_exec = true;
+        opts.code_origin = 0;
+        let out = compile_m68k(&prog, opts)
+            .unwrap_or_else(|e| panic!("compile pool/queue/fnptr (release={release}): {e}"));
+        let x = out.x68k_x.as_ref().expect("x68k_x");
+        for load_base in [0x0001_0000u32, 0x0002_C000u32] {
+            let mut vm = M68kVm::new();
+            vm.load_x68k_x(x, load_base).expect("load .X");
+            assert_eq!(
+                vm.run(5_000_000),
+                StopReason::DosExit(0),
+                "pool/queue/delay/fnptr failed (release={release}, load_base=0x{load_base:08X})"
+            );
+        }
+    }
+
+    // Debug use-after-free trap on PoolElemAddr
+    let uaf_src = r#"
+        target x68000 : m68k {
+            space Ram @ 0x000000..0x1FFFFF;
+        }
+        struct Item { v: u16 }
+        static mut ITEMS: Pool<Item, 4>;
+        pub fn main() -> u16 {
+            let h: Handle<Item> = ITEMS.alloc(Item { v: 42u16 });
+            ITEMS.free(h);
+            ITEMS.get(h).v
+        }
+    "#;
+    let prog = aun_front::compile_str(0, uaf_src).expect("front-end uaf");
+    let mut opts = CompileOptions::debug();
+    opts.x68k_exec = true;
+    opts.code_origin = 0;
+    let out = compile_m68k(&prog, opts).expect("compile debug pool uaf");
+    let mut vm = M68kVm::new();
+    vm.load_x68k_x(out.x68k_x.as_ref().unwrap(), 0x0001_0000)
+        .expect("load .X");
+    assert_eq!(
+        vm.run(200_000),
+        StopReason::DosExit(1),
+        "Pool use-after-free must trap in debug mode"
+    );
+}
