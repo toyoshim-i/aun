@@ -28,7 +28,7 @@ pub struct ShadowSwitchStats {
     pub split_edges: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct BankState {
     af: RegBank,
     gpr: RegBank,
@@ -290,10 +290,12 @@ fn term_bank_need(func: &VmirFunction, term: &VmirTerm) -> (Option<RegBank>, Opt
 }
 
 /// Chooses per-block canonical entry [`BankState`]s so pure-`Alt` loops and blocks stay in `Alt`
-/// without redundant `ex af, af'` / `exx` inside hot loops.
+/// without redundant `ex af, af'` / `exx` inside hot loops, while avoiding pulling a `Main`-bank
+/// loop's latch block into `Alt` solely for a shadow `djnz` counter.
 fn compute_block_entry_states(func: &VmirFunction, vcfg: &VmirCfg) -> Vec<BankState> {
     let nb = func.blocks.len();
     let mut states = vec![BankState::MAIN; nb];
+    let mut djnz_alt_candidates: Vec<(usize, VBlockId)> = Vec::new();
     for (bi, bb) in func.blocks.iter().enumerate() {
         if bi == 0 {
             continue;
@@ -324,21 +326,29 @@ fn compute_block_entry_states(func: &VmirFunction, vcfg: &VmirCfg) -> Vec<BankSt
                 }
             }
         }
-        let (taf, tgpr) = term_bank_need(func, &bb.term);
-        if let Some(b) = taf {
-            first_af.get_or_insert(b);
-            if b == RegBank::Main {
-                uses_main_af = true;
-            } else if b == RegBank::Alt {
-                uses_alt_af = true;
+        if let VmirTerm::Djnz { target, .. } = bb.term {
+            let (_, tgpr) = term_bank_need(func, &bb.term);
+            if !uses_main_gpr && !uses_alt_gpr && tgpr == Some(RegBank::Alt) {
+                // Only enter a Djnz-only latch in Alt if the loop target itself runs in Alt.
+                djnz_alt_candidates.push((bi, target));
             }
-        }
-        if let Some(b) = tgpr {
-            first_gpr.get_or_insert(b);
-            if b == RegBank::Main {
-                uses_main_gpr = true;
-            } else if b == RegBank::Alt {
-                uses_alt_gpr = true;
+        } else {
+            let (taf, tgpr) = term_bank_need(func, &bb.term);
+            if let Some(b) = taf {
+                first_af.get_or_insert(b);
+                if b == RegBank::Main {
+                    uses_main_af = true;
+                } else if b == RegBank::Alt {
+                    uses_alt_af = true;
+                }
+            }
+            if let Some(b) = tgpr {
+                first_gpr.get_or_insert(b);
+                if b == RegBank::Main {
+                    uses_main_gpr = true;
+                } else if b == RegBank::Alt {
+                    uses_alt_gpr = true;
+                }
             }
         }
 
@@ -349,7 +359,11 @@ fn compute_block_entry_states(func: &VmirFunction, vcfg: &VmirCfg) -> Vec<BankSt
         if uses_alt_gpr && !uses_main_gpr && first_gpr == Some(RegBank::Alt) {
             states[bi].gpr = RegBank::Alt;
         }
-        let _ = vcfg;
+    }
+    for (bi, target) in djnz_alt_candidates {
+        if states[vcfg.block_idx[&target]].gpr == RegBank::Alt {
+            states[bi].gpr = RegBank::Alt;
+        }
     }
     states
 }
@@ -382,6 +396,22 @@ fn insert_lazy_switches(
 ) -> Result<(), String> {
     let mut next_bid = func.blocks.iter().map(|b| b.id.0).max().unwrap_or(0) + 1;
     let mut trampolines: Vec<VmirBlock> = Vec::new();
+    let mut tramp_cache: HashMap<(BankState, VBlockId), VBlockId> = HashMap::new();
+    // Snapshot empty unconditional `Ret` blocks so trampolines can emit `exx; ret` directly
+    // instead of jumping through an extra block (`exx; jr ret_bb`).
+    let empty_rets: HashMap<VBlockId, Vec<(VReg, PhysLoc)>> = func
+        .blocks
+        .iter()
+        .filter_map(|b| {
+            if b.insts.is_empty()
+                && let VmirTerm::Ret { cond: None, vals } = &b.term
+            {
+                Some((b.id, vals.clone()))
+            } else {
+                None
+            }
+        })
+        .collect();
     let nb = func.blocks.len();
 
     let mut make_trampoline = |from_state: BankState,
@@ -389,17 +419,32 @@ fn insert_lazy_switches(
                                to_state: BankState,
                                stats: &mut ShadowSwitchStats|
      -> VBlockId {
+        if let Some(&existing) = tramp_cache.get(&(from_state, to_bb)) {
+            return existing;
+        }
         let mut cur = from_state;
         let mut insts = Vec::new();
-        emit_transition(&mut insts, &mut cur, to_state, true, true, stats);
+        let term = if let Some(ret_vals) = empty_rets.get(&to_bb)
+            && to_state == BankState::MAIN
+        {
+            emit_transition(&mut insts, &mut cur, BankState::MAIN, true, true, stats);
+            VmirTerm::Ret {
+                cond: None,
+                vals: ret_vals.clone(),
+            }
+        } else {
+            emit_transition(&mut insts, &mut cur, to_state, true, true, stats);
+            VmirTerm::Jump(to_bb)
+        };
         let tid = VBlockId(next_bid);
         next_bid += 1;
         trampolines.push(VmirBlock {
             id: tid,
             label: None,
             insts,
-            term: VmirTerm::Jump(to_bb),
+            term,
         });
+        tramp_cache.insert((from_state, to_bb), tid);
         stats.split_edges += 1;
         tid
     };
@@ -497,40 +542,90 @@ fn insert_lazy_switches(
             }
             VmirTerm::Djnz {
                 counter_in,
+                counter_out,
                 target,
                 fallthrough,
-                ..
             } => {
                 // `djnz` requires the counter's GPR bank (`B` or `B'`) and does NOT read/write F.
+                let cin = *counter_in;
+                let cout = *counter_out;
+                let tgt = *target;
+                let fall = *fallthrough;
                 let need_g = func
                     .allocated
-                    .get(counter_in)
+                    .get(&cin)
                     .and_then(|l| l.gpr_bank())
                     .filter(|&b| b != RegBank::Shared)
                     .unwrap_or(cur.gpr);
-                let st_target = entry_states[vcfg.block_idx[target]];
-                let st_fall = entry_states[vcfg.block_idx[fallthrough]];
+                let st_target = entry_states[vcfg.block_idx[&tgt]];
+                let st_fall = entry_states[vcfg.block_idx[&fall]];
                 let pre_af = if st_target.af == st_fall.af {
                     st_target.af
                 } else {
                     cur.af
                 };
-                emit_transition(
-                    &mut new_insts,
-                    &mut cur,
-                    BankState {
-                        af: pre_af,
-                        gpr: need_g,
-                    },
-                    true,
-                    true,
-                    stats,
-                );
-                if cur != st_target {
-                    *target = make_trampoline(cur, *target, st_target, stats);
-                }
-                if cur != st_fall {
-                    *fallthrough = make_trampoline(cur, *fallthrough, st_fall, stats);
+                if need_g != st_target.gpr && st_target.gpr == st_fall.gpr {
+                    // Counter lives in the opposite GPR bank (e.g. `B'` across a Main-bank loop
+                    // body & call). Since Z80 `exx` preserves `F` flags, `exx; dec b; exx; jr nz`
+                    // avoids splitting both loop-back and exit edges into trampoline blocks!
+                    emit_transition(
+                        &mut new_insts,
+                        &mut cur,
+                        BankState {
+                            af: pre_af,
+                            gpr: need_g,
+                        },
+                        true,
+                        true,
+                        stats,
+                    );
+                    new_insts.push(VmirInst::Dec8 {
+                        dst: cout,
+                        src: cin,
+                    });
+                    let cur_af = cur.af;
+                    emit_transition(
+                        &mut new_insts,
+                        &mut cur,
+                        BankState {
+                            af: cur_af,
+                            gpr: st_target.gpr,
+                        },
+                        false,
+                        true,
+                        stats,
+                    );
+                    let mut then_bb = tgt;
+                    let mut else_bb = fall;
+                    if cur != st_target {
+                        then_bb = make_trampoline(cur, tgt, st_target, stats);
+                    }
+                    if cur != st_fall {
+                        else_bb = make_trampoline(cur, fall, st_fall, stats);
+                    }
+                    term = VmirTerm::CondJump {
+                        cond: Cond::NZ,
+                        then_bb,
+                        else_bb,
+                    };
+                } else {
+                    emit_transition(
+                        &mut new_insts,
+                        &mut cur,
+                        BankState {
+                            af: pre_af,
+                            gpr: need_g,
+                        },
+                        true,
+                        true,
+                        stats,
+                    );
+                    if cur != st_target {
+                        *target = make_trampoline(cur, tgt, st_target, stats);
+                    }
+                    if cur != st_fall {
+                        *fallthrough = make_trampoline(cur, fall, st_fall, stats);
+                    }
                 }
             }
             VmirTerm::Unreachable => {}

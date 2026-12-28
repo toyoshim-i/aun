@@ -823,3 +823,152 @@ fn issue977_and_978_vmir_uses_bb_labels_and_avoids_out_of_range_forward_djnz() {
     assert!(text.contains("dec b") && text.contains("jp nz, far_djnz_bb2"));
     crate::asm::assemble_z80(&text, 0x0100).expect("assemble long forward djnz");
 }
+
+#[test]
+fn issue990_vmir_eliminates_dead_stores_and_avoids_alt_djnz_trampolines() {
+    // Models #990 Case B (`restore_all_reticles`):
+    // - Loop counter in B' surviving a Main-bank call inside a conditional branch
+    // - Dead pure Const8 store never read anywhere
+    // Verifies:
+    // 1. Zero dead spill stores / zero frame bytes allocated for the dead constant.
+    // 2. Zero split-edge trampolines (`exx; dec b; exx; jp nz, loop` falls straight into `ret`).
+    let mut f = VmirFunction::new(0, "reticle_like", "reticle_like");
+    let v_ptr = f.new_vreg(RegClass::Index16);
+    let v_cnt = f.new_vreg(RegClass::B8);
+    let v_flag = f.new_vreg(RegClass::Any8);
+    let v_dead = f.new_vreg(RegClass::Any8);
+    let v_cmp = f.new_vreg(RegClass::Acc8);
+    let v_arg_a = f.new_vreg(RegClass::Acc8);
+    let v_arg_e = f.new_vreg(RegClass::Any8);
+
+    f.blocks.push(VmirBlock {
+        id: VBlockId(0),
+        label: None,
+        insts: vec![
+            VmirInst::Const16 {
+                dst: v_ptr,
+                val: SymExpr::Addr(0xF0B9),
+            },
+            VmirInst::Const8 { dst: v_cnt, val: 9 },
+        ],
+        term: VmirTerm::Jump(VBlockId(1)),
+    });
+    f.blocks.push(VmirBlock {
+        id: VBlockId(1),
+        label: None,
+        insts: vec![
+            VmirInst::LoadInd8 {
+                dst: v_flag,
+                base: v_ptr,
+                disp: 18,
+            },
+            // Dead constant definition that must be eliminated before coloring/spilling!
+            VmirInst::Const8 {
+                dst: v_dead,
+                val: 0,
+            },
+            VmirInst::Mov8 {
+                dst: v_cmp,
+                src: v_flag,
+            },
+            VmirInst::Alu8 {
+                op: AluOp8::Or,
+                dst: None,
+                lhs: v_cmp,
+                rhs: VOp8::VReg(v_cmp),
+            },
+        ],
+        term: VmirTerm::CondJump {
+            cond: Cond::NZ,
+            then_bb: VBlockId(3),
+            else_bb: VBlockId(2),
+        },
+    });
+    f.blocks.push(VmirBlock {
+        id: VBlockId(2),
+        label: None,
+        insts: vec![VmirInst::Inc16 {
+            dst: v_ptr,
+            src: v_ptr,
+        }],
+        term: VmirTerm::Djnz {
+            counter_in: v_cnt,
+            counter_out: v_cnt,
+            target: VBlockId(1),
+            fallthrough: VBlockId(4),
+        },
+    });
+    f.blocks.push(VmirBlock {
+        id: VBlockId(3),
+        label: None,
+        insts: vec![
+            VmirInst::StoreInd8 {
+                base: v_ptr,
+                disp: 18,
+                src: VOp8::Imm(0),
+            },
+            VmirInst::LoadInd8 {
+                dst: v_arg_a,
+                base: v_ptr,
+                disp: 0,
+            },
+            VmirInst::LoadInd8 {
+                dst: v_arg_e,
+                base: v_ptr,
+                disp: 9,
+            },
+            VmirInst::Call {
+                target: "blit_stub".into(),
+                args: vec![
+                    (v_arg_a, PhysLoc::Reg8(PhysReg8::A)),
+                    (v_arg_e, PhysLoc::Reg8(PhysReg8::E)),
+                    (v_flag, PhysLoc::Reg8(PhysReg8::C)),
+                ],
+                rets: vec![],
+                clobbers: RegMask::A
+                    .union(RegMask::BC)
+                    .union(RegMask::DE)
+                    .union(RegMask::HL),
+            },
+        ],
+        term: VmirTerm::Jump(VBlockId(2)),
+    });
+    f.blocks.push(VmirBlock {
+        id: VBlockId(4),
+        label: None,
+        insts: vec![],
+        term: VmirTerm::Ret {
+            cond: None,
+            vals: vec![],
+        },
+    });
+
+    let cfg = regalloc::RegAllocConfig {
+        has_index_regs: true,
+        reserved_ix: true,
+        reserved_iy: false,
+        allowed_shadow_mask: RegMask::SHADOW_ALL,
+    };
+    let (astats, sstats) = shadow_bank::allocate_and_switch(&mut f, &cfg).expect("alloc+switch");
+    assert_eq!(astats.spills, 0, "no spills expected when B' holds counter");
+    assert_eq!(
+        sstats.split_edges, 0,
+        "Alt-bank Djnz in Main-bank loop must emit 0 trampoline split edges, got {sstats:?}"
+    );
+    assert!(
+        f.live_frame_slots().is_empty(),
+        "dead Const8 must not allocate any frame slot"
+    );
+
+    let mut asm = LirEmission::new();
+    lower::lower_vmir_to_lir(&f, &HashMap::new(), &mut asm).expect("lower");
+    let text = asm.into_text();
+    assert!(
+        text.contains("exx\n    dec b\n    exx\n    jp nz, reticle_like_bb1"),
+        "expected compact flag-preserving `exx; dec b; exx; jp nz` latch:\n{text}"
+    );
+    assert!(
+        !text.contains("__aun_ram"),
+        "expected zero RAM traffic:\n{text}"
+    );
+}

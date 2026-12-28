@@ -143,7 +143,17 @@ pub(crate) fn build_fn_private_ranges(
     for frame in &layout.fn_frames {
         let mut ranges: Vec<(u16, u16)> = Vec::new();
         let fa = analysis.fns.get(frame.func_id as usize);
-        if !analysis.vmir_fns.contains_key(&frame.func_id) {
+        if let Some(compiled) = analysis.vmir_fns.get(&frame.func_id) {
+            for slot in &compiled.vmir.frame_slots {
+                if !slot.addr_taken
+                    && slot.size > 0
+                    && let Some(&rel_off) = compiled.slot_offsets.get(&slot.id)
+                {
+                    let addr = frame.locals_base.wrapping_add(rel_off);
+                    ranges.push((addr, addr.wrapping_add(slot.size)));
+                }
+            }
+        } else {
             if frame.scratch_size > 0 {
                 ranges.push((
                     frame.scratch_base,

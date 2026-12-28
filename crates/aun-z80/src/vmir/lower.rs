@@ -162,6 +162,64 @@ pub fn emit_vmir_compiled_fn(
     lower_vmir_to_lir(&resolved, &frame_addrs, asm)
 }
 
+/// Orders reachable blocks in greedy fallthrough order (entry block `0` always first) to
+/// minimize redundant unconditional jumps and keep branch/loop continuations adjacent.
+fn compute_vmir_emit_order(func: &VmirFunction) -> Vec<usize> {
+    let nb = func.blocks.len();
+    if nb <= 1 {
+        return (0..nb).collect();
+    }
+    let id_to_idx: HashMap<VBlockId, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
+    // Compute reachability from entry block 0 so orphaned empty trampolines/rets are dropped.
+    let mut reachable = vec![false; nb];
+    let mut stack = vec![0usize];
+    reachable[0] = true;
+    while let Some(u) = stack.pop() {
+        func.blocks[u].term.for_each_succ(|succ| {
+            if let Some(&v) = id_to_idx.get(&succ)
+                && !reachable[v]
+            {
+                reachable[v] = true;
+                stack.push(v);
+            }
+        });
+    }
+
+    let mut placed = vec![false; nb];
+    let mut order = Vec::with_capacity(nb);
+    let mut cur = Some(0usize);
+    while let Some(bi) = cur {
+        placed[bi] = true;
+        order.push(bi);
+        let preferred = match func.blocks[bi].term {
+            VmirTerm::Jump(t) => [Some(t), None],
+            VmirTerm::CondJump {
+                then_bb, else_bb, ..
+            } => [Some(else_bb), Some(then_bb)],
+            VmirTerm::Djnz {
+                fallthrough,
+                target,
+                ..
+            } => [Some(fallthrough), Some(target)],
+            VmirTerm::Ret { .. } | VmirTerm::Reti | VmirTerm::JpInd(_) | VmirTerm::Unreachable => {
+                [None, None]
+            }
+        };
+        cur = preferred
+            .into_iter()
+            .flatten()
+            .filter_map(|id| id_to_idx.get(&id).copied())
+            .find(|&ni| reachable[ni] && !placed[ni])
+            .or_else(|| (0..nb).find(|&ni| reachable[ni] && !placed[ni]));
+    }
+    order
+}
+
 /// Lowers `func` into `asm` using concrete `frame_addrs` resolved after register allocation.
 pub fn lower_vmir_to_lir(
     func: &VmirFunction,
@@ -186,8 +244,13 @@ pub fn lower_vmir_to_lir(
     let mut cur_bytes = 0usize;
     let mut block_byte_start: HashMap<VBlockId, usize> = HashMap::new();
 
-    for (bi, bb) in func.blocks.iter().enumerate() {
-        if bi > 0 {
+    // Order reachable blocks greedily for fallthroughs (entry block 0 always first) so
+    // `CondJump`/`Djnz` fall straight into their continuation or exit without double-jumps.
+    let emit_order = compute_vmir_emit_order(func);
+
+    for (pos, &bi) in emit_order.iter().enumerate() {
+        let bb = &func.blocks[bi];
+        if pos > 0 {
             asm.emit_item(LirItem::Label(func.block_label(bb.id)))
                 .unwrap();
         }
@@ -197,7 +260,7 @@ pub fn lower_vmir_to_lir(
         counted_items = asm.lines().len();
         block_byte_start.insert(bb.id, cur_bytes);
 
-        let next_bb_id = func.blocks.get(bi + 1).map(|b| b.id);
+        let next_bb_id = emit_order.get(pos + 1).map(|&nbi| func.blocks[nbi].id);
 
         for inst in &bb.insts {
             lower_inst(func, frame_addrs, inst, asm)?;

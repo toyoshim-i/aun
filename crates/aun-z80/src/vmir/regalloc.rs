@@ -99,6 +99,7 @@ pub fn allocate_vregs(
 
     let mut stats = RegAllocStats::default();
     normalize_abi_boundaries(func);
+    eliminate_dead_pure_defs(func);
 
     // Hard memory & iteration guardrails: bound the O(V^2/8) interference bitset matrix so
     // pathological spill graphs fail fast in <1ms and <2MB RAM instead of growing unboundedly.
@@ -1374,7 +1375,7 @@ fn color_graph(
             }
             // Shadow-bank penalty vs same-bank affinity (keeps main-only untouched, clusters alt ops).
             if cand.mask().intersects(RegMask::SHADOW_ALL) {
-                score -= 2_500;
+                let mut has_alt_nb = false;
                 if let Some(baffs) = bank_aff.get(&r) {
                     for &(n, w) in baffs {
                         if let Some(&nloc) = root_color.get(&n)
@@ -1382,9 +1383,25 @@ fn color_graph(
                             && nloc.gpr_bank() == Some(RegBank::Alt)
                         {
                             score += (w.min(1000) as i64) * 2;
+                            has_alt_nb = true;
                         }
                     }
                 }
+                if b_remat[&r] && b_weight[&r] <= 2 && !has_alt_nb {
+                    // Strongly discourage bouncing a single-use constant into Alt bank inside
+                    // a Main-bank block (avoids 2-4 `exx` transitions around one instruction).
+                    score -= 6_000;
+                } else {
+                    score -= 2_500;
+                }
+            }
+            // Prefer HL/DE/BC over IX/IY for low-weight non-indexed pointers so one-shot
+            // `disp == 0` pointers do not pay `push hl; pop iy` + DD/FD prefix overhead.
+            if matches!(cand, PhysLoc::Reg16(PhysReg16::IX | PhysReg16::IY))
+                && b_class[r] != RegClass::Index16
+                && b_weight[&r] <= 4
+            {
+                score -= 120;
             }
             if best.is_none_or(|(bs, _, _)| score > bs) {
                 best = Some((score, idx, cand));
@@ -1612,7 +1629,23 @@ fn rewrite_spills(
     let mut remat_map: HashMap<VReg, RematOp> = HashMap::new();
     let mut slot_map: HashMap<VReg, FrameSlotId> = HashMap::new();
 
+    // Count actual uses so a dead spilled vreg never allocates a RAM spill slot.
+    let mut use_counts: HashMap<VReg, usize> = HashMap::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            inst.for_each_use(|u| {
+                *use_counts.entry(u).or_insert(0) += 1;
+            });
+        }
+        bb.term.for_each_use(|u| {
+            *use_counts.entry(u).or_insert(0) += 1;
+        });
+    }
+
     for &v in spilled {
+        if use_counts.get(&v).copied().unwrap_or(0) == 0 {
+            continue;
+        }
         if let Some(op) = liveness.is_rematerializable(v) {
             remat_map.insert(v, op.clone());
             stats.remats += 1;
@@ -1647,9 +1680,11 @@ fn rewrite_spills(
 
     let nb = func.blocks.len();
     for bi in 0..nb {
-        // Compute whether any `Acc8` vreg is live across each instruction in `bi`.
+        // Compute whether any `Acc8` vreg is live across each instruction in `bi`, and which
+        // spilled defs are actually live after their defining instruction (preventing dead stores).
         let n_insts = func.blocks[bi].insts.len();
         let mut acc_live_after = vec![false; n_insts];
+        let mut spilled_defs_live = vec![Vec::<VReg>::new(); n_insts];
         let mut live = liveness.live_out[bi].clone();
         func.blocks[bi].term.for_each_def(|v| {
             live.remove(v.0 as usize);
@@ -1672,6 +1707,11 @@ fn rewrite_spills(
                 }
             }
             acc_live_after[ii] = has_acc;
+            inst.for_each_def(|v| {
+                if slot_map.contains_key(&v) && live.contains(v.0 as usize) {
+                    spilled_defs_live[ii].push(v);
+                }
+            });
             inst.for_each_def(|v| {
                 live.remove(v.0 as usize);
             });
@@ -1762,8 +1802,23 @@ fn rewrite_spills(
                 use_repl.insert(u, tmp);
             }
 
+            // Drop pure definitions whose only def is dead and spilled.
+            if is_pure_flagless_inst(&inst) {
+                let mut any_live_def = false;
+                let mut any_def = false;
+                inst.for_each_def(|d| {
+                    any_def = true;
+                    if !spill_set.contains(&d) || spilled_defs_live[ii].contains(&d) {
+                        any_live_def = true;
+                    }
+                });
+                if any_def && !any_live_def {
+                    continue;
+                }
+            }
+
             // Prepare fresh tiny-live-range vregs for every spilled DEF.
-            let mut def_repl: HashMap<VReg, (VReg, FrameSlotId, VRegWidth)> = HashMap::new();
+            let mut def_repl: HashMap<VReg, (VReg, FrameSlotId, VRegWidth, bool)> = HashMap::new();
             let mut defs_list = Vec::new();
             inst.for_each_def(|d| defs_list.push(d));
             for d in defs_list {
@@ -1777,14 +1832,18 @@ fn rewrite_spills(
                     } else {
                         func.new_unspillable_vreg(d_cls)
                     };
-                    def_repl.insert(d, (tmp, sid, d_w));
+                    let is_live = spilled_defs_live[ii].contains(&d);
+                    def_repl.insert(d, (tmp, sid, d_w, is_live));
                 }
             }
 
             rewrite_inst_vregs(&mut inst, &use_repl, &def_repl);
             new_insts.push(inst);
 
-            for (_, (tmp, sid, w)) in def_repl {
+            for (_, (tmp, sid, w, is_live)) in def_repl {
+                if !is_live {
+                    continue;
+                }
                 let t_cls = func.vregs[tmp.0 as usize].class;
                 let via_ptr = acc_live_after[ii] && w == VRegWidth::W8 && t_cls != RegClass::Acc8;
                 emit_spill_store(func, &mut new_insts, tmp, sid, w, via_ptr);
@@ -1956,7 +2015,7 @@ fn emit_spill_store(
 fn rewrite_inst_vregs(
     inst: &mut VmirInst,
     use_repl: &HashMap<VReg, VReg>,
-    def_repl: &HashMap<VReg, (VReg, FrameSlotId, VRegWidth)>,
+    def_repl: &HashMap<VReg, (VReg, FrameSlotId, VRegWidth, bool)>,
 ) {
     let ru = |v: &mut VReg| {
         if let Some(&t) = use_repl.get(v) {
@@ -1964,7 +2023,7 @@ fn rewrite_inst_vregs(
         }
     };
     let rd = |v: &mut VReg| {
-        if let Some(&(t, _, _)) = def_repl.get(v) {
+        if let Some(&(t, _, _, _)) = def_repl.get(v) {
             *v = t;
         }
     };
@@ -2082,6 +2141,81 @@ fn rewrite_inst_vregs(
         | VmirInst::Di
         | VmirInst::Ei
         | VmirInst::Nop => {}
+    }
+}
+
+fn is_pure_flagless_inst(inst: &VmirInst) -> bool {
+    matches!(
+        inst,
+        VmirInst::Mov8 { .. }
+            | VmirInst::Mov16 { .. }
+            | VmirInst::Const8 { .. }
+            | VmirInst::Const16 { .. }
+            | VmirInst::FrameAddr { .. }
+            | VmirInst::LoadFrame8 { .. }
+            | VmirInst::LoadFrame16 { .. }
+            | VmirInst::PairSplit { .. }
+            | VmirInst::PairJoin { .. }
+    )
+}
+
+/// Removes dead pure, flag-preserving definitions (`Const8`/`Const16`/`Mov*`/`FrameAddr`/
+/// `LoadFrame*`/`PairSplit`/`PairJoin`) whose outputs are never read along any CFG path.
+fn eliminate_dead_pure_defs(func: &mut VmirFunction) {
+    for _ in 0..2 {
+        let vcfg = VmirCfg::build(func);
+        let liveness = VmirLiveness::compute(func, &vcfg);
+        let mut changed = false;
+        let nb = func.blocks.len();
+        for bi in 0..nb {
+            let n_insts = func.blocks[bi].insts.len();
+            if n_insts == 0 {
+                continue;
+            }
+            let mut keep = vec![true; n_insts];
+            let mut live = liveness.live_out[bi].clone();
+            func.blocks[bi].term.for_each_def(|v| {
+                live.remove(v.0 as usize);
+            });
+            func.blocks[bi].term.for_each_use(|v| {
+                live.insert(v.0 as usize);
+            });
+            for ii in (0..n_insts).rev() {
+                let inst = &func.blocks[bi].insts[ii];
+                if is_pure_flagless_inst(inst) {
+                    let mut any_def = false;
+                    let mut any_live = false;
+                    inst.for_each_def(|d| {
+                        any_def = true;
+                        if live.contains(d.0 as usize) {
+                            any_live = true;
+                        }
+                    });
+                    if any_def && !any_live {
+                        keep[ii] = false;
+                        changed = true;
+                        continue;
+                    }
+                }
+                inst.for_each_def(|d| {
+                    live.remove(d.0 as usize);
+                });
+                inst.for_each_use(|u| {
+                    live.insert(u.0 as usize);
+                });
+            }
+            if keep.iter().any(|&k| !k) {
+                let old = std::mem::take(&mut func.blocks[bi].insts);
+                func.blocks[bi].insts = old
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(i, inst)| keep[i].then_some(inst))
+                    .collect();
+            }
+        }
+        if !changed {
+            break;
+        }
     }
 }
 

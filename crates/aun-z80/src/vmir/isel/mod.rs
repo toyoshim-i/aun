@@ -551,15 +551,21 @@ impl<'a> IselCtx<'a> {
             }
             cur
         } else {
+            // Emit `Mov16` before `Const16` so `Const16` + `Add16` stay adjacent even when `base`
+            // remains live after the offset computation (preventing split `exx` ping-pong).
+            let out = self.vmir.new_vreg(RegClass::Ptr16);
+            insts.push(VmirInst::Mov16 {
+                dst: out,
+                src: base,
+            });
             let c = self.vmir.new_vreg(RegClass::BcDe16);
             insts.push(VmirInst::Const16 {
                 dst: c,
                 val: SymExpr::Addr(off),
             });
-            let out = self.vmir.new_vreg(RegClass::Ptr16);
             insts.push(VmirInst::Add16 {
                 dst: out,
-                lhs: base,
+                lhs: out,
                 rhs: c,
             });
             out
