@@ -215,3 +215,52 @@ fn parse_str_recover_preserves_surrounding_stmts_and_items_on_mid_edit_syntax_er
         "expected tail expression `a +% c` to survive recovery"
     );
 }
+
+#[test]
+fn parse_z80_shadow_regs_in_all_clobbers_positions() {
+    let src = r#"
+        extern "asm" {
+            fn fast_blit(x: u8 in A) clobbers(AF, AF', BC', DE', HL');
+        }
+        type BlitFn = extern "asm" fn(x: u8 in A) clobbers(AF', HL', B', C');
+        #[naked]
+        fn raw_swap(x: u8 in A) -> u8 in A clobbers(AF', BC') {
+            asm!("ex af, af'\nret\n");
+        }
+        fn caller() {
+            unsafe {
+                asm!("ex af, af'\nexx\nexx\nex af, af'\n", clobbers(AF', BC', DE', HL'));
+            }
+        }
+    "#;
+    let file = Parser::parse_str(0, src).expect("shadow regs in clobbers must parse");
+    let Item::ExternAsm(ext) = &file.items[0] else {
+        panic!("expected extern asm");
+    };
+    assert_eq!(
+        ext.fns[0].clobbers.as_deref(),
+        Some(
+            &[
+                "AF".into(),
+                "AF'".into(),
+                "BC'".into(),
+                "DE'".into(),
+                "HL'".into()
+            ][..]
+        )
+    );
+    let Item::TypeAlias(ta) = &file.items[1] else {
+        panic!("expected type alias");
+    };
+    let TypeExpr::FnPtr { clobbers, .. } = &ta.ty else {
+        panic!("expected FnPtr");
+    };
+    assert_eq!(
+        clobbers.as_deref(),
+        Some(&["AF'".into(), "HL'".into(), "B'".into(), "C'".into()][..])
+    );
+    let Item::Fn(raw) = &file.items[2] else {
+        panic!("expected naked fn");
+    };
+    assert_eq!(raw.clobbers, vec!["AF'", "BC'"]);
+}

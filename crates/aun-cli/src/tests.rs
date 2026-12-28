@@ -1561,6 +1561,7 @@ pub fn add_two(x: u32) -> u32 { x +% 2u32 }
         (&arm_src, &["--asm", "nonexistent.s"]),
         (&arm_src, &["--sram-section", ".app_ram"]),
         (&arm_src, &["--memory-report"]),
+        (&arm_src, &["--no-shadow-regs"]),
         (&z80_src, &["--context"]),
         (&z80_src, &["--sram-section", ".app_ram"]),
         (&z80_src, &["--format", "wasm"]),
@@ -1604,6 +1605,72 @@ pub fn add_two(x: u32) -> u32 { x +% 2u32 }
         ]),
         ExitCode::SUCCESS
     );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn aun_toml_parses_no_shadow_regs_flag() {
+    let tmp = std::env::temp_dir().join(format!("aun_cli_no_shadow_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let toml_path = tmp.join("aun.toml");
+    fs::write(&toml_path, "entry = \"main.aun\"\nno_shadow_regs = true\n").unwrap();
+    let mut sources = Vec::new();
+    let mut asms = Vec::new();
+    let mut inc = Vec::new();
+    let mut origin = None;
+    let mut ram = None;
+    let mut align = None;
+    let mut reserve = None;
+    let mut prefix = None;
+    let mut entry_fn = None;
+    let mut no_startup = None;
+    let mut no_shadow_regs = None;
+    let mut opt = crate::config::OptTomlConfig::default();
+    let mut stack = aun_ir::backend::StackContract::default();
+    crate::config::parse_aun_toml(
+        &toml_path,
+        &mut sources,
+        None,
+        &mut asms,
+        &mut inc,
+        &mut origin,
+        &mut ram,
+        &mut align,
+        &mut reserve,
+        &mut prefix,
+        &mut entry_fn,
+        &mut no_startup,
+        &mut no_shadow_regs,
+        &mut opt,
+        &mut stack,
+    )
+    .expect("valid no_shadow_regs = true");
+    assert_eq!(no_shadow_regs, Some(true));
+
+    let bad_toml = tmp.join("bad.toml");
+    fs::write(&bad_toml, "no_shadow_regs = \"yes\"\n").unwrap();
+    let err = crate::config::parse_aun_toml(
+        &bad_toml,
+        &mut sources,
+        None,
+        &mut asms,
+        &mut inc,
+        &mut origin,
+        &mut ram,
+        &mut align,
+        &mut reserve,
+        &mut prefix,
+        &mut entry_fn,
+        &mut no_startup,
+        &mut no_shadow_regs,
+        &mut opt,
+        &mut stack,
+    )
+    .unwrap_err();
+    assert!(err.contains("no_shadow_regs"), "{err}");
 
     let _ = fs::remove_dir_all(&tmp);
 }

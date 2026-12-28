@@ -52,6 +52,8 @@ fn parse_build_args(args: &[String]) -> Result<BuildArgs, String> {
     let mut toml_entry_fn: Option<String> = None;
     let mut cli_no_startup: Option<bool> = None;
     let mut toml_no_startup: Option<bool> = None;
+    let mut cli_no_shadow_regs: Option<bool> = None;
+    let mut toml_no_shadow_regs: Option<bool> = None;
     let mut cli_opt_goal: Option<aun_ir::OptGoal> = None;
     let mut msg_format = MessageFormat::Human;
     let mut toml_opt_cfg = OptTomlConfig::default();
@@ -198,6 +200,10 @@ fn parse_build_args(args: &[String]) -> Result<BuildArgs, String> {
             }
             "--no-startup" => {
                 cli_no_startup = Some(true);
+                i += 1;
+            }
+            "--no-shadow-regs" => {
+                cli_no_shadow_regs = Some(true);
                 i += 1;
             }
             "--pack-effort=max" | "--pack-effort=fast" => {
@@ -359,6 +365,7 @@ fn parse_build_args(args: &[String]) -> Result<BuildArgs, String> {
                             &mut toml_symbol_prefix,
                             &mut toml_entry_fn,
                             &mut toml_no_startup,
+                            &mut toml_no_shadow_regs,
                             &mut toml_opt_cfg,
                             &mut toml_stack_contract,
                         )?;
@@ -398,6 +405,7 @@ fn parse_build_args(args: &[String]) -> Result<BuildArgs, String> {
             .or(toml_symbol_prefix)
             .filter(|s| !s.is_empty()),
         no_startup: cli_no_startup.or(toml_no_startup).unwrap_or(false),
+        no_shadow_regs: cli_no_shadow_regs.or(toml_no_shadow_regs).unwrap_or(false),
         stack_contract: toml_stack_contract,
         memory_report,
         memory_report_full,
@@ -539,6 +547,7 @@ fn compute_level1_build_key(
     }
     h.update_str(opts.symbol_prefix.as_deref().unwrap_or(""));
     h.update_bool(opts.no_startup);
+    h.update_bool(opts.no_shadow_regs);
     h.update_bool(opts.context_mode);
     h.update_str(opts.sram_section.as_deref().unwrap_or(""));
     h.update_u64(opts.stack_contract.noreturn_switches.len() as u64);

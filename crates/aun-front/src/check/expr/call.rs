@@ -1157,8 +1157,8 @@ impl<'a> FnLowerer<'a> {
         Some((dst.unwrap_or(0), sig.ret_ty))
     }
 
-    fn reg_clobber_bits(regs: &[String]) -> u16 {
-        let mut mask = 0u16;
+    fn reg_clobber_bits(regs: &[String]) -> u32 {
+        let mut mask = 0u32;
         for r in regs {
             match r.to_ascii_lowercase().as_str() {
                 "a" => mask |= 1 << 0,
@@ -1176,7 +1176,19 @@ impl<'a> FnLowerer<'a> {
                 "dehl" => mask |= (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7),
                 "ix" => mask |= 1 << 8,
                 "iy" => mask |= 1 << 9,
-                "all" => mask |= 0x03FF,
+                "a'" => mask |= 1 << 10,
+                "f'" => mask |= 1 << 11,
+                "af'" => mask |= (1 << 10) | (1 << 11),
+                "b'" => mask |= 1 << 12,
+                "c'" => mask |= 1 << 13,
+                "bc'" => mask |= (1 << 12) | (1 << 13),
+                "d'" => mask |= 1 << 14,
+                "e'" => mask |= 1 << 15,
+                "de'" => mask |= (1 << 14) | (1 << 15),
+                "h'" => mask |= 1 << 16,
+                "l'" => mask |= 1 << 17,
+                "hl'" => mask |= (1 << 16) | (1 << 17),
+                "all" => mask |= 0x0003_FFFF,
                 _ => {}
             }
         }
@@ -1481,14 +1493,24 @@ impl<'a> FnLowerer<'a> {
             && let Some(target_cs) = &target.clobbers
         {
             // Aun functions may clobber caller-saved registers AF, BC, DE, HL (IX is preserved
-            // for address-taken functions).
-            let needed =
-                Self::reg_clobber_bits(&["AF".into(), "BC".into(), "DE".into(), "HL".into()]);
+            // for address-taken functions), plus any Z80 shadow registers opted in via target
+            // `allow_regs(...)`.
+            let mut needed_regs: Vec<String> =
+                vec!["AF".into(), "BC".into(), "DE".into(), "HL".into()];
+            if let Some(td) = &self.checker.program.target {
+                for r in &td.allow_regs {
+                    if aun_ir::backend::is_z80_shadow_reg(r) {
+                        needed_regs.push(r.clone());
+                    }
+                }
+            }
+            let needed = Self::reg_clobber_bits(&needed_regs);
             let tbits = Self::reg_clobber_bits(target_cs);
             if (needed & !tbits) != 0 {
                 self.checker.error(
                     format!(
-                        "Aun function `{name}` may clobber `AF, BC, DE, HL`, which must be covered by the function pointer type's `clobbers(...)`"
+                        "Aun function `{name}` may clobber `{}`, which must be covered by the function pointer type's `clobbers(...)`",
+                        needed_regs.join(", ")
                     ),
                     span,
                 );

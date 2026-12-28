@@ -5,9 +5,46 @@
 //! `inspect` uniformly without target-specific option-carrier abuse or silent flag ignoring.
 
 use crate::pipeline::PrepareOptions;
-use crate::{IrProgram, TargetArch};
+use crate::{IrProgram, TargetArch, Z80Variant};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+
+impl Z80Variant {
+    /// `true` when this Z80-family CPU provides the alternate register set (`AF'`, `BC'`, `DE'`, `HL'`).
+    pub const fn has_shadow_regs(self) -> bool {
+        match self {
+            Self::Z80 => true,
+            Self::Sm83 => false,
+        }
+    }
+
+    /// `true` when this Z80-family CPU provides index registers (`IX`, `IY`).
+    pub const fn has_index_regs(self) -> bool {
+        match self {
+            Self::Z80 => true,
+            Self::Sm83 => false,
+        }
+    }
+}
+
+/// Returns `true` if `reg` names a Z80 alternate accumulator/flags register (`AF'`, `A'`, `F'`).
+pub fn is_z80_shadow_af(reg: &str) -> bool {
+    matches!(reg.to_ascii_lowercase().as_str(), "af'" | "a'" | "f'")
+}
+
+/// Returns `true` if `reg` names a Z80 alternate general-purpose register
+/// (`BC'`, `DE'`, `HL'`, `B'`, `C'`, `D'`, `E'`, `H'`, `L'`).
+pub fn is_z80_shadow_gpr(reg: &str) -> bool {
+    matches!(
+        reg.to_ascii_lowercase().as_str(),
+        "bc'" | "de'" | "hl'" | "b'" | "c'" | "d'" | "e'" | "h'" | "l'"
+    )
+}
+
+/// Returns `true` if `reg` names any Z80 alternate/shadow register (`AF'`, `BC'`, `DE'`, `HL'`, or halves).
+pub fn is_z80_shadow_reg(reg: &str) -> bool {
+    is_z80_shadow_af(reg) || is_z80_shadow_gpr(reg)
+}
 use std::path::PathBuf;
 
 /// Runtime safety-check toggles shared by all backends and [`PrepareOptions`].
@@ -207,6 +244,7 @@ pub struct BuildOptions {
     pub max_pack_effort: Option<bool>,
     pub symbol_prefix: Option<String>,
     pub no_startup: bool,
+    pub no_shadow_regs: bool,
     pub stack_contract: StackContract,
     pub memory_report: bool,
     pub memory_report_full: bool,
@@ -234,6 +272,7 @@ impl BuildOptions {
             max_pack_effort: None,
             symbol_prefix: None,
             no_startup: false,
+            no_shadow_regs: false,
             stack_contract: StackContract::default(),
             memory_report: false,
             memory_report_full: false,
@@ -317,6 +356,7 @@ pub struct TargetSpec {
     pub supports_overlay_pack_opts: bool,
     pub supports_symbol_prefix: bool,
     pub supports_no_startup: bool,
+    pub supports_no_shadow_regs: bool,
     pub supports_stack_contract: bool,
     pub supports_memory_report: bool,
     pub supports_context_mode: bool,
@@ -387,6 +427,11 @@ impl TargetSpec {
                 "`--no-startup` is only supported for target `z80` (current target: `{arch_name}`)"
             ));
         }
+        if opts.no_shadow_regs && !self.supports_no_shadow_regs {
+            return Err(format!(
+                "`--no-shadow-regs` is only supported for target `z80` (current target: `{arch_name}`)"
+            ));
+        }
         if !opts.stack_contract.is_empty() && !self.supports_stack_contract {
             return Err(format!(
                 "`[stack]` contracts in `aun.toml` are only supported for target `z80` (current target: `{arch_name}`)"
@@ -441,6 +486,7 @@ static SPEC_Z80: TargetSpec = TargetSpec {
     supports_overlay_pack_opts: true,
     supports_symbol_prefix: true,
     supports_no_startup: true,
+    supports_no_shadow_regs: true,
     supports_stack_contract: true,
     supports_memory_report: true,
     supports_context_mode: false,
@@ -459,6 +505,7 @@ static SPEC_MCS51: TargetSpec = TargetSpec {
     supports_overlay_pack_opts: false,
     supports_symbol_prefix: false,
     supports_no_startup: false,
+    supports_no_shadow_regs: false,
     supports_stack_contract: false,
     supports_memory_report: false,
     supports_context_mode: false,
@@ -477,6 +524,7 @@ static SPEC_MOS6502: TargetSpec = TargetSpec {
     supports_overlay_pack_opts: false,
     supports_symbol_prefix: false,
     supports_no_startup: false,
+    supports_no_shadow_regs: false,
     supports_stack_contract: false,
     supports_memory_report: false,
     supports_context_mode: false,
@@ -495,6 +543,7 @@ static SPEC_WDC65816: TargetSpec = TargetSpec {
     supports_overlay_pack_opts: false,
     supports_symbol_prefix: false,
     supports_no_startup: false,
+    supports_no_shadow_regs: false,
     supports_stack_contract: false,
     supports_memory_report: false,
     supports_context_mode: false,
@@ -513,6 +562,7 @@ static SPEC_SPC700: TargetSpec = TargetSpec {
     supports_overlay_pack_opts: false,
     supports_symbol_prefix: false,
     supports_no_startup: false,
+    supports_no_shadow_regs: false,
     supports_stack_contract: false,
     supports_memory_report: false,
     supports_context_mode: false,
@@ -531,6 +581,7 @@ static SPEC_M68K: TargetSpec = TargetSpec {
     supports_overlay_pack_opts: false,
     supports_symbol_prefix: false,
     supports_no_startup: false,
+    supports_no_shadow_regs: false,
     supports_stack_contract: false,
     supports_memory_report: false,
     supports_context_mode: false,
@@ -549,6 +600,7 @@ static SPEC_I8086: TargetSpec = TargetSpec {
     supports_overlay_pack_opts: false,
     supports_symbol_prefix: false,
     supports_no_startup: false,
+    supports_no_shadow_regs: false,
     supports_stack_contract: false,
     supports_memory_report: false,
     supports_context_mode: false,
@@ -567,6 +619,7 @@ static SPEC_ARM: TargetSpec = TargetSpec {
     supports_overlay_pack_opts: false,
     supports_symbol_prefix: false,
     supports_no_startup: false,
+    supports_no_shadow_regs: false,
     supports_stack_contract: false,
     supports_memory_report: false,
     supports_context_mode: false,
@@ -585,6 +638,7 @@ static SPEC_AARCH64: TargetSpec = TargetSpec {
     supports_overlay_pack_opts: false,
     supports_symbol_prefix: false,
     supports_no_startup: false,
+    supports_no_shadow_regs: false,
     supports_stack_contract: false,
     supports_memory_report: false,
     supports_context_mode: true,
@@ -603,6 +657,7 @@ static SPEC_PI32V2: TargetSpec = TargetSpec {
     supports_overlay_pack_opts: false,
     supports_symbol_prefix: false,
     supports_no_startup: false,
+    supports_no_shadow_regs: false,
     supports_stack_contract: false,
     supports_memory_report: false,
     supports_context_mode: true,
@@ -621,6 +676,7 @@ static SPEC_WASM32: TargetSpec = TargetSpec {
     supports_overlay_pack_opts: false,
     supports_symbol_prefix: false,
     supports_no_startup: false,
+    supports_no_shadow_regs: false,
     supports_stack_contract: false,
     supports_memory_report: false,
     supports_context_mode: true,
@@ -1106,6 +1162,48 @@ mod tests {
                 .validate_inspect_options(&inspect_arm_tstates)
                 .is_ok()
         );
+
+        // `--no-shadow-regs` is Z80-only
+        let mut z80_no_shadow = BuildOptions::release("app");
+        z80_no_shadow.no_shadow_regs = true;
+        assert!(
+            TargetArch::Z80
+                .spec()
+                .validate_build_options(&z80_no_shadow)
+                .is_ok()
+        );
+        let err = TargetArch::Arm
+            .spec()
+            .validate_build_options(&z80_no_shadow)
+            .unwrap_err();
+        assert!(
+            err.contains("--no-shadow-regs") && err.contains("arm"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn z80_variant_sm83_and_shadow_reg_helpers() {
+        assert_eq!(
+            crate::TargetCpu::parse("z80", Some("sm83")),
+            Ok(crate::TargetCpu::Z80(Z80Variant::Sm83))
+        );
+        assert_eq!(
+            crate::TargetCpu::Z80(Z80Variant::Sm83).canonical_variant(),
+            "sm83"
+        );
+        assert!(Z80Variant::Z80.has_shadow_regs());
+        assert!(Z80Variant::Z80.has_index_regs());
+        assert!(!Z80Variant::Sm83.has_shadow_regs());
+        assert!(!Z80Variant::Sm83.has_index_regs());
+
+        assert!(is_z80_shadow_af("AF'"));
+        assert!(is_z80_shadow_af("a'"));
+        assert!(is_z80_shadow_gpr("BC'"));
+        assert!(is_z80_shadow_gpr("hl'"));
+        assert!(is_z80_shadow_reg("DE'"));
+        assert!(!is_z80_shadow_reg("AF"));
+        assert!(!is_z80_shadow_reg("HL"));
     }
 
     #[test]

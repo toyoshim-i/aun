@@ -1320,3 +1320,162 @@ fn issue962_bits_struct_equality_const_eval_and_rejections() {
         );
     }
 }
+
+#[test]
+fn z80_shadow_regs_using_shadow_and_sm83_validation() {
+    // 1. Standard Z80 target with allow_regs(AF', BC', DE', HL') compiles with zero warnings.
+    let allow_ok = r#"
+        target pc88 : z80 {
+            space MainRam @ 0x0100..0x7FFF;
+            allow_regs(AF', BC', DE', HL');
+        }
+        pub fn main() {}
+    "#;
+    let file = crate::parser::Parser::parse_str(0, allow_ok).expect("parse allow_ok");
+    let (prog, _sem, diags) = crate::check::Checker::check_and_lower_with_semantic(&file);
+    let prog = prog.expect("allow_regs ok");
+    assert!(
+        diags.is_empty(),
+        "Z80 shadow allow_regs must not emit unused-hint warning: {diags:?}"
+    );
+    assert_eq!(
+        prog.target.as_ref().unwrap().allow_regs,
+        vec!["AF'", "BC'", "DE'", "HL'"]
+    );
+
+    // 2. Standard Z80 target with single #[interrupt(Vrtc, using(shadow))] compiles cleanly.
+    let using_ok = r#"
+        target pc88 : z80 {
+            space MainRam @ 0x0100..0x7FFF;
+            interrupt_controller Ic {
+                source Vrtc @ im2(0xF302) {}
+            }
+        }
+        static mut TICK: u8 = 0u8;
+        #[interrupt(Vrtc, using(shadow))]
+        fn on_vrtc() {
+            TICK = TICK +% 1u8;
+        }
+        pub fn main() {}
+    "#;
+    let prog = crate::compile_str(0, using_ok).expect("using(shadow) must succeed");
+    let isr = prog.functions.iter().find(|f| f.name == "on_vrtc").unwrap();
+    assert_eq!(isr.isr_using, Some(aun_ir::ISR_USING_SHADOW));
+
+    // 3. z80(sm83) compiles cleanly when not using shadow regs or IY.
+    let sm83_ok = r#"
+        target gb : z80(sm83) {
+            space MainRam @ 0xC000..0xDFFF;
+        }
+        pub fn main() {}
+    "#;
+    let prog = crate::compile_str(0, sm83_ok).expect("sm83 target must parse and check");
+    assert_eq!(
+        prog.target.as_ref().unwrap().resolved_cpu(),
+        Ok(aun_ir::TargetCpu::Z80(aun_ir::Z80Variant::Sm83))
+    );
+
+    // 4. Rejections:
+    for (label, bad_src, needle) in [
+        (
+            "using(shadow) + allow_regs shadow conflict",
+            r#"
+                target pc88 : z80 {
+                    space MainRam @ 0x0100..0x7FFF;
+                    allow_regs(AF');
+                    interrupt_controller Ic { source Vrtc @ im2(0xF302) {} }
+                }
+                #[interrupt(Vrtc, using(shadow))]
+                fn on_vrtc() {}
+                pub fn main() {}
+            "#,
+            "cannot be combined with shadow registers",
+        ),
+        (
+            "multiple using(shadow) ISRs",
+            r#"
+                target pc88 : z80 {
+                    space MainRam @ 0x0100..0x7FFF;
+                    interrupt_controller Ic {
+                        source Vrtc @ im2(0xF302) {}
+                        source Sound @ im2(0xF308) {}
+                    }
+                }
+                #[interrupt(Vrtc, using(shadow))]
+                fn on_vrtc() {}
+                #[interrupt(Sound, using(shadow))]
+                fn on_sound() {}
+                pub fn main() {}
+            "#,
+            "multiple `#[interrupt(..., using(shadow))]`",
+        ),
+        (
+            "using(shadow) on sm83",
+            r#"
+                target gb : z80(sm83) {
+                    space MainRam @ 0xC000..0xDFFF;
+                    interrupt_controller Ic { source Vblank @ vector(0x0040) {} }
+                }
+                #[interrupt(Vblank, using(shadow))]
+                fn on_vblank() {}
+                pub fn main() {}
+            "#,
+            "not supported on `z80(sm83)`",
+        ),
+        (
+            "allow_regs(AF') on sm83",
+            r#"
+                target gb : z80(sm83) {
+                    space MainRam @ 0xC000..0xDFFF;
+                    allow_regs(AF');
+                }
+                pub fn main() {}
+            "#,
+            "does not have shadow registers",
+        ),
+        (
+            "reserved_regs(IY) on sm83",
+            r#"
+                target gb : z80(sm83) {
+                    space MainRam @ 0xC000..0xDFFF;
+                    reserved_regs(IY);
+                }
+                pub fn main() {}
+            "#,
+            "does not have index register",
+        ),
+        (
+            "using(shadow) on mcs51",
+            r#"
+                target chip : mcs51 {
+                    space Code @ 0x0000..0x7FFF;
+                    interrupt_controller Ic { source T0 @ vector(0x000B) {} }
+                }
+                #[interrupt(T0, using(shadow))]
+                fn on_t0() {}
+                pub fn main() {}
+            "#,
+            "only supported on `z80`",
+        ),
+        (
+            "extern asm shadow clobber coercion mismatch",
+            r#"
+                type NarrowFn = extern "asm" fn(x: u8 in A) clobbers(AF);
+                extern "asm" {
+                    fn wide_shadow(x: u8 in A) @ 0x8000 clobbers(AF, AF');
+                }
+                pub fn main() {
+                    let _f: NarrowFn = wide_shadow;
+                }
+            "#,
+            "clobbers registers outside",
+        ),
+    ] {
+        let errs = crate::compile_str(0, bad_src)
+            .expect_err(&format!("expected compile error for `{label}`"));
+        assert!(
+            errs.iter().any(|e| e.message.contains(needle)),
+            "`{label}` expected `{needle}`, got: {errs:?}"
+        );
+    }
+}

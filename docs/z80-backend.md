@@ -22,13 +22,15 @@ Aun's [WPO-ABI](design-spec.md#3-4-whole-program-optimizing-abi-wpo-abi) is a co
   - Slice params (`&[T]`, `&const [T]`) of private functions are split into separate pointer and length params before register assignment. The length is 8-bit when every call site's slice length is statically at most 255, so a literal call is `ld de, #str; ld a, #pos; ld c, #len; call`.
   - Remaining arguments (if registers are exhausted) are placed in the callee's *Uchiguri* static parameter slots (never pushed to the stack unless `#[reentrant]`).
 - **Whole-Program Register Clobber Propagation**:
-  - Bottom-up traversal of the call graph computes the exact `clobbers` set of every internal function.
-  - Callers only preserve registers that are *both* live across the call and actually modified by the callee—eliminating redundant `PUSH`/`POP` pairs.
+  - Bottom-up traversal of the call graph computes the exact 16-bit `clobbers` set of every internal function across both main registers (`A, B, C, D, E, H, L, IX, IY`) and Z80 alternate/shadow registers (`AF', BC', DE', HL'`).
+  - Callers only preserve registers that are *both* live across the call and actually modified by the callee—eliminating redundant `PUSH`/`POP` pairs. Normal `#[interrupt]` ISRs similarly save/restore only the main and shadow registers present in their call-tree clobber mask (zero overhead for shadow registers when untouched).
+  - Fast shadow-bank ISRs (`#[interrupt(Source, using(shadow))]`) swap into the alternate bank (`ex af, af'; exx`) on entry and swap back (`exx; ex af, af'; ei; reti`) on exit instead of pushing `AF`/`BC`/`DE`/`HL`, pushing `IX`/`IY` only if used by the ISR call tree.
+  - Passing `--no-shadow-regs` (or `no_shadow_regs = true` in `aun.toml`) or targeting `z80(sm83)` forbids shadow register usage and rejects `allow_regs(AF'/BC'/DE'/HL')` and `using(shadow)`.
 - **Leaf & Single-Caller Functions**:
   - Leaf functions with few live values avoid RAM entirely.
   - Single-caller functions are candidates for automatic inlining when size/speed trade-offs are favorable.
 - **Register-Explicit FFI (`extern "asm"`)**:
-  - Uses the exact register bindings and `clobbers(...)` declared in the `extern "asm"` signature.
+  - Uses the exact register bindings and `clobbers(...)` declared in the `extern "asm"` signature (including Z80 shadow registers `AF'`, `BC'`, `DE'`, `HL'`; omitted `clobbers(...)` conservatively clobbers all main + shadow registers, whereas an explicit `clobbers(...)` specifies the exact set).
 
 ### 1.2 `#[reentrant]` Functions
 - Functions explicitly annotated `#[reentrant]` (or `#[reentrant(max_depth = N)]`) are reserved for recursive / main+ISR-shared routines that save/restore locals on the hardware stack frame so they can be re-entered safely while preserving static stack bounds when `max_depth` is specified. Non-`#[reentrant]` recursion and main/ISR sharing are rejected at compile time.

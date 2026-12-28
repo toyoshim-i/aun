@@ -117,6 +117,9 @@ pub struct CompileOptions {
     /// When `true` (`startup = "none"` / `--no-startup`), omit `__aun_start`,
     /// `__aun_startup_init`, and `__aun_init_rom` so `#[entry]` sits at `code_origin` (#828).
     pub no_startup: bool,
+    /// When `true` (`--no-shadow-regs` / `no_shadow_regs = true`), forbid Z80 shadow register
+    /// usage and reject targets/ISRs that opt into `AF'`/`BC'`/`DE'`/`HL'` or `using(shadow)`.
+    pub no_shadow_regs: bool,
 }
 
 impl Default for CompileOptions {
@@ -147,6 +150,7 @@ impl CompileOptions {
             stack_contract: stack_depth::StackContract::default(),
             disk_cache_dir: None,
             no_startup: false,
+            no_shadow_regs: false,
         }
     }
 
@@ -171,6 +175,7 @@ impl CompileOptions {
             stack_contract: stack_depth::StackContract::default(),
             disk_cache_dir: None,
             no_startup: false,
+            no_shadow_regs: false,
         }
     }
 }

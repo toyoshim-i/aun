@@ -766,7 +766,7 @@ impl Parser {
                             self.expect(&TokenKind::LParen, "expected `(` after `clobbers`")?;
                             let list = clobbers.get_or_insert_with(Vec::new);
                             while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
-                                let (r, _) = self.expect_ident("expected register name")?;
+                                let (r, _) = self.expect_reg_ident("expected register name")?;
                                 list.push(r);
                                 if !self.eat(&TokenKind::Comma) {
                                     break;

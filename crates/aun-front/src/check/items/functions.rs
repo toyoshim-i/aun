@@ -736,11 +736,12 @@ impl Checker {
                     .and_then(|s| s.strip_suffix(')'))
                     .or_else(|| arg.strip_prefix("using="))
                 {
-                    let target_arch = self
+                    let target_cpu = self
                         .program
                         .target
                         .as_ref()
-                        .and_then(|t| t.resolved_arch().ok());
+                        .and_then(|t| t.resolved_cpu().ok());
+                    let target_arch = target_cpu.map(aun_ir::TargetCpu::arch);
                     match raw {
                         "bank1" | "bank2" | "bank3" => {
                             if target_arch.is_some_and(|a| a != TargetArch::Mcs51) {
@@ -759,10 +760,54 @@ impl Checker {
                                 });
                             }
                         }
+                        "shadow" => {
+                            if target_arch.is_some_and(|a| a != TargetArch::Z80) {
+                                self.error(
+                                    "`using(shadow)` register bank selection is only supported on `z80` targets"
+                                        .to_string(),
+                                    ia.span,
+                                );
+                            } else if let Some(aun_ir::TargetCpu::Z80(variant)) = target_cpu
+                                && !variant.has_shadow_regs()
+                            {
+                                self.error(
+                                    format!(
+                                        "`using(shadow)` is not supported on `z80({})` (CPU has no alternate register set)",
+                                        aun_ir::TargetCpu::Z80(variant).canonical_variant()
+                                    ),
+                                    ia.span,
+                                );
+                            } else if self.program.target.as_ref().is_some_and(|t| {
+                                t.allow_regs
+                                    .iter()
+                                    .any(|r| aun_ir::backend::is_z80_shadow_reg(r))
+                            }) {
+                                self.error(
+                                    "`#[interrupt(..., using(shadow))]` cannot be combined with shadow registers in target `allow_regs(...)`"
+                                        .to_string(),
+                                    ia.span,
+                                );
+                            } else if let Some(prev) = self
+                                .program
+                                .functions
+                                .iter()
+                                .find(|pf| pf.isr_using == Some(aun_ir::ISR_USING_SHADOW))
+                            {
+                                self.error(
+                                    format!(
+                                        "multiple `#[interrupt(..., using(shadow))]` handlers declared: `{}` and `{sig_name}` (Z80 has only one alternate register bank)",
+                                        prev.name
+                                    ),
+                                    ia.span,
+                                );
+                            } else {
+                                isr_using = Some(aun_ir::ISR_USING_SHADOW);
+                            }
+                        }
                         _ => {
                             self.error(
                                 format!(
-                                    "invalid register set `{raw}` in `#[interrupt(..., using(...))]`; expected `bank1`, `bank2`, or `bank3`"
+                                    "invalid register set `{raw}` in `#[interrupt(..., using(...))]`; expected `bank1`, `bank2`, `bank3` (mcs51), or `shadow` (z80)"
                                 ),
                                 ia.span,
                             );

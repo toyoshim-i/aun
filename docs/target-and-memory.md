@@ -23,7 +23,7 @@ target pc88sr  : z80 {
 }
 
 // Optional CPU variant syntax: target <name> : <arch>(<variant>)
-// Supported ISAs & variants: z80, mcs51 / mcs51(ch559), mos6502 / mos6502(rp2a03) / mos6502(huc6280), wdc65816 / wdc65816(5a22), spc700, m68k, i8086, arm(cortex_m33), aarch64, pi32v2 / pi32v2(r3)
+// Supported ISAs & variants: z80 / z80(sm83), mcs51 / mcs51(ch559), mos6502 / mos6502(rp2a03) / mos6502(huc6280), wdc65816 / wdc65816(5a22), spc700, m68k, i8086, arm(cortex_m33), aarch64, pi32v2 / pi32v2(r3)
 target famicom : mos6502(rp2a03) {
     space ZeroPage @ 0x0000..0x00FF;
     stack HwStack  @ 0x0100..0x01FF;
@@ -61,7 +61,7 @@ target msx : z80 {
 }
 ```
 - `reserved_regs(REG, ...);` forbids the backend from allocating or promoting the listed registers (for example, `reserved_regs(IY);` disables `IY` pointer promotion on Z80 targets whose firmware reserves `IY`).
-- `allow_regs(REG, ...);` opts in to registers that are disabled by default for the target ISA (such as Z80 alternate/shadow registers `AF'`, `BC'`, `DE'`, `HL'` or undocumented half-registers). Listing the same register in both `reserved_regs` and `allow_regs` is a compile-time error.
+- `allow_regs(REG, ...);` opts in to registers that are disabled by default for the target ISA — notably Z80 alternate/shadow registers (`AF'`, `BC'`, `DE'`, `HL'`, independently enabling `AF'` vs `{BC', DE', HL'}`). Listing the same register in both `reserved_regs` and `allow_regs` is a compile-time error. On Z80 variants without shadow registers (`z80(sm83)`) or when `--no-shadow-regs` (`no_shadow_regs = true` in `aun.toml`) is active, opting into shadow registers is a compile-time error.
 
 ### 1.2 Bank Groups (`bank_group`)
 ```aun
@@ -101,6 +101,7 @@ interrupt_controller Pc88Int {
 ```
 - An ISR is bound via `#[interrupt(Vrtc)] fn on_vrtc() { ... }`.
 - On targets with hardware register banks (such as MCS-51 / 8051), `#[interrupt(Source, using(bank1))]` (through `bank3`) switches to the named hardware register bank on ISR entry instead of saving bank-0 registers on the stack, and reserves that bank's IRAM bytes (`N*8 .. N*8+7`) from *Uchiguri* `Data` allocation.
+- On standard Z80 (`target ... : z80`), `#[interrupt(Source, using(shadow))]` switches to the alternate register bank on ISR entry (`ex af, af'; exx`) instead of saving `AF`/`BC`/`DE`/`HL` on the stack, and restores it on exit (`exx; ex af, af'; ei; reti`), pushing/popping `IX`/`IY` only if used by the ISR call tree. Because Z80 has a single alternate bank, `using(shadow)` is mutually exclusive with shadow registers in target `allow_regs(...)`, with `z80(sm83)` / `--no-shadow-regs`, with multiple `using(shadow)` ISRs in one program, and with shadow-clobbering `extern "asm"` / `asm!` inside the ISR call tree.
 - The compiler automatically wraps the ISR with:
   1. Minimal register save/restore (only registers actually clobbered by the ISR call tree, determined via WPO!).
   2. `rearm` code before `EI; RETI` (or `RETI` per controller config).

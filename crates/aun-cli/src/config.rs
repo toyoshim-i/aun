@@ -227,6 +227,7 @@ pub(crate) fn parse_aun_toml(
     symbol_prefix: &mut Option<String>,
     entry_fn: &mut Option<String>,
     no_startup: &mut Option<bool>,
+    no_shadow_regs: &mut Option<bool>,
     opt_cfg: &mut OptTomlConfig,
     stack_contract: &mut StackContract,
 ) -> Result<(), String> {
@@ -453,6 +454,16 @@ pub(crate) fn parse_aun_toml(
                         }
                     }
                 }
+                "no_shadow_regs" => match val {
+                    "true" => *no_shadow_regs = Some(true),
+                    "false" => *no_shadow_regs = Some(false),
+                    _ => {
+                        return Err(format!(
+                            "invalid `no_shadow_regs` in `{}`: `{val}` (expected `true` or `false`)",
+                            manifest_path.display()
+                        ));
+                    }
+                },
                 _ => {}
             },
         }

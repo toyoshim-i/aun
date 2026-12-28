@@ -130,13 +130,16 @@ impl Checker {
                         end: *e,
                     });
                 }
-                let resolved_arch = match aun_ir::TargetCpu::parse(&t.arch, t.variant.as_deref()) {
-                    Ok(cpu) => cpu.arch(),
+                let resolved_cpu = match aun_ir::TargetCpu::parse(&t.arch, t.variant.as_deref()) {
+                    Ok(cpu) => Some(cpu),
                     Err(msg) => {
                         self.error(msg, t.span);
-                        TargetArch::Z80
+                        None
                     }
                 };
+                let resolved_arch = resolved_cpu
+                    .map(aun_ir::TargetCpu::arch)
+                    .unwrap_or(TargetArch::Z80);
                 let max_space_addr = max_target_addr(resolved_arch);
                 let allow_wide_addr = max_space_addr > 0xFFFF;
                 for (n, _, s, e, sp) in &t.spaces {
@@ -369,31 +372,72 @@ impl Checker {
                         );
                     }
                 }
-                if !t.allow_regs.is_empty() {
-                    self.diagnostics.push(Diagnostic::warning(
-                        format!(
-                            "target `allow_regs(...)` is an optimization hint not yet used by the `{}` backend",
-                            resolved_arch.canonical_name()
-                        ),
-                        t.span,
-                    ));
-                }
-                for reg in &t.reserved_regs {
-                    if resolved_arch != TargetArch::Z80 {
-                        self.error(
-                            format!(
-                                "target `reserved_regs({reg})` is not supported on `{}` (ignoring register reservations risks register corruption)",
-                                resolved_arch.canonical_name()
-                            ),
-                            t.span,
-                        );
-                    } else if !reg.eq_ignore_ascii_case("iy") {
-                        self.error(
-                            format!(
-                                "z80 backend currently only enforces `reserved_regs(IY)`; reserving `{reg}` is not yet supported"
-                            ),
-                            t.span,
-                        );
+                match resolved_cpu {
+                    Some(aun_ir::TargetCpu::Z80(variant)) => {
+                        let mut has_unused_allow = false;
+                        for reg in &t.allow_regs {
+                            if aun_ir::backend::is_z80_shadow_reg(reg) {
+                                if !variant.has_shadow_regs() {
+                                    self.error(
+                                        format!(
+                                            "target `z80({})` does not have shadow registers; `allow_regs({reg})` is not supported",
+                                            aun_ir::TargetCpu::Z80(variant).canonical_variant()
+                                        ),
+                                        t.span,
+                                    );
+                                }
+                            } else {
+                                has_unused_allow = true;
+                            }
+                        }
+                        if has_unused_allow {
+                            self.diagnostics.push(Diagnostic::warning(
+                                "target `allow_regs(...)` is an optimization hint not yet used for non-shadow registers by the `z80` backend"
+                                    .to_string(),
+                                t.span,
+                            ));
+                        }
+                        for reg in &t.reserved_regs {
+                            if !variant.has_index_regs()
+                                && (reg.eq_ignore_ascii_case("ix")
+                                    || reg.eq_ignore_ascii_case("iy"))
+                            {
+                                self.error(
+                                    format!(
+                                        "target `z80({})` does not have index register `{reg}`",
+                                        aun_ir::TargetCpu::Z80(variant).canonical_variant()
+                                    ),
+                                    t.span,
+                                );
+                            } else if !reg.eq_ignore_ascii_case("iy") {
+                                self.error(
+                                    format!(
+                                        "z80 backend currently only enforces `reserved_regs(IY)`; reserving `{reg}` is not yet supported"
+                                    ),
+                                    t.span,
+                                );
+                            }
+                        }
+                    }
+                    _ => {
+                        if !t.allow_regs.is_empty() {
+                            self.diagnostics.push(Diagnostic::warning(
+                                format!(
+                                    "target `allow_regs(...)` is an optimization hint not yet used by the `{}` backend",
+                                    resolved_arch.canonical_name()
+                                ),
+                                t.span,
+                            ));
+                        }
+                        for reg in &t.reserved_regs {
+                            self.error(
+                                format!(
+                                    "target `reserved_regs({reg})` is not supported on `{}` (ignoring register reservations risks register corruption)",
+                                    resolved_arch.canonical_name()
+                                ),
+                                t.span,
+                            );
+                        }
                     }
                 }
                 if let Some(ref td) = self.program.target {

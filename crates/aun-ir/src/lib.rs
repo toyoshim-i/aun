@@ -615,7 +615,11 @@ pub enum TargetArch {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Z80Variant {
     Z80,
+    Sm83,
 }
+
+/// Sentinel stored in [`IrFunction::isr_using`] for Z80 `#[interrupt(Source, using(shadow))]`.
+pub const ISR_USING_SHADOW: u8 = 0x80;
 
 /// MCS-51 CPU variants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -731,6 +735,7 @@ impl TargetCpu {
     pub const fn canonical_variant(self) -> &'static str {
         match self {
             Self::Z80(Z80Variant::Z80) => "z80",
+            Self::Z80(Z80Variant::Sm83) => "sm83",
             Self::Mcs51(Mcs51Variant::Standard8051) => "8051",
             Self::Mcs51(Mcs51Variant::Ch559) => "ch559",
             Self::Mos6502(Mos6502Variant::Nmos6502) => "nmos6502",
@@ -755,8 +760,9 @@ impl TargetCpu {
         let parsed_arch = TargetArch::parse_checked(arch)?;
         match (parsed_arch, variant) {
             (TargetArch::Z80, None | Some("z80")) => Ok(Self::Z80(Z80Variant::Z80)),
+            (TargetArch::Z80, Some("sm83")) => Ok(Self::Z80(Z80Variant::Sm83)),
             (TargetArch::Z80, Some(v)) => {
-                Err(format!("unknown z80 variant `{v}` (supported: z80)"))
+                Err(format!("unknown z80 variant `{v}` (supported: z80, sm83)"))
             }
             (TargetArch::Mcs51, None | Some("8051") | Some("mcs51")) => {
                 Ok(Self::Mcs51(Mcs51Variant::Standard8051))

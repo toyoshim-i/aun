@@ -106,6 +106,16 @@ impl Parser {
         }
     }
 
+    fn expect_reg_ident(&mut self, msg: &str) -> Option<(String, Span)> {
+        let (mut name, mut span) = self.expect_ident(msg)?;
+        if self.check(&TokenKind::Prime) {
+            let ptok = self.bump();
+            name.push('\'');
+            span = Span::new(span.file_id, span.start, ptok.span.end);
+        }
+        Some((name, span))
+    }
+
     fn parse_file(&mut self) -> File {
         let mut items = Vec::new();
         while !self.check(&TokenKind::Eof) {
@@ -465,7 +475,7 @@ impl Parser {
             self.bump();
             self.expect(&TokenKind::LParen, "expected `(` after `clobbers`")?;
             while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
-                let (r, _) = self.expect_ident("expected register name in `clobbers(...)`")?;
+                let (r, _) = self.expect_reg_ident("expected register name in `clobbers(...)`")?;
                 clobbers.push(r);
                 if !self.eat(&TokenKind::Comma) {
                     break;
@@ -1572,7 +1582,8 @@ impl Parser {
                     self.bump();
                     self.expect(&TokenKind::LParen, "expected `(` after `clobbers`")?;
                     while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
-                        let (reg, _) = self.expect_ident("expected register name in `clobbers`")?;
+                        let (reg, _) =
+                            self.expect_reg_ident("expected register name in `clobbers`")?;
                         clobbers.push(reg);
                         if !self.eat(&TokenKind::Comma) {
                             break;
@@ -1991,7 +2002,8 @@ impl Parser {
                         has_clobbers = true;
                         self.expect(&TokenKind::LParen, "expected `(` after `clobbers`")?;
                         while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
-                            let (r, _) = self.expect_ident("expected register name in clobbers")?;
+                            let (r, _) =
+                                self.expect_reg_ident("expected register name in clobbers")?;
                             clobbers.push(r);
                             if !self.eat(&TokenKind::Comma) {
                                 break;
