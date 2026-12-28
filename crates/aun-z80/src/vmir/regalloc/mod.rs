@@ -9,6 +9,7 @@
 //! - `A`-busy aware 8-bit spill rewriting (`Alu8` direct `(hl)` folding + `FrameAddr`/`LoadInd8`),
 //! - Post-allocation redundant copy elimination and exact 16-bit clobber computation.
 
+mod bank_plan;
 mod color;
 mod normalize;
 mod spill;
@@ -161,7 +162,7 @@ pub fn allocate_vregs(
         let liveness = VmirLiveness::compute(func, &vcfg);
         let graph = InterferenceGraph::build(func, &vcfg, &liveness);
 
-        let (coloring, spilled, coalesced) = color_graph(func, &liveness, &graph, cfg)?;
+        let (coloring, spilled, coalesced) = color_graph(func, &vcfg, &liveness, &graph, cfg)?;
         stats.coalesced_bundles = coalesced;
 
         if spilled.is_empty() {

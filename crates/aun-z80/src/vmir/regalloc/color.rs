@@ -1,22 +1,24 @@
 //! Priority graph-coloring, conservative coalescing, and Z80 bank/pair legality checks.
 
-use super::super::liveness::{InterferenceGraph, SparseAdj, VmirLiveness};
+use super::super::liveness::{InterferenceGraph, SparseAdj, VmirCfg, VmirLiveness};
 use super::super::*;
+use super::bank_plan::BankPlan;
 use super::{RegAllocConfig, candidates_for_class};
 use std::collections::{HashMap, HashSet};
 
-struct UnionFind {
+/// Union-find over `0..n` virtual registers for coalescing bundles.
+pub(super) struct UnionFind {
     parent: Vec<usize>,
 }
 
 impl UnionFind {
-    fn new(n: usize) -> Self {
+    pub(super) fn new(n: usize) -> Self {
         Self {
             parent: (0..n).collect(),
         }
     }
 
-    fn find(&mut self, mut x: usize) -> usize {
+    pub(super) fn find(&mut self, mut x: usize) -> usize {
         while self.parent[x] != x {
             let p = self.parent[x];
             self.parent[x] = self.parent[p];
@@ -45,6 +47,7 @@ type ColorOutcome = (HashMap<VReg, PhysLoc>, Vec<VReg>, u32);
 
 pub(super) fn color_graph(
     func: &VmirFunction,
+    vcfg: &VmirCfg,
     liveness: &VmirLiveness,
     graph: &InterferenceGraph,
     cfg: &RegAllocConfig,
@@ -401,6 +404,12 @@ pub(super) fn color_graph(
             .then_with(|| a.cmp(&b))
     });
 
+    let bank_plan = if cfg.allowed_shadow_mask != RegMask::NONE {
+        Some(BankPlan::build(func, vcfg, liveness, &mut uf))
+    } else {
+        None
+    };
+
     let mut root_color: HashMap<usize, PhysLoc> = HashMap::new();
     let mut spilled_roots: Vec<usize> = Vec::new();
 
@@ -434,20 +443,68 @@ pub(super) fn color_graph(
             if !same_af_bank_ok(r, cand, &same_af_rels, &root_color) {
                 continue;
             }
-            let mut score: i64 = 1000 - (idx as i64) * 10;
+            let mut score: i64 = if bank_plan.is_some() {
+                10_000 - (idx as i64) * 5
+            } else {
+                1000 - (idx as i64) * 10
+            };
+            let is_outer_carried = bank_plan
+                .as_ref()
+                .is_some_and(|p| p.outer_carried_shadow.contains(&r))
+                && !matches!(b_class[r], RegClass::Fixed8(_) | RegClass::Fixed16(_));
             if b_hint.get(&r) == Some(&cand) {
-                score += 10_000;
+                // For outer-loop values carried across a GPR-saturated inner loop, do not let a
+                // one-time depth-0 entry/exit Main hint override parking in Shadow GPR bank.
+                if is_outer_carried && !cand.mask().intersects(RegMask::SHADOW_ALL) {
+                    score += 200;
+                } else {
+                    score += 10_000;
+                }
             }
             if let Some(affs) = copy_aff.get(&r) {
                 for &(n, w) in affs {
-                    if root_color.get(&n) == Some(&cand) {
-                        score += (w.min(1000) as i64) * 4;
+                    if let Some(&nloc) = root_color.get(&n) {
+                        let wc = w.min(1000) as i64;
+                        if bank_plan.is_some() {
+                            if nloc == cand {
+                                score += wc * 80;
+                            } else {
+                                let cross_gpr = matches!(
+                                    (nloc.gpr_bank(), cand.gpr_bank()),
+                                    (Some(RegBank::Main), Some(RegBank::Alt))
+                                        | (Some(RegBank::Alt), Some(RegBank::Main))
+                                );
+                                let cross_af = matches!(
+                                    (nloc.af_bank(), cand.af_bank()),
+                                    (Some(RegBank::Main), Some(RegBank::Alt))
+                                        | (Some(RegBank::Alt), Some(RegBank::Main))
+                                );
+                                if cross_gpr || cross_af {
+                                    // Cross-bank Mov16 (`push; exx; pop; exx` = 29T) and Mov8
+                                    // (`ld a,r; exx; ld r',a; exx` = 16-38T) are dramatically
+                                    // costlier than intra-bank `ld r, r` (4-8T).
+                                    let pen = if matches!(cand, PhysLoc::Reg16(_)) {
+                                        200
+                                    } else {
+                                        150
+                                    };
+                                    score -= wc * pen;
+                                } else if nloc.gpr_bank().is_some()
+                                    && nloc.gpr_bank() == cand.gpr_bank()
+                                    && nloc.gpr_bank() != Some(RegBank::Shared)
+                                {
+                                    score += wc * 20;
+                                }
+                            }
+                        } else if nloc == cand {
+                            score += wc * 4;
+                        }
                     }
                 }
             }
             // PairSplit / PairJoin half bonus: matching the exact hi/lo register eliminates a mov!
             for &(rp, rhi, rlo, w) in &pair_rel {
-                let bonus = (w.min(1000) as i64) * 5;
+                let bonus = (w.min(1000) as i64) * if bank_plan.is_some() { 60 } else { 5 };
                 if r == rp
                     && let PhysLoc::Reg16(pr) = cand
                     && let Some((ph, pl)) = pr.halves()
@@ -472,26 +529,64 @@ pub(super) fn color_graph(
                     score += bonus;
                 }
             }
-            // Shadow-bank penalty vs same-bank affinity (keeps main-only untouched, clusters alt ops).
-            if cand.mask().intersects(RegMask::SHADOW_ALL) {
+            // Bank-cohesive temporal & loop-partitioning scoring (active only when shadow regs
+            // are enabled, keeping `--no-shadow-regs` / `using(shadow)` / SM83 bit-for-bit stable).
+            if let Some(plan) = bank_plan.as_ref() {
+                let cand_gpr_bank = cand.gpr_bank().filter(|&b| b != RegBank::Shared);
                 let mut has_alt_nb = false;
-                if let Some(baffs) = bank_aff.get(&r) {
-                    for &(n, w) in baffs {
-                        if let Some(&nloc) = root_color.get(&n)
-                            && nloc.gpr_bank() == cand.gpr_bank()
-                            && nloc.gpr_bank() == Some(RegBank::Alt)
-                        {
-                            score += (w.min(1000) as i64) * 2;
-                            has_alt_nb = true;
+                if let Some(cb) = cand_gpr_bank {
+                    if let Some(taffs) = plan.temporal_gpr_aff.get(&r) {
+                        for &(n, w) in taffs {
+                            if let Some(&nloc) = root_color.get(&n)
+                                && let Some(nb) = nloc.gpr_bank().filter(|&b| b != RegBank::Shared)
+                            {
+                                let wc = w.min(1000) as i64;
+                                if nb == cb {
+                                    score += wc * 40;
+                                    if cb == RegBank::Alt {
+                                        has_alt_nb = true;
+                                    }
+                                } else {
+                                    score -= wc * 40;
+                                }
+                            }
                         }
                     }
+                    if let Some(baffs) = bank_aff.get(&r) {
+                        for &(n, w) in baffs {
+                            if let Some(&nloc) = root_color.get(&n)
+                                && let Some(nb) = nloc.gpr_bank().filter(|&b| b != RegBank::Shared)
+                            {
+                                let wc = w.min(1000) as i64;
+                                if nb == cb {
+                                    score += wc * if cb == RegBank::Alt { 40 } else { 20 };
+                                    if cb == RegBank::Alt {
+                                        has_alt_nb = true;
+                                    }
+                                } else {
+                                    score -= wc * 20;
+                                }
+                            }
+                        }
+                    }
+                    if cb == RegBank::Alt
+                        && let Some(&aw) = plan.main_anchor_w.get(&r)
+                    {
+                        score -= (aw.min(1000) as i64) * 40;
+                    }
                 }
-                if b_remat[&r] && b_weight[&r] <= 2 && !has_alt_nb {
-                    // Strongly discourage bouncing a single-use constant into Alt bank inside
-                    // a Main-bank block (avoids 2-4 `exx` transitions around one instruction).
-                    score -= 6_000;
-                } else {
-                    score -= 2_500;
+                if cand.mask().intersects(RegMask::SHADOW_ALL) {
+                    if is_outer_carried && cand_gpr_bank == Some(RegBank::Alt) {
+                        // Park outer-loop state cleanly in Shadow GPRs so the deeper inner loop
+                        // keeps 100% of Main GPRs free with zero inner-loop `exx`.
+                        score += 800;
+                    } else if b_remat[&r] && b_weight[&r] <= 2 && !has_alt_nb {
+                        // Strongly discourage bouncing a single-use constant into Alt bank inside
+                        // a Main-bank block (avoids 2-4 `exx` transitions around one instruction).
+                        score -= 6_000;
+                    } else {
+                        score -= 600;
+                    }
                 }
             }
             if (cfg.save_ix_if_used && cand == PhysLoc::Reg16(PhysReg16::IX))
@@ -504,8 +599,16 @@ pub(super) fn color_graph(
                 if b_class[r] == RegClass::Index16 {
                     score -= 40;
                 } else {
-                    score -= 3_000;
+                    score -= if bank_plan.is_some() { 1_200 } else { 3_000 };
                 }
+            }
+            if bank_plan.is_some()
+                && matches!(cand, PhysLoc::Reg16(PhysReg16::IX | PhysReg16::IY))
+                && b_class[r] != RegClass::Index16
+            {
+                // Every non-indexed `(ix+0)`/`(iy+0)` (+12T, +2B) and `inc/dec ix|iy` (+4T, +1B)
+                // pays DD/FD prefix overhead relative to main/shadow GPR pairs (`(hl)/(de)/(bc)`).
+                score -= (b_weight[&r].min(1000) as i64) * 80;
             }
             // Prefer HL/DE/BC over IX/IY for low-weight non-indexed pointers so one-shot
             // `disp == 0` pointers do not pay `push hl; pop iy` + DD/FD prefix overhead.
