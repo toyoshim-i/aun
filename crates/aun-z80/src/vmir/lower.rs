@@ -165,7 +165,23 @@ pub fn emit_vmir_compiled_fn(
         .unwrap_or(layout.ram_end);
     let mut frame_addrs: HashMap<FrameSlotId, SymExpr> = HashMap::new();
     for (&sid, &rel_off) in &compiled.slot_offsets {
-        frame_addrs.insert(sid, uchiguri_addr_to_sym(locals_base.wrapping_add(rel_off)));
+        // Respect authoritative Uchiguri `slot_addrs` for local slots (e.g. canonical shared
+        // parameter slots for multi-state `StateDispatch` methods, #68) rather than assuming
+        // every local lives at `locals_base + rel_off`.
+        let addr = match compiled
+            .vmir
+            .frame_slots
+            .get(sid.0 as usize)
+            .map(|s| s.kind)
+        {
+            Some(FrameSlotKind::Local(lid)) => layout
+                .slot_addrs
+                .get(&(resolved.func_id, lid))
+                .copied()
+                .unwrap_or_else(|| locals_base.wrapping_add(rel_off)),
+            _ => locals_base.wrapping_add(rel_off),
+        };
+        frame_addrs.insert(sid, uchiguri_addr_to_sym(addr));
     }
     lower_vmir_to_lir(&resolved, &frame_addrs, asm)
 }
