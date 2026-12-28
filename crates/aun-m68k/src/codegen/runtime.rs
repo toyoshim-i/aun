@@ -41,19 +41,34 @@ impl Codegen<'_> {
         args: &[ValueId],
     ) {
         let callee = &self.program.functions[func as usize];
-        for (i, &arg) in args.iter().enumerate() {
-            let p_sz = type_size(self.program, &callee.locals[i].ty);
-            let p_addr = self.slot_addr(func, i as SlotId);
-            self.emit_copy_val_to_addr(p_addr, fid, arg, p_sz);
+        let param_tys: Vec<IrType> = (0..args.len())
+            .map(|i| callee.locals[i].ty.clone())
+            .collect();
+        let (locs, _) = assign_indirect_param_locs(self.program, &param_tys);
+        // Pass 1: copy memory-passed arguments (>3 scalars / aggregates) into Uchiguri slots.
+        for (i, loc) in locs.iter().enumerate() {
+            if matches!(loc, IndirectArgLoc::Stack { .. }) {
+                let p_sz = type_size(self.program, &param_tys[i]);
+                let p_addr = self.slot_addr(func, i as SlotId);
+                self.emit_copy_val_to_addr(p_addr, fid, args[i], p_sz);
+            }
+        }
+        // Pass 2: load register-passed arguments in ascending order (`d0`, `d1`, `d2` last so
+        // any live caller-saved `d2` operand is read before `d2` is overwritten).
+        for (i, loc) in locs.iter().enumerate() {
+            if let IndirectArgLoc::Reg(reg) = *loc {
+                let p_sz = type_size(self.program, &param_tys[i]);
+                self.emit_load_val_reg(reg, fid, args[i], p_sz, is_signed_ty(&param_tys[i]));
+            }
         }
         let target = fn_label(self.program, func);
-        let _ = writeln!(self.asm, "    jsr {target}");
+        let _ = writeln!(self.asm, "    bsr {target}");
         if let Some(d_vid) = dst {
             let ret_sz = type_size(self.program, &callee.ret_ty);
-            let d_addr = self.val_addr(fid, d_vid);
             if ret_sz == 1 || ret_sz == 2 || ret_sz == 4 {
-                self.emit_store_reg("d0", d_addr, ret_sz);
+                self.emit_store_val_from_reg("d0", fid, d_vid, ret_sz);
             } else if ret_sz > 0 {
+                let d_addr = self.val_addr(fid, d_vid);
                 self.emit_copy_bytes(d_addr, self.layout.ret_buf_addr, ret_sz);
             }
         }
@@ -98,6 +113,9 @@ impl Codegen<'_> {
                     }
                 }
             }
+            // Load target address into `a0` before loading `d0..d2` so an `addr` in `d2` is
+            // read before `d2` is overwritten by the 3rd argument.
+            self.emit_load_ptr("a0", fid, addr);
             for (i, loc) in locs.iter().enumerate() {
                 if let IndirectArgLoc::Reg(reg) = *loc {
                     let (arg_v, _) = args[i];
@@ -106,7 +124,6 @@ impl Codegen<'_> {
                     self.emit_load_val_reg(reg, fid, arg_v, sz, is_signed_ty(pty));
                 }
             }
-            self.emit_load_ptr("a0", fid, addr);
             let _ = writeln!(self.asm, "    jsr (a0)");
             if total_stack > 0 {
                 let _ = writeln!(self.asm, "    adda.l #${total_stack:08X}, sp");
@@ -288,7 +305,7 @@ impl Codegen<'_> {
     ) {
         let tag_off = self.program.machines[machine_id as usize].tag_offset as u32;
         let p_ea = self.val_ea(fid, machine_addr);
-        let d_ea = self.fmt_bss_ea(self.val_addr(fid, dst));
+        let d_ea = self.dst_ea(fid, dst);
         let _ = writeln!(self.asm, "    movea.l {p_ea}, a0");
         if tag_off != 0 {
             let _ = writeln!(self.asm, "    adda.l #${tag_off:08X}, a0");
@@ -438,21 +455,34 @@ impl Codegen<'_> {
         args: &[ValueId],
     ) {
         let callee = &self.program.functions[callee_id as usize];
-        let self_dst_ea = self.fmt_bss_ea(self.slot_addr(callee_id, 0));
-        let _ = writeln!(self.asm, "    move.l {p_ea}, {self_dst_ea}");
+        let param_tys: Vec<IrType> = (0..=args.len())
+            .map(|i| callee.locals[i].ty.clone())
+            .collect();
+        let (locs, _) = assign_indirect_param_locs(self.program, &param_tys);
+        // Pass 1: copy memory-passed method arguments into Uchiguri slots.
         for (i, &arg) in args.iter().enumerate() {
-            let p_sz = type_size(self.program, &callee.locals[i + 1].ty);
-            let p_addr = self.slot_addr(callee_id, (i + 1) as SlotId);
-            self.emit_copy_val_to_addr(p_addr, fid, arg, p_sz);
+            if matches!(locs[i + 1], IndirectArgLoc::Stack { .. }) {
+                let p_sz = type_size(self.program, &param_tys[i + 1]);
+                let p_addr = self.slot_addr(callee_id, (i + 1) as SlotId);
+                self.emit_copy_val_to_addr(p_addr, fid, arg, p_sz);
+            }
+        }
+        // Pass 2: param 0 (`&mut Machine`) goes in `d0`, followed by `d1`/`d2` scalar args.
+        let _ = writeln!(self.asm, "    move.l {p_ea}, d0");
+        for (i, &arg) in args.iter().enumerate() {
+            if let IndirectArgLoc::Reg(reg) = locs[i + 1] {
+                let p_sz = type_size(self.program, &param_tys[i + 1]);
+                self.emit_load_val_reg(reg, fid, arg, p_sz, is_signed_ty(&param_tys[i + 1]));
+            }
         }
         let target = fn_label(self.program, callee_id);
-        let _ = writeln!(self.asm, "    jsr {target}");
+        let _ = writeln!(self.asm, "    bsr {target}");
         if let Some(d_vid) = dst {
             let ret_sz = type_size(self.program, &callee.ret_ty);
-            let d_addr = self.val_addr(fid, d_vid);
             if ret_sz == 1 || ret_sz == 2 || ret_sz == 4 {
-                self.emit_store_reg("d0", d_addr, ret_sz);
+                self.emit_store_val_from_reg("d0", fid, d_vid, ret_sz);
             } else if ret_sz > 0 {
+                let d_addr = self.val_addr(fid, d_vid);
                 self.emit_copy_bytes(d_addr, self.layout.ret_buf_addr, ret_sz);
             }
         }
@@ -784,7 +814,7 @@ impl Codegen<'_> {
         capacity: u16,
     ) {
         let head_off = u32::from(elem_size) * u32::from(capacity);
-        let d_ea = self.fmt_bss_ea(self.val_addr(fid, dst));
+        let d_ea = self.dst_ea(fid, dst);
         self.emit_load_ptr("a0", fid, queue_addr);
         if head_off != 0 {
             let _ = writeln!(self.asm, "    adda.l #${head_off:08X}, a0");
@@ -805,7 +835,7 @@ impl Codegen<'_> {
     ) {
         let head_off = u32::from(elem_size) * u32::from(capacity);
         let mask = (capacity as u8).wrapping_sub(1);
-        let d_ea = self.fmt_bss_ea(self.val_addr(fid, dst));
+        let d_ea = self.dst_ea(fid, dst);
         self.emit_load_ptr("a0", fid, queue_addr);
         if head_off != 0 {
             let _ = writeln!(self.asm, "    adda.l #${head_off:08X}, a0");

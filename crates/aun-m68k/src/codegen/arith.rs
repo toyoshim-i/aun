@@ -16,14 +16,13 @@ impl Codegen<'_> {
         frac_bits: u8,
     ) {
         let sz = base.byte_size();
-        let d = self.val_addr(fid, dst);
         let v_sz = self.val_size(fid, val);
         self.emit_load_val_reg("d0", fid, val, v_sz, base.is_signed());
         if frac_bits > 0 {
             let mn = if base.is_signed() { "asr" } else { "lsr" };
             self.emit_shift_reg_l("d0", mn, frac_bits);
         }
-        self.emit_store_reg("d0", d, sz);
+        self.emit_store_val_from_reg("d0", fid, dst, sz);
     }
 
     pub(super) fn emit_unop(
@@ -36,7 +35,7 @@ impl Codegen<'_> {
     ) {
         let sz = type_size(self.program, ty);
         let s_ea = self.val_ea(fid, val);
-        let d_ea = self.fmt_bss_ea(self.val_addr(fid, dst));
+        let d_ea = self.dst_ea(fid, dst);
         let sf = sz_suf(sz);
         match op {
             IrUnOp::Not => {
@@ -71,14 +70,13 @@ impl Codegen<'_> {
     ) {
         let from_sz = type_size(self.program, from_ty);
         let to_sz = type_size(self.program, to_ty);
-        let d = self.val_addr(fid, dst);
         match (from_ty, to_ty) {
             (IrType::Int(_), IrType::Fixed { frac_bits, .. }) => {
                 self.emit_load_val_reg("d0", fid, val, from_sz, is_signed_ty(from_ty));
                 if *frac_bits > 0 {
                     self.emit_shift_reg_l("d0", "lsl", *frac_bits);
                 }
-                self.emit_store_reg("d0", d, to_sz);
+                self.emit_store_val_from_reg("d0", fid, dst, to_sz);
             }
             (IrType::Fixed { base, frac_bits }, IrType::Int(_)) => {
                 self.emit_load_val_reg("d0", fid, val, from_sz, base.is_signed());
@@ -86,7 +84,7 @@ impl Codegen<'_> {
                     let mn = if base.is_signed() { "asr" } else { "lsr" };
                     self.emit_shift_reg_l("d0", mn, *frac_bits);
                 }
-                self.emit_store_reg("d0", d, to_sz);
+                self.emit_store_val_from_reg("d0", fid, dst, to_sz);
             }
             (
                 IrType::Fixed {
@@ -102,14 +100,14 @@ impl Codegen<'_> {
                     let mn = if b1.is_signed() { "asr" } else { "lsr" };
                     self.emit_shift_reg_l("d0", mn, f1 - f2);
                 }
-                self.emit_store_reg("d0", d, to_sz);
+                self.emit_store_val_from_reg("d0", fid, dst, to_sz);
             }
             (IrType::Bool, IrType::Bool) => {
-                self.emit_copy_val_to_addr(d, fid, val, 1);
+                self.emit_copy_val_to_dst(fid, dst, val, 1);
             }
             (_, IrType::Bool) => {
                 let s_ea = self.val_ea(fid, val);
-                let d_ea = self.fmt_bss_ea(d);
+                let d_ea = self.dst_ea(fid, dst);
                 let sf = sz_suf(from_sz);
                 let _ = writeln!(
                     self.asm,
@@ -118,7 +116,7 @@ impl Codegen<'_> {
             }
             _ => {
                 self.emit_load_val_reg("d0", fid, val, from_sz, is_signed_ty(from_ty));
-                self.emit_store_reg("d0", d, to_sz);
+                self.emit_store_val_from_reg("d0", fid, dst, to_sz);
             }
         }
     }
@@ -213,11 +211,18 @@ impl Codegen<'_> {
         rhs: ValueId,
         ty: &IrType,
     ) -> Result<(), String> {
+        if matches!(
+            op,
+            IrBinOp::Add | IrBinOp::Sub | IrBinOp::BitAnd | IrBinOp::BitOr | IrBinOp::BitXor
+        ) && let Some(&dst_r) = self.bb_dst_regs.get(&dst)
+        {
+            self.emit_alu_binop_to_reg(fid, dst_r, op, lhs, rhs, ty);
+            return Ok(());
+        }
         let sz = type_size(self.program, ty);
-        let d = self.val_addr(fid, dst);
         let l_ea = self.val_ea(fid, lhs);
         let r_ea = self.val_ea(fid, rhs);
-        let d_ea = self.fmt_bss_ea(d);
+        let d_ea = self.dst_ea(fid, dst);
         let signed = is_signed_ty(ty);
         let sf = sz_suf(sz);
 
@@ -281,7 +286,7 @@ impl Codegen<'_> {
                 {
                     let sh = rc as u8;
                     if sh == 0 {
-                        self.emit_copy_val_to_addr(d, fid, lhs, sz);
+                        self.emit_copy_val_to_dst(fid, dst, lhs, sz);
                     } else if sz == 4 && sh == 16 {
                         let _ = writeln!(self.asm, "    move.l {l_ea}, d0");
                         if op == IrBinOp::Shl {
@@ -344,7 +349,7 @@ impl Codegen<'_> {
                         self.emit_shift_reg_l("d0", smn, frac_bits);
                     }
                 }
-                self.emit_store_reg("d0", d, sz);
+                self.emit_store_val_from_reg("d0", fid, dst, sz);
             }
             IrBinOp::Div | IrBinOp::Rem => {
                 let frac_bits = match ty {
@@ -353,7 +358,15 @@ impl Codegen<'_> {
                 };
                 if frac_bits == 0
                     && let Some(&(rc, _)) = self.fn_consts.get(&rhs)
-                    && self.try_emit_const_div_rem(op == IrBinOp::Rem, sz, signed, fid, lhs, d, rc)
+                    && self.try_emit_const_div_rem(
+                        op == IrBinOp::Rem,
+                        sz,
+                        signed,
+                        fid,
+                        lhs,
+                        dst,
+                        rc,
+                    )
                 {
                     return Ok(());
                 }
@@ -382,7 +395,7 @@ impl Codegen<'_> {
                         let _ = writeln!(self.asm, "    swap d0");
                     }
                 }
-                self.emit_store_reg("d0", d, sz);
+                self.emit_store_val_from_reg("d0", fid, dst, sz);
             }
             IrBinOp::Eq | IrBinOp::Ne | IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge => {
                 let l_sz = self.val_size(fid, lhs);
@@ -400,7 +413,9 @@ impl Codegen<'_> {
                     (IrBinOp::Ge, true) => "sge",
                     _ => unreachable!(),
                 };
-                let l_reg = if let Some(&lr) = self.bb_val_regs.get(&lhs) {
+                let l_reg = if let Some(&lr) = self.bb_val_regs.get(&lhs)
+                    && !lr.starts_with('a')
+                {
                     lr
                 } else {
                     let _ = writeln!(self.asm, "    move.{csf} {l_ea}, d0");
@@ -434,12 +449,12 @@ impl Codegen<'_> {
         signed: bool,
         fid: u32,
         lhs: ValueId,
-        d_addr: u32,
+        dst: ValueId,
         rc: u64,
     ) -> bool {
         let sf = sz_suf(sz);
         let l_ea = self.val_ea(fid, lhs);
-        let d_ea = self.fmt_bss_ea(d_addr);
+        let d_ea = self.dst_ea(fid, dst);
 
         if !signed {
             let d = match sz {
@@ -454,7 +469,7 @@ impl Codegen<'_> {
                 if is_rem {
                     let _ = writeln!(self.asm, "    clr.{sf} {d_ea}");
                 } else {
-                    self.emit_copy_val_to_addr(d_addr, fid, lhs, sz);
+                    self.emit_copy_val_to_dst(fid, dst, lhs, sz);
                 }
                 return true;
             }
@@ -523,7 +538,7 @@ impl Codegen<'_> {
             if is_rem {
                 let _ = writeln!(self.asm, "    clr.{sf} {d_ea}");
             } else {
-                self.emit_copy_val_to_addr(d_addr, fid, lhs, sz);
+                self.emit_copy_val_to_dst(fid, dst, lhs, sz);
             }
             return true;
         }

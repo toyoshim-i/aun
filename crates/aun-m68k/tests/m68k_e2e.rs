@@ -1292,10 +1292,10 @@ fn m68k_e2e_scc_shift_fast_paths_dbra_and_hsm_jump_table() {
                 S2 -> S3;
                 S3 -> S0;
             }
-            on S0 { fn step(&mut self, x: u16) -> u16 { ACC = ACC +% x; goto S1; ACC } }
-            on S1 { fn step(&mut self, x: u16) -> u16 { ACC = ACC +% (x *% 2u16); goto S2; ACC } }
-            on S2 { fn step(&mut self, x: u16) -> u16 { ACC = ACC +% (x *% 3u16); goto S3; ACC } }
-            on S3 { fn step(&mut self, x: u16) -> u16 { ACC = ACC +% (x *% 4u16); goto S0; ACC } }
+            on S0 { fn step(&mut self, x: u16) { ACC = ACC +% x; goto S1; } }
+            on S1 { fn step(&mut self, x: u16) { ACC = ACC +% (x *% 2u16); goto S2; } }
+            on S2 { fn step(&mut self, x: u16) { ACC = ACC +% (x *% 3u16); goto S3; } }
+            on S3 { fn step(&mut self, x: u16) { ACC = ACC +% (x *% 4u16); goto S0; } }
         }
 
         static mut STAGE: Stage = Stage::new();
@@ -1305,12 +1305,14 @@ fn m68k_e2e_scc_shift_fast_paths_dbra_and_hsm_jump_table() {
 
         #[inline(never)]
         fn drive_stage(m: &mut Stage, x: u16) -> u16 {
-            m.step(x)
+            m.step(x);
+            ACC
         }
 
         #[inline(never)]
         fn drive_stage_alt(m: &mut Stage, x: u16) -> u16 {
-            m.step(x)
+            m.step(x);
+            ACC
         }
 
         #[inline(never)]
@@ -1399,7 +1401,8 @@ fn m68k_e2e_scc_shift_fast_paths_dbra_and_hsm_jump_table() {
         assert_eq!(
             vm.run(2_000_000),
             StopReason::DosExit(0),
-            "B1 test failed at load_base=0x{load_base:08X}"
+            "B1 test failed at load_base=0x{load_base:08X}\n{}",
+            out.asm_listing
         );
     }
 }
@@ -1504,8 +1507,15 @@ fn m68k_e2e_even_alignment_shared_helpers_and_const_div() {
     let const_sdiv_start = out.asm_listing.find("__fn_const_sdiv_rem:").unwrap();
     let dyn_start = out.asm_listing.find("__fn_dyn_mul_div:").unwrap();
     assert!(
-        out.asm_listing[write_even_start..const_udiv_start].contains("move.l (a0),"),
-        "expected direct move.l (a0) for statically even u32 array load"
+        [
+            "move.l (a0),",
+            "move.l (a2),",
+            "move.l (a3),",
+            "move.l (a4),"
+        ]
+        .iter()
+        .any(|pat| out.asm_listing[write_even_start..const_udiv_start].contains(pat)),
+        "expected direct move.l (aN) for statically even u32 array load"
     );
     assert!(
         out.asm_listing[const_udiv_start..const_sdiv_start].contains("jsr __aun_mulhi_u32")
@@ -1672,6 +1682,120 @@ fn m68k_e2e_a5_bss_base_direct_slot_regs_and_clobber_recovery() {
                 && vm.x68k_mmio_writes.contains(&(0xE80010, 6, 2)),
             "expected ISR to reload a5 and update ISR_COUNT 3 -> 6, got {:?}",
             vm.x68k_mmio_writes
+        );
+    }
+}
+
+#[test]
+fn m68k_e2e_intra_regalloc_reg_abi_and_peephole() {
+    let src = r#"
+        target x68000 : m68k {
+            space Ram @ 0x000000..0x1FFFFF;
+            stack UserStack @ 0x000000..0x003FFF;
+        }
+
+        struct Vec3 { x: u32, y: u32, z: u32 }
+        struct BigPayload { bytes: [u8; 20] }
+
+        static mut VEC: Vec3 = Vec3 { x: 0u32, y: 0u32, z: 0u32 };
+        static mut CB_TABLE: [fn(u32, u16, u8) -> u32; 2];
+
+        #[inline(never)]
+        fn mix3(a: u32, b: u16, c: u8) -> u32 {
+            a +% (b as u32) +% (c as u32)
+        }
+
+        #[inline(never)]
+        fn mix3_alt(a: u32, b: u16, c: u8) -> u32 {
+            a -% (b as u32) +% ((c as u32) << 4u32)
+        }
+
+        #[inline(never)]
+        fn mix_many_and_big(a: u32, b: u16, c: u8, d: u16, p: BigPayload) -> u32 {
+            a +% (b as u32) +% (c as u32) +% (d as u32)
+                +% (p.bytes[0] as u32) +% (p.bytes[19] as u32)
+        }
+
+        #[inline(never)]
+        fn update_vec3(dx: u32, dy: u32, dz: u32) -> u32 {
+            VEC.x = VEC.x +% dx;
+            VEC.y = VEC.y +% dy;
+            VEC.z = VEC.z +% dz;
+            VEC.x +% VEC.y +% VEC.z
+        }
+
+        #[inline(never)]
+        fn call_via_table(idx: u8, a: u32, b: u16, c: u8) -> u32 {
+            let f: fn(u32, u16, u8) -> u32 = CB_TABLE[idx];
+            f(a, b, c)
+        }
+
+        pub fn main() -> u16 {
+            CB_TABLE[0] = mix3;
+            CB_TABLE[1] = mix3_alt;
+            // 1. Struct field updates keep base/field addresses in a2..a4 and scalars in d2.
+            if update_vec3(10u32, 20u32, 30u32) != 60u32 { return 1u16; }
+            if update_vec3(1u32, 2u32, 3u32) != 66u32 { return 2u16; }
+
+            // 2. Direct & indirect 3-arg scalar calls share identical d0..d2 ABI (no __ind_ thunk).
+            if mix3(1000u32, 200u16, 34u8) != 1234u32 { return 3u16; }
+            if call_via_table(0u8, 1000u32, 200u16, 34u8) != 1234u32 { return 4u16; }
+            if call_via_table(1u8, 1000u32, 200u16, 3u8) != 848u32 { return 5u16; }
+
+            // 3. >3 args + >16B aggregate exercises __ind_ thunk d0 preservation around dbra copy.
+            let mut bp: BigPayload = BigPayload { bytes: [0u8; 20] };
+            bp.bytes[0] = 7u8;
+            bp.bytes[19] = 9u8;
+            if mix_many_and_big(100u32, 20u16, 3u8, 40u16, bp) != 179u32 { return 6u16; }
+            let fbig: fn(u32, u16, u8, u16, BigPayload) -> u32 = mix_many_and_big;
+            if fbig(200u32, 30u16, 4u8, 50u16, bp) != 300u32 { return 7u16; }
+
+            0u16
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile C2");
+    let mut opts = CompileOptions::release();
+    opts.x68k_exec = true;
+    opts.code_origin = 0;
+    let out = compile_m68k(&prog, opts).expect("compile C2");
+
+    // Verify:
+    // - Direct calls use PC-relative `bsr` instead of absolute `jsr`.
+    // - `<= 3` scalar-param address-taken functions (`mix3`) need no `__ind_` thunk.
+    // - `> 3` + aggregate address-taken function (`mix_many_and_big`) emits `__ind_` thunk.
+    // - Intra-block pointer regalloc (`a2`) and scalar regalloc (`d2`) fire in `update_vec3`.
+    assert!(
+        out.asm_listing.contains("bsr __fn_update_vec3")
+            && out.asm_listing.contains("bsr __fn_mix3"),
+        "expected PC-relative bsr for direct calls:\n{}",
+        out.asm_listing
+    );
+    assert!(
+        !out.asm_listing.contains("__ind___fn_mix3:")
+            && out.asm_listing.contains("__ind___fn_mix_many_and_big:"),
+        "expected zero thunk for <=3-scalar fn() and thunk for stack-param fn()"
+    );
+    let upd_start = out.asm_listing.find("__fn_update_vec3:").unwrap();
+    let upd_end = out.asm_listing.find("__fn_call_via_table:").unwrap();
+    let upd_asm = &out.asm_listing[upd_start..upd_end];
+    assert!(
+        upd_asm.contains(", a2") && upd_asm.contains("(a2)") && upd_asm.contains("d2"),
+        "expected intra-block a2 pointer and d2 scalar allocation in update_vec3:\n{upd_asm}"
+    );
+    assert!(
+        !out.asm_listing.contains("movea.l a2, a2"),
+        "peephole should remove redundant self movea.l"
+    );
+
+    let x = out.x68k_x.as_ref().expect("x68k_x");
+    for load_base in [0x0001_0000u32, 0x0004_0000u32] {
+        let mut vm = M68kVm::new();
+        vm.load_x68k_x(x, load_base).expect("load C2 .X");
+        assert_eq!(
+            vm.run(2_000_000),
+            StopReason::DosExit(0),
+            "C2 test failed at load_base=0x{load_base:08X}\n{}",
+            out.asm_listing
         );
     }
 }

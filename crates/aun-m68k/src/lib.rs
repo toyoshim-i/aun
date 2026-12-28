@@ -4,6 +4,7 @@ pub mod asm;
 pub mod backend;
 pub mod codegen;
 pub mod layout;
+mod peephole;
 
 pub use backend::M68kBackend;
 

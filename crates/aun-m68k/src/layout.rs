@@ -451,7 +451,8 @@ pub fn compute_layout(
                                     stk += align_up(u32::from(sz.max(2)), 2);
                                 }
                             }
-                            max_indirect_arg_stack = max_indirect_arg_stack.max(stk);
+                            let thunk_save = if stk > 0 { 4 } else { 0 };
+                            max_indirect_arg_stack = max_indirect_arg_stack.max(stk + thunk_save);
                         }
                     }
                     _ => {}
