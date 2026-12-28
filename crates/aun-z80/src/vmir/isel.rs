@@ -480,7 +480,7 @@ pub fn lower_mir_to_vmir_with_index(
 impl<'a> IselCtx<'a> {
     fn global_sym(&self, gid: u32, offset: i16) -> SymExpr {
         let g = &self.program.globals[gid as usize];
-        let name = if g.in_rom {
+        let name = if g.in_rom || g.is_extern {
             g.name.clone()
         } else {
             format!("__aun_vmir_g{gid}")

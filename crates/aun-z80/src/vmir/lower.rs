@@ -105,27 +105,48 @@ fn emit_mov16(asm: &mut LirEmission, dst: PhysReg16, src: PhysReg16) {
 /// Resolves concrete global addresses and post-regalloc *Uchiguri* frame addresses for `compiled`
 /// and lowers it into pure typed [`LirEmission`].
 pub fn emit_vmir_compiled_fn(
+    program: &aun_ir::IrProgram,
     compiled: &super::isel::VmirCompiledFn,
     layout: &crate::uchiguri::RamLayout,
     asm: &mut LirEmission,
 ) -> Result<(), String> {
     let mut resolved = compiled.vmir.clone();
     let ram_base = layout.ram_base;
-    let addr_to_sym = |addr: u16| -> SymExpr {
-        if addr >= ram_base {
-            let delta = addr.wrapping_sub(ram_base) as i16;
+    let ram_end = layout.ram_end;
+    let uchiguri_addr_to_sym = |addr: u16| -> SymExpr {
+        if addr >= ram_base && addr < ram_end {
+            let delta = addr.wrapping_sub(ram_base);
             if delta == 0 {
                 SymExpr::Sym("__aun_ram".into())
+            } else if let Ok(d16) = i16::try_from(delta) {
+                SymExpr::SymOffset("__aun_ram".into(), d16)
             } else {
-                SymExpr::SymOffset("__aun_ram".into(), delta)
+                SymExpr::Addr(addr)
             }
         } else {
             SymExpr::Addr(addr)
         }
     };
     resolved.resolve_global_syms(|gid, off| {
-        let base = layout.global_addrs.get(&gid).copied().unwrap_or(0);
-        addr_to_sym(base.wrapping_add(off as u16))
+        if let Some(g) = program.globals.get(gid as usize) {
+            if g.in_rom || g.is_extern {
+                return if off == 0 {
+                    SymExpr::Sym(g.name.clone())
+                } else {
+                    SymExpr::SymOffset(g.name.clone(), off)
+                };
+            }
+            let base = layout.global_addrs.get(&gid).copied().unwrap_or(0);
+            let addr = base.wrapping_add(off as u16);
+            if g.fixed_addr.is_none() && g.space.is_none() {
+                uchiguri_addr_to_sym(addr)
+            } else {
+                SymExpr::Addr(addr)
+            }
+        } else {
+            let base = layout.global_addrs.get(&gid).copied().unwrap_or(0);
+            uchiguri_addr_to_sym(base.wrapping_add(off as u16))
+        }
     });
 
     let locals_base = layout
@@ -136,7 +157,7 @@ pub fn emit_vmir_compiled_fn(
         .unwrap_or(layout.ram_end);
     let mut frame_addrs: HashMap<FrameSlotId, SymExpr> = HashMap::new();
     for (&sid, &rel_off) in &compiled.slot_offsets {
-        frame_addrs.insert(sid, addr_to_sym(locals_base.wrapping_add(rel_off)));
+        frame_addrs.insert(sid, uchiguri_addr_to_sym(locals_base.wrapping_add(rel_off)));
     }
     lower_vmir_to_lir(&resolved, &frame_addrs, asm)
 }
@@ -763,4 +784,158 @@ fn emit_parallel_mov8_pair(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::uchiguri::RamLayout;
+    use aun_ir::{IntType, IrGlobal, IrProgram, IrType};
+
+    fn dummy_global(
+        name: &str,
+        in_rom: bool,
+        fixed_addr: Option<u32>,
+        space: Option<&str>,
+    ) -> IrGlobal {
+        IrGlobal {
+            name: name.into(),
+            ty: IrType::Int(IntType::U8),
+            mutable: !in_rom,
+            in_rom,
+            init: Vec::new(),
+            fixed_addr,
+            volatile: false,
+            space: space.map(str::to_string),
+            owner_state: None,
+            zero_on_enter: false,
+            is_extern: false,
+            align: 1,
+            is_pub: false,
+            export_name: None,
+            soa: false,
+            owned_by_irq: None,
+            export_asm_layout: None,
+        }
+    }
+
+    #[test]
+    fn issue988_emit_vmir_keeps_fixed_space_and_high_globals_absolute() {
+        let mut program = IrProgram::default();
+        // g0: normal Uchiguri RAM global inside ram_base..ram_end (0x7010)
+        program
+            .globals
+            .push(dummy_global("UCHI_G", false, None, None));
+        // g1: fixed #[space(HighWorkRam)] global well above ram_end (0xEF00)
+        program.globals.push(dummy_global(
+            "HIGH_WORK_G",
+            false,
+            None,
+            Some("HighWorkRam"),
+        ));
+        // g2: fixed-address MMIO global above ram_base + 0x8000 (0xF800 vs ram_base 0x7000)
+        program
+            .globals
+            .push(dummy_global("HIGH_MMIO_G", false, Some(0xF800), None));
+        // g3: ROM global
+        program
+            .globals
+            .push(dummy_global("ROM_TBL", true, None, None));
+
+        let mut vmir = VmirFunction::new(0, "test_fn", "test_fn");
+        let v_a = vmir.new_vreg(RegClass::Acc8);
+        let v_hl0 = vmir.new_vreg(RegClass::Hl16);
+        let v_hl1 = vmir.new_vreg(RegClass::Hl16);
+        let v_hl2 = vmir.new_vreg(RegClass::Hl16);
+        vmir.allocated.insert(v_a, PhysLoc::Reg8(PhysReg8::A));
+        vmir.allocated.insert(v_hl0, PhysLoc::Reg16(PhysReg16::HL));
+        vmir.allocated.insert(v_hl1, PhysLoc::Reg16(PhysReg16::HL));
+        vmir.allocated.insert(v_hl2, PhysLoc::Reg16(PhysReg16::HL));
+        vmir.blocks.push(VmirBlock {
+            id: VBlockId(0),
+            label: None,
+            insts: vec![
+                VmirInst::LoadMem8 {
+                    dst: v_a,
+                    addr: SymExpr::SymOffset("__aun_vmir_g0".into(), 2),
+                },
+                VmirInst::LoadMem8 {
+                    dst: v_a,
+                    addr: SymExpr::SymOffset("__aun_vmir_g1".into(), 0x10),
+                },
+                VmirInst::Const16 {
+                    dst: v_hl0,
+                    val: SymExpr::Sym("__aun_vmir_g1".into()),
+                },
+                VmirInst::Const16 {
+                    dst: v_hl1,
+                    val: SymExpr::Sym("__aun_vmir_g2".into()),
+                },
+                VmirInst::Const16 {
+                    dst: v_hl2,
+                    val: SymExpr::SymOffset("__aun_vmir_g3".into(), 4),
+                },
+            ],
+            term: VmirTerm::Ret {
+                cond: None,
+                vals: Vec::new(),
+            },
+        });
+
+        let compiled = super::super::isel::VmirCompiledFn {
+            vmir,
+            slot_offsets: HashMap::new(),
+            frame_bytes: 0,
+            clobber_mask: crate::regalloc::RegMask(0),
+        };
+        let mut global_addrs = HashMap::new();
+        global_addrs.insert(0, 0x7010);
+        global_addrs.insert(1, 0xEF00);
+        global_addrs.insert(2, 0xF800);
+        let layout = RamLayout {
+            ram_base: 0x7000,
+            init_ram_end: 0x7000,
+            overlay_base: 0x7020,
+            ram_end: 0x7100,
+            init_bytes: Vec::new(),
+            global_addrs,
+            slot_addrs: HashMap::new(),
+            fn_scratch_bases: HashMap::new(),
+            fn_sb_scratch_ranges: HashMap::new(),
+            fn_outer_ix_spill_addrs: HashMap::new(),
+            fn_val_offsets: HashMap::new(),
+            global_entries: Vec::new(),
+            fn_frames: Vec::new(),
+            machine_stage_addr: None,
+            boundary_ram_regions: HashMap::new(),
+        };
+
+        let mut asm = LirEmission::new();
+        emit_vmir_compiled_fn(&program, &compiled, &layout, &mut asm).expect("emit vmir");
+        let text: String = asm
+            .lines()
+            .iter()
+            .map(|l| l.render_zilog().into_owned())
+            .collect::<Vec<_>>()
+            .join("\n");
+        // g0 (Uchiguri inside ram_base..ram_end): __aun_ram + 18 (0x7012 - 0x7000)
+        assert!(
+            text.contains("(__aun_ram + 18)"),
+            "expected Uchiguri global relative to __aun_ram:\n{text}"
+        );
+        // g1 (HighWorkRam above ram_end) & g2 (fixed MMIO > ram_base + 0x8000): absolute addresses!
+        assert!(
+            text.contains("(0xEF10)") && text.contains("0xEF00") && text.contains("0xF800"),
+            "expected fixed-space/MMIO globals as absolute addresses, never __aun_ram + delta:\n{text}"
+        );
+        assert!(
+            !text.contains("__aun_ram + 32512") && !text.contains("__aun_ram - "),
+            "must never emit __aun_ram offset for fixed-space or i16-wrapping globals:\n{text}"
+        );
+        // g3 (ROM): named symbol + offset
+        assert!(
+            text.contains("ROM_TBL + 4"),
+            "expected ROM global as symbolic offset:\n{text}"
+        );
+    }
 }
