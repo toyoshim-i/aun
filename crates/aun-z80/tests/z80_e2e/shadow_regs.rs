@@ -1774,3 +1774,114 @@ fn issue990_vmir_executes_ix_in_reg_switch_mem_params_extern_memcpy_and_asm_on_z
         "callee-saved IX must be preserved across VMIR run_all:\n{run_all_asm}"
     );
 }
+
+#[test]
+fn issue994_release_saturating_ops_do_not_wrap_under_vmir_on_z80_vm() {
+    // Issue #994: in `--release` (`check_overflow == false`), Z80 keeps `ArithMode::Saturating`
+    // in MIR (`has_native_saturating = true`). VMIR isel must NEVER compile `+|`, `-|`, `*|`,
+    // `<<|`, unary `-|`, or saturating countdowns as wrapping arithmetic.
+    let src = r#"
+        target pc88 : z80 {
+            space MainRam @ 0x0100..0x7FFF;
+            stack MainStack @ 0xF000..0xF0FF;
+        }
+
+        static mut TMR8: u8 = 0u8;
+        static mut TMR16: u16 = 0u16;
+        static mut VOL: u8 = 250u8;
+
+        #[inline(never)]
+        #[allow_regs(AF', BC', DE', HL')]
+        fn tick_timers() -> u8 {
+            TMR8 = TMR8 -| 1u8;
+            TMR16 = TMR16 -| 1u16;
+            VOL = VOL +| 20u8;
+            TMR8
+        }
+
+        #[inline(never)]
+        #[allow_regs(AF', BC', DE', HL')]
+        fn sat_u8_ops(a: u8, b: u8) -> u8 {
+            let s1: u8 = a -| b;         // 0 -| 20 = 0
+            let s2: u8 = 250u8 +| b;     // 250 +| 20 = 255
+            let s3: u8 = 20u8 *| b;      // 20 *| 20 = 255
+            if s1 == 0u8 && s2 == 255u8 && s3 == 255u8 { 1u8 } else { 0u8 }
+        }
+
+        #[inline(never)]
+        #[allow_regs(AF', BC', DE', HL')]
+        fn sat_u16_ops(a: u16, b: u16) -> u8 {
+            let s1: u16 = a -| b;        // 0 -| 10 = 0
+            let s2: u16 = 65530u16 +| b; // 65530 +| 10 = 65535
+            let s3: u16 = 10000u16 *| b; // 10000 *| 10 = 65535
+            if s1 == 0u16 && s2 == 65535u16 && s3 == 65535u16 { 1u8 } else { 0u8 }
+        }
+
+        #[inline(never)]
+        #[allow_regs(AF', BC', DE', HL')]
+        fn sat_signed_ops(x8: i8, x16: i16) -> u8 {
+            let d8: i8 = x8 -| 10i8;          // -128 -| 10 = -128
+            let a8: i8 = 120i8 +| 20i8;       // 127
+            let m8: i8 = 40i8 *| 10i8;        // 127
+            let d16: i16 = x16 -| 10i16;      // -32768 -| 10 = -32768
+            let a16: i16 = 32760i16 +| 20i16; // 32767
+            if d8 == (-127i8 -% 1i8)
+                && a8 == 127i8
+                && m8 == 127i8
+                && d16 == (-32767i16 -% 1i16)
+                && a16 == 32767i16
+            {
+                1u8
+            } else {
+                0u8
+            }
+        }
+
+        #[inline(never)]
+        #[allow_regs(AF', BC', DE', HL')]
+        fn sat_countdown_sum(n: u8) -> u8 {
+            let mut rem: u8 = n;
+            let mut iters: u8 = 0u8;
+            while iters < 4u8 {
+                rem = rem -| 1u8;
+                iters = iters +% 1u8;
+            }
+            rem
+        }
+
+        pub fn main() -> u8 {
+            let t = tick_timers();
+            if t != 0u8 || TMR8 != 0u8 || TMR16 != 0u16 || VOL != 255u8 { return 1u8; }
+            if sat_u8_ops(0u8, 20u8) != 1u8 { return 2u8; }
+            if sat_u16_ops(0u16, 10u16) != 1u8 { return 3u8; }
+            if sat_signed_ops(-127i8 -% 1i8, -32767i16 -% 1i16) != 1u8 { return 4u8; }
+            if sat_countdown_sum(2u8) != 0u8 { return 5u8; }
+            0u8
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #994");
+    let opts_def = CompileOptions {
+        code_origin: 0x0100,
+        ram_base: 0x8000,
+        ..CompileOptions::release()
+    };
+    let opts_no = CompileOptions {
+        no_shadow_regs: true,
+        ..opts_def.clone()
+    };
+    let out_def = aun_z80::compile_z80_with_options(&prog, &[], opts_def).expect("release def");
+    let out_no = aun_z80::compile_z80_with_options(&prog, &[], opts_no).expect("release no-sh");
+
+    for (tag, out) in [("default-ON", &out_def), ("--no-shadow-regs", &out_no)] {
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        cpu.call(&mut hal, out.code_origin, 0, 500_000);
+        assert_eq!(
+            cpu.a, 0,
+            "#994 saturating ops failed under {tag} (code={}):\n{}",
+            cpu.a, out.asm_listing
+        );
+    }
+}

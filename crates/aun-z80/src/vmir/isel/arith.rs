@@ -14,12 +14,13 @@ impl<'a> IselCtx<'a> {
         rhs: ValueId,
         insts: &mut Vec<VmirInst>,
     ) -> Option<()> {
-        if self.check_overflow
-            && matches!(
-                op,
-                IrBinOp::Add | IrBinOp::Sub | IrBinOp::Mul | IrBinOp::Shl
-            )
-            && mode != ArithMode::Wrapping
+        if mode == ArithMode::Saturating
+            || (self.check_overflow
+                && matches!(
+                    op,
+                    IrBinOp::Add | IrBinOp::Sub | IrBinOp::Mul | IrBinOp::Shl
+                )
+                && mode != ArithMode::Wrapping)
         {
             return None;
         }
@@ -693,7 +694,9 @@ impl<'a> IselCtx<'a> {
         val: ValueId,
         insts: &mut Vec<VmirInst>,
     ) -> Option<()> {
-        if self.check_overflow && op == IrUnOp::Neg && mode != ArithMode::Wrapping {
+        if mode == ArithMode::Saturating
+            || (self.check_overflow && op == IrUnOp::Neg && mode != ArithMode::Wrapping)
+        {
             return None;
         }
         let w = is_scalar_1_or_2(self.program, ty)?;
