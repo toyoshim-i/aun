@@ -15,6 +15,7 @@ mod abi_call_layout;
 mod abi_call_layout_2;
 mod arith_bit_bcd;
 mod arith_bit_bcd_2;
+mod bits_and_aggregates;
 mod ix_iy_array;
 mod ix_iy_array_2;
 mod loop_osr;

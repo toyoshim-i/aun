@@ -1065,8 +1065,14 @@ impl<'a> FnLowerer<'a> {
                 if !is_volatile
                     && *op == AssignOp::Assign
                     && (matches!(target_ty, IrType::Bcd { .. })
-                        || (matches!(value.kind, ExprKind::ArrayRepeat { .. })
-                            && matches!(&target_ty, IrType::Array { elem, .. } if elem.is_scalar()))
+                        || matches!(
+                            (&value.kind, &target_ty),
+                            (
+                                ExprKind::ArrayRepeat { val, .. },
+                                IrType::Array { elem, .. }
+                            ) if elem.is_scalar()
+                                || self.checker.eval_const_bytes(val, elem).is_some()
+                        )
                         || (matches!(value.kind, ExprKind::ArrayLit(_))
                             && matches!(&target_ty, IrType::Array { .. })
                             && self.checker.eval_const_bytes(value, &target_ty).is_some())

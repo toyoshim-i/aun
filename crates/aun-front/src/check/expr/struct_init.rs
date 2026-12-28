@@ -13,9 +13,21 @@ impl<'a> FnLowerer<'a> {
             return;
         }
         if esize == 1 && len >= 6 {
+            let fill_val = if elem_ty.is_scalar() {
+                elem_val
+            } else {
+                let byte_val = self.fresh_val();
+                self.emit(IrInst::LoadPtr {
+                    dst: byte_val,
+                    addr: elem_val,
+                    ty: IrType::Int(IntType::U8),
+                    volatile: false,
+                });
+                byte_val
+            };
             self.emit(IrInst::MemSet {
                 dst_addr,
-                val: elem_val,
+                val: fill_val,
                 len,
             });
         } else if elem_ty.is_scalar() && len * esize >= 6 {
