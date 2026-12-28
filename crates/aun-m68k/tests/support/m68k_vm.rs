@@ -793,7 +793,7 @@ impl M68kVm {
                 continue;
             }
 
-            // ADDQ / SUBQ / DBcc
+            // ADDQ / SUBQ / Scc / DBcc
             if top4 == 5 {
                 if (op & 0xF0F8) == 0x50C8 {
                     let dn = (op & 7) as usize;
@@ -807,6 +807,15 @@ impl M68kVm {
                             self.pc = base_pc.wrapping_add(disp as u32);
                         }
                     }
+                    continue;
+                }
+                if (op & 0xF0C0) == 0x50C0 {
+                    // Scc <ea> (flags unaffected on 68000)
+                    let cond = (op >> 8) & 0xF;
+                    let m = (op >> 3) & 7;
+                    let r = op & 7;
+                    let val = if self.eval_cond(cond) { 0xFFu32 } else { 0u32 };
+                    self.write_ea(m, r, 1, val);
                     continue;
                 }
                 let mut q = ((op >> 9) & 7) as u32;

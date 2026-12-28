@@ -87,7 +87,7 @@ impl Codegen<'_> {
             let ok = self.fresh_lbl("idx_ok");
             let _ = writeln!(
                 self.asm,
-                "    cmpi.l #${len:08X}, d0\n    bcs.w {ok}\n    jmp __aun_halt\n{ok}:"
+                "    cmpi.l #${len:08X}, d0\n    bcs {ok}\n    jmp __aun_halt\n{ok}:"
             );
         }
         if elem_size > 1 {
@@ -167,28 +167,68 @@ impl Codegen<'_> {
         src_addr: ValueId,
         len: u16,
     ) {
-        if len > 0 {
+        if len == 0 {
+            return;
+        }
+        self.emit_load_ptr("a0", fid, src_addr);
+        self.emit_load_ptr("a1", fid, dst_addr);
+        if len <= 4 {
+            for _ in 0..len {
+                let _ = writeln!(self.asm, "    move.b (a0)+, (a1)+");
+            }
+        } else {
             let lbl = self.fresh_lbl("mcpy");
-            self.emit_load_ptr("a0", fid, src_addr);
-            self.emit_load_ptr("a1", fid, dst_addr);
+            let cnt = len - 1;
+            if cnt <= 127 {
+                let _ = writeln!(self.asm, "    moveq #{cnt}, d0");
+            } else {
+                let _ = writeln!(self.asm, "    move.w #${cnt:04X}, d0");
+            }
             let _ = writeln!(
                 self.asm,
-                "    move.l #${:08X}, d0\n{lbl}:\n    move.b (a0)+, (a1)+\n    subq.l #1, d0\n    bne.w {lbl}",
-                len as u32
+                "{lbl}:\n    move.b (a0)+, (a1)+\n    dbra d0, {lbl}"
             );
         }
     }
 
     pub(super) fn emit_mem_set(&mut self, fid: u32, dst_addr: ValueId, val: ValueId, len: u16) {
-        if len > 0 {
-            let v_ea = self.fmt_bss_ea(self.val_addr(fid, val));
+        if len == 0 {
+            return;
+        }
+        let is_zero = self
+            .fn_consts
+            .get(&val)
+            .is_some_and(|&(c, _)| (c & 0xFF) == 0);
+        self.emit_load_ptr("a0", fid, dst_addr);
+        if len <= 4 {
+            if is_zero {
+                for _ in 0..len {
+                    let _ = writeln!(self.asm, "    clr.b (a0)+");
+                }
+            } else {
+                let v_ea = self.fmt_bss_ea(self.val_addr(fid, val));
+                let _ = writeln!(self.asm, "    move.b {v_ea}, d1");
+                for _ in 0..len {
+                    let _ = writeln!(self.asm, "    move.b d1, (a0)+");
+                }
+            }
+        } else {
             let lbl = self.fresh_lbl("mset");
-            self.emit_load_ptr("a0", fid, dst_addr);
-            let _ = writeln!(
-                self.asm,
-                "    move.b {v_ea}, d1\n    move.l #${:08X}, d0\n{lbl}:\n    move.b d1, (a0)+\n    subq.l #1, d0\n    bne.w {lbl}",
-                len as u32
-            );
+            let cnt = len - 1;
+            if !is_zero {
+                let v_ea = self.fmt_bss_ea(self.val_addr(fid, val));
+                let _ = writeln!(self.asm, "    move.b {v_ea}, d1");
+            }
+            if cnt <= 127 {
+                let _ = writeln!(self.asm, "    moveq #{cnt}, d0");
+            } else {
+                let _ = writeln!(self.asm, "    move.w #${cnt:04X}, d0");
+            }
+            if is_zero {
+                let _ = writeln!(self.asm, "{lbl}:\n    clr.b (a0)+\n    dbra d0, {lbl}");
+            } else {
+                let _ = writeln!(self.asm, "{lbl}:\n    move.b d1, (a0)+\n    dbra d0, {lbl}");
+            }
         }
     }
 
@@ -199,14 +239,32 @@ impl Codegen<'_> {
         elem_size: u16,
         count: u16,
     ) {
-        if count > 1 && elem_size > 0 {
-            let total = (elem_size as u32) * (count as u32 - 1);
-            let lbl = self.fresh_lbl("mfill");
-            self.emit_load_ptr("a0", fid, dst_addr);
+        if count <= 1 || elem_size == 0 {
+            return;
+        }
+        let total = u32::from(elem_size) * (u32::from(count) - 1);
+        let lbl = self.fresh_lbl("mfill");
+        self.emit_load_ptr("a0", fid, dst_addr);
+        let _ = writeln!(
+            self.asm,
+            "    movea.l a0, a1\n    adda.l #${:08X}, a1",
+            u32::from(elem_size)
+        );
+        if total <= 65536 {
+            let cnt = (total - 1) as u16;
+            if cnt <= 127 {
+                let _ = writeln!(self.asm, "    moveq #{cnt}, d0");
+            } else {
+                let _ = writeln!(self.asm, "    move.w #${cnt:04X}, d0");
+            }
             let _ = writeln!(
                 self.asm,
-                "    movea.l a0, a1\n    adda.l #${:08X}, a1\n    move.l #${total:08X}, d0\n{lbl}:\n    move.b (a0)+, (a1)+\n    subq.l #1, d0\n    bne.w {lbl}",
-                elem_size as u32
+                "{lbl}:\n    move.b (a0)+, (a1)+\n    dbra d0, {lbl}"
+            );
+        } else {
+            let _ = writeln!(
+                self.asm,
+                "    move.l #${total:08X}, d0\n{lbl}:\n    move.b (a0)+, (a1)+\n    subq.l #1, d0\n    bne {lbl}"
             );
         }
     }

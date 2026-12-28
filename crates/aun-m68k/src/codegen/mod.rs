@@ -247,6 +247,15 @@ impl<'a> Codegen<'a> {
         }
     }
 
+    pub(super) fn emit_load_imm32(&mut self, dn: &str, val: u32) {
+        let s = val as i32;
+        if (-128..=127).contains(&s) {
+            let _ = writeln!(self.asm, "    moveq #{s}, {dn}");
+        } else {
+            let _ = writeln!(self.asm, "    move.l #${val:08X}, {dn}");
+        }
+    }
+
     pub(super) fn emit_scale_u16_d0(&mut self, elem_size: u16) {
         if elem_size <= 1 {
             return;
@@ -319,11 +328,21 @@ impl<'a> Codegen<'a> {
             let ram_len = self.layout.ram_used_end - self.layout.ram_start;
             let lbl = self.fresh_lbl("ramclr");
             let _ = writeln!(self.asm, "    lea ${:08X}.L, a0", self.layout.ram_start);
-            let _ = writeln!(self.asm, "    move.l #${ram_len:08X}, d0");
-            let _ = writeln!(self.asm, "{lbl}:");
-            let _ = writeln!(self.asm, "    clr.b (a0)+");
-            let _ = writeln!(self.asm, "    subq.l #1, d0");
-            let _ = writeln!(self.asm, "    bne.w {lbl}");
+            if ram_len <= 65536 {
+                let cnt = (ram_len - 1) as u16;
+                if cnt <= 127 {
+                    let _ = writeln!(self.asm, "    moveq #{cnt}, d0");
+                } else {
+                    let _ = writeln!(self.asm, "    move.w #${cnt:04X}, d0");
+                }
+                let _ = writeln!(self.asm, "{lbl}:\n    clr.b (a0)+\n    dbra d0, {lbl}");
+            } else {
+                let _ = writeln!(self.asm, "    move.l #${ram_len:08X}, d0");
+                let _ = writeln!(
+                    self.asm,
+                    "{lbl}:\n    clr.b (a0)+\n    subq.l #1, d0\n    bne {lbl}"
+                );
+            }
         }
 
         // Copy non-zero static initializers from ROM.
@@ -333,18 +352,31 @@ impl<'a> Codegen<'a> {
             let len = init.bytes.len() as u32;
             let _ = writeln!(self.asm, "    lea {lbl}, a0");
             let _ = writeln!(self.asm, "    lea ${:08X}.L, a1", init.addr);
-            let _ = writeln!(self.asm, "    move.l #${len:08X}, d0");
-            let _ = writeln!(self.asm, "{copy_lbl}:");
-            let _ = writeln!(self.asm, "    move.b (a0)+, (a1)+");
-            let _ = writeln!(self.asm, "    subq.l #1, d0");
-            let _ = writeln!(self.asm, "    bne.w {copy_lbl}");
+            if len <= 65536 {
+                let cnt = (len - 1) as u16;
+                if cnt <= 127 {
+                    let _ = writeln!(self.asm, "    moveq #{cnt}, d0");
+                } else {
+                    let _ = writeln!(self.asm, "    move.w #${cnt:04X}, d0");
+                }
+                let _ = writeln!(
+                    self.asm,
+                    "{copy_lbl}:\n    move.b (a0)+, (a1)+\n    dbra d0, {copy_lbl}"
+                );
+            } else {
+                let _ = writeln!(self.asm, "    move.l #${len:08X}, d0");
+                let _ = writeln!(
+                    self.asm,
+                    "{copy_lbl}:\n    move.b (a0)+, (a1)+\n    subq.l #1, d0\n    bne {copy_lbl}"
+                );
+            }
         }
 
         if self.program.functions.iter().any(|f| f.name == "main") {
             let _ = writeln!(self.asm, "    jsr main");
         }
         let _ = writeln!(self.asm, "__aun_halt:");
-        let _ = writeln!(self.asm, "    bra.w __aun_halt");
+        let _ = writeln!(self.asm, "    bra __aun_halt");
 
         // Emit all functions in parallel, preserving canonical function order.
         let fids: Vec<u32> = (0..self.program.functions.len())
@@ -415,11 +447,24 @@ impl<'a> Codegen<'a> {
             let bss_longs = self.layout.bss_size / 4;
             let clr_lbl = self.fresh_lbl("bssclr");
             let _ = writeln!(self.asm, "    lea __aun_bss_base, a5");
-            let _ = writeln!(self.asm, "    move.l #${bss_longs:08X}, d0");
-            let _ = writeln!(self.asm, "{clr_lbl}:");
-            let _ = writeln!(self.asm, "    clr.l (a5)+");
-            let _ = writeln!(self.asm, "    subq.l #1, d0");
-            let _ = writeln!(self.asm, "    bne.w {clr_lbl}");
+            if bss_longs <= 65536 {
+                let cnt = (bss_longs - 1) as u16;
+                if cnt <= 127 {
+                    let _ = writeln!(self.asm, "    moveq #{cnt}, d0");
+                } else {
+                    let _ = writeln!(self.asm, "    move.w #${cnt:04X}, d0");
+                }
+                let _ = writeln!(
+                    self.asm,
+                    "{clr_lbl}:\n    clr.l (a5)+\n    dbra d0, {clr_lbl}"
+                );
+            } else {
+                let _ = writeln!(self.asm, "    move.l #${bss_longs:08X}, d0");
+                let _ = writeln!(
+                    self.asm,
+                    "{clr_lbl}:\n    clr.l (a5)+\n    subq.l #1, d0\n    bne {clr_lbl}"
+                );
+            }
         }
 
         if let Some(main_f) = self.program.functions.iter().find(|f| f.name == "main") {
@@ -549,7 +594,6 @@ impl<'a> Codegen<'a> {
         let is_rte_isr = self.layout.rte_isrs.contains(&(fid as usize));
         let mut has_mul32 = false;
         let mut has_div32 = false;
-        let mut has_dispatch = false;
         let mut blocked_regs: std::collections::HashSet<&'static str> =
             std::collections::HashSet::new();
         let block_reg_name =
@@ -598,7 +642,6 @@ impl<'a> Codegen<'a> {
                             _ => {}
                         }
                     }
-                    IrInst::StateDispatch { .. } => has_dispatch = true,
                     IrInst::InlineAsm(asm) => {
                         for (r, _, _) in &asm.inputs {
                             block_reg_name(&mut blocked_regs, r);
@@ -654,16 +697,13 @@ impl<'a> Codegen<'a> {
                 }
             }
         }
-        let mut pool: Vec<&'static str> = vec!["d6"];
+        let mut pool: Vec<&'static str> = vec!["d6", "d7"];
         if !has_div32 {
             pool.push("d5");
         }
         if !has_mul32 && !has_div32 {
             pool.push("d4");
             pool.push("d3");
-        }
-        if !has_dispatch {
-            pool.push("d7");
         }
         pool.retain(|r| !blocked_regs.contains(r));
         let alloc = aun_ir::regalloc::allocate_cross_block_regs(
@@ -816,7 +856,7 @@ impl<'a> Codegen<'a> {
             Terminator::Goto(target) => {
                 self.emit_phi_moves(bb_id, *target, phi_copies);
                 if next_bb != Some(*target) {
-                    let _ = writeln!(self.asm, "    bra.w {fn_lbl}_bb{target}");
+                    let _ = writeln!(self.asm, "    bra {fn_lbl}_bb{target}");
                 }
             }
             Terminator::Branch {
@@ -843,22 +883,22 @@ impl<'a> Codegen<'a> {
                         let _ = writeln!(self.asm, "    cmp.{csf} {r_ea}, d0");
                     }
                     match (op, signed) {
-                        (IrBinOp::Eq, _) => ("beq.w", "bne.w"),
-                        (IrBinOp::Ne, _) => ("bne.w", "beq.w"),
-                        (IrBinOp::Lt, false) => ("bcs.w", "bcc.w"),
-                        (IrBinOp::Le, false) => ("bls.w", "bhi.w"),
-                        (IrBinOp::Gt, false) => ("bhi.w", "bls.w"),
-                        (IrBinOp::Ge, false) => ("bcc.w", "bcs.w"),
-                        (IrBinOp::Lt, true) => ("blt.w", "bge.w"),
-                        (IrBinOp::Le, true) => ("ble.w", "bgt.w"),
-                        (IrBinOp::Gt, true) => ("bgt.w", "ble.w"),
-                        (IrBinOp::Ge, true) => ("bge.w", "blt.w"),
+                        (IrBinOp::Eq, _) => ("beq", "bne"),
+                        (IrBinOp::Ne, _) => ("bne", "beq"),
+                        (IrBinOp::Lt, false) => ("bcs", "bcc"),
+                        (IrBinOp::Le, false) => ("bls", "bhi"),
+                        (IrBinOp::Gt, false) => ("bhi", "bls"),
+                        (IrBinOp::Ge, false) => ("bcc", "bcs"),
+                        (IrBinOp::Lt, true) => ("blt", "bge"),
+                        (IrBinOp::Le, true) => ("ble", "bgt"),
+                        (IrBinOp::Gt, true) => ("bgt", "ble"),
+                        (IrBinOp::Ge, true) => ("bge", "blt"),
                         _ => unreachable!(),
                     }
                 } else {
                     let c_ea = self.fmt_bss_ea(self.val_addr(fid, *cond));
                     let _ = writeln!(self.asm, "    tst.b {c_ea}");
-                    ("bne.w", "beq.w")
+                    ("bne", "beq")
                 };
                 if !has_then_phi && !has_else_phi {
                     if next_bb == Some(*then_bb) {
@@ -867,17 +907,17 @@ impl<'a> Codegen<'a> {
                         let _ = writeln!(self.asm, "    {br_true} {fn_lbl}_bb{then_bb}");
                     } else {
                         let _ = writeln!(self.asm, "    {br_false} {fn_lbl}_bb{else_bb}");
-                        let _ = writeln!(self.asm, "    bra.w {fn_lbl}_bb{then_bb}");
+                        let _ = writeln!(self.asm, "    bra {fn_lbl}_bb{then_bb}");
                     }
                 } else {
                     let else_lbl = self.fresh_lbl("br");
                     let _ = writeln!(self.asm, "    {br_false} {else_lbl}");
                     self.emit_phi_moves(bb_id, *then_bb, phi_copies);
-                    let _ = writeln!(self.asm, "    bra.w {fn_lbl}_bb{then_bb}");
+                    let _ = writeln!(self.asm, "    bra {fn_lbl}_bb{then_bb}");
                     let _ = writeln!(self.asm, "{else_lbl}:");
                     self.emit_phi_moves(bb_id, *else_bb, phi_copies);
                     if next_bb != Some(*else_bb) {
-                        let _ = writeln!(self.asm, "    bra.w {fn_lbl}_bb{else_bb}");
+                        let _ = writeln!(self.asm, "    bra {fn_lbl}_bb{else_bb}");
                     }
                 }
             }
@@ -942,7 +982,7 @@ impl<'a> Codegen<'a> {
                 let _ = writeln!(this.fn_jump_tables, "{tramp}:");
                 let saved_asm = std::mem::take(&mut this.asm);
                 this.emit_phi_moves(bb_id, tgt, phi_copies);
-                let _ = writeln!(this.asm, "    bra.w {fn_lbl}_bb{tgt}");
+                let _ = writeln!(this.asm, "    bra {fn_lbl}_bb{tgt}");
                 let body = std::mem::replace(&mut this.asm, saved_asm);
                 this.fn_jump_tables.push_str(&body);
                 tramp
@@ -974,12 +1014,12 @@ impl<'a> Codegen<'a> {
                 let _ = writeln!(self.asm, "    move.b {discr_ea}, d0");
                 if min_v > 0 {
                     let _ = writeln!(self.asm, "    subi.w #${:04X}, d0", u16::from(min_v));
-                    let _ = writeln!(self.asm, "    bcs.w {default_lbl}");
+                    let _ = writeln!(self.asm, "    bcs {default_lbl}");
                 }
                 if max_v < 255 {
                     let max_off = u16::from(max_v - min_v);
                     let _ = writeln!(self.asm, "    cmpi.w #${max_off:04X}, d0");
-                    let _ = writeln!(self.asm, "    bhi.w {default_lbl}");
+                    let _ = writeln!(self.asm, "    bhi {default_lbl}");
                 }
                 let _ = writeln!(self.asm, "    add.w d0, d0");
                 let _ = writeln!(self.asm, "    add.w d0, d0");
@@ -1003,13 +1043,13 @@ impl<'a> Codegen<'a> {
         for &(val, tgt) in &sw.cases {
             let t_lbl = resolve_target(self, tgt);
             let _ = writeln!(self.asm, "    cmpi.{csf} #${:08X}, d0", val as u32);
-            let _ = writeln!(self.asm, "    beq.w {t_lbl}");
+            let _ = writeln!(self.asm, "    beq {t_lbl}");
         }
         let default_has_phi = phi_copies
             .get(&(bb_id, sw.default_bb))
             .is_some_and(|v| !v.is_empty());
         if default_has_phi || next_bb != Some(sw.default_bb) {
-            let _ = writeln!(self.asm, "    bra.w {default_lbl}");
+            let _ = writeln!(self.asm, "    bra {default_lbl}");
         }
     }
 
@@ -1026,12 +1066,19 @@ impl<'a> Codegen<'a> {
                         2 => 0xFFFF,
                         _ => 0xFFFF_FFFF,
                     };
-                let _ = writeln!(self.asm, "    move.{s} #${masked:08X}, {d_ea}");
+                if masked == 0 {
+                    let _ = writeln!(self.asm, "    clr.{s} {d_ea}");
+                } else {
+                    let _ = writeln!(self.asm, "    move.{s} #${masked:08X}, {d_ea}");
+                }
             }
             IrInst::ConstBool { dst, val } => {
                 let d_ea = self.fmt_bss_ea(self.val_addr(fid, *dst));
-                let v = u8::from(*val);
-                let _ = writeln!(self.asm, "    move.b #${v:02X}, {d_ea}");
+                if *val {
+                    let _ = writeln!(self.asm, "    move.b #$01, {d_ea}");
+                } else {
+                    let _ = writeln!(self.asm, "    clr.b {d_ea}");
+                }
             }
             IrInst::FixedInt {
                 dst,
@@ -1231,7 +1278,7 @@ impl<'a> Codegen<'a> {
                 let ok = self.fresh_lbl("assert_ok");
                 let _ = writeln!(
                     self.asm,
-                    "    tst.b {c_ea}\n    bne.w {ok}\n    jmp __aun_halt\n{ok}:"
+                    "    tst.b {c_ea}\n    bne {ok}\n    jmp __aun_halt\n{ok}:"
                 );
             }
             IrInst::Panic { .. } => {

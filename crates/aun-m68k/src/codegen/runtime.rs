@@ -260,6 +260,14 @@ impl Codegen<'_> {
         args: &[ValueId],
     ) {
         let m = &self.program.machines[machine_id as usize];
+        let handlers: Vec<(u8, u32)> = m
+            .states
+            .iter()
+            .filter_map(|st| st.methods.get(method).map(|&cid| (st.id, cid)))
+            .collect();
+        if handlers.is_empty() {
+            return;
+        }
         let tag_off = m.tag_offset as u32;
         let p_ea = self.fmt_bss_ea(self.val_addr(fid, machine_addr));
         let done_lbl = self.fresh_lbl("sdisp_done");
@@ -267,39 +275,104 @@ impl Codegen<'_> {
         if tag_off != 0 {
             let _ = writeln!(self.asm, "    adda.l #${tag_off:08X}, a0");
         }
-        let _ = writeln!(self.asm, "    move.b (a0), d7");
-        for st in &m.states {
-            if let Some(&callee_id) = st.methods.get(method) {
-                let next_lbl = self.fresh_lbl("sdisp_next");
+
+        let min_id = handlers.iter().map(|&(id, _)| id).min().unwrap();
+        let max_id = handlers.iter().map(|&(id, _)| id).max().unwrap();
+        let span = (max_id as usize - min_id as usize) + 1;
+        if handlers.len() >= 4 && handlers.len() * 2 >= span {
+            let mut tbl_callees: Vec<Option<u32>> = vec![None; span];
+            for &(id, cid) in &handlers {
+                tbl_callees[(id - min_id) as usize] = Some(cid);
+            }
+            let tbl_lbl = self.fresh_lbl("sdtbl");
+            let _ = writeln!(self.asm, "    moveq #0, d0\n    move.b (a0), d0");
+            if min_id > 0 {
                 let _ = writeln!(
                     self.asm,
-                    "    cmpi.b #${:02X}, d7\n    bne.w {next_lbl}",
-                    st.id
+                    "    subi.w #${:04X}, d0\n    bcs {done_lbl}",
+                    u16::from(min_id)
                 );
-                let callee = &self.program.functions[callee_id as usize];
-                let self_dst_ea = self.fmt_bss_ea(self.slot_addr(callee_id, 0));
-                let _ = writeln!(self.asm, "    move.l {p_ea}, {self_dst_ea}");
-                for (i, &arg) in args.iter().enumerate() {
-                    let p_sz = type_size(self.program, &callee.locals[i + 1].ty);
-                    let a_addr = self.val_addr(fid, arg);
-                    let p_addr = self.slot_addr(callee_id, (i + 1) as SlotId);
-                    self.emit_copy_bytes(p_addr, a_addr, p_sz);
-                }
-                let target = fn_label(self.program, callee_id);
-                let _ = writeln!(self.asm, "    jsr {target}");
-                if let Some(d_vid) = dst {
-                    let ret_sz = type_size(self.program, &callee.ret_ty);
-                    let d_addr = self.val_addr(fid, d_vid);
-                    if ret_sz == 1 || ret_sz == 2 || ret_sz == 4 {
-                        self.emit_store_reg("d0", d_addr, ret_sz);
-                    } else if ret_sz > 0 {
-                        self.emit_copy_bytes(d_addr, self.layout.ret_buf_addr, ret_sz);
-                    }
-                }
-                let _ = writeln!(self.asm, "    bra.w {done_lbl}\n{next_lbl}:");
             }
+            if max_id < 255 {
+                let max_off = u16::from(max_id - min_id);
+                let _ = writeln!(
+                    self.asm,
+                    "    cmpi.w #${max_off:04X}, d0\n    bhi {done_lbl}"
+                );
+            }
+            let _ = writeln!(
+                self.asm,
+                "    add.w d0, d0\n    add.w d0, d0\n    lea {tbl_lbl}, a0\n    movea.l (a0, d0.w), a0\n    jmp (a0)\n{done_lbl}:"
+            );
+
+            // Emit deduplicated per-callee dispatch trampolines + 32-bit jump table.
+            let mut callee_tramps: std::collections::HashMap<u32, String> =
+                std::collections::HashMap::new();
+            let mut entry_lbls: Vec<String> = Vec::with_capacity(span);
+            for cid_opt in tbl_callees {
+                let Some(callee_id) = cid_opt else {
+                    entry_lbls.push(done_lbl.clone());
+                    continue;
+                };
+                if let Some(existing) = callee_tramps.get(&callee_id) {
+                    entry_lbls.push(existing.clone());
+                    continue;
+                }
+                let tramp = self.fresh_lbl("sdarm");
+                let saved_asm = std::mem::take(&mut self.asm);
+                let _ = writeln!(self.asm, "    .align 2\n{tramp}:");
+                self.emit_state_dispatch_call(fid, dst, callee_id, &p_ea, args);
+                let _ = writeln!(self.asm, "    bra {done_lbl}");
+                let body = std::mem::replace(&mut self.asm, saved_asm);
+                self.fn_jump_tables.push_str(&body);
+                callee_tramps.insert(callee_id, tramp.clone());
+                entry_lbls.push(tramp);
+            }
+            let _ = writeln!(self.fn_jump_tables, "    .align 2\n{tbl_lbl}:");
+            for el in entry_lbls {
+                let _ = writeln!(self.fn_jump_tables, "    .long {el}");
+            }
+            return;
+        }
+
+        let _ = writeln!(self.asm, "    move.b (a0), d0");
+        for &(st_id, callee_id) in &handlers {
+            let next_lbl = self.fresh_lbl("sdisp_next");
+            let _ = writeln!(self.asm, "    cmpi.b #${st_id:02X}, d0\n    bne {next_lbl}");
+            self.emit_state_dispatch_call(fid, dst, callee_id, &p_ea, args);
+            let _ = writeln!(self.asm, "    bra {done_lbl}\n{next_lbl}:");
         }
         let _ = writeln!(self.asm, "{done_lbl}:");
+    }
+
+    fn emit_state_dispatch_call(
+        &mut self,
+        fid: u32,
+        dst: Option<ValueId>,
+        callee_id: u32,
+        p_ea: &str,
+        args: &[ValueId],
+    ) {
+        let callee = &self.program.functions[callee_id as usize];
+        let self_dst_ea = self.fmt_bss_ea(self.slot_addr(callee_id, 0));
+        let _ = writeln!(self.asm, "    move.l {p_ea}, {self_dst_ea}");
+        for (i, &arg) in args.iter().enumerate() {
+            let p_sz = type_size(self.program, &callee.locals[i + 1].ty);
+            let a_addr = self.val_addr(fid, arg);
+            let p_addr = self.slot_addr(callee_id, (i + 1) as SlotId);
+            self.emit_copy_bytes(p_addr, a_addr, p_sz);
+        }
+        let target = fn_label(self.program, callee_id);
+        let _ = writeln!(self.asm, "    jsr {target}");
+        if let Some(d_vid) = dst {
+            let ret_sz = type_size(self.program, &callee.ret_ty);
+            let d_addr = self.val_addr(fid, d_vid);
+            if ret_sz == 1 || ret_sz == 2 || ret_sz == 4 {
+                self.emit_store_reg("d0", d_addr, ret_sz);
+            } else if ret_sz > 0 {
+                self.emit_copy_bytes(d_addr, self.layout.ret_buf_addr, ret_sz);
+            }
+        }
     }
 
     pub(super) fn emit_critical_enter(&mut self) {
@@ -410,7 +483,7 @@ impl Codegen<'_> {
         }
         let _ = writeln!(
             self.asm,
-            "    moveq #0, d0\n{scan_lbl}:\n    cmpi.w #${capacity:04X}, d0\n    bcc.w {full_lbl}\n    move.l d0, d1\n    lsr.w #3, d1\n    lea (a0, d1.w), a1\n    move.l d0, d1\n    andi.w #$0007, d1\n    moveq #1, d2\n    lsl.b d1, d2\n    move.b (a1), d1\n    and.b d2, d1\n    beq.w {found_lbl}\n    addq.w #1, d0\n    bra.w {scan_lbl}\n{found_lbl}:\n    move.b (a1), d1\n    or.b d2, d1\n    move.b d1, (a1)\n    move.b d0, {d_ea}"
+            "    moveq #0, d0\n{scan_lbl}:\n    cmpi.w #${capacity:04X}, d0\n    bcc {full_lbl}\n    move.l d0, d1\n    lsr.w #3, d1\n    lea (a0, d1.w), a1\n    move.l d0, d1\n    andi.w #$0007, d1\n    moveq #1, d2\n    lsl.b d1, d2\n    move.b (a1), d1\n    and.b d2, d1\n    beq {found_lbl}\n    addq.w #1, d0\n    bra {scan_lbl}\n{found_lbl}:\n    move.b (a1), d1\n    or.b d2, d1\n    move.b d1, (a1)\n    move.b d0, {d_ea}"
         );
         if elem_size > 0 {
             self.emit_scale_u16_d0(elem_size);
@@ -421,7 +494,7 @@ impl Codegen<'_> {
         }
         let _ = writeln!(
             self.asm,
-            "    bra.w {done_lbl}\n{full_lbl}:\n    move.b #$FF, {d_ea}\n{done_lbl}:"
+            "    bra {done_lbl}\n{full_lbl}:\n    move.b #$FF, {d_ea}\n{done_lbl}:"
         );
     }
 
@@ -442,12 +515,12 @@ impl Codegen<'_> {
             let ok_rng = self.fresh_lbl("pfree_rng");
             let _ = writeln!(
                 self.asm,
-                "    cmpi.w #${capacity:04X}, d0\n    bcs.w {ok_rng}\n    jmp __aun_halt\n{ok_rng}:"
+                "    cmpi.w #${capacity:04X}, d0\n    bcs {ok_rng}\n    jmp __aun_halt\n{ok_rng}:"
             );
         } else {
             let _ = writeln!(
                 self.asm,
-                "    cmpi.w #${capacity:04X}, d0\n    bcc.w {done_lbl}"
+                "    cmpi.w #${capacity:04X}, d0\n    bcc {done_lbl}"
             );
         }
         self.emit_load_ptr("a0", fid, pool_addr);
@@ -462,7 +535,7 @@ impl Codegen<'_> {
             let live_ok = self.fresh_lbl("pfree_live");
             let _ = writeln!(
                 self.asm,
-                "    move.b d1, d0\n    and.b d2, d0\n    bne.w {live_ok}\n    jmp __aun_halt\n{live_ok}:"
+                "    move.b d1, d0\n    and.b d2, d0\n    bne {live_ok}\n    jmp __aun_halt\n{live_ok}:"
             );
         }
         let _ = writeln!(
@@ -491,14 +564,14 @@ impl Codegen<'_> {
             let ok_live = self.fresh_lbl("pelem_live");
             let _ = writeln!(
                 self.asm,
-                "    cmpi.w #${capacity:04X}, d0\n    bcs.w {ok_rng}\n    jmp __aun_halt\n{ok_rng}:\n    movea.l a0, a1"
+                "    cmpi.w #${capacity:04X}, d0\n    bcs {ok_rng}\n    jmp __aun_halt\n{ok_rng}:\n    movea.l a0, a1"
             );
             if bitmap_off != 0 {
                 let _ = writeln!(self.asm, "    adda.l #${bitmap_off:08X}, a1");
             }
             let _ = writeln!(
                 self.asm,
-                "    move.l d0, d1\n    lsr.w #3, d1\n    move.b (a1, d1.w), d2\n    move.l d0, d1\n    andi.w #$0007, d1\n    lsr.b d1, d2\n    andi.b #$01, d2\n    bne.w {ok_live}\n    jmp __aun_halt\n{ok_live}:"
+                "    move.l d0, d1\n    lsr.w #3, d1\n    move.b (a1, d1.w), d2\n    move.l d0, d1\n    andi.w #$0007, d1\n    lsr.b d1, d2\n    andi.b #$01, d2\n    bne {ok_live}\n    jmp __aun_halt\n{ok_live}:"
             );
         }
         self.emit_scale_u16_d0(elem_size);
@@ -527,7 +600,7 @@ impl Codegen<'_> {
         }
         let _ = writeln!(
             self.asm,
-            "    moveq #0, d0\n    move.b 1(a1), d0\n    move.b d0, d1\n    addq.b #1, d1\n    andi.b #${mask:02X}, d1\n    cmp.b (a1), d1\n    beq.w {full_lbl}"
+            "    moveq #0, d0\n    move.b 1(a1), d0\n    move.b d0, d1\n    addq.b #1, d1\n    andi.b #${mask:02X}, d1\n    cmp.b (a1), d1\n    beq {full_lbl}"
         );
         if esz > 0 {
             self.emit_scale_u16_d0(esz);
@@ -547,7 +620,7 @@ impl Codegen<'_> {
         }
         let _ = writeln!(
             self.asm,
-            "    move.b d1, 1(a1)\n    move.b #$01, {d_ea}\n    bra.w {done_lbl}\n{full_lbl}:\n    clr.b {d_ea}\n{done_lbl}:"
+            "    move.b d1, 1(a1)\n    move.b #$01, {d_ea}\n    bra {done_lbl}\n{full_lbl}:\n    clr.b {d_ea}\n{done_lbl}:"
         );
     }
 
@@ -572,7 +645,7 @@ impl Codegen<'_> {
         }
         let _ = writeln!(
             self.asm,
-            "    moveq #0, d0\n    move.b (a1), d0\n    cmp.b 1(a1), d0\n    beq.w {empty_lbl}\n    move.b d0, d1\n    addq.b #1, d1\n    andi.b #${mask:02X}, d1"
+            "    moveq #0, d0\n    move.b (a1), d0\n    cmp.b 1(a1), d0\n    beq {empty_lbl}\n    move.b d0, d1\n    addq.b #1, d1\n    andi.b #${mask:02X}, d1"
         );
         if elem_size > 0 {
             self.emit_scale_u16_d0(elem_size);
@@ -587,7 +660,7 @@ impl Codegen<'_> {
         }
         let _ = writeln!(
             self.asm,
-            "    move.b d1, (a1)\n    move.b #$01, {d_ea}\n    bra.w {done_lbl}\n{empty_lbl}:\n    clr.b {d_ea}\n{done_lbl}:"
+            "    move.b d1, (a1)\n    move.b #$01, {d_ea}\n    bra {done_lbl}\n{empty_lbl}:\n    clr.b {d_ea}\n{done_lbl}:"
         );
     }
 
@@ -601,15 +674,13 @@ impl Codegen<'_> {
     ) {
         let head_off = u32::from(elem_size) * u32::from(capacity);
         let d_ea = self.fmt_bss_ea(self.val_addr(fid, dst));
-        let eq_lbl = self.fresh_lbl("qemp_eq");
-        let done_lbl = self.fresh_lbl("qemp_dn");
         self.emit_load_ptr("a0", fid, queue_addr);
         if head_off != 0 {
             let _ = writeln!(self.asm, "    adda.l #${head_off:08X}, a0");
         }
         let _ = writeln!(
             self.asm,
-            "    move.b (a0), d0\n    cmp.b 1(a0), d0\n    beq.w {eq_lbl}\n    clr.b {d_ea}\n    bra.w {done_lbl}\n{eq_lbl}:\n    move.b #$01, {d_ea}\n{done_lbl}:"
+            "    move.b (a0), d0\n    cmp.b 1(a0), d0\n    seq d0\n    neg.b d0\n    move.b d0, {d_ea}"
         );
     }
 
@@ -659,10 +730,8 @@ impl Codegen<'_> {
             // move.l #count, d0 (12T) + count * (subq.l #1 (8T) + bne.w (10T))
             let count = (cycles - 12).div_ceil(18).max(1);
             let lbl = self.fresh_lbl("dly32");
-            let _ = writeln!(
-                self.asm,
-                "    move.l #${count:08X}, d0\n{lbl}:\n    subq.l #1, d0\n    bne.w {lbl}"
-            );
+            self.emit_load_imm32("d0", count);
+            let _ = writeln!(self.asm, "{lbl}:\n    subq.l #1, d0\n    bne {lbl}");
         }
     }
 }

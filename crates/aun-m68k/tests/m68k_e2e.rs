@@ -1271,3 +1271,135 @@ fn m68k_e2e_pool_queue_delay_cycles_and_typed_fn_ptrs() {
         "Pool use-after-free must trap in debug mode"
     );
 }
+
+#[test]
+fn m68k_e2e_scc_shift_fast_paths_dbra_and_hsm_jump_table() {
+    let src = r#"
+        target x68000 : m68k {
+            space Ram @ 0x000000..0x1FFFFF;
+        }
+
+        static mut ACC: u16 = 0u16;
+
+        machine Stage {
+            state S0;
+            state S1;
+            state S2;
+            state S3;
+            transitions {
+                S0 -> S1;
+                S1 -> S2;
+                S2 -> S3;
+                S3 -> S0;
+            }
+            on S0 { fn step(&mut self, x: u16) -> u16 { ACC = ACC +% x; goto S1; ACC } }
+            on S1 { fn step(&mut self, x: u16) -> u16 { ACC = ACC +% (x *% 2u16); goto S2; ACC } }
+            on S2 { fn step(&mut self, x: u16) -> u16 { ACC = ACC +% (x *% 3u16); goto S3; ACC } }
+            on S3 { fn step(&mut self, x: u16) -> u16 { ACC = ACC +% (x *% 4u16); goto S0; ACC } }
+        }
+
+        static mut STAGE: Stage = Stage::new();
+        static mut STAGE2: Stage = Stage::new();
+        static mut BUF_A: [u8; 20] = [0u8; 20];
+        static mut BUF_B: [u8; 20] = [0u8; 20];
+
+        #[inline(never)]
+        fn drive_stage(m: &mut Stage, x: u16) -> u16 {
+            m.step(x)
+        }
+
+        #[inline(never)]
+        fn drive_stage_alt(m: &mut Stage, x: u16) -> u16 {
+            m.step(x)
+        }
+
+        #[inline(never)]
+        fn cmp_flags(a: i16, b: i16, u: u16, v: u16) -> u8 {
+            let mut m: u8 = 0u8;
+            if a < b { m = m | 1u8; }
+            if a <= b { m = m | 2u8; }
+            if a > b { m = m | 4u8; }
+            if a >= b { m = m | 8u8; }
+            if u < v { m = m | 16u8; }
+            if u > v { m = m | 32u8; }
+            if u == v { m = m | 64u8; }
+            m
+        }
+
+        #[inline(never)]
+        fn shift_tests(x: u32, sx: i32, w: u16) -> u32 {
+            let a: u32 = x << 16u32;
+            let b: u32 = x >> 16u32;
+            let c: i32 = sx >> 16i32;
+            let d: u32 = x >> 12u32;
+            let e: u32 = x << 27u32;
+            let f: u16 = w >> 11u16;
+            a +% b +% (c as u32) +% d +% e +% (f as u32)
+        }
+
+        pub fn main() -> u16 {
+            // 1. Scc branchless comparisons (signed & unsigned)
+            if cmp_flags(-5i16, 3i16, 10u16, 20u16) != (1u8 | 2u8 | 16u8) { return 1u16; }
+            if cmp_flags(7i16, 7i16, 0x9000u16, 0x1000u16) != (2u8 | 8u8 | 32u8) { return 2u16; }
+            if cmp_flags(10i16, -2i16, 42u16, 42u16) != (4u8 | 8u8 | 64u8) { return 3u16; }
+
+            // 2. Shift fast paths (swap 16, two-step 9..16, moveq 17..31)
+            //    x = 0x12345678, sx = -0x00020000 (-131072), w = 0xF800
+            //    a = 0x56780000, b = 0x00001234, c = -2 (0xFFFFFFFE),
+            //    d = 0x00012345, e = 0xC0000000, f = 0x001F
+            //    sum = 0x56780000 + 0x1234 + 0xFFFFFFFE + 0x12345 + 0xC0000000 + 0x1F = 0x16793596
+            if shift_tests(0x1234_5678u32, -131072i32, 0xF800u16) != 0x1679_3596u32 {
+                return 4u16;
+            }
+
+            // 3. MemSet + MemCopy via dbra loops
+            BUF_A = [0x5Au8; 20];
+            BUF_B = BUF_A;
+            if BUF_B[0] != 0x5Au8 || BUF_B[19] != 0x5Au8 { return 5u16; }
+            BUF_B = [0u8; 20];
+            if BUF_B[0] != 0u8 || BUF_B[19] != 0u8 { return 6u16; }
+
+            // 4. 4-state HSM StateDispatch via O(1) jump table
+            let r0: u16 = drive_stage(&mut STAGE, 10u16); // +10 -> 10
+            let r1: u16 = drive_stage(&mut STAGE, 10u16); // +20 -> 30
+            let r2: u16 = drive_stage(&mut STAGE, 10u16); // +30 -> 60
+            let r3: u16 = drive_stage(&mut STAGE, 10u16); // +40 -> 100
+            let r4: u16 = drive_stage(&mut STAGE, 5u16);  // +5  -> 105
+            let r5: u16 = drive_stage_alt(&mut STAGE2, 2u16); // +2  -> 107
+            if r0 != 10u16 || r1 != 30u16 || r2 != 60u16 || r3 != 100u16 || r4 != 105u16 || r5 != 107u16 {
+                return 7u16;
+            }
+            0u16
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile B1");
+    let mut opts = CompileOptions::release();
+    opts.x68k_exec = true;
+    opts.code_origin = 0;
+    let out = compile_m68k(&prog, opts).expect("compile B1");
+
+    // Verify Scc, swap-16, dbra, and HSM jump table are actually emitted.
+    assert!(
+        out.asm_listing.contains("swap d0") && out.asm_listing.contains("ext.l d0"),
+        "expected swap+ext.l for 32-bit >> 16 shift"
+    );
+    assert!(
+        out.asm_listing.contains("dbra d0,"),
+        "expected dbra loop for MemSet/MemCopy"
+    );
+    assert!(
+        out.asm_listing.contains("__sdtbl_"),
+        "expected O(1) StateDispatch jump table for 4-state machine"
+    );
+
+    let x = out.x68k_x.as_ref().expect("x68k_x");
+    for load_base in [0x0001_0000u32, 0x0003_2000u32] {
+        let mut vm = M68kVm::new();
+        vm.load_x68k_x(x, load_base).expect("load B1 .X");
+        assert_eq!(
+            vm.run(2_000_000),
+            StopReason::DosExit(0),
+            "B1 test failed at load_base=0x{load_base:08X}"
+        );
+    }
+}

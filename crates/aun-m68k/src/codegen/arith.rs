@@ -113,11 +113,9 @@ impl Codegen<'_> {
                 let s_ea = self.fmt_bss_ea(s);
                 let d_ea = self.fmt_bss_ea(d);
                 let sf = sz_suf(from_sz);
-                let z_lbl = self.fresh_lbl("bcast_z");
-                let done_lbl = self.fresh_lbl("bcast_d");
                 let _ = writeln!(
                     self.asm,
-                    "    tst.{sf} {s_ea}\n    beq.w {z_lbl}\n    move.b #$01, {d_ea}\n    bra.w {done_lbl}\n{z_lbl}:\n    clr.b {d_ea}\n{done_lbl}:"
+                    "    tst.{sf} {s_ea}\n    sne d0\n    neg.b d0\n    move.b d0, {d_ea}"
                 );
             }
             _ => {
@@ -199,18 +197,45 @@ impl Codegen<'_> {
                 } else {
                     "lsr"
                 };
-                let _ = writeln!(self.asm, "    move.{sf} {l_ea}, d0");
                 if let Some(&(rc, _)) = self.fn_consts.get(&rhs)
-                    && rc < (sz as u64) * 8
-                    && (1..=8).contains(&rc)
+                    && rc < u64::from(sz) * 8
                 {
-                    let _ = writeln!(self.asm, "    {mn}.{sf} #{rc}, d0");
+                    let sh = rc as u8;
+                    if sh == 0 {
+                        self.emit_copy_bytes(d, l, sz);
+                    } else if sz == 4 && sh == 16 {
+                        let _ = writeln!(self.asm, "    move.l {l_ea}, d0");
+                        if op == IrBinOp::Shl {
+                            let _ = writeln!(self.asm, "    swap d0\n    clr.w d0");
+                        } else if signed {
+                            let _ = writeln!(self.asm, "    swap d0\n    ext.l d0");
+                        } else {
+                            let _ = writeln!(self.asm, "    clr.w d0\n    swap d0");
+                        }
+                        let _ = writeln!(self.asm, "    move.l d0, {d_ea}");
+                    } else if sh <= 8 {
+                        let _ = writeln!(
+                            self.asm,
+                            "    move.{sf} {l_ea}, d0\n    {mn}.{sf} #{sh}, d0\n    move.{sf} d0, {d_ea}"
+                        );
+                    } else if sh <= 16 {
+                        let rem = sh - 8;
+                        let _ = writeln!(
+                            self.asm,
+                            "    move.{sf} {l_ea}, d0\n    {mn}.{sf} #8, d0\n    {mn}.{sf} #{rem}, d0\n    move.{sf} d0, {d_ea}"
+                        );
+                    } else {
+                        let _ = writeln!(
+                            self.asm,
+                            "    move.{sf} {l_ea}, d0\n    moveq #{sh}, d1\n    {mn}.{sf} d1, d0\n    move.{sf} d0, {d_ea}"
+                        );
+                    }
                 } else {
+                    let _ = writeln!(self.asm, "    move.{sf} {l_ea}, d0");
                     let r_sz = self.val_size(fid, rhs);
                     self.emit_load_reg("d1", r, r_sz, false);
-                    let _ = writeln!(self.asm, "    {mn}.{sf} d1, d0");
+                    let _ = writeln!(self.asm, "    {mn}.{sf} d1, d0\n    move.{sf} d0, {d_ea}");
                 }
-                let _ = writeln!(self.asm, "    move.{sf} d0, {d_ea}");
             }
             IrBinOp::Mul | IrBinOp::MulFixedTrunc => {
                 let frac_bits = match ty {
@@ -237,7 +262,7 @@ impl Codegen<'_> {
                             let bias = (1u32 << frac_bits) - 1;
                             let _ = writeln!(
                                 self.asm,
-                                "    tst.l d0\n    bge.w {pos_lbl}\n    addi.l #${bias:08X}, d0\n{pos_lbl}:"
+                                "    tst.l d0\n    bge {pos_lbl}\n    addi.l #${bias:08X}, d0\n{pos_lbl}:"
                             );
                         }
                         let smn = if signed { "asr" } else { "lsr" };
@@ -272,24 +297,28 @@ impl Codegen<'_> {
             IrBinOp::Eq | IrBinOp::Ne | IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge => {
                 let l_sz = self.val_size(fid, lhs);
                 let csf = sz_suf(l_sz);
-                let br = match (op, signed) {
-                    (IrBinOp::Eq, _) => "beq.w",
-                    (IrBinOp::Ne, _) => "bne.w",
-                    (IrBinOp::Lt, false) => "bcs.w",
-                    (IrBinOp::Le, false) => "bls.w",
-                    (IrBinOp::Gt, false) => "bhi.w",
-                    (IrBinOp::Ge, false) => "bcc.w",
-                    (IrBinOp::Lt, true) => "blt.w",
-                    (IrBinOp::Le, true) => "ble.w",
-                    (IrBinOp::Gt, true) => "bgt.w",
-                    (IrBinOp::Ge, true) => "bge.w",
+                let scc = match (op, signed) {
+                    (IrBinOp::Eq, _) => "seq",
+                    (IrBinOp::Ne, _) => "sne",
+                    (IrBinOp::Lt, false) => "scs",
+                    (IrBinOp::Le, false) => "sls",
+                    (IrBinOp::Gt, false) => "shi",
+                    (IrBinOp::Ge, false) => "scc",
+                    (IrBinOp::Lt, true) => "slt",
+                    (IrBinOp::Le, true) => "sle",
+                    (IrBinOp::Gt, true) => "sgt",
+                    (IrBinOp::Ge, true) => "sge",
                     _ => unreachable!(),
                 };
-                let t_lbl = self.fresh_lbl("cmp_t");
-                let d_lbl = self.fresh_lbl("cmp_d");
+                let _ = writeln!(self.asm, "    move.{csf} {l_ea}, d0");
+                if let Some(&(rc, _)) = self.fn_consts.get(&rhs) {
+                    let _ = writeln!(self.asm, "    cmpi.{csf} #${:08X}, d0", rc as u32);
+                } else {
+                    let _ = writeln!(self.asm, "    cmp.{csf} {r_ea}, d0");
+                }
                 let _ = writeln!(
                     self.asm,
-                    "    move.{csf} {l_ea}, d0\n    cmp.{csf} {r_ea}, d0\n    {br} {t_lbl}\n    clr.b {d_ea}\n    bra.w {d_lbl}\n{t_lbl}:\n    move.b #$01, {d_ea}\n{d_lbl}:"
+                    "    {scc} d0\n    neg.b d0\n    move.b d0, {d_ea}"
                 );
             }
         }
@@ -297,11 +326,28 @@ impl Codegen<'_> {
     }
 
     pub(super) fn emit_shift_reg_l(&mut self, reg: &str, mn: &str, bits: u8) {
+        if bits == 0 {
+            return;
+        }
+        if bits == 16 {
+            match mn {
+                "lsl" => {
+                    let _ = writeln!(self.asm, "    swap {reg}\n    clr.w {reg}");
+                }
+                "asr" => {
+                    let _ = writeln!(self.asm, "    swap {reg}\n    ext.l {reg}");
+                }
+                _ => {
+                    let _ = writeln!(self.asm, "    clr.w {reg}\n    swap {reg}");
+                }
+            }
+            return;
+        }
         if bits >= 32 {
             if mn == "asr" {
                 let _ = writeln!(
                     self.asm,
-                    "    asr.l #8, {reg}\n    asr.l #8, {reg}\n    asr.l #8, {reg}\n    asr.l #7, {reg}"
+                    "    swap {reg}\n    ext.l {reg}\n    asr.l #8, {reg}\n    asr.l #7, {reg}"
                 );
             } else {
                 let _ = writeln!(self.asm, "    clr.l {reg}");
@@ -330,12 +376,12 @@ impl Codegen<'_> {
             let d1_pos = self.fresh_lbl("div32_p1");
             let _ = writeln!(
                 self.asm,
-                "    move.l d0, d4\n    move.l d0, d5\n    eor.l d1, d5\n    tst.l d0\n    bge.w {d0_pos}\n    neg.l d0\n{d0_pos}:\n    tst.l d1\n    bge.w {d1_pos}\n    neg.l d1\n{d1_pos}:"
+                "    move.l d0, d4\n    move.l d0, d5\n    eor.l d1, d5\n    tst.l d0\n    bge {d0_pos}\n    neg.l d0\n{d0_pos}:\n    tst.l d1\n    bge {d1_pos}\n    neg.l d1\n{d1_pos}:"
             );
         }
         let _ = writeln!(
             self.asm,
-            "    clr.l d2\n    move.l #$00000020, d3\n{loop_lbl}:\n    tst.l d2\n    bmi.w {ge_lbl}\n    lsl.l #1, d2\n    tst.l d0\n    bge.w {no_msb_lbl}\n    addq.l #1, d2\n{no_msb_lbl}:\n    lsl.l #1, d0\n    cmp.l d1, d2\n    bcs.w {skip_sub_lbl}\n    sub.l d1, d2\n    addq.l #1, d0\n    bra.w {skip_sub_lbl}\n{ge_lbl}:\n    lsl.l #1, d2\n    tst.l d0\n    bge.w {no_msb2_lbl}\n    addq.l #1, d2\n{no_msb2_lbl}:\n    lsl.l #1, d0\n    sub.l d1, d2\n    addq.l #1, d0\n{skip_sub_lbl}:\n    subq.l #1, d3\n    bne.w {loop_lbl}"
+            "    clr.l d2\n    moveq #31, d3\n{loop_lbl}:\n    tst.l d2\n    bmi {ge_lbl}\n    lsl.l #1, d2\n    tst.l d0\n    bge {no_msb_lbl}\n    addq.l #1, d2\n{no_msb_lbl}:\n    lsl.l #1, d0\n    cmp.l d1, d2\n    bcs {skip_sub_lbl}\n    sub.l d1, d2\n    addq.l #1, d0\n    bra {skip_sub_lbl}\n{ge_lbl}:\n    lsl.l #1, d2\n    tst.l d0\n    bge {no_msb2_lbl}\n    addq.l #1, d2\n{no_msb2_lbl}:\n    lsl.l #1, d0\n    sub.l d1, d2\n    addq.l #1, d0\n{skip_sub_lbl}:\n    dbra d3, {loop_lbl}"
         );
         if is_rem {
             let _ = writeln!(self.asm, "    move.l d2, d0");
@@ -343,14 +389,14 @@ impl Codegen<'_> {
                 let rem_pos = self.fresh_lbl("div32_rpos");
                 let _ = writeln!(
                     self.asm,
-                    "    tst.l d4\n    bge.w {rem_pos}\n    neg.l d0\n{rem_pos}:"
+                    "    tst.l d4\n    bge {rem_pos}\n    neg.l d0\n{rem_pos}:"
                 );
             }
         } else if signed {
             let q_pos = self.fresh_lbl("div32_qpos");
             let _ = writeln!(
                 self.asm,
-                "    tst.l d5\n    bge.w {q_pos}\n    neg.l d0\n{q_pos}:"
+                "    tst.l d5\n    bge {q_pos}\n    neg.l d0\n{q_pos}:"
             );
         }
     }
@@ -369,7 +415,7 @@ impl Codegen<'_> {
             let p1 = self.fresh_lbl("fm32_p1");
             let _ = writeln!(
                 self.asm,
-                "    move.l d0, d5\n    eor.l d1, d5\n    movea.l d5, a0\n    tst.l d0\n    bge.w {p0}\n    neg.l d0\n{p0}:\n    tst.l d1\n    bge.w {p1}\n    neg.l d1\n{p1}:"
+                "    move.l d0, d5\n    eor.l d1, d5\n    movea.l d5, a0\n    tst.l d0\n    bge {p0}\n    neg.l d0\n{p0}:\n    tst.l d1\n    bge {p1}\n    neg.l d1\n{p1}:"
             );
         }
         // Unsigned 32x32 -> 64-bit product in (HI = d2, LO = d0).
@@ -377,7 +423,7 @@ impl Codegen<'_> {
         let c2 = self.fresh_lbl("fm32_c2");
         let _ = writeln!(
             self.asm,
-            "    move.l d0, d3\n    move.l d0, d4\n    move.l d1, d2\n    mulu.w d1, d0\n    swap d3\n    move.l d3, d5\n    mulu.w d1, d3\n    swap d2\n    mulu.w d2, d4\n    mulu.w d5, d2\n    move.l d3, d5\n    clr.w d5\n    swap d5\n    add.l d5, d2\n    swap d3\n    clr.w d3\n    add.l d3, d0\n    bcc.w {c1}\n    addq.l #1, d2\n{c1}:\n    move.l d4, d5\n    clr.w d5\n    swap d5\n    add.l d5, d2\n    swap d4\n    clr.w d4\n    add.l d4, d0\n    bcc.w {c2}\n    addq.l #1, d2\n{c2}:"
+            "    move.l d0, d3\n    move.l d0, d4\n    move.l d1, d2\n    mulu.w d1, d0\n    swap d3\n    move.l d3, d5\n    mulu.w d1, d3\n    swap d2\n    mulu.w d2, d4\n    mulu.w d5, d2\n    move.l d3, d5\n    clr.w d5\n    swap d5\n    add.l d5, d2\n    swap d3\n    clr.w d3\n    add.l d3, d0\n    bcc {c1}\n    addq.l #1, d2\n{c1}:\n    move.l d4, d5\n    clr.w d5\n    swap d5\n    add.l d5, d2\n    swap d4\n    clr.w d4\n    add.l d4, d0\n    bcc {c2}\n    addq.l #1, d2\n{c2}:"
         );
         if signed && !trunc_toward_zero {
             // Preserve discarded low `fb` bits so negative floor shift rounds toward -inf.
@@ -396,12 +442,12 @@ impl Codegen<'_> {
         }
         if signed {
             let pos = self.fresh_lbl("fm32_pos");
-            let _ = writeln!(self.asm, "    move.l a0, d3\n    tst.l d3\n    bge.w {pos}");
+            let _ = writeln!(self.asm, "    move.l a0, d3\n    tst.l d3\n    bge {pos}");
             if !trunc_toward_zero {
                 let nornd = self.fresh_lbl("fm32_nr");
                 let _ = writeln!(
                     self.asm,
-                    "    tst.l d5\n    beq.w {nornd}\n    addq.l #1, d0\n{nornd}:"
+                    "    tst.l d5\n    beq {nornd}\n    addq.l #1, d0\n{nornd}:"
                 );
             }
             let _ = writeln!(self.asm, "    neg.l d0\n{pos}:");
@@ -417,7 +463,7 @@ impl Codegen<'_> {
             let p1 = self.fresh_lbl("fd32_p1");
             let _ = writeln!(
                 self.asm,
-                "    move.l d0, d5\n    eor.l d1, d5\n    tst.l d0\n    bge.w {p0}\n    neg.l d0\n{p0}:\n    tst.l d1\n    bge.w {p1}\n    neg.l d1\n{p1}:"
+                "    move.l d0, d5\n    eor.l d1, d5\n    tst.l d0\n    bge {p0}\n    neg.l d0\n{p0}:\n    tst.l d1\n    bge {p1}\n    neg.l d1\n{p1}:"
             );
         }
         let lp1 = self.fresh_lbl("fd32_lp1");
@@ -428,17 +474,14 @@ impl Codegen<'_> {
         let lp2 = self.fresh_lbl("fd32_lp2");
         let ge2 = self.fresh_lbl("fd32_ge2");
         let ns2 = self.fresh_lbl("fd32_ns2");
+        let fb_m1 = u32::from(fb) - 1;
         let _ = writeln!(
             self.asm,
-            "    clr.l d2\n    clr.l d4\n    move.l #$00000020, d3\n{lp1}:\n    lsl.l #1, d4\n    tst.l d2\n    bmi.w {ge1}\n    lsl.l #1, d2\n    tst.l d0\n    bge.w {nm1}\n    addq.l #1, d2\n{nm1}:\n    lsl.l #1, d0\n    cmp.l d1, d2\n    bcs.w {ns1}\n    sub.l d1, d2\n    addq.l #1, d4\n    bra.w {ns1}\n{ge1}:\n    lsl.l #1, d2\n    tst.l d0\n    bge.w {nm1b}\n    addq.l #1, d2\n{nm1b}:\n    lsl.l #1, d0\n    sub.l d1, d2\n    addq.l #1, d4\n{ns1}:\n    subq.l #1, d3\n    bne.w {lp1}\n    move.l #${:08X}, d3\n{lp2}:\n    lsl.l #1, d4\n    tst.l d2\n    bmi.w {ge2}\n    lsl.l #1, d2\n    cmp.l d1, d2\n    bcs.w {ns2}\n    sub.l d1, d2\n    addq.l #1, d4\n    bra.w {ns2}\n{ge2}:\n    lsl.l #1, d2\n    sub.l d1, d2\n    addq.l #1, d4\n{ns2}:\n    subq.l #1, d3\n    bne.w {lp2}\n    move.l d4, d0",
-            u32::from(fb)
+            "    clr.l d2\n    clr.l d4\n    moveq #31, d3\n{lp1}:\n    lsl.l #1, d4\n    tst.l d2\n    bmi {ge1}\n    lsl.l #1, d2\n    tst.l d0\n    bge {nm1}\n    addq.l #1, d2\n{nm1}:\n    lsl.l #1, d0\n    cmp.l d1, d2\n    bcs {ns1}\n    sub.l d1, d2\n    addq.l #1, d4\n    bra {ns1}\n{ge1}:\n    lsl.l #1, d2\n    tst.l d0\n    bge {nm1b}\n    addq.l #1, d2\n{nm1b}:\n    lsl.l #1, d0\n    sub.l d1, d2\n    addq.l #1, d4\n{ns1}:\n    dbra d3, {lp1}\n    moveq #{fb_m1}, d3\n{lp2}:\n    lsl.l #1, d4\n    tst.l d2\n    bmi {ge2}\n    lsl.l #1, d2\n    cmp.l d1, d2\n    bcs {ns2}\n    sub.l d1, d2\n    addq.l #1, d4\n    bra {ns2}\n{ge2}:\n    lsl.l #1, d2\n    sub.l d1, d2\n    addq.l #1, d4\n{ns2}:\n    dbra d3, {lp2}\n    move.l d4, d0"
         );
         if signed {
             let qp = self.fresh_lbl("fd32_qp");
-            let _ = writeln!(
-                self.asm,
-                "    tst.l d5\n    bge.w {qp}\n    neg.l d0\n{qp}:"
-            );
+            let _ = writeln!(self.asm, "    tst.l d5\n    bge {qp}\n    neg.l d0\n{qp}:");
         }
     }
 }

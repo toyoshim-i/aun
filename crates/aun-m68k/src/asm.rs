@@ -543,6 +543,16 @@ fn parse_ea(
     Ok(Ea::AbsL(addr, is_reloc))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum BranchSize {
+    /// 2-byte PC-relative 8-bit branch (`disp8 != 0 && disp8 != -1`, even).
+    Short,
+    /// 4-byte PC-relative 16-bit branch (±32 KiB).
+    Word,
+    /// 6/8/12-byte 32-bit `JMP`/`JSR` relaxation (emits relocation & warning).
+    Long,
+}
+
 fn split_mnem_size(mnem: &str) -> (&str, Option<Size>) {
     if let Some((base, suf)) = mnem.rsplit_once('.') {
         let sz = match suf {
@@ -556,6 +566,26 @@ fn split_mnem_size(mnem: &str) -> (&str, Option<Size>) {
         }
     }
     (mnem, None)
+}
+
+fn split_branch_mnem(mnem: &str) -> (&str, Option<BranchSize>) {
+    if let Some((base, suf)) = mnem.rsplit_once('.') {
+        let bsz = match suf {
+            "S" | "B" => Some(BranchSize::Short),
+            "W" => Some(BranchSize::Word),
+            "L" => Some(BranchSize::Long),
+            _ => None,
+        };
+        if bsz.is_some() && branch_cond(base).is_some() {
+            return (base, bsz);
+        }
+    }
+    (mnem, None)
+}
+
+fn fits_branch_short(disp: i64) -> bool {
+    // 68000 treats disp8 == 0 as 16-bit ext word; 68020+ treats disp8 == -1 (0xFF) as 32-bit ext.
+    (-128..=127).contains(&disp) && disp != 0 && disp != -1 && (disp & 1) == 0
 }
 
 fn branch_cond(base: &str) -> Option<u16> {
@@ -580,8 +610,30 @@ fn branch_cond(base: &str) -> Option<u16> {
     })
 }
 
+fn scc_cond(base: &str) -> Option<u16> {
+    Some(match base {
+        "ST" => 0x0,
+        "SF" => 0x1,
+        "SHI" => 0x2,
+        "SLS" => 0x3,
+        "SCC" | "SHS" => 0x4,
+        "SCS" | "SLO" => 0x5,
+        "SNE" => 0x6,
+        "SEQ" => 0x7,
+        "SVC" => 0x8,
+        "SVS" => 0x9,
+        "SPL" => 0xA,
+        "SMI" => 0xB,
+        "SGE" => 0xC,
+        "SLT" => 0xD,
+        "SGT" => 0xE,
+        "SLE" => 0xF,
+        _ => return None,
+    })
+}
+
 fn branch_target_operand<'a>(mnem: &str, ops: &'a [String]) -> Option<&'a str> {
-    let (base, _) = split_mnem_size(mnem);
+    let (base, _) = split_branch_mnem(mnem);
     if matches!(base, "DBRA" | "DBF") {
         ops.get(1).map(String::as_str)
     } else if branch_cond(base).is_some() {
@@ -589,6 +641,22 @@ fn branch_target_operand<'a>(mnem: &str, ops: &'a [String]) -> Option<&'a str> {
     } else {
         None
     }
+}
+
+fn initial_branch_size(mnem: &str) -> BranchSize {
+    let (base, explicit) = split_branch_mnem(mnem);
+    if matches!(base, "DBRA" | "DBF") {
+        return BranchSize::Word;
+    }
+    if branch_cond(base).is_some() {
+        return explicit.unwrap_or(BranchSize::Short);
+    }
+    BranchSize::Word
+}
+
+fn is_fixed_short_branch(mnem: &str) -> bool {
+    let (base, explicit) = split_branch_mnem(mnem);
+    branch_cond(base).is_some() && explicit == Some(BranchSize::Short)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -599,10 +667,15 @@ fn encode_inst(
     syms: &HashMap<String, u32>,
     reloc_syms: &HashSet<String>,
     pass2: bool,
-    relaxed: bool,
+    branch_sz: BranchSize,
     mut relocs: Option<&mut Vec<u32>>,
 ) -> Result<Vec<u16>, String> {
-    let (base, sz_opt) = split_mnem_size(mnem);
+    let (br_base, _) = split_branch_mnem(mnem);
+    let (base, sz_opt) = if branch_cond(br_base).is_some() {
+        (br_base, None)
+    } else {
+        split_mnem_size(mnem)
+    };
     let sz = sz_opt.unwrap_or(Size::W);
     let o0 = ops.first().map(String::as_str).unwrap_or("");
     let o1 = ops.get(1).map(String::as_str).unwrap_or("");
@@ -955,7 +1028,7 @@ fn encode_inst(
         }
         "DBRA" | "DBF" => {
             let dn = parse_dreg(o0).ok_or_else(|| format!("DBRA requires Dn, got `{o0}`"))?;
-            if relaxed {
+            if branch_sz == BranchSize::Long {
                 // dbra dn, +4 ; bra.s +6 ; jmp target.L (12 bytes, relocatable in .X)
                 let (addr, is_reloc) = if pass2 {
                     let target = eval_expr_opt(o1, pc, syms)
@@ -996,53 +1069,79 @@ fn encode_inst(
         }
         _ => {
             if let Some(cond) = branch_cond(base) {
-                if relaxed {
-                    let (addr, is_reloc) = if pass2 {
-                        let target = eval_expr_opt(o0, pc, syms)
-                            .ok_or_else(|| format!("cannot resolve branch target `{o0}`"))?
-                            as u32;
-                        let r = expr_is_relocatable(o0, reloc_syms)?;
-                        (target, r)
-                    } else {
-                        (0, false)
-                    };
-                    match cond {
-                        // BRA -> JMP target.L (6 bytes)
-                        0x0 => w.push(0x4EF9),
-                        // BSR -> JSR target.L (6 bytes)
-                        0x1 => w.push(0x4EB9),
-                        // Bcc -> B!cc.S +6 ; JMP target.L (8 bytes)
-                        _ => {
-                            w.push(0x6006 | ((cond ^ 1) << 8));
-                            w.push(0x4EF9);
+                match branch_sz {
+                    BranchSize::Long => {
+                        let (addr, is_reloc) = if pass2 {
+                            let target = eval_expr_opt(o0, pc, syms)
+                                .ok_or_else(|| format!("cannot resolve branch target `{o0}`"))?
+                                as u32;
+                            let r = expr_is_relocatable(o0, reloc_syms)?;
+                            (target, r)
+                        } else {
+                            (0, false)
+                        };
+                        match cond {
+                            // BRA -> JMP target.L (6 bytes)
+                            0x0 => w.push(0x4EF9),
+                            // BSR -> JSR target.L (6 bytes)
+                            0x1 => w.push(0x4EB9),
+                            // Bcc -> B!cc.S +6 ; JMP target.L (8 bytes)
+                            _ => {
+                                w.push(0x6006 | ((cond ^ 1) << 8));
+                                w.push(0x4EF9);
+                            }
                         }
-                    }
-                    if pass2
-                        && is_reloc
-                        && let Some(r) = relocs
-                    {
-                        r.push(pc + (w.len() * 2) as u32);
-                    }
-                    w.push((addr >> 16) as u16);
-                    w.push((addr & 0xFFFF) as u16);
-                } else {
-                    // Standard 16-bit displacement form (4 bytes, ±32 KiB).
-                    let disp = if pass2 {
-                        let target = eval_expr_opt(o0, pc, syms)
-                            .ok_or_else(|| format!("cannot resolve branch target `{o0}`"))?;
-                        let d = target - (pc as i64 + 2);
-                        if !(-32768..=32767).contains(&d) {
-                            return Err(format!(
-                                "m68k branch `{mnem} {o0}` out of 16-bit range (disp={d})"
-                            ));
+                        if pass2
+                            && is_reloc
+                            && let Some(r) = relocs
+                        {
+                            r.push(pc + (w.len() * 2) as u32);
                         }
-                        d as i16 as u16
-                    } else {
-                        0
-                    };
-                    w.push(0x6000 | (cond << 8));
-                    w.push(disp);
+                        w.push((addr >> 16) as u16);
+                        w.push((addr & 0xFFFF) as u16);
+                    }
+                    BranchSize::Short => {
+                        let disp8 = if pass2 {
+                            let target = eval_expr_opt(o0, pc, syms)
+                                .ok_or_else(|| format!("cannot resolve branch target `{o0}`"))?;
+                            let d = target - (pc as i64 + 2);
+                            if !fits_branch_short(d) {
+                                return Err(format!(
+                                    "m68k short branch `{mnem} {o0}` out of valid 8-bit range (disp={d})"
+                                ));
+                            }
+                            d as i8 as u8
+                        } else {
+                            2u8
+                        };
+                        w.push(0x6000 | (cond << 8) | u16::from(disp8));
+                    }
+                    BranchSize::Word => {
+                        // Standard 16-bit displacement form (4 bytes, ±32 KiB).
+                        let disp = if pass2 {
+                            let target = eval_expr_opt(o0, pc, syms)
+                                .ok_or_else(|| format!("cannot resolve branch target `{o0}`"))?;
+                            let d = target - (pc as i64 + 2);
+                            if !(-32768..=32767).contains(&d) {
+                                return Err(format!(
+                                    "m68k branch `{mnem} {o0}` out of 16-bit range (disp={d})"
+                                ));
+                            }
+                            d as i16 as u16
+                        } else {
+                            0
+                        };
+                        w.push(0x6000 | (cond << 8));
+                        w.push(disp);
+                    }
                 }
+            } else if let Some(cond) = scc_cond(base) {
+                let dst = parse_ea(o0, pc, syms, reloc_syms, pass2)?;
+                if matches!(dst, Ea::An(_) | Ea::PcDisp(_) | Ea::Imm(_, _)) {
+                    return Err(format!("invalid {mnem} destination `{o0}`"));
+                }
+                w.push(0x50C0 | (cond << 8) | dst.bits());
+                dst.emit_ext(Size::B, &mut w, pc, relocs)?;
             } else {
                 return Err(format!("unsupported m68k instruction `{mnem}`"));
             }
@@ -1112,7 +1211,8 @@ pub fn assemble_m68k(
         }
     }
 
-    // Pass 1: monotonic fixed-point label layout and ±32 KiB branch relaxation.
+    // Pass 1: strictly monotonic 3-tier label layout and branch relaxation
+    // (Short 2B -> Word 4B -> Long 6B/8B/12B).
     const MAX_RELAX_PASSES: usize = 64;
     let mut reloc_syms: HashSet<String> = HashSet::new();
     for st in &stmts {
@@ -1121,7 +1221,13 @@ pub fn assemble_m68k(
         }
     }
 
-    let mut relaxed = vec![false; stmts.len()];
+    let mut branch_sizes: Vec<BranchSize> = stmts
+        .iter()
+        .map(|st| match st {
+            Stmt::Inst { mnem, .. } => initial_branch_size(mnem),
+            _ => BranchSize::Word,
+        })
+        .collect();
     let mut stmt_pcs = vec![0u32; stmts.len()];
     let mut converged = false;
     for _ in 0..MAX_RELAX_PASSES {
@@ -1139,8 +1245,16 @@ pub fn assemble_m68k(
                 Stmt::Long(items) => pc += (items.len() * 4) as u32,
                 Stmt::Res(n) => pc += *n as u32,
                 Stmt::Inst { mnem, ops } => {
-                    let words =
-                        encode_inst(mnem, ops, pc, &syms, &reloc_syms, false, relaxed[idx], None)?;
+                    let words = encode_inst(
+                        mnem,
+                        ops,
+                        pc,
+                        &syms,
+                        &reloc_syms,
+                        false,
+                        branch_sizes[idx],
+                        None,
+                    )?;
                     pc += (words.len() * 2) as u32;
                 }
             }
@@ -1148,17 +1262,29 @@ pub fn assemble_m68k(
 
         let mut changed = false;
         for (idx, st) in stmts.iter().enumerate() {
-            if relaxed[idx] {
+            if branch_sizes[idx] == BranchSize::Long {
                 continue;
             }
             if let Stmt::Inst { mnem, ops } = st
+                && !is_fixed_short_branch(mnem)
                 && let Some(target_expr) = branch_target_operand(mnem, ops)
                 && let Some(target) = eval_expr_opt(target_expr, stmt_pcs[idx], &syms)
             {
                 let disp = target - (stmt_pcs[idx] as i64 + 2);
-                if !(-32768..=32767).contains(&disp) {
-                    relaxed[idx] = true;
-                    changed = true;
+                match branch_sizes[idx] {
+                    BranchSize::Short if !fits_branch_short(disp) => {
+                        branch_sizes[idx] = if (-32768..=32767).contains(&disp) {
+                            BranchSize::Word
+                        } else {
+                            BranchSize::Long
+                        };
+                        changed = true;
+                    }
+                    BranchSize::Word if !(-32768..=32767).contains(&disp) => {
+                        branch_sizes[idx] = BranchSize::Long;
+                        changed = true;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1177,8 +1303,9 @@ pub fn assemble_m68k(
     let mut relaxed_count = 0usize;
     let mut sample_branches: Vec<String> = Vec::new();
     for (idx, st) in stmts.iter().enumerate() {
-        if relaxed[idx]
+        if branch_sizes[idx] == BranchSize::Long
             && let Stmt::Inst { mnem, ops } = st
+            && branch_target_operand(mnem, ops).is_some()
         {
             relaxed_count += 1;
             if sample_branches.len() < 3
@@ -1252,7 +1379,7 @@ pub fn assemble_m68k(
                     &syms,
                     &reloc_syms,
                     true,
-                    relaxed[idx],
+                    branch_sizes[idx],
                     Some(&mut inst_relocs),
                 )?;
                 for r in inst_relocs {
@@ -1483,5 +1610,39 @@ mod tests {
         // move.b -2(a2, a3.w), d1 -> op=(1<<12)|(1<<9)|(0<<6)|(6<<3)|2 = 0x1232, ext=(1<<15)|(3<<12)|(0<<11)|0xFE = 0xB0FE
         assert_eq!(&out.bin[8..12], &[0x12, 0x32, 0xB0, 0xFE]);
         assert!(out.relocs.is_empty());
+    }
+
+    #[test]
+    fn assembles_scc_and_monotonic_short_word_long_branches() {
+        let asm = "\
+        __aun_start:
+            seq d0
+            slt (a0)
+            bne short_tgt
+            bra next_zero
+        next_zero:
+            bra medium_tgt
+            nop
+        short_tgt:
+            .res 200
+        medium_tgt:
+            bra __aun_start
+        ";
+        let out = assemble_m68k(asm, 0, 0xFFFF, None).expect("assemble Scc + short/word");
+        // 0: seq d0 = 0x57C0 (2B)
+        assert_eq!(&out.bin[0..2], &[0x57, 0xC0]);
+        // 2: slt (a0) = 0x5DD0 (2B)
+        assert_eq!(&out.bin[2..4], &[0x5D, 0xD0]);
+        // 4: bne short_tgt -> 2-byte short branch (disp = +10)
+        assert_eq!(out.bin[4], 0x66);
+        assert_ne!(out.bin[5], 0x00);
+        // 6: bra next_zero -> disp would be 0, so promoted to 4-byte Word branch (0x6000 0x0002)
+        assert_eq!(&out.bin[6..8], &[0x60, 0x00]);
+        // 10 (next_zero): bra medium_tgt -> >127B away, so 4-byte Word branch (0x6000 + disp16)
+        let nz = out.symbols["next_zero"] as usize;
+        assert_eq!(nz, 10);
+        assert_eq!(&out.bin[nz..nz + 2], &[0x60, 0x00]);
+        // No 32-bit Long relaxations -> no warning.
+        assert!(out.warnings.is_empty());
     }
 }
