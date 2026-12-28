@@ -603,6 +603,7 @@ fn verify_inst(
         }
         VmirInst::PushAf(_)
         | VmirInst::PopAf(_)
+        | VmirInst::ClearCarry
         | VmirInst::ExAf
         | VmirInst::Exx
         | VmirInst::ExDeHl

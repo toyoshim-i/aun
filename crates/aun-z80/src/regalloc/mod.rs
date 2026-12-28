@@ -3,7 +3,7 @@
 
 mod clobbers;
 mod mask;
-pub use clobbers::compute_fn_clobbers;
+pub use clobbers::{compute_fn_clobbers, compute_fn_clobbers_with_overrides};
 pub use mask::{
     FnRegAlloc, RegLoc, RegMask, extern_clobber_mask, fn_modifies_ix_via_ext_or_indirect,
     fn_ptr_clobber_mask,

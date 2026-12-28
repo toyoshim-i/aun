@@ -484,6 +484,7 @@ fn vmir_shadow_bank_eliminates_spills_and_respects_partial_allow_regs() {
     let mut f_sh = build();
     let cfg_all = regalloc::RegAllocConfig {
         has_index_regs: true,
+        reserved_ix: false,
         reserved_iy: false,
         allowed_shadow_mask: RegMask::SHADOW_ALL,
     };
@@ -505,6 +506,7 @@ fn vmir_shadow_bank_eliminates_spills_and_respects_partial_allow_regs() {
     let allowed_part = RegMask::SHADOW_AF.union(RegMask::HL_ALT);
     let cfg_part = regalloc::RegAllocConfig {
         has_index_regs: true,
+        reserved_ix: false,
         reserved_iy: false,
         allowed_shadow_mask: allowed_part,
     };
@@ -581,6 +583,7 @@ fn vmir_shadow_bank_hoists_switches_out_of_pure_alt_loop_and_preserves_condjump_
 
     let cfg = regalloc::RegAllocConfig {
         has_index_regs: true,
+        reserved_ix: false,
         reserved_iy: false,
         allowed_shadow_mask: RegMask::SHADOW_AF,
     };
@@ -602,4 +605,89 @@ fn vmir_shadow_bank_hoists_switches_out_of_pure_alt_loop_and_preserves_condjump_
     let text = asm.into_text();
     let out = crate::asm::assemble_z80(&text, 0x0100).expect("assemble alt loop");
     assert!(!out.bytes.is_empty(), "{text}");
+}
+
+#[test]
+fn vmir_isel_lowers_real_aun_high_pressure_loop_in_both_modes() {
+    let src = r#"
+        target pc88 : z80 {
+            space MainRam @ 0x0100..0x7FFF;
+            allow_regs(AF', BC', DE', HL');
+        }
+        static mut IN: [u8; 8] = [3u8, 5u8, 7u8, 11u8, 13u8, 17u8, 19u8, 23u8];
+        #[inline(never)]
+        pub fn mix_loop(iters: u8) -> u8 {
+            let a0: u8 = IN[0];
+            let a1: u8 = IN[1];
+            let a2: u8 = IN[2];
+            let a3: u8 = IN[3];
+            let a4: u8 = IN[4];
+            let a5: u8 = IN[5];
+            let a6: u8 = IN[6];
+            let a7: u8 = IN[7];
+            let mut acc: u8 = 0u8;
+            let mut i: u8 = iters;
+            while i > 0u8 {
+                acc = acc +% a0 +% a1 +% a2 +% a3 +% a4 +% a5 +% a6 +% a7;
+                i = i -% 1u8;
+            }
+            acc
+        }
+        pub fn main() -> u8 { mix_loop(16u8) }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front");
+    let mut prep = aun_ir::pipeline::PrepareOptions::from_checks(
+        true, false, false, false, false, false, false,
+    );
+    prep.internalize_whole_program_pub_fns = true;
+    let prepared = aun_ir::pipeline::prepare(&prog, aun_ir::TargetArch::Z80, &prep);
+    let opt_prog = prepared.as_program();
+    let fi = opt_prog
+        .functions
+        .iter()
+        .position(|f| f.name == "mix_loop")
+        .expect("mix_loop");
+    let func = &opt_prog.functions[fi];
+    let analysis = crate::analysis::ProgramAnalysis::analyze_with_options(
+        opt_prog,
+        &crate::CompileOptions {
+            no_shadow_regs: true,
+            ..crate::CompileOptions::release()
+        },
+    );
+    let lowered = isel::lower_mir_to_vmir(
+        opt_prog,
+        func,
+        &analysis.fns[fi],
+        &analysis.fns,
+        &analysis.fn_clobbers,
+        false,
+        false,
+    );
+    assert!(
+        lowered.is_some(),
+        "lower_mir_to_vmir returned None for mix_loop!"
+    );
+    let mut v_sh = lowered.clone().unwrap();
+    let (ash, _) = shadow_bank::allocate_and_switch(
+        &mut v_sh,
+        &regalloc::RegAllocConfig {
+            has_index_regs: true,
+            reserved_ix: false,
+            reserved_iy: false,
+            allowed_shadow_mask: RegMask::SHADOW_ALL,
+        },
+    )
+    .expect("shadow alloc on mix_loop");
+    let mut v_main = lowered.unwrap();
+    let (am, _) = shadow_bank::allocate_and_switch(
+        &mut v_main,
+        &regalloc::RegAllocConfig::main_only(true, false),
+    )
+    .expect("main-only alloc on mix_loop");
+    assert!(
+        ash.spills < am.spills,
+        "shadow alloc must spill less than main-only ({ash:?} vs {am:?})"
+    );
+    assert!(v_sh.clobber_mask.intersects(RegMask::SHADOW_ALL));
 }

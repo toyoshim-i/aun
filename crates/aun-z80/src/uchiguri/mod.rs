@@ -707,6 +707,18 @@ pub fn allocate_uchiguri_with_overlay_plan(
     let mut fn_val_offsets: HashMap<u32, Vec<u16>> = HashMap::new();
     let mut outer_ix_spill_rel: Vec<Option<u16>> = vec![None; n];
     for (i, f) in program.functions.iter().enumerate() {
+        if let Some(vf) = analysis.vmir_fns.get(&f.id) {
+            // Post-regalloc Uchiguri: allocate concrete RAM strictly for surviving live VMIR
+            // frame slots (0 bytes when all variables fit in main + opt-in shadow registers!).
+            local_rel_offsets[i] = vec![0u16; f.locals.len()];
+            locals_sizes[i] = vf.frame_bytes;
+            fn_val_offsets.insert(f.id, Vec::new());
+            scratch_sizes[i] = 0;
+            dedicated_scratch_bytes[i] = 0;
+            outer_ix_spill_rel[i] = None;
+            frame_sizes[i] = vf.frame_bytes;
+            continue;
+        }
         let fa = &analysis.fns[i];
         let (rel_offs, loc_sz) = color_fn_locals(program, f, fa);
         local_rel_offsets[i] = rel_offs;

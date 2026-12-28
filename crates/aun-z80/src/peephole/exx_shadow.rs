@@ -105,6 +105,7 @@ pub(crate) fn build_di_leaf_fns(
             && f.interrupt_source.is_none()
             && !f.is_test
             && !f.blocks.is_empty()
+            && !analysis.vmir_fns.contains_key(&f.id)
             && analysis
                 .fns
                 .get(i)

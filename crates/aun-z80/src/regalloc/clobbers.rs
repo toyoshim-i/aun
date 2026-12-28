@@ -3,11 +3,22 @@
 use super::{RegMask, analyze_internal_reg_constraints, fn_modifies_ix_via_ext_or_indirect};
 use crate::analysis::FnAnalysis;
 use aun_ir::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 /// Computes bottom-up interprocedural 16-bit clobber masks (`A, B, C, D, E, H, L, IX, IY` plus
 /// Z80 shadow registers `AF', BC', DE', HL'`) for every function.
 pub fn compute_fn_clobbers(program: &IrProgram, fns: &[FnAnalysis]) -> Vec<RegMask> {
+    compute_fn_clobbers_with_overrides(program, fns, &HashMap::new())
+}
+
+/// Same as [`compute_fn_clobbers`], overriding the direct (self) clobber mask of any function
+/// compiled via the unified VMIR pipeline so its exact 16-bit main+shadow clobbers propagate
+/// transitively through callers and into normal `#[interrupt]` ISRs.
+pub fn compute_fn_clobbers_with_overrides(
+    program: &IrProgram,
+    fns: &[FnAnalysis],
+    vmir_clobbers: &HashMap<u32, RegMask>,
+) -> Vec<RegMask> {
     let n = program.functions.len();
     let mut clobbers = vec![RegMask::NONE; n];
     let mut callees: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
@@ -22,6 +33,17 @@ pub fn compute_fn_clobbers(program: &IrProgram, fns: &[FnAnalysis]) -> Vec<RegMa
         .and_then(|name| program.functions.iter().position(|f| f.name == name));
 
     for (i, func) in program.functions.iter().enumerate() {
+        if let Some(&vm_mask) = vmir_clobbers.get(&func.id) {
+            clobbers[i] = vm_mask;
+            for bb in &func.blocks {
+                for inst in &bb.insts {
+                    if let IrInst::Call { func: cid, .. } = inst {
+                        callees[i].insert(*cid as usize);
+                    }
+                }
+            }
+            continue;
+        }
         if fns[i].is_abs_i16_leaf {
             clobbers[i] = RegMask::NONE;
             continue;

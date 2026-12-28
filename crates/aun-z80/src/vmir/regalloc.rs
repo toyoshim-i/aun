@@ -19,7 +19,9 @@ use std::collections::{HashMap, HashSet};
 pub struct RegAllocConfig {
     /// `true` when `IX`/`IY` exist (`false` on `z80(sm83)`).
     pub has_index_regs: bool,
-    /// `true` when `IY` is reserved by target `reserved_regs(IY)`.
+    /// `true` when `IX` must be preserved for callers (e.g. legacy caller holds live `IX`).
+    pub reserved_ix: bool,
+    /// `true` when `IY` is reserved by target `reserved_regs(IY)` or callers.
     pub reserved_iy: bool,
     /// Shadow registers permitted for allocation (`RegMask::NONE` in default / `--no-shadow-regs`).
     pub allowed_shadow_mask: RegMask,
@@ -30,13 +32,14 @@ impl RegAllocConfig {
     pub const fn main_only(has_index_regs: bool, reserved_iy: bool) -> Self {
         Self {
             has_index_regs,
+            reserved_ix: false,
             reserved_iy,
             allowed_shadow_mask: RegMask::NONE,
         }
     }
 
-    /// Derives allocator capabilities from resolved [`Z80FeatureSet`] and target `reserved_iy`.
-    pub fn from_features(features: Z80FeatureSet, reserved_iy: bool) -> Self {
+    /// Derives allocator capabilities from resolved [`Z80FeatureSet`] and reserved index flags.
+    pub fn from_features(features: Z80FeatureSet, reserved_ix: bool, reserved_iy: bool) -> Self {
         let eff_shadow = if features.has_shadow_regs && !features.has_using_shadow_isr {
             features.allowed_shadow_mask
         } else {
@@ -44,6 +47,7 @@ impl RegAllocConfig {
         };
         Self {
             has_index_regs: features.has_index_regs,
+            reserved_ix,
             reserved_iy,
             allowed_shadow_mask: eff_shadow,
         }
@@ -81,17 +85,29 @@ pub fn allocate_vregs(
     let mut stats = RegAllocStats::default();
     normalize_abi_boundaries(func);
 
-    const MAX_ITERS: u32 = 24;
+    // Hard memory & iteration guardrails: bound the O(V^2/8) interference bitset matrix so
+    // pathological spill graphs fail fast in <1ms and <2MB RAM instead of growing unboundedly.
+    const MAX_ITERS: u32 = 12;
+    const MAX_VREGS: usize = 2048;
+    let vreg_budget = (func.vregs.len().saturating_mul(6) + 256).min(MAX_VREGS);
     for iter in 0..MAX_ITERS {
         stats.iterations = iter + 1;
         normalize_two_address_ops(func, cfg);
         enforce_inst_operand_classes(func, cfg);
+        if func.vregs.len() > vreg_budget {
+            return Err(format!(
+                "VMIR register allocation exceeded vreg budget ({} > {vreg_budget}) in `{}` at iter {}",
+                func.vregs.len(),
+                func.name,
+                iter + 1
+            ));
+        }
 
         let vcfg = VmirCfg::build(func);
         let liveness = VmirLiveness::compute(func, &vcfg);
         let graph = InterferenceGraph::build(func, &vcfg, &liveness);
 
-        let (coloring, spilled, coalesced) = color_graph(func, &liveness, &graph, cfg);
+        let (coloring, spilled, coalesced) = color_graph(func, &liveness, &graph, cfg)?;
         stats.coalesced_bundles = coalesced;
 
         if spilled.is_empty() {
@@ -624,7 +640,7 @@ pub(crate) fn candidates_for_class(
     };
     let allow_idx = |r: PhysReg16| -> bool {
         match r {
-            PhysReg16::IX => cfg.has_index_regs,
+            PhysReg16::IX => cfg.has_index_regs && !cfg.reserved_ix,
             PhysReg16::IY => cfg.has_index_regs && !cfg.reserved_iy,
             _ => true,
         }
@@ -783,12 +799,14 @@ pub(crate) fn candidates_for_class(
     out
 }
 
+type ColorOutcome = (HashMap<VReg, PhysLoc>, Vec<VReg>, u32);
+
 fn color_graph(
     func: &VmirFunction,
     liveness: &VmirLiveness,
     graph: &InterferenceGraph,
     cfg: &RegAllocConfig,
-) -> (HashMap<VReg, PhysLoc>, Vec<VReg>, u32) {
+) -> Result<ColorOutcome, String> {
     let nv = func.vregs.len();
     let mut uf = UnionFind::new(nv);
     let mut b_class: Vec<RegClass> = func.vregs.iter().map(|v| v.class).collect();
@@ -817,26 +835,70 @@ fn color_graph(
         };
         let new_clob = b_clob[ru].union(b_clob[rv]);
         if !mandatory {
-            // Conservative coalescing: ensure merged bundle still has legal candidates not blocked
-            // by clobbers, and doesn't exceed colorability when combining high-degree nodes.
+            // Conservative coalescing (George/Briggs adapted for Z80's irregular register classes):
+            // never create an uncolorable bundle or starve a tight neighbor (`Fixed`/`Acc8`/`B8`/`Hl16`).
             let cands = candidates_for_class(new_cls, cfg, false);
-            let avail = cands
-                .iter()
+            let avail_cands: Vec<PhysLoc> = cands
+                .into_iter()
                 .filter(|c| !c.mask().intersects(new_clob))
-                .count();
+                .collect();
+            let avail = avail_cands.len();
             if avail == 0 {
                 return false;
             }
+            let is_fixed_like = matches!(
+                new_cls,
+                RegClass::Fixed8(_)
+                    | RegClass::Fixed16(_)
+                    | RegClass::Acc8
+                    | RegClass::B8
+                    | RegClass::Hl16
+            );
+            let fixed_mask = if avail == 1 {
+                avail_cands[0].mask()
+            } else {
+                RegMask::NONE
+            };
             let mut merged_deg = 0usize;
+            let mut check_nb = |rn: usize| -> bool {
+                merged_deg += 1;
+                if is_fixed_like && fixed_mask != RegMask::NONE {
+                    let nb_cands = candidates_for_class(b_class[rn], cfg, false);
+                    let nb_left = nb_cands
+                        .iter()
+                        .filter(|c| {
+                            !c.mask().intersects(b_clob[rn]) && !c.mask().intersects(fixed_mask)
+                        })
+                        .count();
+                    if nb_left == 0 {
+                        return false;
+                    }
+                    // Even when shadow regs give `nb` an alternate candidate, never force an
+                    // unrelated `Fixed`/`Acc8`/`B8`/`Hl16` neighbor off its primary register by
+                    // eagerly coalescing a long-lived value into a fixed ABI register.
+                    if matches!(
+                        b_class[rn],
+                        RegClass::Fixed8(_)
+                            | RegClass::Fixed16(_)
+                            | RegClass::Acc8
+                            | RegClass::B8
+                            | RegClass::Hl16
+                    ) && nb_cands.iter().any(|c| c.mask().intersects(fixed_mask))
+                    {
+                        return false;
+                    }
+                }
+                true
+            };
             for n in b_adj[ru].iter() {
-                if uf.find(n) == n {
-                    merged_deg += 1;
+                if uf.find(n) == n && !check_nb(n) {
+                    return false;
                 }
             }
             for n in b_adj[rv].iter() {
                 let rn = uf.find(n);
-                if rn == n && !b_adj[ru].contains(rn) {
-                    merged_deg += 1;
+                if rn == n && !b_adj[ru].contains(rn) && !check_nb(rn) {
+                    return false;
                 }
             }
             if merged_deg >= avail && !matches!(new_cls, RegClass::Fixed8(_) | RegClass::Fixed16(_))
@@ -917,6 +979,7 @@ fn color_graph(
     let mut b_weight: HashMap<usize, u64> = HashMap::new();
     let mut b_hint: HashMap<usize, PhysLoc> = HashMap::new();
     let mut b_remat: HashMap<usize, bool> = HashMap::new();
+    let mut b_unspillable: HashMap<usize, bool> = HashMap::new();
     let mut b_deg: HashMap<usize, usize> = HashMap::new();
     let mut b_neighbors: HashMap<usize, Vec<usize>> = HashMap::new();
 
@@ -924,6 +987,7 @@ fn color_graph(
         let mut w = 0u64;
         let mut hint = None;
         let mut all_remat = true;
+        let mut any_unspillable = false;
         for &m in &members[&r] {
             w = w.saturating_add(liveness.total_weight(VReg(m as u32)));
             if hint.is_none() {
@@ -931,6 +995,9 @@ fn color_graph(
             }
             if liveness.is_rematerializable(VReg(m as u32)).is_none() {
                 all_remat = false;
+            }
+            if func.vregs[m].unspillable {
+                any_unspillable = true;
             }
         }
         let mut nset: HashSet<usize> = HashSet::new();
@@ -945,7 +1012,8 @@ fn color_graph(
         b_deg.insert(r, nvec.len());
         b_neighbors.insert(r, nvec);
         b_weight.insert(r, w);
-        b_remat.insert(r, all_remat);
+        b_remat.insert(r, all_remat && !any_unspillable);
+        b_unspillable.insert(r, any_unspillable);
         if let Some(h) = hint {
             b_hint.insert(r, h);
         }
@@ -1038,6 +1106,8 @@ fn color_graph(
     }
 
     roots.sort_by(|&a, &b| {
+        let ua = !b_unspillable[&a];
+        let ub = !b_unspillable[&b];
         let ta = b_class[a].priority_tier();
         let tb = b_class[b].priority_tier();
         let sa = {
@@ -1050,7 +1120,8 @@ fn color_graph(
             let adj_w = if b_remat[&b] { (w / 4).max(1) } else { w };
             adj_w.saturating_mul(100) / (b_deg[&b] as u64 + 1)
         };
-        ta.cmp(&tb)
+        ua.cmp(&ub)
+            .then_with(|| ta.cmp(&tb))
             .then_with(|| sb.cmp(&sa))
             .then_with(|| a.cmp(&b))
     });
@@ -1153,30 +1224,34 @@ fn color_graph(
     }
 
     if !spilled_roots.is_empty() {
-        // Choose spill victims: spill uncolored bundles (prefer rematerializable or lowest spill cost
-        // among uncolored + their interfering non-fixed neighbors if an uncolored node is Fixed/Acc).
+        // Choose spill victims: never spill an `unspillable` tiny spill-temp bundle; when an
+        // unspillable or fixed/tight bundle fails to color, spill its cheapest spillable neighbor!
         let mut victims = Vec::new();
         for &sr in &spilled_roots {
-            if matches!(
-                b_class[sr],
-                RegClass::Fixed8(_) | RegClass::Fixed16(_) | RegClass::Acc8 | RegClass::B8
-            ) {
-                // Tight constrained bundle failed because a lower-priority or previously colored
-                // general neighbor grabbed its register; spill the cheapest spillable neighbor!
-                if let Some(&cheapest_nb) = b_neighbors[&sr]
+            let must_delegate = b_unspillable[&sr]
+                || matches!(
+                    b_class[sr],
+                    RegClass::Fixed8(_) | RegClass::Fixed16(_) | RegClass::Acc8 | RegClass::B8
+                );
+            if must_delegate
+                && let Some(&cheapest_nb) = b_neighbors[&sr]
                     .iter()
-                    .filter(|&&n| !matches!(b_class[n], RegClass::Fixed8(_) | RegClass::Fixed16(_)))
+                    .filter(|&&n| {
+                        !b_unspillable[&n]
+                            && !matches!(b_class[n], RegClass::Fixed8(_) | RegClass::Fixed16(_))
+                    })
                     .min_by_key(|&&n| {
                         let w = b_weight[&n];
                         let adj_w = if b_remat[&n] { w / 4 } else { w };
                         (adj_w, n)
                     })
-                {
-                    victims.push(cheapest_nb);
-                    continue;
-                }
+            {
+                victims.push(cheapest_nb);
+                continue;
             }
-            victims.push(sr);
+            if !b_unspillable[&sr] {
+                victims.push(sr);
+            }
         }
         victims.sort_unstable();
         victims.dedup();
@@ -1188,7 +1263,13 @@ fn color_graph(
         }
         spill_vregs.sort_unstable();
         spill_vregs.dedup();
-        return (HashMap::new(), spill_vregs, coalesced);
+        if spill_vregs.is_empty() {
+            return Err(format!(
+                "VMIR uncolorable unspillable conflict in `{}` (spilled_roots={spilled_roots:?})",
+                func.name
+            ));
+        }
+        return Ok((HashMap::new(), spill_vregs, coalesced));
     }
 
     let mut allocated = HashMap::with_capacity(nv);
@@ -1198,7 +1279,7 @@ fn color_graph(
             allocated.insert(VReg(m as u32), loc);
         }
     }
-    (allocated, Vec::new(), coalesced)
+    Ok((allocated, Vec::new(), coalesced))
 }
 
 fn pair_legality_ok(
@@ -1456,7 +1537,7 @@ fn rewrite_spills(
                 && rv != *lhs
                 && let Some(&sid) = slot_map.get(&rv)
             {
-                let v_ptr = func.new_vreg(RegClass::Ptr16);
+                let v_ptr = func.new_unspillable_vreg(RegClass::Ptr16);
                 new_insts.push(VmirInst::FrameAddr {
                     dst: v_ptr,
                     slot: sid,
@@ -1496,7 +1577,7 @@ fn rewrite_spills(
                 }
                 let u_cls = func.vregs[u.0 as usize].class;
                 let u_w = func.vregs[u.0 as usize].width;
-                let tmp = func.new_vreg(u_cls);
+                let tmp = func.new_unspillable_vreg(u_cls);
                 if let Some(op) = remat_map.get(&u) {
                     emit_remat(&mut new_insts, tmp, op);
                 } else if let Some(&sid) = slot_map.get(&u) {
@@ -1519,7 +1600,7 @@ fn rewrite_spills(
                     let tmp = if let Some(&u_tmp) = use_repl.get(&d) {
                         u_tmp
                     } else {
-                        func.new_vreg(d_cls)
+                        func.new_unspillable_vreg(d_cls)
                     };
                     def_repl.insert(d, (tmp, sid, d_w));
                 }
@@ -1545,7 +1626,7 @@ fn rewrite_spills(
             }
             let u_cls = func.vregs[u.0 as usize].class;
             let u_w = func.vregs[u.0 as usize].width;
-            let tmp = func.new_vreg(u_cls);
+            let tmp = func.new_unspillable_vreg(u_cls);
             if let Some(op) = remat_map.get(&u) {
                 emit_remat(&mut new_insts, tmp, op);
             } else if let Some(&sid) = slot_map.get(&u) {
@@ -1627,7 +1708,7 @@ fn emit_spill_load(
                     offset: 0,
                 });
             } else if via_ptr {
-                let ptr = func.new_vreg(RegClass::Ptr16);
+                let ptr = func.new_unspillable_vreg(RegClass::Ptr16);
                 out.push(VmirInst::FrameAddr {
                     dst: ptr,
                     slot,
@@ -1639,7 +1720,7 @@ fn emit_spill_load(
                     disp: 0,
                 });
             } else {
-                let acc = func.new_vreg(RegClass::Acc8);
+                let acc = func.new_unspillable_vreg(RegClass::Acc8);
                 out.push(VmirInst::LoadFrame8 {
                     dst: acc,
                     slot,
@@ -1673,7 +1754,7 @@ fn emit_spill_store(
                     src,
                 });
             } else if via_ptr {
-                let ptr = func.new_vreg(RegClass::Ptr16);
+                let ptr = func.new_unspillable_vreg(RegClass::Ptr16);
                 out.push(VmirInst::FrameAddr {
                     dst: ptr,
                     slot,
@@ -1685,7 +1766,7 @@ fn emit_spill_store(
                     src: VOp8::VReg(src),
                 });
             } else {
-                let acc = func.new_vreg(RegClass::Acc8);
+                let acc = func.new_unspillable_vreg(RegClass::Acc8);
                 out.push(VmirInst::Mov8 { dst: acc, src });
                 out.push(VmirInst::StoreFrame8 {
                     slot,
@@ -1817,6 +1898,7 @@ fn rewrite_inst_vregs(
         }
         VmirInst::PushAf(_)
         | VmirInst::PopAf(_)
+        | VmirInst::ClearCarry
         | VmirInst::ExAf
         | VmirInst::Exx
         | VmirInst::ExDeHl

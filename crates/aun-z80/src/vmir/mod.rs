@@ -4,6 +4,7 @@
 //! register allocation across main (`A, B, C, D, E, H, L, BC, DE, HL, IX, IY`) and opt-in
 //! alternate/shadow (`A', B', C', D', E', H', L', BC', DE', HL'`) banks with lazy mode switching.
 
+pub mod isel;
 pub mod liveness;
 pub mod lower;
 pub mod regalloc;
@@ -411,6 +412,8 @@ pub struct VRegInfo {
     pub hint: Option<PhysLoc>,
     /// Optional backing abstract frame slot if this vreg mirrors a local variable.
     pub home_slot: Option<FrameSlotId>,
+    /// `true` for tiny spill-reload/store/ABI temporaries that must never be re-spilled.
+    pub unspillable: bool,
 }
 
 /// Kind of abstract frame slot before *Uchiguri* concrete RAM assignment.
@@ -640,6 +643,8 @@ pub enum VmirInst {
     PushAf(RegBank),
     /// Restore `AF` (or `AF'` when `RegBank::Alt`) from the hardware stack.
     PopAf(RegBank),
+    /// Clears Z80 carry flag (`and a`) in the active AF bank without modifying any register value.
+    ClearCarry,
     ExAf,
     Exx,
     ExDeHl,
@@ -752,6 +757,7 @@ impl VmirInst {
             | Self::Pop16(_)
             | Self::PushAf(_)
             | Self::PopAf(_)
+            | Self::ClearCarry
             | Self::ExAf
             | Self::Exx
             | Self::ExDeHl
@@ -823,6 +829,7 @@ impl VmirInst {
             | Self::Push16(_)
             | Self::PushAf(_)
             | Self::PopAf(_)
+            | Self::ClearCarry
             | Self::ExAf
             | Self::Exx
             | Self::ExDeHl
@@ -1018,6 +1025,19 @@ impl VmirFunction {
             class,
             hint: None,
             home_slot: None,
+            unspillable: false,
+        });
+        id
+    }
+
+    pub fn new_unspillable_vreg(&mut self, class: RegClass) -> VReg {
+        let id = VReg(self.vregs.len() as u32);
+        self.vregs.push(VRegInfo {
+            width: class.width(),
+            class,
+            hint: None,
+            home_slot: None,
+            unspillable: true,
         });
         id
     }
@@ -1029,6 +1049,7 @@ impl VmirFunction {
             class,
             hint: Some(hint),
             home_slot: None,
+            unspillable: false,
         });
         id
     }
@@ -1105,5 +1126,38 @@ impl VmirFunction {
             });
         }
         mask
+    }
+
+    /// Rewrites abstract global symbol placeholders (`__aun_vmir_g{gid}`) into concrete RAM/ROM
+    /// [`SymExpr`]s once *Uchiguri* has assigned final addresses.
+    pub fn resolve_global_syms(&mut self, mut resolve: impl FnMut(u32, i16) -> SymExpr) {
+        let mut rewrite_sym = |expr: &mut SymExpr| {
+            let parsed = match expr {
+                SymExpr::Sym(s) => s
+                    .strip_prefix("__aun_vmir_g")
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .map(|gid| (gid, 0i16)),
+                SymExpr::SymOffset(s, off) => s
+                    .strip_prefix("__aun_vmir_g")
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .map(|gid| (gid, *off)),
+                SymExpr::Addr(_) => None,
+            };
+            if let Some((gid, off)) = parsed {
+                *expr = resolve(gid, off);
+            }
+        };
+        for bb in &mut self.blocks {
+            for inst in &mut bb.insts {
+                match inst {
+                    VmirInst::Const16 { val, .. } => rewrite_sym(val),
+                    VmirInst::LoadMem8 { addr, .. }
+                    | VmirInst::StoreMem8 { addr, .. }
+                    | VmirInst::LoadMem16 { addr, .. }
+                    | VmirInst::StoreMem16 { addr, .. } => rewrite_sym(addr),
+                    _ => {}
+                }
+            }
+        }
     }
 }

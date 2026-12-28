@@ -102,6 +102,45 @@ fn emit_mov16(asm: &mut LirEmission, dst: PhysReg16, src: PhysReg16) {
     }
 }
 
+/// Resolves concrete global addresses and post-regalloc *Uchiguri* frame addresses for `compiled`
+/// and lowers it into pure typed [`LirEmission`].
+pub fn emit_vmir_compiled_fn(
+    compiled: &super::isel::VmirCompiledFn,
+    layout: &crate::uchiguri::RamLayout,
+    asm: &mut LirEmission,
+) -> Result<(), String> {
+    let mut resolved = compiled.vmir.clone();
+    let ram_base = layout.ram_base;
+    let addr_to_sym = |addr: u16| -> SymExpr {
+        if addr >= ram_base {
+            let delta = addr.wrapping_sub(ram_base) as i16;
+            if delta == 0 {
+                SymExpr::Sym("__aun_ram".into())
+            } else {
+                SymExpr::SymOffset("__aun_ram".into(), delta)
+            }
+        } else {
+            SymExpr::Addr(addr)
+        }
+    };
+    resolved.resolve_global_syms(|gid, off| {
+        let base = layout.global_addrs.get(&gid).copied().unwrap_or(0);
+        addr_to_sym(base.wrapping_add(off as u16))
+    });
+
+    let locals_base = layout
+        .fn_frames
+        .iter()
+        .find(|ff| ff.func_id == resolved.func_id)
+        .map(|ff| ff.locals_base)
+        .unwrap_or(layout.ram_end);
+    let mut frame_addrs: HashMap<FrameSlotId, SymExpr> = HashMap::new();
+    for (&sid, &rel_off) in &compiled.slot_offsets {
+        frame_addrs.insert(sid, addr_to_sym(locals_base.wrapping_add(rel_off)));
+    }
+    lower_vmir_to_lir(&resolved, &frame_addrs, asm)
+}
+
 /// Lowers `func` into `asm` using concrete `frame_addrs` resolved after register allocation.
 pub fn lower_vmir_to_lir(
     func: &VmirFunction,
@@ -582,6 +621,12 @@ fn lower_inst(
         }
         VmirInst::PushAf(_) => asm.emit_instruction(LirInst::Push(Reg16::AF)).unwrap(),
         VmirInst::PopAf(_) => asm.emit_instruction(LirInst::Pop(Reg16::AF)).unwrap(),
+        VmirInst::ClearCarry => asm
+            .emit_instruction(LirInst::Alu8 {
+                op: AluOp8::And,
+                src: Op8::Reg(Reg8::A),
+            })
+            .unwrap(),
         VmirInst::ExAf => asm.emit_instruction(LirInst::ExAf).unwrap(),
         VmirInst::Exx => asm.emit_instruction(LirInst::Exx).unwrap(),
         VmirInst::ExDeHl => asm.emit_instruction(LirInst::ExDeHl).unwrap(),

@@ -363,6 +363,9 @@ impl FnAnalysis {
 pub struct ProgramAnalysis {
     pub fns: Vec<FnAnalysis>,
     pub fn_clobbers: Vec<RegMask>,
+    /// Functions compiled through the unified VReg Machine-IR (`vmir`) pipeline (Phase 4.4.3d),
+    /// keyed by `func.id`, carrying post-regalloc Uchiguri frame sizes and exact 16-bit clobbers.
+    pub vmir_fns: HashMap<u32, crate::vmir::isel::VmirCompiledFn>,
     /// `(machine_id, method_name)` pairs on `#[dispatch(patchable)]` machines whose unused `self` parameter
     /// was dropped so `StateDispatch` omits loading `self` and passes args in registers (#183).
     pub smc_self_dropped: HashSet<(u32, String)>,
@@ -372,8 +375,15 @@ pub struct ProgramAnalysis {
 }
 
 impl ProgramAnalysis {
-    /// Analyzes every function in `program` once in a single bottom-up pass.
+    /// Analyzes every function in `program` once in a single bottom-up pass (release defaults).
     pub fn analyze(program: &IrProgram) -> Self {
+        Self::analyze_with_options(program, &crate::CompileOptions::release())
+    }
+
+    /// Analyzes every function in `program` with resolved `opts` (enabling opt-in shadow-register
+    /// VMIR allocation when target `allow_regs(...)` permits shadow registers and `--no-shadow-regs`
+    /// is not set).
+    pub fn analyze_with_options(program: &IrProgram, opts: &crate::CompileOptions) -> Self {
         let n = program.functions.len();
         let mut addr_taken_fns: HashSet<usize> = HashSet::new();
         let mut callees: Vec<Vec<usize>> = vec![Vec::new(); n];
@@ -1614,6 +1624,105 @@ impl ProgramAnalysis {
                 fn_clobbers = next_clobbers;
             }
             unlock_bc_for_intra_block_16bit_spills(program, &fns, &mut fn_clobbers);
+
+            // Phase 4.4.3d: When target opts into shadow registers via `allow_regs(...)` (and not
+            // `--no-shadow-regs` / `using(shadow)`), compile eligible high-pressure functions in
+            // bottom-up call-graph order via unified VMIR + shadow-bank allocation, feeding exact
+            // 16-bit clobbers back into WPO-IPRA (including normal `#[interrupt]` ISRs).
+            let mut vmir_fns: HashMap<u32, crate::vmir::isel::VmirCompiledFn> = HashMap::new();
+            if let Ok(features) = crate::features::Z80FeatureSet::resolve(program, opts)
+                && features.allowed_shadow_mask != RegMask::NONE
+                && !features.has_using_shadow_isr
+            {
+                let iy_reserved = program
+                    .target
+                    .as_ref()
+                    .is_some_and(|t| t.reserved_regs.iter().any(|r| r.eq_ignore_ascii_case("iy")));
+                // Bottom-up DFS post-order so callees are allocated before callers.
+                let mut visited = vec![false; n];
+                let mut postorder = Vec::with_capacity(n);
+                for root in 0..n {
+                    if visited[root] {
+                        continue;
+                    }
+                    let mut st = vec![(root, 0usize)];
+                    visited[root] = true;
+                    while let Some((u, ci)) = st.pop() {
+                        if ci < callees[u].len() {
+                            st.push((u, ci + 1));
+                            let v = callees[u][ci];
+                            if !visited[v] {
+                                visited[v] = true;
+                                st.push((v, 0));
+                            }
+                        } else {
+                            postorder.push(u);
+                        }
+                    }
+                }
+                let mut vmir_clobber_overrides: HashMap<u32, RegMask> = HashMap::new();
+                for &fi in &postorder {
+                    let func = &program.functions[fi];
+                    let cfg = crate::vmir::regalloc::RegAllocConfig::from_features(
+                        features,
+                        must_preserve_ix[fi],
+                        iy_reserved || !can_use_iy[fi],
+                    );
+                    if let Ok(Some((compiled, _astats, _sstats))) =
+                        crate::vmir::isel::compile_mir_fn_via_vmir(
+                            program,
+                            func,
+                            &fns[fi],
+                            &fns,
+                            &fn_clobbers,
+                            &cfg,
+                            opts.check_bounds,
+                            opts.check_overflow,
+                        )
+                        && compiled.clobber_mask.intersects(RegMask::SHADOW_ALL)
+                    {
+                        vmir_clobber_overrides.insert(func.id, compiled.clobber_mask);
+                        fn_clobbers = regalloc::compute_fn_clobbers_with_overrides(
+                            program,
+                            &fns,
+                            &vmir_clobber_overrides,
+                        );
+                        vmir_fns.insert(func.id, compiled);
+                    }
+                }
+                // If any VMIR function was adopted, refine legacy callers whose callee clobbers
+                // changed so legacy callers preserve live registers cleanly across VMIR callees.
+                if !vmir_fns.is_empty() {
+                    let clobbers_ref = &fn_clobbers;
+                    let vmir_ref = &vmir_fns;
+                    aun_ir::parallel::par_for_each_mut_vec(&mut fns, |i, fa| {
+                        let func = &program.functions[i];
+                        if fa.is_abs_i16_leaf || vmir_ref.contains_key(&func.id) {
+                            return;
+                        }
+                        let ix_excluded = fa.ix_excluded_slots();
+                        let iy_stepped_set: HashSet<SlotId> = fa.iy_stepped_slots().collect();
+                        fa.reg_alloc = regalloc::allocate_fn_regs_full(
+                            program,
+                            func,
+                            fa.uses_reg_param1,
+                            fa.uses_reg_param2,
+                            &fa.extra_reg_params,
+                            &ix_excluded,
+                            &iy_stepped_set,
+                            Some(clobbers_ref),
+                            &fa.byte_copy_loops,
+                            &fa.iy_bb_ptrs,
+                        );
+                    });
+                    fn_clobbers = regalloc::compute_fn_clobbers_with_overrides(
+                        program,
+                        &fns,
+                        &vmir_clobber_overrides,
+                    );
+                }
+            }
+
             let smc_self_dropped_ref = &smc_self_dropped;
             aun_ir::parallel::par_for_each_mut_vec(&mut fns, |i, fa| {
                 let func = &program.functions[i];
@@ -1631,6 +1740,7 @@ impl ProgramAnalysis {
             Self {
                 fns,
                 fn_clobbers,
+                vmir_fns,
                 smc_self_dropped,
                 truthy_only_params,
             }

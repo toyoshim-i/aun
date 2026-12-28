@@ -618,6 +618,7 @@ fn vmir_shadow_bank_executes_identically_and_reduces_spills_and_tstates_on_z80_v
     let (res_sh, ts_sh, spills_sh, ram_sh, bytes_sh, clob_sh, asm_sh) =
         run_variant(RegAllocConfig {
             has_index_regs: true,
+            reserved_ix: false,
             reserved_iy: false,
             allowed_shadow_mask: RegMask::SHADOW_ALL,
         });
@@ -635,5 +636,220 @@ fn vmir_shadow_bank_executes_identically_and_reduces_spills_and_tstates_on_z80_v
     assert!(
         bytes_sh <= bytes_main,
         "shadow mode should not bloat code size ({bytes_sh}B vs {bytes_main}B)\nmain:\n{asm_main}\nshadow:\n{asm_sh}"
+    );
+}
+
+#[test]
+fn aun_allow_regs_shadow_improves_high_pressure_loop_over_non_shadow_on_z80_vm() {
+    let body = r#"
+        static mut IN: [u8; 8] = [3u8, 5u8, 7u8, 11u8, 13u8, 17u8, 19u8, 23u8];
+        #[inline(never)]
+        pub fn mix_loop(iters: u8) -> u8 {
+            let a0: u8 = IN[0];
+            let a1: u8 = IN[1];
+            let a2: u8 = IN[2];
+            let a3: u8 = IN[3];
+            let a4: u8 = IN[4];
+            let a5: u8 = IN[5];
+            let a6: u8 = IN[6];
+            let a7: u8 = IN[7];
+            let mut acc: u8 = 0u8;
+            let mut i: u8 = iters;
+            while i > 0u8 {
+                acc = acc +% a0 +% a1 +% a2 +% a3 +% a4 +% a5 +% a6 +% a7;
+                i = i -% 1u8;
+            }
+            acc
+        }
+        pub fn main() -> u8 { mix_loop(16u8) }
+    "#;
+
+    let src_main = format!(
+        "target pc88 : z80 {{ space MainRam @ 0x0100..0x7FFF; stack MainStack @ 0xF000..0xF0FF; }}\n{body}"
+    );
+    let src_shadow = format!(
+        "target pc88 : z80 {{ space MainRam @ 0x0100..0x7FFF; stack MainStack @ 0xF000..0xF0FF; allow_regs(AF', BC', DE', HL'); }}\n{body}"
+    );
+
+    let prog_main = aun_front::compile_str(0, &src_main).expect("front main");
+    let out_main = aun_z80::compile_z80_with_options(&prog_main, &[], CompileOptions::release())
+        .expect("z80 main");
+    let prog_sh = aun_front::compile_str(0, &src_shadow).expect("front shadow");
+    let out_sh = aun_z80::compile_z80_with_options(&prog_sh, &[], CompileOptions::release())
+        .expect("z80 shadow");
+
+    let asm_main = extract_fn_asm(&out_main.asm_listing, "mix_loop");
+    let asm_sh = extract_fn_asm(&out_sh.asm_listing, "mix_loop");
+    assert!(
+        !asm_main.contains("exx") && !asm_main.contains("ex af, af'"),
+        "non-shadow build must not emit shadow switches:\n{asm_main}"
+    );
+    assert!(
+        asm_sh.contains("exx") || asm_sh.contains("ex af, af'"),
+        "shadow build must allocate shadow registers via VMIR:\n{asm_sh}"
+    );
+    assert!(
+        asm_sh.contains("djnz"),
+        "VMIR countdown fusion must emit `djnz` for mix_loop:\n{asm_sh}"
+    );
+
+    let frame_main = out_main
+        .fn_frames
+        .iter()
+        .find(|f| f.name == "mix_loop")
+        .map(|f| f.locals_size + f.scratch_size)
+        .unwrap_or(0);
+    let frame_sh = out_sh
+        .fn_frames
+        .iter()
+        .find(|f| f.name == "mix_loop")
+        .map(|f| f.locals_size + f.scratch_size)
+        .unwrap_or(0);
+
+    let run = |out: &aun_z80::LinkOutput| -> (u8, u64) {
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        // Initialize static RAM via startup stub / direct copy: call `main` via entry startup.
+        // Run entry at `code_origin` which initializes globals and calls `main`.
+        let t0 = cpu.tstates;
+        cpu.call(&mut hal, out.code_origin, 0, 200_000);
+        let dt = cpu.tstates - t0;
+        (cpu.a, dt)
+    };
+
+    let expected: u8 = [3u8, 5, 7, 11, 13, 17, 19, 23]
+        .iter()
+        .fold(0u8, |a, &x| a.wrapping_add(x))
+        .wrapping_mul(16);
+
+    let (res_main, ts_main) = run(&out_main);
+    let (res_sh, ts_sh) = run(&out_sh);
+    assert_eq!(res_main, expected, "main-only wrong result:\n{asm_main}");
+    assert_eq!(res_sh, expected, "shadow-mode wrong result:\n{asm_sh}");
+    assert!(
+        frame_sh < frame_main,
+        "post-regalloc Uchiguri must reduce RAM frame for mix_loop ({frame_sh}B vs {frame_main}B)\nmain:\n{asm_main}\nshadow:\n{asm_sh}"
+    );
+    assert!(
+        ts_sh < ts_main,
+        "allow_regs shadow build must run faster than non-shadow ({ts_sh}T vs {ts_main}T)\nmain:\n{asm_main}\nshadow:\n{asm_sh}"
+    );
+}
+
+#[test]
+fn aun_vmir_shadow_propagates_exact_16bit_ipra_to_normal_isr_on_z80_vm() {
+    // Target opts into ONLY `AF', HL'` (leaving `BC'` and `DE'` untouched!).
+    // A normal `#[interrupt(Vrtc)]` ISR calls a high-pressure VMIR function `mix_step` that
+    // uses `HL'` -> 16-bit WPO-IPRA must propagate `HL'` to `on_vrtc` so `on_vrtc` saves ONLY
+    // the touched shadow register(s) (never `BC'` or `DE'`) and preserves ALL main & shadow regs!
+    let src = r#"
+        target pc88 : z80 {
+            space MainRam @ 0x0100..0x7FFF;
+            stack MainStack @ 0xF000..0xF0FF;
+            allow_regs(AF', HL');
+            interrupt_controller Ic { source Vrtc @ im2(0xF302) {} }
+        }
+        static mut IN: [u8; 8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8];
+        static mut OUT_SUM: u8 = 0u8;
+        #[inline(never)]
+        fn mix_step(iters: u8) -> u8 {
+            let a0: u8 = IN[0];
+            let a1: u8 = IN[1];
+            let a2: u8 = IN[2];
+            let a3: u8 = IN[3];
+            let a4: u8 = IN[4];
+            let a5: u8 = IN[5];
+            let a6: u8 = IN[6];
+            let a7: u8 = IN[7];
+            let mut acc: u8 = 0u8;
+            let mut i: u8 = iters;
+            while i > 0u8 {
+                acc = acc +% a0 +% a1 +% a2 +% a3 +% a4 +% a5 +% a6 +% a7;
+                i = i -% 1u8;
+            }
+            acc
+        }
+        #[interrupt(Vrtc)]
+        fn on_vrtc() {
+            OUT_SUM = mix_step(4u8);
+        }
+        pub fn main() -> u8 { OUT_SUM }
+    "#;
+
+    let prog = aun_front::compile_str(0, src).expect("front");
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80");
+
+    let mix_asm = extract_fn_asm(&out.asm_listing, "mix_step");
+    let isr_asm = extract_fn_asm(&out.asm_listing, "on_vrtc");
+    assert!(
+        mix_asm.contains("exx"),
+        "mix_step must use HL' via VMIR:\n{mix_asm}"
+    );
+    // Normal ISR must save shadow HL' (2x `push hl`: 1 main + 1 shadow), NOT BC' or DE' (only 1 each)!
+    assert_eq!(
+        isr_asm.matches("push hl").count(),
+        2,
+        "on_vrtc must save main HL + shadow HL' via 16-bit VMIR IPRA:\n{isr_asm}"
+    );
+    assert_eq!(
+        isr_asm.matches("push bc").count(),
+        1,
+        "on_vrtc must NOT save untouched BC':\n{isr_asm}"
+    );
+    assert_eq!(
+        isr_asm.matches("push de").count(),
+        1,
+        "on_vrtc must NOT save untouched DE':\n{isr_asm}"
+    );
+
+    // Execute startup + ISR on Z80 VM with sentinels in EVERY main & shadow register.
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    // Run startup once to initialize `IN` in RAM.
+    cpu.call(&mut hal, out.code_origin, 0, 100_000);
+
+    cpu.a = 0x11;
+    cpu.f = 0x22;
+    cpu.set_bc(0x3344);
+    cpu.set_de(0x5566);
+    cpu.set_hl(0x7788);
+    cpu.ix = 0x99AA;
+    cpu.iy = 0xBBCC;
+    cpu.a_alt = 0xA1;
+    cpu.f_alt = 0x55;
+    cpu.b_alt = 0xB2;
+    cpu.c_alt = 0xC3;
+    cpu.d_alt = 0xD4;
+    cpu.e_alt = 0xE5;
+    cpu.h_alt = 0xF6;
+    cpu.l_alt = 0x07;
+
+    cpu.call(&mut hal, out.symbols["on_vrtc"], 0x7788, 200_000);
+
+    assert_eq!((cpu.a, cpu.f), (0x11, 0x22), "main AF preserved");
+    assert_eq!(cpu.bc(), 0x3344, "main BC preserved");
+    assert_eq!(cpu.de(), 0x5566, "main DE preserved");
+    assert_eq!(cpu.hl(), 0x7788, "main HL preserved");
+    assert_eq!((cpu.ix, cpu.iy), (0x99AA, 0xBBCC), "IX/IY preserved");
+    assert_eq!((cpu.a_alt, cpu.f_alt), (0xA1, 0x55), "shadow AF' preserved");
+    assert_eq!((cpu.b_alt, cpu.c_alt), (0xB2, 0xC3), "shadow BC' untouched");
+    assert_eq!((cpu.d_alt, cpu.e_alt), (0xD4, 0xE5), "shadow DE' untouched");
+    assert_eq!((cpu.h_alt, cpu.l_alt), (0xF6, 0x07), "shadow HL' preserved");
+
+    let out_addr = out
+        .globals
+        .iter()
+        .find(|g| g.name == "OUT_SUM")
+        .unwrap()
+        .addr as usize;
+    let expected: u8 = (1u8 + 2 + 3 + 4 + 5 + 6 + 7 + 8).wrapping_mul(4);
+    assert_eq!(
+        cpu.ram[out_addr], expected,
+        "OUT_SUM must equal 36 * 4 = 144\nmix_step:\n{mix_asm}\nisr:\n{isr_asm}"
     );
 }

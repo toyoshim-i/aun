@@ -253,7 +253,7 @@ pub fn collect_sdasz80_layout_equates(
     opts: &CompileOptions,
 ) -> Result<Vec<(String, u16)>, String> {
     let (opt_prog, _) = prepare_z80_mir(program, opts, &[], false)?;
-    let analysis = analysis::ProgramAnalysis::analyze(&opt_prog);
+    let analysis = analysis::ProgramAnalysis::analyze_with_options(&opt_prog, opts);
     let layout = uchiguri::allocate_uchiguri_with_analysis(&opt_prog, &analysis, opts.ram_base)?;
     Ok(collect_asm_layout_equates(
         &opt_prog,
@@ -276,7 +276,7 @@ pub fn compile_z80_sdasz80(
     opts.relocatable_ram = true;
     let (opt_prog, _) = prepare_z80_mir(program, &opts, &[], false)?;
     let program = &opt_prog;
-    let analysis = analysis::ProgramAnalysis::analyze(program);
+    let analysis = analysis::ProgramAnalysis::analyze_with_options(program, &opts);
     let layout = uchiguri::allocate_uchiguri_with_analysis(program, &analysis, opts.ram_base)?;
     let raw_asm = codegen::emit_z80_lir_with_analysis(program, &analysis, &layout, opts.clone())?;
     let fn_private_ranges = build_fn_private_ranges(program, &analysis, &layout);
@@ -413,7 +413,7 @@ impl<'a> PipelineEnv<'a> {
         plan: &overlay::OverlayPlan,
         ovl_align: u16,
     ) -> Self {
-        let analysis = analysis::ProgramAnalysis::analyze(program);
+        let analysis = analysis::ProgramAnalysis::analyze_with_options(program, opts);
         let mut implicit_global_externs: HashSet<String> = HashSet::new();
         for ext in &program.externs {
             implicit_global_externs.insert(ext.name.clone());
