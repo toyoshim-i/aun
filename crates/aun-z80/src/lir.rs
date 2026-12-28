@@ -884,7 +884,8 @@ pub fn relax_jp_to_jr(items: &mut Vec<LirItem>) {
             || target.starts_with("__scan_cold_save_")
             || target.starts_with("__scan_reenter_")
     };
-    loop {
+    const MAX_RELAX_ITERS: usize = 64;
+    for _ in 0..MAX_RELAX_ITERS {
         let mut label_pos: HashMap<String, (usize, usize)> = HashMap::new(); // lbl -> (item_idx, byte_pos)
         let mut item_byte_pos: Vec<usize> = Vec::with_capacity(items.len());
         let mut raw_prefix: Vec<usize> = Vec::with_capacity(items.len() + 1);
@@ -905,6 +906,34 @@ pub fn relax_jp_to_jr(items: &mut Vec<LirItem>) {
         }
 
         let mut changed = false;
+        // Safety widening: any intra-function `djnz` whose exact displacement exceeds Z80's
+        // signed 8-bit window (`-128..=127`) is widened to `dec b; jp nz, target` (#977).
+        let mut djnz_widen: Vec<(usize, String)> = Vec::new();
+        for (idx, item) in items.iter().enumerate() {
+            if let LirItem::Inst(LirInst::Djnz(target)) = item
+                && is_relax_target(target)
+                && let Some(&(t_idx, t_pos)) = label_pos.get(target.as_str())
+            {
+                let lo = idx.min(t_idx);
+                let hi = idx.max(t_idx);
+                if raw_prefix[hi + 1] == raw_prefix[lo] {
+                    let disp = (t_pos as isize) - ((item_byte_pos[idx] + 2) as isize);
+                    if !(-128..=127).contains(&disp) {
+                        djnz_widen.push((idx, target.clone()));
+                    }
+                }
+            }
+        }
+        if !djnz_widen.is_empty() {
+            for (idx, target) in djnz_widen.into_iter().rev() {
+                items[idx] = LirItem::Inst(LirInst::Jp {
+                    cond: Some(Cond::NZ),
+                    target,
+                });
+                items.insert(idx, LirItem::Inst(LirInst::Dec8(Op8::Reg(Reg8::B))));
+            }
+            continue;
+        }
         for (idx, item) in items.iter_mut().enumerate() {
             let LirItem::Inst(inst) = item else {
                 continue;
@@ -1148,7 +1177,6 @@ fn szhpvn_dead_from(
 
 pub(crate) fn is_bb_label(lbl: &str) -> bool {
     lbl.rsplit_once("_bb")
-        .or_else(|| lbl.rsplit_once("_vbb"))
         .is_some_and(|(_, d)| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
 }
 
@@ -1945,5 +1973,51 @@ mod tests {
                 .any(|it| matches!(it, LirItem::Inst(LirInst::Djnz(_)))),
             "dec b; jr nz must not fold to djnz when loop starts with opaque asm_begin: {items:?}"
         );
+    }
+
+    #[test]
+    fn issue977_relax_widens_out_of_range_forward_and_backward_djnz() {
+        // Forward out-of-range (+200 bytes)
+        let mut src_fwd = String::from("foo:\n    djnz foo_bb2\n");
+        for _ in 0..200 {
+            src_fwd.push_str("    nop\n");
+        }
+        src_fwd.push_str("foo_bb2:\n    ret\n");
+        let mut items_fwd = parse_zilog_to_lir(&src_fwd);
+        relax_jp_to_jr(&mut items_fwd);
+        assert!(
+            !items_fwd
+                .iter()
+                .any(|it| matches!(it, LirItem::Inst(LirInst::Djnz(_)))),
+            "forward out-of-range djnz must widen to dec b; jp nz"
+        );
+        assert!(
+            items_fwd
+                .iter()
+                .any(|it| matches!(it, LirItem::Inst(LirInst::Dec8(Op8::Reg(Reg8::B))))),
+            "widened forward djnz must emit dec b"
+        );
+
+        // Backward out-of-range (-200 bytes)
+        let mut src_bwd = String::from("foo_bb1:\n");
+        for _ in 0..200 {
+            src_bwd.push_str("    nop\n");
+        }
+        src_bwd.push_str("    djnz foo_bb1\n    ret\n");
+        let mut items_bwd = parse_zilog_to_lir(&src_bwd);
+        relax_jp_to_jr(&mut items_bwd);
+        assert!(
+            !items_bwd
+                .iter()
+                .any(|it| matches!(it, LirItem::Inst(LirInst::Djnz(_)))),
+            "backward out-of-range djnz must widen to dec b; jp nz"
+        );
+        assert!(items_bwd.iter().any(|it| matches!(
+            it,
+            LirItem::Inst(LirInst::Jp {
+                cond: Some(Cond::NZ),
+                target
+            }) if target == "foo_bb1"
+        )));
     }
 }

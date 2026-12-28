@@ -126,7 +126,7 @@ fn vmir_verify_and_lower_shadow_bank_loop_to_pure_typed_lir_and_assemble() {
 
     let text = asm.into_text();
     assert!(text.contains("ex af, af'"), "{text}");
-    assert!(text.contains("djnz sum_shadow_vbb1"), "{text}");
+    assert!(text.contains("djnz sum_shadow_bb1"), "{text}");
     assert!(text.contains("ld hl, __aun_ram + 12"), "{text}");
     assert!(text.contains("ld c, (hl)"), "{text}");
     assert!(text.contains("add a, c"), "{text}");
@@ -771,4 +771,55 @@ fn vmir_isel_lowers_indexed_fields_bit_ops_signed_cmp_u16_shr_and_port_in() {
         text.contains("in a, (0x40)") || text.contains("in a, (64)"),
         "expected constant port_in:\n{text}"
     );
+}
+
+#[test]
+fn issue977_and_978_vmir_uses_bb_labels_and_avoids_out_of_range_forward_djnz() {
+    let mut f = VmirFunction::new(0, "far_djnz", "far_djnz");
+    let v_b = f.new_vreg(RegClass::Fixed8(PhysReg8::B));
+    f.entry_params.push((v_b, PhysLoc::Reg8(PhysReg8::B)));
+    f.blocks.push(VmirBlock {
+        id: VBlockId(0),
+        label: None,
+        insts: vec![],
+        term: VmirTerm::Djnz {
+            counter_in: v_b,
+            counter_out: v_b,
+            target: VBlockId(2),
+            fallthrough: VBlockId(1),
+        },
+    });
+    f.blocks.push(VmirBlock {
+        id: VBlockId(1),
+        label: None,
+        insts: vec![VmirInst::Nop; 200],
+        term: VmirTerm::Ret {
+            cond: None,
+            vals: vec![],
+        },
+    });
+    f.blocks.push(VmirBlock {
+        id: VBlockId(2),
+        label: None,
+        insts: vec![],
+        term: VmirTerm::Ret {
+            cond: None,
+            vals: vec![],
+        },
+    });
+
+    assert_eq!(f.block_label(VBlockId(2)), "far_djnz_bb2");
+    assert!(crate::lir::is_bb_label(&f.block_label(VBlockId(2))));
+
+    let cfg = regalloc::RegAllocConfig::main_only(true, false);
+    shadow_bank::allocate_and_switch(&mut f, &cfg).expect("alloc");
+    let mut asm = LirEmission::new();
+    lower::lower_vmir_to_lir(&f, &HashMap::new(), &mut asm).expect("lower");
+    let text = asm.into_text();
+    assert!(
+        !text.contains("    djnz "),
+        "forward VmirTerm::Djnz must lower to dec b; jp nz, target:\n{text}"
+    );
+    assert!(text.contains("dec b") && text.contains("jp nz, far_djnz_bb2"));
+    crate::asm::assemble_z80(&text, 0x0100).expect("assemble long forward djnz");
 }

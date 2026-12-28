@@ -1078,7 +1078,7 @@ impl VmirFunction {
         {
             return lbl.clone();
         }
-        format!("{}_vbb{}", self.sym, bid.0)
+        format!("{}_bb{}", self.sym, bid.0)
     }
 
     /// Returns the sorted list of abstract [`FrameSlotId`]s still referenced after allocation

@@ -164,10 +164,6 @@ pub fn lower_vmir_to_lir(
     let mut counted_items = asm.lines().len();
     let mut cur_bytes = 0usize;
     let mut block_byte_start: HashMap<VBlockId, usize> = HashMap::new();
-    let mut block_idx_map: HashMap<VBlockId, usize> = HashMap::new();
-    for (bi, bb) in func.blocks.iter().enumerate() {
-        block_idx_map.insert(bb.id, bi);
-    }
 
     for (bi, bb) in func.blocks.iter().enumerate() {
         if bi > 0 {
@@ -236,18 +232,12 @@ pub fn lower_vmir_to_lir(
                 ..
             } => {
                 let target_lbl = func.block_label(*target);
-                let in_range = if let Some(&t_pos) = block_byte_start.get(target) {
-                    cur_bytes.saturating_sub(t_pos) <= 115
-                } else if let Some(&ti) = block_idx_map.get(target) {
-                    ti > bi
-                        && func.blocks[bi + 1..ti]
-                            .iter()
-                            .map(|b| b.insts.len())
-                            .sum::<usize>()
-                            <= 25
-                } else {
-                    false
-                };
+                // Only emit `djnz` directly for backward loop edges proven within Z80's signed
+                // 8-bit displacement; forward or wide latches emit `dec b; jp nz, target` (which
+                // `relax_jp_to_jr` still folds back to `djnz` whenever exact distance fits).
+                let in_range = block_byte_start
+                    .get(target)
+                    .is_some_and(|&t_pos| cur_bytes.saturating_sub(t_pos) <= 115);
                 if in_range {
                     asm.emit_instruction(LirInst::Djnz(target_lbl)).unwrap();
                 } else {
