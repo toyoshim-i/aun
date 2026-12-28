@@ -1537,3 +1537,141 @@ fn m68k_e2e_even_alignment_shared_helpers_and_const_div() {
         );
     }
 }
+
+#[test]
+fn m68k_e2e_a5_bss_base_direct_slot_regs_and_clobber_recovery() {
+    let src = r#"
+        target x68000 : m68k {
+            space Ram @ 0x000000..0x1FFFFF;
+            stack UserStack @ 0x000000..0x003FFF;
+        }
+
+        volatile static mut MMIO_OUT: u16 @ 0xE80010;
+        static mut NEAR_ACC: u32 = 0u32;
+        static mut ISR_COUNT: u32 = 0u32;
+        static mut HUGE_PAD: [[u8; 256]; 260];
+        static mut FAR_TAIL: [[u32; 64]; 260];
+
+        #[interrupt]
+        fn on_irq() {
+            ISR_COUNT = ISR_COUNT +% 3u32;
+            MMIO_OUT = ISR_COUNT as u16;
+        }
+
+        #[inline(never)]
+        fn sum_loop(n: u32) -> u32 {
+            let mut acc: u32 = 0u32;
+            let mut i: u32 = 0u32;
+            while i < n {
+                acc = acc +% i;
+                i = i +% 1u32;
+            }
+            acc
+        }
+
+        #[inline(never)]
+        fn clobber_a5_explicit(x: u32) -> u32 {
+            NEAR_ACC = x;
+            unsafe {
+                asm!("movea.l #$DEAD0000, a5", clobbers(a5));
+            }
+            NEAR_ACC +% 1u32
+        }
+
+        #[inline(never)]
+        fn clobber_a5_default(x: u32) -> u32 {
+            NEAR_ACC = x;
+            unsafe {
+                asm!("movea.l #$BEEF0000, a5");
+            }
+            NEAR_ACC +% 2u32
+        }
+
+        fn dos_intvcs(vec: u16, handler: u32) -> u32 {
+            let mut old: u32 = 0u32;
+            unsafe {
+                asm!(
+                    "move.l d2, -(sp)\nmove.w d1, -(sp)\n.word $FF25\naddq.l #6, sp",
+                    in("d1") vec,
+                    in("d2") handler,
+                    out("d0") old,
+                    clobbers(d1, d2)
+                );
+            }
+            old
+        }
+
+        pub fn main() -> u16 {
+            let h_irq: fn() = on_irq;
+            let _ = dos_intvcs(0x0046u16, h_irq.addr());
+            // 1. Hot loop kept in callee-saved registers without RAM round-trips.
+            if sum_loop(100u32) != 4950u32 { return 1u16; }
+
+            // 2. asm! that clobbers a5 (both explicit and default clobbers) reloads a5.
+            if clobber_a5_explicit(40u32) != 41u32 { return 2u16; }
+            if clobber_a5_default(40u32) != 42u32 { return 3u16; }
+
+            // 3. >64 KiB .bss globals fall back cleanly to absolute addressing alongside d16(a5).
+            HUGE_PAD[0u16][0u8] = 0x11u8;
+            HUGE_PAD[259u16][255u8] = 0x22u8;
+            FAR_TAIL[0u16][0u8] = 0x55AA_33CCu32;
+            FAR_TAIL[259u16][63u8] = 0x7788_99AAu32;
+            if HUGE_PAD[0u16][0u8] != 0x11u8
+                || HUGE_PAD[259u16][255u8] != 0x22u8
+                || FAR_TAIL[0u16][0u8] != 0x55AA_33CCu32
+                || FAR_TAIL[259u16][63u8] != 0x7788_99AAu32
+            {
+                return 4u16;
+            }
+            0u16
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile C1");
+    let mut opts = CompileOptions::release();
+    opts.x68k_exec = true;
+    opts.code_origin = 0;
+    let out = compile_m68k(&prog, opts).expect("compile C1");
+
+    // Verify a5 base setup, base-relative d16(a5) addressing, and in-place register loop.
+    assert!(
+        out.asm_listing.contains("lea __aun_bss_base+$00008000, a5")
+            && out.asm_listing.contains("(a5)"),
+        "expected a5 base setup and d16(a5) addressing"
+    );
+    let sum_start = out.asm_listing.find("__fn_sum_loop:").unwrap();
+    let sum_end = out.asm_listing.find("__fn_clobber_a5_explicit:").unwrap();
+    let sum_asm = &out.asm_listing[sum_start..sum_end];
+    assert!(
+        sum_asm.contains("addq.l #1, d") && !sum_asm.contains("__aun_bss_base"),
+        "expected in-place addq.l #1 on callee-saved loop counter with d16(a5) frame:\n{sum_asm}"
+    );
+
+    let x = out.x68k_x.as_ref().expect("x68k_x");
+    for load_base in [0x0001_0000u32, 0x0003_2000u32] {
+        let mut vm = M68kVm::new();
+        let hdr = vm.load_x68k_x(x, load_base).expect("load C1 .X");
+        // Most near .bss accesses use d16(a5), keeping .X relocations tiny.
+        assert!(
+            hdr.reloc_size <= 40,
+            "expected compact .X reloc table with a5-relative .bss, got {} bytes",
+            hdr.reloc_size
+        );
+        assert_eq!(
+            vm.run(2_000_000),
+            StopReason::DosExit(0),
+            "C1 test failed at load_base=0x{load_base:08X}"
+        );
+        // Corrupt a5 before invoking the RTE ISR and verify ISR reloads a5 AND restores caller a5!
+        vm.a[5] = 0xDEAD_BEEF;
+        let saved_a = vm.a;
+        vm.invoke_x68k_vector(0x46, 50_000);
+        vm.invoke_x68k_vector(0x46, 50_000);
+        assert_eq!(vm.a, saved_a, "RTE ISR must restore corrupted caller a5");
+        assert!(
+            vm.x68k_mmio_writes.contains(&(0xE80010, 3, 2))
+                && vm.x68k_mmio_writes.contains(&(0xE80010, 6, 2)),
+            "expected ISR to reload a5 and update ISR_COUNT 3 -> 6, got {:?}",
+            vm.x68k_mmio_writes
+        );
+    }
+}

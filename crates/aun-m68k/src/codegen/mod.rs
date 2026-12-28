@@ -106,6 +106,7 @@ pub(super) struct Codegen<'a> {
     pub(super) fn_consts: std::collections::HashMap<ValueId, (u64, u16)>,
     pub(super) fn_val_signed: std::collections::HashMap<ValueId, bool>,
     pub(super) fn_even_ptrs: std::collections::HashSet<ValueId>,
+    pub(super) bb_val_regs: std::collections::HashMap<ValueId, &'static str>,
     pub(super) runtime_needs: RuntimeNeeds,
     pub(super) cur_slot_regs: std::collections::HashMap<SlotId, &'static str>,
     pub(super) cur_saved_regs: Vec<&'static str>,
@@ -137,6 +138,7 @@ impl<'a> Codegen<'a> {
             fn_consts: std::collections::HashMap::new(),
             fn_val_signed: std::collections::HashMap::new(),
             fn_even_ptrs: std::collections::HashSet::new(),
+            bb_val_regs: std::collections::HashMap::new(),
             runtime_needs: RuntimeNeeds::default(),
             cur_slot_regs: std::collections::HashMap::new(),
             cur_saved_regs: Vec::new(),
@@ -164,8 +166,36 @@ impl<'a> Codegen<'a> {
         self.layout.slot_addrs[fid as usize][slot as usize]
     }
 
-    pub(super) fn fmt_bss_ea(&self, off: u32) -> String {
+    pub(super) fn emit_load_a5_base(&mut self) {
         if self.layout.x68k_exec {
+            let _ = writeln!(self.asm, "    lea __aun_bss_base+$00008000, a5");
+        } else {
+            let base = self.layout.ram_start.wrapping_add(0x8000);
+            let _ = writeln!(self.asm, "    lea ${base:08X}.L, a5");
+        }
+    }
+
+    pub(super) fn bss_a5_disp(&self, addr: u32) -> Option<i16> {
+        let rel = if self.layout.x68k_exec {
+            addr
+        } else {
+            addr.checked_sub(self.layout.ram_start)?
+        };
+        if rel < 65536 {
+            Some((rel as i32 - 32768) as i16)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn fmt_bss_ea(&self, off: u32) -> String {
+        if let Some(disp) = self.bss_a5_disp(off) {
+            if disp == 0 {
+                "(a5)".to_string()
+            } else {
+                format!("{disp}(a5)")
+            }
+        } else if self.layout.x68k_exec {
             if off == 0 {
                 "__aun_bss_base".to_string()
             } else {
@@ -174,6 +204,82 @@ impl<'a> Codegen<'a> {
         } else {
             format!("${off:08X}.L")
         }
+    }
+
+    pub(super) fn val_ea(&self, fid: u32, v: ValueId) -> String {
+        if let Some(&r) = self.bb_val_regs.get(&v) {
+            r.to_string()
+        } else {
+            self.fmt_bss_ea(self.val_addr(fid, v))
+        }
+    }
+
+    pub(super) fn emit_load_val_reg(
+        &mut self,
+        reg: &str,
+        fid: u32,
+        v: ValueId,
+        sz: u16,
+        signed: bool,
+    ) {
+        if let Some(&src_r) = self.bb_val_regs.get(&v) {
+            if reg.starts_with('a') || reg.starts_with('A') {
+                if sz == 2 {
+                    let _ = writeln!(self.asm, "    movea.w {src_r}, {reg}");
+                } else {
+                    let _ = writeln!(self.asm, "    movea.l {src_r}, {reg}");
+                }
+                return;
+            }
+            match sz {
+                1 => {
+                    if signed {
+                        if reg != src_r {
+                            let _ = writeln!(self.asm, "    move.b {src_r}, {reg}");
+                        }
+                        let _ = writeln!(self.asm, "    ext.w {reg}\n    ext.l {reg}");
+                    } else if reg != src_r {
+                        let _ =
+                            writeln!(self.asm, "    moveq #0, {reg}\n    move.b {src_r}, {reg}");
+                    } else {
+                        let _ = writeln!(self.asm, "    andi.l #$000000FF, {reg}");
+                    }
+                }
+                2 => {
+                    if signed {
+                        if reg != src_r {
+                            let _ = writeln!(self.asm, "    move.w {src_r}, {reg}");
+                        }
+                        let _ = writeln!(self.asm, "    ext.l {reg}");
+                    } else if reg != src_r {
+                        let _ =
+                            writeln!(self.asm, "    moveq #0, {reg}\n    move.w {src_r}, {reg}");
+                    } else {
+                        let _ = writeln!(self.asm, "    andi.l #$0000FFFF, {reg}");
+                    }
+                }
+                _ => {
+                    if reg != src_r {
+                        let _ = writeln!(self.asm, "    move.l {src_r}, {reg}");
+                    }
+                }
+            }
+            return;
+        }
+        let addr = self.val_addr(fid, v);
+        self.emit_load_reg(reg, addr, sz, signed);
+    }
+
+    pub(super) fn emit_copy_val_to_addr(&mut self, dst: u32, fid: u32, src_v: ValueId, n: u16) {
+        if n == 0 {
+            return;
+        }
+        if let Some(&src_r) = self.bb_val_regs.get(&src_v) {
+            self.emit_store_reg(src_r, dst, n);
+            return;
+        }
+        let src = self.val_addr(fid, src_v);
+        self.emit_copy_bytes(dst, src, n);
     }
 
     pub(super) fn fmt_bss_imm(&self, off: u32) -> String {
@@ -255,6 +361,23 @@ impl<'a> Codegen<'a> {
     }
 
     pub(super) fn emit_load_ptr(&mut self, reg: &str, fid: u32, v: ValueId) {
+        if let Some(&src_r) = self.bb_val_regs.get(&v) {
+            if self.val_size(fid, v) == 2 {
+                let hi = self.layout.ram_start & 0xFFFF_0000;
+                let _ = writeln!(
+                    self.asm,
+                    "    move.l #${hi:08X}, d0\n    move.w {src_r}, d0"
+                );
+                if reg != "d0" {
+                    let _ = writeln!(self.asm, "    movea.l d0, {reg}");
+                }
+            } else if reg.starts_with('a') {
+                let _ = writeln!(self.asm, "    movea.l {src_r}, {reg}");
+            } else if reg != src_r {
+                let _ = writeln!(self.asm, "    move.l {src_r}, {reg}");
+            }
+            return;
+        }
         let p = self.val_addr(fid, v);
         let p_ea = self.fmt_bss_ea(p);
         if self.val_size(fid, v) == 2 {
@@ -395,6 +518,7 @@ impl<'a> Codegen<'a> {
             }
         }
 
+        self.emit_load_a5_base();
         if self.program.functions.iter().any(|f| f.name == "main") {
             let _ = writeln!(self.asm, "    jsr main");
         }
@@ -432,6 +556,7 @@ impl<'a> Codegen<'a> {
             if let Some(fid) = self.layout.irq_levels[lvl - 1] {
                 let target = fn_label(self.program, fid as u32);
                 let _ = writeln!(self.asm, "    movem.l d0-d7/a0-a6, -(sp)");
+                self.emit_load_a5_base();
                 let _ = writeln!(self.asm, "    jsr {target}");
                 let _ = writeln!(self.asm, "    movem.l (sp)+, d0-d7/a0-a6");
             }
@@ -493,6 +618,7 @@ impl<'a> Codegen<'a> {
             }
         }
 
+        self.emit_load_a5_base();
         if let Some(main_f) = self.program.functions.iter().find(|f| f.name == "main") {
             let _ = writeln!(self.asm, "    jsr main");
             let ret_sz = type_size(self.program, &main_f.ret_ty);
@@ -739,6 +865,7 @@ impl<'a> Codegen<'a> {
         used_idx.dedup();
         if is_rte_isr {
             let _ = writeln!(self.asm, "    movem.l d0-d7/a0-a6, -(sp)");
+            self.emit_load_a5_base();
         } else {
             for idx in used_idx {
                 let r = pool[idx as usize];
@@ -821,12 +948,83 @@ impl<'a> Codegen<'a> {
         }
         let mut total_uses: std::collections::HashMap<ValueId, usize> =
             std::collections::HashMap::new();
+        let mut def_block: std::collections::HashMap<ValueId, BlockId> =
+            std::collections::HashMap::new();
+        let mut cross_bb_vals: std::collections::HashSet<ValueId> =
+            std::collections::HashSet::new();
+        let mut addr_needed_vals: std::collections::HashSet<ValueId> =
+            std::collections::HashSet::new();
         for bb in &f.blocks {
             for inst in &bb.insts {
-                inst.for_each_use(|v| *total_uses.entry(v).or_default() += 1);
+                if let Some(d) = inst.dst() {
+                    def_block.insert(d, bb.id);
+                }
+                match inst {
+                    IrInst::QueuePush { val, elem_ty, .. } if elem_ty.is_scalar() => {
+                        addr_needed_vals.insert(*val);
+                    }
+                    IrInst::CallIndirect {
+                        sig: Some(sid),
+                        args,
+                        ..
+                    } => {
+                        let sd = &self.program.fn_ptr_sigs[*sid as usize];
+                        if sd.params.iter().all(|(_, r)| r.is_empty()) {
+                            let param_tys: Vec<IrType> =
+                                args.iter().map(|(_, ty)| ty.clone()).collect();
+                            let (locs, _) = assign_indirect_param_locs(self.program, &param_tys);
+                            for (i, loc) in locs.iter().enumerate() {
+                                if matches!(loc, IndirectArgLoc::Stack { .. }) {
+                                    addr_needed_vals.insert(args[i].0);
+                                }
+                            }
+                        }
+                    }
+                    IrInst::StorePtr {
+                        addr,
+                        val,
+                        ty,
+                        volatile,
+                        ..
+                    } => {
+                        let sz = type_size(self.program, ty);
+                        let v_addr = self.val_addr(fid, *val);
+                        let even_ok = self.fn_even_ptrs.contains(addr) && (v_addr & 1) == 0;
+                        if !(sz == 1 || ((sz == 2 || sz == 4) && (*volatile || even_ok))) {
+                            addr_needed_vals.insert(*val);
+                        }
+                    }
+                    IrInst::StateTransition { field_vals, .. } => {
+                        for &(_, fv, ref fty) in field_vals {
+                            if type_size(self.program, fty) > 1 {
+                                addr_needed_vals.insert(fv);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
-            bb.term
-                .for_each_use(|v| *total_uses.entry(v).or_default() += 1);
+        }
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                inst.for_each_use(|v| {
+                    *total_uses.entry(v).or_default() += 1;
+                    if def_block.get(&v).copied() != Some(bb.id) {
+                        cross_bb_vals.insert(v);
+                    }
+                });
+                if let IrInst::Phi { incoming, .. } = inst {
+                    for &(_, v) in incoming {
+                        cross_bb_vals.insert(v);
+                    }
+                }
+            }
+            bb.term.for_each_use(|v| {
+                *total_uses.entry(v).or_default() += 1;
+                if def_block.get(&v).copied() != Some(bb.id) {
+                    cross_bb_vals.insert(v);
+                }
+            });
         }
 
         self.fn_jump_tables.clear();
@@ -840,11 +1038,55 @@ impl<'a> Codegen<'a> {
             } else {
                 bb.insts.len()
             };
+            self.bb_val_regs.clear();
             let _ = writeln!(self.asm, "{lbl}_bb{}:", bb.id);
-            for inst in &bb.insts[..emit_end] {
+            let mut ii = 0usize;
+            while ii < emit_end {
+                let inst = &bb.insts[ii];
+                // Zero-copy LoadLocal aliasing when the slot already lives in a callee-saved reg.
+                if let IrInst::LoadLocal { dst, slot, ty } = inst
+                    && let Some(&fn_r) = self.cur_slot_regs.get(slot)
+                    && matches!(type_size(self.program, ty), 1 | 2 | 4)
+                    && !cross_bb_vals.contains(dst)
+                    && !addr_needed_vals.contains(dst)
+                    && aun_ir::regalloc::can_alias_load_local_to_fn_reg(
+                        bb,
+                        ii,
+                        *dst,
+                        *slot,
+                        fn_r,
+                        &self.cur_slot_regs,
+                        &self.bb_val_regs,
+                    )
+                {
+                    self.bb_val_regs.insert(*dst, fn_r);
+                    ii += 1;
+                    continue;
+                }
+                // Direct StoreLocal fusion into a callee-saved slot register when the producer's
+                // sole use is the immediately following StoreLocal.
+                if ii + 1 < emit_end
+                    && let IrInst::StoreLocal {
+                        slot: dst_slot,
+                        val: st_val,
+                        ty: st_ty,
+                    } = &bb.insts[ii + 1]
+                    && let Some(&dst_reg) = self.cur_slot_regs.get(dst_slot)
+                    && matches!(type_size(self.program, st_ty), 1 | 2 | 4)
+                    && inst.dst() == Some(*st_val)
+                    && total_uses.get(st_val).copied().unwrap_or(0) == 1
+                    && !cross_bb_vals.contains(st_val)
+                    && self.try_emit_inst_to_reg(fid, inst, dst_reg)?
+                {
+                    self.bb_val_regs.retain(|_, &mut r| r != dst_reg);
+                    ii += 2;
+                    continue;
+                }
                 self.emit_inst(fid, inst)?;
+                ii += 1;
             }
             self.emit_term(fid, &lbl, bb.id, next_bb, &bb.term, &phi_copies, fused_cmp);
+            self.bb_val_regs.clear();
         }
         if !self.fn_jump_tables.is_empty() {
             self.asm.push_str(&self.fn_jump_tables);
@@ -894,13 +1136,23 @@ impl<'a> Codegen<'a> {
                     let signed = is_signed_ty(ty);
                     let l_sz = self.val_size(fid, lhs);
                     let csf = sz_suf(l_sz);
-                    let l_ea = self.fmt_bss_ea(self.val_addr(fid, lhs));
-                    let _ = writeln!(self.asm, "    move.{csf} {l_ea}, d0");
-                    if let Some(&(rc, _)) = self.fn_consts.get(&rhs) {
-                        let _ = writeln!(self.asm, "    cmpi.{csf} #${:08X}, d0", rc as u32);
+                    let l_reg = if let Some(&r) = self.bb_val_regs.get(&lhs) {
+                        r
                     } else {
-                        let r_ea = self.fmt_bss_ea(self.val_addr(fid, rhs));
-                        let _ = writeln!(self.asm, "    cmp.{csf} {r_ea}, d0");
+                        let l_ea = self.fmt_bss_ea(self.val_addr(fid, lhs));
+                        let _ = writeln!(self.asm, "    move.{csf} {l_ea}, d0");
+                        "d0"
+                    };
+                    if let Some(&(rc, _)) = self.fn_consts.get(&rhs) {
+                        if rc == 0 {
+                            let _ = writeln!(self.asm, "    tst.{csf} {l_reg}");
+                        } else {
+                            let _ =
+                                writeln!(self.asm, "    cmpi.{csf} #${:08X}, {l_reg}", rc as u32);
+                        }
+                    } else {
+                        let r_ea = self.val_ea(fid, rhs);
+                        let _ = writeln!(self.asm, "    cmp.{csf} {r_ea}, {l_reg}");
                     }
                     match (op, signed) {
                         (IrBinOp::Eq, _) => ("beq", "bne"),
@@ -916,7 +1168,7 @@ impl<'a> Codegen<'a> {
                         _ => unreachable!(),
                     }
                 } else {
-                    let c_ea = self.fmt_bss_ea(self.val_addr(fid, *cond));
+                    let c_ea = self.val_ea(fid, *cond);
                     let _ = writeln!(self.asm, "    tst.b {c_ea}");
                     ("bne", "beq")
                 };
@@ -945,10 +1197,10 @@ impl<'a> Codegen<'a> {
                 if let Some(v) = val_opt {
                     let ret_ty = &self.program.functions[fid as usize].ret_ty;
                     let ret_sz = type_size(self.program, ret_ty);
-                    let src = self.val_addr(fid, *v);
                     if ret_sz == 1 || ret_sz == 2 || ret_sz == 4 {
-                        self.emit_load_reg("d0", src, ret_sz, false);
+                        self.emit_load_val_reg("d0", fid, *v, ret_sz, false);
                     } else if ret_sz > 0 {
+                        let src = self.val_addr(fid, *v);
                         self.emit_copy_bytes(self.layout.ret_buf_addr, src, ret_sz);
                     }
                 }
@@ -1014,7 +1266,7 @@ impl<'a> Codegen<'a> {
         };
 
         let discr_sz = self.val_size(fid, sw.discr);
-        let discr_ea = self.fmt_bss_ea(self.val_addr(fid, sw.discr));
+        let discr_ea = self.val_ea(fid, sw.discr);
         let default_lbl = resolve_target(self, sw.default_bb);
 
         let all_u8 = !sw.cases.is_empty()
@@ -1118,18 +1370,27 @@ impl<'a> Codegen<'a> {
             }
             IrInst::StoreLocal { slot, val, ty } => {
                 let sz = type_size(self.program, ty);
-                let s = self.val_addr(fid, *val);
                 if let Some(&r) = self.cur_slot_regs.get(slot) {
-                    self.emit_load_reg(r, s, sz, false);
+                    self.emit_load_val_reg(r, fid, *val, sz, false);
+                    self.bb_val_regs.retain(|_, &mut reg| reg != r);
                 } else {
                     let d = self.slot_addr(fid, *slot);
-                    self.emit_copy_bytes(d, s, sz);
+                    self.emit_copy_val_to_addr(d, fid, *val, sz);
                 }
             }
             IrInst::AddrLocal { dst, slot } => {
-                let a_imm = self.fmt_bss_imm(self.slot_addr(fid, *slot));
+                let off = self.slot_addr(fid, *slot);
                 let d_ea = self.fmt_bss_ea(self.val_addr(fid, *dst));
-                let _ = writeln!(self.asm, "    move.l {a_imm}, {d_ea}");
+                if let Some(disp) = self.bss_a5_disp(off) {
+                    if disp == 0 {
+                        let _ = writeln!(self.asm, "    move.l a5, {d_ea}");
+                    } else {
+                        let _ = writeln!(self.asm, "    lea {disp}(a5), a0\n    move.l a0, {d_ea}");
+                    }
+                } else {
+                    let a_imm = self.fmt_bss_imm(off);
+                    let _ = writeln!(self.asm, "    move.l {a_imm}, {d_ea}");
+                }
             }
             IrInst::AddrGlobal { dst, global } => self.emit_addr_global(fid, *dst, *global),
             IrInst::AddrFn { dst, target } => self.emit_addr_fn(fid, *dst, target),
@@ -1148,8 +1409,8 @@ impl<'a> Codegen<'a> {
             } => self.emit_index_addr(fid, *dst, *base, *index, *elem_size, *len),
             IrInst::MakeSlice { dst, ptr, len, .. } => {
                 let d = self.val_addr(fid, *dst);
-                let p_ea = self.fmt_bss_ea(self.val_addr(fid, *ptr));
-                let l_ea = self.fmt_bss_ea(self.val_addr(fid, *len));
+                let p_ea = self.val_ea(fid, *ptr);
+                let l_ea = self.val_ea(fid, *len);
                 let d_ea = self.fmt_bss_ea(d);
                 let d4_ea = self.fmt_bss_ea(d + 4);
                 let _ = writeln!(self.asm, "    move.l {p_ea}, {d_ea}");
@@ -1294,7 +1555,7 @@ impl<'a> Codegen<'a> {
             } => self.emit_queue_len(fid, *dst, *queue_addr, *elem_size, *capacity),
             IrInst::DelayCycles { cycles } => self.emit_delay_cycles(*cycles),
             IrInst::Assert { cond, .. } | IrInst::Check { cond, .. } => {
-                let c_ea = self.fmt_bss_ea(self.val_addr(fid, *cond));
+                let c_ea = self.val_ea(fid, *cond);
                 let ok = self.fresh_lbl("assert_ok");
                 let _ = writeln!(
                     self.asm,
@@ -1312,6 +1573,55 @@ impl<'a> Codegen<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Attempts to emit `inst` writing its scalar result directly into callee-saved register
+    /// `dst_reg` (eliminating the RAM store + reload of an immediately following `StoreLocal`).
+    fn try_emit_inst_to_reg(
+        &mut self,
+        fid: u32,
+        inst: &IrInst,
+        dst_reg: &'static str,
+    ) -> Result<bool, String> {
+        match inst {
+            IrInst::ConstInt { ty, val, .. } => {
+                let sz = type_size(self.program, ty);
+                let masked = (*val as u32)
+                    & match sz {
+                        1 => 0xFF,
+                        2 => 0xFFFF,
+                        _ => 0xFFFF_FFFF,
+                    };
+                if sz == 4 {
+                    self.emit_load_imm32(dst_reg, masked);
+                } else if masked <= 127 {
+                    let _ = writeln!(self.asm, "    moveq #{masked}, {dst_reg}");
+                } else {
+                    let sf = sz_suf(sz);
+                    let _ = writeln!(
+                        self.asm,
+                        "    moveq #0, {dst_reg}\n    move.{sf} #${masked:08X}, {dst_reg}"
+                    );
+                }
+                Ok(true)
+            }
+            IrInst::ConstBool { val, .. } => {
+                let v = u8::from(*val);
+                let _ = writeln!(self.asm, "    moveq #{v}, {dst_reg}");
+                Ok(true)
+            }
+            IrInst::BinOp {
+                op, lhs, rhs, ty, ..
+            } if matches!(
+                op,
+                IrBinOp::Add | IrBinOp::Sub | IrBinOp::BitAnd | IrBinOp::BitOr | IrBinOp::BitXor
+            ) =>
+            {
+                self.emit_alu_binop_to_reg(fid, dst_reg, *op, *lhs, *rhs, ty);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
 }
 

@@ -7,6 +7,31 @@ use aun_ir::codegen_util::is_signed_ty;
 use aun_ir::{InlineAsmInst, IrType, SlotId, ValueId};
 use std::fmt::Write;
 
+fn clobbers_a5(
+    clobbers: Option<&[String]>,
+    regs: impl IntoIterator<Item = String>,
+    template: Option<&str>,
+) -> bool {
+    if match clobbers {
+        None => true,
+        Some(cs) => cs.iter().any(|r| r.trim().eq_ignore_ascii_case("a5")),
+    } {
+        return true;
+    }
+    if regs
+        .into_iter()
+        .any(|r| r.trim().eq_ignore_ascii_case("a5"))
+    {
+        return true;
+    }
+    if let Some(t) = template
+        && t.to_ascii_lowercase().contains("a5")
+    {
+        return true;
+    }
+    false
+}
+
 impl Codegen<'_> {
     pub(super) fn emit_call(
         &mut self,
@@ -18,9 +43,8 @@ impl Codegen<'_> {
         let callee = &self.program.functions[func as usize];
         for (i, &arg) in args.iter().enumerate() {
             let p_sz = type_size(self.program, &callee.locals[i].ty);
-            let a_addr = self.val_addr(fid, arg);
             let p_addr = self.slot_addr(func, i as SlotId);
-            self.emit_copy_bytes(p_addr, a_addr, p_sz);
+            self.emit_copy_val_to_addr(p_addr, fid, arg, p_sz);
         }
         let target = fn_label(self.program, func);
         let _ = writeln!(self.asm, "    jsr {target}");
@@ -79,8 +103,7 @@ impl Codegen<'_> {
                     let (arg_v, _) = args[i];
                     let pty = &param_tys[i];
                     let sz = type_size(self.program, pty);
-                    let a_addr = self.val_addr(fid, arg_v);
-                    self.emit_load_reg(reg, a_addr, sz, is_signed_ty(pty));
+                    self.emit_load_val_reg(reg, fid, arg_v, sz, is_signed_ty(pty));
                 }
             }
             self.emit_load_ptr("a0", fid, addr);
@@ -110,11 +133,13 @@ impl Codegen<'_> {
                 }
             }
         }
-        let call_reg = ["a6", "a5", "a4", "a3", "a2", "a1", "a0"]
+        // Keep `a5` reserved for biased `.bss`/RAM base addressing.
+        let call_reg = ["a6", "a4", "a3", "a2", "a1", "a0"]
             .into_iter()
             .find(|&r| !used_aregs.iter().any(|u| u == r))
             .ok_or_else(|| "aun-m68k: no free address register for indirect call".to_string())?;
         self.emit_load_ptr(call_reg, fid, addr);
+        let mut deferred_a5: Option<(ValueId, IrType)> = None;
         for (i, &(arg_v, _)) in args.iter().enumerate() {
             let Some(ref sd) = sig_def else {
                 return Err(
@@ -128,11 +153,44 @@ impl Codegen<'_> {
                 ));
             }
             let r = preg.to_ascii_lowercase();
-            let a_addr = self.val_addr(fid, arg_v);
-            let sz = type_size(self.program, pty);
-            self.emit_load_reg(&r, a_addr, sz, is_signed_ty(pty));
+            if r == "a5" {
+                deferred_a5 = Some((arg_v, pty.clone()));
+            } else {
+                let sz = type_size(self.program, pty);
+                self.emit_load_val_reg(&r, fid, arg_v, sz, is_signed_ty(pty));
+            }
+        }
+        if let Some((arg_v, pty)) = deferred_a5 {
+            let sz = type_size(self.program, &pty);
+            self.emit_load_val_reg("a5", fid, arg_v, sz, is_signed_ty(&pty));
         }
         let _ = writeln!(self.asm, "    jsr ({call_reg})");
+        let touched_regs: Vec<String> = sig_def
+            .as_ref()
+            .map(|sd| {
+                sd.params
+                    .iter()
+                    .map(|(_, r)| r.clone())
+                    .chain(sd.ret.iter().map(|(_, r)| r.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let need_reload_a5 = !is_aun_fn_ptr
+            && clobbers_a5(
+                sig_def.as_ref().and_then(|sd| sd.clobbers.as_deref()),
+                touched_regs,
+                None,
+            );
+        let ret_is_a5 = sig_def
+            .as_ref()
+            .and_then(|sd| sd.ret.as_ref())
+            .is_some_and(|(_, r)| r.trim().eq_ignore_ascii_case("a5"));
+        if need_reload_a5 {
+            if dst.is_some() && ret_is_a5 {
+                let _ = writeln!(self.asm, "    move.l a5, d0");
+            }
+            self.emit_load_a5_base();
+        }
         if let Some(d_vid) = dst
             && let Some(ref sd) = sig_def
             && let Some((rty, rreg)) = &sd.ret
@@ -144,7 +202,7 @@ impl Codegen<'_> {
                     self.emit_copy_bytes(d_addr, self.layout.ret_buf_addr, ret_sz);
                 }
             } else {
-                let r = if rreg.is_empty() {
+                let r = if rreg.is_empty() || (need_reload_a5 && ret_is_a5) {
                     "d0".to_string()
                 } else {
                     rreg.to_ascii_lowercase()
@@ -163,6 +221,7 @@ impl Codegen<'_> {
         args: &[ValueId],
     ) -> Result<(), String> {
         let ef = self.program.externs[extern_fn as usize].clone();
+        let mut deferred_a5: Option<(ValueId, IrType)> = None;
         for (i, &arg) in args.iter().enumerate() {
             let (_, pty, preg) = &ef.params[i];
             if preg.is_empty() {
@@ -172,19 +231,43 @@ impl Codegen<'_> {
                 ));
             }
             let r = preg.to_ascii_lowercase();
-            let a_addr = self.val_addr(fid, arg);
-            let sz = type_size(self.program, pty);
-            self.emit_load_reg(&r, a_addr, sz, is_signed_ty(pty));
+            if r == "a5" {
+                deferred_a5 = Some((arg, pty.clone()));
+            } else {
+                let sz = type_size(self.program, pty);
+                self.emit_load_val_reg(&r, fid, arg, sz, is_signed_ty(pty));
+            }
+        }
+        if let Some((arg, pty)) = deferred_a5 {
+            let sz = type_size(self.program, &pty);
+            self.emit_load_val_reg("a5", fid, arg, sz, is_signed_ty(&pty));
         }
         if let Some(fixed) = ef.fixed_addr {
             let _ = writeln!(self.asm, "    jsr ${fixed:08X}.L");
         } else {
             let _ = writeln!(self.asm, "    jsr {}", ef.name);
         }
+        let touched_regs: Vec<String> = ef
+            .params
+            .iter()
+            .map(|(_, _, r)| r.clone())
+            .chain(ef.ret.iter().map(|(_, r)| r.clone()))
+            .collect();
+        let need_reload_a5 = clobbers_a5(ef.clobbers.as_deref(), touched_regs, None);
+        let ret_is_a5 = ef
+            .ret
+            .as_ref()
+            .is_some_and(|(_, r)| r.trim().eq_ignore_ascii_case("a5"));
+        if need_reload_a5 {
+            if dst.is_some() && ret_is_a5 {
+                let _ = writeln!(self.asm, "    move.l a5, d0");
+            }
+            self.emit_load_a5_base();
+        }
         if let Some(d_vid) = dst
             && let Some((rty, rreg)) = &ef.ret
         {
-            let r = if rreg.is_empty() {
+            let r = if rreg.is_empty() || (need_reload_a5 && ret_is_a5) {
                 "d0".to_string()
             } else {
                 rreg.to_ascii_lowercase()
@@ -204,7 +287,7 @@ impl Codegen<'_> {
         machine_id: u32,
     ) {
         let tag_off = self.program.machines[machine_id as usize].tag_offset as u32;
-        let p_ea = self.fmt_bss_ea(self.val_addr(fid, machine_addr));
+        let p_ea = self.val_ea(fid, machine_addr);
         let d_ea = self.fmt_bss_ea(self.val_addr(fid, dst));
         let _ = writeln!(self.asm, "    movea.l {p_ea}, a0");
         if tag_off != 0 {
@@ -224,7 +307,7 @@ impl Codegen<'_> {
         let m = &self.program.machines[machine_id as usize];
         let tag_off = m.tag_offset as u32;
         let payload_off = m.payload_offset;
-        let p_ea = self.fmt_bss_ea(self.val_addr(fid, machine_addr));
+        let p_ea = self.val_ea(fid, machine_addr);
         let _ = writeln!(self.asm, "    movea.l {p_ea}, a0");
         if tag_off != 0 {
             let _ = writeln!(self.asm, "    adda.l #${tag_off:08X}, a0");
@@ -232,16 +315,17 @@ impl Codegen<'_> {
         let _ = writeln!(self.asm, "    move.b #${to_state:02X}, (a0)");
         for &(off, fv, ref fty) in field_vals {
             let fsz = type_size(self.program, fty);
-            let fva_ea = self.fmt_bss_ea(self.val_addr(fid, fv));
             let total_off = (payload_off + off) as u32;
             let _ = writeln!(
                 self.asm,
                 "    movea.l {p_ea}, a0\n    adda.l #${total_off:08X}, a0"
             );
             if fsz == 1 {
+                let fva_ea = self.val_ea(fid, fv);
                 let _ = writeln!(self.asm, "    move.b {fva_ea}, (a0)");
             } else {
                 // Byte-by-byte copy avoids 68000 Address Error traps when payload_off+off is odd.
+                let fva_ea = self.fmt_bss_ea(self.val_addr(fid, fv));
                 let _ = writeln!(self.asm, "    lea {fva_ea}, a1");
                 for _ in 0..fsz {
                     let _ = writeln!(self.asm, "    move.b (a1)+, (a0)+");
@@ -269,7 +353,7 @@ impl Codegen<'_> {
             return;
         }
         let tag_off = m.tag_offset as u32;
-        let p_ea = self.fmt_bss_ea(self.val_addr(fid, machine_addr));
+        let p_ea = self.val_ea(fid, machine_addr);
         let done_lbl = self.fresh_lbl("sdisp_done");
         let _ = writeln!(self.asm, "    movea.l {p_ea}, a0");
         if tag_off != 0 {
@@ -358,9 +442,8 @@ impl Codegen<'_> {
         let _ = writeln!(self.asm, "    move.l {p_ea}, {self_dst_ea}");
         for (i, &arg) in args.iter().enumerate() {
             let p_sz = type_size(self.program, &callee.locals[i + 1].ty);
-            let a_addr = self.val_addr(fid, arg);
             let p_addr = self.slot_addr(callee_id, (i + 1) as SlotId);
-            self.emit_copy_bytes(p_addr, a_addr, p_sz);
+            self.emit_copy_val_to_addr(p_addr, fid, arg, p_sz);
         }
         let target = fn_label(self.program, callee_id);
         let _ = writeln!(self.asm, "    jsr {target}");
@@ -419,15 +502,24 @@ impl Codegen<'_> {
             inputs,
             outputs,
             dst,
+            clobbers,
             ..
         } = asm;
-        // Each M68k `emit_load_reg` only modifies its own target register, so loading
-        // multiple inputs in sequence is free of cross-register clobbers.
+        // Load all non-`a5` inputs first while `a5` still holds the `.bss`/RAM base pointer,
+        // then load any `a5` input last.
+        let mut deferred_a5: Option<(ValueId, IrType)> = None;
         for (reg, val, ty) in inputs {
             let r = reg.to_ascii_lowercase();
-            let sz = type_size(self.program, ty);
-            let addr = self.val_addr(fid, *val);
-            self.emit_load_reg(&r, addr, sz, is_signed_ty(ty));
+            if r == "a5" {
+                deferred_a5 = Some((*val, ty.clone()));
+            } else {
+                let sz = type_size(self.program, ty);
+                self.emit_load_val_reg(&r, fid, *val, sz, is_signed_ty(ty));
+            }
+        }
+        if let Some((val, ty)) = deferred_a5 {
+            let sz = type_size(self.program, &ty);
+            self.emit_load_val_reg("a5", fid, val, sz, is_signed_ty(&ty));
         }
         for line in template.lines() {
             let t = line.trim();
@@ -435,19 +527,40 @@ impl Codegen<'_> {
                 let _ = writeln!(self.asm, "    {t}");
             }
         }
+        let touched_regs: Vec<String> = inputs
+            .iter()
+            .map(|(r, _, _)| r.clone())
+            .chain(outputs.iter().map(|(r, _, _)| r.clone()))
+            .chain(dst.iter().map(|(r, _, _)| r.clone()))
+            .collect();
+        let need_reload_a5 = clobbers_a5(clobbers.as_deref(), touched_regs, Some(template));
+        // Push output registers BEFORE reloading `a5` or storing `dst` (which may clobber `d0`/`a5`).
+        if !outputs.is_empty() {
+            for (reg, _, _) in outputs.iter().rev() {
+                let r = reg.to_ascii_lowercase();
+                let _ = writeln!(self.asm, "    move.l {r}, -(sp)");
+            }
+        }
+        let dst_is_a5 = dst
+            .as_ref()
+            .is_some_and(|(r, _, _)| r.trim().eq_ignore_ascii_case("a5"));
+        if need_reload_a5 {
+            if dst_is_a5 {
+                let _ = writeln!(self.asm, "    move.l a5, d0");
+            }
+            self.emit_load_a5_base();
+        }
         if let Some((reg, out_v, ty)) = dst {
-            let r = reg.to_ascii_lowercase();
+            let r = if need_reload_a5 && dst_is_a5 {
+                "d0".to_string()
+            } else {
+                reg.to_ascii_lowercase()
+            };
             let sz = type_size(self.program, ty);
             let d = self.val_addr(fid, *out_v);
             self.emit_store_reg(&r, d, sz);
         }
         if !outputs.is_empty() {
-            // Push all output registers (4 bytes each to keep SP even-aligned) before
-            // clobbering d0/a0 to materialize each lvalue pointer and store.
-            for (reg, _, _) in outputs.iter().rev() {
-                let r = reg.to_ascii_lowercase();
-                let _ = writeln!(self.asm, "    move.l {r}, -(sp)");
-            }
             for (_, addr_v, ty) in outputs {
                 let sz = type_size(self.program, ty);
                 let sf = sz_suf(sz);
@@ -507,10 +620,9 @@ impl Codegen<'_> {
         capacity: u16,
     ) {
         let bitmap_off = u32::from(elem_size) * u32::from(capacity);
-        let h_addr = self.val_addr(fid, handle);
         let h_sz = self.val_size(fid, handle);
         let done_lbl = self.fresh_lbl("pfree_dn");
-        self.emit_load_reg("d0", h_addr, h_sz, false);
+        self.emit_load_val_reg("d0", fid, handle, h_sz, false);
         if self.opts.check_bounds {
             let ok_rng = self.fresh_lbl("pfree_rng");
             let _ = writeln!(
@@ -554,10 +666,9 @@ impl Codegen<'_> {
         capacity: u16,
     ) {
         let bitmap_off = u32::from(elem_size) * u32::from(capacity);
-        let h_addr = self.val_addr(fid, handle);
         let h_sz = self.val_size(fid, handle);
         let d_ea = self.fmt_bss_ea(self.val_addr(fid, dst));
-        self.emit_load_reg("d0", h_addr, h_sz, false);
+        self.emit_load_val_reg("d0", fid, handle, h_sz, false);
         self.emit_load_ptr("a0", fid, pool_addr);
         if self.opts.check_bounds {
             let ok_rng = self.fresh_lbl("pelem_rng");

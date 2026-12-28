@@ -162,6 +162,10 @@ pub fn compute_layout(
     let mut rom_inits = HashMap::new();
     let mut ram_inits = Vec::new();
     let mut data_bytes: Vec<u8> = Vec::new();
+    // Defer main-RAM/`.bss` globals until after Uchiguri function frames and sort them by
+    // ascending size so hot frames and small scalar/struct globals stay inside the 64 KiB
+    // `d16(a5)` base-relative window even when a program declares >64 KiB framebuffers/arrays.
+    let mut pending_ram_globals: Vec<(usize, u32, u32, Option<Vec<u8>>)> = Vec::new();
 
     for (idx, g) in program.globals.iter().enumerate() {
         if let Some(fixed) = g.fixed_addr {
@@ -189,64 +193,47 @@ pub fn compute_layout(
                 data_bytes.extend_from_slice(&init);
                 global_locs.insert(idx, GlobalLoc::Data(off));
             } else {
-                let a = align_up(ram_cur, align);
-                if u64::from(a) + u64::from(sz) > u64::from(ram_limit) + 1 {
-                    return Err(format!(
-                        "global `{}` ({sz}B) overflows .bss RAM budget (0x{ram_limit:06X})",
-                        g.name
-                    ));
-                }
-                ram_cur = a + sz;
-                global_locs.insert(idx, GlobalLoc::Bss(a));
+                pending_ram_globals.push((idx, sz, align, None));
             }
             continue;
         }
-        let addr = match g.space.as_deref() {
+        let named_non_main = match g.space.as_deref() {
             Some(sp_name)
                 if sp_name != "Ram"
                     && sp_name != "WorkRam"
                     && sp_name != "MainRam"
                     && sp_name != "WRam" =>
             {
-                if let Some(&(s, e)) = named_spaces.get(sp_name) {
-                    let cur = named_cursors.entry(sp_name.to_string()).or_insert(s);
-                    let a = align_up(*cur, align);
-                    if a + sz > e + 1 {
-                        return Err(format!(
-                            "global `{}` ({sz}B) overflows space `{sp_name}` (0x{s:06X}..0x{e:06X})",
-                            g.name
-                        ));
-                    }
-                    *cur = a + sz;
-                    a
-                } else {
-                    let a = align_up(ram_cur, align);
-                    if a + sz > ram_limit + 1 {
-                        return Err(format!(
-                            "global `{}` ({sz}B) overflows Ram (0x{ram_start:06X}..0x{ram_limit:06X})",
-                            g.name
-                        ));
-                    }
-                    ram_cur = a + sz;
-                    a
-                }
+                named_spaces.get(sp_name).copied().map(|b| (sp_name, b))
             }
-            _ => {
-                let a = align_up(ram_cur, align);
-                if a + sz > ram_limit + 1 {
-                    return Err(format!(
-                        "global `{}` ({sz}B) overflows Ram (0x{ram_start:06X}..0x{ram_limit:06X})",
-                        g.name
-                    ));
-                }
-                ram_cur = a + sz;
-                a
-            }
+            _ => None,
         };
-        global_locs.insert(idx, GlobalLoc::Ram(addr));
-        let init = eval_init_bytes_be(program, g);
-        if !is_zero_bytes(&init) {
-            ram_inits.push(RamInit { addr, bytes: init });
+        if let Some((sp_name, (s, e))) = named_non_main {
+            let cur = named_cursors.entry(sp_name.to_string()).or_insert(s);
+            let a = align_up(*cur, align);
+            if a + sz > e + 1 {
+                return Err(format!(
+                    "global `{}` ({sz}B) overflows space `{sp_name}` (0x{s:06X}..0x{e:06X})",
+                    g.name
+                ));
+            }
+            *cur = a + sz;
+            global_locs.insert(idx, GlobalLoc::Ram(a));
+            let init = eval_init_bytes_be(program, g);
+            if !is_zero_bytes(&init) {
+                ram_inits.push(RamInit {
+                    addr: a,
+                    bytes: init,
+                });
+            }
+        } else {
+            let init = eval_init_bytes_be(program, g);
+            let init_opt = if is_zero_bytes(&init) {
+                None
+            } else {
+                Some(init)
+            };
+            pending_ram_globals.push((idx, sz, align, init_opt));
         }
     }
     if x68k_exec && (data_bytes.len() & 1) != 0 {
@@ -392,6 +379,30 @@ pub fn compute_layout(
                 &mut ram_peak,
                 &mut visiting,
             )?;
+        }
+    }
+
+    // Place main-RAM/`.bss` globals after Uchiguri function frames, smallest first, so small
+    // scalar/struct globals remain in the 64 KiB `d16(a5)` range ahead of large buffers.
+    pending_ram_globals.sort_by_key(|&(_, sz, _, _)| sz);
+    for (idx, sz, align, init_opt) in pending_ram_globals {
+        let g = &program.globals[idx];
+        let a = align_up(ram_peak, align);
+        if u64::from(a) + u64::from(sz) > u64::from(ram_limit) + 1 {
+            return Err(format!(
+                "global `{}` ({sz}B) overflows {} (0x{ram_start:06X}..0x{ram_limit:06X})",
+                g.name,
+                if x68k_exec { ".bss RAM budget" } else { "Ram" }
+            ));
+        }
+        ram_peak = a + sz;
+        if x68k_exec {
+            global_locs.insert(idx, GlobalLoc::Bss(a));
+        } else {
+            global_locs.insert(idx, GlobalLoc::Ram(a));
+            if let Some(bytes) = init_opt {
+                ram_inits.push(RamInit { addr: a, bytes });
+            }
         }
     }
 

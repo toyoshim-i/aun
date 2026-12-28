@@ -17,9 +17,8 @@ impl Codegen<'_> {
     ) {
         let sz = base.byte_size();
         let d = self.val_addr(fid, dst);
-        let v = self.val_addr(fid, val);
         let v_sz = self.val_size(fid, val);
-        self.emit_load_reg("d0", v, v_sz, base.is_signed());
+        self.emit_load_val_reg("d0", fid, val, v_sz, base.is_signed());
         if frac_bits > 0 {
             let mn = if base.is_signed() { "asr" } else { "lsr" };
             self.emit_shift_reg_l("d0", mn, frac_bits);
@@ -36,7 +35,7 @@ impl Codegen<'_> {
         ty: &IrType,
     ) {
         let sz = type_size(self.program, ty);
-        let s_ea = self.fmt_bss_ea(self.val_addr(fid, val));
+        let s_ea = self.val_ea(fid, val);
         let d_ea = self.fmt_bss_ea(self.val_addr(fid, dst));
         let sf = sz_suf(sz);
         match op {
@@ -72,18 +71,17 @@ impl Codegen<'_> {
     ) {
         let from_sz = type_size(self.program, from_ty);
         let to_sz = type_size(self.program, to_ty);
-        let s = self.val_addr(fid, val);
         let d = self.val_addr(fid, dst);
         match (from_ty, to_ty) {
             (IrType::Int(_), IrType::Fixed { frac_bits, .. }) => {
-                self.emit_load_reg("d0", s, from_sz, is_signed_ty(from_ty));
+                self.emit_load_val_reg("d0", fid, val, from_sz, is_signed_ty(from_ty));
                 if *frac_bits > 0 {
                     self.emit_shift_reg_l("d0", "lsl", *frac_bits);
                 }
                 self.emit_store_reg("d0", d, to_sz);
             }
             (IrType::Fixed { base, frac_bits }, IrType::Int(_)) => {
-                self.emit_load_reg("d0", s, from_sz, base.is_signed());
+                self.emit_load_val_reg("d0", fid, val, from_sz, base.is_signed());
                 if *frac_bits > 0 {
                     let mn = if base.is_signed() { "asr" } else { "lsr" };
                     self.emit_shift_reg_l("d0", mn, *frac_bits);
@@ -97,7 +95,7 @@ impl Codegen<'_> {
                 },
                 IrType::Fixed { frac_bits: f2, .. },
             ) => {
-                self.emit_load_reg("d0", s, from_sz, b1.is_signed());
+                self.emit_load_val_reg("d0", fid, val, from_sz, b1.is_signed());
                 if f2 > f1 {
                     self.emit_shift_reg_l("d0", "lsl", f2 - f1);
                 } else if f1 > f2 {
@@ -107,10 +105,10 @@ impl Codegen<'_> {
                 self.emit_store_reg("d0", d, to_sz);
             }
             (IrType::Bool, IrType::Bool) => {
-                self.emit_copy_bytes(d, s, 1);
+                self.emit_copy_val_to_addr(d, fid, val, 1);
             }
             (_, IrType::Bool) => {
-                let s_ea = self.fmt_bss_ea(s);
+                let s_ea = self.val_ea(fid, val);
                 let d_ea = self.fmt_bss_ea(d);
                 let sf = sz_suf(from_sz);
                 let _ = writeln!(
@@ -119,9 +117,90 @@ impl Codegen<'_> {
                 );
             }
             _ => {
-                self.emit_load_reg("d0", s, from_sz, is_signed_ty(from_ty));
+                self.emit_load_val_reg("d0", fid, val, from_sz, is_signed_ty(from_ty));
                 self.emit_store_reg("d0", d, to_sz);
             }
+        }
+    }
+
+    /// Emits `Add`/`Sub`/`BitAnd`/`BitOr`/`BitXor` writing directly into `dst_reg`
+    /// (in-place on `dst_reg` when `lhs` already resides in `dst_reg`).
+    pub(super) fn emit_alu_binop_to_reg(
+        &mut self,
+        fid: u32,
+        dst_reg: &'static str,
+        op: IrBinOp,
+        lhs: ValueId,
+        rhs: ValueId,
+        ty: &IrType,
+    ) {
+        let sz = type_size(self.program, ty);
+        let sf = sz_suf(sz);
+        let l_reg = self.bb_val_regs.get(&lhs).copied();
+        let r_reg = self.bb_val_regs.get(&rhs).copied();
+        let l_ea = self.val_ea(fid, lhs);
+        let r_ea = self.val_ea(fid, rhs);
+
+        let acc = if l_reg == Some(dst_reg) || r_reg != Some(dst_reg) {
+            if l_reg != Some(dst_reg) {
+                if sz < 4 {
+                    let _ = writeln!(self.asm, "    moveq #0, {dst_reg}");
+                }
+                let _ = writeln!(self.asm, "    move.{sf} {l_ea}, {dst_reg}");
+            }
+            dst_reg
+        } else {
+            let _ = writeln!(self.asm, "    move.{sf} {l_ea}, d0");
+            "d0"
+        };
+
+        if let Some(&(rc, _)) = self.fn_consts.get(&rhs) {
+            let rc32 = rc as u32;
+            match op {
+                IrBinOp::Add if (1..=8).contains(&rc32) => {
+                    let _ = writeln!(self.asm, "    addq.{sf} #{rc32}, {acc}");
+                }
+                IrBinOp::Sub if (1..=8).contains(&rc32) => {
+                    let _ = writeln!(self.asm, "    subq.{sf} #{rc32}, {acc}");
+                }
+                IrBinOp::Add => {
+                    let _ = writeln!(self.asm, "    addi.{sf} #${rc32:08X}, {acc}");
+                }
+                IrBinOp::Sub => {
+                    let _ = writeln!(self.asm, "    subi.{sf} #${rc32:08X}, {acc}");
+                }
+                IrBinOp::BitAnd => {
+                    let _ = writeln!(self.asm, "    andi.{sf} #${rc32:08X}, {acc}");
+                }
+                IrBinOp::BitOr => {
+                    let _ = writeln!(self.asm, "    ori.{sf} #${rc32:08X}, {acc}");
+                }
+                IrBinOp::BitXor => {
+                    let _ = writeln!(self.asm, "    eori.{sf} #${rc32:08X}, {acc}");
+                }
+                _ => unreachable!(),
+            }
+        } else if op == IrBinOp::BitXor {
+            if let Some(rr) = r_reg {
+                let _ = writeln!(self.asm, "    eor.{sf} {rr}, {acc}");
+            } else {
+                let _ = writeln!(self.asm, "    move.{sf} {r_ea}, d1\n    eor.{sf} d1, {acc}");
+            }
+        } else {
+            let mn = match op {
+                IrBinOp::Add => "add",
+                IrBinOp::Sub => "sub",
+                IrBinOp::BitAnd => "and",
+                _ => "or",
+            };
+            let _ = writeln!(self.asm, "    {mn}.{sf} {r_ea}, {acc}");
+        }
+
+        if acc != dst_reg {
+            if sz < 4 {
+                let _ = writeln!(self.asm, "    moveq #0, {dst_reg}");
+            }
+            let _ = writeln!(self.asm, "    move.{sf} {acc}, {dst_reg}");
         }
     }
 
@@ -135,11 +214,9 @@ impl Codegen<'_> {
         ty: &IrType,
     ) -> Result<(), String> {
         let sz = type_size(self.program, ty);
-        let l = self.val_addr(fid, lhs);
-        let r = self.val_addr(fid, rhs);
         let d = self.val_addr(fid, dst);
-        let l_ea = self.fmt_bss_ea(l);
-        let r_ea = self.fmt_bss_ea(r);
+        let l_ea = self.val_ea(fid, lhs);
+        let r_ea = self.val_ea(fid, rhs);
         let d_ea = self.fmt_bss_ea(d);
         let signed = is_signed_ty(ty);
         let sf = sz_suf(sz);
@@ -184,6 +261,8 @@ impl Codegen<'_> {
                 let _ = writeln!(self.asm, "    move.{sf} {l_ea}, d0");
                 if let Some(&(rc, _)) = self.fn_consts.get(&rhs) {
                     let _ = writeln!(self.asm, "    eori.{sf} #${:08X}, d0", rc as u32);
+                } else if let Some(&rr) = self.bb_val_regs.get(&rhs) {
+                    let _ = writeln!(self.asm, "    eor.{sf} {rr}, d0");
                 } else {
                     let _ = writeln!(self.asm, "    move.{sf} {r_ea}, d1\n    eor.{sf} d1, d0");
                 }
@@ -202,7 +281,7 @@ impl Codegen<'_> {
                 {
                     let sh = rc as u8;
                     if sh == 0 {
-                        self.emit_copy_bytes(d, l, sz);
+                        self.emit_copy_val_to_addr(d, fid, lhs, sz);
                     } else if sz == 4 && sh == 16 {
                         let _ = writeln!(self.asm, "    move.l {l_ea}, d0");
                         if op == IrBinOp::Shl {
@@ -233,7 +312,7 @@ impl Codegen<'_> {
                 } else {
                     let _ = writeln!(self.asm, "    move.{sf} {l_ea}, d0");
                     let r_sz = self.val_size(fid, rhs);
-                    self.emit_load_reg("d1", r, r_sz, false);
+                    self.emit_load_val_reg("d1", fid, rhs, r_sz, false);
                     let _ = writeln!(self.asm, "    {mn}.{sf} d1, d0\n    move.{sf} d0, {d_ea}");
                 }
             }
@@ -242,8 +321,8 @@ impl Codegen<'_> {
                     IrType::Fixed { frac_bits, .. } => *frac_bits,
                     _ => 0,
                 };
-                self.emit_load_reg("d0", l, sz, signed);
-                self.emit_load_reg("d1", r, sz, signed);
+                self.emit_load_val_reg("d0", fid, lhs, sz, signed);
+                self.emit_load_val_reg("d1", fid, rhs, sz, signed);
                 if frac_bits > 0 && sz == 4 {
                     self.emit_fixed_mul32(frac_bits, signed, op == IrBinOp::MulFixedTrunc);
                 } else if sz == 4 {
@@ -274,12 +353,12 @@ impl Codegen<'_> {
                 };
                 if frac_bits == 0
                     && let Some(&(rc, _)) = self.fn_consts.get(&rhs)
-                    && self.try_emit_const_div_rem(op == IrBinOp::Rem, sz, signed, l, d, rc)
+                    && self.try_emit_const_div_rem(op == IrBinOp::Rem, sz, signed, fid, lhs, d, rc)
                 {
                     return Ok(());
                 }
-                self.emit_load_reg("d0", l, sz, signed);
-                self.emit_load_reg("d1", r, sz, signed);
+                self.emit_load_val_reg("d0", fid, lhs, sz, signed);
+                self.emit_load_val_reg("d1", fid, rhs, sz, signed);
                 if op == IrBinOp::Div && frac_bits > 0 && sz == 4 {
                     self.emit_fixed_div32(frac_bits, signed);
                 } else if sz == 4 || (op == IrBinOp::Div && frac_bits > 0) {
@@ -321,11 +400,20 @@ impl Codegen<'_> {
                     (IrBinOp::Ge, true) => "sge",
                     _ => unreachable!(),
                 };
-                let _ = writeln!(self.asm, "    move.{csf} {l_ea}, d0");
-                if let Some(&(rc, _)) = self.fn_consts.get(&rhs) {
-                    let _ = writeln!(self.asm, "    cmpi.{csf} #${:08X}, d0", rc as u32);
+                let l_reg = if let Some(&lr) = self.bb_val_regs.get(&lhs) {
+                    lr
                 } else {
-                    let _ = writeln!(self.asm, "    cmp.{csf} {r_ea}, d0");
+                    let _ = writeln!(self.asm, "    move.{csf} {l_ea}, d0");
+                    "d0"
+                };
+                if let Some(&(rc, _)) = self.fn_consts.get(&rhs) {
+                    if rc == 0 {
+                        let _ = writeln!(self.asm, "    tst.{csf} {l_reg}");
+                    } else {
+                        let _ = writeln!(self.asm, "    cmpi.{csf} #${:08X}, {l_reg}", rc as u32);
+                    }
+                } else {
+                    let _ = writeln!(self.asm, "    cmp.{csf} {r_ea}, {l_reg}");
                 }
                 let _ = writeln!(
                     self.asm,
@@ -338,17 +426,19 @@ impl Codegen<'_> {
 
     /// Emits strength-reduced constant integer division/remainder (identity, power-of-2
     /// shift/mask, or Granlund-Montgomery 32-bit magic multiplication via `aun_ir::const_div`).
+    #[allow(clippy::too_many_arguments)]
     fn try_emit_const_div_rem(
         &mut self,
         is_rem: bool,
         sz: u16,
         signed: bool,
-        l_addr: u32,
+        fid: u32,
+        lhs: ValueId,
         d_addr: u32,
         rc: u64,
     ) -> bool {
         let sf = sz_suf(sz);
-        let l_ea = self.fmt_bss_ea(l_addr);
+        let l_ea = self.val_ea(fid, lhs);
         let d_ea = self.fmt_bss_ea(d_addr);
 
         if !signed {
@@ -364,7 +454,7 @@ impl Codegen<'_> {
                 if is_rem {
                     let _ = writeln!(self.asm, "    clr.{sf} {d_ea}");
                 } else {
-                    self.emit_copy_bytes(d_addr, l_addr, sz);
+                    self.emit_copy_val_to_addr(d_addr, fid, lhs, sz);
                 }
                 return true;
             }
@@ -433,7 +523,7 @@ impl Codegen<'_> {
             if is_rem {
                 let _ = writeln!(self.asm, "    clr.{sf} {d_ea}");
             } else {
-                self.emit_copy_bytes(d_addr, l_addr, sz);
+                self.emit_copy_val_to_addr(d_addr, fid, lhs, sz);
             }
             return true;
         }

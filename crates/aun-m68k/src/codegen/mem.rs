@@ -155,8 +155,16 @@ impl Codegen<'_> {
                 let _ = writeln!(self.asm, "    move.l {imm}, {d_ea}");
             }
             GlobalLoc::Bss(off) => {
-                let imm = self.fmt_bss_imm(off);
-                let _ = writeln!(self.asm, "    move.l {imm}, {d_ea}");
+                if let Some(disp) = self.bss_a5_disp(off) {
+                    if disp == 0 {
+                        let _ = writeln!(self.asm, "    move.l a5, {d_ea}");
+                    } else {
+                        let _ = writeln!(self.asm, "    lea {disp}(a5), a0\n    move.l a0, {d_ea}");
+                    }
+                } else {
+                    let imm = self.fmt_bss_imm(off);
+                    let _ = writeln!(self.asm, "    move.l {imm}, {d_ea}");
+                }
             }
             GlobalLoc::Rom(gid) => {
                 let _ = writeln!(
@@ -213,12 +221,11 @@ impl Codegen<'_> {
         elem_size: u16,
         len: u32,
     ) {
-        let idx_a = self.val_addr(fid, index);
         let idx_sz = self.val_size(fid, index);
         let idx_signed = self.fn_val_signed.get(&index).copied().unwrap_or(false);
         let d_ea = self.fmt_bss_ea(self.val_addr(fid, dst));
         self.emit_load_ptr("a0", fid, base);
-        self.emit_load_reg("d0", idx_a, idx_sz, idx_signed);
+        self.emit_load_val_reg("d0", fid, index, idx_sz, idx_signed);
         if self.opts.check_bounds && len > 0 {
             // Unsigned compare against `len` catches both negative signed indices
             // (sign-extended to >= 0x8000_0000) and indices >= len in one branch.
@@ -286,15 +293,17 @@ impl Codegen<'_> {
     ) {
         let sz = type_size(self.program, ty);
         let v_addr = self.val_addr(fid, val);
-        let v_ea = self.fmt_bss_ea(v_addr);
-        let even_ok = self.fn_even_ptrs.contains(&addr) && (v_addr & 1) == 0;
+        let even_ok = self.fn_even_ptrs.contains(&addr)
+            && (self.bb_val_regs.contains_key(&val) || (v_addr & 1) == 0);
         self.emit_load_ptr("a0", fid, addr);
         if sz == 1 || ((sz == 2 || sz == 4) && (volatile || even_ok)) {
             let s = sz_suf(sz);
+            let v_ea = self.val_ea(fid, val);
             let _ = writeln!(self.asm, "    move.{s} {v_ea}, (a0)");
         } else {
             // Fall back to byte-by-byte copy when alignment is not proven even to avoid
             // 68000 odd-address word/long Address Error traps.
+            let v_ea = self.fmt_bss_ea(v_addr);
             let _ = writeln!(self.asm, "    lea {v_ea}, a1");
             for _ in 0..sz {
                 let _ = writeln!(self.asm, "    move.b (a1)+, (a0)+");
@@ -403,7 +412,7 @@ impl Codegen<'_> {
                 let rep = b32 | (b32 << 8) | (b32 << 16) | (b32 << 24);
                 self.emit_load_imm32("d1", rep);
             } else {
-                let v_ea = self.fmt_bss_ea(self.val_addr(fid, val));
+                let v_ea = self.val_ea(fid, val);
                 let _ = writeln!(
                     self.asm,
                     "    move.b {v_ea}, d1\n    move.b d1, d2\n    lsl.w #8, d1\n    move.b d2, d1\n    move.w d1, d2\n    swap d1\n    move.w d2, d1"
@@ -437,7 +446,7 @@ impl Codegen<'_> {
                     let _ = writeln!(self.asm, "    clr.b (a0)+");
                 }
             } else {
-                let v_ea = self.fmt_bss_ea(self.val_addr(fid, val));
+                let v_ea = self.val_ea(fid, val);
                 let _ = writeln!(self.asm, "    move.b {v_ea}, d1");
                 for _ in 0..len {
                     let _ = writeln!(self.asm, "    move.b d1, (a0)+");
@@ -447,7 +456,7 @@ impl Codegen<'_> {
             let lbl = self.fresh_lbl("mset");
             let cnt = len - 1;
             if !is_zero {
-                let v_ea = self.fmt_bss_ea(self.val_addr(fid, val));
+                let v_ea = self.val_ea(fid, val);
                 let _ = writeln!(self.asm, "    move.b {v_ea}, d1");
             }
             if cnt <= 127 {
