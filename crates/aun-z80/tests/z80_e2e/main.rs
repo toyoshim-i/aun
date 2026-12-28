@@ -29,6 +29,7 @@ mod opt_misc_7;
 mod opt_misc_8;
 mod overlay_asm;
 mod overlay_asm_2;
+mod overlay_clone_opt;
 
 #[path = "../support/tracking_bench.rs"]
 mod tracking_bench;

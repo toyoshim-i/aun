@@ -231,7 +231,7 @@ fn prepare_z80_mir<'a>(
             }
         }
     }
-    let excluded_for_hook = prep.excluded_private_fns.clone();
+    prep.internalize_whole_program_pub_fns = is_whole_program_bin;
     let mut prepared = aun_ir::pipeline::prepare_with_cost_model_and_hook(
         program,
         aun_ir::TargetArch::Z80,
@@ -239,13 +239,6 @@ fn prepare_z80_mir<'a>(
         &crate::cost_model::Z80CostModel,
         |prog| {
             crate::loop_opt::optimize_z80_specific_mir(prog, is_release);
-            if is_whole_program_bin
-                && analysis::internalize_whole_program_pub_fns(prog, &excluded_for_hook)
-            {
-                let mut scfg = aun_ir::opt::OptConfig::for_target(prog.target.as_ref());
-                scfg.excluded_private_fns = excluded_for_hook.clone();
-                aun_ir::slice_params::split_slice_params(prog, &scfg);
-            }
         },
     );
     if is_release {

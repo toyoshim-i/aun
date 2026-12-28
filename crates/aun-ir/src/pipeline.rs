@@ -408,6 +408,9 @@ pub struct PrepareOptions {
     pub excluded_private_fns: Vec<u32>,
     /// Override whether `eliminate_dead_whole_program_bin` runs (`None` uses the profile default).
     pub whole_program_bin_dce: Option<bool>,
+    /// Internalize unexported whole-program `pub fn` helpers with `>= 3` args or slice params
+    /// before `split_slice_params`, overlay cloning, and loop optimization (#404, #972).
+    pub internalize_whole_program_pub_fns: bool,
 }
 
 impl PrepareOptions {
@@ -434,6 +437,7 @@ impl PrepareOptions {
             excluded_private_globals: Vec::new(),
             excluded_private_fns: Vec::new(),
             whole_program_bin_dce: None,
+            internalize_whole_program_pub_fns: false,
         }
     }
 }
@@ -577,9 +581,55 @@ where
         });
     }
 
+    if opts.internalize_whole_program_pub_fns {
+        crate::opt::internalize_whole_program_pub_fns(&mut prog, &opts.excluded_private_fns);
+    }
+
     if profile.split_slice_params {
         crate::slice_params::split_slice_params(&mut prog, &opt_config);
         crate::slice_params::scalarize_small_ref_params(&mut prog, &opt_config);
+    }
+
+    // Clone multi-boundary overlay helpers and run post-clone specialization/inlining BEFORE
+    // `optimize_mir_loops_with_policy` and `post_loop_hook` (#972). Running SSA construction/
+    // destruction after `loop_opt` splits rotated single-block back-edges into trampoline blocks,
+    // breaking LDIR / volatile-copy / DJNZ / deinterleave recognition and skipping `post_loop_hook`.
+    if prog.machines.iter().any(|m| {
+        m.states
+            .iter()
+            .any(|s| s.swap_boundary || s.overlay_slot.is_some())
+    }) {
+        let _t = crate::timings::phase("ir::overlay_clone");
+        let first_clone_idx = prog.functions.len();
+        let clones_created = crate::overlay::clone_overlay_helpers(&mut prog);
+        if clones_created > 0 && opts.release {
+            let mut modified = crate::specialize::specialize_cloned_overlay_params(
+                &mut prog,
+                first_clone_idx,
+                &opt_config,
+            );
+            let inlined_callers = crate::inline::inline_cloned_callees_with_cost_model(
+                &mut prog,
+                &opt_config,
+                cost_model,
+                first_clone_idx,
+            );
+            modified.extend(inlined_callers);
+            let more_spec = crate::specialize::specialize_cloned_overlay_params(
+                &mut prog,
+                first_clone_idx,
+                &opt_config,
+            );
+            modified.extend(more_spec);
+            if !modified.is_empty() {
+                crate::opt::fold_const_rom_loads(&mut prog, &opt_config);
+                crate::parallel::par_for_each_mut_vec(&mut prog.functions, |fi, func| {
+                    if modified.contains(&fi) && !func.blocks.is_empty() {
+                        crate::opt::run_cleanup_loop(func, &opt_config);
+                    }
+                });
+            }
+        }
     }
 
     crate::loop_opt::optimize_mir_loops_with_policy(&mut prog, &profile.loop_opt, opts.release);
@@ -632,50 +682,6 @@ where
                 crate::schedule::sink_scalar_temps(func);
             }
         });
-    }
-
-    if prog.machines.iter().any(|m| {
-        m.states
-            .iter()
-            .any(|s| s.swap_boundary || s.overlay_slot.is_some())
-    }) {
-        let _t = crate::timings::phase("ir::overlay_clone");
-        let first_clone_idx = prog.functions.len();
-        let clones_created = crate::overlay::clone_overlay_helpers(&mut prog);
-        if clones_created > 0 && opts.release {
-            let mut modified = crate::specialize::specialize_cloned_overlay_params(
-                &mut prog,
-                first_clone_idx,
-                &opt_config,
-            );
-            let inlined_callers = crate::inline::inline_cloned_callees_with_cost_model(
-                &mut prog,
-                &opt_config,
-                cost_model,
-                first_clone_idx,
-            );
-            modified.extend(inlined_callers);
-            let more_spec = crate::specialize::specialize_cloned_overlay_params(
-                &mut prog,
-                first_clone_idx,
-                &opt_config,
-            );
-            modified.extend(more_spec);
-            if !modified.is_empty() {
-                crate::opt::fold_const_rom_loads(&mut prog, &opt_config);
-                crate::parallel::par_for_each_mut_vec(&mut prog.functions, |fi, func| {
-                    if modified.contains(&fi) && !func.blocks.is_empty() {
-                        crate::opt::run_cleanup_loop(func, &opt_config);
-                    }
-                });
-                crate::loop_opt::optimize_mir_loops_for_fns(
-                    &mut prog,
-                    &profile.loop_opt,
-                    opts.release,
-                    Some(&modified),
-                );
-            }
-        }
     }
 
     if profile.uses_uchiguri_static_frames {

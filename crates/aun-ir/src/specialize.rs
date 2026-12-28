@@ -1032,6 +1032,7 @@ pub fn specialize_cloned_overlay_params(
 
         let mut modified_fids: Vec<usize> = specs_by_fn.keys().copied().collect();
         modified_fids.sort_unstable();
+        let mut body_modified_fids: Vec<usize> = Vec::new();
         for &ci in &modified_fids {
             all_modified.insert(ci);
             let spec_map = &specs_by_fn[&ci];
@@ -1095,23 +1096,29 @@ pub fn specialize_cloned_overlay_params(
                 }
             };
 
+            let mut body_changed = false;
             for bb in &mut f.blocks {
                 let mut new_insts = Vec::with_capacity(bb.insts.len());
                 for inst in std::mem::take(&mut bb.insts) {
                     match inst {
                         IrInst::AddrLocal { slot, .. }
-                            if spec_map.contains_key(&(slot as usize)) => {}
+                            if spec_map.contains_key(&(slot as usize)) =>
+                        {
+                            body_changed = true;
+                        }
                         IrInst::LoadLocal { dst, slot, ty }
                             if spec_map.contains_key(&(slot as usize)) =>
                         {
                             let v = spec_map[&(slot as usize)];
                             emit_clone_arg(&mut new_insts, &mut next_val, dst, ty, v);
+                            body_changed = true;
                         }
                         IrInst::LoadPtr { dst, addr, ty, .. }
                             if spec_addr_vals.contains_key(&addr) =>
                         {
                             let v = spec_addr_vals[&addr];
                             emit_clone_arg(&mut new_insts, &mut next_val, dst, ty, v);
+                            body_changed = true;
                         }
                         mut other => {
                             match &mut other {
@@ -1131,6 +1138,9 @@ pub fn specialize_cloned_overlay_params(
                 bb.insts = new_insts;
             }
             f.next_val = next_val;
+            if body_changed {
+                body_modified_fids.push(ci);
+            }
         }
 
         for (caller_idx, caller) in program.functions.iter_mut().enumerate() {
@@ -1157,7 +1167,7 @@ pub fn specialize_cloned_overlay_params(
         }
 
         let goal = program.opt_goal;
-        for &ci in &modified_fids {
+        for &ci in &body_modified_fids {
             let fn_goal = program.functions[ci].opt_goal.unwrap_or(goal);
             optimize_function_for_goal(&mut program.functions[ci], cfg, fn_goal);
         }

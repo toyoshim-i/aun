@@ -737,6 +737,94 @@ pub fn eliminate_dead_whole_program_bin(
     eliminated
 }
 
+/// In whole-program binary builds (not relocatable library/object builds such as `--format sdasz80`),
+/// internalizes unexported `pub fn` helpers that are called internally, not referenced by external
+/// assembly / `asm!` / `#[naked]` / function pointers / overlay hooks, and take either `>= 3`
+/// parameters or a slice parameter, so `split_slice_params`, register ABI, and overlay helper
+/// cloning apply before loop optimization (#404, #972).
+pub fn internalize_whole_program_pub_fns(prog: &mut IrProgram, excluded: &[u32]) -> bool {
+    let has_main = prog
+        .functions
+        .iter()
+        .any(|f| f.name == "main" && !f.blocks.is_empty());
+    if !has_main {
+        return false;
+    }
+    let mut called: HashSet<u32> = HashSet::new();
+    let mut addr_taken: HashSet<u32> = HashSet::new();
+    let mut asm_syms: HashSet<String> = HashSet::new();
+    let mut record_asm_tokens = |template: &str| {
+        for tok in template.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+            if !tok.is_empty() {
+                asm_syms.insert(tok.to_string());
+            }
+        }
+    };
+    for f in &prog.functions {
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                match inst {
+                    IrInst::Call { func, .. } => {
+                        called.insert(*func);
+                    }
+                    IrInst::AddrFn {
+                        target: IrFnTarget::Fn(fid),
+                        ..
+                    } => {
+                        addr_taken.insert(*fid);
+                    }
+                    IrInst::InlineAsm(asm) => record_asm_tokens(&asm.template),
+                    _ => {}
+                }
+            }
+        }
+    }
+    for body in prog.naked_bodies.values() {
+        record_asm_tokens(&body.template);
+    }
+    let mut hooks: HashSet<String> = HashSet::new();
+    if let Some(t) = &prog.target {
+        if let Some(ref s) = t.on_swap_fn {
+            hooks.insert(s.clone());
+        }
+        for slot in &t.overlay_slots {
+            if let Some(ref l) = slot.load_fn {
+                hooks.insert(l.clone());
+            }
+        }
+    }
+    let mut changed = false;
+    for f in &mut prog.functions {
+        if !f.is_pub
+            || f.export_name.is_some()
+            || f.is_fixed_abi
+            || f.name == "main"
+            || prog.entry_fn == Some(f.id)
+            || f.is_test
+            || f.interrupt_source.is_some()
+            || f.blocks.is_empty()
+            || excluded.contains(&f.id)
+            || !called.contains(&f.id)
+            || addr_taken.contains(&f.id)
+            || hooks.contains(&f.name)
+            || asm_syms.contains(&f.name)
+            || asm_syms.contains(&f.name.replace("::", "__"))
+        {
+            continue;
+        }
+        let has_slice_param = f
+            .locals
+            .iter()
+            .take(f.param_count)
+            .any(|l| matches!(l.ty, IrType::Slice { .. } | IrType::ConstSlice(_)));
+        if f.param_count >= 3 || has_slice_param {
+            f.is_pub = false;
+            changed = true;
+        }
+    }
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

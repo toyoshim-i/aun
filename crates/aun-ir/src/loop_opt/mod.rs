@@ -216,8 +216,8 @@ pub fn optimize_mir_loops_for_fns(
             Vec::new()
         };
         if policy.pointer_osr {
-            bias_global_array_index_slots(func, is_release, false);
             osr_byte_copy_loops(func, globals, is_release);
+            bias_global_array_index_slots(func, is_release, false);
             reassociate_base_disp_with_ptr_size(func, pointer_bytes);
             hoist_invariant_static_index_addrs(func, is_release);
             hoist_loop_invariant_index_offsets(func, is_release, pointer_bytes);
