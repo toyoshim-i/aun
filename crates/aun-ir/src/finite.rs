@@ -404,6 +404,68 @@ fn extract_u8_bitfield_read(
     }
 }
 
+/// Collects every outermost `IrType::Array` reachable through `IrType::Struct` fields in `ty`,
+/// returning `(arr_start, arr_end, elem_stride)` byte spans. Stops at the first array level so
+/// nested arrays inside array elements remain handled per-offset inside the element stride.
+fn collect_outer_arrays_in_type(
+    p: &IrProgram,
+    ty: &IrType,
+    base_off: u16,
+    out: &mut Vec<(u16, u16, u16)>,
+) {
+    match ty {
+        IrType::Array { elem, len } if *len > 0 => {
+            let stride = p.type_size(elem);
+            if stride > 0
+                && let Ok(len16) = u16::try_from(*len)
+                && let Some(total) = len16.checked_mul(stride)
+                && let Some(end) = base_off.checked_add(total)
+            {
+                out.push((base_off, end, stride));
+            }
+        }
+        IrType::Struct(sid) => {
+            if let Some(sdef) = p.structs.get(*sid as usize) {
+                let is_packed_bits_u8 = sdef.size == 1
+                    && (sdef.fields.is_empty()
+                        || (sdef.fields.len() > 1
+                            && sdef.fields.iter().all(|(_, _, foff)| *foff == 0)));
+                if !is_packed_bits_u8 {
+                    for (_, fty, foff) in &sdef.fields {
+                        if let Some(off) = base_off.checked_add(*foff) {
+                            collect_outer_arrays_in_type(p, fty, off, out);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn normalize_global_array_offset(p: &IrProgram, g: u32, off: u16) -> u16 {
+    let Some(global) = p.globals.get(g as usize) else {
+        return off;
+    };
+    let mut arrays = Vec::new();
+    collect_outer_arrays_in_type(p, &global.ty, 0, &mut arrays);
+    for (start, end, stride) in arrays {
+        if off >= start && off < end {
+            return start + ((off - start) % stride);
+        }
+    }
+    off
+}
+
+fn global_array_stride_at(p: &IrProgram, g: u32, off: u16) -> Option<u16> {
+    let global = p.globals.get(g as usize)?;
+    let mut arrays = Vec::new();
+    collect_outer_arrays_in_type(p, &global.ty, 0, &mut arrays);
+    arrays
+        .into_iter()
+        .find_map(|(start, _, stride)| (start == off).then_some(stride))
+}
+
 fn addresses_with_params(
     p: &IrProgram,
     f: &IrFunction,
@@ -496,19 +558,12 @@ fn addresses_and_slots_with_params(
                         byte_offset,
                     } if !map.contains_key(dst) => {
                         if let Some(&(g, off)) = map.get(base)
-                            && let Some(mut new_off) = off.checked_add(*byte_offset)
+                            && let Some(raw_off) = off.checked_add(*byte_offset)
                         {
-                            // Top-level array globals track element-relative offsets `0..stride`
-                            // so constant-index accesses (`S_CH[6].flags`, `&mut S_CH[6]`) map
-                            // to the same element-relative key as dynamic `S_CH[i]` (#738).
-                            if let Some(global) = p.globals.get(g as usize)
-                                && let IrType::Array { elem, .. } = &global.ty
-                            {
-                                let stride = p.type_size(elem);
-                                if stride > 0 {
-                                    new_off %= stride;
-                                }
-                            }
+                            // Both top-level and struct-nested array fields normalize offsets
+                            // modulo element stride so constant-index `FieldAddr` and dynamic
+                            // `IndexAddr` map to the exact same element-relative key (#738, #973).
+                            let new_off = normalize_global_array_offset(p, g, raw_off);
                             map.insert(*dst, (g, new_off));
                             changed = true;
                         }
@@ -519,12 +574,10 @@ fn addresses_and_slots_with_params(
                         elem_size,
                         ..
                     } if !map.contains_key(dst) => {
-                        if let Some(&(g, 0)) = map.get(base)
-                            && let Some(global) = p.globals.get(g as usize)
-                            && let IrType::Array { elem, .. } = &global.ty
-                            && p.type_size(elem) == *elem_size
+                        if let Some(&(g, off)) = map.get(base)
+                            && global_array_stride_at(p, g, off) == Some(*elem_size)
                         {
-                            map.insert(*dst, (g, 0));
+                            map.insert(*dst, (g, off));
                             changed = true;
                         }
                     }
@@ -827,11 +880,11 @@ fn register_scalar_fields(
                 }
             }
         }
-        IrType::Array { elem, len } if count == 1 && base_off == 0 && *len > 0 => {
+        IrType::Array { elem, len } if count == 1 && *len > 0 => {
             let stride = p.type_size(elem);
             if stride > 0 {
                 register_scalar_fields(
-                    p, g, global, elem, 0, stride, *len, has_isr, sets, field_tys,
+                    p, g, global, elem, base_off, stride, *len, has_isr, sets, field_tys,
                 );
             }
         }
@@ -1232,6 +1285,84 @@ fn global_values(
     }
 
     let empty_bits = BitGlobals::new();
+    // Compute which defined functions may transitively escape a typed `&mut T` pointer into raw
+    // `InlineAsm`, `ExternCall`, or `CallIndirect` (used to decide whether a safe `&mut T` sub-field
+    // argument can be scoped to `[off .. off + sizeof(T))` instead of wiping the whole global, #973).
+    let n_fns = p.functions.len();
+    let mut fn_unsafe_escape = vec![false; n_fns];
+    let mut fn_callees: Vec<Vec<usize>> = vec![Vec::new(); n_fns];
+    for (fi, f) in p.functions.iter().enumerate() {
+        if f.blocks.is_empty() {
+            fn_unsafe_escape[fi] = true;
+            continue;
+        }
+        for b in &f.blocks {
+            for i in &b.insts {
+                match i {
+                    IrInst::InlineAsm(_)
+                    | IrInst::ExternCall { .. }
+                    | IrInst::CallIndirect { .. } => {
+                        fn_unsafe_escape[fi] = true;
+                    }
+                    IrInst::Call { func: cid, .. } if (*cid as usize) < n_fns => {
+                        fn_callees[fi].push(*cid as usize);
+                    }
+                    IrInst::StateDispatch {
+                        machine_id, method, ..
+                    } => {
+                        if let Some(mdef) = p.machines.get(*machine_id as usize) {
+                            for st in &mdef.states {
+                                if let Some(&mid) = st.methods.get(method)
+                                    && (mid as usize) < n_fns
+                                {
+                                    fn_callees[fi].push(mid as usize);
+                                }
+                            }
+                        } else {
+                            fn_unsafe_escape[fi] = true;
+                        }
+                    }
+                    IrInst::StateTransition { .. } => {
+                        fn_unsafe_escape[fi] = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    for _ in 0..n_fns.min(32) {
+        let mut prop = false;
+        for fi in 0..n_fns {
+            if !fn_unsafe_escape[fi] && fn_callees[fi].iter().any(|&c| fn_unsafe_escape[c]) {
+                fn_unsafe_escape[fi] = true;
+                prop = true;
+            }
+        }
+        if !prop {
+            break;
+        }
+    }
+    let invalidate_range = |g: u32,
+                            lo: u16,
+                            hi: u16,
+                            field_tys: &HashMap<(u32, u16), IntType>,
+                            sets: &mut HashMap<(u32, u16), Set>,
+                            bit_sets: &mut BitGlobals| {
+        sets.retain(|&(gg, soff), _| {
+            if gg != g {
+                return true;
+            }
+            let fsz = field_tys.get(&(gg, soff)).map_or(1u16, |it| it.byte_size());
+            let send = soff.saturating_add(fsz);
+            !(soff < hi && send > lo)
+        });
+        bit_sets.retain(|&(gg, boff, _), _| {
+            if gg != g {
+                return true;
+            }
+            !(boff >= lo && boff < hi)
+        });
+    };
     // Invalidate any global referenced by `#[naked]` assembly templates.
     for nb in p.naked_bodies.values() {
         let idents = asm_identifiers(&nb.template);
@@ -1410,13 +1541,15 @@ fn global_values(
                                 bs.insert(ConstVal::Int(IntType::U8, 0));
                             }
                         }
+                    } else if let Some(end_off) = off.checked_add(*len) {
+                        invalidate_range(g, off, end_off, &field_tys, &mut sets, &mut bit_sets);
                     } else {
                         sets.retain(|&(gg, _), _| gg != g);
                         bit_sets.retain(|&(gg, _, _), _| gg != g);
                     }
                 }
                 i.for_each_use(|v| {
-                    if let Some(&(g, _)) = addrs.get(&v) {
+                    if let Some(&(g, off)) = addrs.get(&v) {
                         let allowed = matches!(i, IrInst::LoadPtr { addr, volatile: false, .. } if *addr == v)
                             || matches!(i, IrInst::StorePtr { addr, val, volatile: false, .. } if *addr == v && *val != v)
                             || matches!(i, IrInst::StoreLocal { slot, val, .. } if *val == v && tracked_local_slots.contains(slot))
@@ -1424,10 +1557,94 @@ fn global_values(
                             || matches!(i, IrInst::IndexAddr { base, .. } if *base == v)
                             || matches!(i, IrInst::Phi { dst, .. } if addrs.contains_key(dst))
                             || matches!(i, IrInst::MemSet { dst_addr, val, .. } if *dst_addr == v && *val != v)
+                            || matches!(
+                                i,
+                                IrInst::MakeSlice {
+                                    ptr,
+                                    ty: IrType::Slice { mutable: false, .. } | IrType::ConstSlice(_),
+                                    ..
+                                } if *ptr == v
+                            )
+                            || matches!(
+                                i,
+                                IrInst::MemCopy {
+                                    dst_addr,
+                                    src_addr,
+                                    ..
+                                } if *src_addr == v && *dst_addr != v
+                            )
                             || matches!(i, IrInst::Call { func: cid, args, .. } if args.iter().enumerate().all(|(idx, a)| *a != v || ptr_params.get(cid).is_some_and(|pp| pp.contains_key(&(idx as u32)))));
                         if !allowed {
-                            sets.retain(|&(gg, _), _| gg != g);
-                            bit_sets.retain(|&(gg, _, _), _| gg != g);
+                            // Sub-field-scoped invalidation (#973): safe typed `&T`/`&mut T` call
+                            // args, `MemCopy` dst, `MemFill` dst, and constant-length `&mut [T]`
+                            // slices only touch `[off .. off + sz)` (immutable `&T` touches none).
+                            let mut scoped_range: Option<Option<(u16, u16)>> = None;
+                            match i {
+                                IrInst::Call { func: cid, args, .. } => {
+                                    if let Some(callee) = p.functions.get(*cid as usize) {
+                                        let mut max_end: Option<u16> = None;
+                                        let mut all_safe = true;
+                                        for (idx, a) in args.iter().enumerate() {
+                                            if *a != v
+                                                || ptr_params
+                                                    .get(cid)
+                                                    .is_some_and(|pp| pp.contains_key(&(idx as u32)))
+                                            {
+                                                continue;
+                                            }
+                                            match callee.locals.get(idx).map(|l| &l.ty) {
+                                                Some(IrType::Ref { mutable: false, .. }) => {}
+                                                Some(IrType::Ref {
+                                                    mutable: true,
+                                                    inner,
+                                                }) if !fn_unsafe_escape[*cid as usize] => {
+                                                    let sz = p.type_size(inner);
+                                                    if let Some(end) = off.checked_add(sz) {
+                                                        max_end = Some(max_end.map_or(end, |m| m.max(end)));
+                                                    } else {
+                                                        all_safe = false;
+                                                        break;
+                                                    }
+                                                }
+                                                _ => {
+                                                    all_safe = false;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if all_safe {
+                                            scoped_range = Some(max_end.map(|end| (off, end)));
+                                        }
+                                    }
+                                }
+                                IrInst::MemCopy { dst_addr, len, .. } if *dst_addr == v => {
+                                    if let Some(end) = off.checked_add(*len) {
+                                        scoped_range = Some(Some((off, end)));
+                                    }
+                                }
+                                IrInst::MemFill {
+                                    dst_addr,
+                                    elem_size,
+                                    count,
+                                } if *dst_addr == v => {
+                                    if let Some(total) = elem_size.checked_mul(*count)
+                                        && let Some(end) = off.checked_add(total)
+                                    {
+                                        scoped_range = Some(Some((off, end)));
+                                    }
+                                }
+                                _ => {}
+                            }
+                            match scoped_range {
+                                Some(None) => {}
+                                Some(Some((lo, hi))) => {
+                                    invalidate_range(g, lo, hi, &field_tys, &mut sets, &mut bit_sets);
+                                }
+                                None => {
+                                    sets.retain(|&(gg, _), _| gg != g);
+                                    bit_sets.retain(|&(gg, _, _), _| gg != g);
+                                }
+                            }
                         }
                     }
                 });

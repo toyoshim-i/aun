@@ -1033,3 +1033,357 @@ fn issue971_state_private_helper_and_export_asm_layout_soundness() {
         );
     }
 }
+
+#[test]
+fn issue973_subfield_scoped_invalidation_and_struct_nested_array_tracking() {
+    let u8t = IrType::Int(IntType::U8);
+    let make_prog = |mutate_enum_field_via_helper: bool, unknown_proj_store: bool| -> IrProgram {
+        let mut p = IrProgram::default();
+        // struct Proj { st: u8 (0), x: u8 (1) } (size 2)
+        p.structs.push(StructDef {
+            name: "Proj".into(),
+            fields: vec![("st".into(), u8t.clone(), 0), ("x".into(), u8t.clone(), 1)],
+            size: 2,
+            export_asm_layout: None,
+        });
+        // struct State { mode: u8 (0), a: u8 (1), b: u8 (2), buf: [u8; 4] (3..7), proj: [Proj; 4] (7..15) }
+        let arr4 = IrType::Array {
+            elem: Box::new(u8t.clone()),
+            len: 4,
+        };
+        let proj_arr = IrType::Array {
+            elem: Box::new(IrType::Struct(0)),
+            len: 4,
+        };
+        p.structs.push(StructDef {
+            name: "State".into(),
+            fields: vec![
+                ("mode".into(), u8t.clone(), 0),
+                ("a".into(), u8t.clone(), 1),
+                ("b".into(), u8t.clone(), 2),
+                ("buf".into(), arr4.clone(), 3),
+                ("proj".into(), proj_arr.clone(), 7),
+            ],
+            size: 15,
+            export_asm_layout: None,
+        });
+        p.globals.push(IrGlobal {
+            name: "G_STATE".into(),
+            ty: IrType::Struct(1),
+            is_pub: false,
+            mutable: true,
+            in_rom: false,
+            volatile: false,
+            fixed_addr: None,
+            is_extern: false,
+            align: 1,
+            soa: false,
+            space: None,
+            owner_state: None,
+            owned_by_irq: None,
+            export_name: None,
+            export_asm_layout: None,
+            zero_on_enter: false,
+            init: vec![0; 15],
+        });
+
+        // Multi-caller safe helper `dec_u8(p: &mut u8)` taking two different addresses (so not
+        // in `ptr_params`), writing an unknown u8 through `p`.
+        let ref_mut_u8 = IrType::Ref {
+            mutable: true,
+            inner: Box::new(u8t.clone()),
+        };
+        p.functions.push(IrFunction {
+            id: 0,
+            name: "dec_u8".into(),
+            ret_ty: IrType::Unit,
+            param_count: 2,
+            locals: vec![
+                LocalSlot::new(0, "p".into(), ref_mut_u8.clone(), false),
+                LocalSlot::new(1, "v".into(), u8t.clone(), false),
+            ],
+            next_val: 2,
+            blocks: vec![BasicBlock {
+                id: 0,
+                insts: vec![
+                    IrInst::LoadLocal {
+                        dst: 0,
+                        slot: 0,
+                        ty: ref_mut_u8.clone(),
+                    },
+                    IrInst::LoadLocal {
+                        dst: 1,
+                        slot: 1,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::StorePtr {
+                        addr: 0,
+                        val: 1,
+                        ty: u8t.clone(),
+                        volatile: false,
+                    },
+                ],
+                term: Terminator::Return(None),
+            }],
+            ..Default::default()
+        });
+
+        // Helper taking read-only `&[u8]` slice (simulating `hal_tvram_puts(&S.buf)`).
+        let ro_slice = IrType::Slice {
+            mutable: false,
+            elem: Box::new(u8t.clone()),
+        };
+        p.functions.push(IrFunction {
+            id: 1,
+            name: "read_slice".into(),
+            ret_ty: IrType::Unit,
+            param_count: 1,
+            locals: vec![LocalSlot::new(0, "s".into(), ro_slice.clone(), false)],
+            next_val: 0,
+            blocks: vec![BasicBlock {
+                id: 0,
+                insts: vec![],
+                term: Terminator::Return(None),
+            }],
+            ..Default::default()
+        });
+
+        // `step(idx: u8, unk: u8) -> u8`:
+        // - calls `dec_u8(&mut G_STATE.cd[0], unk)` and `dec_u8(&mut G_STATE.cd[1], unk)`
+        //   (or `&mut G_STATE.mode` when `mutate_enum_field_via_helper` is true)
+        // - calls `read_slice(&G_STATE.buf)` via `MakeSlice { mutable: false }`
+        // - writes `G_STATE.mode = 1` and `G_STATE.proj[idx].st = 2` (or `unk`)
+        // - matches on `G_STATE.mode` (in fn 2) and `G_STATE.proj[idx].st` (in fn 3).
+        let target_off = if mutate_enum_field_via_helper { 0 } else { 1 };
+        let mut step_insts = vec![
+            IrInst::LoadLocal {
+                dst: 0,
+                slot: 0,
+                ty: u8t.clone(),
+            },
+            IrInst::LoadLocal {
+                dst: 1,
+                slot: 1,
+                ty: u8t.clone(),
+            },
+            IrInst::AddrGlobal { dst: 2, global: 0 },
+            IrInst::FieldAddr {
+                dst: 3,
+                base: 2,
+                byte_offset: target_off,
+            },
+            IrInst::FieldAddr {
+                dst: 4,
+                base: 2,
+                byte_offset: 2,
+            },
+            IrInst::Call {
+                dst: None,
+                func: 0,
+                args: vec![3, 1],
+                site_id: None,
+            },
+            IrInst::Call {
+                dst: None,
+                func: 0,
+                args: vec![4, 1],
+                site_id: None,
+            },
+            IrInst::FieldAddr {
+                dst: 5,
+                base: 2,
+                byte_offset: 3,
+            },
+            IrInst::ConstInt {
+                dst: 6,
+                ty: u8t.clone(),
+                val: 4,
+            },
+            IrInst::MakeSlice {
+                dst: 7,
+                ptr: 5,
+                len: 6,
+                ty: ro_slice.clone(),
+            },
+            IrInst::Call {
+                dst: None,
+                func: 1,
+                args: vec![7],
+                site_id: None,
+            },
+            IrInst::ConstInt {
+                dst: 8,
+                ty: u8t.clone(),
+                val: 1,
+            },
+            IrInst::StorePtr {
+                addr: 2,
+                val: 8,
+                ty: u8t.clone(),
+                volatile: false,
+            },
+            IrInst::ConstInt {
+                dst: 13,
+                ty: u8t.clone(),
+                val: 2,
+            },
+            IrInst::StorePtr {
+                addr: 2,
+                val: 13,
+                ty: u8t.clone(),
+                volatile: false,
+            },
+            // Struct-nested array dynamic IndexAddr: `&mut G_STATE.proj[idx].st = 1, 2` (or `unk`)
+            IrInst::FieldAddr {
+                dst: 9,
+                base: 2,
+                byte_offset: 7,
+            },
+            IrInst::IndexAddr {
+                dst: 10,
+                base: 9,
+                index: 0,
+                elem_size: 2,
+                len: 4,
+                site_id: 0,
+            },
+            IrInst::ConstInt {
+                dst: 11,
+                ty: u8t.clone(),
+                val: 2,
+            },
+            IrInst::StorePtr {
+                addr: 10,
+                val: 8,
+                ty: u8t.clone(),
+                volatile: false,
+            },
+            IrInst::StorePtr {
+                addr: 10,
+                val: if unknown_proj_store { 1 } else { 11 },
+                ty: u8t.clone(),
+                volatile: false,
+            },
+            IrInst::LoadPtr {
+                dst: 12,
+                addr: 2,
+                ty: u8t.clone(),
+                volatile: false,
+            },
+        ];
+        let (mode_blocks, mode_next_val) = build_three_arm_match(step_insts.split_off(0), 12, 14);
+        p.functions.push(IrFunction {
+            id: 2,
+            name: "match_mode".into(),
+            ret_ty: u8t.clone(),
+            is_pub: true,
+            has_enum_match: true,
+            param_count: 2,
+            locals: vec![
+                LocalSlot::new(0, "idx".into(), u8t.clone(), false),
+                LocalSlot::new(1, "unk".into(), u8t.clone(), false),
+            ],
+            next_val: mode_next_val,
+            blocks: mode_blocks,
+            ..Default::default()
+        });
+
+        let (proj_blocks, proj_next_val) = build_three_arm_match(
+            vec![
+                IrInst::LoadLocal {
+                    dst: 0,
+                    slot: 0,
+                    ty: u8t.clone(),
+                },
+                IrInst::AddrGlobal { dst: 1, global: 0 },
+                IrInst::FieldAddr {
+                    dst: 2,
+                    base: 1,
+                    byte_offset: 7,
+                },
+                IrInst::IndexAddr {
+                    dst: 3,
+                    base: 2,
+                    index: 0,
+                    elem_size: 2,
+                    len: 4,
+                    site_id: 0,
+                },
+                IrInst::LoadPtr {
+                    dst: 4,
+                    addr: 3,
+                    ty: u8t.clone(),
+                    volatile: false,
+                },
+            ],
+            4,
+            5,
+        );
+        p.functions.push(IrFunction {
+            id: 3,
+            name: "match_proj_st".into(),
+            ret_ty: u8t.clone(),
+            is_pub: true,
+            has_enum_match: true,
+            param_count: 1,
+            locals: vec![LocalSlot::new(0, "idx".into(), u8t.clone(), false)],
+            next_val: proj_next_val,
+            blocks: proj_blocks,
+            ..Default::default()
+        });
+        p
+    };
+
+    // 1. Disjoint `&mut G_STATE.cd` + read-only `&G_STATE.buf` + valid `G_STATE.proj[i].st`:
+    //    BOTH `match_mode` and `match_proj_st` must fold their `InvalidEnum` traps!
+    let mut p_ok = make_prog(false, false);
+    assert!(fold_proven_branches(
+        &mut p_ok,
+        &crate::opt::OptConfig::default()
+    ));
+    assert!(
+        matches!(p_ok.functions[2].blocks[2].term, Terminator::Goto(5)),
+        "disjoint sub-field &mut / &slice must preserve G_STATE.mode proof"
+    );
+    assert!(
+        matches!(p_ok.functions[3].blocks[2].term, Terminator::Goto(5)),
+        "struct-nested array IndexAddr must prove G_STATE.proj[i].st"
+    );
+
+    // 2. Passing `&mut G_STATE.mode` to multi-caller `dec_u8` MUST invalidate `mode` (soundness!),
+    //    while still preserving `G_STATE.proj[i].st`!
+    let mut p_mut_mode = make_prog(true, false);
+    assert!(fold_proven_branches(
+        &mut p_mut_mode,
+        &crate::opt::OptConfig::default()
+    ));
+    assert!(
+        matches!(
+            p_mut_mode.functions[2].blocks[2].term,
+            Terminator::Branch { .. }
+        ),
+        "mutating G_STATE.mode via &mut helper must keep InvalidEnum trap on mode"
+    );
+    assert!(
+        matches!(p_mut_mode.functions[3].blocks[2].term, Terminator::Goto(5)),
+        "mutating G_STATE.mode must NOT invalidate disjoint G_STATE.proj[i].st"
+    );
+
+    // 3. Storing unknown value to `G_STATE.proj[i].st` MUST invalidate `proj.st`, while preserving `mode`!
+    let mut p_unk_proj = make_prog(false, true);
+    assert!(fold_proven_branches(
+        &mut p_unk_proj,
+        &crate::opt::OptConfig::default()
+    ));
+    assert!(
+        matches!(p_unk_proj.functions[2].blocks[2].term, Terminator::Goto(5)),
+        "unknown store to G_STATE.proj[i].st must NOT invalidate disjoint G_STATE.mode"
+    );
+    assert!(
+        matches!(
+            p_unk_proj.functions[3].blocks[2].term,
+            Terminator::Branch { .. }
+        ),
+        "unknown store to G_STATE.proj[i].st must keep InvalidEnum trap on proj.st"
+    );
+}
