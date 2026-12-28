@@ -2,10 +2,148 @@
 
 use super::{Codegen, fn_label, fn_needs_indirect_thunk, sz_suf};
 use crate::layout::{GlobalLoc, type_size};
-use aun_ir::{IrFnTarget, IrType, ValueId};
+use aun_ir::{IrFnTarget, IrInst, IrType, SlotId, ValueId};
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 impl Codegen<'_> {
+    /// Computes the set of pointer `ValueId`s in function `fid` statically guaranteed to hold
+    /// an even address (`addr & 1 == 0`) so 16/32-bit loads, stores, and bulk copies can safely
+    /// use word/longword 68000 accesses without risking Address Error traps.
+    pub(super) fn compute_even_ptrs(&self, fid: u32) -> HashSet<ValueId> {
+        let f = &self.program.functions[fid as usize];
+        let mut escaped_slots: HashSet<SlotId> = HashSet::new();
+        let mut slot_stores: HashMap<SlotId, Vec<ValueId>> = HashMap::new();
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                match inst {
+                    IrInst::AddrLocal { slot, .. } => {
+                        escaped_slots.insert(*slot);
+                    }
+                    IrInst::StoreLocal { slot, val, .. } => {
+                        slot_stores.entry(*slot).or_default().push(*val);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut even_ptrs: HashSet<ValueId> = HashSet::new();
+        let mut even_slices: HashSet<ValueId> = HashSet::new();
+        for _ in 0..8 {
+            let mut changed = false;
+            for bb in &f.blocks {
+                for inst in &bb.insts {
+                    match inst {
+                        IrInst::AddrLocal { dst, slot } => {
+                            if (self.slot_addr(fid, *slot) & 1) == 0 && even_ptrs.insert(*dst) {
+                                changed = true;
+                            }
+                        }
+                        IrInst::AddrGlobal { dst, global } => {
+                            let is_even = match self.layout.global_locs[&(*global as usize)] {
+                                GlobalLoc::Ram(a) => (a & 1) == 0,
+                                GlobalLoc::Data(off) | GlobalLoc::Bss(off) => (off & 1) == 0,
+                                GlobalLoc::Rom(_) => true,
+                            };
+                            if is_even && even_ptrs.insert(*dst) {
+                                changed = true;
+                            }
+                        }
+                        IrInst::FieldAddr {
+                            dst,
+                            base,
+                            byte_offset,
+                        } => {
+                            if even_ptrs.contains(base)
+                                && (*byte_offset & 1) == 0
+                                && even_ptrs.insert(*dst)
+                            {
+                                changed = true;
+                            }
+                        }
+                        IrInst::IndexAddr {
+                            dst,
+                            base,
+                            index,
+                            elem_size,
+                            ..
+                        } => {
+                            let stride_even = (*elem_size & 1) == 0
+                                || self
+                                    .fn_consts
+                                    .get(index)
+                                    .is_some_and(|&(c, _)| (c & 1) == 0);
+                            if even_ptrs.contains(base) && stride_even && even_ptrs.insert(*dst) {
+                                changed = true;
+                            }
+                        }
+                        IrInst::PoolElemAddr {
+                            dst,
+                            pool_addr,
+                            elem_size,
+                            ..
+                        } => {
+                            if even_ptrs.contains(pool_addr)
+                                && (*elem_size & 1) == 0
+                                && even_ptrs.insert(*dst)
+                            {
+                                changed = true;
+                            }
+                        }
+                        IrInst::MakeSlice { dst, ptr, .. } => {
+                            if even_ptrs.contains(ptr) && even_slices.insert(*dst) {
+                                changed = true;
+                            }
+                        }
+                        IrInst::SlicePtr { dst, slice, .. } => {
+                            if even_slices.contains(slice) && even_ptrs.insert(*dst) {
+                                changed = true;
+                            }
+                        }
+                        IrInst::Phi { dst, incoming, .. } => {
+                            if !incoming.is_empty()
+                                && incoming.iter().all(|&(_, v)| even_ptrs.contains(&v))
+                                && even_ptrs.insert(*dst)
+                            {
+                                changed = true;
+                            }
+                        }
+                        IrInst::Select {
+                            dst,
+                            true_val,
+                            false_val,
+                            ..
+                        } => {
+                            if even_ptrs.contains(true_val)
+                                && even_ptrs.contains(false_val)
+                                && even_ptrs.insert(*dst)
+                            {
+                                changed = true;
+                            }
+                        }
+                        IrInst::LoadLocal { dst, slot, .. } => {
+                            if (*slot as usize) >= f.param_count
+                                && !escaped_slots.contains(slot)
+                                && let Some(vals) = slot_stores.get(slot)
+                                && !vals.is_empty()
+                                && vals.iter().all(|v| even_ptrs.contains(v))
+                                && even_ptrs.insert(*dst)
+                            {
+                                changed = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        even_ptrs
+    }
+
     pub(super) fn emit_addr_global(&mut self, fid: u32, dst: ValueId, global: u32) {
         let d_ea = self.fmt_bss_ea(self.val_addr(fid, dst));
         match self.layout.global_locs[&(global as usize)] {
@@ -121,14 +259,16 @@ impl Codegen<'_> {
         volatile: bool,
     ) {
         let sz = type_size(self.program, ty);
-        let d_ea = self.fmt_bss_ea(self.val_addr(fid, dst));
+        let d_addr = self.val_addr(fid, dst);
+        let d_ea = self.fmt_bss_ea(d_addr);
+        let even_ok = self.fn_even_ptrs.contains(&addr) && (d_addr & 1) == 0;
         self.emit_load_ptr("a0", fid, addr);
-        if sz == 1 || (volatile && (sz == 2 || sz == 4)) {
+        if sz == 1 || ((sz == 2 || sz == 4) && (volatile || even_ok)) {
             let s = sz_suf(sz);
             let _ = writeln!(self.asm, "    move.{s} (a0), {d_ea}");
         } else {
-            // Use byte-by-byte copy for non-volatile multi-byte loads so odd-aligned
-            // packed struct / machine fields never trigger a 68000 Address Error trap.
+            // Fall back to byte-by-byte copy when alignment is not proven even so
+            // odd packed struct / machine fields never trigger a 68000 Address Error trap.
             let _ = writeln!(self.asm, "    lea {d_ea}, a1");
             for _ in 0..sz {
                 let _ = writeln!(self.asm, "    move.b (a0)+, (a1)+");
@@ -145,13 +285,15 @@ impl Codegen<'_> {
         volatile: bool,
     ) {
         let sz = type_size(self.program, ty);
-        let v_ea = self.fmt_bss_ea(self.val_addr(fid, val));
+        let v_addr = self.val_addr(fid, val);
+        let v_ea = self.fmt_bss_ea(v_addr);
+        let even_ok = self.fn_even_ptrs.contains(&addr) && (v_addr & 1) == 0;
         self.emit_load_ptr("a0", fid, addr);
-        if sz == 1 || (volatile && (sz == 2 || sz == 4)) {
+        if sz == 1 || ((sz == 2 || sz == 4) && (volatile || even_ok)) {
             let s = sz_suf(sz);
             let _ = writeln!(self.asm, "    move.{s} {v_ea}, (a0)");
         } else {
-            // Use byte-by-byte copy for non-volatile multi-byte stores to avoid
+            // Fall back to byte-by-byte copy when alignment is not proven even to avoid
             // 68000 odd-address word/long Address Error traps.
             let _ = writeln!(self.asm, "    lea {v_ea}, a1");
             for _ in 0..sz {
@@ -172,6 +314,36 @@ impl Codegen<'_> {
         }
         self.emit_load_ptr("a0", fid, src_addr);
         self.emit_load_ptr("a1", fid, dst_addr);
+        if len >= 2
+            && self.fn_even_ptrs.contains(&src_addr)
+            && self.fn_even_ptrs.contains(&dst_addr)
+        {
+            let longs = len / 4;
+            if longs <= 4 {
+                for _ in 0..longs {
+                    let _ = writeln!(self.asm, "    move.l (a0)+, (a1)+");
+                }
+            } else {
+                let lbl = self.fresh_lbl("mcpyl");
+                let cnt = longs - 1;
+                if cnt <= 127 {
+                    let _ = writeln!(self.asm, "    moveq #{cnt}, d0");
+                } else {
+                    let _ = writeln!(self.asm, "    move.w #${cnt:04X}, d0");
+                }
+                let _ = writeln!(
+                    self.asm,
+                    "{lbl}:\n    move.l (a0)+, (a1)+\n    dbra d0, {lbl}"
+                );
+            }
+            if (len & 2) != 0 {
+                let _ = writeln!(self.asm, "    move.w (a0)+, (a1)+");
+            }
+            if (len & 1) != 0 {
+                let _ = writeln!(self.asm, "    move.b (a0)+, (a1)+");
+            }
+            return;
+        }
         if len <= 4 {
             for _ in 0..len {
                 let _ = writeln!(self.asm, "    move.b (a0)+, (a1)+");
@@ -195,11 +367,70 @@ impl Codegen<'_> {
         if len == 0 {
             return;
         }
-        let is_zero = self
-            .fn_consts
-            .get(&val)
-            .is_some_and(|&(c, _)| (c & 0xFF) == 0);
+        let const_byte = self.fn_consts.get(&val).map(|&(c, _)| (c & 0xFF) as u8);
+        let is_zero = const_byte == Some(0);
         self.emit_load_ptr("a0", fid, dst_addr);
+        if len >= 2
+            && self.fn_even_ptrs.contains(&dst_addr)
+            && (is_zero || const_byte.is_some() || len >= 8)
+        {
+            let longs = len / 4;
+            if is_zero {
+                if longs <= 4 {
+                    for _ in 0..longs {
+                        let _ = writeln!(self.asm, "    clr.l (a0)+");
+                    }
+                } else {
+                    let lbl = self.fresh_lbl("msetl");
+                    let cnt = longs - 1;
+                    if cnt <= 127 {
+                        let _ = writeln!(self.asm, "    moveq #{cnt}, d0");
+                    } else {
+                        let _ = writeln!(self.asm, "    move.w #${cnt:04X}, d0");
+                    }
+                    let _ = writeln!(self.asm, "{lbl}:\n    clr.l (a0)+\n    dbra d0, {lbl}");
+                }
+                if (len & 2) != 0 {
+                    let _ = writeln!(self.asm, "    clr.w (a0)+");
+                }
+                if (len & 1) != 0 {
+                    let _ = writeln!(self.asm, "    clr.b (a0)+");
+                }
+                return;
+            }
+            if let Some(b) = const_byte {
+                let b32 = u32::from(b);
+                let rep = b32 | (b32 << 8) | (b32 << 16) | (b32 << 24);
+                self.emit_load_imm32("d1", rep);
+            } else {
+                let v_ea = self.fmt_bss_ea(self.val_addr(fid, val));
+                let _ = writeln!(
+                    self.asm,
+                    "    move.b {v_ea}, d1\n    move.b d1, d2\n    lsl.w #8, d1\n    move.b d2, d1\n    move.w d1, d2\n    swap d1\n    move.w d2, d1"
+                );
+            }
+            if longs <= 4 {
+                for _ in 0..longs {
+                    let _ = writeln!(self.asm, "    move.l d1, (a0)+");
+                }
+            } else {
+                let lbl = self.fresh_lbl("msetl");
+                let cnt = longs - 1;
+                if cnt <= 127 {
+                    let _ = writeln!(self.asm, "    moveq #{cnt}, d0");
+                } else {
+                    let _ = writeln!(self.asm, "    move.w #${cnt:04X}, d0");
+                }
+                let _ = writeln!(self.asm, "{lbl}:\n    move.l d1, (a0)+\n    dbra d0, {lbl}");
+            }
+            if (len & 2) != 0 {
+                let _ = writeln!(self.asm, "    move.w d1, (a0)+");
+            }
+            if (len & 1) != 0 {
+                let _ = writeln!(self.asm, "    move.b d1, (a0)+");
+            }
+            return;
+        }
         if len <= 4 {
             if is_zero {
                 for _ in 0..len {

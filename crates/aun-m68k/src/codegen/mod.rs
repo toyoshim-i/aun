@@ -76,6 +76,25 @@ pub(super) fn fn_needs_indirect_thunk(program: &IrProgram, layout: &LayoutM68k, 
 
 pub(super) type PhiCopyMap = std::collections::HashMap<(BlockId, BlockId), Vec<(u32, u32, u16)>>;
 
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct RuntimeNeeds {
+    pub(super) mul32: bool,
+    pub(super) udiv32: bool,
+    pub(super) sdiv32: bool,
+    pub(super) mulhi_u32: bool,
+    pub(super) mulhi_s32: bool,
+}
+
+impl RuntimeNeeds {
+    pub(super) fn merge(&mut self, other: Self) {
+        self.mul32 |= other.mul32;
+        self.udiv32 |= other.udiv32;
+        self.sdiv32 |= other.sdiv32;
+        self.mulhi_u32 |= other.mulhi_u32;
+        self.mulhi_s32 |= other.mulhi_s32;
+    }
+}
+
 pub(super) struct Codegen<'a> {
     pub(super) program: &'a IrProgram,
     pub(super) layout: &'a LayoutM68k,
@@ -86,6 +105,8 @@ pub(super) struct Codegen<'a> {
     pub(super) lbl_scope: Option<u32>,
     pub(super) fn_consts: std::collections::HashMap<ValueId, (u64, u16)>,
     pub(super) fn_val_signed: std::collections::HashMap<ValueId, bool>,
+    pub(super) fn_even_ptrs: std::collections::HashSet<ValueId>,
+    pub(super) runtime_needs: RuntimeNeeds,
     pub(super) cur_slot_regs: std::collections::HashMap<SlotId, &'static str>,
     pub(super) cur_saved_regs: Vec<&'static str>,
 }
@@ -115,6 +136,8 @@ impl<'a> Codegen<'a> {
             lbl_scope,
             fn_consts: std::collections::HashMap::new(),
             fn_val_signed: std::collections::HashMap::new(),
+            fn_even_ptrs: std::collections::HashSet::new(),
+            runtime_needs: RuntimeNeeds::default(),
             cur_slot_regs: std::collections::HashMap::new(),
             cur_saved_regs: Vec::new(),
         }
@@ -388,15 +411,18 @@ impl<'a> Codegen<'a> {
         let program = self.program;
         let layout = self.layout;
         let opts = self.opts;
-        let parts: Vec<Result<String, String>> =
+        let parts: Vec<Result<(String, RuntimeNeeds), String>> =
             aun_ir::parallel::par_map_indexed(&fids, |_, &fid| {
                 let mut local = Codegen::new_raw(program, layout, opts, Some(fid));
                 local.emit_function(fid)?;
-                Ok(local.asm)
+                Ok((local.asm, local.runtime_needs))
             });
         for part in parts {
-            self.asm.push_str(&part?);
+            let (code, needs) = part?;
+            self.asm.push_str(&code);
+            self.runtime_needs.merge(needs);
         }
+        self.emit_runtime_helpers();
 
         // Default exception + Level 1..7 autovector IRQ wrappers.
         let _ = writeln!(self.asm, "__aun_exc_default:\n    rte");
@@ -495,15 +521,18 @@ impl<'a> Codegen<'a> {
         let program = self.program;
         let layout = self.layout;
         let opts = self.opts;
-        let parts: Vec<Result<String, String>> =
+        let parts: Vec<Result<(String, RuntimeNeeds), String>> =
             aun_ir::parallel::par_map_indexed(&fids, |_, &fid| {
                 let mut local = Codegen::new_raw(program, layout, opts, Some(fid));
                 local.emit_function(fid)?;
-                Ok(local.asm)
+                Ok((local.asm, local.runtime_needs))
             });
         for part in parts {
-            self.asm.push_str(&part?);
+            let (code, needs) = part?;
+            self.asm.push_str(&code);
+            self.runtime_needs.merge(needs);
         }
+        self.emit_runtime_helpers();
 
         // Emit ROM constant tables inside `.text` (even-aligned, big-endian).
         for (idx, g) in self.program.globals.iter().enumerate() {
@@ -591,9 +620,10 @@ impl<'a> Codegen<'a> {
         let _ = writeln!(self.asm, "{lbl}:");
 
         // Allocate cross-block scalar local slots into callee-saved M68k data registers.
+        // Shared 32-bit multiply/divide runtime helpers preserve d3-d7; only inline 32-bit
+        // fixed-point mul/div reserves d3-d5.
         let is_rte_isr = self.layout.rte_isrs.contains(&(fid as usize));
-        let mut has_mul32 = false;
-        let mut has_div32 = false;
+        let mut has_fixed32 = false;
         let mut blocked_regs: std::collections::HashSet<&'static str> =
             std::collections::HashSet::new();
         let block_reg_name =
@@ -626,20 +656,11 @@ impl<'a> Codegen<'a> {
                         let sz = type_size(self.program, ty);
                         let has_frac =
                             matches!(ty, IrType::Fixed { frac_bits, .. } if *frac_bits > 0);
-                        match op {
-                            IrBinOp::Mul | IrBinOp::MulFixedTrunc if sz == 4 && has_frac => {
-                                has_div32 = true;
-                            }
-                            IrBinOp::Mul | IrBinOp::MulFixedTrunc if sz == 4 => {
-                                has_mul32 = true;
-                            }
-                            IrBinOp::Div if sz == 4 || has_frac => {
-                                has_div32 = true;
-                            }
-                            IrBinOp::Rem if sz == 4 => {
-                                has_div32 = true;
-                            }
-                            _ => {}
+                        if sz == 4
+                            && has_frac
+                            && matches!(op, IrBinOp::Mul | IrBinOp::MulFixedTrunc | IrBinOp::Div)
+                        {
+                            has_fixed32 = true;
                         }
                     }
                     IrInst::InlineAsm(asm) => {
@@ -698,10 +719,8 @@ impl<'a> Codegen<'a> {
             }
         }
         let mut pool: Vec<&'static str> = vec!["d6", "d7"];
-        if !has_div32 {
+        if !has_fixed32 {
             pool.push("d5");
-        }
-        if !has_mul32 && !has_div32 {
             pool.push("d4");
             pool.push("d3");
         }
@@ -750,6 +769,7 @@ impl<'a> Codegen<'a> {
             4,
             &std::collections::HashSet::new(),
         );
+        self.fn_even_ptrs = self.compute_even_ptrs(fid);
         self.fn_val_signed.clear();
         for bb in &f.blocks {
             for inst in &bb.insts {

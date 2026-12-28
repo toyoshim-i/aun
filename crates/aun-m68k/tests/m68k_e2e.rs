@@ -352,7 +352,7 @@ fn m68k_e2e_issue700_memset_coalesced_zero_and_nonzero_fill() {
         let out = compile_m68k(&prog, opts).expect("compile m68k");
         if release {
             assert!(
-                out.asm_listing.contains("mset"),
+                out.asm_listing.contains("mset") || out.asm_listing.contains("clr.l (a0)+"),
                 "expected MemSet lowering in release m68k asm:\n{}",
                 out.asm_listing
             );
@@ -627,7 +627,7 @@ fn m68k_e2e_issue982_struct_zero_init_memset_in_release_md_and_x() {
     opts.code_origin = 0;
     let out = compile_m68k(&prog, opts).expect("compile #982 .X in release mode");
     assert!(
-        out.asm_listing.contains("mset"),
+        out.asm_listing.contains("mset") || out.asm_listing.contains("clr.l (a0)+"),
         "expected IrInst::MemSet lowering for 17-byte struct zero-init:\n{}",
         out.asm_listing
     );
@@ -1400,6 +1400,140 @@ fn m68k_e2e_scc_shift_fast_paths_dbra_and_hsm_jump_table() {
             vm.run(2_000_000),
             StopReason::DosExit(0),
             "B1 test failed at load_base=0x{load_base:08X}"
+        );
+    }
+}
+
+#[test]
+fn m68k_e2e_even_alignment_shared_helpers_and_const_div() {
+    let src = r#"
+        target x68000 : m68k {
+            space Ram @ 0x000000..0x1FFFFF;
+        }
+
+        struct OddPacked { pad: u8, w: u16, l: u32 }
+
+        static mut EVEN_U32: [u32; 4] = [0u32; 4];
+        static mut ODD_S: OddPacked = OddPacked { pad: 0u8, w: 0u16, l: 0u32 };
+        static mut COPY_SRC: [u8; 23] = [0u8; 23];
+        static mut COPY_DST: [u8; 23] = [0u8; 23];
+
+        #[inline(never)]
+        fn read_u16_ref(p: &u16) -> u16 {
+            *p
+        }
+
+        #[inline(never)]
+        fn write_even_u32(i: u16, j: u16, v: u32) -> u32 {
+            EVEN_U32[i] = v;
+            EVEN_U32[j]
+        }
+
+        #[inline(never)]
+        fn const_udiv_rem(n: u32) -> u32 {
+            (n / 3u32) +% (n % 7u32) +% (n / 10u32) +% (n % 10u32) +% (n / 0x8000_0001u32) +% (n / 8u32) +% (n % 8u32)
+        }
+
+        #[inline(never)]
+        fn const_sdiv_rem(n: i32) -> i32 {
+            (n / 3i32) +% (n / -7i32) +% (n % 10i32) +% (n % -7i32) +% (n / 4i32) +% (n / -4i32) +% (n % 4i32) +% (n % -4i32)
+        }
+
+        #[inline(never)]
+        fn dyn_mul_div(a: u32, b: u32, sa: i32, sb: i32) -> u32 {
+            (a *% b) +% (a / b) +% (a % b) +% ((sa / sb) as u32) +% ((sa % sb) as u32)
+        }
+
+        pub fn main() -> u16 {
+            // 1. Even-aligned array u32 access + odd-aligned struct fields + &u16 ref to odd field
+            if write_even_u32(2u16, 2u16, 0xCAFE_BABEu32) != 0xCAFE_BABEu32 { return 1u16; }
+            ODD_S.pad = 0xAAu8;
+            ODD_S.w = 0x1234u16;
+            ODD_S.l = 0x89AB_CDEFu32;
+            if ODD_S.w != 0x1234u16 || ODD_S.l != 0x89AB_CDEFu32 { return 2u16; }
+            if read_u16_ref(&ODD_S.w) != 0x1234u16 { return 3u16; }
+
+            // 2. Longword-accelerated even MemSet + MemCopy with odd 23-byte length (5 longs + 1 word + 1 byte)
+            COPY_SRC = [0x6Du8; 23];
+            COPY_DST = COPY_SRC;
+            if COPY_DST[0] != 0x6Du8 || COPY_DST[20] != 0x6Du8 || COPY_DST[22] != 0x6Du8 {
+                return 4u16;
+            }
+            COPY_DST = [0u8; 23];
+            if COPY_DST[0] != 0u8 || COPY_DST[21] != 0u8 || COPY_DST[22] != 0u8 {
+                return 5u16;
+            }
+
+            // 3. Unsigned 32-bit constant division/remainder (const_div::magic_u32 + pow2)
+            //    n = 0xFFFF_FFFF:
+            //      /3 = 0x5555_5555, %7 = 3, /10 = 429496729 (0x1999_9999), %10 = 5,
+            //      /0x80000001 = 1, /8 = 0x1FFF_FFFF, %8 = 7
+            //      sum = 0x55555555 + 3 + 0x19999999 + 5 + 1 + 0x1FFFFFFF + 7 = 0x8EEEEEFD
+            if const_udiv_rem(0xFFFF_FFFFu32) != 0x8EEE_EEFDu32 { return 6u16; }
+            //    n = 123456: /3=41152, %7=4, /10=12345, %10=6, /high=0, /8=15432, %8=0 -> 68939
+            if const_udiv_rem(123456u32) != 68939u32 { return 7u16; }
+
+            // 4. Signed 32-bit constant division/remainder (const_div::magic_i32 + signed pow2)
+            //    n = -1000: /3=-333, /-7=142, %10=0, %-7=-6, /4=-250, /-4=250, %4=0, %-4=0 -> -197
+            if const_sdiv_rem(-1000i32) != -197i32 { return 8u16; }
+            //    n = -7: /3=-2, /-7=1, %10=-7, %-7=0, /4=-1, /-4=1, %4=-3, %-4=-3 -> -14
+            if const_sdiv_rem(-7i32) != -14i32 { return 9u16; }
+            //    n = 1000: /3=333, /-7=-142, %10=0, %-7=6, /4=250, /-4=-250, %4=0, %-4=0 -> 197
+            if const_sdiv_rem(1000i32) != 197i32 { return 10u16; }
+            //    n = -2147483648 (i32::MIN):
+            //      /3 = -715827882, /-7 = 306783378, %10 = -8, %-7 = -2,
+            //      /4 = -536870912, /-4 = 536870912, %4 = 0, %-4 = 0 -> -409044514
+            if const_sdiv_rem(-2147483647i32 -% 1i32) != -409044514i32 { return 11u16; }
+
+            // 5. Dynamic 32-bit mul/udiv/sdiv shared helpers
+            //    a=100000, b=333 -> mul=33300000, udiv=300, urem=100
+            //    sa=-100000, sb=333 -> sdiv=-300, srem=-100 -> sum = 33300000
+            if dyn_mul_div(100000u32, 333u32, -100000i32, 333i32) != 33300000u32 { return 12u16; }
+            0u16
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile B2");
+    let mut opts = CompileOptions::release();
+    opts.x68k_exec = true;
+    opts.code_origin = 0;
+    let out = compile_m68k(&prog, opts).expect("compile B2");
+
+    // Verify direct aligned longword access, longword MemCopy/MemSet, shared helpers, and const_div.
+    let write_even_start = out.asm_listing.find("__fn_write_even_u32:").unwrap();
+    let const_udiv_start = out.asm_listing.find("__fn_const_udiv_rem:").unwrap();
+    let const_sdiv_start = out.asm_listing.find("__fn_const_sdiv_rem:").unwrap();
+    let dyn_start = out.asm_listing.find("__fn_dyn_mul_div:").unwrap();
+    assert!(
+        out.asm_listing[write_even_start..const_udiv_start].contains("move.l (a0),"),
+        "expected direct move.l (a0) for statically even u32 array load"
+    );
+    assert!(
+        out.asm_listing[const_udiv_start..const_sdiv_start].contains("jsr __aun_mulhi_u32")
+            && !out.asm_listing[const_udiv_start..const_sdiv_start].contains("jsr __aun_udiv32"),
+        "expected const_div magic_u32 helper without slow __aun_udiv32"
+    );
+    assert!(
+        out.asm_listing[const_sdiv_start..dyn_start].contains("jsr __aun_mulhi_s32")
+            && !out.asm_listing[const_sdiv_start..dyn_start].contains("jsr __aun_sdiv32"),
+        "expected const_div magic_i32 helper without slow __aun_sdiv32"
+    );
+    assert!(
+        out.asm_listing.contains("__aun_mul32:")
+            && out.asm_listing.contains("__aun_udiv32:")
+            && out.asm_listing.contains("__aun_sdiv32:")
+            && out.asm_listing.contains("move.l (a0)+, (a1)+")
+            && out.asm_listing.contains("clr.l (a0)+"),
+        "expected shared 32-bit helpers and longword MemCopy/MemSet"
+    );
+
+    let x = out.x68k_x.as_ref().expect("x68k_x");
+    for load_base in [0x0001_0000u32, 0x0002_8000u32] {
+        let mut vm = M68kVm::new();
+        vm.load_x68k_x(x, load_base).expect("load B2 .X");
+        assert_eq!(
+            vm.run(2_000_000),
+            StopReason::DosExit(0),
+            "B2 test failed at load_base=0x{load_base:08X}"
         );
     }
 }

@@ -397,10 +397,26 @@ pub fn compute_layout(
 
     let mut addr_taken_fns: HashSet<usize> = HashSet::new();
     let mut max_indirect_arg_stack: u32 = 0;
+    let mut uses_arith_helper = false;
     for f in &program.functions {
         for bb in &f.blocks {
             for inst in &bb.insts {
                 match inst {
+                    aun_ir::IrInst::BinOp { op, ty, .. } => {
+                        let sz = type_size(program, ty);
+                        let has_frac =
+                            matches!(ty, aun_ir::IrType::Fixed { frac_bits, .. } if *frac_bits > 0);
+                        if matches!(
+                            op,
+                            aun_ir::IrBinOp::Mul
+                                | aun_ir::IrBinOp::MulFixedTrunc
+                                | aun_ir::IrBinOp::Div
+                                | aun_ir::IrBinOp::Rem
+                        ) && (sz == 4 || has_frac)
+                        {
+                            uses_arith_helper = true;
+                        }
+                    }
                     aun_ir::IrInst::AddrFn {
                         target: aun_ir::IrFnTarget::Fn(tfid),
                         ..
@@ -444,8 +460,9 @@ pub fn compute_layout(
         })
         .max()
         .unwrap_or(0);
+    let helper_stack = if uses_arith_helper { 32 } else { 0 };
     let max_stack_bytes =
-        max_main_stack + isr_stack + max_asm_out_stack + max_indirect_arg_stack + 16;
+        max_main_stack + isr_stack + max_asm_out_stack + max_indirect_arg_stack + helper_stack + 16;
     if max_stack_bytes > stack_budget {
         return Err(format!(
             "m68k stack overflow: worst-case {max_stack_bytes} bytes exceeds budget {stack_budget} bytes"

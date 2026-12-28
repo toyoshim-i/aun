@@ -734,4 +734,44 @@ impl Codegen<'_> {
             let _ = writeln!(self.asm, "{lbl}:\n    subq.l #1, d0\n    bne {lbl}");
         }
     }
+
+    /// Emits shared on-demand 32-bit arithmetic runtime helpers referenced by any function.
+    /// Every helper preserves callee-saved registers `d3-d7/a0-a6`.
+    pub(super) fn emit_runtime_helpers(&mut self) {
+        if self.runtime_needs.mul32 {
+            // __aun_mul32: d0 = (d0 * d1) as u32; clobbers d0-d2, preserves d3-d7/a0-a6.
+            let _ = writeln!(
+                self.asm,
+                "    .align 2\n__aun_mul32:\n    movem.l d3-d4, -(sp)\n    move.l d0, d2\n    move.l d1, d3\n    move.l d0, d4\n    mulu.w d1, d0\n    swap d2\n    mulu.w d1, d2\n    swap d3\n    mulu.w d4, d3\n    add.w d3, d2\n    swap d2\n    clr.w d2\n    add.l d2, d0\n    movem.l (sp)+, d3-d4\n    rts"
+            );
+        }
+        if self.runtime_needs.udiv32 {
+            // __aun_udiv32: unsigned d0 / d1 -> d0 = quot, d2 = rem; preserves d3-d7/a0-a6.
+            let _ = writeln!(
+                self.asm,
+                "    .align 2\n__aun_udiv32:\n    move.l d3, -(sp)\n    clr.l d2\n    moveq #31, d3\n__ud32_lp:\n    tst.l d2\n    bmi __ud32_ge\n    lsl.l #1, d2\n    tst.l d0\n    bge __ud32_nm\n    addq.l #1, d2\n__ud32_nm:\n    lsl.l #1, d0\n    cmp.l d1, d2\n    bcs __ud32_ns\n    sub.l d1, d2\n    addq.l #1, d0\n    bra __ud32_ns\n__ud32_ge:\n    lsl.l #1, d2\n    tst.l d0\n    bge __ud32_nm2\n    addq.l #1, d2\n__ud32_nm2:\n    lsl.l #1, d0\n    sub.l d1, d2\n    addq.l #1, d0\n__ud32_ns:\n    dbra d3, __ud32_lp\n    move.l (sp)+, d3\n    rts"
+            );
+        }
+        if self.runtime_needs.sdiv32 {
+            // __aun_sdiv32: signed d0 / d1 -> d0 = quot, d2 = rem; preserves d3-d7/a0-a6.
+            let _ = writeln!(
+                self.asm,
+                "    .align 2\n__aun_sdiv32:\n    movem.l d3-d5, -(sp)\n    move.l d0, d4\n    move.l d0, d5\n    eor.l d1, d5\n    tst.l d0\n    bge __sd32_p0\n    neg.l d0\n__sd32_p0:\n    tst.l d1\n    bge __sd32_p1\n    neg.l d1\n__sd32_p1:\n    clr.l d2\n    moveq #31, d3\n__sd32_lp:\n    tst.l d2\n    bmi __sd32_ge\n    lsl.l #1, d2\n    tst.l d0\n    bge __sd32_nm\n    addq.l #1, d2\n__sd32_nm:\n    lsl.l #1, d0\n    cmp.l d1, d2\n    bcs __sd32_ns\n    sub.l d1, d2\n    addq.l #1, d0\n    bra __sd32_ns\n__sd32_ge:\n    lsl.l #1, d2\n    tst.l d0\n    bge __sd32_nm2\n    addq.l #1, d2\n__sd32_nm2:\n    lsl.l #1, d0\n    sub.l d1, d2\n    addq.l #1, d0\n__sd32_ns:\n    dbra d3, __sd32_lp\n    tst.l d5\n    bge __sd32_qp\n    neg.l d0\n__sd32_qp:\n    tst.l d4\n    bge __sd32_rp\n    neg.l d2\n__sd32_rp:\n    movem.l (sp)+, d3-d5\n    rts"
+            );
+        }
+        if self.runtime_needs.mulhi_u32 || self.runtime_needs.mulhi_s32 {
+            // __aun_mulhi_u32: unsigned (d0 * d1) >> 32 -> d0 = hi, d2 = lo; preserves d3-d7/a0-a6.
+            let _ = writeln!(
+                self.asm,
+                "    .align 2\n__aun_mulhi_u32:\n    movem.l d3-d5, -(sp)\n    move.l d0, d3\n    move.l d0, d4\n    move.l d1, d2\n    mulu.w d1, d0\n    swap d3\n    move.l d3, d5\n    mulu.w d1, d3\n    swap d2\n    mulu.w d2, d4\n    mulu.w d5, d2\n    move.l d3, d5\n    clr.w d5\n    swap d5\n    add.l d5, d2\n    swap d3\n    clr.w d3\n    add.l d3, d0\n    bcc __mhu_c1\n    addq.l #1, d2\n__mhu_c1:\n    move.l d4, d5\n    clr.w d5\n    swap d5\n    add.l d5, d2\n    swap d4\n    clr.w d4\n    add.l d4, d0\n    bcc __mhu_c2\n    addq.l #1, d2\n__mhu_c2:\n    move.l d0, d3\n    move.l d2, d0\n    move.l d3, d2\n    movem.l (sp)+, d3-d5\n    rts"
+            );
+        }
+        if self.runtime_needs.mulhi_s32 {
+            // __aun_mulhi_s32: signed (d0 * d1) >> 32 -> d0 = hi; preserves d3-d7/a0-a6.
+            let _ = writeln!(
+                self.asm,
+                "    .align 2\n__aun_mulhi_s32:\n    movem.l d3-d4, -(sp)\n    move.l d0, d3\n    move.l d1, d4\n    bsr __aun_mulhi_u32\n    tst.l d3\n    bge __mhs_p0\n    sub.l d4, d0\n__mhs_p0:\n    tst.l d4\n    bge __mhs_p1\n    sub.l d3, d0\n__mhs_p1:\n    movem.l (sp)+, d3-d4\n    rts"
+            );
+        }
+    }
 }

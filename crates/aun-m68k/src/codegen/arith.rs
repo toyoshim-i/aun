@@ -247,12 +247,8 @@ impl Codegen<'_> {
                 if frac_bits > 0 && sz == 4 {
                     self.emit_fixed_mul32(frac_bits, signed, op == IrBinOp::MulFixedTrunc);
                 } else if sz == 4 {
-                    // Full 32x32->32 wrapping multiply:
-                    // (A_lo*B_lo) + (((A_hi*B_lo) + (A_lo*B_hi)) << 16)
-                    let _ = writeln!(
-                        self.asm,
-                        "    move.l d0, d2\n    move.l d1, d3\n    move.l d0, d4\n    mulu.w d1, d0\n    swap d2\n    mulu.w d1, d2\n    swap d3\n    mulu.w d4, d3\n    add.w d3, d2\n    swap d2\n    clr.w d2\n    add.l d2, d0"
-                    );
+                    self.runtime_needs.mul32 = true;
+                    let _ = writeln!(self.asm, "    jsr __aun_mul32");
                 } else {
                     let mn = if signed { "muls.w" } else { "mulu.w" };
                     let _ = writeln!(self.asm, "    {mn} d1, d0");
@@ -276,6 +272,12 @@ impl Codegen<'_> {
                     IrType::Fixed { frac_bits, .. } => *frac_bits,
                     _ => 0,
                 };
+                if frac_bits == 0
+                    && let Some(&(rc, _)) = self.fn_consts.get(&rhs)
+                    && self.try_emit_const_div_rem(op == IrBinOp::Rem, sz, signed, l, d, rc)
+                {
+                    return Ok(());
+                }
                 self.emit_load_reg("d0", l, sz, signed);
                 self.emit_load_reg("d1", r, sz, signed);
                 if op == IrBinOp::Div && frac_bits > 0 && sz == 4 {
@@ -284,7 +286,16 @@ impl Codegen<'_> {
                     if op == IrBinOp::Div && frac_bits > 0 {
                         self.emit_shift_reg_l("d0", "lsl", frac_bits);
                     }
-                    self.emit_div32_inline(signed, op == IrBinOp::Rem);
+                    if signed {
+                        self.runtime_needs.sdiv32 = true;
+                        let _ = writeln!(self.asm, "    jsr __aun_sdiv32");
+                    } else {
+                        self.runtime_needs.udiv32 = true;
+                        let _ = writeln!(self.asm, "    jsr __aun_udiv32");
+                    }
+                    if op == IrBinOp::Rem {
+                        let _ = writeln!(self.asm, "    move.l d2, d0");
+                    }
                 } else {
                     let mn = if signed { "divs.w" } else { "divu.w" };
                     let _ = writeln!(self.asm, "    {mn} d1, d0");
@@ -325,6 +336,198 @@ impl Codegen<'_> {
         Ok(())
     }
 
+    /// Emits strength-reduced constant integer division/remainder (identity, power-of-2
+    /// shift/mask, or Granlund-Montgomery 32-bit magic multiplication via `aun_ir::const_div`).
+    fn try_emit_const_div_rem(
+        &mut self,
+        is_rem: bool,
+        sz: u16,
+        signed: bool,
+        l_addr: u32,
+        d_addr: u32,
+        rc: u64,
+    ) -> bool {
+        let sf = sz_suf(sz);
+        let l_ea = self.fmt_bss_ea(l_addr);
+        let d_ea = self.fmt_bss_ea(d_addr);
+
+        if !signed {
+            let d = match sz {
+                1 => (rc & 0xFF) as u32,
+                2 => (rc & 0xFFFF) as u32,
+                _ => rc as u32,
+            };
+            if d == 0 {
+                return false;
+            }
+            if d == 1 {
+                if is_rem {
+                    let _ = writeln!(self.asm, "    clr.{sf} {d_ea}");
+                } else {
+                    self.emit_copy_bytes(d_addr, l_addr, sz);
+                }
+                return true;
+            }
+            if d.is_power_of_two() {
+                if is_rem {
+                    let mask = d - 1;
+                    let _ = writeln!(
+                        self.asm,
+                        "    move.{sf} {l_ea}, d0\n    andi.{sf} #${mask:08X}, d0\n    move.{sf} d0, {d_ea}"
+                    );
+                } else {
+                    let sh = d.trailing_zeros() as u8;
+                    let _ = writeln!(self.asm, "    move.{sf} {l_ea}, d0");
+                    self.emit_const_shift_d0(sf, "lsr", sh, sz);
+                    let _ = writeln!(self.asm, "    move.{sf} d0, {d_ea}");
+                }
+                return true;
+            }
+            if sz == 4 {
+                let (magic, add, shift) = aun_ir::const_div::magic_u32(d);
+                let _ = writeln!(self.asm, "    move.l {l_ea}, d0");
+                if add || is_rem {
+                    let _ = writeln!(self.asm, "    movea.l d0, a0");
+                }
+                self.emit_load_imm32("d1", magic);
+                self.runtime_needs.mulhi_u32 = true;
+                let _ = writeln!(self.asm, "    jsr __aun_mulhi_u32");
+                if !add {
+                    if shift > 0 {
+                        self.emit_shift_reg_l("d0", "lsr", shift as u8);
+                    }
+                } else {
+                    let _ = writeln!(
+                        self.asm,
+                        "    move.l a0, d1\n    sub.l d0, d1\n    lsr.l #1, d1\n    add.l d1, d0"
+                    );
+                    if shift > 1 {
+                        self.emit_shift_reg_l("d0", "lsr", (shift - 1) as u8);
+                    }
+                }
+                if is_rem {
+                    self.emit_load_imm32("d1", d);
+                    self.runtime_needs.mul32 = true;
+                    let _ = writeln!(
+                        self.asm,
+                        "    jsr __aun_mul32\n    move.l a0, d1\n    sub.l d0, d1\n    move.l d1, {d_ea}"
+                    );
+                } else {
+                    let _ = writeln!(self.asm, "    move.l d0, {d_ea}");
+                }
+                return true;
+            }
+            return false;
+        }
+
+        // Signed constant divisor
+        let d: i32 = match sz {
+            1 => i32::from(rc as u8 as i8),
+            2 => i32::from(rc as u16 as i16),
+            _ => rc as u32 as i32,
+        };
+        if d == 0 || d == i32::MIN {
+            return false;
+        }
+        if d == 1 {
+            if is_rem {
+                let _ = writeln!(self.asm, "    clr.{sf} {d_ea}");
+            } else {
+                self.emit_copy_bytes(d_addr, l_addr, sz);
+            }
+            return true;
+        }
+        if d == -1 {
+            if is_rem {
+                let _ = writeln!(self.asm, "    clr.{sf} {d_ea}");
+            } else {
+                let _ = writeln!(
+                    self.asm,
+                    "    move.{sf} {l_ea}, d0\n    neg.{sf} d0\n    move.{sf} d0, {d_ea}"
+                );
+            }
+            return true;
+        }
+        let abs_d = d.unsigned_abs();
+        if abs_d.is_power_of_two() {
+            let sh = abs_d.trailing_zeros() as u8;
+            let bias = abs_d - 1;
+            let pos_lbl = self.fresh_lbl("sdivp2_p");
+            let _ = writeln!(self.asm, "    move.{sf} {l_ea}, d0");
+            if is_rem {
+                let _ = writeln!(self.asm, "    move.{sf} d0, d1");
+            }
+            let _ = writeln!(
+                self.asm,
+                "    tst.{sf} d0\n    bge {pos_lbl}\n    addi.{sf} #${bias:08X}, d0\n{pos_lbl}:"
+            );
+            self.emit_const_shift_d0(sf, "asr", sh, sz);
+            if is_rem {
+                self.emit_const_shift_d0(sf, "lsl", sh, sz);
+                let _ = writeln!(self.asm, "    sub.{sf} d0, d1\n    move.{sf} d1, {d_ea}");
+            } else {
+                if d < 0 {
+                    let _ = writeln!(self.asm, "    neg.{sf} d0");
+                }
+                let _ = writeln!(self.asm, "    move.{sf} d0, {d_ea}");
+            }
+            return true;
+        }
+        if sz == 4 {
+            let (magic, shift) = aun_ir::const_div::magic_i32(d);
+            let need_n = (d > 0 && magic < 0) || (d < 0 && magic > 0) || is_rem;
+            let _ = writeln!(self.asm, "    move.l {l_ea}, d0");
+            if need_n {
+                let _ = writeln!(self.asm, "    movea.l d0, a0");
+            }
+            self.emit_load_imm32("d1", magic as u32);
+            self.runtime_needs.mulhi_s32 = true;
+            self.runtime_needs.mulhi_u32 = true;
+            let _ = writeln!(self.asm, "    jsr __aun_mulhi_s32");
+            if d > 0 && magic < 0 {
+                let _ = writeln!(self.asm, "    move.l a0, d1\n    add.l d1, d0");
+            } else if d < 0 && magic > 0 {
+                let _ = writeln!(self.asm, "    move.l a0, d1\n    sub.l d1, d0");
+            }
+            if shift > 0 {
+                self.emit_shift_reg_l("d0", "asr", shift as u8);
+            }
+            let qpos = self.fresh_lbl("sdivm_p");
+            let _ = writeln!(
+                self.asm,
+                "    tst.l d0\n    bge {qpos}\n    addq.l #1, d0\n{qpos}:"
+            );
+            if is_rem {
+                self.emit_load_imm32("d1", d as u32);
+                self.runtime_needs.mul32 = true;
+                let _ = writeln!(
+                    self.asm,
+                    "    jsr __aun_mul32\n    move.l a0, d1\n    sub.l d0, d1\n    move.l d1, {d_ea}"
+                );
+            } else {
+                let _ = writeln!(self.asm, "    move.l d0, {d_ea}");
+            }
+            return true;
+        }
+        false
+    }
+
+    fn emit_const_shift_d0(&mut self, sf: &str, mn: &str, sh: u8, sz: u16) {
+        if sh == 0 {
+            return;
+        }
+        if sz == 4 && sh == 16 {
+            self.emit_shift_reg_l("d0", mn, 16);
+        } else if sh <= 8 {
+            let _ = writeln!(self.asm, "    {mn}.{sf} #{sh}, d0");
+        } else if sh <= 16 {
+            let rem = sh - 8;
+            let _ = writeln!(self.asm, "    {mn}.{sf} #8, d0\n    {mn}.{sf} #{rem}, d0");
+        } else {
+            let _ = writeln!(self.asm, "    moveq #{sh}, d2\n    {mn}.{sf} d2, d0");
+        }
+    }
+
     pub(super) fn emit_shift_reg_l(&mut self, reg: &str, mn: &str, bits: u8) {
         if bits == 0 {
             return;
@@ -359,45 +562,6 @@ impl Codegen<'_> {
             let step = rem.min(8);
             let _ = writeln!(self.asm, "    {mn}.l #{step}, {reg}");
             rem -= step;
-        }
-    }
-
-    /// Full 32/32 software restoring division (`d0 / d1` -> `d0`, or remainder if `is_rem`).
-    /// Uses `d0..d5`; safe for all 32-bit signed and unsigned dividends/divisors including
-    /// divisors >= 0x8000_0000.
-    pub(super) fn emit_div32_inline(&mut self, signed: bool, is_rem: bool) {
-        let loop_lbl = self.fresh_lbl("div32_lp");
-        let ge_lbl = self.fresh_lbl("div32_ge");
-        let no_msb_lbl = self.fresh_lbl("div32_nomsb");
-        let no_msb2_lbl = self.fresh_lbl("div32_nomsb2");
-        let skip_sub_lbl = self.fresh_lbl("div32_nosub");
-        if signed {
-            let d0_pos = self.fresh_lbl("div32_p0");
-            let d1_pos = self.fresh_lbl("div32_p1");
-            let _ = writeln!(
-                self.asm,
-                "    move.l d0, d4\n    move.l d0, d5\n    eor.l d1, d5\n    tst.l d0\n    bge {d0_pos}\n    neg.l d0\n{d0_pos}:\n    tst.l d1\n    bge {d1_pos}\n    neg.l d1\n{d1_pos}:"
-            );
-        }
-        let _ = writeln!(
-            self.asm,
-            "    clr.l d2\n    moveq #31, d3\n{loop_lbl}:\n    tst.l d2\n    bmi {ge_lbl}\n    lsl.l #1, d2\n    tst.l d0\n    bge {no_msb_lbl}\n    addq.l #1, d2\n{no_msb_lbl}:\n    lsl.l #1, d0\n    cmp.l d1, d2\n    bcs {skip_sub_lbl}\n    sub.l d1, d2\n    addq.l #1, d0\n    bra {skip_sub_lbl}\n{ge_lbl}:\n    lsl.l #1, d2\n    tst.l d0\n    bge {no_msb2_lbl}\n    addq.l #1, d2\n{no_msb2_lbl}:\n    lsl.l #1, d0\n    sub.l d1, d2\n    addq.l #1, d0\n{skip_sub_lbl}:\n    dbra d3, {loop_lbl}"
-        );
-        if is_rem {
-            let _ = writeln!(self.asm, "    move.l d2, d0");
-            if signed {
-                let rem_pos = self.fresh_lbl("div32_rpos");
-                let _ = writeln!(
-                    self.asm,
-                    "    tst.l d4\n    bge {rem_pos}\n    neg.l d0\n{rem_pos}:"
-                );
-            }
-        } else if signed {
-            let q_pos = self.fresh_lbl("div32_qpos");
-            let _ = writeln!(
-                self.asm,
-                "    tst.l d5\n    bge {q_pos}\n    neg.l d0\n{q_pos}:"
-            );
         }
     }
 
