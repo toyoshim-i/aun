@@ -423,7 +423,8 @@ fn no_shadow_regs_flag_disables_all_shadow_emission_and_rejects_opt_ins() {
         "--no-shadow-regs must suppress shadow save/restore:\n{isr_asm}"
     );
 
-    // 2. Legacy DI-leaf EXX promotion (#827) is suppressed under `--no-shadow-regs`.
+    // 2. Without explicit `allow_regs(...)`, `#[requires(di)]` emits zero `exx` in both default
+    //    and `--no-shadow-regs` builds (legacy automatic DI-leaf `exx` magic is retired).
     let src_di = r#"
         static mut A: [u8; 32] = [0u8; 32];
         static mut B: [u8; 32] = [0u8; 32];
@@ -445,10 +446,17 @@ fn no_shadow_regs_flag_disables_all_shadow_emission_and_rejects_opt_ins() {
         pub fn main() -> u8 { critical { mix(16u8) } }
     "#;
     let prog_di = aun_front::compile_str(0, src_di).unwrap();
+    let out_di_default =
+        aun_z80::compile_z80_with_options(&prog_di, &[], CompileOptions::release()).unwrap();
+    assert!(
+        !out_di_default.asm_listing.contains("exx"),
+        "default build without allow_regs must not emit automatic DI-leaf exx:\n{}",
+        out_di_default.asm_listing
+    );
     let out_di = aun_z80::compile_z80_with_options(&prog_di, &[], no_shadow.clone()).unwrap();
     assert!(
         !out_di.asm_listing.contains("exx"),
-        "--no-shadow-regs must disable legacy exx_shadow promotion:\n{}",
+        "--no-shadow-regs must emit zero exx:\n{}",
         out_di.asm_listing
     );
 
@@ -852,4 +860,307 @@ fn aun_vmir_shadow_propagates_exact_16bit_ipra_to_normal_isr_on_z80_vm() {
         cpu.ram[out_addr], expected,
         "OUT_SUM must equal 36 * 4 = 144\nmix_step:\n{mix_asm}\nisr:\n{isr_asm}"
     );
+}
+
+#[test]
+fn aun_vmir_shadow_four_streams_beats_non_shadow_on_z80_vm() {
+    // 4 simultaneous walking 16-bit stream pointers (`pa`, `pb`, `pc`, `po`) + loop counter:
+    // verify VMIR with `allow_regs(AF', BC', DE', HL')` eliminates RAM pointer spills,
+    // executes identically to non-shadow on Z80 VM, and runs measurably faster in T-states.
+    let body = r#"
+        static mut A_BUF: [u8; 64] = [0; 64];
+        static mut B_BUF: [u8; 64] = [0; 64];
+        static mut C_BUF: [u8; 64] = [0; 64];
+        static mut OUT_BUF: [u8; 64] = [0; 64];
+
+        #[inline(never)]
+        pub fn mix_four_streams(n: u8) {
+            let mut pa: u16 = 0u16;
+            let mut pb: u16 = 0u16;
+            let mut pc: u16 = 0u16;
+            let mut po: u16 = 0u16;
+            for _i in 0u8..n {
+                let v = A_BUF[pa] ^ B_BUF[pb] ^ C_BUF[pc];
+                OUT_BUF[po] = v;
+                pa = pa +% 1u16;
+                pb = pb +% 2u16;
+                pc = pc +% 3u16;
+                po = po +% 1u16;
+            }
+        }
+
+        pub fn main() -> u8 {
+            for i in 0u8..64u8 {
+                A_BUF[i] = i +% 1u8;
+                B_BUF[i] = i *% 3u8;
+                C_BUF[i] = i ^ 0x55u8;
+            }
+            mix_four_streams(20u8);
+            OUT_BUF[0] +% OUT_BUF[1] +% OUT_BUF[19]
+        }
+    "#;
+    let src_main = format!(
+        "target pc88 : z80 {{ space MainRam @ 0x0100..0x7FFF; stack MainStack @ 0xF000..0xF0FF; }}\n{body}"
+    );
+    let src_sh = format!(
+        "target pc88 : z80 {{ space MainRam @ 0x0100..0x7FFF; stack MainStack @ 0xF000..0xF0FF; allow_regs(AF', BC', DE', HL'); }}\n{body}"
+    );
+
+    let prog_main = aun_front::compile_str(0, &src_main).expect("front main");
+    let prog_sh = aun_front::compile_str(0, &src_sh).expect("front shadow");
+    let opts = CompileOptions {
+        code_origin: 0x0100,
+        ram_base: 0x8000,
+        ..CompileOptions::release()
+    };
+    let out_main = aun_z80::compile_z80_with_options(&prog_main, &[], opts.clone()).expect("main");
+    let out_sh = aun_z80::compile_z80_with_options(&prog_sh, &[], opts).expect("shadow");
+
+    let asm_main = extract_fn_asm(&out_main.asm_listing, "mix_four_streams");
+    let asm_sh = extract_fn_asm(&out_sh.asm_listing, "mix_four_streams");
+    assert!(
+        !asm_main.contains("exx"),
+        "non-shadow must not emit exx:\n{asm_main}"
+    );
+    assert!(
+        asm_sh.contains("exx"),
+        "allow_regs four-stream loop must use shadow regs:\n{asm_sh}"
+    );
+
+    let frame_main = out_main
+        .fn_frames
+        .iter()
+        .find(|f| f.name == "mix_four_streams")
+        .map(|f| f.locals_size + f.scratch_size)
+        .unwrap_or(0);
+    let frame_sh = out_sh
+        .fn_frames
+        .iter()
+        .find(|f| f.name == "mix_four_streams")
+        .map(|f| f.locals_size + f.scratch_size)
+        .unwrap_or(0);
+
+    let run = |out: &aun_z80::LinkOutput| -> (u8, u64) {
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        // Run `main` once to populate `A_BUF`/`B_BUF`/`C_BUF`, then measure `mix_four_streams(20)`
+        // directly so the T-state comparison isolates the 4-stream kernel.
+        cpu.call(&mut hal, out.code_origin, 0, 500_000);
+        let res = cpu.a;
+        let t0 = cpu.tstates;
+        cpu.a = 20;
+        cpu.call(&mut hal, out.symbols["mix_four_streams"], 0, 500_000);
+        (res, cpu.tstates - t0)
+    };
+
+    let calc = |k: u8| -> u8 {
+        let a = k.wrapping_add(1);
+        let b = (k.wrapping_mul(2)).wrapping_mul(3);
+        let c = (k.wrapping_mul(3)) ^ 0x55;
+        a ^ b ^ c
+    };
+    let expected = calc(0).wrapping_add(calc(1)).wrapping_add(calc(19));
+
+    let (res_main, ts_main) = run(&out_main);
+    let (res_sh, ts_sh) = run(&out_sh);
+    assert_eq!(res_main, expected, "main wrong result:\n{asm_main}");
+    assert_eq!(res_sh, expected, "shadow wrong result:\n{asm_sh}");
+    assert!(
+        frame_sh < frame_main,
+        "shadow four-stream frame ({frame_sh}B) must shrink vs main ({frame_main}B)\nmain:\n{asm_main}\nshadow:\n{asm_sh}"
+    );
+    assert!(
+        ts_sh < ts_main,
+        "shadow four-stream must run faster ({ts_sh}T vs {ts_main}T)\nmain:\n{asm_main}\nshadow:\n{asm_sh}"
+    );
+}
+
+#[test]
+fn aun_vmir_shadow_interprocedural_call_tree_preserves_caller_shadow_on_z80_vm() {
+    // Bottom-up 16-bit WPO-IPRA: `leaf_mix` touches only main registers (`AF/BC/DE/HL`),
+    // so `caller_loop` can keep its high-pressure live values in shadow registers (`BC'/DE'/HL'`)
+    // straight across `call leaf_mix` with zero RAM reloads!
+    let src = r#"
+        target pc88 : z80 {
+            space MainRam @ 0x0100..0x7FFF;
+            stack MainStack @ 0xF000..0xF0FF;
+            allow_regs(AF', BC', DE', HL');
+        }
+        static mut IN: [u8; 8] = [2u8, 3, 5, 7, 11, 13, 17, 19];
+
+        #[inline(never)]
+        fn leaf_mix(x: u8, y: u8) -> u8 {
+            // Touch `IN[0]` so LICM/sinking cannot re-load `IN[0..7]` inside the caller's loop;
+            // `leaf_mix` still touches ONLY main registers (zero shadow regs!).
+            let old = IN[0];
+            IN[0] = old;
+            (x ^ y) +% 1u8
+        }
+
+        #[inline(never)]
+        pub fn caller_loop(iters: u8) -> u8 {
+            let a0: u8 = IN[0] +% iters;
+            let a1: u8 = IN[1] +% iters;
+            let a2: u8 = IN[2] +% iters;
+            let a3: u8 = IN[3] +% iters;
+            let a4: u8 = IN[4] +% iters;
+            let a5: u8 = IN[5] +% iters;
+            let a6: u8 = IN[6] +% iters;
+            let a7: u8 = IN[7] +% iters;
+            let mut acc: u8 = 0u8;
+            let mut i: u8 = iters;
+            while i > 0u8 {
+                acc = leaf_mix(acc, a0);
+                acc = acc +% a1 +% a2 +% a3 +% a4 +% a5 +% a6 +% a7;
+                i = i -% 1u8;
+            }
+            acc
+        }
+
+        pub fn main() -> u8 {
+            caller_loop(10u8)
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front");
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80");
+
+    let caller_asm = extract_fn_asm(&out.asm_listing, "caller_loop");
+    assert!(
+        caller_asm.contains("exx"),
+        "caller_loop should keep live loop values in shadow regs across call leaf_mix:\n{caller_asm}"
+    );
+    assert!(
+        caller_asm.contains("call leaf_mix"),
+        "caller_loop must still invoke leaf_mix:\n{caller_asm}"
+    );
+    let caller_frame = out
+        .fn_frames
+        .iter()
+        .find(|f| f.name == "caller_loop")
+        .map(|f| f.locals_size + f.scratch_size)
+        .unwrap_or(0);
+    assert!(
+        caller_frame <= 4,
+        "16-bit WPO-IPRA should keep caller_loop frame tiny ({caller_frame}B) across leaf_mix:\n{caller_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.code_origin, 0, 200_000);
+
+    let mut expected: u8 = 0;
+    let a0 = 2u8.wrapping_add(10);
+    let rest: u8 = [3u8, 5, 7, 11, 13, 17, 19]
+        .iter()
+        .fold(0u8, |s, &x| s.wrapping_add(x.wrapping_add(10)));
+    for _ in 0..10 {
+        expected = (expected ^ a0).wrapping_add(1).wrapping_add(rest);
+    }
+    assert_eq!(
+        cpu.a, expected,
+        "interprocedural shadow call-tree wrong result:\n{caller_asm}"
+    );
+}
+
+#[test]
+fn aun_vmir_struct_fields_bit_set_res_signed_cmp_and_port_io_on_z80_vm() {
+    // Exercises expanded VMIR isel coverage end-to-end on Z80 VM:
+    // - `&mut State` struct fields via `(ix+d)` / `(iy+d)` (1B and 2B fields)
+    // - 8-bit `Bit` fused branch (`(flags & 0x08) != 0`), `Set` (`| 0x04`), `Res` (`& !0x01`)
+    // - Signed `i8` `< 0` (`bit 7`) and general `i8` `<` comparisons
+    // - `u16` right shift (`>> 2`) and power-of-2 multiply (`* 4`)
+    // - Constant port `out` (`0xF1` recorded in `MockHal::last_tb`)
+    let src = r#"
+        target pc88 : z80 {
+            space MainRam @ 0x0100..0x7FFF;
+            stack MainStack @ 0xF000..0xF0FF;
+            allow_regs(AF', BC', DE', HL');
+        }
+        struct State {
+            flags: u8,
+            delta: i8,
+            limit: i8,
+            accum: u16,
+        }
+        static mut S: State = State { flags: 0x09u8, delta: -5i8, limit: -2i8, accum: 12u16 };
+        static mut K: [u8; 8] = [1u8, 2, 3, 4, 5, 6, 7, 8];
+
+        #[inline(never)]
+        pub fn step_state(st: &mut State, iters: u8) -> u8 {
+            let k0: u8 = K[0];
+            let k1: u8 = K[1];
+            let k2: u8 = K[2];
+            let k3: u8 = K[3];
+            let k4: u8 = K[4];
+            let k5: u8 = K[5];
+            let k6: u8 = K[6];
+            let k7: u8 = K[7];
+            let mut sum: u8 = 0u8;
+            let mut i: u8 = iters;
+            while i > 0u8 {
+                sum = sum +% k0 +% k1 +% k2 +% k3 +% k4 +% k5 +% k6 +% k7;
+                i = i -% 1u8;
+            }
+            if (st.flags & 0x08u8) != 0u8 {
+                st.flags = (st.flags | 0x04u8) & 0xFEu8;
+            }
+            if st.delta < 0i8 {
+                sum = sum +% 10u8;
+            }
+            if st.delta < st.limit {
+                let w: u16 = ((st.accum *% 4u16) >> 2u16) +% 3u16;
+                st.accum = w;
+                sum = sum +% (w as u8);
+            }
+            unsafe {
+                io_out(0xF1u8, st.flags);
+            }
+            sum
+        }
+
+        pub fn main() -> u8 {
+            step_state(&mut S, 2u8)
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front");
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80");
+
+    let fn_asm = extract_fn_asm(&out.asm_listing, "step_state");
+    assert!(
+        fn_asm.contains("exx"),
+        "step_state must compile via VMIR shadow path:\n{fn_asm}"
+    );
+    assert!(
+        fn_asm.contains("(ix +") || fn_asm.contains("(iy +"),
+        "step_state should access struct fields via (ix+d)/(iy+d):\n{fn_asm}"
+    );
+    assert!(
+        fn_asm.contains("bit 3,") && fn_asm.contains("bit 7,"),
+        "step_state should fuse bit tests into `bit 3` and signed `< 0` into `bit 7`:\n{fn_asm}"
+    );
+    assert!(
+        fn_asm.contains("set 2,") && fn_asm.contains("res 0,"),
+        "step_state should lower single-bit or/and to `set`/`res`:\n{fn_asm}"
+    );
+    assert!(
+        fn_asm.contains("out (0xF1), a") || fn_asm.contains("out (241), a"),
+        "step_state should lower constant port_out:\n{fn_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.code_origin, 0, 200_000);
+
+    // sum = 2*(1..=8=36) + 10 (delta < 0) + ((12*4 >> 2) + 3 = 15) = 72 + 10 + 15 = 97.
+    // flags = (0x09 | 0x04) & 0xFE = 0x0C.
+    assert_eq!(cpu.a, 97, "step_state wrong sum:\n{fn_asm}");
+    assert_eq!(hal.last_tb, 0x0C, "port_out(0xF1) wrong flags:\n{fn_asm}");
 }

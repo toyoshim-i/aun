@@ -158,16 +158,37 @@ pub fn lower_vmir_to_lir(
     asm.emit_item(LirItem::Blank).unwrap();
     asm.emit_item(LirItem::Label(func.sym.clone())).unwrap();
 
+    // Track exact emitted byte offsets per block so backward `Djnz` never overflows Z80's
+    // signed 8-bit displacement (`-128..=+127`); out-of-range latches fall back to
+    // `dec b; jp nz, target` (which `relax_jp_to_jr` still folds back to `djnz` if in range).
+    let mut counted_items = asm.lines().len();
+    let mut cur_bytes = 0usize;
+    let mut block_byte_start: HashMap<VBlockId, usize> = HashMap::new();
+    let mut block_idx_map: HashMap<VBlockId, usize> = HashMap::new();
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        block_idx_map.insert(bb.id, bi);
+    }
+
     for (bi, bb) in func.blocks.iter().enumerate() {
         if bi > 0 {
             asm.emit_item(LirItem::Label(func.block_label(bb.id)))
                 .unwrap();
         }
+        for line in &asm.lines()[counted_items..] {
+            cur_bytes += line.item.byte_len();
+        }
+        counted_items = asm.lines().len();
+        block_byte_start.insert(bb.id, cur_bytes);
+
         let next_bb_id = func.blocks.get(bi + 1).map(|b| b.id);
 
         for inst in &bb.insts {
             lower_inst(func, frame_addrs, inst, asm)?;
         }
+        for line in &asm.lines()[counted_items..] {
+            cur_bytes += line.item.byte_len();
+        }
+        counted_items = asm.lines().len();
 
         match &bb.term {
             VmirTerm::Jump(target) => {
@@ -214,8 +235,30 @@ pub fn lower_vmir_to_lir(
                 fallthrough,
                 ..
             } => {
-                asm.emit_instruction(LirInst::Djnz(func.block_label(*target)))
+                let target_lbl = func.block_label(*target);
+                let in_range = if let Some(&t_pos) = block_byte_start.get(target) {
+                    cur_bytes.saturating_sub(t_pos) <= 115
+                } else if let Some(&ti) = block_idx_map.get(target) {
+                    ti > bi
+                        && func.blocks[bi + 1..ti]
+                            .iter()
+                            .map(|b| b.insts.len())
+                            .sum::<usize>()
+                            <= 25
+                } else {
+                    false
+                };
+                if in_range {
+                    asm.emit_instruction(LirInst::Djnz(target_lbl)).unwrap();
+                } else {
+                    asm.emit_instruction(LirInst::Dec8(Op8::Reg(Reg8::B)))
+                        .unwrap();
+                    asm.emit_instruction(LirInst::Jp {
+                        cond: Some(Cond::NZ),
+                        target: target_lbl,
+                    })
                     .unwrap();
+                }
                 if next_bb_id != Some(*fallthrough) {
                     asm.emit_instruction(LirInst::Jp {
                         cond: None,

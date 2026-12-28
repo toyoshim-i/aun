@@ -27,8 +27,6 @@ pub(crate) use view::instruction_view;
 use view::{Operand, OperandValue};
 mod aligned256_lut;
 mod bit_ops;
-mod exx_shadow;
-pub(crate) use exx_shadow::{build_di_leaf_fns, promote_di_leaf_spills_to_exx};
 mod index_copy;
 mod liveness;
 mod local;

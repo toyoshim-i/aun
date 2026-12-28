@@ -1668,13 +1668,28 @@ impl ProgramAnalysis {
                         must_preserve_ix[fi],
                         iy_reserved || !can_use_iy[fi],
                     );
+                    // Legacy `compute_fn_clobbers` tracks `{B, C, D, E, IX, IY}` + shadow masks,
+                    // implicitly assuming legacy codegen always clobbers `A` and `HL`. Union
+                    // `A | HL` onto any non-VMIR callee so VMIR callers never keep live values in
+                    // main `A`/`H`/`L` across legacy calls.
+                    let vmir_call_clobbers: Vec<RegMask> = fn_clobbers
+                        .iter()
+                        .enumerate()
+                        .map(|(ci, &m)| {
+                            if vmir_clobber_overrides.contains_key(&program.functions[ci].id) {
+                                m
+                            } else {
+                                m.union(RegMask::A).union(RegMask::HL)
+                            }
+                        })
+                        .collect();
                     if let Ok(Some((compiled, _astats, _sstats))) =
                         crate::vmir::isel::compile_mir_fn_via_vmir(
                             program,
                             func,
                             &fns[fi],
                             &fns,
-                            &fn_clobbers,
+                            &vmir_call_clobbers,
                             &cfg,
                             opts.check_bounds,
                             opts.check_overflow,

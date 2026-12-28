@@ -709,8 +709,19 @@ pub fn allocate_uchiguri_with_overlay_plan(
     for (i, f) in program.functions.iter().enumerate() {
         if let Some(vf) = analysis.vmir_fns.get(&f.id) {
             // Post-regalloc Uchiguri: allocate concrete RAM strictly for surviving live VMIR
-            // frame slots (0 bytes when all variables fit in main + opt-in shadow registers!).
-            local_rel_offsets[i] = vec![0u16; f.locals.len()];
+            // frame slots (0 bytes when all variables fit in main + opt-in shadow registers!),
+            // while exporting pinned memory-parameter offsets in `local_rel_offsets` so legacy
+            // callers write directly to the VMIR function's parameter slots.
+            let mut rel = vec![0u16; f.locals.len()];
+            for slot in &vf.vmir.frame_slots {
+                if let crate::vmir::FrameSlotKind::Local(lid) = slot.kind
+                    && let Some(&off) = vf.slot_offsets.get(&slot.id)
+                    && (lid as usize) < rel.len()
+                {
+                    rel[lid as usize] = off;
+                }
+            }
+            local_rel_offsets[i] = rel;
             locals_sizes[i] = vf.frame_bytes;
             fn_val_offsets.insert(f.id, Vec::new());
             scratch_sizes[i] = 0;

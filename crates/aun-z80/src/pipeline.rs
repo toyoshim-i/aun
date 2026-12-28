@@ -293,13 +293,6 @@ pub fn compile_z80_sdasz80(
     let res_protected = pipeline_overlay::external_smc_table_syms(program, &opt_asm);
     let opt_asm = peephole::collapse_smc_forwarding_stubs(opt_asm, program, &res_protected);
     let opt_asm = peephole::fold_identical_isr_clones(opt_asm, program, &layout, &HashSet::new());
-    let di_leaf_fns = peephole::build_di_leaf_fns(program, &analysis, &opts);
-    let opt_asm = peephole::promote_di_leaf_spills_to_exx(
-        opt_asm,
-        &di_leaf_fns,
-        &fn_private_ranges,
-        &fn_sb_ranges,
-    );
     let opt_asm = peephole::expand_hot_ldir_to_ldi8(opt_asm, program, &analysis);
     let mut items = sdasz80::prepare_sdasz80_emission(opt_asm, program);
     let mut stack_items = items.clone();
@@ -538,13 +531,6 @@ impl<'a> PipelineEnv<'a> {
             peephole::collapse_smc_forwarding_stubs(opt_asm, self.program, &res_protected);
         let opt_asm =
             peephole::fold_identical_isr_clones(opt_asm, self.program, cur_layout, &HashSet::new());
-        let di_leaf_fns = peephole::build_di_leaf_fns(self.program, &self.analysis, cur_opts);
-        let opt_asm = peephole::promote_di_leaf_spills_to_exx(
-            opt_asm,
-            &di_leaf_fns,
-            private_ranges,
-            sb_ranges,
-        );
         let opt_asm = peephole::expand_hot_ldir_to_ldi8(opt_asm, self.program, &self.analysis);
         let (mut lir_items, mut lir_annots) = superopt::emission_parts(opt_asm);
         jumptable::compress_jump_tables_with_annots(

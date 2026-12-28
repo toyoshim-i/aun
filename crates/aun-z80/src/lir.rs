@@ -1148,6 +1148,7 @@ fn szhpvn_dead_from(
 
 pub(crate) fn is_bb_label(lbl: &str) -> bool {
     lbl.rsplit_once("_bb")
+        .or_else(|| lbl.rsplit_once("_vbb"))
         .is_some_and(|(_, d)| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
 }
 

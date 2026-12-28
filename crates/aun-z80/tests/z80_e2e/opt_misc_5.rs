@@ -1294,17 +1294,21 @@ pub fn main() {
 }
 
 #[test]
-fn issue827_di_leaf_exx_shadow_register_promotion() {
-    // Unit-level E2E check on a `#[requires(di)]` leaf function with multiple live 16-bit
-    // pointers causing a private RAM spill: verify `exx` promotes the spill to `HL'` and
-    // preserves exact runtime behavior.
+fn issue827_allow_regs_vmir_shadow_register_promotion() {
+    // E2E check on a 4-stream walking-pointer loop under opt-in target `allow_regs(...)`:
+    // verify VMIR shadow-bank allocation promotes live 16-bit cursors to alternate registers
+    // via `exx` (without requiring `#[requires(di)]` magic) and preserves exact Z80 VM output.
     let src = r#"
+target pc88 : z80 {
+    space MainRam @ 0x0100..0x7FFF;
+    stack MainStack @ 0xF000..0xF0FF;
+    allow_regs(AF', BC', DE', HL');
+}
 static mut A_BUF: [u8; 64] = [0; 64];
 static mut B_BUF: [u8; 64] = [0; 64];
 static mut C_BUF: [u8; 64] = [0; 64];
 static mut OUT_BUF: [u8; 64] = [0; 64];
 
-#[requires(di)]
 #[inline(never)]
 pub fn mix_four_streams(n: u8) {
     let mut pa: u16 = 0u16;
@@ -1327,9 +1331,7 @@ pub fn main() -> u8 {
         B_BUF[i] = i *% 3u8;
         C_BUF[i] = i ^ 0x55u8;
     }
-    critical {
-        mix_four_streams(8u8);
-    }
+    mix_four_streams(8u8);
     OUT_BUF[0] +% OUT_BUF[1] +% OUT_BUF[7]
 }
 "#;
@@ -1356,7 +1358,7 @@ pub fn main() -> u8 {
         .unwrap();
     assert!(
         fn_asm.contains("exx"),
-        "issue #827 P3: #[requires(di)] leaf with spilled 16-bit cursor should promote to HL' via exx:\n{fn_asm}"
+        "issue #827: allow_regs four-stream cursor loop should promote to shadow regs via VMIR exx:\n{fn_asm}"
     );
 
     let mut cpu = Z80::new();

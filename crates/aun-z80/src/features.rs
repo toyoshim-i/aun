@@ -122,12 +122,6 @@ impl Z80FeatureSet {
             has_using_shadow_isr,
         })
     }
-
-    /// Whether the legacy DI-leaf `exx` spill-promotion peephole (`peephole/exx_shadow.rs`) may run.
-    /// Disabled under `--no-shadow-regs`, `z80(sm83)`, or when `using(shadow)` owns the alternate bank.
-    pub const fn allow_legacy_di_exx_shadow(self) -> bool {
-        self.has_shadow_regs && !self.has_using_shadow_isr
-    }
 }
 
 #[cfg(test)]
@@ -171,7 +165,7 @@ mod tests {
         let prog_isr = aun_front::compile_str(0, src_isr).unwrap();
         let fs_isr = Z80FeatureSet::resolve(&prog_isr, &CompileOptions::release()).unwrap();
         assert!(fs_isr.has_using_shadow_isr);
-        assert!(!fs_isr.allow_legacy_di_exx_shadow());
+        assert_eq!(fs_isr.allowed_shadow_mask, RegMask::NONE);
         let err_isr = Z80FeatureSet::resolve(&prog_isr, &no_shadow).unwrap_err();
         assert!(err_isr.contains("--no-shadow-regs"), "{err_isr}");
     }

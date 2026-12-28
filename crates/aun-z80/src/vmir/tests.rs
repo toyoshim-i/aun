@@ -691,3 +691,84 @@ fn vmir_isel_lowers_real_aun_high_pressure_loop_in_both_modes() {
     );
     assert!(v_sh.clobber_mask.intersects(RegMask::SHADOW_ALL));
 }
+
+#[test]
+fn vmir_isel_lowers_indexed_fields_bit_ops_signed_cmp_u16_shr_and_port_in() {
+    let src = r#"
+        struct Pair {
+            flags: u8,
+            signed_v: i8,
+            word: u16,
+        }
+        #[inline(never)]
+        pub fn inspect(p: &mut Pair, limit: i8) -> u16 {
+            let mut acc: u16 = (p.word *% 4u16) >> 2u16;
+            if (p.flags & 0x10u8) != 0u8 {
+                p.flags = (p.flags | 0x02u8) & 0xFBu8;
+                acc = acc +% 1u16;
+            }
+            if p.signed_v < limit {
+                let b: u8 = unsafe { io_in(0x40u8) };
+                acc = acc +% (b as u16);
+            }
+            p.word = acc;
+            acc
+        }
+        pub fn main() -> u16 {
+            let mut x = Pair { flags: 0x14u8, signed_v: -3i8, word: 7u16 };
+            inspect(&mut x, 2i8)
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front");
+    let mut prep = aun_ir::pipeline::PrepareOptions::from_checks(
+        true, false, false, false, false, false, false,
+    );
+    prep.internalize_whole_program_pub_fns = true;
+    let prepared = aun_ir::pipeline::prepare(&prog, aun_ir::TargetArch::Z80, &prep);
+    let opt_prog = prepared.as_program();
+    let fi = opt_prog
+        .functions
+        .iter()
+        .position(|f| f.name == "inspect")
+        .expect("inspect");
+    let func = &opt_prog.functions[fi];
+    let analysis = crate::analysis::ProgramAnalysis::analyze_with_options(
+        opt_prog,
+        &crate::CompileOptions::release(),
+    );
+    let (compiled, _, _) = isel::compile_mir_fn_via_vmir(
+        opt_prog,
+        func,
+        &analysis.fns[fi],
+        &analysis.fns,
+        &analysis.fn_clobbers,
+        &regalloc::RegAllocConfig::main_only(true, false),
+        false,
+        false,
+    )
+    .expect("compile_mir_fn_via_vmir err")
+    .expect("inspect must lower via VMIR");
+
+    let mut frame_addrs = HashMap::new();
+    for (&sid, &off) in &compiled.slot_offsets {
+        frame_addrs.insert(sid, SymExpr::SymOffset("__aun_ram".into(), off as i16));
+    }
+    let mut asm = LirEmission::new();
+    lower::lower_vmir_to_lir(&compiled.vmir, &frame_addrs, &mut asm).expect("lower");
+    let text = asm.into_text();
+    assert!(
+        text.contains("(ix +") || text.contains("(iy +"),
+        "expected indexed field ops:\n{text}"
+    );
+    assert!(text.contains("bit 4,"), "expected fused bit 4:\n{text}");
+    assert!(text.contains("set 1,"), "expected set 1:\n{text}");
+    assert!(text.contains("res 2,"), "expected res 2:\n{text}");
+    assert!(
+        text.contains("srl ") && text.contains("rr "),
+        "expected u16 shr via srl+rr:\n{text}"
+    );
+    assert!(
+        text.contains("in a, (0x40)") || text.contains("in a, (64)"),
+        "expected constant port_in:\n{text}"
+    );
+}
