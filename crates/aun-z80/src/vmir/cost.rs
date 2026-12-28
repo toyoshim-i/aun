@@ -6,7 +6,8 @@
 //! code bytes, loop-depth-weighted Z80 T-states, and static frame RAM bytes.
 
 use crate::CompileOptions;
-use crate::analysis::{ProgramAnalysis, z80_sym};
+use crate::analysis::{ProgramAnalysis, RematProgramInfo, z80_sym};
+use crate::codegen::ProbeHelperConfig;
 use crate::features::ShadowOptIn;
 use crate::lir::{LirEmission, LirInst, LirItem, LirLine, relax_jp_to_jr};
 use crate::overlay::{OverlayOwner, OverlayPlan};
@@ -25,56 +26,84 @@ pub(crate) struct FnLirCost {
     pub weighted_tstates: u64,
     /// Static Uchiguri frame bytes (locals + scratch for Legacy; `frame_bytes` for VMIR).
     pub frame_bytes: u16,
+    /// Number of shadow bank-switch instructions (`exx` / `ex af, af'`), which act as
+    /// outliner barriers (`outliner::is_outlinable == false`) under `OptGoal::Size`.
+    pub shadow_switches: u32,
 }
 
 /// Reusable lightweight layout + resident overlay plan for single-function cost probing.
 pub(crate) struct VmirCostProbe {
     layout: RamLayout,
     plan: OverlayPlan,
+    helpers: ProbeHelperConfig,
+    remat_info: RematProgramInfo,
     frame_idx_by_fn_id: HashMap<u32, usize>,
     probe_fn_base: u16,
+    callee_dummy_base: u16,
     /// Lazily cached single-function LIR bodies of direct callees so Stage-2 inter-procedural
     /// peepholes (`compute_module_callee_summaries`) see exact callee clobber sets (e.g. `HL`-clean
     /// leaf helpers) during single-function Legacy vs VMIR probing.
     callee_lir_cache: HashMap<u32, Vec<LirLine>>,
 }
 
+fn collect_fixed_global_ranges(program: &IrProgram) -> Vec<(u32, u32)> {
+    program
+        .globals
+        .iter()
+        .filter_map(|g| {
+            let fa = g.fixed_addr?;
+            let sz = u32::from(program.type_size(&g.ty).max(1));
+            Some((fa, fa.saturating_add(sz)))
+        })
+        .collect()
+}
+
+/// Picks a synthetic 256-byte-aligned `ram_base` with generous headroom (`>= 0x1800` bytes
+/// below `0xFFFF` and free of fixed-address globals in `[base .. base + 0x1400)`) so
+/// `probe_fn_base` and dummy callee slots are guaranteed `>= ram_base` and never wrap `u16`
+/// even on programs with hundreds of functions (#995).
+fn choose_synthetic_ram_base(fixed_ranges: &[(u32, u32)]) -> u16 {
+    for cand in [0x4000u16, 0x2000, 0x6000, 0x8000, 0x1000, 0x0400] {
+        let lo = u32::from(cand);
+        let hi = lo + 0x1400;
+        if fixed_ranges.iter().all(|&(fs, fe)| fe <= lo || fs >= hi) {
+            return cand;
+        }
+    }
+    0x4000
+}
+
 impl VmirCostProbe {
     /// Builds a deterministic synthetic [`RamLayout`] once per program in $O(G + L)$ time
-    /// so individual candidate functions can be lowered and cost-compared on demand.
-    pub(crate) fn new(program: &IrProgram, opts: &CompileOptions) -> Self {
-        let mut ram_base = opts.ram_base;
-        if let Some(target) = &program.target {
-            let in_bank_window = target
-                .bank_groups
-                .iter()
-                .any(|bg| ram_base >= bg.start && ram_base <= bg.end);
-            if in_bank_window {
-                let min_above_overlays = target
-                    .overlay_slots
-                    .iter()
-                    .map(|s| s.end.saturating_add(1))
-                    .max()
-                    .unwrap_or(0x8000);
-                let space_start = target
-                    .spaces
-                    .first()
-                    .map(|s| s.start as u16)
-                    .unwrap_or(0x0100);
-                ram_base = align_up(
-                    min_above_overlays.max(space_start.saturating_add(0x2000)),
-                    256,
-                );
-            }
-        }
-        let mut bank_cursors: HashMap<String, u16> = HashMap::new();
-        if let Some(target) = &program.target {
-            for sp in &target.spaces {
-                bank_cursors.insert(sp.name.clone(), sp.start as u16);
-            }
-        }
+    /// so individual candidate functions can be lowered and cost-compared on demand without
+    /// ever wrapping `u16` RAM addresses (#995).
+    pub(crate) fn new(
+        program: &IrProgram,
+        analysis: &ProgramAnalysis,
+        opts: &CompileOptions,
+    ) -> Self {
+        let fixed_ranges = collect_fixed_global_ranges(program);
+        let ram_base = choose_synthetic_ram_base(&fixed_ranges);
+        // Synthetic memory map (strictly monotonic, zero u16 wrap for arbitrary function counts):
+        // - `[ram_base + 0x0010 .. ram_base + 0x0FFF]`: active probed function's frame + scratch
+        //   (`addr - ram_base` always in `0x0010..0x0FFF`, so `fmt_uchiguri_imm` ALWAYS emits
+        //   positive `SymExpr::SymOffset("__aun_ram", off)` for every private-RAM peephole).
+        // - `[ram_base + 0x1000 .. ram_base + 0x13FF]`: shared dummy callee param/scratch region
+        //   disjoint from `probe_fn_base` (never accumulates all functions sequentially).
+        // - `[ram_base + 0x1400 .. ram_base + 0x7EFF]`: machine stage + non-fixed globals
+        //   (strictly `< ram_base + 0x8000` so every `__aun_ram + off` offset stays positive `i16`).
+        let probe_fn_base = ram_base.saturating_add(0x0010);
+        let callee_dummy_base = ram_base.saturating_add(0x1000);
+        let globals_start = align_up(ram_base.saturating_add(0x1410), 256);
+        let globals_limit = u32::from(ram_base).saturating_add(0x7F00).min(0xFF00);
 
-        let mut cursor = ram_base;
+        let machine_stage_addr = if program.machines.is_empty() {
+            None
+        } else {
+            Some(ram_base.saturating_add(0x1400))
+        };
+
+        let mut cursor = globals_start;
         let mut global_addrs = HashMap::with_capacity(program.globals.len());
         for (gid, g) in program.globals.iter().enumerate() {
             if g.in_rom || g.is_extern {
@@ -84,62 +113,73 @@ impl VmirCostProbe {
             let size = program.type_size(&g.ty).max(1);
             let addr = if let Some(fa) = g.fixed_addr {
                 fa as u16
-            } else if let Some(ref sp_name) = g.space
-                && let Some(bcur) = bank_cursors.get_mut(sp_name)
-            {
-                let placed = align_up(*bcur, align);
-                *bcur = placed.wrapping_add(size);
-                placed
             } else {
-                cursor = align_up(cursor, align);
-                let placed = cursor;
-                cursor = cursor.wrapping_add(size);
+                let mut cand = u32::from(align_up(cursor, align));
+                // Skip past any fixed-address global range so synthetic globals never alias MMIO.
+                for _ in 0..fixed_ranges.len() {
+                    if let Some(&(_, fe)) = fixed_ranges
+                        .iter()
+                        .find(|&&(fs, fe)| cand < fe && cand.saturating_add(u32::from(size)) > fs)
+                    {
+                        let rem = fe % u32::from(align);
+                        cand = if rem == 0 {
+                            fe
+                        } else {
+                            fe.saturating_add(u32::from(align) - rem)
+                        };
+                    } else {
+                        break;
+                    }
+                }
+                // Keep synthetic non-fixed globals strictly in `[globals_start .. globals_limit)`
+                // so `addr - ram_base` is always a positive `i16` (`< 0x8000`).
+                let placed = if cand < u32::from(globals_start)
+                    || cand.saturating_add(u32::from(size)) >= globals_limit
+                {
+                    globals_start
+                } else {
+                    cand as u16
+                };
+                cursor = placed
+                    .saturating_add(size)
+                    .min(globals_limit.saturating_sub(1) as u16);
                 placed
             };
             global_addrs.insert(gid as u32, addr);
         }
 
-        let machine_stage_addr = if program.machines.is_empty() {
-            None
-        } else {
-            let addr = cursor;
-            cursor = cursor.wrapping_add(4);
-            Some(addr)
-        };
-
-        // Reserve a clean region above globals for dummy callee parameter addresses so any
-        // memory-passed `Call` resolves cleanly, followed by a dedicated per-probe frame slot.
+        // Map every function's dummy parameter/local slots into the shared `callee_dummy_base`
+        // window so any memory-passed `Call` resolves to valid `__aun_ram + off` addresses
+        // without colliding with `probe_fn_base` or wrapping `u16`.
         let mut slot_addrs = HashMap::new();
         let mut fn_frames = Vec::with_capacity(program.functions.len());
         let mut frame_idx_by_fn_id = HashMap::with_capacity(program.functions.len());
         for f in &program.functions {
-            let fbase = cursor;
             let mut foff = 0u16;
             for local in &f.locals {
                 let sz = program.type_size(&local.ty).max(1);
-                slot_addrs.insert((f.id, local.id), fbase.wrapping_add(foff));
-                foff = foff.wrapping_add(sz);
+                let rel = foff.min(0x01F0);
+                slot_addrs.insert((f.id, local.id), callee_dummy_base.saturating_add(rel));
+                foff = foff.saturating_add(sz).min(0x01F0);
             }
-            cursor = cursor.wrapping_add(foff.max(2));
             let idx = fn_frames.len();
             frame_idx_by_fn_id.insert(f.id, idx);
             fn_frames.push(FnRamFrame {
                 func_id: f.id,
                 name: f.name.clone(),
-                locals_base: fbase,
+                locals_base: callee_dummy_base,
                 locals_size: foff,
-                scratch_base: fbase.wrapping_add(foff),
+                scratch_base: callee_dummy_base.saturating_add(0x0200),
                 scratch_size: 0,
                 stack_depth: None,
             });
         }
-        let probe_fn_base = align_up(cursor.wrapping_add(16), 16);
 
         let layout = RamLayout {
             ram_base,
             init_ram_end: ram_base,
             overlay_base: probe_fn_base,
-            ram_end: probe_fn_base.wrapping_add(256),
+            ram_end: cursor.max(globals_start),
             init_bytes: Vec::new(),
             global_addrs,
             slot_addrs,
@@ -164,11 +204,17 @@ impl VmirCostProbe {
             fn_resident_reasons: HashMap::new(),
         };
 
+        let helpers = ProbeHelperConfig::compute(program, analysis, &layout, &plan, opts);
+        let remat_info = analysis.remat_info(program, &layout);
+
         Self {
             layout,
             plan,
+            helpers,
+            remat_info,
             frame_idx_by_fn_id,
             probe_fn_base,
+            callee_dummy_base,
             callee_lir_cache: HashMap::new(),
         }
     }
@@ -220,16 +266,13 @@ impl VmirCostProbe {
                     let cfa = &analysis.fns[cid as usize];
                     let (val_offs, _scratch_sz, _, outer_rel) =
                         crate::uchiguri::color_fn_scratch(program, cf, cfa, &analysis.fn_clobbers);
-                    let fidx = self.frame_idx_by_fn_id.get(&cid).copied();
-                    let sbase = fidx
-                        .map(|i| self.layout.fn_frames[i].scratch_base)
-                        .unwrap_or(self.layout.ram_end);
+                    let sbase = self.callee_dummy_base.saturating_add(0x0200);
                     self.layout.fn_scratch_bases.insert(cid, sbase);
                     self.layout.fn_val_offsets.insert(cid, val_offs);
                     if let Some(rel) = outer_rel {
                         self.layout
                             .fn_outer_ix_spill_addrs
-                            .insert(cid, sbase.wrapping_add(rel));
+                            .insert(cid, sbase.saturating_add(rel));
                     }
                     crate::codegen::emit_legacy_fn_for_probe(
                         program,
@@ -237,6 +280,7 @@ impl VmirCostProbe {
                         &self.layout,
                         &self.plan,
                         opts,
+                        &self.helpers,
                         cf,
                     )
                     .map(|em| {
@@ -274,28 +318,44 @@ impl VmirCostProbe {
         let size_mode =
             program.fn_opt_goal(func.id) == OptGoal::Size && func.cycle_budget.is_none();
 
-        // 1. Populate exact single-function Legacy locals + scratch layout for `fi`.
+        // 1. Populate exact single-function Legacy locals + scratch layout for `fi` inside the
+        //    dedicated `[probe_fn_base .. callee_dummy_base)` region (guaranteed `>= ram_base`
+        //    and disjoint from all callee dummy param slots).
         let (rel_offs, loc_sz) = crate::uchiguri::color_fn_locals(program, func, fa);
         let (val_offs, scratch_sz, ded_bytes, outer_ix_spill_rel) =
             crate::uchiguri::color_fn_scratch(program, func, fa, &analysis.fn_clobbers);
         let fn_base = self.probe_fn_base;
+        let saved_slots: Vec<(SlotId, u16)> = func
+            .locals
+            .iter()
+            .filter_map(|l| {
+                self.layout
+                    .slot_addrs
+                    .get(&(func.id, l.id))
+                    .map(|&a| (l.id, a))
+            })
+            .collect();
         for (slot_idx, &rel) in rel_offs.iter().enumerate() {
             self.layout
                 .slot_addrs
-                .insert((func.id, slot_idx as SlotId), fn_base.wrapping_add(rel));
+                .insert((func.id, slot_idx as SlotId), fn_base.saturating_add(rel));
         }
-        let scratch_base = fn_base.wrapping_add(loc_sz);
+        let scratch_base = fn_base.saturating_add(loc_sz);
+        debug_assert!(
+            fn_base >= self.layout.ram_base && scratch_base >= self.layout.ram_base,
+            "VmirCostProbe frame must stay >= ram_base for __aun_ram peepholes"
+        );
         self.layout.fn_scratch_bases.insert(func.id, scratch_base);
         self.layout.fn_val_offsets.insert(func.id, val_offs);
         if let Some(rel) = outer_ix_spill_rel {
             self.layout
                 .fn_outer_ix_spill_addrs
-                .insert(func.id, scratch_base.wrapping_add(rel));
+                .insert(func.id, scratch_base.saturating_add(rel));
         } else {
             self.layout.fn_outer_ix_spill_addrs.remove(&func.id);
         }
-        let sb_lo = scratch_base.wrapping_add(ded_bytes);
-        let sb_hi = scratch_base.wrapping_add(scratch_sz);
+        let sb_lo = scratch_base.saturating_add(ded_bytes);
+        let sb_hi = scratch_base.saturating_add(scratch_sz);
         let mut legacy_sb: HashMap<String, (u16, u16)> = HashMap::new();
         if sb_hi > sb_lo {
             self.layout
@@ -306,104 +366,151 @@ impl VmirCostProbe {
             self.layout.fn_sb_scratch_ranges.remove(&func.id);
         }
         let frame_idx = *self.frame_idx_by_fn_id.get(&func.id)?;
+        let saved_frame = self.layout.fn_frames[frame_idx].clone();
         self.layout.fn_frames[frame_idx].locals_base = fn_base;
         self.layout.fn_frames[frame_idx].locals_size = loc_sz;
         self.layout.fn_frames[frame_idx].scratch_base = scratch_base;
         self.layout.fn_frames[frame_idx].scratch_size = scratch_sz;
-        self.layout.ram_end = scratch_base.wrapping_add(scratch_sz).wrapping_add(16);
+        self.layout.ram_end = self
+            .layout
+            .ram_end
+            .max(scratch_base.saturating_add(scratch_sz).saturating_add(16));
 
-        // 2. Emit & peephole-optimize Legacy LIR (including direct callee stubs so Stage-2
-        //    inter-procedural peepholes see exact callee register preservation).
+        // 2. Emit & peephole-optimize Legacy LIR (including direct callee stubs, remat_info,
+        //    shared size helpers, and superopt so Legacy matches the real release pipeline).
         let callee_stubs = self.collect_callee_stubs(program, analysis, opts, func);
-        let legacy_raw = crate::codegen::emit_legacy_fn_for_probe(
-            program,
-            analysis,
-            &self.layout,
-            &self.plan,
-            opts,
-            func,
-        )
-        .ok()?;
-        let mut legacy_lines = legacy_raw.into_lines();
-        legacy_lines.extend(callee_stubs.iter().cloned());
-        let legacy_raw = LirEmission::from_lines(legacy_lines);
-        let mut legacy_priv_vec: Vec<(u16, u16)> = Vec::new();
-        if scratch_sz > 0 {
-            legacy_priv_vec.push((scratch_base, scratch_base.wrapping_add(scratch_sz)));
-        }
-        for (slot_idx, local) in func.locals.iter().enumerate() {
-            if !fa.escaped_locals.get(slot_idx).copied().unwrap_or(true)
-                && let Some(&addr) = self.layout.slot_addrs.get(&(func.id, local.id))
-            {
-                let sz = program.type_size(&local.ty);
-                if sz > 0 {
-                    legacy_priv_vec.push((addr, addr.wrapping_add(sz)));
+        let legacy_res = (|| -> Option<(FnLirCost, FnLirCost)> {
+            let legacy_raw = crate::codegen::emit_legacy_fn_for_probe(
+                program,
+                analysis,
+                &self.layout,
+                &self.plan,
+                opts,
+                &self.helpers,
+                func,
+            )
+            .ok()?;
+            let mut legacy_lines = legacy_raw.into_lines();
+            legacy_lines.extend(callee_stubs.iter().cloned());
+            let legacy_raw = LirEmission::from_lines(legacy_lines);
+            let mut legacy_priv_vec: Vec<(u16, u16)> = Vec::new();
+            if scratch_sz > 0 {
+                legacy_priv_vec.push((scratch_base, scratch_base.saturating_add(scratch_sz)));
+            }
+            for (slot_idx, local) in func.locals.iter().enumerate() {
+                if !fa.escaped_locals.get(slot_idx).copied().unwrap_or(true)
+                    && let Some(&addr) = self.layout.slot_addrs.get(&(func.id, local.id))
+                {
+                    let sz = program.type_size(&local.ty);
+                    if sz > 0 {
+                        legacy_priv_vec.push((addr, addr.saturating_add(sz)));
+                    }
                 }
             }
-        }
-        let mut legacy_priv = HashMap::new();
-        legacy_priv.insert(sym.clone(), legacy_priv_vec);
-        let mut legacy_no_bc = HashSet::new();
-        if !analysis.fn_clobbers[fi].contains(RegMask::BC) {
-            legacy_no_bc.insert(sym.clone());
-        }
-        let legacy_opt = crate::peephole::optimize_lir_full_with_goal(
-            legacy_raw,
-            &legacy_priv,
-            &legacy_sb,
-            &legacy_no_bc,
-            None,
-            size_mode,
-        );
-        let mut legacy_items = extract_fn_items(&sym, legacy_opt.into_lines());
-        relax_jp_to_jr(&mut legacy_items);
-        let legacy_cost = measure_lir_cost(&legacy_items, loc_sz.saturating_add(scratch_sz));
+            let mut legacy_priv = HashMap::new();
+            legacy_priv.insert(sym.clone(), legacy_priv_vec);
+            let mut legacy_no_bc = HashSet::new();
+            if !analysis.fn_clobbers[fi].contains(RegMask::BC) {
+                legacy_no_bc.insert(sym.clone());
+            }
+            let legacy_opt = crate::peephole::optimize_lir_full_with_goal(
+                legacy_raw,
+                &legacy_priv,
+                &legacy_sb,
+                &legacy_no_bc,
+                Some(&self.remat_info),
+                size_mode,
+            );
+            let mut legacy_items = extract_and_superopt_fn_items(&sym, legacy_opt, opts.release);
+            relax_jp_to_jr(&mut legacy_items);
+            let legacy_cost = measure_lir_cost(&legacy_items, loc_sz.saturating_add(scratch_sz));
 
-        // 3. Emit & peephole-optimize VMIR LIR.
-        self.layout.fn_frames[frame_idx].locals_base = fn_base;
-        self.layout.fn_frames[frame_idx].locals_size = compiled.frame_bytes;
-        self.layout.fn_frames[frame_idx].scratch_base = fn_base.wrapping_add(compiled.frame_bytes);
-        self.layout.fn_frames[frame_idx].scratch_size = 0;
-        let mut vmir_raw = LirEmission::new();
-        vmir_raw
-            .emit_item(LirItem::Equ("__aun_ram".to_string(), self.layout.ram_base))
+            // 3. Emit & peephole-optimize VMIR LIR.
+            self.layout.fn_frames[frame_idx].locals_base = fn_base;
+            self.layout.fn_frames[frame_idx].locals_size = compiled.frame_bytes;
+            self.layout.fn_frames[frame_idx].scratch_base =
+                fn_base.saturating_add(compiled.frame_bytes);
+            self.layout.fn_frames[frame_idx].scratch_size = 0;
+            let mut vmir_raw = LirEmission::new();
+            vmir_raw
+                .emit_item(LirItem::Equ("__aun_ram".to_string(), self.layout.ram_base))
+                .ok()?;
+            crate::vmir::lower::emit_vmir_compiled_fn(
+                program,
+                compiled,
+                &self.layout,
+                &mut vmir_raw,
+            )
             .ok()?;
-        crate::vmir::lower::emit_vmir_compiled_fn(program, compiled, &self.layout, &mut vmir_raw)
-            .ok()?;
-        let mut vmir_lines = vmir_raw.into_lines();
-        vmir_lines.extend(callee_stubs);
-        let vmir_raw = LirEmission::from_lines(vmir_lines);
-        let mut vmir_priv_vec: Vec<(u16, u16)> = Vec::new();
-        for slot in &compiled.vmir.frame_slots {
-            if !slot.addr_taken
-                && slot.size > 0
-                && let Some(&rel_off) = compiled.slot_offsets.get(&slot.id)
-            {
-                let addr = fn_base.wrapping_add(rel_off);
-                vmir_priv_vec.push((addr, addr.wrapping_add(slot.size)));
+            let mut vmir_lines = vmir_raw.into_lines();
+            vmir_lines.extend(callee_stubs);
+            let vmir_raw = LirEmission::from_lines(vmir_lines);
+            let mut vmir_priv_vec: Vec<(u16, u16)> = Vec::new();
+            for slot in &compiled.vmir.frame_slots {
+                if !slot.addr_taken
+                    && slot.size > 0
+                    && let Some(&rel_off) = compiled.slot_offsets.get(&slot.id)
+                {
+                    let addr = fn_base.saturating_add(rel_off);
+                    vmir_priv_vec.push((addr, addr.saturating_add(slot.size)));
+                }
+            }
+            let mut vmir_priv = HashMap::new();
+            vmir_priv.insert(sym.clone(), vmir_priv_vec);
+            let mut vmir_no_bc = HashSet::new();
+            if !compiled.clobber_mask.contains(RegMask::BC) {
+                vmir_no_bc.insert(sym.clone());
+            }
+            let empty_sb = HashMap::new();
+            let vmir_opt = crate::peephole::optimize_lir_full_with_goal(
+                vmir_raw,
+                &vmir_priv,
+                &empty_sb,
+                &vmir_no_bc,
+                Some(&self.remat_info),
+                size_mode,
+            );
+            let mut vmir_items = extract_and_superopt_fn_items(&sym, vmir_opt, opts.release);
+            relax_jp_to_jr(&mut vmir_items);
+            let vmir_cost = measure_lir_cost(&vmir_items, compiled.frame_bytes);
+
+            Some((legacy_cost, vmir_cost))
+        })();
+
+        // Restore `fi`'s slots/frame back into the disjoint `callee_dummy_base` region so
+        // probing callers later never collides with `fi`'s parameter addresses.
+        for (sid, addr) in saved_slots {
+            self.layout.slot_addrs.insert((func.id, sid), addr);
+        }
+        self.layout.fn_frames[frame_idx] = saved_frame;
+        legacy_res
+    }
+}
+
+/// Exact Resident code-byte and per-invocation T-state cost of saving/restoring shadow
+/// register set `shadow_mask` in a normal (non-`using(shadow)`) Z80 `#[interrupt]` ISR
+/// (`IsrFramePlan::emit_prologue` + `emit_epilogue`) (#995).
+pub(crate) fn isr_shadow_save_cost(shadow_mask: RegMask) -> (u32, u64) {
+    let mut bytes = 0u32;
+    let mut ts = 0u64;
+    if shadow_mask.intersects(RegMask::SHADOW_AF) {
+        // `ex af, af'; push af; ex af, af'` (3B, 19T) + `ex af, af'; pop af; ex af, af'` (3B, 18T)
+        bytes += 6;
+        ts += 37;
+    }
+    if shadow_mask.intersects(RegMask::SHADOW_GPR) {
+        // `exx ... exx` in prologue + epilogue (4B, 16T)
+        bytes += 4;
+        ts += 16;
+        for pair in [RegMask::BC_ALT, RegMask::DE_ALT, RegMask::HL_ALT] {
+            if shadow_mask.intersects(pair) {
+                // `push rr` (1B, 11T) + `pop rr` (1B, 10T)
+                bytes += 2;
+                ts += 21;
             }
         }
-        let mut vmir_priv = HashMap::new();
-        vmir_priv.insert(sym.clone(), vmir_priv_vec);
-        let mut vmir_no_bc = HashSet::new();
-        if !compiled.clobber_mask.contains(RegMask::BC) {
-            vmir_no_bc.insert(sym.clone());
-        }
-        let empty_sb = HashMap::new();
-        let vmir_opt = crate::peephole::optimize_lir_full_with_goal(
-            vmir_raw,
-            &vmir_priv,
-            &empty_sb,
-            &vmir_no_bc,
-            None,
-            size_mode,
-        );
-        let mut vmir_items = extract_fn_items(&sym, vmir_opt.into_lines());
-        relax_jp_to_jr(&mut vmir_items);
-        let vmir_cost = measure_lir_cost(&vmir_items, compiled.frame_bytes);
-
-        Some((legacy_cost, vmir_cost))
     }
+    (bytes, ts)
 }
 
 /// Decides whether to adopt VMIR over Legacy based on exact post-peephole costs, optimization
@@ -415,18 +522,20 @@ pub(crate) fn should_adopt_vmir(
     scope: ShadowOptIn,
 ) -> bool {
     if goal == OptGoal::Size {
-        // Under OptGoal::Size (including per-function `#[opt(size)]`), guarantee ZERO code-size
-        // bloat regardless of default-ON, target `allow_regs`, or per-function `#[allow_regs]`,
-        // and refuse to trade away large loop speed regressions for a couple of bytes.
-        if vmir.bytes > legacy.bytes {
+        // Under OptGoal::Size (including per-function `#[opt(size)]`), guarantee strict code-size
+        // reduction exceeding the outlining-fragmentation cost of introduced `exx` / `ex af, af'`
+        // barriers (`outliner::is_outlinable == false`), and refuse large loop speed regressions.
+        if vmir.bytes >= legacy.bytes {
+            return false;
+        }
+        let saved_bytes = legacy.bytes - vmir.bytes;
+        let min_outline_margin = vmir.shadow_switches / 2;
+        if saved_bytes <= min_outline_margin {
             return false;
         }
         if vmir.weighted_tstates <= legacy.weighted_tstates {
-            return vmir.bytes < legacy.bytes
-                || vmir.weighted_tstates < legacy.weighted_tstates
-                || vmir.frame_bytes < legacy.frame_bytes;
+            return true;
         }
-        let saved_bytes = legacy.bytes - vmir.bytes;
         let min_saved = (legacy.bytes / 10).max(4);
         let max_ts = legacy
             .weighted_tstates
@@ -444,18 +553,27 @@ pub(crate) fn should_adopt_vmir(
 
     match scope {
         ShadowOptIn::Default | ShadowOptIn::Target => {
-            // Allow bounded speed-vs-size expansion only when loop-weighted T-states improve
-            // meaningfully (>= 10% and >= 40 weighted T-states) and each extra byte pays for
-            // itself (>= 16 weighted T-states saved per extra byte, capped at +20% / 32B).
+            // Allow bounded speed-vs-size expansion under OptGoal::Speed only when loop-weighted
+            // T-states pay back strongly per extra byte:
+            // - Small prologue-hoisting expansions (`<= 8 B`): require >= 80 weighted T-states
+            //   saved and >= 20 T/extra byte (handles IX/IY loops where base T-states include
+            //   fixed `(ix+d)` traffic).
+            // - Larger expansions (`9..=max_extra_bytes`, up to `clamp(legacy/4, 16, 32)`):
+            //   require >= 10% total loop speedup and >= 16 T/extra byte.
             let ts_saved = legacy
                 .weighted_tstates
                 .saturating_sub(vmir.weighted_tstates);
             let extra_bytes = vmir.bytes.saturating_sub(legacy.bytes);
-            let min_ts_gain = (legacy.weighted_tstates / 10).max(40);
-            let max_extra_bytes = (legacy.bytes / 5).clamp(4, 32);
-            ts_saved >= min_ts_gain
-                && extra_bytes <= max_extra_bytes
-                && ts_saved >= (extra_bytes as u64).saturating_mul(16)
+            let max_extra_bytes = (legacy.bytes / 4).clamp(16, 32);
+            if extra_bytes > max_extra_bytes || ts_saved < 80 {
+                return false;
+            }
+            if extra_bytes <= 8 {
+                ts_saved >= (extra_bytes as u64).saturating_mul(20)
+            } else {
+                let min_ts_gain = (legacy.weighted_tstates / 10).max(80);
+                ts_saved >= min_ts_gain && ts_saved >= (extra_bytes as u64).saturating_mul(16)
+            }
         }
         ShadowOptIn::Function => {
             // Per-function `#[allow_regs(...)]` expresses explicit local intent, while still
@@ -473,13 +591,20 @@ pub(crate) fn should_adopt_vmir(
     }
 }
 
-/// Extracts only the items belonging to function `sym` (dropping trailing appended callee stubs).
-fn extract_fn_items(sym: &str, lines: Vec<LirLine>) -> Vec<LirItem> {
+/// Extracts only the items + annotations belonging to function `sym` (dropping trailing
+/// appended callee stubs) and optionally runs `superopt::optimize_lir` (matching release codegen).
+fn extract_and_superopt_fn_items(
+    sym: &str,
+    stream: LirEmission,
+    run_superopt: bool,
+) -> Vec<LirItem> {
     let prefix = format!("{sym}_");
+    let (all_items, all_annots) = crate::superopt::emission_parts(stream);
     let mut in_fn = false;
-    let mut out = Vec::new();
-    for line in lines {
-        if let LirItem::Label(ref lbl) = line.item {
+    let mut items = Vec::new();
+    let mut annots = Vec::new();
+    for (item, annot) in all_items.into_iter().zip(all_annots) {
+        if let LirItem::Label(ref lbl) = item {
             if lbl == sym {
                 in_fn = true;
             } else if in_fn && !lbl.starts_with(&prefix) {
@@ -487,10 +612,14 @@ fn extract_fn_items(sym: &str, lines: Vec<LirLine>) -> Vec<LirItem> {
             }
         }
         if in_fn {
-            out.push(line.item);
+            items.push(item);
+            annots.push(annot);
         }
     }
-    out
+    if run_superopt && !items.is_empty() {
+        crate::superopt::optimize_lir(&mut items, &mut annots);
+    }
+    items
 }
 
 fn align_up(addr: u16, align: u16) -> u16 {
@@ -746,9 +875,13 @@ fn measure_lir_cost(items: &[LirItem], frame_bytes: u16) -> FnLirCost {
     let weights = compute_lir_loop_weights(items);
     let mut bytes = 0u32;
     let mut weighted_tstates = 0u64;
+    let mut shadow_switches = 0u32;
     for (i, item) in items.iter().enumerate() {
         match item {
             LirItem::Inst(inst) => {
+                if matches!(inst, LirInst::Exx | LirInst::ExAf) {
+                    shadow_switches = shadow_switches.saturating_add(1);
+                }
                 let (b, ts) = inst_bytes_and_tstates(inst, &dummy_syms);
                 bytes = bytes.saturating_add(b);
                 weighted_tstates =
@@ -764,6 +897,7 @@ fn measure_lir_cost(items: &[LirItem], frame_bytes: u16) -> FnLirCost {
         bytes,
         weighted_tstates,
         frame_bytes,
+        shadow_switches,
     }
 }
 
@@ -777,11 +911,13 @@ mod tests {
             bytes: 100,
             weighted_tstates: 2000,
             frame_bytes: 8,
+            shadow_switches: 0,
         };
         let bloated = FnLirCost {
             bytes: 101,
             weighted_tstates: 1200,
             frame_bytes: 0,
+            shadow_switches: 2,
         };
         for scope in [
             ShadowOptIn::Default,
@@ -794,6 +930,7 @@ mod tests {
             bytes: 98,
             weighted_tstates: 1950,
             frame_bytes: 4,
+            shadow_switches: 2,
         };
         assert!(should_adopt_vmir(
             legacy,
@@ -805,10 +942,37 @@ mod tests {
             bytes: 98,
             weighted_tstates: 3500,
             frame_bytes: 4,
+            shadow_switches: 2,
         };
         assert!(!should_adopt_vmir(
             legacy,
             slow_tiny_save,
+            OptGoal::Size,
+            ShadowOptIn::Default
+        ));
+        // #995: scattered `exx`/`ex af, af'` switches fragment cross-function outlining under
+        // OptGoal::Size, so tiny local byte savings must be rejected while large wins pass.
+        let fragmented_tiny_save = FnLirCost {
+            bytes: 96,
+            weighted_tstates: 1800,
+            frame_bytes: 0,
+            shadow_switches: 16,
+        };
+        assert!(!should_adopt_vmir(
+            legacy,
+            fragmented_tiny_save,
+            OptGoal::Size,
+            ShadowOptIn::Default
+        ));
+        let genuine_large_save = FnLirCost {
+            bytes: 86,
+            weighted_tstates: 1800,
+            frame_bytes: 0,
+            shadow_switches: 16,
+        };
+        assert!(should_adopt_vmir(
+            legacy,
+            genuine_large_save,
             OptGoal::Size,
             ShadowOptIn::Default
         ));
@@ -821,11 +985,13 @@ mod tests {
             bytes: 104,
             weighted_tstates: 1200,
             frame_bytes: 4,
+            shadow_switches: 0,
         };
         let vmir_a = FnLirCost {
             bytes: 181,
             weighted_tstates: 1150,
             frame_bytes: 0,
+            shadow_switches: 36,
         };
         assert!(!should_adopt_vmir(
             legacy_a,
@@ -845,11 +1011,13 @@ mod tests {
             bytes: 80,
             weighted_tstates: 2000,
             frame_bytes: 6,
+            shadow_switches: 0,
         };
         let vmir_hot = FnLirCost {
             bytes: 84,
             weighted_tstates: 1300,
             frame_bytes: 0,
+            shadow_switches: 2,
         };
         assert!(should_adopt_vmir(
             legacy_hot,
@@ -863,5 +1031,113 @@ mod tests {
             OptGoal::Speed,
             ShadowOptIn::Target
         ));
+    }
+
+    #[test]
+    fn isr_shadow_save_cost_matches_exact_z80_frame_encoding() {
+        assert_eq!(isr_shadow_save_cost(RegMask::NONE), (0, 0));
+        assert_eq!(isr_shadow_save_cost(RegMask::A_ALT), (6, 37));
+        assert_eq!(isr_shadow_save_cost(RegMask::SHADOW_AF), (6, 37));
+        // Single 8-bit shadow GPR still requires full `exx; push rr; ...; pop rr; exx`.
+        assert_eq!(isr_shadow_save_cost(RegMask::B_ALT), (6, 37));
+        assert_eq!(
+            isr_shadow_save_cost(
+                RegMask::BC_ALT
+                    .union(RegMask::DE_ALT)
+                    .union(RegMask::HL_ALT)
+            ),
+            (10, 79)
+        );
+        assert_eq!(isr_shadow_save_cost(RegMask::SHADOW_ALL), (16, 116));
+    }
+
+    #[test]
+    fn probe_layout_never_wraps_u16_with_high_ram_base_and_hundreds_of_functions() {
+        use aun_ir::{IntType, IrGlobal, IrType, LocalSlot};
+
+        let mut program = aun_front::compile_str(
+            0,
+            r#"
+            static mut VRAM: [u8; 4096] @ 0xC000 = [0u8; 4096];
+            pub fn main() -> u8 { VRAM[0] }
+            "#,
+        )
+        .expect("front");
+        for gi in 0..8u32 {
+            program.globals.push(IrGlobal {
+                name: format!("G{gi}"),
+                ty: IrType::Array {
+                    elem: Box::new(IrType::Int(IntType::U8)),
+                    len: 64,
+                },
+                mutable: true,
+                in_rom: false,
+                init: Vec::new(),
+                fixed_addr: None,
+                volatile: false,
+                space: None,
+                owner_state: None,
+                zero_on_enter: false,
+                is_extern: false,
+                align: 2,
+                is_pub: false,
+                export_name: None,
+                soa: false,
+                owned_by_irq: None,
+                export_asm_layout: None,
+            });
+        }
+        // 900 functions with 32 bytes of locals each (> 28,800 B sequential, which wrapped u16
+        // from opts.ram_base = 0xBB57 in #995!).
+        let template = program.functions[0].clone();
+        for fi in 1..900u32 {
+            let mut f = template.clone();
+            f.id = fi;
+            f.name = format!("f_{fi}");
+            f.is_pub = false;
+            f.locals = vec![LocalSlot::new(
+                0,
+                "buf".into(),
+                IrType::Array {
+                    elem: Box::new(IrType::Int(IntType::U8)),
+                    len: 32,
+                },
+                true,
+            )];
+            program.functions.push(f);
+        }
+        let opts = CompileOptions {
+            ram_base: 0xBB57,
+            release: true,
+            ..CompileOptions::default()
+        };
+        let analysis = ProgramAnalysis::analyze(&program);
+        let probe = VmirCostProbe::new(&program, &analysis, &opts);
+        let rb = probe.layout.ram_base;
+        assert!(probe.probe_fn_base >= rb);
+        assert!(probe.probe_fn_base < probe.callee_dummy_base);
+        assert!(probe.callee_dummy_base.wrapping_sub(rb) < 0x8000);
+        for (&(fid, sid), &addr) in &probe.layout.slot_addrs {
+            assert!(
+                addr >= rb && addr.wrapping_sub(rb) < 0x8000,
+                "slot ({fid}, {sid}) wrapped out of positive __aun_ram range: addr={addr:#06X}, ram_base={rb:#06X}"
+            );
+            assert!(
+                addr >= probe.callee_dummy_base,
+                "callee dummy slot ({fid}, {sid}) collided with probe_fn_base: addr={addr:#06X}"
+            );
+        }
+        for (&gid, &addr) in &probe.layout.global_addrs {
+            if program.globals[gid as usize].fixed_addr.is_none() {
+                assert!(
+                    addr >= rb && addr.wrapping_sub(rb) < 0x8000,
+                    "global {gid} out of positive __aun_ram range: addr={addr:#06X}, ram_base={rb:#06X}"
+                );
+                assert!(
+                    !(0xC000..0xD000).contains(&addr),
+                    "global {gid} collided with fixed VRAM global: addr={addr:#06X}"
+                );
+            }
+        }
     }
 }

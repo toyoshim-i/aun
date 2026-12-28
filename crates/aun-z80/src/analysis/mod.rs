@@ -1726,8 +1726,33 @@ impl ProgramAnalysis {
                         }
                     }
                 }
+                // Compute which normal (non-`using(shadow)`) ISRs transitively reach each
+                // function so VmirCostProbe accounts for any newly induced ISR shadow save/restore
+                // overhead (+6..+16 B Resident, +37..+116 T/IRQ) (#995).
+                let full_call_graph = aun_ir::call_graph::build_call_graph(program);
+                let mut normal_isrs_reaching: HashMap<usize, Vec<usize>> = HashMap::new();
+                for (isr_idx, isr_fn) in program.functions.iter().enumerate() {
+                    if isr_fn.interrupt_source.is_none()
+                        || isr_fn.isr_using == Some(aun_ir::ISR_USING_SHADOW)
+                    {
+                        continue;
+                    }
+                    let mut seen = vec![false; n];
+                    let mut stack = vec![isr_idx];
+                    seen[isr_idx] = true;
+                    while let Some(u) = stack.pop() {
+                        normal_isrs_reaching.entry(u).or_default().push(isr_idx);
+                        for &v in &full_call_graph[u] {
+                            if !seen[v] {
+                                seen[v] = true;
+                                stack.push(v);
+                            }
+                        }
+                    }
+                }
                 let mut vmir_clobber_overrides: HashMap<u32, RegMask> = HashMap::new();
-                let mut cost_probe = crate::vmir::cost::VmirCostProbe::new(program, opts);
+                let mut cost_probe =
+                    crate::vmir::cost::VmirCostProbe::new(program, &analysis, opts);
                 for &fi in &postorder {
                     let func = &program.functions[fi];
                     let fn_shadow_mask = features.fn_allowed_shadow_mask(func);
@@ -1812,22 +1837,46 @@ impl ProgramAnalysis {
                     );
                     if let Ok(Some((compiled, _astats, _sstats))) = compiled_opt
                         && compiled.clobber_mask.intersects(RegMask::SHADOW_ALL)
-                        && let Some((legacy_cost, vmir_cost)) =
+                        && let Some((legacy_cost, mut vmir_cost)) =
                             cost_probe.compare_fn(program, &analysis, opts, fi, &compiled)
-                        && crate::vmir::cost::should_adopt_vmir(
-                            legacy_cost,
-                            vmir_cost,
-                            program.fn_opt_goal(func.id),
-                            scope,
-                        )
                     {
-                        vmir_clobber_overrides.insert(func.id, compiled.clobber_mask);
-                        analysis.fn_clobbers = regalloc::compute_fn_clobbers_with_overrides(
-                            program,
-                            &analysis.fns,
-                            &vmir_clobber_overrides,
-                        );
-                        analysis.vmir_fns.insert(func.id, compiled);
+                        let goal = program.fn_opt_goal(func.id);
+                        if (goal == aun_ir::OptGoal::Size
+                            || scope != crate::features::ShadowOptIn::Function)
+                            && let Some(reaching_isrs) = normal_isrs_reaching.get(&fi)
+                        {
+                            let cand_sh = RegMask(compiled.clobber_mask.0 & RegMask::SHADOW_ALL.0);
+                            let mut isr_extra_bytes = 0u32;
+                            let mut isr_extra_ts = 0u64;
+                            for &isr_idx in reaching_isrs {
+                                let old_sh = RegMask(
+                                    analysis.fn_clobbers[isr_idx].0 & RegMask::SHADOW_ALL.0,
+                                );
+                                let new_sh = old_sh.union(cand_sh);
+                                if new_sh != old_sh {
+                                    let (ob, ot) = crate::vmir::cost::isr_shadow_save_cost(old_sh);
+                                    let (nb, nt) = crate::vmir::cost::isr_shadow_save_cost(new_sh);
+                                    isr_extra_bytes =
+                                        isr_extra_bytes.saturating_add(nb.saturating_sub(ob));
+                                    isr_extra_ts =
+                                        isr_extra_ts.saturating_add(nt.saturating_sub(ot));
+                                }
+                            }
+                            vmir_cost.bytes = vmir_cost.bytes.saturating_add(isr_extra_bytes);
+                            vmir_cost.weighted_tstates = vmir_cost
+                                .weighted_tstates
+                                .saturating_add(isr_extra_ts.saturating_mul(10));
+                        }
+                        if crate::vmir::cost::should_adopt_vmir(legacy_cost, vmir_cost, goal, scope)
+                        {
+                            vmir_clobber_overrides.insert(func.id, compiled.clobber_mask);
+                            analysis.fn_clobbers = regalloc::compute_fn_clobbers_with_overrides(
+                                program,
+                                &analysis.fns,
+                                &vmir_clobber_overrides,
+                            );
+                            analysis.vmir_fns.insert(func.id, compiled);
+                        }
                     }
                 }
                 // If any VMIR function was adopted, refine ONLY legacy callers whose callee

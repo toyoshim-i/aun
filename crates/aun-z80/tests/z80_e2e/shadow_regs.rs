@@ -1885,3 +1885,125 @@ fn issue994_release_saturating_ops_do_not_wrap_under_vmir_on_z80_vm() {
         );
     }
 }
+
+#[test]
+fn issue995_high_ram_base_many_fns_and_normal_isr_do_not_bloat_on_z80_vm() {
+    // Issue #995:
+    // 1. With high `ram_base = 0xBB57` and hundreds of functions, VmirCostProbe must NEVER wrap
+    //    `u16` RAM addresses (which previously disabled `__aun_ram` private-RAM peepholes on
+    //    Legacy probes and caused OptGoal::Size functions to bloat).
+    // 2. A normal (non-`using(shadow)`) `#[interrupt]` ISR calling helper functions must account
+    //    for the exact Resident shadow save/restore overhead (+6..+16 B) before adopting VMIR.
+    let mut src = String::from(
+        r#"
+        target pc88 : z80 {
+            space MainRam @ 0x0100..0x7FFF;
+            stack MainStack @ 0xF000..0xF0FF;
+            interrupt_controller Ic {
+                source Sound @ im2(0xF304) { rearm => io_out(0xF3, 0x04); }
+            }
+        }
+
+        static mut VRAM_BUF: [u8; 64] = [0u8; 64];
+        static mut SPR_DATA: [u8; 16] = [
+            0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8,
+            0x99u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8, 0xF1u8, 0x0Fu8,
+        ];
+        static mut CH_VOL: [u8; 4] = [10u8, 20u8, 30u8, 40u8];
+        static mut CH_OUT: [u8; 4] = [0u8; 4];
+
+        #[inline(never)]
+        fn xor_blit_row(dst_off: u8, src_off: u8, mask: u8) -> u8 {
+            let mut d: u8 = dst_off;
+            let mut s: u8 = src_off;
+            let mut acc: u8 = 0u8;
+            let mut row: u8 = 0u8;
+            while row < 4u8 {
+                let p0: u8 = SPR_DATA[s] & mask;
+                let p1: u8 = SPR_DATA[s +% 1u8] & mask;
+                VRAM_BUF[d] = VRAM_BUF[d] ^ p0;
+                VRAM_BUF[d +% 1u8] = VRAM_BUF[d +% 1u8] ^ p1;
+                acc = acc ^ VRAM_BUF[d] ^ VRAM_BUF[d +% 1u8];
+                d = d +% 8u8;
+                s = s +% 2u8;
+                row = row +% 1u8;
+            }
+            acc
+        }
+
+        #[inline(never)]
+        fn isr_apply_vol(ch: u8, delta: u8) -> u8 {
+            let mut v: u8 = CH_VOL[ch];
+            let mut s: u8 = 0u8;
+            let mut i: u8 = 0u8;
+            while i < 4u8 {
+                v = (v +% delta) ^ (i +% ch);
+                s = s +% v;
+                i = i +% 1u8;
+            }
+            CH_OUT[ch] = s;
+            s
+        }
+
+        #[interrupt(Sound)]
+        fn sound_isr() {
+            let _a = isr_apply_vol(0u8, 3u8);
+            let _b = isr_apply_vol(1u8, 5u8);
+        }
+    "#,
+    );
+    // Emit 260 live helper functions with 72-byte local arrays (> 18,720 B sequential, exceeding
+    // 0xFFFF - 0xBB57 = 17,576 B if VmirCostProbe laid out all functions sequentially!).
+    for i in 0..260u32 {
+        src.push_str(&format!(
+            "#[inline(never)]\nfn pad_fn_{i}(x: u8) -> u8 {{ let mut buf: [u8; 72] = [0u8; 72]; buf[0] = x +% {m}u8; buf[0] }}\n",
+            m = (i % 13) + 1
+        ));
+    }
+    src.push_str(
+        r#"
+        pub fn main() -> u8 {
+            let mut r: u8 = xor_blit_row(0u8, 0u8, 0xF0u8);
+            r = r ^ pad_fn_0(1u8) ^ pad_fn_259(2u8);
+            r
+        }
+    "#,
+    );
+
+    let mut prog = aun_front::compile_str(0, &src).expect("front #995");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let opts_def = CompileOptions {
+        code_origin: 0x0100,
+        ram_base: 0xBB57,
+        ..CompileOptions::release()
+    };
+    let opts_no = CompileOptions {
+        no_shadow_regs: true,
+        ..opts_def.clone()
+    };
+    let out_def = aun_z80::compile_z80_with_options(&prog, &[], opts_def).expect("release def");
+    let out_no = aun_z80::compile_z80_with_options(&prog, &[], opts_no).expect("release no-sh");
+
+    assert!(
+        out_def.resident_bin.len() <= out_no.resident_bin.len(),
+        "#995 OptGoal::Size bloated Resident code: default={}B > no-shadow={}B",
+        out_def.resident_bin.len(),
+        out_no.resident_bin.len()
+    );
+    let isr_def = extract_fn_asm(&out_def.asm_listing, "sound_isr");
+    let isr_no = extract_fn_asm(&out_no.asm_listing, "sound_isr");
+    assert!(
+        !isr_def.contains("exx") && !isr_def.contains("ex af, af'"),
+        "#995 normal sound_isr must not incur shadow save/restore bloat:\ndef:\n{isr_def}\nno-sh:\n{isr_no}"
+    );
+
+    let run = |out: &aun_z80::LinkOutput| -> u8 {
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        cpu.call(&mut hal, out.code_origin, 0, 500_000);
+        cpu.a
+    };
+    assert_eq!(run(&out_def), run(&out_no), "#995 runtime mismatch");
+}

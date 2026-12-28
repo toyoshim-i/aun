@@ -2248,6 +2248,72 @@ pub(crate) fn append_resident_naked_lir_items(
     items.extend(tmp.into_lines().into_iter().map(|l| l.item));
 }
 
+/// Precomputed program-wide size/runtime helper flags reused across `VmirCostProbe` calls so
+/// Legacy probe lowering matches the real compilation pipeline (#995).
+pub(crate) struct ProbeHelperConfig {
+    pub(crate) shared_muls: BTreeSet<u16>,
+    pub(crate) shared_bank_helpers: HashMap<runtime::BankHelperKey, runtime::SharedBankHelper>,
+    pub(crate) use_cmp_s16_helper: bool,
+    pub(crate) use_memzero_helper: bool,
+    pub(crate) use_mul16_helper: bool,
+    pub(crate) size_bitcount_mask: u8,
+}
+
+impl ProbeHelperConfig {
+    pub(crate) fn compute(
+        program: &IrProgram,
+        analysis: &ProgramAnalysis,
+        layout: &RamLayout,
+        plan: &OverlayPlan,
+        opts: &CompileOptions,
+    ) -> Self {
+        let mut mul_counts: HashMap<u16, usize> = HashMap::new();
+        for f in &program.functions {
+            if f.is_test || plan.is_fn_in_overlay(f.id as usize) {
+                continue;
+            }
+            for bb in &f.blocks {
+                for inst in &bb.insts {
+                    match inst {
+                        IrInst::IndexAddr { elem_size, len, .. }
+                            if *elem_size >= 5
+                                && !elem_size.is_power_of_two()
+                                && !runtime::is_small_u8_array_mul(*len as u16, *elem_size) =>
+                        {
+                            *mul_counts.entry(*elem_size).or_default() += 1;
+                        }
+                        IrInst::PoolElemAddr { elem_size, .. }
+                            if *elem_size >= 5 && !elem_size.is_power_of_two() =>
+                        {
+                            *mul_counts.entry(*elem_size).or_default() += 1;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let shared_muls: BTreeSet<u16> = mul_counts
+            .into_iter()
+            .filter(|&(_, cnt)| cnt >= 2)
+            .map(|(k, _)| k)
+            .collect();
+        let shared_bank_helpers = runtime::collect_shared_bank_helpers(program, opts.code_origin);
+        let use_cmp_s16_helper = binop::count_cold_signed_i16_cmps(program, analysis, plan) >= 3;
+        let (memzero8_sites, memzero16_sites) = count_size_memzero_sites(program, layout);
+        let use_memzero_helper = memzero8_sites + memzero16_sites >= 2;
+        let use_mul16_helper = count_size_mul16_sites(program, analysis) >= 2;
+        let size_bitcount_mask = runtime::count_size_bitcount_mask(program);
+        Self {
+            shared_muls,
+            shared_bank_helpers,
+            use_cmp_s16_helper,
+            use_memzero_helper,
+            use_mul16_helper,
+            size_bitcount_mask,
+        }
+    }
+}
+
 /// Emits a single function through the legacy Z80 codegen path for post-peephole cost
 /// comparison against VMIR in [`crate::vmir::cost`].
 pub(crate) fn emit_legacy_fn_for_probe(
@@ -2256,22 +2322,21 @@ pub(crate) fn emit_legacy_fn_for_probe(
     layout: &RamLayout,
     plan: &OverlayPlan,
     opts: &CompileOptions,
+    helpers: &ProbeHelperConfig,
     func: &IrFunction,
 ) -> Result<LirEmission, String> {
-    let empty_muls = BTreeSet::new();
-    let empty_bank_helpers = HashMap::new();
     let empty_resolved = HashMap::new();
     let env = EmitGlobalEnv {
         program,
         analysis,
         layout,
         opts: opts.clone(),
-        shared_muls: &empty_muls,
-        shared_bank_helpers: &empty_bank_helpers,
-        use_cmp_s16_helper: false,
-        use_memzero_helper: false,
-        use_mul16_helper: false,
-        size_bitcount_mask: 0,
+        shared_muls: &helpers.shared_muls,
+        shared_bank_helpers: &helpers.shared_bank_helpers,
+        use_cmp_s16_helper: helpers.use_cmp_s16_helper,
+        use_memzero_helper: helpers.use_memzero_helper,
+        use_mul16_helper: helpers.use_mul16_helper,
+        size_bitcount_mask: helpers.size_bitcount_mask,
         plan,
         resolved_overlay_syms: &empty_resolved,
         pass1_placeholders: false,
