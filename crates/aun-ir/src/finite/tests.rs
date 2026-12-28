@@ -678,3 +678,358 @@ fn issue958_unknown_return_is_not_folded() {
         "unknown helper return must NOT fold InvalidEnum branch"
     );
 }
+
+#[test]
+fn issue971_state_dispatch_return_union_folds_invalid_enum_and_bails_on_unknown_handler() {
+    let u8t = IrType::Int(IntType::U8);
+    let make_prog = |handler1_known: bool| -> IrProgram {
+        let mut p = IrProgram::default();
+        p.machines.push(MachineDef {
+            id: 0,
+            name: "Game".into(),
+            strict_transitions: false,
+            smc: true,
+            shared_fields: vec![],
+            states: vec![
+                StateDef {
+                    id: 0,
+                    name: "Oped".into(),
+                    parent: None,
+                    is_leaf: true,
+                    initial_child: None,
+                    leaf_range: (0, 0),
+                    fields: vec![],
+                    size: 0,
+                    on_enter: None,
+                    on_exit: None,
+                    methods: HashMap::from([("app_run".into(), 0)]),
+                    overlay_slot: None,
+                    swap_boundary: false,
+                    code_space: None,
+                    extra_code_spaces: vec![],
+                },
+                StateDef {
+                    id: 1,
+                    name: "Play".into(),
+                    parent: None,
+                    is_leaf: true,
+                    initial_child: None,
+                    leaf_range: (1, 1),
+                    fields: vec![],
+                    size: 0,
+                    on_enter: None,
+                    on_exit: None,
+                    methods: HashMap::from([("app_run".into(), 1)]),
+                    overlay_slot: None,
+                    swap_boundary: false,
+                    code_space: None,
+                    extra_code_spaces: vec![],
+                },
+            ],
+            initial_state: 0,
+            transitions: vec![0b10, 0b01],
+            tag_offset: 0,
+            payload_offset: 1,
+            total_size: 1,
+        });
+        p.globals.push(IrGlobal {
+            name: "G_GAME".into(),
+            ty: IrType::Machine(0),
+            is_pub: false,
+            mutable: true,
+            in_rom: false,
+            volatile: false,
+            fixed_addr: None,
+            is_extern: false,
+            align: 1,
+            soa: false,
+            space: None,
+            owner_state: None,
+            owned_by_irq: None,
+            export_name: None,
+            export_asm_layout: None,
+            zero_on_enter: false,
+            init: vec![0],
+        });
+        // Handler 0: Oped::app_run -> returns 1
+        p.functions.push(IrFunction {
+            id: 0,
+            name: "Game::Oped::app_run".into(),
+            ret_ty: u8t.clone(),
+            owner_state: Some((0, 0)),
+            next_val: 1,
+            blocks: vec![BasicBlock {
+                id: 0,
+                insts: vec![IrInst::ConstInt {
+                    dst: 0,
+                    ty: u8t.clone(),
+                    val: 1,
+                }],
+                term: Terminator::Return(Some(0)),
+            }],
+            ..Default::default()
+        });
+        // Handler 1: Play::app_run -> returns 2 (if known) or unknown param 0 (if !known)
+        let h1_insts = if handler1_known {
+            vec![IrInst::ConstInt {
+                dst: 0,
+                ty: u8t.clone(),
+                val: 2,
+            }]
+        } else {
+            vec![IrInst::LoadLocal {
+                dst: 0,
+                slot: 0,
+                ty: u8t.clone(),
+            }]
+        };
+        p.functions.push(IrFunction {
+            id: 1,
+            name: "Game::Play::app_run".into(),
+            ret_ty: u8t.clone(),
+            owner_state: Some((0, 1)),
+            param_count: usize::from(!handler1_known),
+            locals: if handler1_known {
+                vec![]
+            } else {
+                vec![LocalSlot::new(0, "x".into(), u8t.clone(), false)]
+            },
+            next_val: 1,
+            blocks: vec![BasicBlock {
+                id: 0,
+                insts: h1_insts,
+                term: Terminator::Return(Some(0)),
+            }],
+            ..Default::default()
+        });
+        // Caller (main): calls G_GAME.app_run() via StateDispatch and passes result to `go_mode`
+        p.functions.push(IrFunction {
+            id: 2,
+            name: "main".into(),
+            ret_ty: u8t.clone(),
+            is_pub: true,
+            next_val: 3,
+            blocks: vec![BasicBlock {
+                id: 0,
+                insts: vec![
+                    IrInst::AddrGlobal { dst: 0, global: 0 },
+                    IrInst::StateDispatch {
+                        dst: Some(1),
+                        machine_addr: 0,
+                        machine_id: 0,
+                        method: "app_run".into(),
+                        args: vec![],
+                    },
+                    IrInst::Call {
+                        dst: Some(2),
+                        func: 3,
+                        args: vec![1],
+                        site_id: None,
+                    },
+                ],
+                term: Terminator::Return(Some(2)),
+            }],
+            ..Default::default()
+        });
+        // Callee `go_mode(m: u8)` with 3-arm match {0, 1, 2} + InvalidEnum trap
+        let (blocks, next_val) = build_three_arm_match(
+            vec![IrInst::LoadLocal {
+                dst: 0,
+                slot: 0,
+                ty: u8t.clone(),
+            }],
+            0,
+            1,
+        );
+        p.functions.push(IrFunction {
+            id: 3,
+            name: "go_mode".into(),
+            ret_ty: u8t.clone(),
+            has_enum_match: true,
+            param_count: 1,
+            locals: vec![LocalSlot::new(0, "m".into(), u8t.clone(), false)],
+            next_val,
+            blocks,
+            ..Default::default()
+        });
+        p
+    };
+
+    // When all leaf handlers return proven finite values {1, 2}, go_mode's InvalidEnum folds away.
+    let mut p_ok = make_prog(true);
+    assert!(
+        fold_proven_branches(&mut p_ok, &crate::opt::OptConfig::default()),
+        "StateDispatch return union must fold InvalidEnum branch in downstream callee"
+    );
+    assert!(
+        matches!(p_ok.functions[3].blocks[2].term, Terminator::Goto(5)),
+        "expected unreachable trap branch folded to Goto(5), got {:?}",
+        p_ok.functions[3].blocks[2].term
+    );
+
+    // When any leaf handler returns unknown, StateDispatch return union must stay unknown.
+    let mut p_bad = make_prog(false);
+    assert!(
+        !fold_proven_branches(&mut p_bad, &crate::opt::OptConfig::default()),
+        "StateDispatch with any unknown leaf handler must NOT fold InvalidEnum branch"
+    );
+}
+
+#[test]
+fn issue971_state_private_helper_and_export_asm_layout_soundness() {
+    let u8t = IrType::Int(IntType::U8);
+    let make_prog = |inline_asm_tpl: Option<&str>| -> IrProgram {
+        let mut p = IrProgram::default();
+        p.structs.push(StructDef {
+            name: "Stage5BState".into(),
+            fields: vec![("atk_mode".into(), u8t.clone(), 0)],
+            size: 1,
+            export_asm_layout: None,
+        });
+        p.machines.push(MachineDef {
+            id: 0,
+            name: "Game".into(),
+            strict_transitions: false,
+            smc: false,
+            shared_fields: vec![],
+            states: vec![StateDef {
+                id: 0,
+                name: "Stage5B".into(),
+                parent: None,
+                is_leaf: true,
+                initial_child: None,
+                leaf_range: (0, 0),
+                fields: vec![],
+                size: 0,
+                on_enter: None,
+                on_exit: None,
+                methods: HashMap::from([("step".into(), 0)]),
+                overlay_slot: None,
+                swap_boundary: false,
+                code_space: None,
+                extra_code_spaces: vec![],
+            }],
+            initial_state: 0,
+            transitions: vec![0],
+            tag_offset: 0,
+            payload_offset: 1,
+            total_size: 1,
+        });
+        p.globals.push(IrGlobal {
+            name: "Game__Stage5B__S5B_STATE".into(),
+            ty: IrType::Struct(0),
+            is_pub: false,
+            mutable: true,
+            in_rom: false,
+            volatile: false,
+            fixed_addr: None,
+            is_extern: false,
+            align: 1,
+            soa: false,
+            space: None,
+            owner_state: Some((0, 0)),
+            owned_by_irq: None,
+            export_name: None,
+            export_asm_layout: Some("S5B".into()),
+            zero_on_enter: true,
+            init: vec![0],
+        });
+        // State dispatch handler `Game::Stage5B::step` passes `&mut S5B_STATE` to private helper fn 1.
+        let mut step_insts = vec![
+            IrInst::AddrGlobal { dst: 0, global: 0 },
+            IrInst::Call {
+                dst: Some(1),
+                func: 1,
+                args: vec![0],
+                site_id: None,
+            },
+        ];
+        if let Some(tpl) = inline_asm_tpl {
+            step_insts.insert(
+                0,
+                IrInst::InlineAsm(Box::new(InlineAsmInst {
+                    template: tpl.into(),
+                    inputs: vec![],
+                    outputs: vec![],
+                    clobbers: None,
+                    dst: None,
+                })),
+            );
+        }
+        p.functions.push(IrFunction {
+            id: 0,
+            name: "Game::Stage5B::step".into(),
+            ret_ty: u8t.clone(),
+            owner_state: Some((0, 0)),
+            next_val: 2,
+            blocks: vec![BasicBlock {
+                id: 0,
+                insts: step_insts,
+                term: Terminator::Return(Some(1)),
+            }],
+            ..Default::default()
+        });
+        // State-owned private helper `Game::Stage5B::step_primary(s: &mut Stage5BState)`
+        let ptr_ty = IrType::Ref {
+            mutable: true,
+            inner: Box::new(IrType::Struct(0)),
+        };
+        let (blocks, next_val) = build_three_arm_match(
+            vec![
+                IrInst::LoadLocal {
+                    dst: 0,
+                    slot: 0,
+                    ty: ptr_ty.clone(),
+                },
+                IrInst::ConstInt {
+                    dst: 1,
+                    ty: u8t.clone(),
+                    val: 2,
+                },
+                IrInst::StorePtr {
+                    addr: 0,
+                    val: 1,
+                    ty: u8t.clone(),
+                    volatile: false,
+                },
+                IrInst::LoadPtr {
+                    dst: 2,
+                    addr: 0,
+                    ty: u8t.clone(),
+                    volatile: false,
+                },
+            ],
+            2,
+            3,
+        );
+        p.functions.push(IrFunction {
+            id: 1,
+            name: "Game::Stage5B::step_primary".into(),
+            ret_ty: u8t.clone(),
+            owner_state: Some((0, 0)),
+            has_enum_match: true,
+            param_count: 1,
+            locals: vec![LocalSlot::new(0, "s".into(), ptr_ty, false)],
+            next_val,
+            blocks,
+            ..Default::default()
+        });
+        p
+    };
+
+    // 1. No asm reference: state-owned private helper tracks &mut S5B_STATE and folds InvalidEnum.
+    let mut p_ok = make_prog(None);
+    assert!(
+        fold_proven_branches(&mut p_ok, &crate::opt::OptConfig::default()),
+        "state-owned private helper + unreferenced #[export_asm_layout] global must fold InvalidEnum"
+    );
+
+    // 2. Inline asm referencing short layout equate `S5B_STATE` or `S5B_OFF_ATK_MODE` must invalidate!
+    for tpl in ["ld hl, S5B_STATE", "ld a, (ix + S5B_OFF_ATK_MODE)"] {
+        let mut p_asm = make_prog(Some(tpl));
+        assert!(
+            !fold_proven_branches(&mut p_asm, &crate::opt::OptConfig::default()),
+            "inline asm `{tpl}` referencing #[export_asm_layout] global must block InvalidEnum folding"
+        );
+    }
+}

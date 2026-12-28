@@ -33,7 +33,7 @@ fn matches_scalar_type(v: ConstVal, ty: &IrType) -> bool {
 
 /// Evaluates an IR instruction to a bounded finite set of constant values, consulting
 /// full-field `globals`, per-bitmask `bit_globals` (for `#[bits]` struct fields), and
-/// interprocedural `returns` summaries.
+/// interprocedural `returns` summaries (including HSM `StateDispatch` handlers).
 #[allow(clippy::too_many_arguments)]
 fn eval(
     i: &IrInst,
@@ -43,7 +43,7 @@ fn eval(
     returns: &HashMap<u32, Set>,
     addrs: &HashMap<ValueId, (u32, u16)>,
     defs: &HashMap<ValueId, IrInst>,
-    machines: &[MachineDef],
+    p: &IrProgram,
     next: u32,
 ) -> Option<Set> {
     match i {
@@ -53,7 +53,7 @@ fn eval(
         }
         IrInst::ConstBool { val, .. } => Some(singleton(ConstVal::Bool(*val))),
         IrInst::StateTag { machine_id, .. } => {
-            let mdef = machines.get(*machine_id as usize)?;
+            let mdef = p.machines.get(*machine_id as usize)?;
             let set: Set = mdef
                 .states
                 .iter()
@@ -176,8 +176,142 @@ fn eval(
             None
         }
         IrInst::Call { func, .. } => returns.get(func).cloned(),
+        IrInst::StateDispatch {
+            machine_id, method, ..
+        } => eval_state_dispatch_return(p, *machine_id, method, returns),
         _ => None,
     }
+}
+
+fn eval_state_dispatch_return(
+    p: &IrProgram,
+    machine_id: u32,
+    method: &str,
+    returns: &HashMap<u32, Set>,
+) -> Option<Set> {
+    let mdef = p.machines.get(machine_id as usize)?;
+    if p.naked_state_methods
+        .iter()
+        .any(|((mid, mname), _)| *mid == machine_id && mname == method)
+    {
+        return None;
+    }
+    let mut union = Set::new();
+    let mut saw_handler = false;
+    for st in &mdef.states {
+        if !st.is_leaf {
+            continue;
+        }
+        let Some(&fid) = st.methods.get(method) else {
+            continue;
+        };
+        saw_handler = true;
+        let ret_set = returns.get(&fid)?;
+        union.extend(ret_set.iter().copied());
+        if union.len() > LIMIT {
+            return None;
+        }
+    }
+    (saw_handler && !union.is_empty()).then_some(union)
+}
+
+/// Returns the set of function IDs registered as HSM lifecycle hooks (`on_enter`, `on_exit`)
+/// or virtual/patchable state dispatch handlers (`st.methods`). State-owned private helpers
+/// outside this set are only invoked via direct `IrInst::Call`.
+fn machine_hook_fns(p: &IrProgram) -> HashSet<u32> {
+    let mut hooks = HashSet::new();
+    for m in &p.machines {
+        for st in &m.states {
+            if let Some(fid) = st.on_enter {
+                hooks.insert(fid);
+            }
+            if let Some(fid) = st.on_exit {
+                hooks.insert(fid);
+            }
+            for &fid in st.methods.values() {
+                hooks.insert(fid);
+            }
+        }
+    }
+    hooks
+}
+
+/// Returns `true` if `idents` (extracted from inline `asm!`, `#[naked]` bodies, or external `.s`
+/// inputs) references `g` by its raw name, flattened `::` -> `__` symbol, `#[export]` alias,
+/// `symbol_prefix`-prefixed name, or any `#[export_asm_layout]` address / size / field-offset equate.
+pub fn global_referenced_by_asm_idents(
+    p: &IrProgram,
+    g: &IrGlobal,
+    idents: &HashSet<&str>,
+    symbol_prefix: Option<&str>,
+) -> bool {
+    if idents.is_empty() {
+        return false;
+    }
+    let flat = g.name.replace("::", "__");
+    if idents.contains(g.name.as_str())
+        || idents.contains(flat.as_str())
+        || idents.contains(format!("_{flat}").as_str())
+    {
+        return true;
+    }
+    if let Some(ref exp) = g.export_name
+        && idents.contains(exp.as_str())
+    {
+        return true;
+    }
+    if let Some(pfx) = symbol_prefix
+        && !pfx.is_empty()
+        && (idents.contains(format!("{pfx}{}", g.name).as_str())
+            || idents.contains(format!("{pfx}{flat}").as_str()))
+    {
+        return true;
+    }
+    if let Some(ref custom_pfx) = g.export_asm_layout {
+        let short_name = if let Some(ref exp) = g.export_name {
+            exp.as_str()
+        } else if g.owner_state.is_some() {
+            g.name.rsplit("__").next().unwrap_or(&g.name)
+        } else {
+            g.name.as_str()
+        };
+        if idents.contains(short_name)
+            || idents.contains(format!("_{short_name}").as_str())
+            || idents.contains(format!("{}_SIZE", short_name.to_ascii_uppercase()).as_str())
+        {
+            return true;
+        }
+        if let Some(pfx) = symbol_prefix
+            && !pfx.is_empty()
+            && idents.contains(format!("{pfx}{short_name}").as_str())
+        {
+            return true;
+        }
+        let struct_id = match &g.ty {
+            IrType::Struct(sid) => Some(*sid),
+            IrType::Array { elem, .. } => match elem.as_ref() {
+                IrType::Struct(sid) => Some(*sid),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(sid) = struct_id
+            && let Some(sdef) = p.structs.get(sid as usize)
+        {
+            let type_pfx = if !custom_pfx.is_empty() {
+                custom_pfx.to_ascii_uppercase()
+            } else {
+                sdef.name.to_ascii_uppercase()
+            };
+            let off_pfx = format!("{type_pfx}_OFF_");
+            if idents.contains(format!("{type_pfx}_SIZE").as_str())
+                || idents.iter().any(|id| id.starts_with(off_pfx.as_str()))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn const_u8_of(v: ValueId, defs: &HashMap<ValueId, IrInst>) -> Option<u8> {
@@ -492,20 +626,29 @@ fn eligible_private_fns(p: &IrProgram, excluded_fns: &[u32]) -> HashSet<u32> {
             }
         }
     }
+    for nb in p.naked_bodies.values() {
+        for id in asm_identifiers(&nb.template) {
+            asm_idents.insert(id.to_string());
+        }
+    }
+    let hooks = machine_hook_fns(p);
     let mut eligible = HashSet::new();
     for f in &p.functions {
+        let flat = f.name.replace("::", "__");
         if f.param_count == 0
             || f.is_pub
             || f.export_name.is_some()
             || f.is_test
             || f.interrupt_source.is_some()
             || p.is_isr_root(f)
-            || f.owner_state.is_some()
+            || hooks.contains(&f.id)
             || f.mock_target.is_some()
             || f.name == "main"
             || excluded_fns.contains(&f.id)
             || addr_taken_fns.contains(&f.id)
             || asm_idents.contains(f.name.as_str())
+            || asm_idents.contains(flat.as_str())
+            || asm_idents.contains(&format!("_{flat}"))
             || f.is_fixed_abi
         {
             continue;
@@ -910,11 +1053,34 @@ fn eligible_return_fns(
     for f in ssa_fns {
         for b in &f.blocks {
             for i in &b.insts {
-                if let IrInst::Call {
-                    dst: Some(_), func, ..
-                } = i
-                {
-                    called_with_dst.insert(*func);
+                match i {
+                    IrInst::Call {
+                        dst: Some(_), func, ..
+                    } => {
+                        called_with_dst.insert(*func);
+                    }
+                    IrInst::StateDispatch {
+                        dst: Some(_),
+                        machine_id,
+                        method,
+                        ..
+                    } => {
+                        if let Some(mdef) = p.machines.get(*machine_id as usize)
+                            && !p
+                                .naked_state_methods
+                                .iter()
+                                .any(|((mid, mname), _)| mid == machine_id && mname == method)
+                        {
+                            for st in &mdef.states {
+                                if st.is_leaf
+                                    && let Some(&fid) = st.methods.get(method)
+                                {
+                                    called_with_dst.insert(fid);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1003,7 +1169,6 @@ fn global_values(
             || global.fixed_addr.is_some()
             || global.is_extern
             || global.export_name.is_some()
-            || global.export_asm_layout.is_some()
             || global.owned_by_irq.is_some()
             || has_overlapping_sibling_state_buffer(p, g)
             || (has_isr && global.zero_on_enter && global.init.iter().any(|&b| b != 0))
@@ -1067,6 +1232,19 @@ fn global_values(
     }
 
     let empty_bits = BitGlobals::new();
+    // Invalidate any global referenced by `#[naked]` assembly templates.
+    for nb in p.naked_bodies.values() {
+        let idents = asm_identifiers(&nb.template);
+        if idents.contains("__aun_ram") {
+            return (HashMap::new(), HashMap::new(), ptr_params);
+        }
+        sets.retain(|&(g, _), _| {
+            !global_referenced_by_asm_idents(p, &p.globals[g as usize], &idents, None)
+        });
+        bit_sets.retain(|&(g, _, _), _| {
+            !global_referenced_by_asm_idents(p, &p.globals[g as usize], &idents, None)
+        });
+    }
     for f in ssa_fns {
         let (addrs, tracked_local_slots) =
             addresses_and_slots_with_params(p, f, ptr_params.get(&f.id));
@@ -1112,7 +1290,7 @@ fn global_values(
                             pure_returns,
                             &addrs,
                             &defs,
-                            &p.machines,
+                            p,
                             f.next_val,
                         )
                         && env.get(&dst) != Some(&s)
@@ -1134,14 +1312,10 @@ fn global_values(
                         return (HashMap::new(), HashMap::new(), ptr_params);
                     }
                     sets.retain(|&(g, _), _| {
-                        let name = &p.globals[g as usize].name;
-                        !idents.contains(name.as_str())
-                            && !idents.contains(format!("_{name}").as_str())
+                        !global_referenced_by_asm_idents(p, &p.globals[g as usize], &idents, None)
                     });
                     bit_sets.retain(|&(g, _, _), _| {
-                        let name = &p.globals[g as usize].name;
-                        !idents.contains(name.as_str())
-                            && !idents.contains(format!("_{name}").as_str())
+                        !global_referenced_by_asm_idents(p, &p.globals[g as usize], &idents, None)
                     });
                 }
                 if let IrInst::StorePtr {
@@ -1266,7 +1440,7 @@ fn global_values(
                         pure_returns,
                         &addrs,
                         &defs,
-                        &p.machines,
+                        p,
                         f.next_val,
                     )
                 {
@@ -1429,7 +1603,7 @@ fn analyze_function(
                     returns,
                     &addrs,
                     &defs,
-                    &p.machines,
+                    p,
                     f.next_val,
                 ) {
                     env.insert(dst, s);
@@ -1538,53 +1712,15 @@ fn interprocedural_values(
     ptr_params: &PtrParamMap,
     excluded_fns: &[u32],
 ) -> (HashMap<u32, HashMap<u32, Set>>, HashMap<u32, Set>) {
-    let mut addr_taken_fns: HashSet<u32> = HashSet::new();
-    let mut asm_idents: HashSet<String> = HashSet::new();
-    for f in &p.functions {
-        for b in &f.blocks {
-            for i in &b.insts {
-                match i {
-                    IrInst::AddrFn {
-                        target: IrFnTarget::Fn(func),
-                        ..
-                    } => {
-                        addr_taken_fns.insert(*func);
-                    }
-                    IrInst::InlineAsm(asm) => {
-                        for id in asm_identifiers(&asm.template) {
-                            asm_idents.insert(id.to_string());
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    let mut eligible_params: HashSet<u32> = HashSet::new();
+    let eligible_params = eligible_private_fns(p, excluded_fns);
     let mut fn_param_tys: HashMap<u32, Vec<IrType>> = HashMap::new();
     for f in &p.functions {
-        if f.param_count == 0
-            || f.is_pub
-            || f.export_name.is_some()
-            || f.is_test
-            || f.interrupt_source.is_some()
-            || p.is_isr_root(f)
-            || f.owner_state.is_some()
-            || f.mock_target.is_some()
-            || f.name == "main"
-            || excluded_fns.contains(&f.id)
-            || addr_taken_fns.contains(&f.id)
-            || asm_idents.contains(f.name.as_str())
-            || asm_idents.contains(&format!("_{}", f.name))
-        {
-            continue;
+        if eligible_params.contains(&f.id) {
+            let tys = (0..f.param_count)
+                .map(|idx| f.locals.get(idx).map_or(IrType::Unit, |l| l.ty.clone()))
+                .collect();
+            fn_param_tys.insert(f.id, tys);
         }
-        eligible_params.insert(f.id);
-        let tys = (0..f.param_count)
-            .map(|idx| f.locals.get(idx).map_or(IrType::Unit, |l| l.ty.clone()))
-            .collect();
-        fn_param_tys.insert(f.id, tys);
     }
 
     let eligible_returns = eligible_return_fns(p, ssa_fns, excluded_fns);
@@ -1710,7 +1846,7 @@ fn interprocedural_values(
                                 &current_returns,
                                 &addrs,
                                 &defs,
-                                &p.machines,
+                                p,
                                 func.next_val,
                             ) {
                                 env.insert(dst, s);

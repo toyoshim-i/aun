@@ -195,6 +195,13 @@ fn prepare_z80_mir<'a>(
         opts.check_range,
     );
     let mut ext_idents = HashSet::new();
+    if !is_whole_program_bin {
+        for (gid, g) in program.globals.iter().enumerate() {
+            if g.export_asm_layout.is_some() {
+                prep.excluded_private_globals.push(gid as u32);
+            }
+        }
+    }
     if !external_asms.is_empty() {
         for ext in external_asms {
             ext_idents.extend(aun_ir::finite::asm_identifiers(&ext.source));
@@ -217,12 +224,7 @@ fn prepare_z80_mir<'a>(
             prep.prove_private_globals = false;
         } else {
             for (gid, g) in program.globals.iter().enumerate() {
-                let z80_name = analysis::z80_sym(&g.name);
-                let alias = global_export_alias(g, pfx);
-                if ext_idents.contains(g.name.as_str())
-                    || ext_idents.contains(z80_name.as_str())
-                    || alias.as_deref().is_some_and(|a| ext_idents.contains(a))
-                {
+                if aun_ir::finite::global_referenced_by_asm_idents(program, g, &ext_idents, pfx) {
                     prep.excluded_private_globals.push(gid as u32);
                 }
             }

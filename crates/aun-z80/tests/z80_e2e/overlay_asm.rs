@@ -2342,3 +2342,136 @@ fn z80_e2e_issue543_non_naked_register_abi_machine_method_from_asm() {
         cpu.hl()
     );
 }
+
+#[test]
+fn issue971_hsm_dispatch_return_state_helper_and_export_asm_layout_finite_proofs() {
+    let src = r#"
+enum AppMode : u8 { Oped = 0, AnimTest = 1, Play = 2 }
+enum AtkMode : u8 { Idle = 0, Fire = 1, Cooldown = 2 }
+
+struct StageState {
+    atk_mode: AtkMode,
+    ticks: u8,
+}
+
+#[dispatch(patchable)]
+machine Game {
+    state Oped;
+    state AnimTest;
+    state Play {
+        #[zero_on_enter]
+        #[export_asm_layout("S5B")]
+        static mut S5B_STATE: StageState;
+    }
+    transitions {
+        Oped -> Play; Oped -> AnimTest;
+        AnimTest -> Oped; AnimTest -> Play;
+        Play -> Oped; Play -> AnimTest;
+    }
+    on Oped { fn app_run(&mut self) -> AppMode { AppMode::Play } }
+    on AnimTest { fn app_run(&mut self) -> AppMode { AppMode::Oped } }
+    on Play {
+        fn app_run(&mut self) -> AppMode {
+            if step_primary(&mut S5B_STATE) == 10u8 { AppMode::AnimTest } else { AppMode::Oped }
+        }
+    }
+    initial Oped;
+}
+
+impl Game::Play {
+    #[inline(never)]
+    fn step_primary(s: &mut StageState) -> u8 {
+        if s.ticks == 0u8 { s.atk_mode = AtkMode::Fire; s.ticks = 1u8; }
+        match s.atk_mode {
+            AtkMode::Idle => 1u8,
+            AtkMode::Fire => 10u8,
+            AtkMode::Cooldown => 20u8,
+        }
+    }
+}
+
+static mut G_GAME: Game = Game::new();
+static mut ACC: u8 = 0u8;
+
+#[inline(never)]
+fn go_app_mode(m: AppMode) {
+    match m {
+        AppMode::Oped => {
+            ACC = ACC +% 1u8;
+            match G_GAME { Oped => {} AnimTest => { G_GAME.goto(Oped); } Play => { G_GAME.goto(Oped); } }
+        }
+        AppMode::AnimTest => {
+            ACC = ACC +% 2u8;
+            match G_GAME { Oped => { G_GAME.goto(AnimTest); } AnimTest => {} Play => { G_GAME.goto(AnimTest); } }
+        }
+        AppMode::Play => {
+            ACC = ACC +% 4u8;
+            match G_GAME { Oped => { G_GAME.goto(Play); } AnimTest => { G_GAME.goto(Play); } Play => {} }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    let mut mode: AppMode = AppMode::Oped;
+    let mut i: u8 = 0u8;
+    while i < 3u8 {
+        go_app_mode(mode);
+        mode = G_GAME.app_run();
+        i = i +% 1u8;
+    }
+    ACC
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front compile #971");
+    let opts = CompileOptions {
+        code_origin: 0x0100,
+        ram_base: 0xC000,
+        ..CompileOptions::release()
+    };
+
+    // 1. Pure-Aun whole-program bin: HSM dispatch return union + state helper + unreferenced
+    // #[export_asm_layout] global eliminate every InvalidEnum panic call.
+    let out_pure =
+        aun_z80::compile_z80_with_external_asms(&prog, &[], opts.clone()).expect("z80 #971 pure");
+    assert!(
+        !out_pure.asm_listing.contains("call __aun_panic"),
+        "issue #971: expected zero InvalidEnum panic calls in pure-Aun release bin:\n{}",
+        out_pure.asm_listing
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out_pure.code_origin as usize
+        ..out_pure.code_origin as usize + out_pure.resident_bin.len()]
+        .copy_from_slice(&out_pure.resident_bin);
+    cpu.call(&mut hal, out_pure.symbols["__aun_start"], 0, 100_000);
+    // Iter 0: Oped (+1) -> app_run returns Play
+    // Iter 1: Play (+4) -> app_run calls step_primary (Fire -> 10) -> returns AnimTest
+    // Iter 2: AnimTest (+2) -> total = 7
+    assert_eq!(cpu.a, 7u8, "issue #971 runtime mismatch");
+
+    // 2. Whole-program bin with an external `.s` referencing `S5B_OFF_ATK_MODE` must keep the
+    // trap on `S5B_STATE.atk_mode` (soundness against external asm mutation).
+    let ext = aun_z80::ExternalAsm {
+        name: "mutator.s".into(),
+        source: "ext_touch:\n    ld hl, S5B_STATE + S5B_OFF_ATK_MODE\n    ret\n".into(),
+        is_startup: false,
+        owner_state: None,
+    };
+    let out_ext =
+        aun_z80::compile_z80_with_external_asms(&prog, &[ext], opts).expect("z80 #971 ext");
+    assert!(
+        out_ext.asm_listing.contains("call __aun_panic"),
+        "issue #971: external .s touching S5B_STATE must preserve InvalidEnum trap:\n{}",
+        out_ext.asm_listing
+    );
+
+    // 3. Separate-compilation `--format sdasz80` cannot inspect external `.s` units, so
+    // `#[export_asm_layout]` globals remain conservatively excluded.
+    let (s_asm, _, _) = aun_z80::compile_z80_sdasz80("issue971", &prog, CompileOptions::release())
+        .expect("sdasz80 #971");
+    assert!(
+        s_asm.contains("call __aun_panic"),
+        "issue #971: sdasz80 separate build must conservatively preserve trap on #[export_asm_layout] global:\n{s_asm}"
+    );
+}
