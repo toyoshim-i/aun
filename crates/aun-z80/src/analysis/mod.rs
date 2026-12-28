@@ -1293,11 +1293,37 @@ impl ProgramAnalysis {
             }
         }
 
-        // #960: For functions where `IX` is still unused, promote a heavily-mutated static RAM
-        // `u8` struct base (`ld ix, STATIC + base_off`) for 1-byte `(ix + d)` accesses.
+        // #960 / #976: Promote a heavily-mutated static RAM `u8` struct base
+        // (`ld ix, STATIC + base_off`) for 1-byte `(ix + d)` accesses when `IX` is unused, or
+        // when it clearly beats a low-value single `ix_local_slot` cursor (letting the inner
+        // cursor fall back to `IY` / `HL`).
         for (i, func) in program.functions.iter().enumerate() {
             if !fns[i].uses_ix() {
-                fns[i].ix_static_base = detect_ix_static_base(program, func);
+                fns[i].ix_static_base =
+                    detect_ix_static_base(program, func).map(|(g, o, _)| (g, o));
+            } else if let Some(lslot) = fns[i].ix_local_slot
+                && fns[i].ix_param_slot.is_none()
+                && fns[i].ix_static_elem.is_none()
+                && fns[i].ix_inner_region.is_none()
+                && fns[i].ix_extra_local_slots.is_empty()
+                && fns[i].ix_local_alias_slots.is_empty()
+                && fns[i].ix_loop_lockstep.is_none()
+                && let Some((gid, base_off, static_save)) = detect_ix_static_base(program, func)
+            {
+                let (local_save, has_nonzero_disp) =
+                    ix_local_slot_byte_savings(program, func, lslot);
+                let speed_goal = program.fn_opt_goal(func.id) == OptGoal::Speed;
+                let displace = if speed_goal {
+                    !has_nonzero_disp && static_save >= local_save.saturating_add(4)
+                } else {
+                    static_save >= local_save.saturating_add(6)
+                        || (!has_nonzero_disp && static_save >= local_save.saturating_add(4))
+                };
+                if displace {
+                    fns[i].ix_local_slot = None;
+                    fns[i].ix_local_entry_addrs.clear();
+                    fns[i].ix_static_base = Some((gid, base_off));
+                }
             }
         }
 

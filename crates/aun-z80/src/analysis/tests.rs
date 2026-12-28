@@ -409,3 +409,94 @@ fn issues401_402_404_405_ir_and_z80_fixes() {
         "issue #405: S5_DATA must be placed in Game::Stage overlay, not Resident"
     );
 }
+
+#[test]
+fn issue976_static_base_broadened_cost_model_and_beats_tiny_local_loop() {
+    let src = r#"
+        struct State {
+            phase: u8,
+            timer: u8,
+            flags: u8,
+            step: u8,
+            aux_a: u8,
+            aux_b: u8,
+            arr: [u8; 4],
+        }
+        static mut ST: State = State {
+            phase: 0,
+            timer: 0,
+            flags: 0,
+            step: 0,
+            aux_a: 0,
+            aux_b: 0,
+            arr: [1, 2, 3, 4],
+        };
+
+        #[inline(never)]
+        fn sink(a: u8, b: u8) -> u8 {
+            a +% b
+        }
+
+        #[inline(never)]
+        pub fn update_state(mode: u8, delta: u8) -> u8 {
+            let mut sum: u8 = 0;
+            // Tiny 0-displacement array loop that previously claimed ix_local_slot:
+            for i in 0..4u8 {
+                sum = sum +% ST.arr[i as u16];
+            }
+            // Heavy 1-byte static struct reads/writes/bit-tests/ALU:
+            if (ST.flags & 0x04u8) != 0u8 {
+                ST.timer = ST.timer +% 1u8;
+                ST.phase = mode;
+                ST.step = delta;
+            }
+            if ST.aux_a == delta {
+                ST.aux_b = mode;
+                ST.flags = ST.flags | 0x08u8;
+            }
+            let r = sink(sum, ST.timer) +% sink(ST.phase, ST.step);
+            let w: u16 = (ST.aux_a as u16) +% (ST.aux_b as u16);
+            r +% (w as u8)
+        }
+    "#;
+    let raw_prog = aun_front::compile_str(0, src).expect("front #976");
+    let prep = aun_ir::pipeline::prepare(
+        &raw_prog,
+        aun_ir::TargetArch::Z80,
+        &aun_ir::pipeline::PrepareOptions::from_checks(
+            true, false, false, false, false, false, false,
+        ),
+    );
+    let mut prog = prep.as_program().clone();
+    crate::loop_opt::optimize_z80_program(&mut prog, true);
+    let an = ProgramAnalysis::analyze(&prog);
+    let idx = prog
+        .functions
+        .iter()
+        .position(|f| f.name == "update_state")
+        .expect("update_state");
+    assert!(
+        an.fns[idx].ix_static_base.is_some(),
+        "issue #976: expected broadened ix_static_base to claim IX over tiny 0-disp loop (ix_local_slot={:?})",
+        an.fns[idx].ix_local_slot
+    );
+    assert!(
+        an.fns[idx].ix_local_slot.is_none(),
+        "issue #976: tiny 0-disp ix_local_slot should yield to function-wide ix_static_base"
+    );
+
+    let out = crate::compile_z80_with_options(&raw_prog, &[], crate::CompileOptions::release())
+        .expect("release compile #976");
+    let fn_asm = out
+        .asm_listing
+        .split("\nupdate_state:\n")
+        .nth(1)
+        .unwrap()
+        .split("\n\n")
+        .next()
+        .unwrap();
+    assert!(
+        fn_asm.contains("ld ix,") && fn_asm.contains("(ix +"),
+        "issue #976: update_state should use IX static base addressing:\n{fn_asm}"
+    );
+}
