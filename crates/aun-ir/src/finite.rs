@@ -1,9 +1,12 @@
 //! Bounded finite-value proofs. Unknown inputs stay unknown; enum types are never
 //! treated as validity guarantees. This also handles sparse discriminants.
+mod escape;
+
 use crate::{
     sccp::{self, ConstVal},
     *,
 };
+use escape::compute_param_pointer_escapes;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 type Set = HashSet<ConstVal>;
@@ -20,6 +23,41 @@ fn int_backing(ty: &IrType) -> Option<IntType> {
     match ty {
         IrType::Int(it) | IrType::Enum { repr: it, .. } => Some(*it),
         _ => None,
+    }
+}
+
+/// Declared scalar/leaf field category inside a tracked private global, used to distinguish
+/// well-typed sibling field stores (`bool`, `Fixed`, `Bcd`, references, etc.) from genuine
+/// type-punned memory writes (#989).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FieldKind {
+    Int(IntType),
+    Bool,
+    Fixed(IntType, u8),
+    Other(u16),
+}
+
+impl FieldKind {
+    fn byte_size(self) -> u16 {
+        match self {
+            FieldKind::Int(it) | FieldKind::Fixed(it, _) => it.byte_size(),
+            FieldKind::Bool => 1,
+            FieldKind::Other(sz) => sz,
+        }
+    }
+
+    fn from_store_ty(p: &IrProgram, ty: &IrType) -> Option<Self> {
+        match ty {
+            IrType::Int(it) | IrType::Enum { repr: it, .. } => Some(FieldKind::Int(*it)),
+            IrType::Bool => Some(FieldKind::Bool),
+            IrType::Fixed { base, frac_bits } => Some(FieldKind::Fixed(*base, *frac_bits)),
+            IrType::Bcd { .. }
+            | IrType::Ref { .. }
+            | IrType::FnPtr(_)
+            | IrType::Slice { .. }
+            | IrType::ConstSlice(_) => Some(FieldKind::Other(p.type_size(ty))),
+            _ => None,
+        }
     }
 }
 
@@ -807,7 +845,7 @@ fn register_scalar_fields(
     count: u32,
     has_isr: bool,
     sets: &mut HashMap<(u32, u16), Set>,
-    field_tys: &mut HashMap<(u32, u16), IntType>,
+    field_tys: &mut HashMap<(u32, u16), FieldKind>,
 ) {
     match ty {
         IrType::Int(it) | IrType::Enum { repr: it, .. } => {
@@ -815,7 +853,7 @@ fn register_scalar_fields(
             // multi-byte sibling fields (e.g. `c.ptr = off` in a struct with a `u8`
             // enum field) do not look like type-punned writes that invalidate the
             // whole global when `has_isr` is true (#738).
-            field_tys.insert((g, base_off), *it);
+            field_tys.insert((g, base_off), FieldKind::Int(*it));
             // Multi-byte accesses may tear across an interrupt; single-byte
             // accesses are atomic on our 8-bit targets and ISR stores are included
             // in the function scan below.
@@ -839,6 +877,28 @@ fn register_scalar_fields(
             if !set.is_empty() {
                 sets.insert((g, base_off), set);
             }
+        }
+        IrType::Bool => {
+            field_tys.insert((g, base_off), FieldKind::Bool);
+            let mut set = Set::new();
+            for k in 0..count {
+                let start = (k as usize) * (elem_stride as usize) + (base_off as usize);
+                let byte = global.init.get(start).copied().unwrap_or(0);
+                set.insert(ConstVal::Bool(byte != 0));
+            }
+            if !set.is_empty() {
+                sets.insert((g, base_off), set);
+            }
+        }
+        IrType::Fixed { base, frac_bits } => {
+            field_tys.insert((g, base_off), FieldKind::Fixed(*base, *frac_bits));
+        }
+        IrType::Bcd { .. }
+        | IrType::Ref { .. }
+        | IrType::FnPtr(_)
+        | IrType::Slice { .. }
+        | IrType::ConstSlice(_) => {
+            field_tys.insert((g, base_off), FieldKind::Other(p.type_size(ty)));
         }
         IrType::Struct(sid) => {
             if let Some(sdef) = p.structs.get(*sid as usize) {
@@ -1049,49 +1109,6 @@ fn has_overlapping_sibling_state_buffer(p: &IrProgram, gid: usize) -> bool {
     })
 }
 
-/// Computes pure (global-independent) return-value finite sets for concrete scalar-returning
-/// functions. Because globals and parameters are left unconstrained (`empty`), the resulting
-/// sets are sound to consume while computing `global_values` (e.g., `S.mode = choose_mode(x)`).
-fn pure_return_values(
-    p: &IrProgram,
-    ssa_fns: &[IrFunction],
-    excluded_fns: &[u32],
-) -> HashMap<u32, Set> {
-    let eligible = eligible_return_fns(p, ssa_fns, excluded_fns);
-    if eligible.is_empty() {
-        return HashMap::new();
-    }
-    let empty_globals = HashMap::new();
-    let empty_bits = BitGlobals::new();
-    let empty_params = HashMap::new();
-    let mut current: HashMap<u32, Set> = HashMap::new();
-    let max_iters = eligible.len().clamp(1, 6);
-    for _ in 0..max_iters {
-        let mut next: HashMap<u32, Set> = HashMap::new();
-        for f in ssa_fns {
-            if !eligible.contains(&f.id) {
-                continue;
-            }
-            if let Some(set) = summarize_fn_return(
-                p,
-                f,
-                &empty_globals,
-                &empty_bits,
-                None,
-                &empty_params,
-                &current,
-            ) {
-                next.insert(f.id, set);
-            }
-        }
-        if next == current {
-            break;
-        }
-        current = next;
-    }
-    current
-}
-
 fn eligible_return_fns(
     p: &IrProgram,
     ssa_fns: &[IrFunction],
@@ -1154,27 +1171,6 @@ fn eligible_return_fns(
     eligible
 }
 
-fn summarize_fn_return(
-    p: &IrProgram,
-    f: &IrFunction,
-    globals: &HashMap<(u32, u16), Set>,
-    bit_globals: &BitGlobals,
-    ptr_params: Option<&HashMap<u32, (u32, u16)>>,
-    entry_params: &HashMap<u32, Set>,
-    returns: &HashMap<u32, Set>,
-) -> Option<Set> {
-    let (_, outputs) = analyze_function(
-        p,
-        f,
-        globals,
-        bit_globals,
-        ptr_params,
-        entry_params,
-        returns,
-    )?;
-    summarize_return_from_outputs(f, &outputs)
-}
-
 fn summarize_return_from_outputs(f: &IrFunction, outputs: &HashMap<BlockId, Env>) -> Option<Set> {
     let mut ret_set = Set::new();
     for b in &f.blocks {
@@ -1207,13 +1203,14 @@ fn summarize_return_from_outputs(f: &IrFunction, outputs: &HashMap<BlockId, Env>
 fn global_values(
     p: &IrProgram,
     ssa_fns: &[IrFunction],
+    pure_params: &HashMap<u32, HashMap<u32, Set>>,
     pure_returns: &HashMap<u32, Set>,
     excluded: &[u32],
     excluded_fns: &[u32],
 ) -> (HashMap<(u32, u16), Set>, BitGlobals, PtrParamMap) {
     let has_isr = p.functions.iter().any(|f| p.is_isr_root(f));
     let mut sets: HashMap<(u32, u16), Set> = HashMap::new();
-    let mut field_tys: HashMap<(u32, u16), IntType> = HashMap::new();
+    let mut field_tys: HashMap<(u32, u16), FieldKind> = HashMap::new();
     let mut candidate_globals: HashSet<u32> = HashSet::new();
     for (g, global) in p.globals.iter().enumerate() {
         if excluded.contains(&(g as u32))
@@ -1260,7 +1257,7 @@ fn global_values(
         for b in &f.blocks {
             for i in &b.insts {
                 if let Some((key, shift, mask)) = extract_u8_bitfield_read(i, &addrs, &defs)
-                    && field_tys.get(&key) == Some(&IntType::U8)
+                    && field_tys.get(&key) == Some(&FieldKind::Int(IntType::U8))
                     && let Some(bit_mask) = mask.checked_shl(shift)
                     && bit_mask != 0
                     && bit_mask != 0xFF
@@ -1285,74 +1282,21 @@ fn global_values(
     }
 
     let empty_bits = BitGlobals::new();
-    // Compute which defined functions may transitively escape a typed `&mut T` pointer into raw
-    // `InlineAsm`, `ExternCall`, or `CallIndirect` (used to decide whether a safe `&mut T` sub-field
-    // argument can be scoped to `[off .. off + sizeof(T))` instead of wiping the whole global, #973).
-    let n_fns = p.functions.len();
-    let mut fn_unsafe_escape = vec![false; n_fns];
-    let mut fn_callees: Vec<Vec<usize>> = vec![Vec::new(); n_fns];
-    for (fi, f) in p.functions.iter().enumerate() {
-        if f.blocks.is_empty() {
-            fn_unsafe_escape[fi] = true;
-            continue;
-        }
-        for b in &f.blocks {
-            for i in &b.insts {
-                match i {
-                    IrInst::InlineAsm(_)
-                    | IrInst::ExternCall { .. }
-                    | IrInst::CallIndirect { .. } => {
-                        fn_unsafe_escape[fi] = true;
-                    }
-                    IrInst::Call { func: cid, .. } if (*cid as usize) < n_fns => {
-                        fn_callees[fi].push(*cid as usize);
-                    }
-                    IrInst::StateDispatch {
-                        machine_id, method, ..
-                    } => {
-                        if let Some(mdef) = p.machines.get(*machine_id as usize) {
-                            for st in &mdef.states {
-                                if let Some(&mid) = st.methods.get(method)
-                                    && (mid as usize) < n_fns
-                                {
-                                    fn_callees[fi].push(mid as usize);
-                                }
-                            }
-                        } else {
-                            fn_unsafe_escape[fi] = true;
-                        }
-                    }
-                    IrInst::StateTransition { .. } => {
-                        fn_unsafe_escape[fi] = true;
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    for _ in 0..n_fns.min(32) {
-        let mut prop = false;
-        for fi in 0..n_fns {
-            if !fn_unsafe_escape[fi] && fn_callees[fi].iter().any(|&c| fn_unsafe_escape[c]) {
-                fn_unsafe_escape[fi] = true;
-                prop = true;
-            }
-        }
-        if !prop {
-            break;
-        }
-    }
+    // Per-parameter pointer escape analysis (#989): a typed `&T` / `&mut T` argument passed to
+    // a callee that merely calls unrelated `InlineAsm` (e.g. hardware I/O) without letting the
+    // pointer itself escape remains strictly bounded to `[off .. off + sizeof(T))`.
+    let param_escapes = compute_param_pointer_escapes(p, ssa_fns);
     let invalidate_range = |g: u32,
                             lo: u16,
                             hi: u16,
-                            field_tys: &HashMap<(u32, u16), IntType>,
+                            field_tys: &HashMap<(u32, u16), FieldKind>,
                             sets: &mut HashMap<(u32, u16), Set>,
                             bit_sets: &mut BitGlobals| {
         sets.retain(|&(gg, soff), _| {
             if gg != g {
                 return true;
             }
-            let fsz = field_tys.get(&(gg, soff)).map_or(1u16, |it| it.byte_size());
+            let fsz = field_tys.get(&(gg, soff)).map_or(1u16, |fk| fk.byte_size());
             let send = soff.saturating_add(fsz);
             !(soff < hi && send > lo)
         });
@@ -1385,7 +1329,25 @@ fn global_values(
             .flat_map(|b| &b.insts)
             .filter_map(|i| i.dst().map(|v| (v, i.clone())))
             .collect();
+        let addr_taken = addr_taken_locals(f);
+        let mut written_slots: HashSet<u32> = HashSet::new();
+        for b in &f.blocks {
+            for i in &b.insts {
+                if let IrInst::StoreLocal { slot, .. } = i {
+                    written_slots.insert(*slot);
+                }
+            }
+        }
         let mut env = Env::new();
+        // Seed pure (global-independent) scalar parameter sets for eligible private functions
+        // so stores like `s.atk_mode = mode` preserve finite enum sets (#989).
+        if let Some(ep) = pure_params.get(&f.id) {
+            for (&slot, set) in ep {
+                if !addr_taken.contains(&slot) && !written_slots.contains(&slot) {
+                    env.insert(f.next_val + slot, set.clone());
+                }
+            }
+        }
         // Constants and pure expressions only (including Phi/Select joins such as
         // `if cond { EnvPhase::Dec } else { EnvPhase::Sus }` #738): do not use assumed
         // global invariants to prove the stores which establish those invariants.
@@ -1457,12 +1419,17 @@ fn global_values(
                 } = i
                     && let Some(&key) = addrs.get(addr)
                 {
-                    let expected_it = field_tys.get(&key).copied();
-                    if *volatile || expected_it.is_none() || int_backing(ty) != expected_it {
+                    let expected_fk = field_tys.get(&key).copied();
+                    if *volatile
+                        || expected_fk.is_none()
+                        || FieldKind::from_store_ty(p, ty) != expected_fk
+                    {
                         sets.retain(|&(gg, _), _| gg != key.0);
                         bit_sets.retain(|&(gg, _, _), _| gg != key.0);
                     } else {
-                        if let Some(vs) = env.get(val) {
+                        if let Some(vs) = env.get(val)
+                            && vs.iter().all(|v| matches_scalar_type(*v, ty))
+                        {
                             if let Some(s) = sets.get_mut(&key) {
                                 s.extend(vs.iter().copied());
                                 if s.len() > LIMIT {
@@ -1473,7 +1440,7 @@ fn global_values(
                             sets.remove(&key);
                         }
                         // Update per-bitfield sets for `u8` fields (preserving unaffected masks across RMW).
-                        if expected_it == Some(IntType::U8) {
+                        if expected_fk == Some(FieldKind::Int(IntType::U8)) {
                             let rmw = eval_u8_rmw_chain(*val, key, &addrs, &defs, &env, 0);
                             let mut to_remove = Vec::new();
                             for (&(bg, boff, bm), bset) in &mut bit_sets {
@@ -1531,9 +1498,17 @@ fn global_values(
                             if sg == g
                                 && soff >= off
                                 && soff < end_off
-                                && let Some(&it) = field_tys.get(&(sg, soff))
+                                && let Some(&fk) = field_tys.get(&(sg, soff))
                             {
-                                s.insert(ConstVal::Int(it, 0));
+                                match fk {
+                                    FieldKind::Int(it) => {
+                                        s.insert(ConstVal::Int(it, 0));
+                                    }
+                                    FieldKind::Bool => {
+                                        s.insert(ConstVal::Bool(false));
+                                    }
+                                    _ => {}
+                                }
                             }
                         }
                         for (&(bg, boff, _), bs) in &mut bit_sets {
@@ -1592,15 +1567,22 @@ fn global_values(
                                             {
                                                 continue;
                                             }
+                                            let param_safe = !param_escapes
+                                                .get(*cid as usize)
+                                                .and_then(|v| v.get(idx))
+                                                .copied()
+                                                .unwrap_or(true);
                                             match callee.locals.get(idx).map(|l| &l.ty) {
-                                                Some(IrType::Ref { mutable: false, .. }) => {}
+                                                Some(IrType::Ref { mutable: false, .. })
+                                                    if param_safe => {}
                                                 Some(IrType::Ref {
                                                     mutable: true,
                                                     inner,
-                                                }) if !fn_unsafe_escape[*cid as usize] => {
+                                                }) if param_safe => {
                                                     let sz = p.type_size(inner);
                                                     if let Some(end) = off.checked_add(sz) {
-                                                        max_end = Some(max_end.map_or(end, |m| m.max(end)));
+                                                        max_end =
+                                                            Some(max_end.map_or(end, |m| m.max(end)));
                                                     } else {
                                                         all_safe = false;
                                                         break;
@@ -2165,10 +2147,23 @@ fn fold_proven_branches_impl(
         &cloned_ssa_fns
     };
     let (globals, bit_globals, ptr_params) = if config.prove_private_globals {
-        let pure_returns = pure_return_values(p, ssa_fns, &config.excluded_private_fns);
+        // Compute pure (global-independent) scalar parameter and return summaries so private
+        // `&mut` helpers storing constant-propagated enum params preserve global proofs (#989).
+        let empty_globals = HashMap::new();
+        let empty_bits = BitGlobals::new();
+        let empty_ptr_params = HashMap::new();
+        let (pure_params, pure_returns) = interprocedural_values(
+            p,
+            ssa_fns,
+            &empty_globals,
+            &empty_bits,
+            &empty_ptr_params,
+            &config.excluded_private_fns,
+        );
         global_values(
             p,
             ssa_fns,
+            &pure_params,
             &pure_returns,
             &config.excluded_private_globals,
             &config.excluded_private_fns,

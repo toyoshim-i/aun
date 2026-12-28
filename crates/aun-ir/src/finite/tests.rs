@@ -1387,3 +1387,373 @@ fn issue973_subfield_scoped_invalidation_and_struct_nested_array_tracking() {
         "unknown store to G_STATE.proj[i].st must keep InvalidEnum trap on proj.st"
     );
 }
+
+#[test]
+fn issue989_bool_fixed_sibling_stores_per_param_escape_and_scalar_enum_param_stores() {
+    let u8t = IrType::Int(IntType::U8);
+    let q8_8 = IrType::Fixed {
+        base: IntType::I16,
+        frac_bits: 8,
+    };
+    let make_prog = |escape_ptr_to_asm: bool, pass_unknown_enum_param: bool| -> IrProgram {
+        let mut p = IrProgram::default();
+        // struct Sub { x: q8_8 } (size 2)
+        p.structs.push(StructDef {
+            name: "Sub".into(),
+            fields: vec![("x".into(), q8_8.clone(), 0)],
+            size: 2,
+            export_asm_layout: None,
+        });
+        // struct State { flag: bool @ 0, mode: u8 @ 1, sub: Sub @ 2..4, arr: [Sub; 2] @ 4..8 } (size 8)
+        let sub_ty = IrType::Struct(0);
+        p.structs.push(StructDef {
+            name: "State".into(),
+            fields: vec![
+                ("flag".into(), IrType::Bool, 0),
+                ("mode".into(), u8t.clone(), 1),
+                ("sub".into(), sub_ty.clone(), 2),
+                (
+                    "arr".into(),
+                    IrType::Array {
+                        elem: Box::new(sub_ty.clone()),
+                        len: 2,
+                    },
+                    4,
+                ),
+            ],
+            size: 8,
+            export_asm_layout: None,
+        });
+        let st_ty = IrType::Struct(1);
+        let st_mut = IrType::Ref {
+            mutable: true,
+            inner: Box::new(st_ty.clone()),
+        };
+        let sub_mut = IrType::Ref {
+            mutable: true,
+            inner: Box::new(sub_ty.clone()),
+        };
+
+        // g0: static mut G: State (zero-initialized -> mode = 0)
+        p.globals.push(IrGlobal {
+            name: "G".into(),
+            ty: st_ty,
+            mutable: true,
+            in_rom: false,
+            volatile: false,
+            fixed_addr: None,
+            is_extern: false,
+            align: 1,
+            soa: false,
+            space: None,
+            owner_state: None,
+            owned_by_irq: None,
+            export_name: None,
+            export_asm_layout: None,
+            zero_on_enter: false,
+            init: vec![0; 8],
+            is_pub: false,
+        });
+
+        // fn 0: hal_io(v: u8) — contains unrelated InlineAsm (does NOT touch G or any ptr param).
+        p.functions.push(IrFunction {
+            id: 0,
+            name: "hal_io".into(),
+            ret_ty: IrType::Unit,
+            param_count: 1,
+            locals: vec![LocalSlot::new(0, "v".into(), u8t.clone(), false)],
+            next_val: 1,
+            blocks: vec![BasicBlock {
+                id: 0,
+                insts: vec![
+                    IrInst::LoadLocal {
+                        dst: 0,
+                        slot: 0,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::InlineAsm(Box::new(InlineAsmInst {
+                        template: "out (0x30), a".into(),
+                        inputs: vec![("a".into(), 0, u8t.clone())],
+                        outputs: vec![],
+                        dst: None,
+                        clobbers: Some(vec![]),
+                    })),
+                ],
+                term: Terminator::Return(None),
+            }],
+            ..Default::default()
+        });
+
+        // fn 1: update_sub(s: &mut Sub, val: q8_8) — writes s.x and calls hal_io(1),
+        // OR (when escape_ptr_to_asm=true) passes `s` itself into InlineAsm!
+        let mut fn1_insts = vec![
+            IrInst::LoadLocal {
+                dst: 0,
+                slot: 0,
+                ty: sub_mut.clone(),
+            },
+            IrInst::LoadLocal {
+                dst: 1,
+                slot: 1,
+                ty: q8_8.clone(),
+            },
+            IrInst::FieldAddr {
+                dst: 2,
+                base: 0,
+                byte_offset: 0,
+            },
+            IrInst::StorePtr {
+                addr: 2,
+                val: 1,
+                ty: q8_8.clone(),
+                volatile: false,
+            },
+            IrInst::ConstInt {
+                dst: 3,
+                ty: u8t.clone(),
+                val: 1,
+            },
+            IrInst::Call {
+                dst: None,
+                func: 0,
+                args: vec![3],
+                site_id: None,
+            },
+        ];
+        if escape_ptr_to_asm {
+            fn1_insts.push(IrInst::InlineAsm(Box::new(InlineAsmInst {
+                template: "nop".into(),
+                inputs: vec![("hl".into(), 0, sub_mut.clone())],
+                outputs: vec![],
+                dst: None,
+                clobbers: Some(vec![]),
+            })));
+        }
+        p.functions.push(IrFunction {
+            id: 1,
+            name: "update_sub".into(),
+            ret_ty: IrType::Unit,
+            param_count: 2,
+            locals: vec![
+                LocalSlot::new(0, "s".into(), sub_mut.clone(), false),
+                LocalSlot::new(1, "val".into(), q8_8.clone(), false),
+            ],
+            next_val: 4,
+            blocks: vec![BasicBlock {
+                id: 0,
+                insts: fn1_insts,
+                term: Terminator::Return(None),
+            }],
+            ..Default::default()
+        });
+
+        // fn 2: set_mode(st: &mut State, m: u8) — private ptr_params helper writing st.mode = m
+        p.functions.push(IrFunction {
+            id: 2,
+            name: "set_mode".into(),
+            ret_ty: IrType::Unit,
+            param_count: 2,
+            locals: vec![
+                LocalSlot::new(0, "st".into(), st_mut.clone(), false),
+                LocalSlot::new(1, "m".into(), u8t.clone(), false),
+            ],
+            next_val: 3,
+            blocks: vec![BasicBlock {
+                id: 0,
+                insts: vec![
+                    IrInst::LoadLocal {
+                        dst: 0,
+                        slot: 0,
+                        ty: st_mut.clone(),
+                    },
+                    IrInst::LoadLocal {
+                        dst: 1,
+                        slot: 1,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::FieldAddr {
+                        dst: 2,
+                        base: 0,
+                        byte_offset: 1,
+                    },
+                    IrInst::StorePtr {
+                        addr: 2,
+                        val: 1,
+                        ty: u8t.clone(),
+                        volatile: false,
+                    },
+                ],
+                term: Terminator::Return(None),
+            }],
+            ..Default::default()
+        });
+
+        // fn 3: pub fn step(f: bool, fx: q8_8, idx: u8, unk_m: u8) -> u8
+        //   - stores `G.flag = f` (bool sibling store)
+        //   - stores `G.arr[idx].x = fx` (Fixed sibling store in nested array)
+        //   - calls `update_sub(&mut G.sub, fx)` and `update_sub(&mut G.arr[idx], fx)` (multi-offset!)
+        //   - calls `set_mode(&mut G, 1)` and `set_mode(&mut G, 2)` (or `unk_m` when negative test)
+        //   - matches `G.mode` against {0, 1, 2} with InvalidEnum trap
+        let mut head_insts = vec![
+            IrInst::AddrGlobal { dst: 0, global: 0 },
+            IrInst::LoadLocal {
+                dst: 1,
+                slot: 0,
+                ty: IrType::Bool,
+            },
+            IrInst::FieldAddr {
+                dst: 2,
+                base: 0,
+                byte_offset: 0,
+            },
+            IrInst::StorePtr {
+                addr: 2,
+                val: 1,
+                ty: IrType::Bool,
+                volatile: false,
+            },
+            IrInst::LoadLocal {
+                dst: 3,
+                slot: 1,
+                ty: q8_8.clone(),
+            },
+            IrInst::LoadLocal {
+                dst: 4,
+                slot: 2,
+                ty: u8t.clone(),
+            },
+            IrInst::FieldAddr {
+                dst: 5,
+                base: 0,
+                byte_offset: 4,
+            },
+            IrInst::IndexAddr {
+                dst: 6,
+                base: 5,
+                index: 4,
+                elem_size: 2,
+                len: 2,
+                site_id: 0,
+            },
+            IrInst::FieldAddr {
+                dst: 7,
+                base: 6,
+                byte_offset: 0,
+            },
+            IrInst::StorePtr {
+                addr: 7,
+                val: 3,
+                ty: q8_8.clone(),
+                volatile: false,
+            },
+            IrInst::FieldAddr {
+                dst: 8,
+                base: 0,
+                byte_offset: 2,
+            },
+            IrInst::Call {
+                dst: None,
+                func: 1,
+                args: vec![8, 3],
+                site_id: None,
+            },
+            IrInst::Call {
+                dst: None,
+                func: 1,
+                args: vec![6, 3],
+                site_id: None,
+            },
+            IrInst::ConstInt {
+                dst: 9,
+                ty: u8t.clone(),
+                val: 1,
+            },
+            IrInst::Call {
+                dst: None,
+                func: 2,
+                args: vec![0, 9],
+                site_id: None,
+            },
+        ];
+        if pass_unknown_enum_param {
+            head_insts.push(IrInst::LoadLocal {
+                dst: 10,
+                slot: 3,
+                ty: u8t.clone(),
+            });
+        } else {
+            head_insts.push(IrInst::ConstInt {
+                dst: 10,
+                ty: u8t.clone(),
+                val: 2,
+            });
+        }
+        head_insts.extend([
+            IrInst::Call {
+                dst: None,
+                func: 2,
+                args: vec![0, 10],
+                site_id: None,
+            },
+            IrInst::FieldAddr {
+                dst: 11,
+                base: 0,
+                byte_offset: 1,
+            },
+            IrInst::LoadPtr {
+                dst: 12,
+                addr: 11,
+                ty: u8t.clone(),
+                volatile: false,
+            },
+        ]);
+        let (blocks, next_val) = build_three_arm_match(head_insts, 12, 13);
+        p.functions.push(IrFunction {
+            id: 3,
+            name: "step".into(),
+            ret_ty: u8t.clone(),
+            is_pub: true,
+            has_enum_match: true,
+            param_count: 4,
+            locals: vec![
+                LocalSlot::new(0, "f".into(), IrType::Bool, false),
+                LocalSlot::new(1, "fx".into(), q8_8.clone(), false),
+                LocalSlot::new(2, "idx".into(), u8t.clone(), false),
+                LocalSlot::new(3, "unk_m".into(), u8t.clone(), false),
+            ],
+            next_val,
+            blocks,
+            ..Default::default()
+        });
+        p
+    };
+
+    // 1. All 3 gaps fixed: bool/Fixed sibling stores, non-escaping &mut helper calling InlineAsm,
+    //    and constant-only scalar enum param stores all preserve G.mode in {0, 1, 2}!
+    let mut p_ok = make_prog(false, false);
+    assert!(
+        fold_proven_branches(&mut p_ok, &crate::opt::OptConfig::default()),
+        "issue #989: expected G.mode InvalidEnum branch to fold away"
+    );
+    assert!(
+        matches!(p_ok.functions[3].blocks[2].term, Terminator::Goto(5)),
+        "issue #989: expected unreachable trap folded to Goto(5), got {:?}",
+        p_ok.functions[3].blocks[2].term
+    );
+
+    // 2. Soundness: if `update_sub` actually passes its `&mut Sub` parameter into `InlineAsm`,
+    //    per-parameter escape MUST invalidate G and keep the InvalidEnum trap.
+    let mut p_esc = make_prog(true, false);
+    assert!(
+        !fold_proven_branches(&mut p_esc, &crate::opt::OptConfig::default()),
+        "soundness: passing &mut Sub param directly to InlineAsm must NOT fold G.mode"
+    );
+
+    // 3. Soundness: if any call site passes an unknown scalar to `set_mode`, `pure_params` must
+    //    drop `m` and keep the InvalidEnum trap on `G.mode`.
+    let mut p_unk = make_prog(false, true);
+    assert!(
+        !fold_proven_branches(&mut p_unk, &crate::opt::OptConfig::default()),
+        "soundness: unknown scalar arg to set_mode must NOT fold G.mode"
+    );
+}
