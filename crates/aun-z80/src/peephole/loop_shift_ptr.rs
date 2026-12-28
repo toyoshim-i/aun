@@ -5,32 +5,13 @@
 use std::collections::{HashMap, HashSet};
 
 use super::buffer::LineBuffer;
+use super::context::{is_non_volatile_barrier, next_code_in_block};
 use super::index_copy::{collect_fn_spans, is_dead_at};
 use super::{RuleKind, rule_view};
 use crate::lir::{
-    AluOp8, Cond, ControlFlow, FlagSet, IndexReg, LirInst, LirLine, LirRegion, Op8, Reg8, Reg16,
-    RegSet, ShiftOp, SymExpr,
+    AluOp8, Cond, ControlFlow, FlagSet, IndexReg, LirInst, LirLine, Op8, Reg8, Reg16, RegSet,
+    ShiftOp, SymExpr,
 };
-
-fn is_non_volatile_barrier(line: &LirLine) -> bool {
-    line.is_barrier()
-        && !matches!(
-            line.annotations.region,
-            Some(LirRegion::VolatileBegin | LirRegion::VolatileEnd)
-        )
-}
-
-fn next_code_in_block(kinds: &[RuleKind], from: usize, end_incl: usize) -> Option<usize> {
-    let mut i = from;
-    while i <= end_incl {
-        match &kinds[i] {
-            RuleKind::EmptyOrComment => i += 1,
-            RuleKind::Inst { .. } => return Some(i),
-            _ => return None,
-        }
-    }
-    None
-}
 
 /// Fuses `ld a, r; and 0x80; jr/jp z|nz, L_merge; ...; L_merge: ...; sla r` (and `and 0x01` +
 /// `srl r`) into `sla r; jr/jp nc|c, L_merge` (or `srl r; jr/jp nc|c, L_merge`) when `r` is

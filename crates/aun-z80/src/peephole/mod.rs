@@ -848,7 +848,10 @@ fn optimize_chunk_intra(
     if !fn_private_ranges.is_empty() {
         lines = hoist_zero_reg_b(&lines, fn_private_ranges, no_bc_fns);
     }
-    lines = hoist_loop_invariant_ix_iy_stride_de(&lines, fn_private_ranges);
+    let intra_feat = context::ChunkFeatures::scan(&lines);
+    if intra_feat.has_backedge && intra_feat.has_index_reg {
+        lines = hoist_loop_invariant_ix_iy_stride_de(&lines, fn_private_ranges);
+    }
     let (lines, _) = opt_wave_ext::fold_mem_inc_dec_to_hl(&lines);
     let (lines, _) = opt_wave_ext::coalesce_adjacent_static_copies(&lines);
     let lines = size_peep_ext2::fold_adjacent_hl_sym_addrs_final(&lines);
@@ -866,44 +869,79 @@ fn optimize_chunk_inter(
     no_bc_fns: &HashSet<String>,
     size_mode: bool,
 ) -> Vec<LirLine> {
-    lines = loop_hl::promote_de_stride_loop_to_hl(&lines);
+    let feat = context::ChunkFeatures::scan(&lines);
+    if feat.has_backedge {
+        lines = loop_hl::promote_de_stride_loop_to_hl(&lines);
+    }
     lines = hal_cleanups::elide_redundant_reg_copies(&lines);
-    lines = loop_hl::demote_single_field_ix_loop_to_biased_hl(&lines);
+    if feat.has_index_reg {
+        lines = loop_hl::demote_single_field_ix_loop_to_biased_hl(&lines);
+    }
     lines = loop_shift_ptr::fuse_msb_lsb_test_and_shift(&lines);
-    lines = loop_shift_ptr::promote_ix_strided_rmw_and_spill_ptr_loop(&lines, fn_private_ranges);
-    lines = hal_cleanups::promote_three_cursor_strided_loop(&lines, fn_private_ranges);
-    lines = late_peep::fold_dec_b_nz_to_djnz(&lines);
-    lines = loop_hl::keep_djnz_acc_in_a(&lines);
+    if feat.has_backedge {
+        if feat.has_index_reg {
+            lines = loop_shift_ptr::promote_ix_strided_rmw_and_spill_ptr_loop(
+                &lines,
+                fn_private_ranges,
+            );
+        }
+        lines = hal_cleanups::promote_three_cursor_strided_loop(&lines, fn_private_ranges);
+        lines = late_peep::fold_dec_b_nz_to_djnz(&lines);
+        lines = loop_hl::keep_djnz_acc_in_a(&lines);
+    }
     lines = loop_bresenham::cse_cmp_sub_carry_branch(&lines);
-    lines = loop_bresenham::keep_multiblock_djnz_cursor_in_hl(&lines, fn_private_ranges, false);
-    lines = loop_bresenham::avoid_post_rot_mask_spill_via_push_de(&lines, fn_private_ranges);
-    lines = loop_bresenham_ix::optimize_xmajor_bresenham_de_sy_ix(&lines, fn_private_ranges);
-    lines = loop_bresenham_ix::optimize_ymajor_bresenham_de_sy_ix(&lines, fn_private_ranges);
-    lines = loop_ldir::keep_ldir_row_cursor_in_hl(&lines, fn_private_ranges);
-    lines = loop_ldir::keep_2d_ldir_ptrs_in_hl_de(&lines, fn_private_ranges);
-    lines = loop_ldir::reuse_post_ldir_ptrs(&lines);
-    lines = loop_djnz::continue_hl_across_djnz_loops(&lines, fn_private_ranges);
+    if feat.has_backedge {
+        lines = loop_bresenham::keep_multiblock_djnz_cursor_in_hl(&lines, fn_private_ranges, false);
+        lines = loop_bresenham::avoid_post_rot_mask_spill_via_push_de(&lines, fn_private_ranges);
+        lines = loop_bresenham_ix::optimize_xmajor_bresenham_de_sy_ix(&lines, fn_private_ranges);
+        lines = loop_bresenham_ix::optimize_ymajor_bresenham_de_sy_ix(&lines, fn_private_ranges);
+    }
+    if feat.has_ldir {
+        if feat.has_backedge {
+            lines = loop_ldir::keep_ldir_row_cursor_in_hl(&lines, fn_private_ranges);
+            lines = loop_ldir::keep_2d_ldir_ptrs_in_hl_de(&lines, fn_private_ranges);
+        }
+        lines = loop_ldir::reuse_post_ldir_ptrs(&lines);
+    }
+    if feat.has_backedge {
+        lines = loop_djnz::continue_hl_across_djnz_loops(&lines, fn_private_ranges);
+    }
     lines = hal_cleanups::cleanup_hal_leftovers(&lines, fn_private_ranges, no_bc_fns, size_mode);
     lines = hal_cleanups::fuse_zero_tests_and_const_sub16(&lines);
-    lines = loop_u8_spill::promote_djnz_u8_spills_to_regs(&lines, fn_private_ranges, no_bc_fns);
+    if feat.has_backedge {
+        lines = loop_u8_spill::promote_djnz_u8_spills_to_regs(&lines, fn_private_ranges, no_bc_fns);
+    }
     lines = hal_cleanups::elide_redundant_reg_copies(&lines);
-    lines = loop_u8_spill::optimize_djnz_2bit_deinterleave_and_hl_cursor(&lines, fn_private_ranges);
-    lines = loop_cursor_cold::promote_djnz_cursor_with_cold_flush(&lines, fn_private_ranges);
-    lines = loop_bresenham::keep_multiblock_djnz_cursor_in_hl(&lines, fn_private_ranges, true);
-    lines = loop_cursor_cold::keep_djnz_scan_ptr_in_hl_with_cold_arm(&lines, fn_private_ranges);
+    if feat.has_backedge {
+        lines =
+            loop_u8_spill::optimize_djnz_2bit_deinterleave_and_hl_cursor(&lines, fn_private_ranges);
+        lines = loop_cursor_cold::promote_djnz_cursor_with_cold_flush(&lines, fn_private_ranges);
+        lines = loop_bresenham::keep_multiblock_djnz_cursor_in_hl(&lines, fn_private_ranges, true);
+        lines = loop_cursor_cold::keep_djnz_scan_ptr_in_hl_with_cold_arm(&lines, fn_private_ranges);
+    }
     let (lines, _) = index_copy::fold_bc_to_de_hl_arith(&lines);
-    let lines = late_peep::run_late_peep_folds_with_priv(&lines, fn_private_ranges);
-    let lines = hoist_loop_invariant_ix_iy_stride_de(&lines, fn_private_ranges);
-    let lines = loop_djnz_hoist::hoist_multibb_djnz_invariants_and_ix_cursor(
-        &lines,
-        fn_private_ranges,
-        no_bc_fns,
-    );
-    let lines =
+    let mut lines = late_peep::run_late_peep_folds_with_priv(&lines, fn_private_ranges);
+    if feat.has_backedge {
+        if context::ChunkFeatures::scan(&lines).has_index_reg {
+            lines = hoist_loop_invariant_ix_iy_stride_de(&lines, fn_private_ranges);
+        }
+        lines = loop_djnz_hoist::hoist_multibb_djnz_invariants_and_ix_cursor(
+            &lines,
+            fn_private_ranges,
+            no_bc_fns,
+        );
+    }
+    let mut lines =
         ram_roundtrip::eliminate_ram_roundtrips_with_priv(&lines, fn_private_ranges, no_bc_fns);
-    let lines = loop_bresenham::hoist_loop_carried_hl_ptr_and_de_stride(&lines, fn_private_ranges);
-    let lines = loop_djnz::hoist_scan_stride(&lines);
-    cancel_redundant_ex_de_hl_stream(&lines)
+    if feat.has_backedge {
+        lines = loop_bresenham::hoist_loop_carried_hl_ptr_and_de_stride(&lines, fn_private_ranges);
+        lines = loop_djnz::hoist_scan_stride(&lines);
+    }
+    if context::ChunkFeatures::scan(&lines).has_ex_de_hl {
+        cancel_redundant_ex_de_hl_stream(&lines)
+    } else {
+        lines.into_vec()
+    }
 }
 
 /// Cancels redundant `ex de, hl; <DE/HL-clean straight-line insts>; ex de, hl` pairs left behind

@@ -6,6 +6,9 @@
 use std::collections::{HashMap, HashSet};
 
 use super::buffer::LineBuffer;
+use super::context::{
+    has_external_entry, is_non_volatile_barrier, is_private_aun_ram, sym_overlaps_word,
+};
 use super::index_copy::{collect_fn_spans, is_dead_at};
 use super::loop_hl::is_regpair_dead_from;
 use super::{RuleKind, rule_view};
@@ -13,22 +16,6 @@ use crate::lir::{
     AluOp8, Cond, FlagSet, IndexReg, LirInst, LirLine, LirRegion, Op8, Reg8, Reg16, RegSet,
     ShiftOp, SymExpr,
 };
-
-fn is_non_volatile_barrier(line: &LirLine) -> bool {
-    line.is_barrier()
-        && !matches!(
-            line.annotations.region,
-            Some(LirRegion::VolatileBegin | LirRegion::VolatileEnd)
-        )
-}
-
-fn is_private_aun_ram(addr: &SymExpr, uchiguri_base: u16, priv_ranges: &[(u16, u16)]) -> bool {
-    super::is_private_ram_span(addr, 1, Some(uchiguri_base), priv_ranges, None)
-}
-
-fn sym_overlaps_word(line: &LirLine, sym: &SymExpr) -> bool {
-    super::line_overlaps_ram_span(line, sym, 2, None)
-}
 
 fn sym_offset_delta(base: &SymExpr, other: &SymExpr) -> Option<i8> {
     fn off_of(s: &SymExpr) -> Option<(&str, i32)> {
@@ -44,37 +31,6 @@ fn sym_offset_delta(base: &SymExpr, other: &SymExpr) -> Option<i8> {
         return None;
     }
     i8::try_from(o2 - o1).ok()
-}
-
-fn has_external_entry(
-    kinds: &[RuleKind],
-    label_pos: &HashMap<&str, usize>,
-    start: usize,
-    end: usize,
-    hdr: usize,
-    be: usize,
-) -> bool {
-    kinds
-        .iter()
-        .enumerate()
-        .take(end)
-        .skip(start)
-        .any(|(idx, k)| {
-            if idx >= hdr && idx <= be {
-                return false;
-            }
-            let RuleKind::Inst { inst, .. } = k else {
-                return false;
-            };
-            let tgt = match inst {
-                LirInst::Djnz(t)
-                | LirInst::Jr { target: t, .. }
-                | LirInst::Jp { target: t, .. } => Some(t.as_str()),
-                _ => None,
-            };
-            tgt.and_then(|t| label_pos.get(t))
-                .is_some_and(|&tp| tp >= hdr && tp <= be)
-        })
 }
 
 fn volatile_begin_line() -> LirLine {

@@ -5,32 +5,13 @@
 use std::collections::{HashMap, HashSet};
 
 use super::buffer::LineBuffer;
+use super::context::{is_non_volatile_barrier, local_fn_preserves_reg, next_code_in_block};
 use super::index_copy::{collect_fn_spans, is_dead_at};
 use super::{RuleKind, rule_view};
 use crate::lir::{
     AluOp8, ControlFlow, FlagSet, IndexReg, LirInst, LirItem, LirLine, LirRegion, Op8, Reg8, Reg16,
     RegSet, SymExpr,
 };
-
-pub(super) fn is_non_volatile_barrier(line: &LirLine) -> bool {
-    line.is_barrier()
-        && !matches!(
-            line.annotations.region,
-            Some(LirRegion::VolatileBegin | LirRegion::VolatileEnd)
-        )
-}
-
-fn next_code_in_block(kinds: &[RuleKind], from: usize, end_incl: usize) -> Option<usize> {
-    let mut i = from;
-    while i <= end_incl {
-        match &kinds[i] {
-            RuleKind::EmptyOrComment => i += 1,
-            RuleKind::Inst { .. } => return Some(i),
-            _ => return None,
-        }
-    }
-    None
-}
 
 fn is_ld8_reg(line: &LirLine, dst: Reg8, src: Reg8) -> bool {
     matches!(
@@ -959,42 +940,7 @@ pub(super) fn demote_single_field_ix_loop_to_biased_hl(lines: &[LirLine]) -> Lin
     let ix_mask = RegSet::r16(Reg16::IX);
     let iy_mask = RegSet::r16(Reg16::IY);
     let callee_preserves_reg =
-        |target: &str, reg: Reg16| -> bool {
-            let Some(&(fs, fe)) = fn_span_map.get(target) else {
-                return super::context::callee_preserves_reg(target, reg);
-            };
-            let mask = RegSet::r16(reg);
-            for idx in (fs + 1)..fe {
-                if is_non_volatile_barrier(&lines[idx]) || lines[idx].inline_asm {
-                    return false;
-                }
-                match &kinds[idx] {
-                    RuleKind::EmptyOrComment | RuleKind::Label(_) => continue,
-                    RuleKind::Directive => return false,
-                    RuleKind::Inst { inst, .. } => {
-                        if matches!(inst, LirInst::Ret(_)) {
-                            if reg == Reg16::HL
-                                && lines[idx].annotations.live.as_ref().is_none_or(|l| {
-                                    l.iter().any(|r| matches!(r, Reg8::H | Reg8::L))
-                                })
-                            {
-                                return false;
-                            }
-                            continue;
-                        }
-                        let eff = inst.effects();
-                        if eff.is_reg_opaque()
-                            || !matches!(eff.flow, ControlFlow::Next | ControlFlow::Branch { .. })
-                            || eff.reads.intersects(mask)
-                            || eff.writes.intersects(mask)
-                        {
-                            return false;
-                        }
-                    }
-                }
-            }
-            true
-        };
+        |target: &str, reg: Reg16| local_fn_preserves_reg(lines, &kinds, &fn_span_map, target, reg);
     let callee_preserves_hl = |target: &str| callee_preserves_reg(target, Reg16::HL);
 
     for (start, end) in fn_spans {

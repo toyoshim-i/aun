@@ -12,7 +12,8 @@ use super::index_copy::{collect_fn_spans, known_runtime_call_abi};
 use super::liveness::{build_label_pos, is_overwritten_on_entry};
 use super::{RuleKind, detect_uchiguri_base, rule_view};
 use crate::lir::{
-    LirInst, LirItem, LirLine, LirRegion, MemoryAddress, MemoryKind, Reg8, Reg16, RegSet,
+    ControlFlow, LirInst, LirItem, LirLine, LirRegion, MemoryAddress, MemoryKind, Reg8, Reg16,
+    RegSet, SymExpr,
 };
 
 /// Whole-module callee clobber, register-preservation, and entry-dead-register summaries
@@ -145,6 +146,206 @@ impl<'a> PeepholeFnContext<'a> {
         }
         map
     }
+}
+
+/// Fast single-pass structural feature summary of a LIR chunk so inter-block peephole passes
+/// skip non-applicable chunks in $O(1)$ without cloning `LineBuffer` or rebuilding `rule_view`.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct ChunkFeatures {
+    pub has_backedge: bool,
+    pub has_index_reg: bool,
+    pub has_ldir: bool,
+    pub has_ex_de_hl: bool,
+}
+
+impl ChunkFeatures {
+    pub(super) fn scan(lines: &[LirLine]) -> Self {
+        let mut f = Self::default();
+        let ix_iy = RegSet::r16(Reg16::IX) | RegSet::r16(Reg16::IY);
+        let mut seen_labels: HashSet<&str> = HashSet::new();
+        for line in lines {
+            match &line.item {
+                LirItem::Label(lbl) => {
+                    seen_labels.insert(lbl.as_str());
+                }
+                LirItem::Inst(inst) => {
+                    match inst {
+                        LirInst::Raw(_) => {
+                            return Self {
+                                has_backedge: true,
+                                has_index_reg: true,
+                                has_ldir: true,
+                                has_ex_de_hl: true,
+                            };
+                        }
+                        LirInst::Ldi | LirInst::Ldd | LirInst::Ldir | LirInst::Lddr => {
+                            f.has_ldir = true;
+                        }
+                        LirInst::ExDeHl => f.has_ex_de_hl = true,
+                        LirInst::Djnz(t)
+                        | LirInst::Jr { target: t, .. }
+                        | LirInst::Jp { target: t, .. } => {
+                            if seen_labels.contains(t.as_str()) {
+                                f.has_backedge = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                    if !f.has_index_reg {
+                        let eff = inst.effects();
+                        if eff.reads.intersects(ix_iy) || eff.writes.intersects(ix_iy) {
+                            f.has_index_reg = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        f
+    }
+}
+
+/// Returns `true` for peephole barriers other than `VolatileBegin`/`VolatileEnd` markers.
+pub(super) fn is_non_volatile_barrier(line: &LirLine) -> bool {
+    line.is_barrier()
+        && !matches!(
+            line.annotations.region,
+            Some(LirRegion::VolatileBegin | LirRegion::VolatileEnd)
+        )
+}
+
+/// Returns the first instruction index in `from..=end_incl` before any label or directive.
+pub(super) fn next_code_in_block(
+    kinds: &[RuleKind],
+    from: usize,
+    end_incl: usize,
+) -> Option<usize> {
+    let mut i = from;
+    while i <= end_incl {
+        match &kinds[i] {
+            RuleKind::EmptyOrComment => i += 1,
+            RuleKind::Inst { .. } => return Some(i),
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Returns `true` if control can fall through from immediately before loop header `hdr`.
+pub(super) fn has_fallthrough_into(kinds: &[RuleKind], start: usize, hdr: usize) -> bool {
+    let mut prev = hdr;
+    while prev > start {
+        prev -= 1;
+        match &kinds[prev] {
+            RuleKind::EmptyOrComment => continue,
+            RuleKind::Label(_) => return true,
+            RuleKind::Directive => return false,
+            RuleKind::Inst { inst, .. } => {
+                return !matches!(
+                    inst,
+                    LirInst::Jr { cond: None, .. }
+                        | LirInst::Jp { cond: None, .. }
+                        | LirInst::JpInd(_)
+                        | LirInst::Ret(None)
+                        | LirInst::Reti
+                        | LirInst::Retn
+                        | LirInst::Halt
+                );
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` if any branch outside `hdr..=be` jumps into `hdr..=be`.
+pub(super) fn has_external_entry(
+    kinds: &[RuleKind],
+    label_pos: &HashMap<&str, usize>,
+    start: usize,
+    end: usize,
+    hdr: usize,
+    be: usize,
+) -> bool {
+    kinds
+        .iter()
+        .enumerate()
+        .take(end)
+        .skip(start)
+        .any(|(idx, k)| {
+            if idx >= hdr && idx <= be {
+                return false;
+            }
+            let RuleKind::Inst { inst, .. } = k else {
+                return false;
+            };
+            let tgt = match inst {
+                LirInst::Djnz(t)
+                | LirInst::Jr { target: t, .. }
+                | LirInst::Jp { target: t, .. } => Some(t.as_str()),
+                _ => None,
+            };
+            tgt.and_then(|t| label_pos.get(t))
+                .is_some_and(|&tp| tp >= hdr && tp <= be)
+        })
+}
+
+pub(super) fn is_private_aun_ram(
+    addr: &SymExpr,
+    uchiguri_base: u16,
+    priv_ranges: &[(u16, u16)],
+) -> bool {
+    super::is_private_ram_span(addr, 1, Some(uchiguri_base), priv_ranges, None)
+}
+
+pub(super) fn sym_overlaps_word(line: &LirLine, sym: &SymExpr) -> bool {
+    super::line_overlaps_ram_span(line, sym, 2, None)
+}
+
+/// Returns `true` if `target` (looked up in the current chunk or active whole-module summaries)
+/// provably preserves 16-bit register `reg`.
+pub(super) fn local_fn_preserves_reg(
+    lines: &[LirLine],
+    kinds: &[RuleKind],
+    fn_span_map: &HashMap<&str, (usize, usize)>,
+    target: &str,
+    reg: Reg16,
+) -> bool {
+    let Some(&(fs, fe)) = fn_span_map.get(target) else {
+        return callee_preserves_reg(target, reg);
+    };
+    let mask = RegSet::r16(reg);
+    for idx in (fs + 1)..fe {
+        if is_non_volatile_barrier(&lines[idx]) || lines[idx].inline_asm {
+            return false;
+        }
+        match &kinds[idx] {
+            RuleKind::EmptyOrComment | RuleKind::Label(_) => continue,
+            RuleKind::Directive => return false,
+            RuleKind::Inst { inst, .. } => {
+                if matches!(inst, LirInst::Ret(_)) {
+                    if reg == Reg16::HL
+                        && lines[idx]
+                            .annotations
+                            .live
+                            .as_ref()
+                            .is_none_or(|l| l.iter().any(|r| matches!(r, Reg8::H | Reg8::L)))
+                    {
+                        return false;
+                    }
+                    continue;
+                }
+                let eff = inst.effects();
+                if eff.is_reg_opaque()
+                    || !matches!(eff.flow, ControlFlow::Next | ControlFlow::Branch { .. })
+                    || eff.reads.intersects(mask)
+                    || eff.writes.intersects(mask)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 pub(super) fn dead_reg_mask_bit(reg: &str) -> u8 {

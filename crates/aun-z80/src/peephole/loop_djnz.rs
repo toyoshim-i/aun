@@ -506,7 +506,7 @@ pub(super) fn continue_hl_across_djnz_loops(
             }
             // Verify `m_slot` is not touched anywhere else in the function.
             let m_other = (start..end).any(|k| {
-                !m_touched.contains(&k) && super::loop_ldir::sym_overlaps_word(&lines[k], &m_slot)
+                !m_touched.contains(&k) && super::context::sym_overlaps_word(&lines[k], &m_slot)
             });
             if m_other {
                 continue;
@@ -914,8 +914,9 @@ pub(super) fn match_shared_post_ldir_sinks(
 /// prologue/epilogue. Handles multi-loop functions (e.g. `fill` followed by `trail` sharing a
 /// cursor) that single-loop demotion cannot transform one loop at a time.
 pub(super) fn demote_whole_fn_disp0_ix_to_hl(lines: &[LirLine]) -> LineBuffer {
+    use super::context::is_non_volatile_barrier;
     use super::hal_cleanups::strip_unused_index_save_restore;
-    use super::loop_hl::{is_non_volatile_barrier, rewrite_ix_loop_inst};
+    use super::loop_hl::rewrite_ix_loop_inst;
 
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let fn_spans = collect_fn_spans(lines, &kinds);

@@ -4,6 +4,7 @@
 //! loads into `C` (preserved by `push bc / pop bc`) (#689).
 
 use super::buffer::LineBuffer;
+use super::context::sym_overlaps_word;
 use super::hal_cleanups_ext::{
     emit_ldir_const_adj_inline, emit_ldir_hoisted_const_adj_preheader,
     emit_ldir_hoisted_u8_adj_preheader, is_ldir_stride_slot_eq_u8_w, u8_adj_fits_in_byte,
@@ -731,10 +732,6 @@ enum Stride2D {
     Slot(SymExpr),
     EqualsWidth,
     Const(u16),
-}
-
-pub(super) fn sym_overlaps_word(line: &LirLine, sym: &SymExpr) -> bool {
-    super::line_overlaps_ram_span(line, sym, 2, None)
 }
 
 /// Scans backward from `ldir_pos` within the same basic block to identify the `src` (`HL`),

@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::buffer::LineBuffer;
+use super::context::{has_external_entry, has_fallthrough_into, is_non_volatile_barrier};
 use super::index_copy::{collect_fn_spans, is_dead_at};
 use super::{RuleKind, rule_view};
 use crate::lir::{
@@ -11,21 +12,8 @@ use crate::lir::{
     Reg8, Reg16, RegSet, SymExpr,
 };
 
-fn is_non_volatile_barrier(line: &LirLine) -> bool {
-    let is_vol = matches!(
-        line.annotations.region,
-        Some(LirRegion::VolatileBegin | LirRegion::VolatileEnd)
-    );
-    line.is_barrier() && !is_vol
-}
-
 fn sym_to_abs(sym: &SymExpr, base: u16) -> Option<u16> {
-    match sym {
-        SymExpr::Sym(s) if s == "__aun_ram" => Some(base),
-        SymExpr::SymOffset(s, off) if s == "__aun_ram" => base.checked_add_signed(*off),
-        SymExpr::Addr(a) => Some(*a),
-        _ => None,
-    }
+    super::resolve_ram_addr(sym, Some(base))
 }
 
 fn is_in_ranges(addr: u16, ranges: &[(u16, u16)]) -> bool {
@@ -34,62 +22,6 @@ fn is_in_ranges(addr: u16, ranges: &[(u16, u16)]) -> bool {
 
 fn sym_overlaps_abs(inst: &LirInst, abs: u16, width: u16, base: u16) -> bool {
     super::inst_overlaps_ram_span(inst, &SymExpr::Addr(abs), i32::from(width), Some(base))
-}
-
-fn has_fallthrough_into(kinds: &[RuleKind], start: usize, hdr: usize) -> bool {
-    let mut prev = hdr;
-    while prev > start {
-        prev -= 1;
-        match &kinds[prev] {
-            RuleKind::EmptyOrComment => continue,
-            RuleKind::Label(_) => return true,
-            RuleKind::Directive => return false,
-            RuleKind::Inst { inst, .. } => {
-                return !matches!(
-                    inst,
-                    LirInst::Jp { cond: None, .. }
-                        | LirInst::Jr { cond: None, .. }
-                        | LirInst::Ret(None)
-                        | LirInst::Reti
-                        | LirInst::Retn
-                        | LirInst::Halt
-                        | LirInst::JpInd(_)
-                );
-            }
-        }
-    }
-    false
-}
-
-fn has_external_entry(
-    kinds: &[RuleKind],
-    label_pos: &HashMap<&str, usize>,
-    start: usize,
-    end: usize,
-    hdr: usize,
-    be: usize,
-) -> bool {
-    kinds
-        .iter()
-        .enumerate()
-        .take(end)
-        .skip(start)
-        .any(|(idx, k)| {
-            if idx >= hdr && idx <= be {
-                return false;
-            }
-            let RuleKind::Inst { inst, .. } = k else {
-                return false;
-            };
-            let tgt = match inst {
-                LirInst::Djnz(t)
-                | LirInst::Jr { target: t, .. }
-                | LirInst::Jp { target: t, .. } => Some(t.as_str()),
-                _ => None,
-            };
-            tgt.and_then(|t| label_pos.get(t))
-                .is_some_and(|&tp| tp >= hdr && tp <= be)
-        })
 }
 
 fn next_code_in_range(kinds: &[RuleKind], mut idx: usize, limit: usize) -> Option<usize> {
