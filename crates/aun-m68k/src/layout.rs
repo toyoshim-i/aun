@@ -68,7 +68,7 @@ pub fn to_be_init_bytes(program: &IrProgram, ty: &IrType, le_bytes: &[u8]) -> Ve
 
 fn eval_init_bytes_be(program: &IrProgram, g: &IrGlobal) -> Vec<u8> {
     if g.init.is_empty() {
-        return vec![0u8; type_size(program, &g.ty) as usize];
+        return vec![0u8; program.type_size_u32(&g.ty) as usize];
     }
     to_be_init_bytes(program, &g.ty, &g.init)
 }
@@ -171,12 +171,16 @@ pub fn compute_layout(
             rom_inits.insert(idx, eval_init_bytes_be(program, g));
             continue;
         }
-        let sz = type_size(program, &g.ty).max(1) as u32;
+        let sz = program.type_size_u32(&g.ty).max(1);
         // 68000 requires even alignment for 16-bit/32-bit accesses.
         let min_align = if sz >= 2 { 2 } else { 1 };
         let align = (g.align as u32).max(min_align);
         if x68k_exec {
-            let init = eval_init_bytes_be(program, g);
+            let init = if g.init.is_empty() {
+                Vec::new()
+            } else {
+                eval_init_bytes_be(program, g)
+            };
             if !is_zero_bytes(&init) {
                 let off = align_up(data_bytes.len() as u32, align);
                 data_bytes.resize(off as usize, 0);

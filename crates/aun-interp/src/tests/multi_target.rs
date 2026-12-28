@@ -331,3 +331,43 @@ fn interpreter_executes_terminator_switch_and_portable_lowering_agrees() {
         assert_eq!(got_lowered, Some(expected));
     }
 }
+
+#[test]
+fn issue983_m68k_32bit_globals_exceeding_64kib_run_cleanly_in_interp() {
+    let src = r#"
+        target x68000 : m68k {
+            space Ram @ 0x040000..0x1FEFFF;
+            stack UserStack @ 0x1FF000..0x1FFFFE;
+        }
+
+        // Apple IIe scale RAM layout (~140 KiB of static mut arrays, well beyond 64 KiB)
+        static mut MAIN_RAM: [u8; 65536];
+        static mut AUX_RAM: [u8; 65536];
+        static mut MAIN_LC_B1: [u8; 4096];
+        static mut ROM_IMG: [u8; 12288];
+        volatile static mut CRTC_REG: u16 @ 0xE80000;
+
+        #[test]
+        fn test_large_m68k_arrays_past_64kib() {
+            MAIN_RAM[0u32] = 0x11u8;
+            MAIN_RAM[65535u32] = 0x22u8;
+            AUX_RAM[0u32] = 0x33u8;
+            AUX_RAM[65535u32] = 0x44u8;
+            MAIN_LC_B1[4095u16] = 0x55u8;
+            ROM_IMG[12287u16] = 0x66u8;
+            CRTC_REG = 0xBEEFu16;
+
+            assert!(MAIN_RAM[0u32] == 0x11u8);
+            assert!(MAIN_RAM[65535u32] == 0x22u8);
+            assert!(AUX_RAM[0u32] == 0x33u8);
+            assert!(AUX_RAM[65535u32] == 0x44u8);
+            assert!(MAIN_LC_B1[4095u16] == 0x55u8);
+            assert!(ROM_IMG[12287u16] == 0x66u8);
+            assert!(CRTC_REG == 0xBEEFu16);
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("m68k >64KB compile");
+    let results = Interpreter::new().run_tests(&prog);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].1, TestOutcome::Passed, "{:?}", results);
+}

@@ -636,3 +636,43 @@ fn m68k_e2e_issue982_struct_zero_init_memset_in_release_md_and_x() {
         .expect("load .X");
     assert_eq!(vm.run(200_000), StopReason::DosExit(0));
 }
+
+#[test]
+fn m68k_e2e_issue983_64kib_and_larger_globals_do_not_clamp_in_layout() {
+    let src = r#"
+        target x68000 : m68k {
+            space Ram @ 0x000000..0x1FFFFF;
+        }
+        static mut MAIN_RAM: [u8; 65536];
+        static mut AUX_RAM: [u8; 65536];
+
+        pub fn main() -> u16 {
+            MAIN_RAM[65535u32] = 0xAAu8;
+            AUX_RAM[0u32] = 0x55u8;
+            AUX_RAM[65535u32] = 0x77u8;
+            if MAIN_RAM[65535u32] != 0xAAu8 || AUX_RAM[0u32] != 0x55u8 || AUX_RAM[65535u32] != 0x77u8 {
+                return 1u16;
+            }
+            0u16
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile 128KiB m68k");
+    let mut opts = CompileOptions::release();
+    opts.x68k_exec = true;
+    opts.code_origin = 0;
+    let out = compile_m68k(&prog, opts).expect("compile 128KiB .X");
+    let x = out.x68k_x.as_ref().expect("x68k_x");
+    assert!(
+        x.len() < 4096,
+        "128 KiB BSS must not bloat .X ({} B)",
+        x.len()
+    );
+    let mut vm = M68kVm::new();
+    let hdr = vm.load_x68k_x(x, 0x0004_0000).expect("load 128KiB .X");
+    assert!(
+        hdr.bss_size >= 131_072,
+        "expected >=128 KiB BSS (not u16-clamped 65535), got {}",
+        hdr.bss_size
+    );
+    assert_eq!(vm.run(5_000_000), StopReason::DosExit(0));
+}
