@@ -580,6 +580,8 @@ fn lower_inst(
             let r = reg16_of(func, *v)?.base_lir();
             asm.emit_instruction(LirInst::Pop(r)).unwrap();
         }
+        VmirInst::PushAf(_) => asm.emit_instruction(LirInst::Push(Reg16::AF)).unwrap(),
+        VmirInst::PopAf(_) => asm.emit_instruction(LirInst::Pop(Reg16::AF)).unwrap(),
         VmirInst::ExAf => asm.emit_instruction(LirInst::ExAf).unwrap(),
         VmirInst::Exx => asm.emit_instruction(LirInst::Exx).unwrap(),
         VmirInst::ExDeHl => asm.emit_instruction(LirInst::ExDeHl).unwrap(),

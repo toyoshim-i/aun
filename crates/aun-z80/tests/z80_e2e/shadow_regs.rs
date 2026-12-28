@@ -483,3 +483,157 @@ fn no_shadow_regs_flag_disables_all_shadow_emission_and_rejects_opt_ins() {
             .contains("--no-shadow-regs")
     );
 }
+
+#[test]
+fn vmir_shadow_bank_executes_identically_and_reduces_spills_and_tstates_on_z80_vm() {
+    use aun_z80::lir::{AluOp8, LirEmission, SymExpr};
+    use aun_z80::regalloc::RegMask;
+    use aun_z80::vmir::regalloc::RegAllocConfig;
+    use aun_z80::vmir::{
+        FrameSlotId, PhysLoc, PhysReg8, RegClass, VBlockId, VOp8, VmirBlock, VmirFunction,
+        VmirInst, VmirTerm, liveness, lower, shadow_bank,
+    };
+    use std::collections::HashMap;
+
+    // Build a high-pressure loop kernel: load 8 live 8-bit inputs (exceeding Z80's 6 non-A GPRs
+    // while keeping a djnz counter in B and accumulator in A), then loop 16 iterations adding all
+    // 8 inputs into an accumulator and returning the final 8-bit sum in A.
+    let build_kernel = || {
+        let mut f = VmirFunction::new(0, "vm_kernel", "vm_kernel");
+        let mut vs = Vec::new();
+        let mut pre_insts = Vec::new();
+        for i in 0..8u8 {
+            let acc = f.new_vreg(RegClass::Acc8);
+            let v = f.new_vreg(RegClass::Any8);
+            pre_insts.push(VmirInst::LoadMem8 {
+                dst: acc,
+                addr: SymExpr::Addr(0xD000 + i as u16),
+            });
+            pre_insts.push(VmirInst::Mov8 { dst: v, src: acc });
+            vs.push(v);
+        }
+        let v_cnt = f.new_vreg(RegClass::B8);
+        pre_insts.push(VmirInst::Const8 {
+            dst: v_cnt,
+            val: 16,
+        });
+        let v_sum = f.new_vreg(RegClass::Acc8);
+        pre_insts.push(VmirInst::Const8 { dst: v_sum, val: 0 });
+
+        let mut loop_insts = Vec::new();
+        for &v in &vs {
+            loop_insts.push(VmirInst::Alu8 {
+                op: AluOp8::Add,
+                dst: Some(v_sum),
+                lhs: v_sum,
+                rhs: VOp8::VReg(v),
+            });
+        }
+
+        f.blocks = vec![
+            VmirBlock {
+                id: VBlockId(0),
+                label: None,
+                insts: pre_insts,
+                term: VmirTerm::Jump(VBlockId(1)),
+            },
+            VmirBlock {
+                id: VBlockId(1),
+                label: None,
+                insts: loop_insts,
+                term: VmirTerm::Djnz {
+                    counter_in: v_cnt,
+                    counter_out: v_cnt,
+                    target: VBlockId(1),
+                    fallthrough: VBlockId(2),
+                },
+            },
+            VmirBlock {
+                id: VBlockId(2),
+                label: None,
+                insts: Vec::new(),
+                term: VmirTerm::Ret {
+                    cond: None,
+                    vals: vec![(v_sum, PhysLoc::Reg8(PhysReg8::A))],
+                },
+            },
+        ];
+        f
+    };
+
+    let run_variant = |cfg: RegAllocConfig| -> (u8, u64, u32, u16, usize, RegMask, String) {
+        let mut f = build_kernel();
+        let (astats, _) = shadow_bank::allocate_and_switch(&mut f, &cfg).expect("alloc+switch");
+        let (offs, ram_bytes) = liveness::pack_live_frame_slots(&f);
+        let frame_addrs: HashMap<FrameSlotId, SymExpr> = offs
+            .into_iter()
+            .map(|(sid, off)| (sid, SymExpr::SymOffset("__aun_ram".into(), off as i16)))
+            .collect();
+        let mut lir = LirEmission::new();
+        lower::lower_vmir_to_lir(&f, &frame_addrs, &mut lir).expect("lower");
+        let text = lir.into_text();
+        let asm_src = format!("__aun_ram equ 0xC000\n{text}");
+        let out = aun_z80::asm::assemble_z80(&asm_src, 0x0100).expect("assemble");
+
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[0x0100..0x0100 + out.bytes.len()].copy_from_slice(&out.bytes);
+        let inputs: [u8; 8] = [3, 5, 7, 11, 13, 17, 19, 23];
+        for (i, &b) in inputs.iter().enumerate() {
+            cpu.ram[0xD000 + i] = b;
+        }
+        // Seed shadow sentinels so partial allow_regs checks can inspect untouched shadow regs.
+        cpu.b_alt = 0x5A;
+        cpu.c_alt = 0xA5;
+        let t0 = cpu.tstates;
+        cpu.call(&mut hal, 0x0100, 0, 100_000);
+        let dt = cpu.tstates - t0;
+        (
+            cpu.a,
+            dt,
+            astats.spills,
+            ram_bytes,
+            out.bytes.len(),
+            f.clobber_mask,
+            text,
+        )
+    };
+
+    let expected: u8 = [3u8, 5, 7, 11, 13, 17, 19, 23]
+        .iter()
+        .fold(0u8, |acc, &x| acc.wrapping_add(x))
+        .wrapping_mul(16);
+
+    // 1. Main-only mode: spills excess values to RAM, zero shadow clobbers.
+    let (res_main, ts_main, spills_main, ram_main, bytes_main, clob_main, asm_main) =
+        run_variant(RegAllocConfig::main_only(true, false));
+    assert_eq!(res_main, expected, "main-only wrong result:\n{asm_main}");
+    assert!(
+        spills_main >= 2 && ram_main >= 2,
+        "expected RAM spills in main-only mode (spills={spills_main}, ram={ram_main})"
+    );
+    assert!(!clob_main.intersects(RegMask::SHADOW_ALL));
+
+    // 2. Shadow-enabled mode (`AF', BC', DE', HL'`): 0 spills, 0 spill RAM, faster T-states!
+    let (res_sh, ts_sh, spills_sh, ram_sh, bytes_sh, clob_sh, asm_sh) =
+        run_variant(RegAllocConfig {
+            has_index_regs: true,
+            reserved_iy: false,
+            allowed_shadow_mask: RegMask::SHADOW_ALL,
+        });
+    assert_eq!(res_sh, expected, "shadow-mode wrong result:\n{asm_sh}");
+    assert_eq!(
+        spills_sh, 0,
+        "shadow mode must eliminate all spills:\n{asm_sh}"
+    );
+    assert_eq!(ram_sh, 0, "shadow mode must use 0 bytes of spill RAM");
+    assert!(clob_sh.intersects(RegMask::SHADOW_ALL));
+    assert!(
+        ts_sh < ts_main,
+        "shadow mode must run faster than main-only ({ts_sh}T vs {ts_main}T)\nmain:\n{asm_main}\nshadow:\n{asm_sh}"
+    );
+    assert!(
+        bytes_sh <= bytes_main,
+        "shadow mode should not bloat code size ({bytes_sh}B vs {bytes_main}B)\nmain:\n{asm_main}\nshadow:\n{asm_sh}"
+    );
+}

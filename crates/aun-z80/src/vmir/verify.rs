@@ -601,7 +601,9 @@ fn verify_inst(
                 }
             }
         }
-        VmirInst::ExAf
+        VmirInst::PushAf(_)
+        | VmirInst::PopAf(_)
+        | VmirInst::ExAf
         | VmirInst::Exx
         | VmirInst::ExDeHl
         | VmirInst::Ldi
@@ -686,6 +688,15 @@ fn verify_bank_consistency(func: &VmirFunction, errs: &mut Vec<String>) {
 
         for (ii, inst) in bb.insts.iter().enumerate() {
             match inst {
+                VmirInst::PushAf(want) | VmirInst::PopAf(want) => {
+                    if *want != st.af {
+                        errs.push(format!(
+                            "{}: bb{}:inst{ii}: PushAf/PopAf requires AF bank {:?}, found {:?}",
+                            func.name, bid.0, want, st.af
+                        ));
+                    }
+                    continue;
+                }
                 VmirInst::ExAf => {
                     st = st.flip_af();
                     continue;

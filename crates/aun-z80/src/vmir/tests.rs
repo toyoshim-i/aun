@@ -420,3 +420,186 @@ fn vmir_regalloc_two_address_live_past_add16_inserts_copy_without_clobber() {
     let out = crate::asm::assemble_z80(&text, 0x0100).expect("assemble add16");
     assert!(!out.bytes.is_empty(), "{text}");
 }
+
+#[test]
+fn vmir_shadow_bank_eliminates_spills_and_respects_partial_allow_regs() {
+    // Same 9-simultaneous-live-8bit workload:
+    // - Main-only mode: spills >= 2 values to RAM, emits 0 ex af,af'/exx, 0 shadow clobbers.
+    // - Full shadow opt-in (`SHADOW_ALL`): 0 RAM spills, 0 spill RAM bytes, clean bank switching!
+    // - Partial shadow opt-in (`AF' | HL'`): NEVER touches BC' or DE'!
+    let build = || {
+        let mut f = VmirFunction::new(4, "pressure9_shadow", "pressure9_shadow");
+        let mut vs = Vec::new();
+        let mut insts = Vec::new();
+        for i in 0..9u8 {
+            let v = f.new_vreg(RegClass::Any8);
+            let acc = f.new_vreg(RegClass::Acc8);
+            insts.push(VmirInst::LoadMem8 {
+                dst: acc,
+                addr: SymExpr::Addr(0xD000 + i as u16),
+            });
+            insts.push(VmirInst::Mov8 { dst: v, src: acc });
+            vs.push(v);
+        }
+        let mut cur = f.new_vreg(RegClass::Acc8);
+        insts.push(VmirInst::Mov8 {
+            dst: cur,
+            src: vs[0],
+        });
+        for &v in &vs[1..] {
+            let next = f.new_vreg(RegClass::Acc8);
+            insts.push(VmirInst::Alu8 {
+                op: AluOp8::Add,
+                dst: Some(next),
+                lhs: cur,
+                rhs: VOp8::VReg(v),
+            });
+            cur = next;
+        }
+        f.blocks = vec![VmirBlock {
+            id: VBlockId(0),
+            label: None,
+            insts,
+            term: VmirTerm::Ret {
+                cond: None,
+                vals: vec![(cur, PhysLoc::Reg8(PhysReg8::A))],
+            },
+        }];
+        f
+    };
+
+    // 1. Main-only mode: zero shadow overhead.
+    let mut f_main = build();
+    let (a_main, s_main) = shadow_bank::allocate_and_switch(
+        &mut f_main,
+        &regalloc::RegAllocConfig::main_only(true, false),
+    )
+    .expect("main alloc");
+    assert!(a_main.spills >= 2);
+    assert_eq!(s_main.ex_af_inserted, 0);
+    assert_eq!(s_main.exx_inserted, 0);
+    assert!(!f_main.clobber_mask.intersects(RegMask::SHADOW_ALL));
+
+    // 2. Full shadow mode: ZERO RAM spills!
+    let mut f_sh = build();
+    let cfg_all = regalloc::RegAllocConfig {
+        has_index_regs: true,
+        reserved_iy: false,
+        allowed_shadow_mask: RegMask::SHADOW_ALL,
+    };
+    let (a_sh, s_sh) = shadow_bank::allocate_and_switch(&mut f_sh, &cfg_all).expect("shadow alloc");
+    assert_eq!(a_sh.spills, 0, "shadow regs must eliminate all RAM spills");
+    assert!(f_sh.live_frame_slots().is_empty(), "0 bytes of spill RAM");
+    assert!(a_sh.shadow_assigned > 0);
+    assert!(s_sh.ex_af_inserted + s_sh.exx_inserted > 0);
+    assert!(f_sh.clobber_mask.intersects(RegMask::SHADOW_ALL));
+
+    let mut asm_sh = LirEmission::new();
+    lower::lower_vmir_to_lir(&f_sh, &HashMap::new(), &mut asm_sh).expect("lower shadow");
+    let text_sh = asm_sh.into_text();
+    let out_sh = crate::asm::assemble_z80(&text_sh, 0x0100).expect("assemble shadow");
+    assert!(!out_sh.bytes.is_empty(), "{text_sh}");
+
+    // 3. Partial shadow opt-in (`AF' | HL'` only): BC' and DE' MUST NOT be touched!
+    let mut f_part = build();
+    let allowed_part = RegMask::SHADOW_AF.union(RegMask::HL_ALT);
+    let cfg_part = regalloc::RegAllocConfig {
+        has_index_regs: true,
+        reserved_iy: false,
+        allowed_shadow_mask: allowed_part,
+    };
+    let (a_part, _) =
+        shadow_bank::allocate_and_switch(&mut f_part, &cfg_part).expect("partial shadow alloc");
+    assert_eq!(a_part.spills, 0, "AF' + H' + L' gives 3 extra 8-bit regs");
+    assert!(
+        !f_part
+            .clobber_mask
+            .intersects(RegMask::BC_ALT.union(RegMask::DE_ALT)),
+        "partial allow_regs(AF', HL') must never clobber BC'/DE': {:?}",
+        f_part.clobber_mask
+    );
+}
+
+#[test]
+fn vmir_shadow_bank_hoists_switches_out_of_pure_alt_loop_and_preserves_condjump_flags() {
+    // Loop whose body accumulates in A' with counter in B and branches on CondJump:
+    // verify `ex af, af'` is hoisted into preheader and exit trampoline, NEVER placed before CondJump.
+    let mut f = VmirFunction::new(5, "alt_loop_flags", "alt_loop_flags");
+    let v_acc = f.new_vreg(RegClass::Fixed8(PhysReg8::AAlt));
+    let v_step = f.new_vreg(RegClass::Fixed8(PhysReg8::C));
+    let v_cnt = f.new_vreg(RegClass::Fixed8(PhysReg8::B));
+    let v_ret = f.new_vreg(RegClass::Fixed8(PhysReg8::A));
+
+    f.blocks = vec![
+        VmirBlock {
+            id: VBlockId(0),
+            label: None,
+            insts: vec![
+                VmirInst::Const8 { dst: v_cnt, val: 4 },
+                VmirInst::Const8 {
+                    dst: v_step,
+                    val: 3,
+                },
+                VmirInst::Const8 { dst: v_acc, val: 0 },
+            ],
+            term: VmirTerm::Jump(VBlockId(1)),
+        },
+        VmirBlock {
+            id: VBlockId(1),
+            label: None,
+            insts: vec![
+                VmirInst::Alu8 {
+                    op: AluOp8::Add,
+                    dst: Some(v_acc),
+                    lhs: v_acc,
+                    rhs: VOp8::VReg(v_step),
+                },
+                VmirInst::Dec8 {
+                    dst: v_cnt,
+                    src: v_cnt,
+                },
+            ],
+            term: VmirTerm::CondJump {
+                cond: Cond::NZ,
+                then_bb: VBlockId(1),
+                else_bb: VBlockId(2),
+            },
+        },
+        VmirBlock {
+            id: VBlockId(2),
+            label: None,
+            insts: vec![VmirInst::Mov8 {
+                dst: v_ret,
+                src: v_acc,
+            }],
+            term: VmirTerm::Ret {
+                cond: None,
+                vals: vec![(v_ret, PhysLoc::Reg8(PhysReg8::A))],
+            },
+        },
+    ];
+
+    let cfg = regalloc::RegAllocConfig {
+        has_index_regs: true,
+        reserved_iy: false,
+        allowed_shadow_mask: RegMask::SHADOW_AF,
+    };
+    let (_, sw) = shadow_bank::allocate_and_switch(&mut f, &cfg).expect("alt loop switch");
+    // Loop block (bb1) itself must contain ZERO ExAf instructions!
+    let loop_bb = f.blocks.iter().find(|b| b.id == VBlockId(1)).unwrap();
+    assert!(
+        !loop_bb.insts.iter().any(|i| matches!(i, VmirInst::ExAf)),
+        "ExAf must be hoisted out of pure-Alt loop bb1: {:?}",
+        loop_bb.insts
+    );
+    assert!(
+        sw.split_edges >= 1,
+        "exit edge must split to preserve NZ flag"
+    );
+
+    let mut asm = LirEmission::new();
+    lower::lower_vmir_to_lir(&f, &HashMap::new(), &mut asm).expect("lower alt loop");
+    let text = asm.into_text();
+    let out = crate::asm::assemble_z80(&text, 0x0100).expect("assemble alt loop");
+    assert!(!out.bytes.is_empty(), "{text}");
+}

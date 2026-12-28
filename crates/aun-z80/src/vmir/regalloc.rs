@@ -36,20 +36,9 @@ impl RegAllocConfig {
     }
 
     /// Derives allocator capabilities from resolved [`Z80FeatureSet`] and target `reserved_iy`.
-    pub fn from_features(
-        features: Z80FeatureSet,
-        reserved_iy: bool,
-        allowed_shadow_mask: RegMask,
-    ) -> Self {
+    pub fn from_features(features: Z80FeatureSet, reserved_iy: bool) -> Self {
         let eff_shadow = if features.has_shadow_regs && !features.has_using_shadow_isr {
-            let mut m = RegMask::NONE;
-            if features.allow_af_shadow {
-                m = m.union(RegMask::SHADOW_AF);
-            }
-            if features.allow_gpr_shadow {
-                m = m.union(RegMask::SHADOW_GPR);
-            }
-            RegMask(allowed_shadow_mask.0 & m.0)
+            features.allowed_shadow_mask
         } else {
             RegMask::NONE
         };
@@ -993,12 +982,57 @@ fn color_graph(
         ));
     }
 
-    // Also detect `Add16` rhs compatibility constraints (`add ix, hl` is illegal on Z80!).
+    // Also detect `Add16` rhs compatibility constraints (`add ix, hl` is illegal on Z80!),
+    // same-GPR-bank operand pairs for multi-GPR non-copy instructions (`LoadInd8`/`StoreInd8`,
+    // `PairSplit`/`PairJoin`), and same-AF-bank operand pairs (`Alu8` lhs/rhs, `PairSplit`/`PairJoin`)
+    // because Z80 cannot read `A` and `A'` in the same instruction.
     let mut add16_rels: Vec<(usize, usize)> = Vec::new();
+    let mut same_gpr_rels: Vec<(usize, usize)> = Vec::new();
+    let mut same_af_rels: Vec<(usize, usize)> = Vec::new();
     for bb in &func.blocks {
         for inst in &bb.insts {
-            if let VmirInst::Add16 { dst, rhs, .. } = *inst {
-                add16_rels.push((uf.find(dst.0 as usize), uf.find(rhs.0 as usize)));
+            match *inst {
+                VmirInst::Add16 { dst, rhs, .. }
+                | VmirInst::AdcHl { dst, rhs, .. }
+                | VmirInst::SbcHl { dst, rhs, .. } => {
+                    add16_rels.push((uf.find(dst.0 as usize), uf.find(rhs.0 as usize)));
+                }
+                VmirInst::Alu8 {
+                    lhs,
+                    rhs: VOp8::VReg(r),
+                    ..
+                } => {
+                    same_af_rels.push((uf.find(lhs.0 as usize), uf.find(r.0 as usize)));
+                }
+                VmirInst::LoadInd8 { dst, base, .. } => {
+                    same_gpr_rels.push((uf.find(dst.0 as usize), uf.find(base.0 as usize)));
+                }
+                VmirInst::StoreInd8 {
+                    base,
+                    src: VOp8::VReg(s),
+                    ..
+                } => {
+                    same_gpr_rels.push((uf.find(base.0 as usize), uf.find(s.0 as usize)));
+                }
+                VmirInst::PairSplit { hi, lo, src } => {
+                    let rs = uf.find(src.0 as usize);
+                    let rhi = uf.find(hi.0 as usize);
+                    let rlo = uf.find(lo.0 as usize);
+                    same_gpr_rels.push((rs, rhi));
+                    same_gpr_rels.push((rs, rlo));
+                    same_gpr_rels.push((rhi, rlo));
+                    same_af_rels.push((rhi, rlo));
+                }
+                VmirInst::PairJoin { dst, hi, lo } => {
+                    let rd = uf.find(dst.0 as usize);
+                    let rhi = uf.find(hi.0 as usize);
+                    let rlo = uf.find(lo.0 as usize);
+                    same_gpr_rels.push((rd, rhi));
+                    same_gpr_rels.push((rd, rlo));
+                    same_gpr_rels.push((rhi, rlo));
+                    same_af_rels.push((rhi, rlo));
+                }
+                _ => {}
             }
         }
     }
@@ -1046,6 +1080,12 @@ fn color_graph(
                 continue;
             }
             if !add16_legality_ok(r, cand, &add16_rels, &root_color) {
+                continue;
+            }
+            if !same_gpr_bank_ok(r, cand, &same_gpr_rels, &root_color) {
+                continue;
+            }
+            if !same_af_bank_ok(r, cand, &same_af_rels, &root_color) {
                 continue;
             }
             let mut score: i64 = 1000 - (idx as i64) * 10;
@@ -1188,6 +1228,64 @@ fn pair_legality_ok(
             && let Some((ph, pl)) = pr.halves()
             && h.base_lir() == pl.base_lir()
             && l.base_lir() == ph.base_lir()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn same_af_bank_ok(
+    r: usize,
+    cand: PhysLoc,
+    same_af_rels: &[(usize, usize)],
+    root_color: &HashMap<usize, PhysLoc>,
+) -> bool {
+    let Some(cb) = cand.af_bank() else {
+        return true;
+    };
+    for &(a, b) in same_af_rels {
+        let other = if r == a {
+            root_color.get(&b).copied()
+        } else if r == b {
+            root_color.get(&a).copied()
+        } else {
+            None
+        };
+        if let Some(oloc) = other
+            && let Some(ob) = oloc.af_bank()
+            && ob != cb
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn same_gpr_bank_ok(
+    r: usize,
+    cand: PhysLoc,
+    same_gpr_rels: &[(usize, usize)],
+    root_color: &HashMap<usize, PhysLoc>,
+) -> bool {
+    let Some(cb) = cand.gpr_bank() else {
+        return true;
+    };
+    if cb == RegBank::Shared {
+        return true;
+    }
+    for &(a, b) in same_gpr_rels {
+        let other = if r == a {
+            root_color.get(&b).copied()
+        } else if r == b {
+            root_color.get(&a).copied()
+        } else {
+            None
+        };
+        if let Some(oloc) = other
+            && let Some(ob) = oloc.gpr_bank()
+            && ob != RegBank::Shared
+            && ob != cb
         {
             return false;
         }
@@ -1717,7 +1815,9 @@ fn rewrite_inst_vregs(
                 rd(v);
             }
         }
-        VmirInst::ExAf
+        VmirInst::PushAf(_)
+        | VmirInst::PopAf(_)
+        | VmirInst::ExAf
         | VmirInst::Exx
         | VmirInst::ExDeHl
         | VmirInst::Ldi

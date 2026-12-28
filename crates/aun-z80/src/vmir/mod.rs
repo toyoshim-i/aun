@@ -7,6 +7,7 @@
 pub mod liveness;
 pub mod lower;
 pub mod regalloc;
+pub mod shadow_bank;
 pub mod verify;
 
 #[cfg(test)]
@@ -635,6 +636,10 @@ pub enum VmirInst {
     },
     Push16(VReg),
     Pop16(VReg),
+    /// Save `AF` (or `AF'` when `RegBank::Alt`) onto the hardware stack.
+    PushAf(RegBank),
+    /// Restore `AF` (or `AF'` when `RegBank::Alt`) from the hardware stack.
+    PopAf(RegBank),
     ExAf,
     Exx,
     ExDeHl,
@@ -745,6 +750,8 @@ impl VmirInst {
             | Self::LoadMem8 { .. }
             | Self::LoadMem16 { .. }
             | Self::Pop16(_)
+            | Self::PushAf(_)
+            | Self::PopAf(_)
             | Self::ExAf
             | Self::Exx
             | Self::ExDeHl
@@ -814,6 +821,8 @@ impl VmirInst {
             | Self::StoreInd16 { .. }
             | Self::Bit { .. }
             | Self::Push16(_)
+            | Self::PushAf(_)
+            | Self::PopAf(_)
             | Self::ExAf
             | Self::Exx
             | Self::ExDeHl

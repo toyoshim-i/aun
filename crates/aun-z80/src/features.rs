@@ -1,6 +1,7 @@
 //! Resolved Z80 ISA feature flags and shadow-register policy (`Z80FeatureSet`).
 
 use crate::CompileOptions;
+use crate::regalloc::RegMask;
 use aun_ir::backend::{is_z80_shadow_af, is_z80_shadow_gpr, is_z80_shadow_reg};
 use aun_ir::{ISR_USING_SHADOW, IrProgram, TargetCpu, Z80Variant};
 
@@ -16,8 +17,27 @@ pub struct Z80FeatureSet {
     pub allow_af_shadow: bool,
     /// `true` when normal code opted in to `{BC', DE', HL'}` via target `allow_regs(...)`.
     pub allow_gpr_shadow: bool,
+    /// Exact bitmask of shadow registers opted in via target `allow_regs(...)` (`RegMask::NONE`
+    /// when not opted in, under `--no-shadow-regs`, on `z80(sm83)`, or under `using(shadow)`).
+    pub allowed_shadow_mask: RegMask,
     /// `true` when the program declares a `#[interrupt(..., using(shadow))]` handler.
     pub has_using_shadow_isr: bool,
+}
+
+fn shadow_reg_mask(reg: &str) -> RegMask {
+    match reg.trim().to_ascii_uppercase().as_str() {
+        "AF'" | "A'" => RegMask::SHADOW_AF,
+        "BC'" => RegMask::BC_ALT,
+        "B'" => RegMask::B_ALT,
+        "C'" => RegMask::C_ALT,
+        "DE'" => RegMask::DE_ALT,
+        "D'" => RegMask::D_ALT,
+        "E'" => RegMask::E_ALT,
+        "HL'" => RegMask::HL_ALT,
+        "H'" => RegMask::H_ALT,
+        "L'" => RegMask::L_ALT,
+        _ => RegMask::NONE,
+    }
 }
 
 impl Z80FeatureSet {
@@ -33,6 +53,7 @@ impl Z80FeatureSet {
 
         let mut allow_af_shadow = false;
         let mut allow_gpr_shadow = false;
+        let mut allowed_shadow_mask = RegMask::NONE;
         if let Some(target) = &program.target {
             for reg in &target.allow_regs {
                 if is_z80_shadow_reg(reg) {
@@ -53,6 +74,7 @@ impl Z80FeatureSet {
                     if is_z80_shadow_gpr(reg) {
                         allow_gpr_shadow = true;
                     }
+                    allowed_shadow_mask = allowed_shadow_mask.union(shadow_reg_mask(reg));
                 }
             }
         }
@@ -96,6 +118,7 @@ impl Z80FeatureSet {
             has_index_regs,
             allow_af_shadow,
             allow_gpr_shadow,
+            allowed_shadow_mask,
             has_using_shadow_isr,
         })
     }
@@ -125,6 +148,10 @@ mod tests {
         assert!(fs.has_shadow_regs);
         assert!(fs.allow_af_shadow);
         assert!(fs.allow_gpr_shadow);
+        assert_eq!(
+            fs.allowed_shadow_mask,
+            RegMask::SHADOW_AF.union(RegMask::HL_ALT)
+        );
         assert!(!fs.has_using_shadow_isr);
 
         let mut no_shadow = CompileOptions::release();
