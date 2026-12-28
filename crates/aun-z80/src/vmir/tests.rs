@@ -1107,3 +1107,393 @@ fn issue990_vmir_isel_covers_switch_mem_params_extern_call_memset_memcpy_and_inl
         "expected lowered VMIR blocks"
     );
 }
+
+#[test]
+fn vmir_bank_sticky_scheduler_batches_interleaved_alt_increments() {
+    // Interleaved `inc de'` (Alt), `inc hl; inc de` (Main), `inc bc'` (Alt) followed by Main
+    // `djnz` previously emitted 6 `exx` in the loop body; the bank-sticky DAG scheduler must
+    // batch `inc bc'` right after `inc de'` and cut loop-body `exx` to at most 4!
+    let mut f = VmirFunction::new(20, "batch_inc", "batch_inc");
+    let p_a = f.new_vreg(RegClass::Fixed16(PhysReg16::DEAlt));
+    let p_b = f.new_vreg(RegClass::Fixed16(PhysReg16::HL));
+    let p_c = f.new_vreg(RegClass::Fixed16(PhysReg16::DE));
+    let p_o = f.new_vreg(RegClass::Fixed16(PhysReg16::BCAlt));
+    let v_cnt = f.new_vreg(RegClass::Fixed8(PhysReg8::B));
+    let v_tmp = f.new_vreg(RegClass::Fixed8(PhysReg8::C));
+    let v_a0 = f.new_vreg(RegClass::Fixed8(PhysReg8::A));
+    let v_a1 = f.new_vreg(RegClass::Fixed8(PhysReg8::A));
+    let v_a2 = f.new_vreg(RegClass::Fixed8(PhysReg8::A));
+    f.entry_params = vec![(v_cnt, PhysLoc::Reg8(PhysReg8::B))];
+
+    f.blocks = vec![
+        VmirBlock {
+            id: VBlockId(0),
+            label: None,
+            insts: vec![
+                VmirInst::Const16 {
+                    dst: p_a,
+                    val: SymExpr::Addr(0x8000),
+                },
+                VmirInst::Const16 {
+                    dst: p_b,
+                    val: SymExpr::Addr(0x8040),
+                },
+                VmirInst::Const16 {
+                    dst: p_c,
+                    val: SymExpr::Addr(0x8080),
+                },
+                VmirInst::Const16 {
+                    dst: p_o,
+                    val: SymExpr::Addr(0x80C0),
+                },
+            ],
+            term: VmirTerm::Jump(VBlockId(1)),
+        },
+        VmirBlock {
+            id: VBlockId(1),
+            label: None,
+            insts: vec![
+                VmirInst::LoadInd8 {
+                    dst: v_a0,
+                    base: p_a,
+                    disp: 0,
+                },
+                VmirInst::Mov8 {
+                    dst: v_tmp,
+                    src: v_a0,
+                },
+                VmirInst::LoadInd8 {
+                    dst: v_a1,
+                    base: p_b,
+                    disp: 0,
+                },
+                VmirInst::Alu8 {
+                    op: AluOp8::Xor,
+                    dst: Some(v_a2),
+                    lhs: v_a1,
+                    rhs: VOp8::VReg(v_tmp),
+                },
+                VmirInst::StoreInd8 {
+                    base: p_o,
+                    disp: 0,
+                    src: VOp8::VReg(v_a2),
+                },
+                // Interleaved independent pointer increments (Alt, Main, Main, Alt):
+                VmirInst::Inc16 { dst: p_a, src: p_a },
+                VmirInst::Inc16 { dst: p_b, src: p_b },
+                VmirInst::Inc16 { dst: p_c, src: p_c },
+                VmirInst::Inc16 { dst: p_o, src: p_o },
+            ],
+            term: VmirTerm::Djnz {
+                counter_in: v_cnt,
+                counter_out: v_cnt,
+                target: VBlockId(1),
+                fallthrough: VBlockId(2),
+            },
+        },
+        VmirBlock {
+            id: VBlockId(2),
+            label: None,
+            insts: vec![],
+            term: VmirTerm::Ret {
+                cond: None,
+                vals: vec![],
+            },
+        },
+    ];
+
+    let cfg = regalloc::RegAllocConfig {
+        has_index_regs: true,
+        reserved_ix: false,
+        save_ix_if_used: false,
+        reserved_iy: false,
+        save_iy_if_used: false,
+        allowed_shadow_mask: RegMask::SHADOW_ALL,
+    };
+    shadow_bank::allocate_and_switch(&mut f, &cfg).expect("alloc+switch");
+    let loop_exx = f
+        .blocks
+        .iter()
+        .find(|b| b.id == VBlockId(1))
+        .unwrap()
+        .insts
+        .iter()
+        .filter(|i| matches!(i, VmirInst::Exx))
+        .count();
+    assert!(
+        loop_exx <= 4,
+        "bank-sticky scheduler must batch Alt increments and emit <= 4 Exx in loop (got {loop_exx}): {:?}",
+        f.blocks[1].insts
+    );
+}
+
+#[test]
+fn vmir_outer_loop_carried_state_parks_in_shadow_with_zero_inner_exx() {
+    // Nested loop: outer depth-1 holds `outer_cnt` (B8) + `outer_ptr` (Any16) passively across a
+    // GPR-saturated depth-2 inner loop (`in_p0`, `in_p1`, `in_cnt`, `in_acc` -> >6 GPR byte-slots).
+    // Loop-partitioning coloring must park outer state in Shadow GPRs so the inner loop runs with
+    // ZERO RAM spills AND ZERO `exx` instructions!
+    let mut f = VmirFunction::new(21, "nested_part", "nested_part");
+    let outer_cnt = f.new_vreg(RegClass::B8);
+    let outer_ptr = f.new_vreg(RegClass::Any16);
+    let inner_cnt = f.new_vreg(RegClass::B8);
+    let inner_p0 = f.new_vreg(RegClass::Ptr16);
+    let inner_p1 = f.new_vreg(RegClass::Any16);
+    let inner_acc = f.new_vreg(RegClass::Gpr8);
+    let v_ld0 = f.new_vreg(RegClass::Acc8);
+    let v_ld1 = f.new_vreg(RegClass::Acc8);
+    let v_sum = f.new_vreg(RegClass::Acc8);
+    let v_ret = f.new_vreg(RegClass::Fixed8(PhysReg8::A));
+
+    f.blocks = vec![
+        VmirBlock {
+            id: VBlockId(0),
+            label: None,
+            insts: vec![
+                VmirInst::Const8 {
+                    dst: outer_cnt,
+                    val: 4,
+                },
+                VmirInst::Const16 {
+                    dst: outer_ptr,
+                    val: SymExpr::Addr(0x8000),
+                },
+                VmirInst::Const8 {
+                    dst: inner_acc,
+                    val: 0,
+                },
+            ],
+            term: VmirTerm::Jump(VBlockId(1)),
+        },
+        // Outer loop header (depth 1): initialize inner loop pointers & counter.
+        VmirBlock {
+            id: VBlockId(1),
+            label: None,
+            insts: vec![
+                VmirInst::Const16 {
+                    dst: inner_p0,
+                    val: SymExpr::Addr(0x8100),
+                },
+                VmirInst::Const16 {
+                    dst: inner_p1,
+                    val: SymExpr::Addr(0x8200),
+                },
+                VmirInst::Const8 {
+                    dst: inner_cnt,
+                    val: 8,
+                },
+            ],
+            term: VmirTerm::Jump(VBlockId(2)),
+        },
+        // Inner loop body (depth 2): `outer_cnt` and `outer_ptr` are live-through untouched!
+        VmirBlock {
+            id: VBlockId(2),
+            label: None,
+            insts: vec![
+                VmirInst::LoadInd8 {
+                    dst: v_ld0,
+                    base: inner_p0,
+                    disp: 0,
+                },
+                VmirInst::Alu8 {
+                    op: AluOp8::Add,
+                    dst: Some(v_ld1),
+                    lhs: v_ld0,
+                    rhs: VOp8::VReg(inner_acc),
+                },
+                VmirInst::StoreInd8 {
+                    base: inner_p1,
+                    disp: 0,
+                    src: VOp8::VReg(v_ld1),
+                },
+                VmirInst::Mov8 {
+                    dst: inner_acc,
+                    src: v_ld1,
+                },
+                VmirInst::Inc16 {
+                    dst: inner_p0,
+                    src: inner_p0,
+                },
+                VmirInst::Inc16 {
+                    dst: inner_p1,
+                    src: inner_p1,
+                },
+            ],
+            term: VmirTerm::Djnz {
+                counter_in: inner_cnt,
+                counter_out: inner_cnt,
+                target: VBlockId(2),
+                fallthrough: VBlockId(3),
+            },
+        },
+        // Outer loop latch (depth 1): uses `outer_ptr` and `outer_cnt`.
+        VmirBlock {
+            id: VBlockId(3),
+            label: None,
+            insts: vec![
+                VmirInst::Mov8 {
+                    dst: v_sum,
+                    src: inner_acc,
+                },
+                VmirInst::StoreInd8 {
+                    base: outer_ptr,
+                    disp: 0,
+                    src: VOp8::VReg(v_sum),
+                },
+                VmirInst::Inc16 {
+                    dst: outer_ptr,
+                    src: outer_ptr,
+                },
+            ],
+            term: VmirTerm::Djnz {
+                counter_in: outer_cnt,
+                counter_out: outer_cnt,
+                target: VBlockId(1),
+                fallthrough: VBlockId(4),
+            },
+        },
+        VmirBlock {
+            id: VBlockId(4),
+            label: None,
+            insts: vec![VmirInst::Mov8 {
+                dst: v_ret,
+                src: inner_acc,
+            }],
+            term: VmirTerm::Ret {
+                cond: None,
+                vals: vec![(v_ret, PhysLoc::Reg8(PhysReg8::A))],
+            },
+        },
+    ];
+
+    let cfg = regalloc::RegAllocConfig {
+        has_index_regs: true,
+        reserved_ix: false,
+        save_ix_if_used: true,
+        reserved_iy: false,
+        save_iy_if_used: true,
+        allowed_shadow_mask: RegMask::SHADOW_ALL,
+    };
+    let (astats, _) = shadow_bank::allocate_and_switch(&mut f, &cfg).expect("nested alloc");
+    assert_eq!(astats.spills, 0, "expected 0 spills in nested loop");
+    assert_eq!(
+        f.allocated[&outer_cnt].gpr_bank(),
+        Some(RegBank::Alt),
+        "outer_cnt must park in Shadow B': {:?}",
+        f.allocated[&outer_cnt]
+    );
+    assert_eq!(
+        f.allocated[&outer_ptr].gpr_bank(),
+        Some(RegBank::Alt),
+        "outer_ptr must park in Shadow GPR pair: {:?}",
+        f.allocated[&outer_ptr]
+    );
+    let inner_bb = f.blocks.iter().find(|b| b.id == VBlockId(2)).unwrap();
+    let inner_switches = inner_bb
+        .insts
+        .iter()
+        .filter(|i| matches!(i, VmirInst::Exx | VmirInst::ExAf))
+        .count();
+    assert_eq!(
+        inner_switches, 0,
+        "inner loop bb2 must execute 100% in Main bank with ZERO exx/ex af: {:?}",
+        inner_bb.insts
+    );
+}
+
+#[test]
+fn vmir_weighted_cfg_entry_state_keeps_mixed_alt_loop_entry_in_alt() {
+    // Mixed loop block starting AND ending in `Alt` GPR with a `Main` op in the middle:
+    // weighted CFG entry-state optimization must enter `bb1` in `Alt`, emitting only 2 `Exx`
+    // inside the loop (not 4!).
+    let mut f = VmirFunction::new(22, "mixed_alt_hdr", "mixed_alt_hdr");
+    let alt_p = f.new_vreg(RegClass::Fixed16(PhysReg16::DEAlt));
+    let alt_c = f.new_vreg(RegClass::Fixed8(PhysReg8::BAlt));
+    let main_p = f.new_vreg(RegClass::Fixed16(PhysReg16::HL));
+    let v_a = f.new_vreg(RegClass::Fixed8(PhysReg8::A));
+
+    f.blocks = vec![
+        VmirBlock {
+            id: VBlockId(0),
+            label: None,
+            insts: vec![
+                VmirInst::Const16 {
+                    dst: alt_p,
+                    val: SymExpr::Addr(0x8000),
+                },
+                VmirInst::Const16 {
+                    dst: main_p,
+                    val: SymExpr::Addr(0x8100),
+                },
+                VmirInst::Const8 { dst: alt_c, val: 8 },
+            ],
+            term: VmirTerm::Jump(VBlockId(1)),
+        },
+        VmirBlock {
+            id: VBlockId(1),
+            label: None,
+            insts: vec![
+                VmirInst::LoadInd8 {
+                    dst: v_a,
+                    base: alt_p,
+                    disp: 0,
+                },
+                VmirInst::StoreInd8 {
+                    base: main_p,
+                    disp: 0,
+                    src: VOp8::VReg(v_a),
+                },
+                VmirInst::Inc16 {
+                    dst: main_p,
+                    src: main_p,
+                },
+                VmirInst::Inc16 {
+                    dst: alt_p,
+                    src: alt_p,
+                },
+                VmirInst::Dec8 {
+                    dst: alt_c,
+                    src: alt_c,
+                },
+            ],
+            term: VmirTerm::CondJump {
+                cond: Cond::NZ,
+                then_bb: VBlockId(1),
+                else_bb: VBlockId(2),
+            },
+        },
+        VmirBlock {
+            id: VBlockId(2),
+            label: None,
+            insts: vec![],
+            term: VmirTerm::Ret {
+                cond: None,
+                vals: vec![],
+            },
+        },
+    ];
+
+    let cfg = regalloc::RegAllocConfig {
+        has_index_regs: true,
+        reserved_ix: false,
+        save_ix_if_used: false,
+        reserved_iy: false,
+        save_iy_if_used: false,
+        allowed_shadow_mask: RegMask::SHADOW_ALL,
+    };
+    shadow_bank::allocate_and_switch(&mut f, &cfg).expect("mixed alt hdr");
+    let loop_exx = f
+        .blocks
+        .iter()
+        .find(|b| b.id == VBlockId(1))
+        .unwrap()
+        .insts
+        .iter()
+        .filter(|i| matches!(i, VmirInst::Exx))
+        .count();
+    assert_eq!(
+        loop_exx, 2,
+        "mixed Alt-entry/Alt-exit loop must enter in Alt and emit only 2 Exx (not 4): {:?}",
+        f.blocks[1].insts
+    );
+}

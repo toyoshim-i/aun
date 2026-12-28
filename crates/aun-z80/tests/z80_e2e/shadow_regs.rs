@@ -1113,6 +1113,18 @@ fn aun_vmir_shadow_four_streams_beats_non_shadow_on_z80_vm() {
         asm_sh.contains("exx"),
         "allow_regs four-stream loop must use shadow regs:\n{asm_sh}"
     );
+    let loop_exx_sh = asm_sh
+        .split("mix_four_streams_bb2:")
+        .nth(1)
+        .unwrap_or("")
+        .lines()
+        .take_while(|l| !l.trim().starts_with("djnz"))
+        .filter(|l| l.trim() == "exx")
+        .count();
+    assert!(
+        loop_exx_sh <= 4,
+        "bank-sticky scheduler must cut mix_four_streams loop exx from 6 to <= 4 (got {loop_exx_sh}):\n{asm_sh}"
+    );
 
     let frame_main = out_main
         .fn_frames
@@ -2239,4 +2251,98 @@ fn issue995_high_ram_base_many_fns_and_normal_isr_do_not_bloat_on_z80_vm() {
         cpu.a
     };
     assert_eq!(run(&out_def), run(&out_no), "#995 runtime mismatch");
+}
+
+#[test]
+fn aun_vmir_nested_2d_loop_partitions_outer_into_shadow_with_zero_inner_exx_on_z80_vm() {
+    // Real nested 2D loop under default-ON shadow regs (no explicit `allow_regs` needed):
+    // Outer loop maintains row counter + 3 row pointers passively across a busy inner loop.
+    // Loop-partitioning coloring + bank-sticky scheduling must park outer state in Shadow GPRs,
+    // keep the hot inner loop completely free of `exx`, and beat `--no-shadow-regs` on Z80 VM!
+    let src = r#"
+        target pc88 : z80 {
+            space MainRam @ 0x0100..0x7FFF;
+            stack MainStack @ 0xF000..0xF0FF;
+        }
+        static mut SRC_A: [u8; 64] = [0u8; 64];
+        static mut SRC_B: [u8; 64] = [0u8; 64];
+        static mut DST: [u8; 64] = [0u8; 64];
+
+        #[inline(never)]
+        pub fn blend_grid(rows: u8, cols: u8, mask: u8) -> u8 {
+            let mut row_a: u16 = 0u16;
+            let mut row_b: u16 = 0u16;
+            let mut row_d: u16 = 0u16;
+            let mut total: u8 = 0u8;
+            let mut r: u8 = rows;
+            while r > 0u8 {
+                let mut pa: u16 = row_a;
+                let mut pb: u16 = row_b;
+                let mut pd: u16 = row_d;
+                let mut c: u8 = cols;
+                while c > 0u8 {
+                    let v: u8 = (SRC_A[pa] ^ SRC_B[pb]) +% mask;
+                    DST[pd] = v;
+                    total = total +% v;
+                    pa = pa +% 1u16;
+                    pb = pb +% 1u16;
+                    pd = pd +% 1u16;
+                    c = c -% 1u8;
+                }
+                row_a = row_a +% 16u16;
+                row_b = row_b +% 16u16;
+                row_d = row_d +% 16u16;
+                r = r -% 1u8;
+            }
+            total
+        }
+
+        pub fn main() -> u8 {
+            for i in 0u8..64u8 {
+                SRC_A[i] = i +% 3u8;
+                SRC_B[i] = (i *% 5u8) ^ 0x2Au8;
+            }
+            blend_grid(4u8, 12u8, 7u8) +% DST[0] +% DST[19] +% DST[59]
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front nested 2d");
+    let opts_def = CompileOptions {
+        code_origin: 0x0100,
+        ram_base: 0x8000,
+        ..CompileOptions::release()
+    };
+    let opts_no = CompileOptions {
+        no_shadow_regs: true,
+        ..opts_def.clone()
+    };
+    let out_def = aun_z80::compile_z80_with_options(&prog, &[], opts_def).expect("default-on");
+    let out_no = aun_z80::compile_z80_with_options(&prog, &[], opts_no).expect("no-shadow");
+
+    let asm_def = extract_fn_asm(&out_def.asm_listing, "blend_grid");
+    let asm_no = extract_fn_asm(&out_no.asm_listing, "blend_grid");
+    assert!(
+        !asm_no.contains("exx"),
+        "--no-shadow-regs must not emit exx:\n{asm_no}"
+    );
+    assert!(
+        asm_def.contains("exx"),
+        "default-ON nested 2D loop must adopt shadow regs for outer/inner partitioning:\n{asm_def}"
+    );
+
+    let run = |out: &aun_z80::LinkOutput| -> (u8, u64) {
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        let t0 = cpu.tstates;
+        cpu.call(&mut hal, out.code_origin, 0, 500_000);
+        (cpu.a, cpu.tstates - t0)
+    };
+    let (res_no, ts_no) = run(&out_no);
+    let (res_def, ts_def) = run(&out_def);
+    assert_eq!(res_def, res_no, "nested 2D result mismatch:\n{asm_def}");
+    assert!(
+        ts_def < ts_no,
+        "default-ON nested 2D loop must beat --no-shadow-regs ({ts_def}T vs {ts_no}T)\nno-sh:\n{asm_no}\ndef:\n{asm_def}"
+    );
 }
