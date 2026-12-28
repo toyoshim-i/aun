@@ -392,10 +392,57 @@ impl VmirLiveness {
     }
 }
 
+/// Sparse sorted adjacency list for interference graphs ($O(V + E)$ memory per `AGENTS.md` §3).
+#[derive(Debug, Clone)]
+pub struct SparseAdj {
+    lists: Vec<Vec<u32>>,
+}
+
+impl SparseAdj {
+    pub fn new(n: usize) -> Self {
+        Self {
+            lists: vec![Vec::new(); n],
+        }
+    }
+
+    pub fn push_edge_unsorted(&mut self, a: usize, b: usize) {
+        if a != b {
+            self.lists[a].push(b as u32);
+            self.lists[b].push(a as u32);
+        }
+    }
+
+    pub fn finalize(&mut self) {
+        for adj in &mut self.lists {
+            adj.sort_unstable();
+            adj.dedup();
+        }
+    }
+
+    pub fn insert_sorted(&mut self, a: usize, b: usize) {
+        if a == b {
+            return;
+        }
+        let target = b as u32;
+        let list = &mut self.lists[a];
+        if let Err(pos) = list.binary_search(&target) {
+            list.insert(pos, target);
+        }
+    }
+
+    pub fn contains(&self, a: usize, b: usize) -> bool {
+        self.lists[a].binary_search(&(b as u32)).is_ok()
+    }
+
+    pub fn neighbors(&self, a: usize) -> impl Iterator<Item = usize> + '_ {
+        self.lists[a].iter().map(|&x| x as usize)
+    }
+}
+
 /// Interference graph, clobber masks, coalescing affinities, and same-bank affinities.
 #[derive(Debug, Clone)]
 pub struct InterferenceGraph {
-    pub adj: Vec<BitSet>,
+    pub adj: SparseAdj,
     /// Physical registers clobbered *while* each vreg is live across an instruction.
     pub clobber_mask: Vec<RegMask>,
     /// Weighted `Call`/`CallInd`/`InlineAsm` crossings per vreg.
@@ -413,7 +460,7 @@ pub struct InterferenceGraph {
 impl InterferenceGraph {
     pub fn build(func: &VmirFunction, cfg: &VmirCfg, liveness: &VmirLiveness) -> Self {
         let nv = func.vregs.len();
-        let mut adj = vec![BitSet::new(nv); nv];
+        let mut adj = SparseAdj::new(nv);
         let mut clobber_mask = vec![RegMask::NONE; nv];
         let mut call_crossings = vec![0u64; nv];
         let mut copy_edges = Vec::new();
@@ -421,11 +468,8 @@ impl InterferenceGraph {
         let mut pair_edges = Vec::new();
         let mut same_bank_edges = Vec::new();
 
-        let add_edge = |adj: &mut [BitSet], a: usize, b: usize| {
-            if a != b {
-                adj[a].insert(b);
-                adj[b].insert(a);
-            }
+        let add_edge = |adj: &mut SparseAdj, a: usize, b: usize| {
+            adj.push_edge_unsorted(a, b);
         };
 
         for &bi in &cfg.rpo {
@@ -596,6 +640,7 @@ impl InterferenceGraph {
             }
         }
 
+        adj.finalize();
         Self {
             adj,
             clobber_mask,

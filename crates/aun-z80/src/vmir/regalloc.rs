@@ -9,7 +9,7 @@
 //! - `A`-busy aware 8-bit spill rewriting (`Alu8` direct `(hl)` folding + `FrameAddr`/`LoadInd8`),
 //! - Post-allocation redundant copy elimination and exact 16-bit clobber computation.
 
-use super::liveness::{BitSet, InterferenceGraph, RematOp, VmirCfg, VmirLiveness};
+use super::liveness::{InterferenceGraph, RematOp, SparseAdj, VmirCfg, VmirLiveness};
 use super::*;
 use crate::features::Z80FeatureSet;
 use std::collections::{HashMap, HashSet};
@@ -811,7 +811,7 @@ fn color_graph(
     let mut uf = UnionFind::new(nv);
     let mut b_class: Vec<RegClass> = func.vregs.iter().map(|v| v.class).collect();
     let mut b_clob: Vec<RegMask> = graph.clobber_mask.clone();
-    let mut b_adj: Vec<BitSet> = graph.adj.clone();
+    let mut b_adj: SparseAdj = graph.adj.clone();
     let mut coalesced = 0u32;
 
     let try_merge = |u: usize,
@@ -820,14 +820,14 @@ fn color_graph(
                      uf: &mut UnionFind,
                      b_class: &mut [RegClass],
                      b_clob: &mut [RegMask],
-                     b_adj: &mut [BitSet]|
+                     b_adj: &mut SparseAdj|
      -> bool {
         let ru = uf.find(u);
         let rv = uf.find(v);
         if ru == rv {
             return true;
         }
-        if b_adj[ru].contains(rv) {
+        if b_adj.contains(ru, rv) {
             return false;
         }
         let Some(new_cls) = b_class[ru].intersect(b_class[rv]) else {
@@ -890,14 +890,14 @@ fn color_graph(
                 }
                 true
             };
-            for n in b_adj[ru].iter() {
+            for n in b_adj.neighbors(ru) {
                 if uf.find(n) == n && !check_nb(n) {
                     return false;
                 }
             }
-            for n in b_adj[rv].iter() {
+            for n in b_adj.neighbors(rv) {
                 let rn = uf.find(n);
-                if rn == n && !b_adj[ru].contains(rn) && !check_nb(rn) {
+                if rn == n && !b_adj.contains(ru, rn) && !check_nb(rn) {
                     return false;
                 }
             }
@@ -911,11 +911,11 @@ fn color_graph(
         let drop = if keep == ru { rv } else { ru };
         b_class[keep] = new_cls;
         b_clob[keep] = new_clob;
-        let drop_neighbors: Vec<usize> = b_adj[drop].iter().collect();
+        let drop_neighbors: Vec<usize> = b_adj.neighbors(drop).collect();
         for n in drop_neighbors {
             if n != keep {
-                b_adj[keep].insert(n);
-                b_adj[n].insert(keep);
+                b_adj.insert_sorted(keep, n);
+                b_adj.insert_sorted(n, keep);
             }
         }
         true
@@ -1001,7 +1001,7 @@ fn color_graph(
             }
         }
         let mut nset: HashSet<usize> = HashSet::new();
-        for n in b_adj[r].iter() {
+        for n in b_adj.neighbors(r) {
             let rn = uf.find(n);
             if rn != r && members.contains_key(&rn) {
                 nset.insert(rn);
