@@ -106,13 +106,27 @@ impl Codegen<'_> {
                 self.emit_copy_val_to_dst(fid, dst, val, 1);
             }
             (_, IrType::Bool) => {
-                let s_ea = self.val_ea(fid, val);
-                let d_ea = self.dst_ea(fid, dst);
-                let sf = sz_suf(from_sz);
-                let _ = writeln!(
-                    self.asm,
-                    "    tst.{sf} {s_ea}\n    sne d0\n    neg.b d0\n    move.b d0, {d_ea}"
-                );
+                if let Some(&(c, _)) = self.fn_consts.get(&val) {
+                    let b = u8::from(c != 0);
+                    if let Some(&dst_r) = self.bb_dst_regs.get(&dst) {
+                        let _ = writeln!(self.asm, "    moveq #{b}, {dst_r}");
+                    } else {
+                        let d_ea = self.fmt_bss_ea(self.val_addr(fid, dst));
+                        if b == 0 {
+                            let _ = writeln!(self.asm, "    clr.b {d_ea}");
+                        } else {
+                            let _ = writeln!(self.asm, "    move.b #$01, {d_ea}");
+                        }
+                    }
+                } else {
+                    let s_ea = self.val_ea(fid, val);
+                    let d_ea = self.dst_ea(fid, dst);
+                    let sf = sz_suf(from_sz);
+                    let _ = writeln!(
+                        self.asm,
+                        "    tst.{sf} {s_ea}\n    sne d0\n    neg.b d0\n    move.b d0, {d_ea}"
+                    );
+                }
             }
             _ => {
                 self.emit_load_val_reg("d0", fid, val, from_sz, is_signed_ty(from_ty));
@@ -141,10 +155,14 @@ impl Codegen<'_> {
 
         let acc = if l_reg == Some(dst_reg) || r_reg != Some(dst_reg) {
             if l_reg != Some(dst_reg) {
-                if sz < 4 {
-                    let _ = writeln!(self.asm, "    moveq #0, {dst_reg}");
+                if self.fn_consts.contains_key(&lhs) {
+                    self.emit_load_val_reg(dst_reg, fid, lhs, sz, false);
+                } else {
+                    if sz < 4 {
+                        let _ = writeln!(self.asm, "    moveq #0, {dst_reg}");
+                    }
+                    let _ = writeln!(self.asm, "    move.{sf} {l_ea}, {dst_reg}");
                 }
-                let _ = writeln!(self.asm, "    move.{sf} {l_ea}, {dst_reg}");
             }
             dst_reg
         } else {

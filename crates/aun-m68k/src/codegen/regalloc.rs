@@ -210,6 +210,7 @@ pub(super) fn plan_bb_regs(
     total_uses: &HashMap<ValueId, usize>,
     phi_vals: &HashSet<ValueId>,
     must_be_in_ram: &HashSet<ValueId>,
+    elided_consts: &HashSet<ValueId>,
     cur_slot_regs: &HashMap<SlotId, &'static str>,
     even_ptrs: &HashSet<ValueId>,
     val_size: impl Fn(ValueId) -> u16,
@@ -236,7 +237,7 @@ pub(super) fn plan_bb_regs(
         let Some(dst) = inst.dst() else {
             continue;
         };
-        if !info.local_rem.contains_key(&dst) {
+        if !info.local_rem.contains_key(&dst) || elided_consts.contains(&dst) {
             continue;
         }
         // Skip producers that will be fused directly into a callee-saved `StoreLocal` slot reg.

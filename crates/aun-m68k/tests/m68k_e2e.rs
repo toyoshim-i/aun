@@ -1799,3 +1799,133 @@ fn m68k_e2e_intra_regalloc_reg_abi_and_peephole() {
         );
     }
 }
+
+#[test]
+fn m68k_e2e_issue991_elides_dead_const_slot_stores() {
+    let src = r#"
+        target x68000 : m68k {
+            space Ram @ 0x000000..0x1FFFFF;
+            stack UserStack @ 0x000000..0x003FFF;
+        }
+
+        volatile static mut MMIO_REG: u16 @ 0xE80020;
+
+        struct MiniCpu {
+            a: u8,
+            x: u8,
+            y: u8,
+            p: u8,
+        }
+
+        struct PackedOdd {
+            pad: u8,
+            val16: u16,
+        }
+
+        static mut CPU: MiniCpu = MiniCpu { a: 0u8, x: 0u8, y: 0u8, p: 0u8 };
+        static mut ODD: PackedOdd = PackedOdd { pad: 0u8, val16: 0u16 };
+        static mut Q: Queue<u8, 4>;
+
+        #[inline(never)]
+        fn step(cpu: &mut MiniCpu, op: u8, imm: u8) -> u8 {
+            let mut p: u8 = cpu.p;
+            match op {
+                0u8 => {
+                    cpu.a = imm;
+                    p = (p & 0x7Du8) | (if imm == 0u8 { 0x02u8 } else { 0u8 }) | (imm & 0x80u8);
+                }
+                1u8 => {
+                    cpu.x = imm;
+                    p = (p & 0x7Du8) | (if imm == 0u8 { 0x02u8 } else { 0u8 }) | (imm & 0x80u8);
+                }
+                2u8 => {
+                    cpu.y = imm;
+                    p = (p & 0xFEu8) | (imm & 0x01u8);
+                }
+                3u8 => {
+                    p = (p | 0x20u8 | 0x40u8) ^ 0x08u8;
+                }
+                _ => {
+                    p = p & 0x30u8;
+                }
+            }
+            cpu.p = p;
+            p
+        }
+
+        #[inline(never)]
+        fn write_mmio_zero() {
+            MMIO_REG = 0u16;
+        }
+
+        #[inline(never)]
+        fn write_odd_const(o: &mut PackedOdd) {
+            o.val16 = 0x1234u16;
+        }
+
+        pub fn main() -> u16 {
+            write_mmio_zero();
+            write_odd_const(&mut ODD);
+            if ODD.val16 != 0x1234u16 { return 1u16; }
+            if !Q.push(0x5Au8) { return 2u16; }
+            let mut qv: u8 = 0u8;
+            if !Q.pop(&mut qv) || qv != 0x5Au8 { return 3u16; }
+
+            let p0 = step(&mut CPU, 0u8, 0x80u8);
+            if CPU.a != 0x80u8 || p0 != 0x80u8 { return 4u16; }
+            let p1 = step(&mut CPU, 1u8, 0x00u8);
+            if CPU.x != 0x00u8 || p1 != 0x02u8 { return 5u16; }
+            let p2 = step(&mut CPU, 2u8, 0x03u8);
+            if CPU.y != 0x03u8 || p2 != 0x03u8 { return 6u16; }
+            let p3 = step(&mut CPU, 3u8, 0u8);
+            if p3 != 0x6Bu8 { return 7u16; }
+            let p4 = step(&mut CPU, 9u8, 0u8);
+            if p4 != 0x20u8 { return 8u16; }
+            0u16
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile #991");
+    let mut opts = CompileOptions::release();
+    opts.x68k_exec = true;
+    opts.code_origin = 0;
+    let out = compile_m68k(&prog, opts).expect("compile #991");
+
+    let step_start = out.asm_listing.find("__fn_step:").unwrap();
+    let step_end = out.asm_listing.find("__fn_write_mmio_zero:").unwrap();
+    let step_asm = &out.asm_listing[step_start..step_end];
+    // No dead constant-to-.bss-slot materializations for immediate masks like 0x7D, 0x80, 0xFE.
+    for dead_pat in [
+        "move.b #$0000007D, -",
+        "move.b #$00000080, -",
+        "move.b #$000000FE, -",
+        "move.b #$00000008, -",
+        "move.b #$00000030, -",
+    ] {
+        assert!(
+            !step_asm.contains(dead_pat),
+            "unexpected dead constant store `{dead_pat}` in step:\n{step_asm}"
+        );
+    }
+
+    // Volatile MMIO zero store must NOT use `clr.w` (plain 68000 `clr` reads before writing).
+    let mmio_start = out.asm_listing.find("__fn_write_mmio_zero:").unwrap();
+    let mmio_end = out.asm_listing.find("__fn_write_odd_const:").unwrap();
+    let mmio_asm = &out.asm_listing[mmio_start..mmio_end];
+    assert!(
+        !mmio_asm.contains("clr.w"),
+        "volatile zero store must not emit 68000 RMW clr.w:\n{mmio_asm}"
+    );
+
+    let x = out.x68k_x.as_ref().expect("x68k_x");
+    let mut vm = M68kVm::new();
+    vm.load_x68k_x(x, 0x0002_0000).expect("load #991 .X");
+    assert_eq!(
+        vm.run(2_000_000),
+        StopReason::DosExit(0),
+        "#991 test failed:\n{step_asm}"
+    );
+    assert!(
+        vm.x68k_mmio_writes.contains(&(0xE80020, 0, 2)),
+        "expected volatile MMIO zero write"
+    );
+}

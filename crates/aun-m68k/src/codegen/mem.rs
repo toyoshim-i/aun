@@ -381,9 +381,11 @@ impl Codegen<'_> {
         volatile: bool,
     ) {
         let sz = type_size(self.program, ty);
-        let v_addr = self.val_addr(fid, val);
+        let is_const = self.fn_consts.contains_key(&val);
         let even_ok = self.fn_even_ptrs.contains(&addr)
-            && (self.bb_val_regs.contains_key(&val) || (v_addr & 1) == 0);
+            && (is_const
+                || self.bb_val_regs.contains_key(&val)
+                || (self.val_addr(fid, val) & 1) == 0);
         let ptr_reg = if let Some(ar) = self.addr_in_areg(addr) {
             ar
         } else {
@@ -392,6 +394,18 @@ impl Codegen<'_> {
         };
         if sz == 1 || ((sz == 2 || sz == 4) && (volatile || even_ok)) {
             let s = sz_suf(sz);
+            if !volatile && let Some(&(c, _)) = self.fn_consts.get(&val) {
+                let masked = (c as u32)
+                    & match sz {
+                        1 => 0xFF,
+                        2 => 0xFFFF,
+                        _ => 0xFFFF_FFFF,
+                    };
+                if masked == 0 {
+                    let _ = writeln!(self.asm, "    clr.{s} ({ptr_reg})");
+                    return;
+                }
+            }
             let v_ea = self.val_ea(fid, val);
             let _ = writeln!(self.asm, "    move.{s} {v_ea}, ({ptr_reg})");
         } else {
@@ -400,7 +414,7 @@ impl Codegen<'_> {
             if ptr_reg != "a0" {
                 let _ = writeln!(self.asm, "    movea.l {ptr_reg}, a0");
             }
-            let v_ea = self.fmt_bss_ea(v_addr);
+            let v_ea = self.fmt_bss_ea(self.val_addr(fid, val));
             let _ = writeln!(self.asm, "    lea {v_ea}, a1");
             for _ in 0..sz {
                 let _ = writeln!(self.asm, "    move.b (a1)+, (a0)+");
