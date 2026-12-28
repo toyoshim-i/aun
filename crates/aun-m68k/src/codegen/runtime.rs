@@ -1,0 +1,668 @@
+//! Call lowering, HSM dispatch/transitions, Pool/Queue primitives, inline asm, and timing delays
+//! for Motorola 68000.
+
+use super::{Codegen, IndirectArgLoc, assign_indirect_param_locs, fn_label, sz_suf};
+use crate::layout::type_size;
+use aun_ir::codegen_util::is_signed_ty;
+use aun_ir::{InlineAsmInst, IrType, SlotId, ValueId};
+use std::fmt::Write;
+
+impl Codegen<'_> {
+    pub(super) fn emit_call(
+        &mut self,
+        fid: u32,
+        dst: Option<ValueId>,
+        func: u32,
+        args: &[ValueId],
+    ) {
+        let callee = &self.program.functions[func as usize];
+        for (i, &arg) in args.iter().enumerate() {
+            let p_sz = type_size(self.program, &callee.locals[i].ty);
+            let a_addr = self.val_addr(fid, arg);
+            let p_addr = self.slot_addr(func, i as SlotId);
+            self.emit_copy_bytes(p_addr, a_addr, p_sz);
+        }
+        let target = fn_label(self.program, func);
+        let _ = writeln!(self.asm, "    jsr {target}");
+        if let Some(d_vid) = dst {
+            let ret_sz = type_size(self.program, &callee.ret_ty);
+            let d_addr = self.val_addr(fid, d_vid);
+            if ret_sz == 1 || ret_sz == 2 || ret_sz == 4 {
+                self.emit_store_reg("d0", d_addr, ret_sz);
+            } else if ret_sz > 0 {
+                self.emit_copy_bytes(d_addr, self.layout.ret_buf_addr, ret_sz);
+            }
+        }
+    }
+
+    pub(super) fn emit_call_indirect(
+        &mut self,
+        fid: u32,
+        dst: Option<ValueId>,
+        addr: ValueId,
+        sig: Option<u32>,
+        args: &[(ValueId, IrType)],
+    ) -> Result<(), String> {
+        let sig_def = sig.map(|sid| self.program.fn_ptr_sigs[sid as usize].clone());
+        let is_aun_fn_ptr = sig_def
+            .as_ref()
+            .is_some_and(|sd| sd.params.iter().all(|(_, r)| r.is_empty()));
+        if is_aun_fn_ptr && !args.is_empty() {
+            let sd = sig_def.as_ref().unwrap();
+            let param_tys: Vec<IrType> = args.iter().map(|(_, ty)| ty.clone()).collect();
+            let (locs, total_stack) = assign_indirect_param_locs(self.program, &param_tys);
+            if total_stack > 0 {
+                let _ = writeln!(self.asm, "    suba.l #${total_stack:08X}, sp");
+                for (i, loc) in locs.iter().enumerate() {
+                    if let IndirectArgLoc::Stack { off, size } = *loc
+                        && size > 0
+                    {
+                        let (arg_v, _) = args[i];
+                        let a_ea = self.fmt_bss_ea(self.val_addr(fid, arg_v));
+                        let _ = writeln!(self.asm, "    lea {a_ea}, a0");
+                        if off == 0 {
+                            let _ = writeln!(self.asm, "    movea.l sp, a1");
+                        } else if off <= 32767 {
+                            let _ = writeln!(self.asm, "    lea {off}(sp), a1");
+                        } else {
+                            let _ = writeln!(
+                                self.asm,
+                                "    movea.l sp, a1\n    adda.l #${off:08X}, a1"
+                            );
+                        }
+                        self.emit_copy_ptr_to_ptr("a0", "a1", size, "d0");
+                    }
+                }
+            }
+            for (i, loc) in locs.iter().enumerate() {
+                if let IndirectArgLoc::Reg(reg) = *loc {
+                    let (arg_v, _) = args[i];
+                    let pty = &param_tys[i];
+                    let sz = type_size(self.program, pty);
+                    let a_addr = self.val_addr(fid, arg_v);
+                    self.emit_load_reg(reg, a_addr, sz, is_signed_ty(pty));
+                }
+            }
+            self.emit_load_ptr("a0", fid, addr);
+            let _ = writeln!(self.asm, "    jsr (a0)");
+            if total_stack > 0 {
+                let _ = writeln!(self.asm, "    adda.l #${total_stack:08X}, sp");
+            }
+            if let Some(d_vid) = dst
+                && let Some((rty, _)) = &sd.ret
+            {
+                let d_addr = self.val_addr(fid, d_vid);
+                let ret_sz = type_size(self.program, rty);
+                if matches!(ret_sz, 1 | 2 | 4) {
+                    self.emit_store_reg("d0", d_addr, ret_sz);
+                } else if ret_sz > 0 {
+                    self.emit_copy_bytes(d_addr, self.layout.ret_buf_addr, ret_sz);
+                }
+            }
+            return Ok(());
+        }
+
+        let mut used_aregs: Vec<String> = Vec::new();
+        if let Some(ref sd) = sig_def {
+            for (_, reg) in &sd.params {
+                if !reg.is_empty() {
+                    used_aregs.push(reg.to_ascii_lowercase());
+                }
+            }
+        }
+        let call_reg = ["a6", "a5", "a4", "a3", "a2", "a1", "a0"]
+            .into_iter()
+            .find(|&r| !used_aregs.iter().any(|u| u == r))
+            .ok_or_else(|| "aun-m68k: no free address register for indirect call".to_string())?;
+        self.emit_load_ptr(call_reg, fid, addr);
+        for (i, &(arg_v, _)) in args.iter().enumerate() {
+            let Some(ref sd) = sig_def else {
+                return Err(
+                    "aun-m68k: untyped indirect call with arguments is not supported".to_string(),
+                );
+            };
+            let (pty, preg) = &sd.params[i];
+            if preg.is_empty() {
+                return Err(format!(
+                    "aun-m68k: mixed bound/unbound parameter {i} in indirect call is not supported"
+                ));
+            }
+            let r = preg.to_ascii_lowercase();
+            let a_addr = self.val_addr(fid, arg_v);
+            let sz = type_size(self.program, pty);
+            self.emit_load_reg(&r, a_addr, sz, is_signed_ty(pty));
+        }
+        let _ = writeln!(self.asm, "    jsr ({call_reg})");
+        if let Some(d_vid) = dst
+            && let Some(ref sd) = sig_def
+            && let Some((rty, rreg)) = &sd.ret
+        {
+            let d_addr = self.val_addr(fid, d_vid);
+            let ret_sz = type_size(self.program, rty);
+            if rreg.is_empty() && !matches!(ret_sz, 1 | 2 | 4) {
+                if ret_sz > 0 {
+                    self.emit_copy_bytes(d_addr, self.layout.ret_buf_addr, ret_sz);
+                }
+            } else {
+                let r = if rreg.is_empty() {
+                    "d0".to_string()
+                } else {
+                    rreg.to_ascii_lowercase()
+                };
+                self.emit_store_reg(&r, d_addr, ret_sz);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn emit_extern_call(
+        &mut self,
+        fid: u32,
+        dst: Option<ValueId>,
+        extern_fn: u32,
+        args: &[ValueId],
+    ) -> Result<(), String> {
+        let ef = self.program.externs[extern_fn as usize].clone();
+        for (i, &arg) in args.iter().enumerate() {
+            let (_, pty, preg) = &ef.params[i];
+            if preg.is_empty() {
+                return Err(format!(
+                    "aun-m68k: extern `{}` parameter {i} requires a register binding",
+                    ef.name
+                ));
+            }
+            let r = preg.to_ascii_lowercase();
+            let a_addr = self.val_addr(fid, arg);
+            let sz = type_size(self.program, pty);
+            self.emit_load_reg(&r, a_addr, sz, is_signed_ty(pty));
+        }
+        if let Some(fixed) = ef.fixed_addr {
+            let _ = writeln!(self.asm, "    jsr ${fixed:08X}.L");
+        } else {
+            let _ = writeln!(self.asm, "    jsr {}", ef.name);
+        }
+        if let Some(d_vid) = dst
+            && let Some((rty, rreg)) = &ef.ret
+        {
+            let r = if rreg.is_empty() {
+                "d0".to_string()
+            } else {
+                rreg.to_ascii_lowercase()
+            };
+            let d_addr = self.val_addr(fid, d_vid);
+            let ret_sz = type_size(self.program, rty);
+            self.emit_store_reg(&r, d_addr, ret_sz);
+        }
+        Ok(())
+    }
+
+    pub(super) fn emit_state_tag(
+        &mut self,
+        fid: u32,
+        dst: ValueId,
+        machine_addr: ValueId,
+        machine_id: u32,
+    ) {
+        let tag_off = self.program.machines[machine_id as usize].tag_offset as u32;
+        let p_ea = self.fmt_bss_ea(self.val_addr(fid, machine_addr));
+        let d_ea = self.fmt_bss_ea(self.val_addr(fid, dst));
+        let _ = writeln!(self.asm, "    movea.l {p_ea}, a0");
+        if tag_off != 0 {
+            let _ = writeln!(self.asm, "    adda.l #${tag_off:08X}, a0");
+        }
+        let _ = writeln!(self.asm, "    move.b (a0), {d_ea}");
+    }
+
+    pub(super) fn emit_state_transition(
+        &mut self,
+        fid: u32,
+        machine_id: u32,
+        machine_addr: ValueId,
+        to_state: u8,
+        field_vals: &[(u16, ValueId, IrType)],
+    ) {
+        let m = &self.program.machines[machine_id as usize];
+        let tag_off = m.tag_offset as u32;
+        let payload_off = m.payload_offset;
+        let p_ea = self.fmt_bss_ea(self.val_addr(fid, machine_addr));
+        let _ = writeln!(self.asm, "    movea.l {p_ea}, a0");
+        if tag_off != 0 {
+            let _ = writeln!(self.asm, "    adda.l #${tag_off:08X}, a0");
+        }
+        let _ = writeln!(self.asm, "    move.b #${to_state:02X}, (a0)");
+        for &(off, fv, ref fty) in field_vals {
+            let fsz = type_size(self.program, fty);
+            let fva_ea = self.fmt_bss_ea(self.val_addr(fid, fv));
+            let total_off = (payload_off + off) as u32;
+            let _ = writeln!(
+                self.asm,
+                "    movea.l {p_ea}, a0\n    adda.l #${total_off:08X}, a0"
+            );
+            if fsz == 1 {
+                let _ = writeln!(self.asm, "    move.b {fva_ea}, (a0)");
+            } else {
+                // Byte-by-byte copy avoids 68000 Address Error traps when payload_off+off is odd.
+                let _ = writeln!(self.asm, "    lea {fva_ea}, a1");
+                for _ in 0..fsz {
+                    let _ = writeln!(self.asm, "    move.b (a1)+, (a0)+");
+                }
+            }
+        }
+    }
+
+    pub(super) fn emit_state_dispatch(
+        &mut self,
+        fid: u32,
+        dst: Option<ValueId>,
+        machine_id: u32,
+        method: &str,
+        machine_addr: ValueId,
+        args: &[ValueId],
+    ) {
+        let m = &self.program.machines[machine_id as usize];
+        let tag_off = m.tag_offset as u32;
+        let p_ea = self.fmt_bss_ea(self.val_addr(fid, machine_addr));
+        let done_lbl = self.fresh_lbl("sdisp_done");
+        let _ = writeln!(self.asm, "    movea.l {p_ea}, a0");
+        if tag_off != 0 {
+            let _ = writeln!(self.asm, "    adda.l #${tag_off:08X}, a0");
+        }
+        let _ = writeln!(self.asm, "    move.b (a0), d7");
+        for st in &m.states {
+            if let Some(&callee_id) = st.methods.get(method) {
+                let next_lbl = self.fresh_lbl("sdisp_next");
+                let _ = writeln!(
+                    self.asm,
+                    "    cmpi.b #${:02X}, d7\n    bne.w {next_lbl}",
+                    st.id
+                );
+                let callee = &self.program.functions[callee_id as usize];
+                let self_dst_ea = self.fmt_bss_ea(self.slot_addr(callee_id, 0));
+                let _ = writeln!(self.asm, "    move.l {p_ea}, {self_dst_ea}");
+                for (i, &arg) in args.iter().enumerate() {
+                    let p_sz = type_size(self.program, &callee.locals[i + 1].ty);
+                    let a_addr = self.val_addr(fid, arg);
+                    let p_addr = self.slot_addr(callee_id, (i + 1) as SlotId);
+                    self.emit_copy_bytes(p_addr, a_addr, p_sz);
+                }
+                let target = fn_label(self.program, callee_id);
+                let _ = writeln!(self.asm, "    jsr {target}");
+                if let Some(d_vid) = dst {
+                    let ret_sz = type_size(self.program, &callee.ret_ty);
+                    let d_addr = self.val_addr(fid, d_vid);
+                    if ret_sz == 1 || ret_sz == 2 || ret_sz == 4 {
+                        self.emit_store_reg("d0", d_addr, ret_sz);
+                    } else if ret_sz > 0 {
+                        self.emit_copy_bytes(d_addr, self.layout.ret_buf_addr, ret_sz);
+                    }
+                }
+                let _ = writeln!(self.asm, "    bra.w {done_lbl}\n{next_lbl}:");
+            }
+        }
+        let _ = writeln!(self.asm, "{done_lbl}:");
+    }
+
+    pub(super) fn emit_critical_enter(&mut self) {
+        let custom = self.program.target.as_ref().and_then(|t| {
+            t.interrupt_controllers
+                .iter()
+                .map(|ic| ic.disable_asm.as_str())
+                .find(|s| !s.is_empty())
+        });
+        if let Some(tmpl) = custom {
+            for line in tmpl.lines() {
+                let t = line.trim();
+                if !t.is_empty() {
+                    let _ = writeln!(self.asm, "    {t}");
+                }
+            }
+        } else {
+            let _ = writeln!(self.asm, "    ori.w #$0700, sr");
+        }
+    }
+
+    pub(super) fn emit_critical_exit(&mut self) {
+        let custom = self.program.target.as_ref().and_then(|t| {
+            t.interrupt_controllers
+                .iter()
+                .map(|ic| ic.enable_asm.as_str())
+                .find(|s| !s.is_empty())
+        });
+        if let Some(tmpl) = custom {
+            for line in tmpl.lines() {
+                let t = line.trim();
+                if !t.is_empty() {
+                    let _ = writeln!(self.asm, "    {t}");
+                }
+            }
+        } else {
+            let _ = writeln!(self.asm, "    andi.w #$F8FF, sr");
+        }
+    }
+
+    pub(super) fn emit_inline_asm(&mut self, fid: u32, asm: &InlineAsmInst) {
+        let InlineAsmInst {
+            template,
+            inputs,
+            outputs,
+            dst,
+            ..
+        } = asm;
+        // Each M68k `emit_load_reg` only modifies its own target register, so loading
+        // multiple inputs in sequence is free of cross-register clobbers.
+        for (reg, val, ty) in inputs {
+            let r = reg.to_ascii_lowercase();
+            let sz = type_size(self.program, ty);
+            let addr = self.val_addr(fid, *val);
+            self.emit_load_reg(&r, addr, sz, is_signed_ty(ty));
+        }
+        for line in template.lines() {
+            let t = line.trim();
+            if !t.is_empty() {
+                let _ = writeln!(self.asm, "    {t}");
+            }
+        }
+        if let Some((reg, out_v, ty)) = dst {
+            let r = reg.to_ascii_lowercase();
+            let sz = type_size(self.program, ty);
+            let d = self.val_addr(fid, *out_v);
+            self.emit_store_reg(&r, d, sz);
+        }
+        if !outputs.is_empty() {
+            // Push all output registers (4 bytes each to keep SP even-aligned) before
+            // clobbering d0/a0 to materialize each lvalue pointer and store.
+            for (reg, _, _) in outputs.iter().rev() {
+                let r = reg.to_ascii_lowercase();
+                let _ = writeln!(self.asm, "    move.l {r}, -(sp)");
+            }
+            for (_, addr_v, ty) in outputs {
+                let sz = type_size(self.program, ty);
+                let sf = sz_suf(sz);
+                let _ = writeln!(self.asm, "    move.l (sp)+, d0");
+                self.emit_load_ptr("a0", fid, *addr_v);
+                let _ = writeln!(self.asm, "    move.{sf} d0, (a0)");
+            }
+        }
+    }
+
+    pub(super) fn emit_pool_alloc(
+        &mut self,
+        fid: u32,
+        dst: ValueId,
+        pool_addr: ValueId,
+        init_addr: ValueId,
+        elem_size: u16,
+        capacity: u16,
+    ) {
+        let d_ea = self.fmt_bss_ea(self.val_addr(fid, dst));
+        if capacity == 0 {
+            let _ = writeln!(self.asm, "    move.b #$FF, {d_ea}");
+            return;
+        }
+        let bitmap_off = u32::from(elem_size) * u32::from(capacity);
+        let scan_lbl = self.fresh_lbl("palloc_lp");
+        let found_lbl = self.fresh_lbl("palloc_ok");
+        let full_lbl = self.fresh_lbl("palloc_full");
+        let done_lbl = self.fresh_lbl("palloc_dn");
+        self.emit_load_ptr("a0", fid, pool_addr);
+        if bitmap_off != 0 {
+            let _ = writeln!(self.asm, "    adda.l #${bitmap_off:08X}, a0");
+        }
+        let _ = writeln!(
+            self.asm,
+            "    moveq #0, d0\n{scan_lbl}:\n    cmpi.w #${capacity:04X}, d0\n    bcc.w {full_lbl}\n    move.l d0, d1\n    lsr.w #3, d1\n    lea (a0, d1.w), a1\n    move.l d0, d1\n    andi.w #$0007, d1\n    moveq #1, d2\n    lsl.b d1, d2\n    move.b (a1), d1\n    and.b d2, d1\n    beq.w {found_lbl}\n    addq.w #1, d0\n    bra.w {scan_lbl}\n{found_lbl}:\n    move.b (a1), d1\n    or.b d2, d1\n    move.b d1, (a1)\n    move.b d0, {d_ea}"
+        );
+        if elem_size > 0 {
+            self.emit_scale_u16_d0(elem_size);
+            self.emit_load_ptr("a1", fid, pool_addr);
+            let _ = writeln!(self.asm, "    adda.l d0, a1");
+            self.emit_load_ptr("a0", fid, init_addr);
+            self.emit_copy_ptr_to_ptr("a0", "a1", elem_size, "d0");
+        }
+        let _ = writeln!(
+            self.asm,
+            "    bra.w {done_lbl}\n{full_lbl}:\n    move.b #$FF, {d_ea}\n{done_lbl}:"
+        );
+    }
+
+    pub(super) fn emit_pool_free(
+        &mut self,
+        fid: u32,
+        pool_addr: ValueId,
+        handle: ValueId,
+        elem_size: u16,
+        capacity: u16,
+    ) {
+        let bitmap_off = u32::from(elem_size) * u32::from(capacity);
+        let h_addr = self.val_addr(fid, handle);
+        let h_sz = self.val_size(fid, handle);
+        let done_lbl = self.fresh_lbl("pfree_dn");
+        self.emit_load_reg("d0", h_addr, h_sz, false);
+        if self.opts.check_bounds {
+            let ok_rng = self.fresh_lbl("pfree_rng");
+            let _ = writeln!(
+                self.asm,
+                "    cmpi.w #${capacity:04X}, d0\n    bcs.w {ok_rng}\n    jmp __aun_halt\n{ok_rng}:"
+            );
+        } else {
+            let _ = writeln!(
+                self.asm,
+                "    cmpi.w #${capacity:04X}, d0\n    bcc.w {done_lbl}"
+            );
+        }
+        self.emit_load_ptr("a0", fid, pool_addr);
+        if bitmap_off != 0 {
+            let _ = writeln!(self.asm, "    adda.l #${bitmap_off:08X}, a0");
+        }
+        let _ = writeln!(
+            self.asm,
+            "    move.l d0, d1\n    lsr.w #3, d1\n    lea (a0, d1.w), a1\n    andi.w #$0007, d0\n    moveq #1, d2\n    lsl.b d0, d2\n    move.b (a1), d1"
+        );
+        if self.opts.check_bounds {
+            let live_ok = self.fresh_lbl("pfree_live");
+            let _ = writeln!(
+                self.asm,
+                "    move.b d1, d0\n    and.b d2, d0\n    bne.w {live_ok}\n    jmp __aun_halt\n{live_ok}:"
+            );
+        }
+        let _ = writeln!(
+            self.asm,
+            "    not.b d2\n    and.b d2, d1\n    move.b d1, (a1)\n{done_lbl}:"
+        );
+    }
+
+    pub(super) fn emit_pool_elem_addr(
+        &mut self,
+        fid: u32,
+        dst: ValueId,
+        pool_addr: ValueId,
+        handle: ValueId,
+        elem_size: u16,
+        capacity: u16,
+    ) {
+        let bitmap_off = u32::from(elem_size) * u32::from(capacity);
+        let h_addr = self.val_addr(fid, handle);
+        let h_sz = self.val_size(fid, handle);
+        let d_ea = self.fmt_bss_ea(self.val_addr(fid, dst));
+        self.emit_load_reg("d0", h_addr, h_sz, false);
+        self.emit_load_ptr("a0", fid, pool_addr);
+        if self.opts.check_bounds {
+            let ok_rng = self.fresh_lbl("pelem_rng");
+            let ok_live = self.fresh_lbl("pelem_live");
+            let _ = writeln!(
+                self.asm,
+                "    cmpi.w #${capacity:04X}, d0\n    bcs.w {ok_rng}\n    jmp __aun_halt\n{ok_rng}:\n    movea.l a0, a1"
+            );
+            if bitmap_off != 0 {
+                let _ = writeln!(self.asm, "    adda.l #${bitmap_off:08X}, a1");
+            }
+            let _ = writeln!(
+                self.asm,
+                "    move.l d0, d1\n    lsr.w #3, d1\n    move.b (a1, d1.w), d2\n    move.l d0, d1\n    andi.w #$0007, d1\n    lsr.b d1, d2\n    andi.b #$01, d2\n    bne.w {ok_live}\n    jmp __aun_halt\n{ok_live}:"
+            );
+        }
+        self.emit_scale_u16_d0(elem_size);
+        let _ = writeln!(self.asm, "    adda.l d0, a0\n    move.l a0, {d_ea}");
+    }
+
+    pub(super) fn emit_queue_push(
+        &mut self,
+        fid: u32,
+        dst: ValueId,
+        queue_addr: ValueId,
+        val: ValueId,
+        elem_ty: &IrType,
+        capacity: u16,
+    ) {
+        let esz = type_size(self.program, elem_ty);
+        let head_off = u32::from(esz) * u32::from(capacity);
+        let mask = (capacity as u8).wrapping_sub(1);
+        let d_ea = self.fmt_bss_ea(self.val_addr(fid, dst));
+        let full_lbl = self.fresh_lbl("qpush_full");
+        let done_lbl = self.fresh_lbl("qpush_dn");
+        self.emit_load_ptr("a0", fid, queue_addr);
+        let _ = writeln!(self.asm, "    movea.l a0, a1");
+        if head_off != 0 {
+            let _ = writeln!(self.asm, "    adda.l #${head_off:08X}, a1");
+        }
+        let _ = writeln!(
+            self.asm,
+            "    moveq #0, d0\n    move.b 1(a1), d0\n    move.b d0, d1\n    addq.b #1, d1\n    andi.b #${mask:02X}, d1\n    cmp.b (a1), d1\n    beq.w {full_lbl}"
+        );
+        if esz > 0 {
+            self.emit_scale_u16_d0(esz);
+            let _ = writeln!(self.asm, "    adda.l d0, a0");
+            if elem_ty.is_scalar() {
+                let v_ea = self.fmt_bss_ea(self.val_addr(fid, val));
+                let _ = writeln!(self.asm, "    lea {v_ea}, a1");
+            } else {
+                self.emit_load_ptr("a1", fid, val);
+            }
+            self.emit_copy_ptr_to_ptr("a1", "a0", esz, "d2");
+            // Reload head/tail pointer and commit `tail` after element bytes are written.
+            self.emit_load_ptr("a1", fid, queue_addr);
+            if head_off != 0 {
+                let _ = writeln!(self.asm, "    adda.l #${head_off:08X}, a1");
+            }
+        }
+        let _ = writeln!(
+            self.asm,
+            "    move.b d1, 1(a1)\n    move.b #$01, {d_ea}\n    bra.w {done_lbl}\n{full_lbl}:\n    clr.b {d_ea}\n{done_lbl}:"
+        );
+    }
+
+    pub(super) fn emit_queue_pop(
+        &mut self,
+        fid: u32,
+        dst: ValueId,
+        queue_addr: ValueId,
+        out_addr: ValueId,
+        elem_size: u16,
+        capacity: u16,
+    ) {
+        let head_off = u32::from(elem_size) * u32::from(capacity);
+        let mask = (capacity as u8).wrapping_sub(1);
+        let d_ea = self.fmt_bss_ea(self.val_addr(fid, dst));
+        let empty_lbl = self.fresh_lbl("qpop_empty");
+        let done_lbl = self.fresh_lbl("qpop_dn");
+        self.emit_load_ptr("a0", fid, queue_addr);
+        let _ = writeln!(self.asm, "    movea.l a0, a1");
+        if head_off != 0 {
+            let _ = writeln!(self.asm, "    adda.l #${head_off:08X}, a1");
+        }
+        let _ = writeln!(
+            self.asm,
+            "    moveq #0, d0\n    move.b (a1), d0\n    cmp.b 1(a1), d0\n    beq.w {empty_lbl}\n    move.b d0, d1\n    addq.b #1, d1\n    andi.b #${mask:02X}, d1"
+        );
+        if elem_size > 0 {
+            self.emit_scale_u16_d0(elem_size);
+            let _ = writeln!(self.asm, "    adda.l d0, a0");
+            self.emit_load_ptr("a1", fid, out_addr);
+            self.emit_copy_ptr_to_ptr("a0", "a1", elem_size, "d2");
+            // Reload head/tail pointer and commit `head` after element bytes are read.
+            self.emit_load_ptr("a1", fid, queue_addr);
+            if head_off != 0 {
+                let _ = writeln!(self.asm, "    adda.l #${head_off:08X}, a1");
+            }
+        }
+        let _ = writeln!(
+            self.asm,
+            "    move.b d1, (a1)\n    move.b #$01, {d_ea}\n    bra.w {done_lbl}\n{empty_lbl}:\n    clr.b {d_ea}\n{done_lbl}:"
+        );
+    }
+
+    pub(super) fn emit_queue_is_empty(
+        &mut self,
+        fid: u32,
+        dst: ValueId,
+        queue_addr: ValueId,
+        elem_size: u16,
+        capacity: u16,
+    ) {
+        let head_off = u32::from(elem_size) * u32::from(capacity);
+        let d_ea = self.fmt_bss_ea(self.val_addr(fid, dst));
+        let eq_lbl = self.fresh_lbl("qemp_eq");
+        let done_lbl = self.fresh_lbl("qemp_dn");
+        self.emit_load_ptr("a0", fid, queue_addr);
+        if head_off != 0 {
+            let _ = writeln!(self.asm, "    adda.l #${head_off:08X}, a0");
+        }
+        let _ = writeln!(
+            self.asm,
+            "    move.b (a0), d0\n    cmp.b 1(a0), d0\n    beq.w {eq_lbl}\n    clr.b {d_ea}\n    bra.w {done_lbl}\n{eq_lbl}:\n    move.b #$01, {d_ea}\n{done_lbl}:"
+        );
+    }
+
+    pub(super) fn emit_queue_len(
+        &mut self,
+        fid: u32,
+        dst: ValueId,
+        queue_addr: ValueId,
+        elem_size: u16,
+        capacity: u16,
+    ) {
+        let head_off = u32::from(elem_size) * u32::from(capacity);
+        let mask = (capacity as u8).wrapping_sub(1);
+        let d_ea = self.fmt_bss_ea(self.val_addr(fid, dst));
+        self.emit_load_ptr("a0", fid, queue_addr);
+        if head_off != 0 {
+            let _ = writeln!(self.asm, "    adda.l #${head_off:08X}, a0");
+        }
+        let _ = writeln!(
+            self.asm,
+            "    move.b 1(a0), d0\n    sub.b (a0), d0\n    andi.b #${mask:02X}, d0\n    move.b d0, {d_ea}"
+        );
+    }
+
+    pub(super) fn emit_delay_cycles(&mut self, cycles: u32) {
+        if cycles == 0 {
+            return;
+        }
+        if cycles <= 28 {
+            for _ in 0..cycles.div_ceil(4) {
+                let _ = writeln!(self.asm, "    nop");
+            }
+        } else if cycles <= 655_372 {
+            // move.w #k, d0 (8T) + k*10T + 14T = 22 + 10*k cycles.
+            let k = (cycles - 22) / 10;
+            let rem = cycles - (22 + 10 * k);
+            let lbl = self.fresh_lbl("dly");
+            let _ = writeln!(
+                self.asm,
+                "    move.w #${:04X}, d0\n{lbl}:\n    dbra d0, {lbl}",
+                k as u16
+            );
+            for _ in 0..rem.div_ceil(4) {
+                let _ = writeln!(self.asm, "    nop");
+            }
+        } else {
+            // move.l #count, d0 (12T) + count * (subq.l #1 (8T) + bne.w (10T))
+            let count = (cycles - 12).div_ceil(18).max(1);
+            let lbl = self.fresh_lbl("dly32");
+            let _ = writeln!(
+                self.asm,
+                "    move.l #${count:08X}, d0\n{lbl}:\n    subq.l #1, d0\n    bne.w {lbl}"
+            );
+        }
+    }
+}
