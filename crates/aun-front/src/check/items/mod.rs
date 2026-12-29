@@ -482,6 +482,7 @@ impl Checker {
                     ("size".into(), u16t, 4),
                 ],
                 size: 6,
+                align: 1,
                 export_asm_layout: None,
             });
         }
@@ -497,6 +498,7 @@ impl Checker {
                         name: s.name.clone(),
                         fields: Vec::new(),
                         size: 0,
+                        align: 1,
                         export_asm_layout,
                     });
                 }

@@ -105,6 +105,7 @@ impl RuntimeNeeds {
 pub(super) struct Codegen<'a> {
     pub(super) program: &'a IrProgram,
     pub(super) layout: &'a LayoutM68k,
+    pub(super) even_params: &'a mem::ProgramEvenParams,
     pub(super) opts: &'a CompileOptions,
     pub(super) asm: String,
     pub(super) fn_jump_tables: String,
@@ -133,20 +134,23 @@ impl<'a> Codegen<'a> {
     fn new(
         program: &'a aun_ir::pipeline::PreparedIr,
         layout: &'a LayoutM68k,
+        even_params: &'a mem::ProgramEvenParams,
         opts: &'a CompileOptions,
     ) -> Self {
-        Self::new_raw(program.as_program(), layout, opts, None)
+        Self::new_raw(program.as_program(), layout, even_params, opts, None)
     }
 
     fn new_raw(
         program: &'a IrProgram,
         layout: &'a LayoutM68k,
+        even_params: &'a mem::ProgramEvenParams,
         opts: &'a CompileOptions,
         lbl_scope: Option<u32>,
     ) -> Self {
         Self {
             program,
             layout,
+            even_params,
             opts,
             asm: String::new(),
             fn_jump_tables: String::new(),
@@ -722,10 +726,11 @@ impl<'a> Codegen<'a> {
             aun_ir::timings::phase_detail("m68k::codegen", || format!("{} fns", fids.len()));
         let program = self.program;
         let layout = self.layout;
+        let even_params = self.even_params;
         let opts = self.opts;
         let parts: Vec<Result<(String, RuntimeNeeds), String>> =
             aun_ir::parallel::par_map_indexed(&fids, |_, &fid| {
-                let mut local = Codegen::new_raw(program, layout, opts, Some(fid));
+                let mut local = Codegen::new_raw(program, layout, even_params, opts, Some(fid));
                 local.emit_function(fid)?;
                 Ok((local.asm, local.runtime_needs))
             });
@@ -834,10 +839,11 @@ impl<'a> Codegen<'a> {
             aun_ir::timings::phase_detail("m68k::codegen", || format!("{} fns", fids.len()));
         let program = self.program;
         let layout = self.layout;
+        let even_params = self.even_params;
         let opts = self.opts;
         let parts: Vec<Result<(String, RuntimeNeeds), String>> =
             aun_ir::parallel::par_map_indexed(&fids, |_, &fid| {
-                let mut local = Codegen::new_raw(program, layout, opts, Some(fid));
+                let mut local = Codegen::new_raw(program, layout, even_params, opts, Some(fid));
                 local.emit_function(fid)?;
                 Ok((local.asm, local.runtime_needs))
             });
@@ -944,35 +950,7 @@ impl<'a> Codegen<'a> {
         // before cross-block register allocation so callee-saved `a6`/`a4` can pin hot base
         // pointers (e.g. `&mut self`) and exclude those slots from `d3..d7` (#993).
         let phi_copies: PhiCopyMap = aun_ir::codegen_util::collect_phi_copies(self.program, f);
-        self.fn_consts = aun_ir::regalloc::collect_fn_consts(
-            self.program,
-            f,
-            4,
-            &std::collections::HashSet::new(),
-        );
-        // Propagate 32-bit constant casts (e.g. `0x00E8E007u32 as &mut u8` MMIO pointers)
-        // into `fn_consts` so they fold into immediate `movea.l #$..., a0` without `.bss`
-        // temp store+reload (#999).
-        for bb in &f.blocks {
-            for inst in &bb.insts {
-                if let IrInst::Cast {
-                    dst,
-                    val,
-                    from_ty,
-                    to_ty,
-                } = inst
-                    && type_size(self.program, from_ty) == 4
-                    && type_size(self.program, to_ty) == 4
-                    && matches!(
-                        to_ty,
-                        IrType::Ref { .. } | IrType::Int(IntType::U32 | IntType::I32)
-                    )
-                    && let Some(&(c, _)) = self.fn_consts.get(val)
-                {
-                    self.fn_consts.insert(*dst, (c, 4));
-                }
-            }
-        }
+        self.fn_consts = mem::collect_m68k_fn_consts(self.program, f);
         self.elided_consts.clear();
         self.fn_val_regs.clear();
         self.fn_remat_addrs.clear();
@@ -2295,7 +2273,8 @@ fn prepare_m68k_mir(program: &IrProgram, opts: &CompileOptions) -> aun_ir::pipel
 pub fn compile(program: &IrProgram, opts: CompileOptions) -> Result<M68kOutput, String> {
     let prog = prepare_m68k_mir(program, &opts);
     let layout = compute_layout(&prog, opts.code_origin, opts.x68k_exec)?;
-    let mut cg = Codegen::new(&prog, &layout, &opts);
+    let even_params = mem::compute_program_even_params(&prog, &layout);
+    let mut cg = Codegen::new(&prog, &layout, &even_params, &opts);
     cg.emit_program()?;
     let asm = crate::peephole::optimize_asm(&cg.asm);
     let assembled = assemble_m68k(

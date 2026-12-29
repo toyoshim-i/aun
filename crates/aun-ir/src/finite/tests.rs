@@ -884,6 +884,7 @@ fn issue971_state_private_helper_and_export_asm_layout_soundness() {
             name: "Stage5BState".into(),
             fields: vec![("atk_mode".into(), u8t.clone(), 0)],
             size: 1,
+            align: 1,
             export_asm_layout: None,
         });
         p.machines.push(MachineDef {
@@ -1044,6 +1045,7 @@ fn issue973_subfield_scoped_invalidation_and_struct_nested_array_tracking() {
             name: "Proj".into(),
             fields: vec![("st".into(), u8t.clone(), 0), ("x".into(), u8t.clone(), 1)],
             size: 2,
+            align: 1,
             export_asm_layout: None,
         });
         // struct State { mode: u8 (0), a: u8 (1), b: u8 (2), buf: [u8; 4] (3..7), proj: [Proj; 4] (7..15) }
@@ -1065,6 +1067,7 @@ fn issue973_subfield_scoped_invalidation_and_struct_nested_array_tracking() {
                 ("proj".into(), proj_arr.clone(), 7),
             ],
             size: 15,
+            align: 1,
             export_asm_layout: None,
         });
         p.globals.push(IrGlobal {
@@ -1402,6 +1405,7 @@ fn issue989_bool_fixed_sibling_stores_per_param_escape_and_scalar_enum_param_sto
             name: "Sub".into(),
             fields: vec![("x".into(), q8_8.clone(), 0)],
             size: 2,
+            align: 1,
             export_asm_layout: None,
         });
         // struct State { flag: bool @ 0, mode: u8 @ 1, sub: Sub @ 2..4, arr: [Sub; 2] @ 4..8 } (size 8)
@@ -1422,6 +1426,7 @@ fn issue989_bool_fixed_sibling_stores_per_param_escape_and_scalar_enum_param_sto
                 ),
             ],
             size: 8,
+            align: 1,
             export_asm_layout: None,
         });
         let st_ty = IrType::Struct(1);

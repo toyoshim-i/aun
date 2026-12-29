@@ -500,6 +500,7 @@ fn make_ball_struct() -> StructDef {
             ("flag".into(), IrType::Int(IntType::U8), 12),
         ],
         size: 13,
+        align: 1,
         export_asm_layout: None,
     }
 }

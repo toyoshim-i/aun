@@ -864,3 +864,157 @@ fn m68k_e2e_issue1008_inlines_small_leaf_and_hot_helpers_without_mir_outlining()
     vm.load_x68k_x(x, 0x0003_0000).expect("load #1008 .X");
     assert_eq!(vm.run(500_000), StopReason::DosExit(0));
 }
+
+#[test]
+fn m68k_e2e_issue1009_propagates_even_alignment_onto_ref_params_and_protects_odd_callers() {
+    // Regression for #1009:
+    // 1. Even-aligned `&mut T` parameters (proven whole-program across callers or via
+    //    `#[align(4)]` on address-taken functions) emit direct `move.l`/`or.l` accesses
+    //    for `self.bitmap: u32` and `self.bitmap[word]: u32` with zero byte-copy loops.
+    // 2. When a packed odd-offset struct field (`offset = 1`) is passed as `&mut T`,
+    //    the interprocedural proof rejects evenness and falls back to byte copies without
+    //    triggering a 68000 Address Error trap in `M68kVm`.
+    let src = r#"
+        target x68000 : m68k {
+            space Ram @ 0x000000..0x1FFFFF;
+            stack UserStack @ 0x000000..0x003FFF;
+        }
+
+        pub struct TextDirty {
+            bitmap: u32,
+            count: u16,
+        }
+
+        pub struct HiresDirty {
+            bitmap: [u32; 8],
+            count: u16,
+        }
+
+        pub struct OddHost {
+            pad: u8,
+            dirty: TextDirty,
+        }
+
+        #[align(4)]
+        pub struct AlignedDirty {
+            bitmap: u32,
+        }
+
+        static mut TEXT_DIRTY: TextDirty = TextDirty { bitmap: 0u32, count: 0u16 };
+        static mut HIRES_DIRTY: HiresDirty = HiresDirty { bitmap: [0u32; 8], count: 0u16 };
+        static mut ODD_HOST: OddHost = OddHost {
+            pad: 0xAAu8,
+            dirty: TextDirty { bitmap: 0u32, count: 0u16 },
+        };
+        static mut ALIGNED_DIRTY: AlignedDirty = AlignedDirty { bitmap: 0u32 };
+
+        #[inline(never)]
+        pub fn text_dirty_mark(d: &mut TextDirty, row: u8) {
+            let bit: u32 = 1u32 << (row as u32);
+            if (d.bitmap & bit) == 0u32 {
+                d.bitmap = d.bitmap | bit;
+                d.count = d.count +% 1u16;
+            }
+        }
+
+        #[inline(never)]
+        pub fn hires_dirty_mark(d: &mut HiresDirty, word: u8, bit: u32) {
+            if (d.bitmap[word] & bit) == 0u32 {
+                d.bitmap[word] = d.bitmap[word] | bit;
+                d.count = d.count +% 1u16;
+            }
+        }
+
+        #[inline(never)]
+        pub fn odd_dirty_mark(d: &mut TextDirty, row: u8) {
+            let bit: u32 = 1u32 << (row as u32);
+            if (d.bitmap & bit) == 0u32 {
+                d.bitmap = d.bitmap | bit;
+                d.count = d.count +% 1u16;
+            }
+        }
+
+        #[inline(never)]
+        pub fn aligned_dirty_mark(d: &mut AlignedDirty, bit: u32) {
+            d.bitmap = d.bitmap | bit;
+        }
+
+        pub fn main() -> u16 {
+            text_dirty_mark(&mut TEXT_DIRTY, 3u8);
+            text_dirty_mark(&mut TEXT_DIRTY, 3u8);
+            text_dirty_mark(&mut TEXT_DIRTY, 17u8);
+            if TEXT_DIRTY.bitmap != ((1u32 << 3u32) | (1u32 << 17u32)) || TEXT_DIRTY.count != 2u16 {
+                return 1u16;
+            }
+
+            hires_dirty_mark(&mut HIRES_DIRTY, 2u8, 0x0001_0004u32);
+            hires_dirty_mark(&mut HIRES_DIRTY, 2u8, 0x0001_0004u32);
+            hires_dirty_mark(&mut HIRES_DIRTY, 5u8, 0x8000_0001u32);
+            if HIRES_DIRTY.bitmap[2] != 0x0001_0004u32
+                || HIRES_DIRTY.bitmap[5] != 0x8000_0001u32
+                || HIRES_DIRTY.count != 2u16
+            {
+                return 2u16;
+            }
+
+            // Odd-aligned packed struct field must NOT fault on 68000!
+            odd_dirty_mark(&mut ODD_HOST.dirty, 5u8);
+            if ODD_HOST.pad != 0xAAu8 || ODD_HOST.dirty.bitmap != 32u32 || ODD_HOST.dirty.count != 1u16 {
+                return 3u16;
+            }
+
+            // Address-taken indirect call on `#[align(4)]` struct still uses direct move.l/or.l!
+            let f: fn(&mut AlignedDirty, u32) = aligned_dirty_mark;
+            f(&mut ALIGNED_DIRTY, 0x1234_5678u32);
+            if ALIGNED_DIRTY.bitmap != 0x1234_5678u32 {
+                return 4u16;
+            }
+            0u16
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile #1009");
+    let mut opts = CompileOptions::release();
+    opts.x68k_exec = true;
+    opts.code_origin = 0;
+    let out = compile_m68k(&prog, opts).expect("compile #1009");
+
+    let extract_fn = |name: &str| -> &str {
+        let start = out.asm_listing.find(name).unwrap_or_else(|| {
+            panic!("missing `{name}` in listing:\n{}", out.asm_listing);
+        });
+        let rest = &out.asm_listing[start..];
+        let end = rest
+            .find("\n    .align 2")
+            .map(|off| start + off)
+            .unwrap_or(out.asm_listing.len());
+        &out.asm_listing[start..end]
+    };
+
+    for name in [
+        "__fn_text_dirty_mark:",
+        "__fn_hires_dirty_mark:",
+        "__fn_aligned_dirty_mark:",
+    ] {
+        let body = extract_fn(name);
+        assert!(
+            !body.contains("move.b (a0)+, (a1)+") && !body.contains("move.b (a1)+, (a0)+"),
+            "#1009 `{name}` should use direct 32-bit word/long accesses without byte-copy loops:\n{body}"
+        );
+    }
+    let odd_body = extract_fn("__fn_odd_dirty_mark:");
+    assert!(
+        odd_body.contains("move.b (a0)+, (a1)+") || odd_body.contains("move.b (a1)+, (a0)+"),
+        "#1009 odd-offset caller must keep safe byte-wise fallback in `odd_dirty_mark`:\n{odd_body}"
+    );
+
+    let x = out.x68k_x.as_ref().expect("x68k_x");
+    for load_base in [0x0001_0000u32, 0x0004_0000u32] {
+        let mut vm = M68kVm::new();
+        vm.load_x68k_x(x, load_base).expect("load #1009 .X");
+        assert_eq!(
+            vm.run(500_000),
+            StopReason::DosExit(0),
+            "#1009 relocated execution failed at load_base=0x{load_base:08X}"
+        );
+    }
+}

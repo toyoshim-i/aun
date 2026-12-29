@@ -168,6 +168,7 @@ fn issue638_schedule_preserves_ascending_field_loads_before_call_barrier() {
             ("sin_a".into(), i16t.clone(), 2),
         ],
         size: 4,
+        align: 1,
         export_asm_layout: None,
     }];
     let mut func = IrFunction {

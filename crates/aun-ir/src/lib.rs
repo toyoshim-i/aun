@@ -336,6 +336,8 @@ pub struct StructDef {
     pub name: String,
     pub fields: Vec<(String, IrType, u16)>,
     pub size: u16,
+    /// Explicit minimum alignment (`>= 1`) declared via `#[align(N)]` on the struct or its fields.
+    pub align: u16,
     pub export_asm_layout: Option<String>,
 }
 

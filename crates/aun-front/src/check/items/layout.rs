@@ -357,6 +357,7 @@ impl Checker {
         let def = &mut self.program.structs[id as usize];
         def.fields = fields;
         def.size = offset.min(u32::from(u16::MAX)) as u16;
+        def.align = max_align.max(1);
     }
 
     fn layout_machine_item(

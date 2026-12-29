@@ -1579,6 +1579,7 @@ mod tests {
                 ("hi".into(), IrType::Int(IntType::U8), 1),
             ],
             size: 2,
+            align: 1,
             export_asm_layout: None,
         }
     }
