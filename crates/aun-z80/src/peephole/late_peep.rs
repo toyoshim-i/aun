@@ -1247,7 +1247,7 @@ pub(super) fn try_fold_cmp_swap_or_page_add(
                             break;
                         }
                         let eff = inst.effects();
-                        if eff.is_reg_opaque()
+                        if !eff.preserves_gpr_axis()
                             || eff.writes.intersects(RegSet::r16(Reg16::HL))
                             || matches!(
                                 inst,
@@ -1808,7 +1808,7 @@ fn fold_hl_spill_to_ex_de_hl(
                             break;
                         }
                         let eff = inst.effects();
-                        if eff.is_reg_opaque()
+                        if !eff.preserves_gpr_axis()
                             || eff.flow != ControlFlow::Next
                             || eff.reads.intersects(de_mask)
                             || eff.writes.intersects(de_mask)
@@ -2053,7 +2053,9 @@ fn fold_unrolled_strided_hl_chain(
                             break;
                         }
                         let eff = inst.effects();
-                        if eff.is_reg_opaque() || eff.writes.intersects(RegSet::r16(Reg16::HL)) {
+                        if !eff.preserves_gpr_axis()
+                            || eff.writes.intersects(RegSet::r16(Reg16::HL))
+                        {
                             stage0_ok = false;
                             break;
                         }
@@ -2235,7 +2237,7 @@ fn fold_unrolled_strided_hl_chain(
                             }
                             // After `add hl, de`: allow reading `(hl)` but no writes to HL/DE or reads of DE.
                             let eff = inst.effects();
-                            if eff.is_reg_opaque()
+                            if !eff.preserves_gpr_axis()
                                 || eff.flow != ControlFlow::Next
                                 || eff.writes.intersects(RegSet::r16(Reg16::HL))
                                 || eff.reads.intersects(RegSet::r16(Reg16::DE))

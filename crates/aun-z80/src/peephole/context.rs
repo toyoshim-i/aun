@@ -5,15 +5,15 @@
 //! base resolution in [`PeepholeFnContext`] so passes avoid repeated `rule_view` / span scans.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use super::index_copy::{collect_fn_spans, known_runtime_call_abi};
 use super::liveness::{build_label_pos, is_overwritten_on_entry};
 use super::{RuleKind, detect_uchiguri_base, rule_view};
 use crate::lir::{
-    ControlFlow, LirInst, LirItem, LirLine, LirRegion, MemoryAddress, MemoryKind, Reg8, Reg16,
-    RegSet, SymExpr,
+    ControlFlow, InstEffects, LirInst, LirItem, LirLine, LirRegion, MemoryAddress, MemoryKind,
+    Reg8, Reg16, RegSet, SymExpr,
 };
 
 /// Whole-module callee clobber, register-preservation, and entry-dead-register summaries
@@ -301,6 +301,240 @@ pub(super) fn sym_overlaps_word(line: &LirLine, sym: &SymExpr) -> bool {
     super::line_overlaps_ram_span(line, sym, 2, None)
 }
 
+/// Verifies that `lines[fn_start..fn_end]` is provably bank-balanced along every intra-function
+/// control-flow path and returns the pre-instruction `(af_swapped, gpr_swapped)` parity state for
+/// each line in `fn_start..fn_end` (indexed by `idx - fn_start`).
+///
+/// Returns `None` conservatively if the function contains `Raw`/inline assembly/directives,
+/// conflicting bank parity at any CFG merge, or any `call`/`ret`/`reti`/`retn`/`jp (rr)`/external
+/// jump/fallthrough with either bank swapped.
+fn verify_fn_bank_parity(
+    lines: &[LirLine],
+    fn_start: usize,
+    fn_end: usize,
+) -> Option<Vec<(bool, bool)>> {
+    if fn_start >= fn_end {
+        return Some(Vec::new());
+    }
+    let n = fn_end - fn_start;
+    let mut has_bank_switch = false;
+    for line in &lines[fn_start..fn_end] {
+        if line.inline_asm
+            || matches!(line.annotations.region, Some(LirRegion::AsmBegin))
+            || matches!(line.item, LirItem::Region(LirRegion::AsmBegin))
+        {
+            return None;
+        }
+        match &line.item {
+            LirItem::Inst(LirInst::Raw(_))
+            | LirItem::DataBytes(_)
+            | LirItem::DataWords(_)
+            | LirItem::Org(_)
+            | LirItem::Bndry(_)
+            | LirItem::Equ(_, _) => return None,
+            LirItem::Inst(LirInst::ExAf | LirInst::Exx) => has_bank_switch = true,
+            _ => {}
+        }
+    }
+    if !has_bank_switch {
+        return Some(vec![(false, false); n]);
+    }
+
+    let mut label_pos: HashMap<&str, usize> = HashMap::new();
+    let mut n_blocks = 1usize;
+    for (r, line) in lines[fn_start..fn_end].iter().enumerate() {
+        match &line.item {
+            LirItem::Label(lbl) => {
+                label_pos.insert(lbl.as_str(), r);
+                n_blocks += 1;
+            }
+            LirItem::Inst(
+                LirInst::Jp { .. }
+                | LirInst::Jr { .. }
+                | LirInst::Djnz(_)
+                | LirInst::Ret(_)
+                | LirInst::Reti
+                | LirInst::Retn
+                | LirInst::JpInd(_)
+                | LirInst::Halt,
+            ) => {
+                n_blocks += 1;
+            }
+            _ => {}
+        }
+    }
+
+    let max_iters = n_blocks.saturating_mul(8);
+    let mut visited: Vec<Option<(bool, bool)>> = vec![None; n];
+    let mut worklist: VecDeque<usize> = VecDeque::new();
+    let mut iters = 0usize;
+
+    let run_worklist = |seed_r: usize,
+                        visited: &mut [Option<(bool, bool)>],
+                        worklist: &mut VecDeque<usize>,
+                        iters: &mut usize|
+     -> bool {
+        visited[seed_r] = Some((false, false));
+        worklist.push_back(seed_r);
+        while let Some(mut r) = worklist.pop_front() {
+            *iters += 1;
+            if *iters > max_iters {
+                return false;
+            }
+            let mut state = visited[r].expect("worklist entry must be initialized");
+            loop {
+                let line = &lines[fn_start + r];
+                let mut falls_through = true;
+                match &line.item {
+                    LirItem::Blank
+                    | LirItem::Comment(_)
+                    | LirItem::Label(_)
+                    | LirItem::Region(_) => {}
+                    LirItem::Inst(inst) => match inst {
+                        LirInst::Raw(_) => return false,
+                        LirInst::ExAf => state.0 = !state.0,
+                        LirInst::Exx => state.1 = !state.1,
+                        LirInst::Call { .. } => {
+                            if state.0 || state.1 {
+                                return false;
+                            }
+                        }
+                        LirInst::Ret(cond) => {
+                            if state.0 || state.1 {
+                                return false;
+                            }
+                            if cond.is_none() {
+                                falls_through = false;
+                            }
+                        }
+                        LirInst::Reti | LirInst::Retn | LirInst::JpInd(_) | LirInst::Halt => {
+                            if state.0 || state.1 {
+                                return false;
+                            }
+                            falls_through = false;
+                        }
+                        LirInst::Jp { cond, target } | LirInst::Jr { cond, target } => {
+                            if let Some(&t_r) = label_pos.get(target.as_str()) {
+                                match visited[t_r] {
+                                    None => {
+                                        visited[t_r] = Some(state);
+                                        worklist.push_back(t_r);
+                                    }
+                                    Some(prev) if prev != state => return false,
+                                    Some(_) => {}
+                                }
+                            } else if state.0 || state.1 {
+                                return false;
+                            }
+                            if cond.is_none() {
+                                falls_through = false;
+                            }
+                        }
+                        LirInst::Djnz(target) => {
+                            if let Some(&t_r) = label_pos.get(target.as_str()) {
+                                match visited[t_r] {
+                                    None => {
+                                        visited[t_r] = Some(state);
+                                        worklist.push_back(t_r);
+                                    }
+                                    Some(prev) if prev != state => return false,
+                                    Some(_) => {}
+                                }
+                            } else if state.0 || state.1 {
+                                return false;
+                            }
+                        }
+                        _ => {}
+                    },
+                    _ => return false,
+                }
+
+                if !falls_through {
+                    break;
+                }
+                let next_r = r + 1;
+                if next_r == n {
+                    if state.0 || state.1 {
+                        return false;
+                    }
+                    break;
+                }
+                match visited[next_r] {
+                    None => {
+                        visited[next_r] = Some(state);
+                        r = next_r;
+                    }
+                    Some(prev) if prev != state => return false,
+                    Some(_) => break,
+                }
+            }
+        }
+        true
+    };
+
+    if !run_worklist(0, &mut visited, &mut worklist, &mut iters) {
+        return None;
+    }
+    // Also verify any unvisited intra-function labels (e.g. jump-table targets) from the
+    // ABI-balanced `(false, false)` state, and reject any remaining unvisited bank switches.
+    for r in 0..n {
+        if visited[r].is_none()
+            && matches!(lines[fn_start + r].item, LirItem::Label(_))
+            && !run_worklist(r, &mut visited, &mut worklist, &mut iters)
+        {
+            return None;
+        }
+    }
+    for (r, line) in lines[fn_start..fn_end].iter().enumerate() {
+        if visited[r].is_none() && matches!(line.item, LirItem::Inst(LirInst::ExAf | LirInst::Exx))
+        {
+            return None;
+        }
+    }
+
+    Some(
+        visited
+            .into_iter()
+            .map(|s| s.unwrap_or((false, false)))
+            .collect(),
+    )
+}
+
+/// Projects instruction register reads/writes onto the caller-visible Main register bank under a
+/// proven balanced `(af_swapped, gpr_swapped)` parity state. `IX`, `IY`, and `SP` are shared
+/// across both banks and are never masked.
+fn main_bank_reads_writes(
+    eff: InstEffects<'_>,
+    af_swapped: bool,
+    gpr_swapped: bool,
+) -> (RegSet, RegSet) {
+    if eff.is_bank_switch() {
+        return (RegSet::NONE, RegSet::NONE);
+    }
+    let mut reads = eff.reads;
+    let mut writes = eff.writes;
+    if gpr_swapped {
+        let gpr = RegSet::r16(Reg16::BC) | RegSet::r16(Reg16::DE) | RegSet::r16(Reg16::HL);
+        reads = reads.without(gpr);
+        writes = writes.without(gpr);
+    }
+    if af_swapped {
+        let af = RegSet::r8(Reg8::A);
+        reads = reads.without(af);
+        writes = writes.without(af);
+    }
+    (reads, writes)
+}
+
+/// Axis-specific bank preservation predicate used when whole-function bank parity is unknown.
+fn inst_preserves_reg_axis(eff: InstEffects<'_>, reg: Reg16) -> bool {
+    match reg {
+        Reg16::IX | Reg16::IY | Reg16::SP => eff.preserves_shared_regs(),
+        Reg16::BC | Reg16::DE | Reg16::HL => eff.preserves_gpr_axis(),
+        Reg16::AF => eff.preserves_af_axis(),
+    }
+}
+
 /// Returns `true` if `target` (looked up in the current chunk or active whole-module summaries)
 /// provably preserves 16-bit register `reg`.
 pub(super) fn local_fn_preserves_reg(
@@ -314,6 +548,7 @@ pub(super) fn local_fn_preserves_reg(
         return callee_preserves_reg(target, reg);
     };
     let mask = RegSet::r16(reg);
+    let parity = verify_fn_bank_parity(lines, fs, fe);
     for idx in (fs + 1)..fe {
         if is_non_volatile_barrier(&lines[idx]) || lines[idx].inline_asm {
             return false;
@@ -335,11 +570,22 @@ pub(super) fn local_fn_preserves_reg(
                     continue;
                 }
                 let eff = inst.effects();
-                if eff.is_reg_opaque()
-                    || !matches!(eff.flow, ControlFlow::Next | ControlFlow::Branch { .. })
-                    || eff.reads.intersects(mask)
-                    || eff.writes.intersects(mask)
-                {
+                if !matches!(eff.flow, ControlFlow::Next | ControlFlow::Branch { .. }) {
+                    return false;
+                }
+                let (reads, writes) = if let Some(states) = &parity {
+                    if eff.is_truly_opaque() {
+                        return false;
+                    }
+                    let (af_sw, gpr_sw) = states[idx - fs];
+                    main_bank_reads_writes(eff, af_sw, gpr_sw)
+                } else {
+                    if !inst_preserves_reg_axis(eff, reg) {
+                        return false;
+                    }
+                    (eff.reads, eff.writes)
+                };
+                if reads.intersects(mask) || writes.intersects(mask) {
                     return false;
                 }
             }
@@ -460,6 +706,7 @@ pub(super) fn compute_module_callee_summaries(
         if !last_inst_terminates && fi + 1 < fn_spans.len() {
             continue;
         }
+        let parity = verify_fn_bank_parity(lines, fs, fe);
         let mut preserved = RegSet::NONE;
         for reg in check_regs {
             let mask = RegSet::r16(reg);
@@ -506,10 +753,21 @@ pub(super) fn compute_module_callee_summaries(
                             break;
                         }
                         let eff = inst.effects();
-                        if eff.is_reg_opaque()
-                            || eff.reads.intersects(mask)
-                            || eff.writes.intersects(mask)
-                        {
+                        let (reads, writes) = if let Some(states) = &parity {
+                            if eff.is_truly_opaque() {
+                                ok = false;
+                                break;
+                            }
+                            let (af_sw, gpr_sw) = states[idx - fs];
+                            main_bank_reads_writes(eff, af_sw, gpr_sw)
+                        } else {
+                            if !inst_preserves_reg_axis(eff, reg) {
+                                ok = false;
+                                break;
+                            }
+                            (eff.reads, eff.writes)
+                        };
+                        if reads.intersects(mask) || writes.intersects(mask) {
                             ok = false;
                             break;
                         }
@@ -575,6 +833,7 @@ pub(super) fn compute_lir_fn_clobbers<'a>(
             }
         }
 
+        let parity = verify_fn_bank_parity(lines, s, e);
         let mut clob = RegSet::NONE;
         let mut calls: Vec<&'a str> = Vec::new();
         let mut in_asm = false;
@@ -619,7 +878,16 @@ pub(super) fn compute_lir_fn_clobbers<'a>(
                         }
                     }
                     LirInst::JpInd(_) => clob = all_regs,
-                    _ => clob |= inst.effects().writes,
+                    _ => {
+                        let eff = inst.effects();
+                        clob |= match &parity {
+                            Some(states) => {
+                                let (af_sw, gpr_sw) = states[idx - s];
+                                main_bank_reads_writes(eff, af_sw, gpr_sw).1
+                            }
+                            None => eff.writes,
+                        };
+                    }
                 }
             } else if matches!(kinds[idx], RuleKind::Directive) {
                 clob = all_regs;
@@ -796,7 +1064,7 @@ pub(super) fn compute_fn_no_hl_input<'a>(
                         break;
                     }
                     let eff = inst.effects();
-                    if eff.is_reg_opaque() {
+                    if !eff.preserves_gpr_axis() {
                         break;
                     }
                     if (!killed_h && eff.reads.intersects(h_mask))
@@ -820,8 +1088,10 @@ pub(super) fn compute_fn_no_hl_input<'a>(
             }
         }
         if !entry_resolved {
+            let parity = verify_fn_bank_parity(lines, s, e);
             let mut never_reads_hl = true;
-            for line in &lines[(s + 1)..e] {
+            for (offset, line) in lines[(s + 1)..e].iter().enumerate() {
+                let idx = s + 1 + offset;
                 if matches!(line.annotations.region, Some(LirRegion::AsmBegin)) {
                     never_reads_hl = false;
                     break;
@@ -848,7 +1118,21 @@ pub(super) fn compute_fn_no_hl_input<'a>(
                     }
                     LirItem::Inst(inst) => {
                         let eff = inst.effects();
-                        if eff.is_reg_opaque() || eff.reads.intersects(h_mask | l_mask) {
+                        let reads = if let Some(states) = &parity {
+                            if eff.is_truly_opaque() {
+                                never_reads_hl = false;
+                                break;
+                            }
+                            let (af_sw, gpr_sw) = states[idx - s];
+                            main_bank_reads_writes(eff, af_sw, gpr_sw).0
+                        } else {
+                            if !eff.preserves_gpr_axis() {
+                                never_reads_hl = false;
+                                break;
+                            }
+                            eff.reads
+                        };
+                        if reads.intersects(h_mask | l_mask) {
                             never_reads_hl = false;
                             break;
                         }
@@ -931,7 +1215,7 @@ pub(super) fn compute_fn_no_mem_write<'a>(
                     LirInst::JpInd(_) => w = true,
                     _ => {
                         let eff = inst.effects();
-                        if eff.is_reg_opaque() {
+                        if eff.is_truly_opaque() {
                             w = true;
                         }
                         for mem in eff.memory.into_iter().flatten() {
@@ -1000,4 +1284,191 @@ pub(super) fn compute_fn_no_mem_write<'a>(
         }
     }
     clean
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_lines(src: &str) -> Vec<LirLine> {
+        let raw: Vec<String> = src.lines().map(str::to_string).collect();
+        LirLine::parse_legacy_lines(&raw)
+    }
+
+    fn fn_span_map<'a>(
+        lines: &'a [LirLine],
+        kinds: &[RuleKind],
+    ) -> HashMap<&'a str, (usize, usize)> {
+        collect_fn_spans(lines, kinds)
+            .into_iter()
+            .filter_map(|(s, e)| match &lines[s].item {
+                LirItem::Label(lbl) => Some((lbl.as_str(), (s, e))),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn balanced_exx_callee_preserves_main_bank_and_avoids_false_clobbers() {
+        let lines = parse_lines(
+            "\
+bal_exx:
+    exx
+    ld hl, 0x1234
+    exx
+    ret ; @live=-
+bal_exx_ix:
+    exx
+    ld hl, 0x1234
+    ld ix, 0x5678
+    exx
+    ret ; @live=-
+unbal_exx:
+    exx
+    ret ; @live=-
+",
+        );
+        let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+        let spans = fn_span_map(&lines, &kinds);
+        let summaries = compute_module_callee_summaries(&lines, &HashMap::new());
+
+        // Balanced `exx; ld hl, 0x1234; exx; ret` must NOT mark Main BC/DE/HL as clobbered.
+        let main_gpr = RegSet::r16(Reg16::BC) | RegSet::r16(Reg16::DE) | RegSet::r16(Reg16::HL);
+        let clob = summaries.fn_clobbers["bal_exx"];
+        assert!(
+            !clob.intersects(main_gpr | RegSet::r8(Reg8::A)),
+            "balanced exx must not falsely clobber Main BC/DE/HL/A: {clob:?}"
+        );
+        let pres = summaries.fn_preserves_regs["bal_exx"];
+        assert!(pres.contains(RegSet::r16(Reg16::HL)));
+        assert!(pres.contains(RegSet::r16(Reg16::IX)));
+        assert!(pres.contains(RegSet::r16(Reg16::IY)));
+        assert!(local_fn_preserves_reg(
+            &lines,
+            &kinds,
+            &spans,
+            "bal_exx",
+            Reg16::HL
+        ));
+        assert!(local_fn_preserves_reg(
+            &lines,
+            &kinds,
+            &spans,
+            "bal_exx",
+            Reg16::IX
+        ));
+        assert!(local_fn_preserves_reg(
+            &lines,
+            &kinds,
+            &spans,
+            "bal_exx",
+            Reg16::IY
+        ));
+        assert!(summaries.fn_no_hl_input.contains("bal_exx"));
+        assert!(summaries.fn_no_mem_write.contains("bal_exx"));
+
+        // Shared `IX` written inside balanced `exx` is still clobbered while Main `HL`/`IY` stay preserved.
+        let clob_ix = summaries.fn_clobbers["bal_exx_ix"];
+        assert!(!clob_ix.intersects(main_gpr));
+        assert!(clob_ix.contains(RegSet::r16(Reg16::IX)));
+        let pres_ix = summaries.fn_preserves_regs["bal_exx_ix"];
+        assert!(pres_ix.contains(RegSet::r16(Reg16::HL)));
+        assert!(!pres_ix.contains(RegSet::r16(Reg16::IX)));
+        assert!(pres_ix.contains(RegSet::r16(Reg16::IY)));
+
+        // Unbalanced `exx; ret` stays conservatively treated as clobbering Main BC/DE/HL
+        // and not preserving Main HL, while still preserving shared IX/IY and performing no mem write.
+        let (us, ue) = spans["unbal_exx"];
+        assert!(verify_fn_bank_parity(&lines, us, ue).is_none());
+        let uclob = summaries.fn_clobbers["unbal_exx"];
+        assert!(uclob.contains(main_gpr));
+        let upres = summaries
+            .fn_preserves_regs
+            .get("unbal_exx")
+            .copied()
+            .unwrap_or(RegSet::NONE);
+        assert!(!upres.contains(RegSet::r16(Reg16::HL)));
+        assert!(upres.contains(RegSet::r16(Reg16::IX)));
+        assert!(upres.contains(RegSet::r16(Reg16::IY)));
+        assert!(!local_fn_preserves_reg(
+            &lines,
+            &kinds,
+            &spans,
+            "unbal_exx",
+            Reg16::HL
+        ));
+        assert!(local_fn_preserves_reg(
+            &lines,
+            &kinds,
+            &spans,
+            "unbal_exx",
+            Reg16::AF
+        ));
+        assert!(!summaries.fn_no_hl_input.contains("unbal_exx"));
+        assert!(summaries.fn_no_mem_write.contains("unbal_exx"));
+    }
+
+    #[test]
+    fn balanced_ex_af_and_cfg_parity_rejections() {
+        let lines = parse_lines(
+            "\
+bal_af:
+    ex af, af'
+    ld a, 0x42
+    ex af, af'
+    ret ; @live=-
+unbal_af:
+    ex af, af'
+    ret ; @live=-
+bad_merge:
+    jr z, bad_merge_m
+    exx
+bad_merge_m:
+    exx
+    ret ; @live=-
+bad_call:
+    exx
+    call ext_helper
+    exx
+    ret ; @live=-
+",
+        );
+        let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+        let spans = fn_span_map(&lines, &kinds);
+        let summaries = compute_module_callee_summaries(&lines, &HashMap::new());
+
+        assert!(!summaries.fn_clobbers["bal_af"].intersects(RegSet::r8(Reg8::A)));
+        assert!(
+            summaries.fn_preserves_regs["bal_af"]
+                .contains(RegSet::r16(Reg16::HL) | RegSet::r16(Reg16::IX) | RegSet::r16(Reg16::IY))
+        );
+        assert!(local_fn_preserves_reg(
+            &lines,
+            &kinds,
+            &spans,
+            "bal_af",
+            Reg16::AF
+        ));
+        assert!(summaries.fn_no_hl_input.contains("bal_af"));
+        assert!(summaries.fn_no_mem_write.contains("bal_af"));
+
+        // Unbalanced `ex af, af'` clobbers A but still preserves GPR axis (HL/IX/IY) and no-HL-input.
+        assert!(summaries.fn_clobbers["unbal_af"].contains(RegSet::r8(Reg8::A)));
+        assert!(summaries.fn_preserves_regs["unbal_af"].contains(RegSet::r16(Reg16::HL)));
+        assert!(!local_fn_preserves_reg(
+            &lines,
+            &kinds,
+            &spans,
+            "unbal_af",
+            Reg16::AF
+        ));
+        assert!(summaries.fn_no_hl_input.contains("unbal_af"));
+        assert!(summaries.fn_no_mem_write.contains("unbal_af"));
+
+        // Conflicting CFG merge and `call` while swapped must reject bank parity.
+        let (ms, me) = spans["bad_merge"];
+        assert!(verify_fn_bank_parity(&lines, ms, me).is_none());
+        let (cs, ce) = spans["bad_call"];
+        assert!(verify_fn_bank_parity(&lines, cs, ce).is_none());
+    }
 }

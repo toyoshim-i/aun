@@ -58,7 +58,7 @@ pub(super) fn match_redundant_ex_de_hl(lines: &[LirLine], i: usize, limit: usize
                             .any(|r| matches!(r, Reg8::D | Reg8::E | Reg8::H | Reg8::L))
                     });
                 let flow_ok = matches!(eff.flow, crate::lir::ControlFlow::Next) || ret_cc_clean;
-                if eff.is_reg_opaque()
+                if !eff.preserves_gpr_axis()
                     || !flow_ok
                     || eff.reads.intersects(dehl)
                     || eff.writes.intersects(dehl)
@@ -1219,7 +1219,9 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                             } => {
                                 scanned += 1;
                                 let eff = next_inst.effects();
-                                if eff.is_reg_opaque() || (eff.reads.bits() & r_bit.bits()) != 0 {
+                                if !eff.preserves_gpr_axis()
+                                    || (eff.reads.bits() & r_bit.bits()) != 0
+                                {
                                     break;
                                 }
                                 match eff.flow {

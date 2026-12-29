@@ -1318,7 +1318,7 @@ pub(super) fn hoist_identical_branch_prefixes(lines: &[LirLine]) -> (Vec<LirLine
         prot
     }
 
-    fn is_hoistable_prefix_inst(inst: &LirInst, cond: Cond) -> bool {
+    fn is_hoistable_prefix_inst(inst: &LirInst, cond: Cond, af_swapped: bool) -> bool {
         if matches!(inst, LirInst::Raw(_)) {
             return false;
         }
@@ -1333,7 +1333,7 @@ pub(super) fn hoist_identical_branch_prefixes(lines: &[LirLine]) -> (Vec<LirLine
         ) {
             return false;
         }
-        !eff.flags_written.intersects(FlagSet::condition(cond))
+        af_swapped || !eff.flags_written.intersects(FlagSet::condition(cond))
     }
 
     let mut out = lines.to_vec();
@@ -1431,15 +1431,15 @@ pub(super) fn hoist_identical_branch_prefixes(lines: &[LirLine]) -> (Vec<LirLine
             }
 
             // Match maximal identical flag-preserving straight-line prefix across both arms.
-            // Balanced `ex af, af' ... ex af, af'` and `exx ... exx` pairs preserve main `F` and
-            // bank state across the prefix, so track both parities and only commit prefixes that
-            // end with `!af_swapped && !gpr_swapped`.
+            // `jp/ret cc` reads only active `F` (never GPRs), so `exx` may be hoisted even when
+            // unbalanced across the prefix; `ex af, af'` must be balanced (`!af_swapped`) at
+            // commit, and while `af_swapped` is true the branch's `F` sits untouched in shadow
+            // so flag-writing instructions in the active bank are safe to hoist.
             let mut pairs: Vec<(usize, usize)> = Vec::new();
             let mut balanced_len = 0usize;
             let mut balanced_c1 = br_idx + 1;
             let mut balanced_c2 = t_lbl_idx + 1;
             let mut af_swapped = false;
-            let mut gpr_swapped = false;
             let mut c1 = br_idx + 1;
             let mut c2 = t_lbl_idx + 1;
             loop {
@@ -1458,30 +1458,29 @@ pub(super) fn hoist_identical_branch_prefixes(lines: &[LirLine]) -> (Vec<LirLine
                         pairs.push((i1, i2));
                         c1 = i1 + 1;
                         c2 = i2 + 1;
-                        if !af_swapped && !gpr_swapped {
+                        if !af_swapped {
                             balanced_len = pairs.len();
                             balanced_c1 = c1;
                             balanced_c2 = c2;
                         }
                     }
                     (LirItem::Inst(LirInst::Exx), LirItem::Inst(LirInst::Exx)) => {
-                        gpr_swapped = !gpr_swapped;
                         pairs.push((i1, i2));
                         c1 = i1 + 1;
                         c2 = i2 + 1;
-                        if !af_swapped && !gpr_swapped {
+                        if !af_swapped {
                             balanced_len = pairs.len();
                             balanced_c1 = c1;
                             balanced_c2 = c2;
                         }
                     }
                     (LirItem::Inst(inst1), LirItem::Inst(inst2))
-                        if inst1 == inst2 && is_hoistable_prefix_inst(inst1, cond) =>
+                        if inst1 == inst2 && is_hoistable_prefix_inst(inst1, cond, af_swapped) =>
                     {
                         pairs.push((i1, i2));
                         c1 = i1 + 1;
                         c2 = i2 + 1;
-                        if !af_swapped && !gpr_swapped {
+                        if !af_swapped {
                             balanced_len = pairs.len();
                             balanced_c1 = c1;
                             balanced_c2 = c2;
@@ -2009,6 +2008,73 @@ mp_bb1:
         assert!(
             !changed_mp,
             "must not collapse multi-predecessor target block"
+        );
+
+        // 5. Bank-axis transparency: unbalanced `exx` prefix hoists (`jp/ret cc` reads only F),
+        // balanced `ex af, af'; inc a; ex af, af'` hoists (flag write hits shadow F'), while
+        // unbalanced `ex af, af'` must NOT hoist.
+        let unbal_exx = "\
+ub_exx:
+ or a
+ jr z, ub_exx_bb1
+ exx
+ ld hl, 0x1234
+ jp tgt_a
+ub_exx_bb1:
+ exx
+ ld hl, 0x1234
+ jp tgt_b";
+        let (out_exx, changed_exx) = hoist_identical_branch_prefixes(&lines(unbal_exx));
+        assert!(
+            changed_exx,
+            "unbalanced exx prefix should hoist across jr z"
+        );
+        let rendered_exx = text(out_exx);
+        assert!(
+            !rendered_exx.contains("ub_exx_bb1")
+                && rendered_exx.contains("exx\n ld hl, 0x1234\n    jp z, tgt_b\n jp tgt_a"),
+            "unexpected hoisted exx output:\n{rendered_exx}"
+        );
+
+        let bal_ex_af = "\
+b_af:
+ or a
+ jr z, b_af_bb1
+ ex af, af'
+ inc a
+ ex af, af'
+ jp tgt_a
+b_af_bb1:
+ ex af, af'
+ inc a
+ ex af, af'
+ jp tgt_b";
+        let (out_af, changed_af) = hoist_identical_branch_prefixes(&lines(bal_ex_af));
+        assert!(
+            changed_af,
+            "balanced ex af, af' wrapping Z-writing inc a should hoist across jr z"
+        );
+        let rendered_af = text(out_af);
+        assert!(
+            !rendered_af.contains("b_af_bb1") && rendered_af.matches("inc a").count() == 1,
+            "unexpected hoisted ex af, af' output:\n{rendered_af}"
+        );
+
+        let unbal_ex_af = "\
+ub_af:
+ or a
+ jr z, ub_af_bb1
+ ex af, af'
+ ld a, 1
+ jp tgt_a
+ub_af_bb1:
+ ex af, af'
+ ld a, 1
+ jp tgt_b";
+        let (_, changed_ub_af) = hoist_identical_branch_prefixes(&lines(unbal_ex_af));
+        assert!(
+            !changed_ub_af,
+            "must not hoist unbalanced ex af, af' past conditional branch"
         );
     }
 

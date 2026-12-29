@@ -28,7 +28,7 @@ fn parse_r8_cache(s: &str) -> Option<Reg8> {
 
 fn hl_written_by_inst(inst: &LirInst) -> bool {
     let eff = inst.effects();
-    eff.is_reg_opaque()
+    !eff.preserves_gpr_axis()
         || eff.writes.intersects(RegSet::r16(Reg16::HL))
         || matches!(
             eff.flow,
