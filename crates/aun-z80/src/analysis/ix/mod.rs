@@ -31,7 +31,16 @@ fn extern_call_ix_arg_supported(
 }
 
 pub(super) fn can_use_ix_in_fn(program: &IrProgram, func: &IrFunction) -> bool {
-    if func.interrupt_source.is_some() {
+    if func.interrupt_source.is_some()
+        || matches!(
+            program.target.as_ref().map(|t| t.resolved_cpu()),
+            Some(Ok(aun_ir::TargetCpu::Z80(v))) if !v.has_index_regs()
+        )
+        || program
+            .target
+            .as_ref()
+            .is_some_and(|t| t.reserved_regs.iter().any(|r| r.eq_ignore_ascii_case("ix")))
+    {
         return false;
     }
     for bb in &func.blocks {

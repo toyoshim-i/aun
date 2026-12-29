@@ -521,7 +521,12 @@ impl<'a> IselCtx<'a> {
                 site_id,
                 kind,
             } => {
-                if matches!(kind, AssertKind::Bounds) && !self.check_bounds {
+                let keep = match kind {
+                    AssertKind::User => self.check_asserts,
+                    AssertKind::Range => self.check_range,
+                    AssertKind::Bounds => self.check_bounds,
+                };
+                if !keep {
                     return Some(());
                 }
                 self.lower_assert(*cond, *site_id, insts)

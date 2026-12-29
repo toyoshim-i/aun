@@ -409,9 +409,14 @@ impl<'a> IselCtx<'a> {
         kind: Option<CheckKind>,
         insts: &mut Vec<VmirInst>,
     ) -> Option<()> {
-        if (matches!(kind, Some(CheckKind::Overflow)) && !self.check_overflow)
-            || (matches!(kind, Some(CheckKind::Bounds)) && !self.check_bounds)
-        {
+        let enabled = match kind {
+            None => true,
+            Some(CheckKind::Overflow) => self.check_overflow,
+            Some(CheckKind::Bounds) => self.check_bounds,
+            Some(CheckKind::Bank) => self.check_bank,
+            Some(CheckKind::Transition) => self.check_transitions,
+        };
+        if !enabled {
             return Some(());
         }
         if self.val_width.get(&site) != Some(&VRegWidth::W16) {

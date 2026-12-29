@@ -46,6 +46,9 @@ pub struct VmirIselOpts<'a> {
     pub check_bounds: bool,
     pub check_overflow: bool,
     pub check_transitions: bool,
+    pub check_asserts: bool,
+    pub check_range: bool,
+    pub check_bank: bool,
     pub smc_self_dropped: &'a HashSet<(u32, String)>,
     pub machine_has_boundaries: &'a [bool],
     pub use_memzero_helper: bool,
@@ -82,6 +85,9 @@ pub fn compile_mir_fn_via_vmir(
         check_bounds,
         check_overflow,
         check_transitions: check_bounds,
+        check_asserts: check_bounds,
+        check_range: check_bounds,
+        check_bank: check_bounds,
         smc_self_dropped: &empty_smc,
         machine_has_boundaries: &machine_has_boundaries,
         use_memzero_helper: false,
@@ -102,6 +108,13 @@ pub fn compile_mir_fn_via_vmir_with_opts(
     isel_opts: VmirIselOpts<'_>,
 ) -> Result<Option<(VmirCompiledFn, RegAllocStats, ShadowSwitchStats)>, String> {
     let can_use_index = cfg.has_index_regs && !(cfg.reserved_ix && cfg.reserved_iy);
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if matches!(inst, IrInst::PortBitIn { .. } | IrInst::PortBitOut { .. }) {
+                return Err("io_bit_in/io_bit_out is not supported on Z80 targets".to_string());
+            }
+        }
+    }
     if fa.uses_ix_static_fast_entry(isel_opts.check_bounds)
         && (!cfg.has_index_regs || cfg.reserved_ix)
     {
@@ -267,6 +280,9 @@ struct IselCtx<'a> {
     check_bounds: bool,
     check_overflow: bool,
     pub(super) check_transitions: bool,
+    pub(super) check_asserts: bool,
+    pub(super) check_range: bool,
+    pub(super) check_bank: bool,
     pub(super) smc_self_dropped: &'a HashSet<(u32, String)>,
     pub(super) machine_has_boundaries: &'a [bool],
     pub(super) use_memzero_helper: bool,
@@ -469,6 +485,9 @@ pub fn lower_mir_to_vmir_with_index(
         check_bounds,
         check_overflow,
         check_transitions: check_bounds,
+        check_asserts: check_bounds,
+        check_range: check_bounds,
+        check_bank: check_bounds,
         smc_self_dropped: &empty_smc,
         machine_has_boundaries: &machine_has_boundaries,
         use_memzero_helper: false,
@@ -496,7 +515,7 @@ pub fn lower_mir_to_vmir_with_opts(
     can_use_index: bool,
     save_ix_if_used: bool,
 ) -> Option<VmirFunction> {
-    if func.is_test || func.blocks.is_empty() || func.name.starts_with("__aun_bcd_") {
+    if func.is_test || func.blocks.is_empty() {
         return None;
     }
 
@@ -957,6 +976,9 @@ pub fn lower_mir_to_vmir_with_opts(
         check_bounds: isel_opts.check_bounds,
         check_overflow: isel_opts.check_overflow,
         check_transitions: isel_opts.check_transitions,
+        check_asserts: isel_opts.check_asserts,
+        check_range: isel_opts.check_range,
+        check_bank: isel_opts.check_bank,
         smc_self_dropped: isel_opts.smc_self_dropped,
         machine_has_boundaries: isel_opts.machine_has_boundaries,
         use_memzero_helper: isel_opts.use_memzero_helper,

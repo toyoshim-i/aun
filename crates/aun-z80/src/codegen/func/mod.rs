@@ -149,6 +149,10 @@ pub(super) fn emit_function(
     let program = env.program;
     let analysis = env.analysis;
     let layout = env.layout;
+    let fa = &analysis.fns[func.id as usize];
+    if super::bcd::try_emit_bcd_fast_fn(&env.opts, func, fa, layout, asm) {
+        return Ok(());
+    }
     if let Some(compiled) = analysis.vmir_fns.get(&func.id) {
         runtime_needs.record_vmir_fn(&compiled.vmir);
         let isr_frame = if func.interrupt_source.is_some() {
@@ -199,7 +203,6 @@ pub(super) fn emit_function(
         .copied()
         .unwrap_or(crate::regalloc::RegMask::BC.union(crate::regalloc::RegMask::DE));
 
-    let fa = &analysis.fns[func.id as usize];
     let isr_frame = if func.interrupt_source.is_some() {
         let features = crate::features::Z80FeatureSet::resolve(program, &env.opts)?;
         let plan = IsrFramePlan::compute(
@@ -225,74 +228,6 @@ pub(super) fn emit_function(
         emit_inst!(asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
         emit_inst!(asm, Ret).unwrap();
         return Ok(());
-    }
-    if env.opts.release
-        && !env.opts.check_overflow
-        && !func.is_pub
-        && func.interrupt_source.is_none()
-    {
-        if let Some(d_str) = func.name.strip_prefix("__aun_bcd_to_ascii_")
-            && let Ok(digits) = d_str.parse::<u8>()
-            && (1..=16).contains(&digits)
-            && func.param_count == 3
-            && fa.ix_param_slot.is_none()
-        {
-            let load_de_from = if fa.uses_reg_param1 {
-                None
-            } else {
-                let p1_addr = layout.slot_addrs[&(func.id, func.locals[1].id)];
-                Some(fmt_uchiguri_mem(layout.ram_base, p1_addr))
-            };
-            super::bcd::emit_bcd_to_ascii_fast(asm, &fname, digits, load_de_from);
-            return Ok(());
-        }
-        if let Some(d_str) = func.name.strip_prefix("__aun_bcd_digit_count_")
-            && let Ok(digits) = d_str.parse::<u8>()
-            && (1..=16).contains(&digits)
-            && func.param_count == 1
-            && fa.ix_param_slot.is_none()
-        {
-            super::bcd::emit_bcd_digit_count_fast(asm, &fname, digits);
-            return Ok(());
-        }
-        if let Some((subtract, rest)) = func
-            .name
-            .strip_prefix("__aun_bcd_add_")
-            .map(|r| (false, r))
-            .or_else(|| func.name.strip_prefix("__aun_bcd_sub_").map(|r| (true, r)))
-            && let Some((d_str, mode_str)) = rest.split_once('_')
-            && let Ok(digits) = d_str.parse::<u8>()
-            && (1..=16).contains(&digits)
-            && matches!(mode_str, "sat" | "wrap" | "checked")
-            && func.param_count == 4
-            && fa.ix_param_slot.is_none()
-            && func.locals[..3]
-                .iter()
-                .all(|l| l.ty == IrType::Int(IntType::U16))
-        {
-            let load_de_from = if fa.uses_reg_param1 {
-                None
-            } else {
-                let p1_addr = layout.slot_addrs[&(func.id, func.locals[1].id)];
-                Some(fmt_uchiguri_mem(layout.ram_base, p1_addr))
-            };
-            let load_bc_from = if fa.uses_reg_param2 {
-                None
-            } else {
-                let p2_addr = layout.slot_addrs[&(func.id, func.locals[2].id)];
-                Some(fmt_uchiguri_mem(layout.ram_base, p2_addr))
-            };
-            super::bcd::emit_bcd_add_sub_fast(
-                asm,
-                &fname,
-                digits,
-                subtract,
-                mode_str == "sat",
-                load_de_from,
-                load_bc_from,
-            );
-            return Ok(());
-        }
     }
     let ix_param_slot = fa.ix_param_slot;
     let save_ix = fa.save_ix;

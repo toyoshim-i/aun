@@ -937,7 +937,10 @@ pub(crate) fn run_vmir_wave_probing(
 
         let outcomes: Vec<WaveOutcome> = aun_ir::parallel::par_map_indexed(wave, |_, &fi| {
             let func = &program.functions[fi];
-            if func.is_test || func.blocks.is_empty() {
+            if func.is_test
+                || func.blocks.is_empty()
+                || crate::codegen::bcd::is_bcd_fast_fn(opts, func, &analysis_ref.fns[fi])
+            {
                 return WaveOutcome::Skipped { summary: None };
             }
             let fn_shadow_mask = features.fn_allowed_shadow_mask(func);
@@ -1010,6 +1013,9 @@ pub(crate) fn run_vmir_wave_probing(
                 check_bounds: opts.check_bounds,
                 check_overflow: opts.check_overflow,
                 check_transitions: opts.check_transitions,
+                check_asserts: opts.check_asserts,
+                check_range: opts.check_range,
+                check_bank: opts.check_bank,
                 smc_self_dropped: &analysis_ref.smc_self_dropped,
                 machine_has_boundaries: &machine_has_boundaries,
                 use_memzero_helper: use_memzero_helper
@@ -1237,6 +1243,9 @@ pub(crate) fn run_vmir_wave_probing(
                             check_bounds: opts.check_bounds,
                             check_overflow: opts.check_overflow,
                             check_transitions: opts.check_transitions,
+                            check_asserts: opts.check_asserts,
+                            check_range: opts.check_range,
+                            check_bank: opts.check_bank,
                             smc_self_dropped: &analysis.smc_self_dropped,
                             machine_has_boundaries: &machine_has_boundaries,
                             use_memzero_helper: use_memzero_helper

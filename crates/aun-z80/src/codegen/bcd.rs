@@ -411,6 +411,120 @@ impl EmitCtx<'_> {
     }
 }
 
+/// Returns `true` when `func` is a private BCD helper lowered directly by a hand-written Z80
+/// fast emitter (`codegen/bcd.rs`) in release/no-overflow mode.
+pub(crate) fn is_bcd_fast_fn(
+    opts: &crate::CompileOptions,
+    func: &IrFunction,
+    fa: &crate::analysis::FnAnalysis,
+) -> bool {
+    if !opts.release
+        || opts.check_overflow
+        || func.is_pub
+        || func.interrupt_source.is_some()
+        || fa.ix_param_slot.is_some()
+    {
+        return false;
+    }
+    if let Some(d_str) = func.name.strip_prefix("__aun_bcd_to_ascii_")
+        && let Ok(digits) = d_str.parse::<u8>()
+        && (1..=16).contains(&digits)
+        && func.param_count == 3
+    {
+        return true;
+    }
+    if let Some(d_str) = func.name.strip_prefix("__aun_bcd_digit_count_")
+        && let Ok(digits) = d_str.parse::<u8>()
+        && (1..=16).contains(&digits)
+        && func.param_count == 1
+    {
+        return true;
+    }
+    if let Some(rest) = func
+        .name
+        .strip_prefix("__aun_bcd_add_")
+        .or_else(|| func.name.strip_prefix("__aun_bcd_sub_"))
+        && let Some((d_str, mode_str)) = rest.split_once('_')
+        && let Ok(digits) = d_str.parse::<u8>()
+        && (1..=16).contains(&digits)
+        && matches!(mode_str, "sat" | "wrap" | "checked")
+        && func.param_count == 4
+        && func.locals[..3]
+            .iter()
+            .all(|l| l.ty == IrType::Int(IntType::U16))
+    {
+        return true;
+    }
+    false
+}
+
+/// Emits the fast hand-written Z80 BCD helper if [`is_bcd_fast_fn`] matches `func`.
+pub(super) fn try_emit_bcd_fast_fn(
+    opts: &crate::CompileOptions,
+    func: &IrFunction,
+    fa: &crate::analysis::FnAnalysis,
+    layout: &crate::uchiguri::RamLayout,
+    asm: &mut LirEmission,
+) -> bool {
+    if !is_bcd_fast_fn(opts, func, fa) {
+        return false;
+    }
+    let fname = crate::analysis::z80_sym(&func.name);
+    asm.emit_item(crate::lir::LirItem::Blank).unwrap();
+    asm.emit_item(crate::lir::LirItem::Label(fname.to_string()))
+        .unwrap();
+    if let Some(d_str) = func.name.strip_prefix("__aun_bcd_to_ascii_")
+        && let Ok(digits) = d_str.parse::<u8>()
+    {
+        let load_de_from = if fa.uses_reg_param1 {
+            None
+        } else {
+            let p1_addr = layout.slot_addrs[&(func.id, func.locals[1].id)];
+            Some(super::fmt_uchiguri_mem(layout.ram_base, p1_addr))
+        };
+        emit_bcd_to_ascii_fast(asm, &fname, digits, load_de_from);
+        return true;
+    }
+    if let Some(d_str) = func.name.strip_prefix("__aun_bcd_digit_count_")
+        && let Ok(digits) = d_str.parse::<u8>()
+    {
+        emit_bcd_digit_count_fast(asm, &fname, digits);
+        return true;
+    }
+    if let Some((subtract, rest)) = func
+        .name
+        .strip_prefix("__aun_bcd_add_")
+        .map(|r| (false, r))
+        .or_else(|| func.name.strip_prefix("__aun_bcd_sub_").map(|r| (true, r)))
+        && let Some((d_str, mode_str)) = rest.split_once('_')
+        && let Ok(digits) = d_str.parse::<u8>()
+    {
+        let load_de_from = if fa.uses_reg_param1 {
+            None
+        } else {
+            let p1_addr = layout.slot_addrs[&(func.id, func.locals[1].id)];
+            Some(super::fmt_uchiguri_mem(layout.ram_base, p1_addr))
+        };
+        let load_bc_from = if fa.uses_reg_param2 {
+            None
+        } else {
+            let p2_addr = layout.slot_addrs[&(func.id, func.locals[2].id)];
+            Some(super::fmt_uchiguri_mem(layout.ram_base, p2_addr))
+        };
+        emit_bcd_add_sub_fast(
+            asm,
+            &fname,
+            digits,
+            subtract,
+            mode_str == "sat",
+            load_de_from,
+            load_bc_from,
+        );
+        return true;
+    }
+    false
+}
+
 /// Fast register-only Z80 implementation of `__aun_bcd_to_ascii_<digits>` (release mode).
 /// Entry: `HL` = packed BCD LSB pointer, `DE` = ASCII output buffer (MSD first).
 /// Clobbers: `AF`, `BC`, `DE`, `HL`. Preserves: `IX`, `IY`.
