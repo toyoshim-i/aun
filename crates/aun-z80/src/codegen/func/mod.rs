@@ -117,7 +117,18 @@ pub(super) fn emit_function(
     let layout = env.layout;
     if let Some(compiled) = analysis.vmir_fns.get(&func.id) {
         runtime_needs.record_vmir_fn(&compiled.vmir);
-        return crate::vmir::lower::emit_vmir_compiled_fn(program, compiled, layout, asm);
+        let ovl_ctx = crate::vmir::lower::VmirOverlayCtx {
+            plan: env.plan,
+            resolved_overlay_syms: env.resolved_overlay_syms,
+            pass1_placeholders: env.pass1_placeholders,
+        };
+        return crate::vmir::lower::emit_vmir_compiled_fn_with_overlay(
+            program,
+            compiled,
+            layout,
+            Some(&ovl_ctx),
+            asm,
+        );
     }
     let scratch_base = layout
         .fn_scratch_bases

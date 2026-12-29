@@ -519,3 +519,112 @@ pub fn main() -> u8 {
         out.asm_listing
     );
 }
+
+#[test]
+fn issue1012_vmir_resident_to_overlay_direct_call_resolves_overlay_address() {
+    // Regression test for #1012: a Resident VMIR-compiled function calling a child overlay
+    // function directly must resolve the target via resolved_overlay_syms / pass1_placeholders
+    // rather than emitting an unresolved overlay symbol into the Resident binary.
+    let src = r#"
+target pc88 : z80 {
+    space MainRam @ 0x0100..0x7FFF;
+    stack MainStack @ 0xF000..0xF0FF;
+    on_swap(ops: &const [LoadOp]) => app_swap(ops);
+}
+
+fn app_swap(_ops: &const [LoadOp]) {}
+static mut RES_ACC: u8 = 0u8;
+
+#[dispatch(patchable)]
+machine Game {
+    initial Boot;
+    state Boot;
+    state Play {
+        initial System;
+        #[swap_boundary(MainRam)]
+        state System;
+    }
+    transitions {
+        Boot -> Play::System;
+        Play::System -> Boot;
+    }
+
+    on Boot {
+        fn tick(&mut self) -> u8 {
+            goto Play::System;
+            0u8
+        }
+    }
+    on Play::System {
+        #[inline(never)]
+        fn sys_stage_end(&mut self, val: u8) -> u8 {
+            val +% 7u8
+        }
+        fn tick(&mut self) -> u8 {
+            self.sys_stage_end(1u8)
+        }
+    }
+    on Play {
+        #[inline(never)]
+        #[allow_regs(AF', BC', DE', HL')]
+        fn resident_dispatch(&mut self, n: u8, seed: u8) -> u8 {
+            let mut acc: u8 = seed;
+            for i in 0u8..n {
+                acc = acc +% (i ^ 0x05u8);
+            }
+            let out: u8 = match *self {
+                Play::System(s) => s.sys_stage_end(acc),
+                _ => 0u8,
+            };
+            RES_ACC = out;
+            out
+        }
+    }
+}
+
+static mut G: Game = Game::new();
+
+pub fn main() -> u8 {
+    let _ = G.tick();
+    match G {
+        Play(p) => p.resident_dispatch(4u8, 10u8),
+        _ => 0u8,
+    }
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #1012");
+    for (tag, no_shadow) in [("default", false), ("no-shadow", true)] {
+        let opts = CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0xC000,
+            no_shadow_regs: no_shadow,
+            ..CompileOptions::release()
+        };
+        let out = aun_z80::compile_z80_with_options(&prog, &[], opts)
+            .unwrap_or_else(|e| panic!("issue #1012 ({tag}): bin compile failed: {e}"));
+        let disp_asm = slice_fn(
+            &out.asm_listing,
+            "\nGame__Play__resident_dispatch:\n",
+            "\n\n",
+        );
+        assert!(
+            !disp_asm.contains("Game__Play__System__sys_stage_end"),
+            "issue #1012 ({tag}): Resident VMIR fn must resolve overlay call to hex addr:\n{disp_asm}"
+        );
+        let ovl = out
+            .overlays
+            .iter()
+            .find(|o| o.state_name.contains("System"))
+            .expect("System overlay");
+        let stage_end_addr = ovl
+            .symbols
+            .get("Game__Play__System__sys_stage_end")
+            .copied()
+            .expect("sys_stage_end overlay symbol");
+        let hex_addr = format!("0x{stage_end_addr:04X}");
+        assert!(
+            disp_asm.contains(&hex_addr),
+            "issue #1012 ({tag}): expected resolved overlay call {hex_addr}:\n{disp_asm}"
+        );
+    }
+}

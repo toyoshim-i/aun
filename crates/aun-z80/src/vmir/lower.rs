@@ -102,6 +102,14 @@ fn emit_mov16(asm: &mut LirEmission, dst: PhysReg16, src: PhysReg16) {
     }
 }
 
+/// Overlay resolution context for Resident-to-overlay direct calls and function-address loads
+/// emitted from VMIR functions (#1012), mirroring legacy `codegen/inst/call.rs`.
+pub struct VmirOverlayCtx<'a> {
+    pub plan: &'a crate::overlay::OverlayPlan,
+    pub resolved_overlay_syms: &'a HashMap<String, u16>,
+    pub pass1_placeholders: bool,
+}
+
 /// Resolves concrete global addresses and post-regalloc *Uchiguri* frame addresses for `compiled`
 /// and lowers it into pure typed [`LirEmission`].
 pub fn emit_vmir_compiled_fn(
@@ -110,7 +118,62 @@ pub fn emit_vmir_compiled_fn(
     layout: &crate::uchiguri::RamLayout,
     asm: &mut LirEmission,
 ) -> Result<(), String> {
+    emit_vmir_compiled_fn_with_overlay(program, compiled, layout, None, asm)
+}
+
+/// Same as [`emit_vmir_compiled_fn`], additionally resolving Resident-to-overlay direct calls
+/// and `AddrFn` symbol loads through `overlay` (#1012).
+pub fn emit_vmir_compiled_fn_with_overlay(
+    program: &aun_ir::IrProgram,
+    compiled: &super::isel::VmirCompiledFn,
+    layout: &crate::uchiguri::RamLayout,
+    overlay: Option<&VmirOverlayCtx<'_>>,
+    asm: &mut LirEmission,
+) -> Result<(), String> {
     let mut resolved = compiled.vmir.clone();
+    if let Some(ovl) = overlay
+        && !ovl.plan.is_fn_in_overlay(resolved.func_id as usize)
+    {
+        let mut overlay_fn_idx: HashMap<String, usize> = HashMap::new();
+        for (cidx, f) in program.functions.iter().enumerate() {
+            if ovl.plan.is_fn_in_overlay(cidx) {
+                let sym = crate::analysis::z80_sym(&f.name);
+                overlay_fn_idx.insert(format!("{sym}__ix"), cidx);
+                overlay_fn_idx.insert(sym, cidx);
+            }
+        }
+        if !overlay_fn_idx.is_empty() {
+            let resolve_addr = |sym: &str| -> Option<u16> {
+                let &cidx = overlay_fn_idx.get(sym)?;
+                if let Some(&addr) = ovl.resolved_overlay_syms.get(sym) {
+                    Some(addr)
+                } else if ovl.pass1_placeholders {
+                    Some(0xF001u16.wrapping_add(cidx as u16))
+                } else {
+                    None
+                }
+            };
+            for bb in &mut resolved.blocks {
+                for inst in &mut bb.insts {
+                    match inst {
+                        VmirInst::Call { target, .. } => {
+                            if let Some(addr) = resolve_addr(target.as_str()) {
+                                *target = format!("0x{addr:04X}");
+                            }
+                        }
+                        VmirInst::Const16 { val, .. } => {
+                            if let SymExpr::Sym(sym) = val
+                                && let Some(addr) = resolve_addr(sym.as_str())
+                            {
+                                *val = SymExpr::Addr(addr);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
     let ram_base = layout.ram_base;
     let ram_end = layout.ram_end;
     let uchiguri_addr_to_sym = |addr: u16| -> SymExpr {
