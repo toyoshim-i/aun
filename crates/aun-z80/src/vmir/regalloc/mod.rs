@@ -138,7 +138,8 @@ pub fn allocate_vregs(
     };
     let cfg = &eff_cfg;
     normalize_abi_boundaries(func);
-    eliminate_dead_pure_defs(func);
+    let vcfg = VmirCfg::build(func);
+    eliminate_dead_pure_defs(func, &vcfg);
 
     // Hard memory & iteration guardrails: bound the O(V^2/8) interference bitset matrix so
     // pathological spill graphs fail fast in <1ms and <2MB RAM instead of growing unboundedly.
@@ -159,7 +160,6 @@ pub fn allocate_vregs(
             ));
         }
 
-        let vcfg = VmirCfg::build(func);
         let liveness = VmirLiveness::compute(func, &vcfg);
         let graph = InterferenceGraph::build(func, &vcfg, &liveness);
 
@@ -199,7 +199,7 @@ pub fn allocate_vregs(
 
         last_spilled = spilled.clone();
         rewrite_spills(func, &vcfg, &liveness, &spilled, &mut stats)?;
-        eliminate_dead_pure_defs(func);
+        eliminate_dead_pure_defs(func, &vcfg);
     }
 
     let detail: Vec<String> = last_spilled
@@ -230,13 +230,74 @@ pub(super) fn fixed_class_for(loc: PhysLoc) -> Option<RegClass> {
     }
 }
 
+/// Stack-allocated list of candidate physical locations (max 14 for `RegClass::Any8`),
+/// eliminating heap allocations in hot coalescing and coloring loops.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PhysLocCandidates {
+    buf: [PhysLoc; 14],
+    len: u8,
+}
+
+impl PhysLocCandidates {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            buf: [PhysLoc::Reg8(PhysReg8::A); 14],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, loc: PhysLoc) {
+        debug_assert!((self.len as usize) < self.buf.len());
+        self.buf[self.len as usize] = loc;
+        self.len += 1;
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[PhysLoc] {
+        &self.buf[..self.len as usize]
+    }
+
+    #[inline]
+    pub(crate) const fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    #[inline]
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub(crate) fn iter(&self) -> std::slice::Iter<'_, PhysLoc> {
+        self.as_slice().iter()
+    }
+}
+
+impl Default for PhysLocCandidates {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::ops::Deref for PhysLocCandidates {
+    type Target = [PhysLoc];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
 /// Legal physical locations for `class` under `cfg`, in preference order (main bank before shadow).
 pub(crate) fn candidates_for_class(
     class: RegClass,
     cfg: &RegAllocConfig,
     prefer_acc_first: bool,
-) -> Vec<PhysLoc> {
-    let mut out = Vec::with_capacity(14);
+) -> PhysLocCandidates {
+    let mut out = PhysLocCandidates::new();
     let allow_shadow = |loc: PhysLoc| -> bool {
         let m = loc.mask();
         !m.intersects(RegMask::SHADOW_ALL) || cfg.allowed_shadow_mask.contains(m)
@@ -423,10 +484,9 @@ pub(super) fn is_pure_flagless_inst(inst: &VmirInst) -> bool {
 
 /// Removes dead pure, flag-preserving definitions (`Const8`/`Const16`/`Mov*`/`FrameAddr`/
 /// `LoadFrame*`/`PairSplit`/`PairJoin`) whose outputs are never read along any CFG path.
-fn eliminate_dead_pure_defs(func: &mut VmirFunction) {
+fn eliminate_dead_pure_defs(func: &mut VmirFunction, vcfg: &VmirCfg) {
     for _ in 0..2 {
-        let vcfg = VmirCfg::build(func);
-        let liveness = VmirLiveness::compute(func, &vcfg);
+        let liveness = VmirLiveness::compute(func, vcfg);
         let mut changed = false;
         let nb = func.blocks.len();
         for bi in 0..nb {

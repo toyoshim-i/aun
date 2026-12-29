@@ -53,6 +53,30 @@ impl BitSet {
         changed
     }
 
+    /// Sets `self = use_set | (out_set & !def_set)` word-by-word; returns `true` if `self` changed.
+    pub fn assign_use_or_out_minus_def(
+        &mut self,
+        use_set: &Self,
+        out_set: &Self,
+        def_set: &Self,
+    ) -> bool {
+        let mut changed = false;
+        for (((dst, &u), &o), &d) in self
+            .words
+            .iter_mut()
+            .zip(&use_set.words)
+            .zip(&out_set.words)
+            .zip(&def_set.words)
+        {
+            let next = u | (o & !d);
+            if next != *dst {
+                *dst = next;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub fn count(&self) -> usize {
         self.words.iter().map(|w| w.count_ones() as usize).sum()
     }
@@ -407,28 +431,21 @@ impl VmirLiveness {
 
         let mut live_in = vec![BitSet::new(nv); nb];
         let mut live_out = vec![BitSet::new(nv); nb];
-        let mut changed = true;
-        while changed {
-            changed = false;
+        let max_iters = (cfg.rpo.len() * 4).max(64);
+        for _ in 0..max_iters {
+            let mut changed = false;
             for &bi in cfg.rpo.iter().rev() {
-                let mut new_out = BitSet::new(nv);
                 for &si in &cfg.succs[bi] {
-                    new_out.union_with(&live_in[si]);
+                    changed |= live_out[bi].union_with(&live_in[si]);
                 }
-                let mut new_in = bb_use[bi].clone();
-                for v in new_out.iter() {
-                    if !bb_def[bi].contains(v) {
-                        new_in.insert(v);
-                    }
-                }
-                if new_out != live_out[bi] {
-                    live_out[bi] = new_out;
-                    changed = true;
-                }
-                if new_in != live_in[bi] {
-                    live_in[bi] = new_in;
-                    changed = true;
-                }
+                changed |= live_in[bi].assign_use_or_out_minus_def(
+                    &bb_use[bi],
+                    &live_out[bi],
+                    &bb_def[bi],
+                );
+            }
+            if !changed {
+                break;
             }
         }
 
@@ -502,6 +519,88 @@ impl SparseAdj {
     pub fn neighbors(&self, a: usize) -> impl Iterator<Item = usize> + '_ {
         self.lists[a].iter().map(|&x| x as usize)
     }
+
+    pub fn slice(&self, a: usize) -> &[u32] {
+        &self.lists[a]
+    }
+
+    /// Contracts `drop` into `keep`, maintaining strictly sorted, deduplicated live-root
+    /// adjacency lists across the entire graph without leaving stale non-root IDs.
+    pub fn merge_roots(&mut self, keep: usize, drop: usize, merge_buf: &mut Vec<u32>) {
+        if keep == drop {
+            return;
+        }
+        let keep_u32 = keep as u32;
+        let drop_u32 = drop as u32;
+        let drop_list = std::mem::take(&mut self.lists[drop]);
+
+        for &n_u32 in &drop_list {
+            let n = n_u32 as usize;
+            if n == keep || n == drop {
+                continue;
+            }
+            let list = &mut self.lists[n];
+            if let Ok(drop_pos) = list.binary_search(&drop_u32) {
+                match list.binary_search(&keep_u32) {
+                    Ok(_) => {
+                        list.remove(drop_pos);
+                    }
+                    Err(ins_pos) => {
+                        if ins_pos < drop_pos {
+                            list.copy_within(ins_pos..drop_pos, ins_pos + 1);
+                            list[ins_pos] = keep_u32;
+                        } else if ins_pos > drop_pos + 1 {
+                            let target_pos = ins_pos - 1;
+                            list.copy_within((drop_pos + 1)..ins_pos, drop_pos);
+                            list[target_pos] = keep_u32;
+                        } else {
+                            list[drop_pos] = keep_u32;
+                        }
+                    }
+                }
+            } else if let Err(ins_pos) = list.binary_search(&keep_u32) {
+                list.insert(ins_pos, keep_u32);
+            }
+        }
+
+        merge_buf.clear();
+        let keep_list = &self.lists[keep];
+        merge_buf.reserve(keep_list.len() + drop_list.len());
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < keep_list.len() && j < drop_list.len() {
+            let a = keep_list[i];
+            let b = drop_list[j];
+            let val = match a.cmp(&b) {
+                std::cmp::Ordering::Less => {
+                    i += 1;
+                    a
+                }
+                std::cmp::Ordering::Greater => {
+                    j += 1;
+                    b
+                }
+                std::cmp::Ordering::Equal => {
+                    i += 1;
+                    j += 1;
+                    a
+                }
+            };
+            if val != keep_u32 && val != drop_u32 {
+                merge_buf.push(val);
+            }
+        }
+        for &val in &keep_list[i..] {
+            if val != keep_u32 && val != drop_u32 {
+                merge_buf.push(val);
+            }
+        }
+        for &val in &drop_list[j..] {
+            if val != keep_u32 && val != drop_u32 {
+                merge_buf.push(val);
+            }
+        }
+        std::mem::swap(&mut self.lists[keep], merge_buf);
+    }
 }
 
 /// Interference graph, clobber masks, coalescing affinities, and same-bank affinities.
@@ -537,6 +636,8 @@ impl InterferenceGraph {
             adj.push_edge_unsorted(a, b);
         };
 
+        let mut defs: Vec<usize> = Vec::new();
+        let mut tied_pairs: Vec<(VReg, VReg)> = Vec::new();
         for &bi in &cfg.rpo {
             let bb = &func.blocks[bi];
             let w = cfg.block_weight(bi);
@@ -568,7 +669,7 @@ impl InterferenceGraph {
 
             // Walk instructions in reverse.
             for inst in bb.insts.iter().rev() {
-                let mut defs: Vec<usize> = Vec::new();
+                defs.clear();
                 inst.for_each_def(|v| defs.push(v.0 as usize));
 
                 // Determine copy/tied exception source (standard Chaitin-Briggs rule).
@@ -578,7 +679,7 @@ impl InterferenceGraph {
                     }
                     _ => None,
                 };
-                let mut tied_pairs = Vec::new();
+                tied_pairs.clear();
                 inst.for_each_tied_pair(|d, s| tied_pairs.push((d, s)));
 
                 // Record hard-tied pairs (instructions where Z80 requires `loc(dst) == loc(lhs)`).

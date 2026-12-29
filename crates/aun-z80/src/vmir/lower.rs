@@ -1708,7 +1708,7 @@ mod tests {
             overlay_base: 0x7020,
             ram_end: 0x7100,
             init_bytes: Vec::new(),
-            global_addrs,
+            global_addrs: std::sync::Arc::new(global_addrs),
             slot_addrs: HashMap::new(),
             fn_scratch_bases: HashMap::new(),
             fn_sb_scratch_ranges: HashMap::new(),

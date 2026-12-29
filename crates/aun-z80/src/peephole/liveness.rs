@@ -15,11 +15,43 @@ pub(super) struct CalleeLiveness<'a> {
     pub fn_entry_dead_mask: Option<&'a HashMap<String, u8>>,
 }
 
+/// Private abstraction allowing liveness scans to read either `&[LirLine]` or `&[Option<LirLine>]`
+/// without cloning deleted/mutable buffers.
+trait LirLineView {
+    fn line_at(&self, idx: usize) -> Option<&LirLine>;
+}
+
+impl LirLineView for [LirLine] {
+    #[inline]
+    fn line_at(&self, idx: usize) -> Option<&LirLine> {
+        Some(&self[idx])
+    }
+}
+
+impl LirLineView for [Option<LirLine>] {
+    #[inline]
+    fn line_at(&self, idx: usize) -> Option<&LirLine> {
+        self[idx].as_ref()
+    }
+}
+
+/// Private label lookup abstraction shared by slice-based and cached `OptBufLiveness` queries.
+trait LabelLookup {
+    fn get_label(&self, name: &str) -> Option<usize>;
+}
+
+impl LabelLookup for HashMap<&str, usize> {
+    #[inline]
+    fn get_label(&self, name: &str) -> Option<usize> {
+        self.get(name).copied()
+    }
+}
+
 /// Scans a straight-line caller-save span `push <pair> ... pop <pair>` starting at `push_idx`,
 /// returning `Some(pop_idx)` when the tracked subset `tracked` of `<pair>` is never read inside
 /// the span before being overwritten and the span restores `<pair>` with matching `pop <pair>`.
-fn match_caller_save_push_pop(
-    lines: &[LirLine],
+fn match_caller_save_push_pop<L: LirLineView + ?Sized>(
+    lines: &L,
     kinds: &[RuleKind],
     end: usize,
     push_idx: usize,
@@ -32,7 +64,10 @@ fn match_caller_save_push_pop(
     while k < end && steps < 32 {
         match &kinds[k] {
             RuleKind::EmptyOrComment => {
-                if lines[k].annotations.region == Some(LirRegion::AsmBegin) {
+                if lines
+                    .line_at(k)
+                    .is_some_and(|l| l.annotations.region == Some(LirRegion::AsmBegin))
+                {
                     return None;
                 }
                 k += 1;
@@ -41,7 +76,8 @@ fn match_caller_save_push_pop(
             RuleKind::Label(_) | RuleKind::Directive => return None,
             RuleKind::Inst { .. } => {
                 steps += 1;
-                let LirItem::Inst(ref inst) = lines[k].item else {
+                let line = lines.line_at(k)?;
+                let LirItem::Inst(ref inst) = line.item else {
                     return None;
                 };
                 match inst {
@@ -59,7 +95,7 @@ fn match_caller_save_push_pop(
                         sp_depth += 1;
                     }
                     LirInst::Call { target, cond: None } => {
-                        if let Some(uses) = &lines[k].annotations.uses {
+                        if let Some(uses) = &line.annotations.uses {
                             let use_set = uses
                                 .iter()
                                 .fold(RegSet::NONE, |acc, &r| acc | RegSet::r8(r));
@@ -323,11 +359,11 @@ fn swap_de_hl_bits(regs: RegSet) -> RegSet {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn is_dead_at_impl(
-    lines: &[LirLine],
+fn is_dead_at_impl<L: LirLineView + ?Sized, M: LabelLookup + ?Sized>(
+    lines: &L,
     kinds: &[RuleKind],
     end: usize,
-    label_pos: &HashMap<&str, usize>,
+    label_pos: &M,
     from_idx: usize,
     reg_mask: RegSet,
     flag_mask: FlagSet,
@@ -347,7 +383,9 @@ fn is_dead_at_impl(
                 break;
             }
             if matches!(&kinds[cur], RuleKind::EmptyOrComment)
-                && lines[cur].annotations.region != Some(LirRegion::AsmBegin)
+                && lines
+                    .line_at(cur)
+                    .is_none_or(|l| l.annotations.region != Some(LirRegion::AsmBegin))
             {
                 cur += 1;
                 continue;
@@ -363,7 +401,9 @@ fn is_dead_at_impl(
                     // #811: `VolatileBegin`/`VolatileEnd` only guard volatile memory ops from
                     // deletion/reordering; register and flag reads/writes inside the region are
                     // still modeled accurately by `LirInst::effects()`.
-                    if let Some(LirRegion::AsmBegin) = lines[cur].annotations.region {
+                    if let Some(cur_line) = lines.line_at(cur)
+                        && cur_line.annotations.region == Some(LirRegion::AsmBegin)
+                    {
                         // #623 / #884: Allow liveness to see through an annotated `AsmBegin` when
                         // only GPR8/HL/DE/BC/A regs (no IX/IY) are tracked. When flags are also
                         // tracked, require `A` (i.e. `af`) in clobbers and verify no instruction
@@ -371,7 +411,7 @@ fn is_dead_at_impl(
                         if rem_regs.intersects(RegSet::r16(Reg16::IX) | RegSet::r16(Reg16::IY)) {
                             return false;
                         }
-                        let Some(uses) = &lines[cur].annotations.uses else {
+                        let Some(uses) = &cur_line.annotations.uses else {
                             return false;
                         };
                         let use_set = uses
@@ -381,7 +421,7 @@ fn is_dead_at_impl(
                             return false;
                         }
                         if rem_flags != FlagSet::NONE {
-                            let clobbers_af = lines[cur]
+                            let clobbers_af = cur_line
                                 .annotations
                                 .clobbers
                                 .as_ref()
@@ -392,30 +432,34 @@ fn is_dead_at_impl(
                             let mut scan_f = cur + 1;
                             let mut flags_safe = false;
                             while scan_f < end {
-                                if lines[scan_f].annotations.region == Some(LirRegion::AsmEnd) {
-                                    flags_safe = true;
-                                    break;
-                                }
-                                if let LirItem::Inst(ref inst) = lines[scan_f].item {
-                                    if is_block_xfer_raw(inst) {
-                                        rem_flags = rem_flags
-                                            .without(FlagSet::H | FlagSet::PV | FlagSet::N);
+                                if let Some(sf_line) = lines.line_at(scan_f) {
+                                    if sf_line.annotations.region == Some(LirRegion::AsmEnd) {
+                                        flags_safe = true;
+                                        break;
+                                    }
+                                    if let LirItem::Inst(ref inst) = sf_line.item {
+                                        if is_block_xfer_raw(inst) {
+                                            rem_flags = rem_flags
+                                                .without(FlagSet::H | FlagSet::PV | FlagSet::N);
+                                            if rem_flags == FlagSet::NONE {
+                                                flags_safe = true;
+                                                break;
+                                            }
+                                            scan_f += 1;
+                                            continue;
+                                        }
+                                        let eff = inst.effects();
+                                        if !matches!(eff.flow, ControlFlow::Next)
+                                            || eff.flags_read.intersects(rem_flags)
+                                        {
+                                            break;
+                                        }
+                                        rem_flags = rem_flags.without(eff.flags_written);
                                         if rem_flags == FlagSet::NONE {
                                             flags_safe = true;
                                             break;
                                         }
-                                        scan_f += 1;
-                                        continue;
-                                    }
-                                    let eff = inst.effects();
-                                    if !matches!(eff.flow, ControlFlow::Next)
-                                        || eff.flags_read.intersects(rem_flags)
-                                    {
-                                        break;
-                                    }
-                                    rem_flags = rem_flags.without(eff.flags_written);
-                                    if rem_flags == FlagSet::NONE {
-                                        flags_safe = true;
+                                    } else if !matches!(kinds[scan_f], RuleKind::EmptyOrComment) {
                                         break;
                                     }
                                 } else if !matches!(kinds[scan_f], RuleKind::EmptyOrComment) {
@@ -428,7 +472,7 @@ fn is_dead_at_impl(
                             }
                             rem_flags = FlagSet::NONE;
                         }
-                        if let Some(clobs) = &lines[cur].annotations.clobbers {
+                        if let Some(clobs) = &cur_line.annotations.clobbers {
                             let clob_set = clobs
                                 .iter()
                                 .fold(RegSet::NONE, |acc, &r| acc | RegSet::r8(r));
@@ -442,7 +486,10 @@ fn is_dead_at_impl(
                         let mut scan = cur + 1;
                         let mut asm_end = None;
                         while scan < end {
-                            if lines[scan].annotations.region == Some(LirRegion::AsmEnd) {
+                            if lines
+                                .line_at(scan)
+                                .is_some_and(|l| l.annotations.region == Some(LirRegion::AsmEnd))
+                            {
                                 asm_end = Some(scan);
                                 break;
                             }
@@ -453,7 +500,9 @@ fn is_dead_at_impl(
                                     break;
                                 }
                                 RuleKind::Inst { .. } => {
-                                    let ok = if let LirItem::Inst(ref inst) = lines[scan].item {
+                                    let ok = if let Some(LirItem::Inst(inst)) =
+                                        lines.line_at(scan).map(|l| &l.item)
+                                    {
                                         is_block_xfer_raw(inst)
                                             || matches!(
                                                 inst.effects().flow,
@@ -485,7 +534,10 @@ fn is_dead_at_impl(
                 }
                 RuleKind::Directive => return false,
                 RuleKind::Inst { mnemonic, ops, .. } => {
-                    if let LirItem::Inst(ref inst) = lines[cur].item {
+                    let Some(cur_line) = lines.line_at(cur) else {
+                        return false;
+                    };
+                    if let LirItem::Inst(ref inst) = cur_line.item {
                         // When enabled, `ex de, hl` is modeled as a pure register permutation
                         // swapping tracked DE/HL bits instead of treating both pairs as read.
                         if track_ex_de_hl && matches!(inst, LirInst::ExDeHl) {
@@ -533,7 +585,7 @@ fn is_dead_at_impl(
                     match mnemonic.as_str() {
                         "ret" => {
                             // Flags are never returned by Aun Z80 ABI; respect `live` annotations on `ret`.
-                            let live_set = lines[cur].annotations.live.as_ref().map(|regs| {
+                            let live_set = cur_line.annotations.live.as_ref().map(|regs| {
                                 regs.iter()
                                     .fold(RegSet::NONE, |acc, &r| acc | RegSet::r8(r))
                             });
@@ -580,7 +632,7 @@ fn is_dead_at_impl(
                             break;
                         }
                         "jp" | "jr" if ops.len() == 1 => {
-                            if let Some(&tp) = label_pos.get(ops[0].as_str()) {
+                            if let Some(tp) = label_pos.get_label(ops[0].as_str()) {
                                 work.push((tp, rem_regs, rem_flags));
                                 break;
                             }
@@ -590,16 +642,16 @@ fn is_dead_at_impl(
                             }
                             if (rem_flags == FlagSet::NONE
                                 || ops[0].starts_with("__aun_bank_exit_"))
-                                && (lines[cur].annotations.uses.is_some()
-                                    || lines[cur].annotations.live.is_some())
+                                && (cur_line.annotations.uses.is_some()
+                                    || cur_line.annotations.live.is_some())
                             {
                                 let mut use_set = RegSet::NONE;
-                                if let Some(uses) = &lines[cur].annotations.uses {
+                                if let Some(uses) = &cur_line.annotations.uses {
                                     for &r in uses {
                                         use_set |= RegSet::r8(r);
                                     }
                                 }
-                                if let Some(live) = &lines[cur].annotations.live {
+                                if let Some(live) = &cur_line.annotations.live {
                                     for &r in live {
                                         use_set |= RegSet::r8(r);
                                     }
@@ -612,7 +664,7 @@ fn is_dead_at_impl(
                         }
                         "jp" | "jr" | "djnz" => {
                             if let Some(t) = ops.last()
-                                && let Some(&tp) = label_pos.get(t.as_str())
+                                && let Some(tp) = label_pos.get_label(t.as_str())
                             {
                                 work.push((tp, rem_regs, rem_flags));
                                 cur += 1;
@@ -694,11 +746,11 @@ fn is_dead_at_impl(
                             }
                             // Aun ABI calls (annotated with `@uses=...`) never take CPU flags as
                             // inputs and may clobber flags, so flags are dead at the call site.
-                            if let Some(uses) = lines[cur]
+                            if let Some(uses) = cur_line
                                 .annotations
                                 .uses
                                 .as_ref()
-                                .or(lines[cur].annotations.live.as_ref())
+                                .or(cur_line.annotations.live.as_ref())
                             {
                                 rem_flags = FlagSet::NONE;
                                 let uses_set = uses
@@ -839,100 +891,326 @@ pub(super) fn flags_dead_in_block(kinds: &[RuleKind], start: usize) -> bool {
     false
 }
 
-/// Typed liveness query over a mutable `Option<LirLine>` buffer (`None` = deleted slot).
-/// Automatically slices to the enclosing function span around `start`.
-pub(super) fn opt_lines_is_dead_at(
-    lines: &[Option<LirLine>],
-    start: usize,
-    regs: RegSet,
-    flags: FlagSet,
-    assume_abi_ret: bool,
-    summary: Option<&CalleeLiveness<'_>>,
-) -> bool {
-    if start >= lines.len() {
-        return false;
-    }
-    fn label_of(slot: &Option<LirLine>) -> Option<&str> {
-        match slot.as_ref().map(|l| &l.item) {
-            Some(LirItem::Label(lbl)) => Some(lbl.as_str()),
-            _ => None,
+/// Binary-searches sorted disjoint `[start, end)` spans for the span containing `idx`.
+#[inline]
+pub(super) fn find_span_index(spans: &[(usize, usize)], idx: usize) -> Option<usize> {
+    let pos = spans.partition_point(|&(s, _)| s <= idx);
+    let fi = pos.checked_sub(1)?;
+    (idx < spans[fi].1).then_some(fi)
+}
+
+fn is_opt_buf_local_label(lbl: &str) -> bool {
+    lbl.contains("_bb")
+        || lbl.contains("_j")
+        || lbl.contains("_L")
+        || lbl.contains("_tail")
+        || lbl.contains("_sat")
+        || lbl.contains("_cmp_")
+        || lbl.contains("_memset_")
+        || lbl.starts_with('.')
+}
+
+fn is_opt_buf_directive(item: &LirItem) -> bool {
+    matches!(
+        item,
+        LirItem::Org(_)
+            | LirItem::Bndry(_)
+            | LirItem::Equ(_, _)
+            | LirItem::DataBytes(_)
+            | LirItem::DataWords(_)
+    ) || matches!(item, LirItem::Inst(LirInst::Raw(s)) if s.trim_start().starts_with('.'))
+}
+
+/// Cached liveness context over a mutable `Option<LirLine>` buffer (`None` = deleted slot).
+///
+/// Lazily builds per-line `RuleKind`, function anchor/stop-point indices, and label positions
+/// once on the first liveness query, avoiding $O(F)$ function cloning and `rule_view` rebuilds
+/// per query. Callers keep the cache synchronized in $O(1)$ per edit via `set_slot`,
+/// `clear_range`, or `refresh_slot`.
+pub(super) struct OptBufLiveness {
+    initialized: bool,
+    kinds: Vec<RuleKind>,
+    /// Sorted indices of non-local labels (for $O(\log F)$ `fn_s` lookup).
+    anchors: Vec<usize>,
+    /// Sorted `(idx, is_directive)` positions outside `AsmBegin..AsmEnd` (for $O(\log F)$ `fn_e`).
+    stop_points: Vec<(usize, bool)>,
+    /// Maps label name -> unique index, or `usize::MAX` if duplicated (see `dup_labels`).
+    label_pos: HashMap<String, usize>,
+    /// Sorted positions for any label name that appears multiple times in the buffer.
+    dup_labels: HashMap<String, Vec<usize>>,
+}
+
+struct ScopedOptLabels<'a> {
+    live: &'a OptBufLiveness,
+    fn_s: usize,
+    fn_e: usize,
+}
+
+impl LabelLookup for ScopedOptLabels<'_> {
+    #[inline]
+    fn get_label(&self, name: &str) -> Option<usize> {
+        let &idx = self.live.label_pos.get(name)?;
+        if idx != usize::MAX {
+            (idx >= self.fn_s && idx < self.fn_e).then_some(idx)
+        } else {
+            self.live
+                .dup_labels
+                .get(name)?
+                .iter()
+                .rev()
+                .copied()
+                .find(|&p| p >= self.fn_s && p < self.fn_e)
         }
     }
-    let is_local_lbl = |lbl: &str| -> bool {
-        lbl.contains("_bb")
-            || lbl.contains("_j")
-            || lbl.contains("_L")
-            || lbl.contains("_tail")
-            || lbl.contains("_sat")
-            || lbl.contains("_cmp_")
-            || lbl.contains("_memset_")
-            || lbl.starts_with('.')
-    };
-    let mut fn_s = start;
-    while fn_s > 0 {
-        if let Some(lbl) = label_of(&lines[fn_s])
-            && !is_local_lbl(lbl)
-        {
-            break;
+}
+
+impl OptBufLiveness {
+    pub(super) fn new() -> Self {
+        Self {
+            initialized: false,
+            kinds: Vec::new(),
+            anchors: Vec::new(),
+            stop_points: Vec::new(),
+            label_pos: HashMap::new(),
+            dup_labels: HashMap::new(),
         }
-        fn_s -= 1;
     }
-    let cur_fn = label_of(&lines[fn_s]);
-    let mut fn_e = start;
-    let mut in_asm = false;
-    while fn_e < lines.len() {
-        if let Some(line) = &lines[fn_e] {
-            match line.annotations.region {
-                Some(LirRegion::AsmBegin) => in_asm = true,
-                Some(LirRegion::AsmEnd) => in_asm = false,
-                _ if !in_asm && fn_e > fn_s => {
-                    if let LirItem::Label(lbl) = &line.item
-                        && !is_intra_fn_label(lbl, cur_fn)
-                        && !is_local_lbl(lbl)
-                        && !cur_fn.is_some_and(|f| {
-                            lbl.strip_prefix(f).is_some_and(|r| r.starts_with('_'))
-                        })
-                    {
-                        break;
+
+    fn ensure_init(&mut self, lines: &[Option<LirLine>]) {
+        if self.initialized {
+            debug_assert_eq!(self.kinds.len(), lines.len());
+            return;
+        }
+        self.kinds.clear();
+        self.kinds.reserve(lines.len());
+        self.anchors.clear();
+        self.stop_points.clear();
+        self.label_pos.clear();
+        self.dup_labels.clear();
+        let mut in_asm = false;
+        for (idx, slot) in lines.iter().enumerate() {
+            let kind = match slot {
+                Some(line) => {
+                    match line.annotations.region {
+                        Some(LirRegion::AsmBegin) => in_asm = true,
+                        Some(LirRegion::AsmEnd) => in_asm = false,
+                        _ => {
+                            if let LirItem::Label(lbl) = &line.item
+                                && !is_opt_buf_local_label(lbl)
+                            {
+                                self.anchors.push(idx);
+                                if !in_asm {
+                                    self.stop_points.push((idx, false));
+                                }
+                            } else if !in_asm && is_opt_buf_directive(&line.item) {
+                                self.stop_points.push((idx, true));
+                            }
+                        }
                     }
-                    if matches!(
-                        line.item,
-                        LirItem::Org(_)
-                            | LirItem::Bndry(_)
-                            | LirItem::Equ(_, _)
-                            | LirItem::DataBytes(_)
-                            | LirItem::DataWords(_)
-                    ) || matches!(&line.item, LirItem::Inst(LirInst::Raw(s)) if s.trim_start().starts_with('.'))
-                    {
-                        break;
+                    super::rule_view(line)
+                }
+                None => RuleKind::EmptyOrComment,
+            };
+            if let RuleKind::Label(ref lbl) = kind {
+                match self.label_pos.entry(lbl.clone()) {
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(idx);
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut e) => {
+                        let prev = *e.get();
+                        if prev != usize::MAX {
+                            *e.get_mut() = usize::MAX;
+                            self.dup_labels.insert(lbl.clone(), vec![prev, idx]);
+                        } else if let Some(v) = self.dup_labels.get_mut(lbl) {
+                            v.push(idx);
+                        }
                     }
                 }
-                _ => {}
+            }
+            self.kinds.push(kind);
+        }
+        self.initialized = true;
+    }
+
+    fn fn_span_for(
+        &self,
+        lines: &[Option<LirLine>],
+        start: usize,
+        end_cap: usize,
+    ) -> (usize, usize) {
+        let anchor_pos = self.anchors.partition_point(|&a| a <= start);
+        let fn_s = if anchor_pos > 0 {
+            self.anchors[anchor_pos - 1]
+        } else {
+            0
+        };
+        let cur_fn = match lines[fn_s].as_ref().map(|l| &l.item) {
+            Some(LirItem::Label(lbl)) => Some(lbl.as_str()),
+            _ => None,
+        };
+        let mut fn_e = end_cap;
+        let sp_start = self.stop_points.partition_point(|&(p, _)| p < start);
+        for &(p, is_dir) in &self.stop_points[sp_start..] {
+            if p >= end_cap {
+                break;
+            }
+            if p <= fn_s {
+                continue;
+            }
+            if is_dir {
+                fn_e = p;
+                break;
+            }
+            if let Some(LirItem::Label(lbl)) = lines[p].as_ref().map(|l| &l.item)
+                && !is_intra_fn_label(lbl, cur_fn)
+                && !cur_fn.is_some_and(|f| lbl.strip_prefix(f).is_some_and(|r| r.starts_with('_')))
+            {
+                fn_e = p;
+                break;
             }
         }
-        fn_e += 1;
+        (fn_s, fn_e)
     }
-    let fn_lines: Vec<LirLine> = lines[fn_s..fn_e]
-        .iter()
-        .map(|slot| slot.clone().unwrap_or_else(LirLine::blank))
-        .collect();
-    let kinds: Vec<RuleKind> = fn_lines.iter().map(super::rule_view).collect();
-    let label_pos = build_label_pos(&kinds, 0, fn_lines.len());
-    let policy = if assume_abi_ret {
-        RetPolicy::IgnoreRetBc
-    } else {
-        RetPolicy::Strict
-    };
-    is_dead_at_impl(
-        &fn_lines,
-        &kinds,
-        fn_lines.len(),
-        &label_pos,
-        start - fn_s,
-        regs,
-        flags,
-        policy,
-        false,
-        summary.copied(),
-    )
+
+    pub(super) fn refresh_slot(&mut self, idx: usize, line: Option<&LirLine>) {
+        if !self.initialized {
+            return;
+        }
+        let new_kind = line.map_or(RuleKind::EmptyOrComment, super::rule_view);
+        let old_kind = std::mem::replace(&mut self.kinds[idx], new_kind);
+        let new_is_structural = matches!(self.kinds[idx], RuleKind::Label(_) | RuleKind::Directive)
+            || line.is_some_and(|l| {
+                matches!(
+                    l.annotations.region,
+                    Some(LirRegion::AsmBegin | LirRegion::AsmEnd)
+                ) || is_opt_buf_directive(&l.item)
+            });
+        if new_is_structural {
+            self.initialized = false;
+            return;
+        }
+        match old_kind {
+            RuleKind::Label(old_lbl) => {
+                if !is_opt_buf_local_label(&old_lbl) {
+                    self.initialized = false;
+                    return;
+                }
+                if let Some(&pos) = self.label_pos.get(&old_lbl) {
+                    if pos == idx {
+                        self.label_pos.remove(&old_lbl);
+                    } else if pos == usize::MAX
+                        && let Some(v) = self.dup_labels.get_mut(&old_lbl)
+                    {
+                        v.retain(|&p| p != idx);
+                    }
+                }
+            }
+            RuleKind::Directive => {
+                self.initialized = false;
+            }
+            RuleKind::EmptyOrComment | RuleKind::Inst { .. } => {}
+        }
+    }
+
+    #[inline]
+    pub(super) fn refresh_indices(&mut self, lines: &[Option<LirLine>], idxs: &[usize]) {
+        if !self.initialized {
+            return;
+        }
+        for &idx in idxs {
+            self.refresh_slot(idx, lines[idx].as_ref());
+        }
+    }
+
+    #[inline]
+    pub(super) fn set_slot(
+        &mut self,
+        lines: &mut [Option<LirLine>],
+        idx: usize,
+        val: Option<LirLine>,
+    ) {
+        lines[idx] = val;
+        self.refresh_slot(idx, lines[idx].as_ref());
+    }
+
+    #[inline]
+    pub(super) fn clear_slots(&mut self, lines: &mut [Option<LirLine>], idxs: &[usize]) {
+        for &idx in idxs {
+            lines[idx] = None;
+            self.refresh_slot(idx, None);
+        }
+    }
+
+    #[inline]
+    pub(super) fn clear_range(
+        &mut self,
+        lines: &mut [Option<LirLine>],
+        range: std::ops::Range<usize>,
+    ) {
+        for idx in range {
+            lines[idx] = None;
+            self.refresh_slot(idx, None);
+        }
+    }
+
+    pub(super) fn is_dead_at(
+        &mut self,
+        lines: &[Option<LirLine>],
+        start: usize,
+        regs: RegSet,
+        flags: FlagSet,
+        assume_abi_ret: bool,
+        summary: Option<&CalleeLiveness<'_>>,
+    ) -> bool {
+        self.is_dead_at_capped(
+            lines,
+            start,
+            lines.len(),
+            regs,
+            flags,
+            assume_abi_ret,
+            summary,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn is_dead_at_capped(
+        &mut self,
+        lines: &[Option<LirLine>],
+        start: usize,
+        end_cap: usize,
+        regs: RegSet,
+        flags: FlagSet,
+        assume_abi_ret: bool,
+        summary: Option<&CalleeLiveness<'_>>,
+    ) -> bool {
+        let eff_cap = end_cap.min(lines.len());
+        if start >= eff_cap {
+            return false;
+        }
+        self.ensure_init(lines);
+        let (fn_s, fn_e) = self.fn_span_for(lines, start, eff_cap);
+        let labels = ScopedOptLabels {
+            live: self,
+            fn_s,
+            fn_e,
+        };
+        let policy = if assume_abi_ret {
+            RetPolicy::IgnoreRetBc
+        } else {
+            RetPolicy::Strict
+        };
+        is_dead_at_impl(
+            lines,
+            &self.kinds,
+            fn_e,
+            &labels,
+            start,
+            regs,
+            flags,
+            policy,
+            false,
+            summary.copied(),
+        )
+    }
 }

@@ -17,7 +17,10 @@
 use crate::lir::{
     AluOp8, ControlFlow, LirInst, LirItem, Op8, Reg8, Reg16, RegSet, ShiftOp, SymExpr,
 };
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::{OnceLock, RwLock};
 
 /// Longest window searched.
@@ -915,32 +918,64 @@ fn search(window: &[LirInst], live: u16) -> Option<Vec<LirInst>> {
 /// Rewrites register-only windows into verified cheaper equivalents; returns the rewrite count.
 /// `annots` must be index-aligned with `items` (see [`parse_annotations`]); it is kept aligned.
 const MAX_SHARED_CACHE_ENTRIES: usize = 65_536;
+const CACHE_SHARDS: usize = 64;
+const MAX_SHARD_ENTRIES: usize = MAX_SHARED_CACHE_ENTRIES / CACHE_SHARDS;
+const MAX_L1_CACHE_ENTRIES: usize = 4096;
 
 type SuperoptCacheMap = HashMap<(Vec<LirInst>, u16), Option<Vec<LirInst>>>;
 
-fn shared_search_cache() -> &'static RwLock<SuperoptCacheMap> {
-    static CACHE: OnceLock<RwLock<SuperoptCacheMap>> = OnceLock::new();
-    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+#[repr(align(64))]
+struct CacheShard(RwLock<SuperoptCacheMap>);
+
+thread_local! {
+    static L1_CACHE: RefCell<SuperoptCacheMap> = RefCell::new(HashMap::new());
 }
 
-fn cached_search(local: &mut SuperoptCacheMap, key: (Vec<LirInst>, u16)) -> Option<Vec<LirInst>> {
-    if let Some(hit) = local.get(&key) {
-        return hit.clone();
+fn shared_search_shards() -> &'static [CacheShard] {
+    static SHARDS: OnceLock<Box<[CacheShard]>> = OnceLock::new();
+    SHARDS.get_or_init(|| {
+        (0..CACHE_SHARDS)
+            .map(|_| CacheShard(RwLock::new(HashMap::new())))
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+    })
+}
+
+fn shard_index(key: &(Vec<LirInst>, u16)) -> usize {
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    (hasher.finish() as usize) & (CACHE_SHARDS - 1)
+}
+
+fn l1_insert(key: (Vec<LirInst>, u16), value: Option<Vec<LirInst>>) {
+    L1_CACHE.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if map.len() >= MAX_L1_CACHE_ENTRIES {
+            map.clear();
+        }
+        map.insert(key, value);
+    });
+}
+
+fn cached_search(key: (Vec<LirInst>, u16)) -> Option<Vec<LirInst>> {
+    if let Some(hit) = L1_CACHE.with(|cell| cell.borrow().get(&key).cloned()) {
+        return hit;
     }
-    if let Ok(guard) = shared_search_cache().read()
+    let shard = &shared_search_shards()[shard_index(&key)].0;
+    if let Ok(guard) = shard.read()
         && let Some(hit) = guard.get(&key)
     {
         let cloned = hit.clone();
-        local.insert(key, cloned.clone());
+        l1_insert(key, cloned.clone());
         return cloned;
     }
     let result = search(&key.0, key.1);
-    if let Ok(mut guard) = shared_search_cache().write()
-        && guard.len() < MAX_SHARED_CACHE_ENTRIES
+    if let Ok(mut guard) = shard.write()
+        && guard.len() < MAX_SHARD_ENTRIES
     {
         guard.entry(key.clone()).or_insert_with(|| result.clone());
     }
-    local.insert(key, result.clone());
+    l1_insert(key, result.clone());
     result
 }
 
@@ -959,7 +994,6 @@ pub(crate) fn optimize_lir_quiet(items: &mut Vec<LirItem>, annots: &mut Vec<Anno
 
 fn optimize_lir_inner(items: &mut Vec<LirItem>, annots: &mut Vec<Annot>) -> usize {
     annots.resize(items.len(), Annot::default());
-    let mut cache: SuperoptCacheMap = HashMap::new();
     let mut total = 0usize;
     // One liveness solve per pass is sound for every rewrite in the pass: a verified
     // replacement never depends on a register value the original window did not, so rewrites
@@ -998,7 +1032,7 @@ fn optimize_lir_inner(items: &mut Vec<LirItem>, annots: &mut Vec<Annot>) -> usiz
                     })
                     .collect();
                 let key = (window, live_after[idx] & 0xFF);
-                let found = cached_search(&mut cache, key);
+                let found = cached_search(key);
                 if let Some(repl) = found {
                     rewrites.push((pos[0], idx, repl));
                     run.clear();

@@ -9,7 +9,9 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 fn collect_runtime_helpers(syms: &HashMap<String, u16>) -> BTreeSet<String> {
     syms.keys()
-        .filter(|k| k.starts_with("__aun_"))
+        .filter(|k| {
+            k.starts_with("__aun_") && !k.starts_with("__aun_out_") && !k.starts_with("__aun_jt_")
+        })
         .cloned()
         .collect()
 }
@@ -629,6 +631,7 @@ pub(crate) struct OverlayCompileEnv<'a> {
     pub implicit_global_externs: &'a HashSet<String>,
     pub remat_info: &'a analysis::RematProgramInfo,
     pub synth_cache: &'a BlobSynthCache<SynthesizedOverlayBlob>,
+    pub stage1_cache: &'a peephole::Stage1FnCache,
 }
 
 /// Output of compiling and assembling a single overlay blob.
@@ -693,6 +696,24 @@ pub(crate) fn inject_descendant_narrowed_state_syms(
             }
         }
     }
+}
+
+/// Filters Resident's `__aun_out_*` outliner catalog to symbols present in `res_syms` and
+/// deduplicates by instruction sequence, matching [`collect_external_outliners_for_blob`] so
+/// `prewarm_overlay_blobs`, `probe_blob`, and root primary `overlay_blob` compilations share
+/// identical `BlobSynthCache` keys.
+pub(crate) fn canonicalize_res_outliners(
+    res_outliners: &[outliner::ExternalOutliner],
+    res_syms: &HashMap<String, u16>,
+) -> Vec<outliner::ExternalOutliner> {
+    let mut out = Vec::with_capacity(res_outliners.len());
+    let mut seen_seqs: HashSet<&[lir::LirInst]> = HashSet::with_capacity(res_outliners.len());
+    for ext in res_outliners {
+        if res_syms.contains_key(&ext.sym) && seen_seqs.insert(ext.seq.as_slice()) {
+            out.push(ext.clone());
+        }
+    }
+    out
 }
 
 /// #853: Collects reusable `__aun_out_*` outliner helpers from Resident, ancestor boundary
@@ -1002,6 +1023,8 @@ pub(crate) fn prewarm_overlay_blobs(
         format!("{} blobs", blob_indices.len())
     });
     let available_runtime_helpers = collect_runtime_helpers(res_syms);
+    let canon_res_outliners = canonicalize_res_outliners(res_outliners, res_syms);
+    let res_outliners = canon_res_outliners.as_slice();
     let reuse_dispatch = res_syms.contains_key("__aun_jtbl_dispatch");
     let size_mode = env.program.opt_goal == aun_ir::OptGoal::Size;
     let results: Vec<Result<(), String>> =
@@ -1079,13 +1102,14 @@ fn synthesize_overlay_blob_stage1(
         blob,
         available_runtime_helpers,
     )?;
-    let ovl_opt_asm = peephole::optimize_lir_full_with_goal(
+    let ovl_opt_asm = peephole::optimize_lir_full_with_goal_and_cache(
         raw_ovl,
         env.fn_private_ranges,
         env.fn_sb_ranges,
         env.no_bc_fns,
         Some(env.remat_info),
         size_mode,
+        Some(env.stage1_cache),
     );
     let ovl_protected =
         overlay_protected_smc_syms(env.program, blob.machine_id, blob.state_id, &ovl_opt_asm);
@@ -2177,5 +2201,60 @@ pub fn main() {
         }
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn collect_runtime_helpers_excludes_internal_outliner_and_jt_labels() {
+        let mut syms = HashMap::new();
+        syms.insert("__aun_out_0".to_string(), 0x1000);
+        syms.insert("__aun_out_ovl2_3".to_string(), 0x1010);
+        syms.insert("__aun_jt_0".to_string(), 0x1020);
+        syms.insert("__aun_jt_ovl1_2".to_string(), 0x1030);
+        syms.insert("__aun_jtbl_dispatch".to_string(), 0x1040);
+        syms.insert("__aun_udiv8".to_string(), 0x1050);
+        syms.insert("__aun_panic".to_string(), 0x1060);
+        syms.insert("user_fn".to_string(), 0x1070);
+
+        let helpers = collect_runtime_helpers(&syms);
+        assert!(helpers.contains("__aun_jtbl_dispatch"));
+        assert!(helpers.contains("__aun_udiv8"));
+        assert!(helpers.contains("__aun_panic"));
+        assert!(!helpers.contains("__aun_out_0"));
+        assert!(!helpers.contains("__aun_out_ovl2_3"));
+        assert!(!helpers.contains("__aun_jt_0"));
+        assert!(!helpers.contains("__aun_jt_ovl1_2"));
+        assert!(!helpers.contains("user_fn"));
+    }
+
+    #[test]
+    fn canonicalize_res_outliners_filters_missing_syms_and_dedups_sequences() {
+        let seq_a = vec![lir::LirInst::ExDeHl, lir::LirInst::Ret(None)];
+        let seq_b = vec![lir::LirInst::Ldi, lir::LirInst::Ret(None)];
+        let raw = vec![
+            outliner::ExternalOutliner {
+                sym: "__aun_out_missing".to_string(),
+                seq: seq_a.clone(),
+            },
+            outliner::ExternalOutliner {
+                sym: "__aun_out_0".to_string(),
+                seq: seq_a.clone(),
+            },
+            outliner::ExternalOutliner {
+                sym: "__aun_out_1".to_string(),
+                seq: seq_a,
+            },
+            outliner::ExternalOutliner {
+                sym: "__aun_out_2".to_string(),
+                seq: seq_b,
+            },
+        ];
+        let mut res_syms = HashMap::new();
+        res_syms.insert("__aun_out_0".to_string(), 0x1100);
+        res_syms.insert("__aun_out_1".to_string(), 0x1110);
+        res_syms.insert("__aun_out_2".to_string(), 0x1120);
+
+        let canon = canonicalize_res_outliners(&raw, &res_syms);
+        let syms: Vec<&str> = canon.iter().map(|e| e.sym.as_str()).collect();
+        assert_eq!(syms, vec!["__aun_out_0", "__aun_out_2"]);
     }
 }

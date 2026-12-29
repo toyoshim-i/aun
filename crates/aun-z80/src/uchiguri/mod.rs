@@ -2,6 +2,7 @@
 
 use aun_ir::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub struct GlobalRamEntry {
@@ -32,7 +33,7 @@ pub struct RamLayout {
     pub overlay_base: u16,
     pub ram_end: u16,
     pub init_bytes: Vec<u8>,
-    pub global_addrs: HashMap<u32, u16>,
+    pub global_addrs: Arc<HashMap<u32, u16>>,
     /// `(func_id, slot_id) -> fixed RAM address`
     pub slot_addrs: HashMap<(u32, SlotId), u16>,
     /// `func_id -> base address of per-function SSA temporary scratch area`
@@ -1293,7 +1294,7 @@ pub fn allocate_uchiguri_with_overlay_plan(
         overlay_base,
         ram_end: max_end,
         init_bytes,
-        global_addrs,
+        global_addrs: Arc::new(global_addrs),
         slot_addrs,
         fn_scratch_bases,
         fn_sb_scratch_ranges,

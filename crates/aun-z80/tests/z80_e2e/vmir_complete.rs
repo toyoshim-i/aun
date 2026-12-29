@@ -69,6 +69,7 @@ fn assert_zero_vmir_bailouts(prog: &aun_ir::IrProgram, opts: &CompileOptions) {
         smc_self_dropped: &analysis.smc_self_dropped,
         machine_has_boundaries: &machine_has_boundaries,
         use_memzero_helper: false,
+        swap_callee_clobbers: None,
     };
     let call_clobbers: Vec<aun_z80::regalloc::RegMask> = analysis
         .fn_clobbers

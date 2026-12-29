@@ -91,27 +91,53 @@ impl ModuleCalleeSummaries {
 
 thread_local! {
     /// Active whole-module summaries scoped across a parallel Stage-1 or Stage-2 chunk run.
-    static ACTIVE_MODULE_SUMMARIES: RefCell<Option<Arc<ModuleCalleeSummaries>>> =
+    /// The boolean tracks whether full post-Stage-1 summaries are exposed (`true` in Stage 2,
+    /// `false` in Stage 1 where only `fn_entry_dead_mask` is visible).
+    static ACTIVE_MODULE_SUMMARIES: RefCell<Option<(Arc<ModuleCalleeSummaries>, bool)>> =
         const { RefCell::new(None) };
+}
+
+fn with_module_callee_summaries_mode<R>(
+    summaries: Arc<ModuleCalleeSummaries>,
+    allow_full: bool,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Reset(Option<(Arc<ModuleCalleeSummaries>, bool)>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ACTIVE_MODULE_SUMMARIES.with(|c| *c.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = ACTIVE_MODULE_SUMMARIES.with(|c| c.borrow_mut().replace((summaries, allow_full)));
+    let _guard = Reset(prev);
+    f()
 }
 
 pub(super) fn with_module_callee_summaries<R>(
     summaries: Arc<ModuleCalleeSummaries>,
     f: impl FnOnce() -> R,
 ) -> R {
-    struct Reset(Option<Arc<ModuleCalleeSummaries>>);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            ACTIVE_MODULE_SUMMARIES.with(|c| *c.borrow_mut() = self.0.take());
-        }
-    }
-    let prev = ACTIVE_MODULE_SUMMARIES.with(|c| c.borrow_mut().replace(summaries));
-    let _guard = Reset(prev);
-    f()
+    with_module_callee_summaries_mode(summaries, true, f)
+}
+
+pub(super) fn with_module_callee_summaries_entry_dead_only<R>(
+    summaries: Arc<ModuleCalleeSummaries>,
+    f: impl FnOnce() -> R,
+) -> R {
+    with_module_callee_summaries_mode(summaries, false, f)
 }
 
 pub(super) fn active_module_summaries() -> Option<Arc<ModuleCalleeSummaries>> {
-    ACTIVE_MODULE_SUMMARIES.with(|c| c.borrow().clone())
+    ACTIVE_MODULE_SUMMARIES.with(|c| c.borrow().as_ref().map(|(ms, _)| Arc::clone(ms)))
+}
+
+fn active_full_module_summaries() -> Option<Arc<ModuleCalleeSummaries>> {
+    ACTIVE_MODULE_SUMMARIES.with(|c| {
+        c.borrow()
+            .as_ref()
+            .filter(|(ms, allow_full)| *allow_full && ms.has_full_summaries)
+            .map(|(ms, _)| Arc::clone(ms))
+    })
 }
 
 pub(super) fn callee_preserves_reg(target: &str, reg: Reg16) -> bool {
@@ -119,8 +145,8 @@ pub(super) fn callee_preserves_reg(target: &str, reg: Reg16) -> bool {
     ACTIVE_MODULE_SUMMARIES.with(|c| {
         c.borrow()
             .as_ref()
-            .filter(|ms| ms.has_full_summaries)
-            .and_then(|ms| ms.fn_preserves_regs.get(target))
+            .filter(|(ms, allow_full)| *allow_full && ms.has_full_summaries)
+            .and_then(|(ms, _)| ms.fn_preserves_regs.get(target))
             .is_some_and(|p| p.contains(mask))
     })
 }
@@ -129,7 +155,7 @@ pub(super) fn callee_entry_dead_mask(target: &str) -> Option<u8> {
     ACTIVE_MODULE_SUMMARIES.with(|c| {
         c.borrow()
             .as_ref()
-            .and_then(|ms| ms.fn_entry_dead_mask.get(target).copied())
+            .and_then(|(ms, _)| ms.fn_entry_dead_mask.get(target).copied())
     })
 }
 
@@ -137,21 +163,25 @@ pub(super) fn callee_kills_a(target: &str) -> bool {
     ACTIVE_MODULE_SUMMARIES.with(|c| {
         c.borrow()
             .as_ref()
-            .filter(|ms| ms.has_full_summaries)
-            .is_some_and(|ms| ms.fn_kills_a.contains(target))
+            .filter(|(ms, allow_full)| *allow_full && ms.has_full_summaries)
+            .is_some_and(|(ms, _)| ms.fn_kills_a.contains(target))
     })
 }
 
 pub(super) fn has_full_module_summaries() -> bool {
-    ACTIVE_MODULE_SUMMARIES.with(|c| c.borrow().as_ref().is_some_and(|ms| ms.has_full_summaries))
+    ACTIVE_MODULE_SUMMARIES.with(|c| {
+        c.borrow()
+            .as_ref()
+            .is_some_and(|(ms, allow_full)| *allow_full && ms.has_full_summaries)
+    })
 }
 
 pub(super) fn callee_clobbers(target: &str) -> Option<RegSet> {
     ACTIVE_MODULE_SUMMARIES.with(|c| {
         c.borrow()
             .as_ref()
-            .filter(|ms| ms.has_full_summaries)
-            .and_then(|ms| ms.fn_clobbers.get(target).copied())
+            .filter(|(ms, allow_full)| *allow_full && ms.has_full_summaries)
+            .and_then(|(ms, _)| ms.fn_clobbers.get(target).copied())
     })
 }
 
@@ -170,7 +200,7 @@ impl<'a> PeepholeFnContext<'a> {
         let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
         let fn_spans = collect_fn_spans(lines, &kinds);
         let uchiguri_base = detect_uchiguri_base(lines);
-        let module_summaries = active_module_summaries();
+        let module_summaries = active_full_module_summaries();
         Self {
             lines,
             kinds,

@@ -3,9 +3,9 @@
 use std::collections::HashMap;
 
 use super::buffer::LineBuffer;
+use super::liveness::{OptBufLiveness, find_span_index};
 use super::size_peep::{
-    cond_jump_lir, find_label_idx_lir, is_gpr8_reg, is_hl_dead_lir, is_reg8_dead_lir,
-    sym_expr_base_off,
+    cond_jump_lir, is_gpr8_reg, is_hl_dead_lir, is_reg8_dead_lir, sym_expr_base_off,
 };
 use crate::lir::{
     AluOp8, Cond, ControlFlow, FlagSet, LirInst, LirItem, LirLine, Op8, Reg8, Reg16, RegSet,
@@ -204,8 +204,18 @@ fn is_add_hl_hl(line: &LirLine) -> bool {
 }
 
 pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer, bool) {
+    let mut label_idx: HashMap<&str, usize> = HashMap::new();
+    for (idx, line) in lines.iter().enumerate() {
+        if let LirItem::Label(lbl) = &line.item {
+            label_idx.entry(lbl.as_str()).or_insert(idx);
+        }
+    }
+    let find_lbl = |buf: &[Option<LirLine>], lbl: &str| -> Option<usize> {
+        label_idx.get(lbl).copied().filter(|&k| buf[k].is_some())
+    };
     let mut out: Vec<Option<LirLine>> = lines.iter().cloned().map(Some).collect();
     let n = out.len();
+    let mut live = OptBufLiveness::new();
     let mut changed = false;
 
     // Pattern A (#409.2): `ld hl, <imm16>; [inc hl | dec hl]*; push hl; pop ix` -> `ld ix, 0xNNNN`
@@ -253,16 +263,15 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
                     out[pop_idx].as_ref().map(|l| &l.item),
                     Some(LirItem::Inst(LirInst::Pop(Reg16::IX)))
                 )
-                && is_hl_dead_lir(&out, pop_idx + 1)
+                && is_hl_dead_lir(&mut live, &out, pop_idx + 1)
             {
                 let folded = (i32::from(base_val) + delta) as u16;
                 out[i] = Some(LirLine::from(LirInst::Ld16Imm {
                     dst: Reg16::IX,
                     val: SymExpr::Addr(folded),
                 }));
-                for slot in &mut out[i + 1..=pop_idx] {
-                    *slot = None;
-                }
+                live.refresh_slot(i, out[i].as_ref());
+                live.clear_range(&mut out, i + 1..pop_idx + 1);
                 changed = true;
                 i = pop_idx + 1;
                 continue;
@@ -299,7 +308,7 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
             })) = out[i3].as_ref().map(|l| &l.item)
             && mem2 == mem1
         {
-            out[i3] = None;
+            live.set_slot(&mut out, i3, None);
             changed = true;
             i = i3 + 1;
             continue;
@@ -353,8 +362,8 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
                 out[i_ld1].as_ref().map(|l| &l.item),
                 Some(LirItem::Inst(LirInst::Ld8 { dst, src: Op8::Imm(1) })) if dst == reg_r
             )
-            && let Some(merge_idx) = find_label_idx_lir(&out, merge_lbl)
-            && is_reg8_dead_lir(&out, merge_idx + 1, Reg8::A, true)
+            && let Some(merge_idx) = find_lbl(&out, merge_lbl)
+            && is_reg8_dead_lir(&mut live, &out, merge_idx + 1, Reg8::A, true)
         {
             let true_reaches_merge = next_real_idx_lir(&out, i_ld1 + 1).is_some_and(|nx| {
                 let l = out[nx].as_ref().unwrap();
@@ -362,7 +371,7 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
             });
             if true_reaches_merge {
                 let target = true_lbl.to_string();
-                out[i] = Some(LirLine::from(if is_jr {
+                let jmp = if is_jr {
                     LirInst::Jr {
                         cond: Some(cc),
                         target,
@@ -372,10 +381,9 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
                         cond: Some(cc),
                         target,
                     }
-                }));
-                for slot in &mut out[i + 1..=i_jm] {
-                    *slot = None;
-                }
+                };
+                live.set_slot(&mut out, i, Some(LirLine::from(jmp)));
+                live.clear_range(&mut out, i + 1..i_jm + 1);
                 changed = true;
                 i = i_flbl;
                 continue;
@@ -406,7 +414,7 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
             let tgt_s = tgt.to_string();
             let mut candidates: Vec<usize> = Vec::new();
             if label_preds.get(&tgt_s).copied().unwrap_or(0) == 1
-                && let Some(ti) = find_label_idx_lir(&out, &tgt_s)
+                && let Some(ti) = find_lbl(&out, &tgt_s)
             {
                 candidates.push(ti);
             }
@@ -433,9 +441,7 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
                         && out[bo].as_ref().is_some_and(is_or_a)
                         && out[bs].as_ref().is_some_and(is_sbc_hl_de)
                     {
-                        for slot in &mut out[b0..=bs] {
-                            *slot = None;
-                        }
+                        live.clear_range(&mut out, b0..bs + 1);
                         changed = true;
                     }
                 }
@@ -476,11 +482,11 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
             && let Some((cc, tgt)) = out[i7].as_ref().and_then(cond_jump_lir)
             && matches!(cc, Cond::C | Cond::NC)
         {
-            let bc_dead = is_reg8_dead_lir(&out, i7, Reg8::B, true)
-                && is_reg8_dead_lir(&out, i7, Reg8::C, true);
+            let bc_dead = is_reg8_dead_lir(&mut live, &out, i7, Reg8::B, true)
+                && is_reg8_dead_lir(&mut live, &out, i7, Reg8::C, true);
             let de_dead = !bc_dead
-                && is_reg8_dead_lir(&out, i7, Reg8::D, true)
-                && is_reg8_dead_lir(&out, i7, Reg8::E, true);
+                && is_reg8_dead_lir(&mut live, &out, i7, Reg8::D, true)
+                && is_reg8_dead_lir(&mut live, &out, i7, Reg8::E, true);
             if !bc_dead && !de_dead {
                 i = i7 + 1;
                 continue;
@@ -489,7 +495,7 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
             let tgt_s = tgt.to_string();
             let mut candidates: Vec<usize> = Vec::new();
             if label_preds2.get(&tgt_s).copied().unwrap_or(0) == 1
-                && let Some(ti) = find_label_idx_lir(&out, &tgt_s)
+                && let Some(ti) = find_lbl(&out, &tgt_s)
             {
                 candidates.push(ti);
             }
@@ -538,9 +544,8 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
                         addr: dst_hi_owned,
                         src: Reg16::HL,
                     }));
-                    for slot in &mut out[b2..=b8] {
-                        *slot = None;
-                    }
+                    live.refresh_indices(&out, &[b0, b1]);
+                    live.clear_range(&mut out, b2..b8 + 1);
                     fused_here = true;
                     changed = true;
                 }
@@ -632,9 +637,8 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
                 dst: Reg16::HL,
                 val: imm_owned,
             }));
-            for slot in &mut out[i6..=i9] {
-                *slot = None;
-            }
+            live.refresh_indices(&out, &[i2, i3, i4, i5]);
+            live.clear_range(&mut out, i6..i9 + 1);
             changed = true;
             i = i9 + 1;
             continue;
@@ -688,11 +692,11 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
                     src: Op8::Imm(h2),
                 })) if h2 == h_val
             )
-            && is_reg8_dead_lir(&out, i5 + 1, Reg8::A, true)
+            && is_reg8_dead_lir(&mut live, &out, i5 + 1, Reg8::A, true)
         {
             out[i3] = Some(LirLine::from(LirInst::Inc8(Op8::Reg(Reg8::L))));
-            out[i4] = None;
-            out[i5] = None;
+            live.refresh_slot(i3, out[i3].as_ref());
+            live.clear_slots(&mut out, &[i4, i5]);
             changed = true;
             i = i5 + 1;
             continue;
@@ -729,7 +733,7 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
             let tgt_s = tgt.to_string();
             let mut cands = Vec::new();
             if label_preds3.get(&tgt_s).copied().unwrap_or(0) == 1
-                && let Some(ti) = find_label_idx_lir(&out, &tgt_s)
+                && let Some(ti) = find_lbl(&out, &tgt_s)
             {
                 cands.push(ti);
             }
@@ -749,7 +753,7 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
                         })) if *r2 == reg_r
                     )
                 {
-                    out[b0] = None;
+                    live.set_slot(&mut out, b0, None);
                     changed = true;
                 }
             }
@@ -800,17 +804,17 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
                     src: Op8::Reg(Reg8::D),
                 }))
             )
-            && is_reg8_dead_lir(&out, i4 + 1, Reg8::D, true)
-            && is_reg8_dead_lir(&out, i4 + 1, Reg8::E, true)
+            && is_reg8_dead_lir(&mut live, &out, i4 + 1, Reg8::D, true)
+            && is_reg8_dead_lir(&mut live, &out, i4 + 1, Reg8::E, true)
         {
-            out[i] = None;
-            out[i1] = None;
+            live.clear_slots(&mut out, &[i, i1]);
             out[i2] = Some(LirLine::from(LirInst::StHlInd8 {
                 src: Op8::Reg(Reg8::C),
             }));
             out[i4] = Some(LirLine::from(LirInst::StHlInd8 {
                 src: Op8::Reg(Reg8::B),
             }));
+            live.refresh_indices(&out, &[i2, i4]);
             changed = true;
             i = i4 + 1;
             continue;
@@ -890,7 +894,8 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
                 addr: SymExpr::Addr(a1),
                 src: Reg16::HL,
             }));
-            out[i1] = None;
+            live.refresh_slot(i, out[i].as_ref());
+            live.set_slot(&mut out, i1, None);
             changed = true;
             i = i1 + 1;
             continue;
@@ -945,15 +950,14 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
                     src: Op8::Reg(Reg8::L),
                 }))
             )
-            && is_hl_dead_lir(&out, i3 + 1)
+            && is_hl_dead_lir(&mut live, &out, i3 + 1)
         {
             out[i] = Some(LirLine::from(LirInst::Ld8 {
                 dst: Reg8::B,
                 src: Op8::Imm(0),
             }));
-            out[i1] = None;
-            out[i2] = None;
-            out[i3] = None;
+            live.refresh_slot(i, out[i].as_ref());
+            live.clear_slots(&mut out, &[i1, i2, i3]);
             changed = true;
             i = i3 + 1;
             continue;
@@ -994,10 +998,7 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
                 Some(LirItem::Inst(LirInst::Ldir))
             )
         {
-            out[i] = None;
-            out[i1] = None;
-            out[i2] = None;
-            out[i4] = None;
+            live.clear_slots(&mut out, &[i, i1, i2, i4]);
             changed = true;
             i = i5 + 1;
             continue;
@@ -1043,10 +1044,8 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
                 dst: Reg8::E,
                 src: Op8::Reg(r),
             }));
-            out[i2] = None;
-            out[i3] = None;
-            out[i4] = None;
-            out[i5] = None;
+            live.refresh_indices(&out, &[i, i1]);
+            live.clear_slots(&mut out, &[i2, i3, i4, i5]);
             changed = true;
             i = i5 + 1;
             continue;
@@ -1099,7 +1098,7 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
                 })
             });
             if dead_via_lh || dead_via_de_hl {
-                out[i] = None;
+                live.set_slot(&mut out, i, None);
                 changed = true;
                 i = i1;
                 continue;
@@ -1237,18 +1236,14 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
                 op: AluOp8::Or,
                 src: Op8::Reg(Reg8::A),
             }));
-            out[i4] = None;
-            out[i5] = None;
-            out[i6] = None;
             // i7 stays `ret z`
             out[i8] = Some(LirLine::from(LirInst::Ld8 {
                 dst: Reg8::H,
                 src: Op8::Imm(hi_imm),
             }));
             out[i9] = Some(LirLine::from(LirInst::ExDeHl));
-            out[i10] = None;
-            out[i11] = None;
-            out[i12] = None;
+            live.refresh_indices(&out, &[i, i1, i2, i3, i8, i9]);
+            live.clear_slots(&mut out, &[i4, i5, i6, i10, i11, i12]);
             // i13 stays `ldir`, i14 stays `ret`
             changed = true;
             i = i14 + 1;
@@ -1275,16 +1270,16 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
             && (base_u16 & 0x00FF) == 0
             && let Some(i3) = next_real_idx_lir(&out, i2 + 1)
             && out[i3].as_ref().is_some_and(is_add_hl_de)
-            && is_reg8_dead_lir(&out, i3 + 1, Reg8::D, true)
-            && is_reg8_dead_lir(&out, i3 + 1, Reg8::E, true)
+            && is_reg8_dead_lir(&mut live, &out, i3 + 1, Reg8::D, true)
+            && is_reg8_dead_lir(&mut live, &out, i3 + 1, Reg8::E, true)
         {
             let hi = (base_u16 >> 8) as u8;
             out[i1] = Some(LirLine::from(LirInst::Ld8 {
                 dst: Reg8::H,
                 src: Op8::Imm(hi),
             }));
-            out[i2] = None;
-            out[i3] = None;
+            live.refresh_slot(i1, out[i1].as_ref());
+            live.clear_slots(&mut out, &[i2, i3]);
             changed = true;
             i = i3 + 1;
             continue;
@@ -1328,11 +1323,7 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
                     src: Op8::Reg(Reg8::H),
                 }))
             ) {
-                out[i] = None;
-                out[i2] = None;
-                out[i4] = None;
-                out[i6] = None;
-                out[i8] = None;
+                live.clear_slots(&mut out, &[i, i2, i4, i6, i8]);
                 changed = true;
                 i = i9 + 1;
                 continue;
@@ -1356,22 +1347,17 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
                     dst: dst_r @ (Reg8::A | Reg8::B | Reg8::C | Reg8::D | Reg8::E),
                     src: Op8::Reg(Reg8::L),
                 })) = out[i11].as_ref().map(|l| &l.item)
-                && (*dst_r == Reg8::A || is_reg8_dead_lir(&out, i11 + 1, Reg8::A, true))
-                && is_reg8_dead_lir(&out, i11 + 1, Reg8::H, true)
-                && is_reg8_dead_lir(&out, i11 + 1, Reg8::L, true)
+                && (*dst_r == Reg8::A || is_reg8_dead_lir(&mut live, &out, i11 + 1, Reg8::A, true))
+                && is_reg8_dead_lir(&mut live, &out, i11 + 1, Reg8::H, true)
+                && is_reg8_dead_lir(&mut live, &out, i11 + 1, Reg8::L, true)
             {
                 let dst_r = *dst_r;
-                out[i] = None;
-                out[i2] = None;
-                out[i4] = None;
-                out[i6] = None;
-                out[i8] = None;
-                out[i9] = None;
-                out[i10] = None;
+                live.clear_slots(&mut out, &[i, i2, i4, i6, i8, i9, i10]);
                 out[i11] = Some(LirLine::from(LirInst::Ld8 {
                     dst: dst_r,
                     src: Op8::Reg(Reg8::H),
                 }));
+                live.refresh_slot(i11, out[i11].as_ref());
                 changed = true;
                 i = i11 + 1;
                 continue;
@@ -1445,15 +1431,13 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
                 merged_word = true;
             }
             if (6..=255).contains(&count)
-                && is_reg8_dead_lir(&out, last_idx + 1, Reg8::B, true)
+                && is_reg8_dead_lir(&mut live, &out, last_idx + 1, Reg8::B, true)
                 && (!merged_word
-                    || (is_reg8_dead_lir(&out, last_idx + 1, Reg8::H, true)
-                        && is_reg8_dead_lir(&out, last_idx + 1, Reg8::L, true)))
+                    || (is_reg8_dead_lir(&mut live, &out, last_idx + 1, Reg8::H, true)
+                        && is_reg8_dead_lir(&mut live, &out, last_idx + 1, Reg8::L, true)))
             {
                 let lbl = format!("__aun_zrun_{i}");
-                for slot in out.iter_mut().take(last_idx + 1).skip(i1 + 1) {
-                    *slot = None;
-                }
+                live.clear_range(&mut out, i1 + 1..last_idx + 1);
                 insertions.push((
                     i1,
                     vec![
@@ -1494,7 +1478,7 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
                         src: Op8::HlInd,
                     }))
                 ) {
-                    out[nk] = None;
+                    live.set_slot(&mut out, nk, None);
                     changed = true;
                     break;
                 }
@@ -1635,13 +1619,13 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
                         Some(LirItem::Inst(LirInst::Ret(None)))
                     )
                 {
+                    let ret_z_line = out[i3]
+                        .clone()
+                        .unwrap_or_else(|| LirLine::from(LirInst::Ret(Some(Cond::Z))));
                     out[i] = Some(LirLine::from(LirInst::Ld8 {
                         dst: Reg8::B,
                         src: Op8::Imm(0),
                     }));
-                    let ret_z_line = out[i3]
-                        .clone()
-                        .unwrap_or_else(|| LirLine::from(LirInst::Ret(Some(Cond::Z))));
                     out[i1] = Some(LirLine::from(LirInst::Ld8 {
                         dst: Reg8::L,
                         src: Op8::Reg(Reg8::A),
@@ -1655,15 +1639,15 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
                         src: Op8::Reg(Reg8::A),
                     }));
                     out[i4] = Some(ret_z_line);
-                    for item in out.iter_mut().take(i_ldir).skip(i5) {
-                        *item = None;
-                    }
+                    live.refresh_indices(&out, &[i, i1, i2, i3, i4]);
+                    live.clear_range(&mut out, i5..i_ldir);
                     if let Some(hi_imm) = hi_opt {
                         out[i5] = Some(LirLine::from(LirInst::Ld8 {
                             dst: Reg8::H,
                             src: Op8::Imm(hi_imm),
                         }));
                         out[i6] = Some(LirLine::from(LirInst::ExDeHl));
+                        live.refresh_indices(&out, &[i5, i6]);
                     } else if let Some(base_sym) = base_opt {
                         insertions.push((
                             i4,
@@ -1696,11 +1680,11 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
     }
 
     // Pattern L (#410.1): Late dead-register caching of repeatedly read spilled `u8` locals.
-    if promote_late_dead_reg_u8_reads(&mut out, &mut insertions) {
+    if promote_late_dead_reg_u8_reads(&mut out, &mut insertions, &mut live) {
         changed = true;
     }
     let mut appended_helpers: Vec<LirLine> = Vec::new();
-    if outline_countdown_to_zero_helpers(&mut out, &mut appended_helpers) {
+    if outline_countdown_to_zero_helpers(&mut out, &mut appended_helpers, &mut live, &label_idx) {
         changed = true;
     }
 
@@ -1773,10 +1757,16 @@ fn inst_touches_reg_e_or_d_lir(line: &LirLine, r: Reg8) -> bool {
     }
 }
 
-fn reg_a_dead_at_idx_lir(out: &[Option<LirLine>], start: usize, fn_e: usize) -> bool {
-    super::liveness::opt_lines_is_dead_at(
-        &out[..fn_e],
+fn reg_a_dead_at_idx_lir(
+    live: &mut OptBufLiveness,
+    out: &[Option<LirLine>],
+    start: usize,
+    fn_e: usize,
+) -> bool {
+    live.is_dead_at_capped(
+        out,
         start,
+        fn_e,
         RegSet::r8(Reg8::A),
         FlagSet::NONE,
         false,
@@ -1790,15 +1780,15 @@ fn reg_a_dead_at_idx_lir(out: &[Option<LirLine>], start: usize, fn_e: usize) -> 
 fn outline_countdown_to_zero_helpers(
     out: &mut [Option<LirLine>],
     appended_helpers: &mut Vec<LirLine>,
+    live: &mut OptBufLiveness,
+    label_idx: &HashMap<&str, usize>,
 ) -> bool {
-    let mut label_idx: HashMap<String, usize> = HashMap::new();
-    for (idx, slot) in out.iter().enumerate() {
-        if let Some(lbl) = slot.as_ref().and_then(label_name_lir) {
-            label_idx.insert(lbl.to_string(), idx);
-        }
-    }
-    let has_dec16 = label_idx.contains_key("__aun_dec16_z");
-    let has_dec8 = label_idx.contains_key("__aun_dec8_z");
+    let has_dec16 = label_idx
+        .get("__aun_dec16_z")
+        .is_some_and(|&k| out[k].is_some());
+    let has_dec8 = label_idx
+        .get("__aun_dec8_z")
+        .is_some_and(|&k| out[k].is_some());
 
     let mut fn_spans: Vec<(usize, usize)> = Vec::new();
     let mut cur_s: Option<usize> = None;
@@ -1820,17 +1810,15 @@ fn outline_countdown_to_zero_helpers(
         fn_spans.push((s, out.len()));
     }
     let de_dead_in_enclosing_fn = |pos: usize| -> bool {
-        fn_spans
-            .iter()
-            .find(|&&(s, e)| pos >= s && pos < e)
-            .is_some_and(|&(s, e)| {
-                !out[s..e].iter().any(|slot| {
-                    slot.as_ref().is_some_and(|l| {
-                        inst_touches_reg_e_or_d_lir(l, Reg8::D)
-                            || inst_touches_reg_e_or_d_lir(l, Reg8::E)
-                    })
+        find_span_index(&fn_spans, pos).is_some_and(|fi| {
+            let (s, e) = fn_spans[fi];
+            !out[s..e].iter().any(|slot| {
+                slot.as_ref().is_some_and(|l| {
+                    inst_touches_reg_e_or_d_lir(l, Reg8::D)
+                        || inst_touches_reg_e_or_d_lir(l, Reg8::E)
                 })
             })
+        })
     };
 
     // 1. Find all 16-bit countdown sites.
@@ -1919,13 +1907,17 @@ fn outline_countdown_to_zero_helpers(
                 ),
             })
             && (de_dead_in_enclosing_fn(i)
-                || (is_reg8_dead_lir(out, i8 + 1, Reg8::D, true)
-                    && is_reg8_dead_lir(out, i8 + 1, Reg8::E, true)
+                || (is_reg8_dead_lir(live, out, i8 + 1, Reg8::D, true)
+                    && is_reg8_dead_lir(live, out, i8 + 1, Reg8::E, true)
                     && br_kind.as_deref().is_none_or(|lbl1| {
-                        label_idx.get(lbl1).is_some_and(|&tidx| {
-                            is_reg8_dead_lir(out, tidx + 1, Reg8::D, true)
-                                && is_reg8_dead_lir(out, tidx + 1, Reg8::E, true)
-                        })
+                        label_idx
+                            .get(lbl1)
+                            .copied()
+                            .filter(|&k| out[k].is_some())
+                            .is_some_and(|tidx| {
+                                is_reg8_dead_lir(live, out, tidx + 1, Reg8::D, true)
+                                    && is_reg8_dead_lir(live, out, tidx + 1, Reg8::E, true)
+                            })
                     })))
         {
             let tail_inst = match br_kind {
@@ -1967,12 +1959,16 @@ fn outline_countdown_to_zero_helpers(
             && let Some(j5) = next_real_idx_lir(out, j4 + 1)
             && let Some((Cond::NZ, lbl2)) = out[j5].as_ref().and_then(cond_jump_lir)
             && lbl1 == lbl2
-            && is_reg8_dead_lir(out, j5 + 1, Reg8::H, true)
-            && is_reg8_dead_lir(out, j5 + 1, Reg8::L, true)
-            && label_idx.get(lbl1).is_some_and(|&tidx| {
-                is_reg8_dead_lir(out, tidx + 1, Reg8::H, true)
-                    && is_reg8_dead_lir(out, tidx + 1, Reg8::L, true)
-            })
+            && is_reg8_dead_lir(live, out, j5 + 1, Reg8::H, true)
+            && is_reg8_dead_lir(live, out, j5 + 1, Reg8::L, true)
+            && label_idx
+                .get(lbl1)
+                .copied()
+                .filter(|&k| out[k].is_some())
+                .is_some_and(|tidx| {
+                    is_reg8_dead_lir(live, out, tidx + 1, Reg8::H, true)
+                        && is_reg8_dead_lir(live, out, tidx + 1, Reg8::L, true)
+                })
         {
             dec8_sites.push((
                 vec![j, j1, j2, j3, j4, j5],
@@ -2137,6 +2133,7 @@ fn outline_countdown_to_zero_helpers(
 fn promote_late_dead_reg_u8_reads(
     out: &mut [Option<LirLine>],
     insertions: &mut Vec<(usize, Vec<LirLine>)>,
+    live: &mut OptBufLiveness,
 ) -> bool {
     let mut fn_bounds: Vec<(usize, usize)> = Vec::new();
     let mut cur_start: Option<usize> = None;
@@ -2293,6 +2290,7 @@ fn promote_late_dead_reg_u8_reads(
                         dst: Reg8::A,
                         src: Op8::Reg(r),
                     }));
+                    live.refresh_slot(ridx, out[ridx].as_ref());
                 }
                 any_changed = true;
             } else {
@@ -2300,7 +2298,7 @@ fn promote_late_dead_reg_u8_reads(
                 let mut probe = cache_pos;
                 while probe > fn_s {
                     if out[probe].as_ref().and_then(label_name_lir).is_some() {
-                        if reg_a_dead_at_idx_lir(out, probe + 1, fn_e) {
+                        if reg_a_dead_at_idx_lir(live, out, probe + 1, fn_e) {
                             hoist_site = Some((
                                 probe,
                                 vec![
@@ -2317,7 +2315,7 @@ fn promote_late_dead_reg_u8_reads(
                         }
                         break;
                     }
-                    if reg_a_dead_at_idx_lir(out, probe, fn_e) {
+                    if reg_a_dead_at_idx_lir(live, out, probe, fn_e) {
                         hoist_site = Some((
                             probe - 1,
                             vec![
@@ -2378,6 +2376,7 @@ fn promote_late_dead_reg_u8_reads(
                         dst: Reg8::A,
                         src: Op8::Reg(r),
                     }));
+                    live.refresh_slot(ridx, out[ridx].as_ref());
                 }
                 any_changed = true;
             }
@@ -2433,7 +2432,7 @@ fn promote_late_dead_reg_u8_reads(
                 let Some(target_opt) = br_target else {
                     continue;
                 };
-                let fall_dead = reg_a_dead_at_idx_lir(out, i_br + 1, fn_e);
+                let fall_dead = reg_a_dead_at_idx_lir(live, out, i_br + 1, fn_e);
                 let target_dead = match target_opt {
                     None => br_line
                         .annotations
@@ -2442,15 +2441,16 @@ fn promote_late_dead_reg_u8_reads(
                         .is_some_and(|regs| !regs.contains(&Reg8::A)),
                     Some(lbl) => label_idx
                         .get(lbl)
-                        .is_some_and(|&tidx| reg_a_dead_at_idx_lir(out, tidx + 1, fn_e)),
+                        .is_some_and(|&tidx| reg_a_dead_at_idx_lir(live, out, tidx + 1, fn_e)),
                 };
                 if fall_dead && target_dead {
                     let bit = mask.trailing_zeros() as u8;
-                    out[ridx] = None;
+                    live.set_slot(out, ridx, None);
                     out[i_and] = Some(LirLine::from(LirInst::Bit {
                         bit,
                         target: Op8::Reg(r),
                     }));
+                    live.refresh_slot(i_and, out[i_and].as_ref());
                     any_changed = true;
                 }
             }

@@ -15,6 +15,7 @@ use buffer::LineBuffer;
 mod cfg;
 mod context;
 mod fn_cache;
+pub(crate) use fn_cache::Stage1FnCache;
 mod global_reload;
 mod hal_cleanups;
 mod hal_cleanups_742;
@@ -105,6 +106,7 @@ pub fn optimize_asm_full(
         no_bc_fns,
         None,
         false,
+        None,
     );
     let mut out = LirLine::into_legacy_lines(lines).join("\n");
     if src.ends_with('\n') {
@@ -236,6 +238,26 @@ pub(crate) fn optimize_lir_full_with_goal(
     remat_info: Option<&crate::analysis::RematProgramInfo>,
     size_mode: bool,
 ) -> LirEmission {
+    optimize_lir_full_with_goal_and_cache(
+        stream,
+        fn_private_ranges,
+        fn_sb_ranges,
+        no_bc_fns,
+        remat_info,
+        size_mode,
+        None,
+    )
+}
+
+pub(crate) fn optimize_lir_full_with_goal_and_cache(
+    stream: LirEmission,
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+    fn_sb_ranges: &HashMap<String, (u16, u16)>,
+    no_bc_fns: &HashSet<String>,
+    remat_info: Option<&crate::analysis::RematProgramInfo>,
+    size_mode: bool,
+    stage1_cache: Option<&Stage1FnCache>,
+) -> LirEmission {
     LirEmission::from_lines(optimize_lines(
         stream.into_lines(),
         fn_private_ranges,
@@ -243,6 +265,7 @@ pub(crate) fn optimize_lir_full_with_goal(
         no_bc_fns,
         remat_info,
         size_mode,
+        stage1_cache,
     ))
 }
 
@@ -263,8 +286,8 @@ fn with_suppressed_peep_note<R>(f: impl FnOnce() -> R) -> R {
 }
 
 /// Runs full single-function Stage-1 + Stage-2 peepholes for `VmirCostProbe` using
-/// precomputed `full_summaries` and `stage1_summaries` instead of appending and re-optimizing
-/// raw callee bodies (#1016). Returns `(optimized_stream, post_stage1_summary)`.
+/// precomputed `full_summaries` instead of appending and re-optimizing raw callee bodies
+/// (#1016, #1017). Returns `(optimized_stream, post_stage1_summary)`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn optimize_single_fn_for_probe(
     stream: LirEmission,
@@ -274,21 +297,23 @@ pub(crate) fn optimize_single_fn_for_probe(
     remat_info: Option<&crate::analysis::RematProgramInfo>,
     size_mode: bool,
     full_summaries: std::sync::Arc<ModuleCalleeSummaries>,
-    stage1_summaries: std::sync::Arc<ModuleCalleeSummaries>,
     need_summary: bool,
 ) -> (LirEmission, Option<SingleFnSummary>) {
     with_suppressed_peep_note(|| {
         let lines = stream.into_lines();
-        let stage1 = context::with_module_callee_summaries(stage1_summaries, || {
-            optimize_chunk_intra(
-                lines.into(),
-                fn_private_ranges,
-                fn_sb_ranges,
-                no_bc_fns,
-                remat_info,
-                None,
-            )
-        });
+        let stage1 = context::with_module_callee_summaries_entry_dead_only(
+            std::sync::Arc::clone(&full_summaries),
+            || {
+                optimize_chunk_intra(
+                    lines.into(),
+                    fn_private_ranges,
+                    fn_sb_ranges,
+                    no_bc_fns,
+                    remat_info,
+                    None,
+                )
+            },
+        );
         let summary = need_summary
             .then(|| context::summarize_single_fn(&stage1, fn_private_ranges, &full_summaries));
         let mut out = context::with_module_callee_summaries(full_summaries, || {
@@ -303,29 +328,31 @@ pub(crate) fn optimize_single_fn_for_probe(
 }
 
 /// Runs only Stage-1 intra-procedural peepholes on a non-candidate callee to extract its
-/// [`SingleFnSummary`] for higher-wave callers in `VmirCostProbe` (#1016).
+/// [`SingleFnSummary`] for higher-wave callers in `VmirCostProbe` (#1016, #1017).
 pub(crate) fn summarize_single_fn_for_probe(
     stream: LirEmission,
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
     fn_sb_ranges: &HashMap<String, (u16, u16)>,
     no_bc_fns: &HashSet<String>,
     remat_info: Option<&crate::analysis::RematProgramInfo>,
-    full_summaries: &ModuleCalleeSummaries,
-    stage1_summaries: std::sync::Arc<ModuleCalleeSummaries>,
+    full_summaries: std::sync::Arc<ModuleCalleeSummaries>,
 ) -> SingleFnSummary {
     with_suppressed_peep_note(|| {
         let lines = stream.into_lines();
-        let stage1 = context::with_module_callee_summaries(stage1_summaries, || {
-            optimize_chunk_intra(
-                lines.into(),
-                fn_private_ranges,
-                fn_sb_ranges,
-                no_bc_fns,
-                remat_info,
-                None,
-            )
-        });
-        context::summarize_single_fn(&stage1, fn_private_ranges, full_summaries)
+        let stage1 = context::with_module_callee_summaries_entry_dead_only(
+            std::sync::Arc::clone(&full_summaries),
+            || {
+                optimize_chunk_intra(
+                    lines.into(),
+                    fn_private_ranges,
+                    fn_sb_ranges,
+                    no_bc_fns,
+                    remat_info,
+                    None,
+                )
+            },
+        );
+        context::summarize_single_fn(&stage1, fn_private_ranges, &full_summaries)
     })
 }
 
@@ -379,6 +406,7 @@ fn optimize_lines(
     no_bc_fns: &HashSet<String>,
     remat_info: Option<&crate::analysis::RematProgramInfo>,
     size_mode: bool,
+    stage1_cache: Option<&Stage1FnCache>,
 ) -> Vec<LirLine> {
     // Partition into independent per-function chunks so each function converges in its own
     // fixed-point loop and runs in parallel via `aun_ir::lir_opt::run_parallel_fn_peephole`.
@@ -427,14 +455,64 @@ fn optimize_lines(
         let _t_peep = aun_ir::timings::phase_detail("z80::peephole", || {
             format!("{} lines, {} fns", lines.len(), code_chunk_count)
         });
-        let stage1 = optimize_chunk_intra(
-            lines.into(),
-            fn_private_ranges,
-            fn_sb_ranges,
-            no_bc_fns,
-            remat_info,
-            None,
-        );
+        let fn_cache_dir = aun_ir::disk_cache::active_cache_dir();
+        let stage1 = if code_chunk_count == 1
+            && lines.len() >= 4
+            && (stage1_cache.is_some() || fn_cache_dir.is_some())
+        {
+            let empty_multi = HashSet::new();
+            let empty_summaries = context::ModuleCalleeSummaries::default();
+            let empty_dead_regs = HashMap::new();
+            let key = fn_cache::compute_z80_fn_key(
+                &lines,
+                None,
+                size_mode,
+                fn_private_ranges,
+                fn_sb_ranges,
+                no_bc_fns,
+                &empty_multi,
+                &empty_summaries,
+                &empty_dead_regs,
+                remat_info,
+            );
+            if let Some(cached) = stage1_cache.and_then(|c| c.get(&key)) {
+                cached
+            } else if let Some(dir) = &fn_cache_dir
+                && let Some(bytes) = aun_ir::disk_cache::read_fn_bytes(dir, &key)
+                && let Some(cached) = fn_cache::decode_lir_lines(&bytes)
+            {
+                if let Some(cache) = stage1_cache {
+                    cache.insert(key, &cached);
+                }
+                cached
+            } else {
+                let opt = optimize_chunk_intra(
+                    lines.into(),
+                    fn_private_ranges,
+                    fn_sb_ranges,
+                    no_bc_fns,
+                    remat_info,
+                    None,
+                );
+                if let Some(dir) = &fn_cache_dir {
+                    let encoded = fn_cache::encode_lir_lines(&opt);
+                    let _ = aun_ir::disk_cache::write_fn_bytes(dir, &key, &encoded);
+                }
+                if let Some(cache) = stage1_cache {
+                    cache.insert(key, &opt);
+                }
+                opt
+            }
+        } else {
+            optimize_chunk_intra(
+                lines.into(),
+                fn_private_ranges,
+                fn_sb_ranges,
+                no_bc_fns,
+                remat_info,
+                None,
+            )
+        };
         let mut out = optimize_chunk_inter(stage1.into(), fn_private_ranges, no_bc_fns, size_mode);
         size_peep_ext2::forward_spilled_reg_reloads(&mut out);
         for line in &mut out {
@@ -482,7 +560,7 @@ fn optimize_lines(
         }
     }
 
-    // Stage 1: per-function intra-procedural peepholes (parallel + disk-cached).
+    // Stage 1: per-function intra-procedural peepholes (parallel + in-memory & disk-cached).
     // Running all spill/HL/DE-introducing passes BEFORE computing `hal_callee_summaries` ensures
     // callers never see stale pre-peephole clobber summaries (#775).
     let fn_cache_dir = aun_ir::disk_cache::active_cache_dir();
@@ -494,8 +572,8 @@ fn optimize_lines(
             return;
         }
         let mut chunk = std::mem::take(&mut unit.items);
-        let cache_key = fn_cache_dir.as_ref().and_then(|_| {
-            (chunk.len() >= 4).then(|| {
+        let cache_key = ((stage1_cache.is_some() || fn_cache_dir.is_some()) && chunk.len() >= 4)
+            .then(|| {
                 fn_cache::compute_z80_fn_key(
                     &chunk,
                     uchiguri_equ.as_ref(),
@@ -508,15 +586,23 @@ fn optimize_lines(
                     &callee_dead_regs,
                     remat_info,
                 )
-            })
-        });
-        if let (Some(dir), Some(key)) = (&fn_cache_dir, &cache_key)
-            && let Some(bytes) = aun_ir::disk_cache::read_fn_bytes(dir, key)
-            && let Some(cached) = fn_cache::decode_lir_lines(&bytes)
-        {
-            fn_cache_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            unit.items = cached;
-            return;
+            });
+        if let Some(ref key) = cache_key {
+            if let Some(cached) = stage1_cache.and_then(|c| c.get(key)) {
+                unit.items = cached;
+                return;
+            }
+            if let Some(dir) = &fn_cache_dir
+                && let Some(bytes) = aun_ir::disk_cache::read_fn_bytes(dir, key)
+                && let Some(cached) = fn_cache::decode_lir_lines(&bytes)
+            {
+                fn_cache_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if let Some(cache) = stage1_cache {
+                    cache.insert(key.clone(), &cached);
+                }
+                unit.items = cached;
+                return;
+            }
         }
         let prepended_equ = if let Some(ref eq) = uchiguri_equ
             && detect_uchiguri_base(&chunk).is_none()
@@ -543,10 +629,15 @@ fn optimize_lines(
         {
             opt.remove(0);
         }
-        if let (Some(dir), Some(key)) = (&fn_cache_dir, &cache_key) {
-            let encoded = fn_cache::encode_lir_lines(&opt);
-            let _ = aun_ir::disk_cache::write_fn_bytes(dir, key, &encoded);
-            fn_cache_misses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(key) = cache_key {
+            if let Some(dir) = &fn_cache_dir {
+                let encoded = fn_cache::encode_lir_lines(&opt);
+                let _ = aun_ir::disk_cache::write_fn_bytes(dir, &key, &encoded);
+                fn_cache_misses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            if let Some(cache) = stage1_cache {
+                cache.insert(key, &opt);
+            }
         }
         unit.items = opt;
     });

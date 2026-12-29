@@ -803,71 +803,130 @@ fn param_window_key_mode(slice: &[LirInst], imm_only: bool) -> Option<ParamWindo
     Some((hoist, sink, key, used_extended))
 }
 
-/// A natural loop, merging all back edges to the same header.
-struct LirLoop {
-    fid: usize,
-    header: usize,
-    latches: Vec<usize>,
-    body: HashSet<usize>,
+/// Per-BB outgoing edge list (at most 2 edges: fallthrough + branch target).
+#[derive(Clone, Copy, Default)]
+struct BbSuccs {
+    targets: [usize; 2],
+    len: u8,
+}
+
+impl BbSuccs {
+    #[inline]
+    fn push(&mut self, bb: usize) {
+        self.targets[usize::from(self.len)] = bb;
+        self.len += 1;
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[usize] {
+        &self.targets[..usize::from(self.len)]
+    }
+}
+
+/// Per-function BB-level CFG layout for loop and event-loop analysis.
+struct FnCfg {
+    bb_starts: Vec<usize>,
+    fn_end: usize,
+    bb_succs: Vec<BbSuccs>,
+}
+
+impl FnCfg {
+    #[inline]
+    fn bb_range(&self, b: usize) -> std::ops::Range<usize> {
+        let start = self.bb_starts[b];
+        let end = self.bb_starts.get(b + 1).copied().unwrap_or(self.fn_end);
+        start..end
+    }
+}
+
+/// A natural loop within a single function, merging all back edges to the same header BB.
+struct FnLoop {
+    header_bb: usize,
+    latch_bbs: Vec<usize>,
+    body_bbs: HashSet<usize>,
+}
+
+#[inline]
+fn chk_intersect(mut b1: usize, mut b2: usize, idom: &[usize]) -> usize {
+    while b1 != b2 {
+        while b1 > b2 {
+            b1 = idom[b1];
+        }
+        while b2 > b1 {
+            b2 = idom[b2];
+        }
+    }
+    b1
+}
+
+#[inline]
+fn dominates(hr: usize, mut lr: usize, idom: &[usize]) -> bool {
+    while lr > hr {
+        lr = idom[lr];
+    }
+    lr == hr
 }
 
 fn is_main_event_loop(
     items: &[LirItem],
-    lp: &LirLoop,
-    loops: &[LirLoop],
-    succs: &dyn Fn(usize, &mut Vec<usize>),
+    lp: &FnLoop,
+    loops: &[FnLoop],
+    cfg: &FnCfg,
     name_to_fn: &HashMap<String, usize>,
 ) -> bool {
     // Match the MIR policy: only the outer scheduling loop is exempt. Inner
     // computation loops remain hot, even if they call external routines.
     if loops.iter().any(|other| {
-        other.fid == lp.fid && other.body.len() > lp.body.len() && lp.body.is_subset(&other.body)
+        other.body_bbs.len() > lp.body_bbs.len() && lp.body_bbs.is_subset(&other.body_bbs)
     }) {
         return false;
     }
-    let mut next = Vec::new();
-    let mut has_exit = false;
-    for &i in &lp.body {
-        next.clear();
-        succs(i, &mut next);
-        has_exit |= next.iter().any(|n| !lp.body.contains(n));
-    }
+    let has_exit = lp.body_bbs.iter().any(|&b| {
+        cfg.bb_succs[b]
+            .as_slice()
+            .iter()
+            .any(|n| !lp.body_bbs.contains(n))
+    });
     // A counted/conditional latch is a computation loop, not a scheduler.
-    if lp.latches.iter().any(|&i| {
-        next.clear();
-        succs(i, &mut next);
-        next.iter().any(|n| !lp.body.contains(n))
+    if lp.latch_bbs.iter().any(|&b| {
+        cfg.bb_succs[b]
+            .as_slice()
+            .iter()
+            .any(|n| !lp.body_bbs.contains(n))
     }) {
         return false;
     }
     // Likewise for a loop with an exit test at its header. Stop at calls so
     // a later event/scene dispatch condition is not mistaken for a trip test.
-    let mut i = lp.header;
+    let mut b = lp.header_bb;
     let mut visited = HashSet::new();
-    while visited.insert(i) {
-        if matches!(
-            &items[i],
-            LirItem::Inst(LirInst::Call { .. } | LirInst::JpInd(_))
-        ) {
+    while visited.insert(b) {
+        if items[cfg.bb_range(b)]
+            .iter()
+            .any(|it| matches!(it, LirItem::Inst(LirInst::Call { .. } | LirInst::JpInd(_))))
+        {
             break;
         }
-        next.clear();
-        succs(i, &mut next);
-        if next.iter().any(|n| !lp.body.contains(n)) {
+        let succs = cfg.bb_succs[b].as_slice();
+        if succs.iter().any(|n| !lp.body_bbs.contains(n)) {
             return false;
         }
-        if next.len() != 1 {
+        if succs.len() != 1 {
             break;
         }
-        i = next[0];
+        b = succs[0];
     }
     if !has_exit {
         return true;
     }
-    lp.body.iter().any(|&i| {
-        matches!(&items[i],
-        LirItem::Inst(LirInst::Call { target, .. })
-            if !name_to_fn.contains_key(target.as_str()) || target.contains("_disp_"))
+    lp.body_bbs.iter().any(|&b| {
+        items[cfg.bb_range(b)].iter().any(|it| {
+            matches!(
+                it,
+                LirItem::Inst(LirInst::Call { target, .. })
+                    if !name_to_fn.contains_key(target.as_str()) || target.contains("_disp_")
+            )
+        })
     })
 }
 
@@ -879,6 +938,8 @@ struct Hotness {
     item_fn: Vec<Option<usize>>,
     /// Function names indexed by function id.
     fn_names: Vec<String>,
+    /// Map from top-level function label to function id (last occurrence if duplicated).
+    name_to_fn: HashMap<String, usize>,
     /// Function is reachable from a call/tail-jump inside some loop.
     loop_hot: Vec<bool>,
 }
@@ -892,46 +953,60 @@ impl Hotness {
     }
 }
 
-fn analyze_hotness(items: &[LirItem]) -> Hotness {
-    // Identify intra-function natural loops (independent of textual branch direction) and
-    // build an intra-module LIR call graph across functions so `loop_hot` propagates
-    // transitively along `call` / `jp` tail-call edges to callees reachable from any loop.
-    // Exception (#39): outer main scheduling loops do not seed hotness. Header/latch-tested
-    // computation loops still do, including those containing external I/O/HAL calls.
-    let mut in_loop = vec![false; items.len()];
-    let mut item_fn: Vec<Option<usize>> = vec![None; items.len()];
-    let mut fn_names: Vec<String> = Vec::new();
-    let mut name_to_fn: HashMap<String, usize> = HashMap::new();
-    let mut fn_label_pos: Vec<HashMap<&str, usize>> = Vec::new();
-    {
-        let mut cur_fn_name: Option<&str> = None;
-        let mut cur_fn_id: Option<usize> = None;
-        for (idx, it) in items.iter().enumerate() {
-            if let LirItem::Label(l) = it {
-                if !crate::peephole::is_intra_fn_label(l, cur_fn_name)
-                    && !l.starts_with("__aun_out_")
-                {
-                    let fid = fn_names.len();
-                    fn_names.push(l.clone());
-                    name_to_fn.insert(l.clone(), fid);
-                    fn_label_pos.push(HashMap::new());
-                    cur_fn_name = Some(l.as_str());
-                    cur_fn_id = Some(fid);
-                }
-                if let Some(fid) = cur_fn_id {
-                    fn_label_pos[fid].insert(l.as_str(), idx);
-                }
-            }
-            item_fn[idx] = cur_fn_id;
-        }
+/// Identifies natural loops within a single function span `[fn_start, fn_end)` in $O(B_{fn})$
+/// using a per-function BB CFG and Cooper-Harvey-Kennedy dominators, marking loop items `true`
+/// in `in_loop`.
+fn analyze_single_fn_loops(
+    items: &[LirItem],
+    fn_start: usize,
+    fn_end: usize,
+    fn_name: &str,
+    name_to_fn: &HashMap<String, usize>,
+    in_loop: &mut [bool],
+) {
+    let fn_len = fn_end.saturating_sub(fn_start);
+    if fn_len == 0 {
+        return;
     }
-    // Intra-function control-flow successors of item `cur`.
-    let succs = |cur: usize, out: &mut Vec<usize>| {
-        let Some(fid) = item_fn[cur] else {
-            return;
-        };
+
+    let mut bb_starts: Vec<usize> = Vec::new();
+    let mut item_to_bb: Vec<usize> = vec![0; fn_len];
+    let mut label_pos: HashMap<&str, usize> = HashMap::new();
+    let mut prev_splits_bb = true;
+    for (k, it) in items[fn_start..fn_end].iter().enumerate() {
+        let idx = fn_start + k;
+        let is_label = matches!(it, LirItem::Label(_));
+        if prev_splits_bb || is_label {
+            bb_starts.push(idx);
+        }
+        item_to_bb[k] = bb_starts.len() - 1;
+        if let LirItem::Label(l) = it {
+            label_pos.insert(l.as_str(), idx);
+        }
+        prev_splits_bb = matches!(
+            it,
+            LirItem::Inst(
+                LirInst::Jp { .. }
+                    | LirInst::Jr { .. }
+                    | LirInst::Djnz(_)
+                    | LirInst::Ret(None)
+                    | LirInst::Reti
+                    | LirInst::Retn
+                    | LirInst::Halt
+                    | LirInst::JpInd(_)
+            )
+        );
+    }
+
+    let n_bbs = bb_starts.len();
+    let mut bb_succs: Vec<BbSuccs> = vec![BbSuccs::default(); n_bbs];
+    let mut bb_preds: Vec<Vec<usize>> = vec![Vec::new(); n_bbs];
+    let mut has_any_branch = false;
+    for b in 0..n_bbs {
+        let bb_end = bb_starts.get(b + 1).copied().unwrap_or(fn_end);
+        let last = bb_end - 1;
         let falls_through = !matches!(
-            &items[cur],
+            &items[last],
             LirItem::Inst(
                 LirInst::Ret(None)
                     | LirInst::Reti
@@ -942,55 +1017,111 @@ fn analyze_hotness(items: &[LirItem]) -> Hotness {
                     | LirInst::JpInd(_)
             )
         );
-        if falls_through && cur + 1 < items.len() && item_fn[cur + 1] == Some(fid) {
-            out.push(cur + 1);
+        if falls_through && b + 1 < n_bbs {
+            bb_succs[b].push(b + 1);
+            bb_preds[b + 1].push(b);
         }
         if let LirItem::Inst(
             LirInst::Jp { target, .. } | LirInst::Jr { target, .. } | LirInst::Djnz(target),
-        ) = &items[cur]
-            && let Some(&t) = fn_label_pos[fid].get(target.as_str())
+        ) = &items[last]
         {
-            out.push(t);
-        }
-    };
-    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); items.len()];
-    {
-        let mut out = Vec::new();
-        for cur in 0..items.len() {
-            out.clear();
-            succs(cur, &mut out);
-            for &n in &out {
-                preds[n].push(cur);
+            has_any_branch = true;
+            if let Some(&t) = label_pos.get(target.as_str()) {
+                let tb = item_to_bb[t - fn_start];
+                bb_succs[b].push(tb);
+                bb_preds[tb].push(b);
             }
         }
     }
-    let flood = |start: usize, next: &dyn Fn(usize, &mut Vec<usize>)| {
-        let mut seen = vec![false; items.len()];
-        let mut stack = vec![start];
-        let mut out = Vec::new();
-        seen[start] = true;
-        while let Some(cur) = stack.pop() {
-            out.clear();
-            next(cur, &mut out);
-            for &n in &out {
-                if !seen[n] {
-                    seen[n] = true;
-                    stack.push(n);
+    if !has_any_branch {
+        return;
+    }
+
+    // Iterative postorder DFS from entry BB 0 to compute RPO without stack-overflow risk.
+    const UNDEF: usize = usize::MAX;
+    let mut visited = vec![false; n_bbs];
+    let mut postorder: Vec<usize> = Vec::with_capacity(n_bbs);
+    let mut dfs_stack: Vec<(usize, usize)> = Vec::new();
+    visited[0] = true;
+    dfs_stack.push((0, 0));
+    while let Some((u, si)) = dfs_stack.last_mut() {
+        let u = *u;
+        let succs = bb_succs[u].as_slice();
+        if *si < succs.len() {
+            let v = succs[*si];
+            *si += 1;
+            if !visited[v] {
+                visited[v] = true;
+                dfs_stack.push((v, 0));
+            }
+        } else {
+            dfs_stack.pop();
+            postorder.push(u);
+        }
+    }
+    postorder.reverse();
+    let rpo = postorder;
+    let n_reach = rpo.len();
+    let mut rpo_num = vec![UNDEF; n_bbs];
+    for (pos, &bb) in rpo.iter().enumerate() {
+        rpo_num[bb] = pos;
+    }
+
+    // Cooper-Harvey-Kennedy dominator tree indexed by RPO number, with explicit iteration cap.
+    let mut idom = vec![UNDEF; n_reach];
+    idom[0] = 0;
+    let mut changed = true;
+    let mut iters = 0usize;
+    let max_iters = (n_bbs * 4).max(32);
+    while changed && iters < max_iters {
+        changed = false;
+        iters += 1;
+        for (r, &b) in rpo.iter().enumerate().skip(1) {
+            let mut new_idom = UNDEF;
+            for &p in &bb_preds[b] {
+                let pr = rpo_num[p];
+                if pr == UNDEF || idom[pr] == UNDEF {
+                    continue;
+                }
+                new_idom = if new_idom == UNDEF {
+                    pr
+                } else {
+                    chk_intersect(pr, new_idom, &idom)
+                };
+            }
+            if new_idom != UNDEF && idom[r] != new_idom {
+                idom[r] = new_idom;
+                changed = true;
+            }
+        }
+    }
+
+    let collect_body = |hb: usize,
+                        lb: usize,
+                        in_reach: &dyn Fn(usize) -> bool,
+                        work: &mut Vec<usize>|
+     -> HashSet<usize> {
+        let mut body_bbs = HashSet::from([hb, lb]);
+        work.clear();
+        work.push(lb);
+        while let Some(cur) = work.pop() {
+            if cur == hb {
+                continue;
+            }
+            for &p in &bb_preds[cur] {
+                if in_reach(p) && body_bbs.insert(p) {
+                    work.push(p);
                 }
             }
         }
-        seen
+        body_bbs
     };
-    let mut loops: Vec<LirLoop> = Vec::new();
+
+    let mut loops: Vec<FnLoop> = Vec::new();
     let mut in_cmp_ovf_stub = false;
-    let entries: Vec<usize> = (0..fn_names.len())
-        .map(|fid| item_fn.iter().position(|&f| f == Some(fid)).unwrap())
-        .collect();
-    for (idx, it) in items.iter().enumerate() {
-        let Some(fid) = item_fn[idx] else {
-            in_cmp_ovf_stub = false;
-            continue;
-        };
+    let mut work: Vec<usize> = Vec::new();
+    for (k, it) in items[fn_start..fn_end].iter().enumerate() {
+        let idx = fn_start + k;
         match it {
             LirItem::Label(l) => {
                 in_cmp_ovf_stub = l.contains("_cmp_ovf_");
@@ -1004,49 +1135,49 @@ fn analyze_hotness(items: &[LirItem]) -> Hotness {
                 if in_cmp_ovf_stub {
                     continue;
                 }
-                if let Some(&header) = fn_label_pos[fid].get(target.as_str()) {
-                    let reachable = flood(header, &succs);
-                    if !reachable[idx] {
-                        continue;
-                    }
-                    // A back edge must return to a dominating header. Merely being
-                    // in the same SCC also includes outer iterations, which made
-                    // an inner loop incorrectly absorb main's whole event loop.
-                    if entries[fid] != header {
-                        let bypass = flood(entries[fid], &|cur, out| {
-                            if cur != header {
-                                succs(cur, out);
-                            }
-                            out.retain(|&n| n != header);
-                        });
-                        if bypass[idx] {
+                if let Some(&header) = label_pos.get(target.as_str()) {
+                    let lb = item_to_bb[k];
+                    let hb = item_to_bb[header - fn_start];
+                    let lr = rpo_num[lb];
+                    let body_bbs = if lr != UNDEF {
+                        // Reachable back edge: `hb` dominates `lb` iff `hb` is reachable and
+                        // lies on `lb`'s dominator chain. Walking `bb_preds` backward within
+                        // entry-reachable blocks is bit-exact equivalent to `reachable_from_hb`.
+                        let hr = rpo_num[hb];
+                        if hr == UNDEF || !dominates(hr, lr, &idom) {
                             continue;
                         }
-                    }
-                    let mut body = HashSet::from([header, idx]);
-                    let mut work = vec![idx];
-                    while let Some(cur) = work.pop() {
-                        if cur == header {
-                            continue;
-                        }
-                        for &p in &preds[cur] {
-                            if reachable[p] && body.insert(p) {
-                                work.push(p);
-                            }
-                        }
-                    }
-                    if let Some(lp) = loops
-                        .iter_mut()
-                        .find(|lp| lp.fid == fid && lp.header == header)
-                    {
-                        lp.body.extend(body);
-                        lp.latches.push(idx);
+                        collect_body(hb, lb, &|p| rpo_num[p] != UNDEF, &mut work)
                     } else {
-                        loops.push(LirLoop {
-                            fid,
-                            header,
-                            latches: vec![idx],
-                            body,
+                        // Unreachable (dead) loop: per-function BB reachability from `hb`.
+                        if rpo_num[hb] != UNDEF {
+                            continue;
+                        }
+                        let mut reach_hb = vec![false; n_bbs];
+                        work.clear();
+                        reach_hb[hb] = true;
+                        work.push(hb);
+                        while let Some(cur) = work.pop() {
+                            for &s in bb_succs[cur].as_slice() {
+                                if !reach_hb[s] {
+                                    reach_hb[s] = true;
+                                    work.push(s);
+                                }
+                            }
+                        }
+                        if !reach_hb[lb] {
+                            continue;
+                        }
+                        collect_body(hb, lb, &|p| reach_hb[p], &mut work)
+                    };
+                    if let Some(lp) = loops.iter_mut().find(|lp| lp.header_bb == hb) {
+                        lp.body_bbs.extend(body_bbs);
+                        lp.latch_bbs.push(lb);
+                    } else {
+                        loops.push(FnLoop {
+                            header_bb: hb,
+                            latch_bbs: vec![lb],
+                            body_bbs,
                         });
                     }
                 } else if matches!(inst, LirInst::Djnz(_)) {
@@ -1058,17 +1189,45 @@ fn analyze_hotness(items: &[LirItem]) -> Hotness {
             }
         }
     }
+
+    let cfg = FnCfg {
+        bb_starts,
+        fn_end,
+        bb_succs,
+    };
+    let is_main = matches!(fn_name, "main" | "_main");
     for lp in &loops {
-        if matches!(fn_names[lp.fid].as_str(), "main" | "_main")
-            && is_main_event_loop(items, lp, &loops, &succs, &name_to_fn)
-        {
+        if is_main && is_main_event_loop(items, lp, &loops, &cfg, name_to_fn) {
             continue;
         }
-        for &i in &lp.body {
-            in_loop[i] = true;
+        for &b in &lp.body_bbs {
+            in_loop[cfg.bb_range(b)].fill(true);
         }
     }
+}
 
+/// Clears and recomputes `in_loop[fn_start..fn_end]` for a single modified function.
+fn reanalyze_single_fn_loops(
+    items: &[LirItem],
+    fn_start: usize,
+    fn_end: usize,
+    fn_name: &str,
+    name_to_fn: &HashMap<String, usize>,
+    in_loop: &mut [bool],
+) {
+    in_loop[fn_start..fn_end].fill(false);
+    analyze_single_fn_loops(items, fn_start, fn_end, fn_name, name_to_fn, in_loop);
+}
+
+/// Recomputes transitive `loop_hot` flags from `items` and `in_loop` via an $O(N + F)$
+/// intra-module call-graph BFS without rebuilding per-function CFGs or dominators.
+fn recompute_loop_hot(
+    items: &[LirItem],
+    in_loop: &[bool],
+    item_fn: &[Option<usize>],
+    fn_names: &[String],
+    name_to_fn: &HashMap<String, usize>,
+) -> Vec<bool> {
     let mut callees: Vec<Vec<usize>> = vec![Vec::new(); fn_names.len()];
     let mut loop_hot = vec![false; fn_names.len()];
     for (idx, it) in items.iter().enumerate() {
@@ -1107,10 +1266,49 @@ fn analyze_hotness(items: &[LirItem]) -> Hotness {
             }
         }
     }
+    loop_hot
+}
+
+fn analyze_hotness(items: &[LirItem]) -> Hotness {
+    // Identify intra-function natural loops (independent of textual branch direction) and
+    // build an intra-module LIR call graph across functions so `loop_hot` propagates
+    // transitively along `call` / `jp` tail-call edges to callees reachable from any loop.
+    // Exception (#39): outer main scheduling loops do not seed hotness. Header/latch-tested
+    // computation loops still do, including those containing external I/O/HAL calls.
+    let mut in_loop = vec![false; items.len()];
+    let mut item_fn: Vec<Option<usize>> = vec![None; items.len()];
+    let mut fn_names: Vec<String> = Vec::new();
+    let mut fn_entries: Vec<usize> = Vec::new();
+    let mut name_to_fn: HashMap<String, usize> = HashMap::new();
+    {
+        let mut cur_fn_name: Option<&str> = None;
+        let mut cur_fn_id: Option<usize> = None;
+        for (idx, it) in items.iter().enumerate() {
+            if let LirItem::Label(l) = it
+                && !crate::peephole::is_intra_fn_label(l, cur_fn_name)
+                && !l.starts_with("__aun_out_")
+            {
+                let fid = fn_names.len();
+                fn_names.push(l.clone());
+                fn_entries.push(idx);
+                name_to_fn.insert(l.clone(), fid);
+                cur_fn_name = Some(l.as_str());
+                cur_fn_id = Some(fid);
+            }
+            item_fn[idx] = cur_fn_id;
+        }
+    }
+    for (fid, fn_name) in fn_names.iter().enumerate() {
+        let fn_start = fn_entries[fid];
+        let fn_end = fn_entries.get(fid + 1).copied().unwrap_or(items.len());
+        analyze_single_fn_loops(items, fn_start, fn_end, fn_name, &name_to_fn, &mut in_loop);
+    }
+    let loop_hot = recompute_loop_hot(items, &in_loop, &item_fn, &fn_names, &name_to_fn);
     Hotness {
         in_loop,
         item_fn,
         fn_names,
+        name_to_fn,
         loop_hot,
     }
 }
@@ -1281,10 +1479,10 @@ fn outline_lir_with_goal_and_annots_and_catalog(
     });
     let mut helpers: Vec<LirItem> = Vec::new();
     let mut helper_id = 0usize;
+    let mut hot = analyze_hotness(items);
+    let mut item_main_bank = compute_item_main_bank(items);
 
     for _ in 0..MAX_ITERS {
-        let hot = analyze_hotness(items);
-        let item_main_bank = compute_item_main_bank(items);
         let is_eligible = |i: usize| -> bool {
             if hot.is_protected(i, hot_fns) {
                 return false;
@@ -1866,16 +2064,41 @@ fn outline_lir_with_goal_and_annots_and_catalog(
         let len = chosen.len;
 
         // Replace non-overlapping occurrences in `items`, keeping hoisted loads in front of the
-        // call and sunk stores after the call (each occurrence retaining its own values).
+        // call and sunk stores after the call (each occurrence retaining its own values), and
+        // splice `hot.in_loop`, `hot.item_fn`, and `item_main_bank` in lockstep.
+        let chosen_has_local_call = size_mode
+            && chosen.seq.iter().any(|inst| {
+                matches!(
+                    inst,
+                    LirInst::Call { target, .. }
+                        if hot.name_to_fn.contains_key(target.as_str())
+                )
+            });
+        let mut any_replaced_loop_hot = false;
         let mut next_items: Vec<LirItem> = Vec::with_capacity(items.len());
         let mut next_annots: Option<Vec<crate::superopt::Annot>> =
             annots.as_deref().map(|_| Vec::with_capacity(items.len()));
+        let mut next_in_loop: Vec<bool> = Vec::with_capacity(items.len());
+        let mut next_item_fn: Vec<Option<usize>> = Vec::with_capacity(items.len());
+        let mut next_main_bank: Vec<bool> = Vec::with_capacity(items.len());
         let mut cur = 0usize;
         for pos in chosen.positions {
+            if chosen_has_local_call && hot.item_fn[pos].is_some_and(|fid| hot.loop_hot[fid]) {
+                any_replaced_loop_hot = true;
+            }
             next_items.extend_from_slice(&items[cur..pos]);
+            next_in_loop.extend_from_slice(&hot.in_loop[cur..pos]);
+            next_item_fn.extend_from_slice(&hot.item_fn[cur..pos]);
+            next_main_bank.extend_from_slice(&item_main_bank[cur..pos]);
             if let (Some(na), Some(a)) = (next_annots.as_mut(), annots.as_deref()) {
                 na.extend_from_slice(&a[cur..pos]);
             }
+            let site_fn = hot.item_fn[pos];
+            let site_main_bank = item_main_bank[pos];
+            let repl_len = chosen.hoist.len() + 1 + chosen.sink.len();
+            next_in_loop.resize(next_in_loop.len() + repl_len, false);
+            next_item_fn.resize(next_item_fn.len() + repl_len, site_fn);
+            next_main_bank.resize(next_main_bank.len() + repl_len, site_main_bank);
             for &o in &chosen.hoist {
                 next_items.push(items[pos + o].clone());
                 if let (Some(na), Some(a)) = (next_annots.as_mut(), annots.as_deref()) {
@@ -1898,12 +2121,27 @@ fn outline_lir_with_goal_and_annots_and_catalog(
             cur = pos + len;
         }
         next_items.extend_from_slice(&items[cur..]);
+        next_in_loop.extend_from_slice(&hot.in_loop[cur..]);
+        next_item_fn.extend_from_slice(&hot.item_fn[cur..]);
+        next_main_bank.extend_from_slice(&item_main_bank[cur..]);
         if let (Some(na), Some(a)) = (next_annots.as_mut(), annots.as_deref()) {
             na.extend_from_slice(&a[cur..]);
         }
         *items = next_items;
+        hot.in_loop = next_in_loop;
+        hot.item_fn = next_item_fn;
+        item_main_bank = next_main_bank;
         if let (Some(na), Some(a)) = (next_annots, annots.as_deref_mut()) {
             *a = na;
+        }
+        if any_replaced_loop_hot {
+            hot.loop_hot = recompute_loop_hot(
+                items,
+                &hot.in_loop,
+                &hot.item_fn,
+                &hot.fn_names,
+                &hot.name_to_fn,
+            );
         }
 
         // Emit outlined helper body (skipped when reusing an ancestor/primary helper, #853).
@@ -1957,18 +2195,22 @@ fn reinline_unprofitable_outliner_helpers(
     prefix: &str,
     mut annots: Option<&mut Vec<crate::superopt::Annot>>,
 ) {
-    type HelperEntry = (String, usize, usize, Vec<LirInst>, bool, Option<String>);
-    type ReinlineEntry = (
-        usize,
-        usize,
-        Vec<LirInst>,
-        bool,
-        Option<String>,
-        Vec<usize>,
-        Vec<usize>,
-    );
+    struct HelperCandidate {
+        lbl: String,
+        start: usize,
+        end: usize,
+        body_insts: Vec<LirInst>,
+        ends_with_ret: bool,
+        tail_jp_target: Option<String>,
+    }
+    #[derive(Clone, Default)]
+    struct HelperStats {
+        call_sites: Vec<usize>,
+        jp_sites: Vec<usize>,
+        other_ref: bool,
+    }
     loop {
-        let mut helpers: Vec<HelperEntry> = Vec::new();
+        let mut helpers: Vec<HelperCandidate> = Vec::new();
         let mut i = 0usize;
         while i < items.len() {
             let LirItem::Label(ref lbl) = items[i] else {
@@ -2021,85 +2263,108 @@ fn reinline_unprofitable_outliner_helpers(
                 LirInst::Jp { cond: None, target } => (false, Some(target.clone())),
                 _ => continue,
             };
-            helpers.push((
-                lbl.clone(),
+            helpers.push(HelperCandidate {
+                lbl: lbl.clone(),
                 start,
                 end,
                 body_insts,
                 ends_with_ret,
                 tail_jp_target,
-            ));
+            });
+        }
+        if helpers.is_empty() {
+            break;
         }
 
-        let mut chosen: Option<ReinlineEntry> = None;
-        for (lbl, start, end, body_insts, ends_with_ret, tail_jp_target) in helpers {
-            let mut call_sites: Vec<usize> = Vec::new();
-            let mut jp_sites: Vec<usize> = Vec::new();
-            let mut other_ref = false;
-            for (idx, it) in items.iter().enumerate() {
-                if idx >= start && idx < end {
-                    continue;
+        // Single O(N) pass over `items` tracking `(call_sites, jp_sites, other_ref)` for all
+        // helpers simultaneously using structured symbol references (zero `format_zilog` allocs).
+        let mut stats: Vec<HelperStats> = vec![HelperStats::default(); helpers.len()];
+        {
+            let mut helper_by_lbl: HashMap<&str, usize> = HashMap::with_capacity(helpers.len());
+            let mut next_same_lbl: Vec<Option<usize>> = vec![None; helpers.len()];
+            for (hi, h) in helpers.iter().enumerate() {
+                if let Some(prev) = helper_by_lbl.insert(h.lbl.as_str(), hi) {
+                    next_same_lbl[hi] = Some(prev);
                 }
+            }
+            for (idx, it) in items.iter().enumerate() {
                 match it {
-                    LirItem::Inst(LirInst::Call { cond: None, target }) if target == &lbl => {
-                        call_sites.push(idx);
-                    }
-                    LirItem::Inst(LirInst::Jp { cond: None, target }) if target == &lbl => {
-                        jp_sites.push(idx);
-                    }
-                    LirItem::Inst(inst) => {
-                        let s = inst.format_zilog();
-                        if s.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                            .any(|t| t == lbl)
-                        {
-                            other_ref = true;
-                            break;
-                        }
-                    }
-                    LirItem::DataWords(words) => {
-                        for w in words {
-                            if matches!(w, SymExpr::Sym(s) | SymExpr::SymOffset(s, _) if s == &lbl)
-                            {
-                                other_ref = true;
-                                break;
+                    LirItem::Inst(LirInst::Call { cond: None, target }) => {
+                        if let Some(&first) = helper_by_lbl.get(target.as_str()) {
+                            let mut cur = Some(first);
+                            while let Some(hi) = cur {
+                                if !(helpers[hi].start..helpers[hi].end).contains(&idx) {
+                                    stats[hi].call_sites.push(idx);
+                                }
+                                cur = next_same_lbl[hi];
                             }
                         }
-                        if other_ref {
-                            break;
+                    }
+                    LirItem::Inst(LirInst::Jp { cond: None, target }) => {
+                        if let Some(&first) = helper_by_lbl.get(target.as_str()) {
+                            let mut cur = Some(first);
+                            while let Some(hi) = cur {
+                                if !(helpers[hi].start..helpers[hi].end).contains(&idx) {
+                                    stats[hi].jp_sites.push(idx);
+                                }
+                                cur = next_same_lbl[hi];
+                            }
                         }
                     }
-                    _ => {}
+                    _ => {
+                        it.for_each_sym_ref(|sym| {
+                            if let Some(&first) = helper_by_lbl.get(sym) {
+                                let mut cur = Some(first);
+                                while let Some(hi) = cur {
+                                    if !(helpers[hi].start..helpers[hi].end).contains(&idx) {
+                                        stats[hi].other_ref = true;
+                                    }
+                                    cur = next_same_lbl[hi];
+                                }
+                            }
+                        });
+                    }
                 }
             }
-            if other_ref {
+        }
+
+        let mut chosen: Option<(HelperCandidate, HelperStats)> = None;
+        for (cand, st) in helpers.into_iter().zip(stats) {
+            if st.other_ref {
                 continue;
             }
-            let helper_bytes: usize = body_insts.iter().map(LirInst::byte_len).sum();
-            let call_seq_bytes = if ends_with_ret {
+            let helper_bytes: usize = cand.body_insts.iter().map(LirInst::byte_len).sum();
+            let call_seq_bytes = if cand.ends_with_ret {
                 helper_bytes.saturating_sub(1)
             } else {
                 helper_bytes
             };
             let jp_seq_bytes = helper_bytes;
-            let total_sites = call_sites.len() + jp_sites.len();
-            let inlined_bytes = call_sites.len() * call_seq_bytes + jp_sites.len() * jp_seq_bytes;
+            let total_sites = st.call_sites.len() + st.jp_sites.len();
+            let inlined_bytes =
+                st.call_sites.len() * call_seq_bytes + st.jp_sites.len() * jp_seq_bytes;
             let outlined_bytes = total_sites * 3 + helper_bytes;
             if (inlined_bytes as isize) <= (outlined_bytes as isize) {
-                chosen = Some((
-                    start,
-                    end,
-                    body_insts,
-                    ends_with_ret,
-                    tail_jp_target,
-                    call_sites,
-                    jp_sites,
-                ));
+                chosen = Some((cand, st));
                 break;
             }
         }
 
-        let Some((start, end, body_insts, ends_with_ret, tail_jp_target, call_sites, jp_sites)) =
-            chosen
+        let Some((
+            HelperCandidate {
+                start,
+                end,
+                body_insts,
+                ends_with_ret,
+                tail_jp_target,
+                ..
+            },
+            HelperStats {
+                call_sites,
+                jp_sites,
+                ..
+            },
+        )) = chosen
         else {
             break;
         };

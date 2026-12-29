@@ -355,7 +355,7 @@ pub fn compile_z80_with_options(
 struct PipelineEnv<'a> {
     program: &'a IrProgram,
     external_asms: &'a [ExternalAsm],
-    opts: &'a CompileOptions,
+    opts: CompileOptions,
     analysis: analysis::ProgramAnalysis,
     implicit_global_externs: HashSet<String>,
     fn_aliases: HashMap<String, String>,
@@ -367,6 +367,7 @@ struct PipelineEnv<'a> {
     rom_sym_names: HashSet<String>,
     ext_idents: &'a HashSet<&'a str>,
     ovl_align: u16,
+    stage1_cache: peephole::Stage1FnCache,
 }
 
 fn effective_fn_alias_for(
@@ -402,12 +403,12 @@ impl<'a> PipelineEnv<'a> {
     fn new(
         program: &'a IrProgram,
         external_asms: &'a [ExternalAsm],
-        opts: &'a CompileOptions,
+        opts: CompileOptions,
         ext_idents: &'a HashSet<&'a str>,
         plan: &overlay::OverlayPlan,
         ovl_align: u16,
     ) -> Self {
-        let analysis = analysis::ProgramAnalysis::analyze_with_options(program, opts);
+        let analysis = analysis::ProgramAnalysis::analyze_with_options(program, &opts);
         let mut implicit_global_externs: HashSet<String> = HashSet::new();
         for ext in &program.externs {
             implicit_global_externs.insert(ext.name.clone());
@@ -475,6 +476,7 @@ impl<'a> PipelineEnv<'a> {
             rom_sym_names,
             ext_idents,
             ovl_align,
+            stage1_cache: peephole::Stage1FnCache::new(),
         }
     }
 
@@ -519,13 +521,14 @@ impl<'a> PipelineEnv<'a> {
             resolved_spans,
             pass1,
         )?;
-        let opt_asm = peephole::optimize_lir_full_with_goal(
+        let opt_asm = peephole::optimize_lir_full_with_goal_and_cache(
             raw_asm,
             private_ranges,
             sb_ranges,
             &self.no_bc_fns,
             Some(&self.analysis.remat_info(self.program, cur_layout)),
             self.program.opt_goal == aun_ir::OptGoal::Size,
+            Some(&self.stage1_cache),
         );
         let res_protected = pipeline_overlay::external_smc_table_syms(self.program, &opt_asm);
         let opt_asm =
@@ -835,7 +838,7 @@ impl<'a> PipelineEnv<'a> {
 pub fn compile_z80_with_external_asms(
     program: &IrProgram,
     external_asms: &[ExternalAsm],
-    mut opts: CompileOptions,
+    opts: CompileOptions,
 ) -> Result<LinkOutput, String> {
     if opts.overlay_load_align != 0 && !opts.overlay_load_align.is_power_of_two() {
         return Err(format!(
@@ -848,12 +851,11 @@ pub fn compile_z80_with_external_asms(
     let program = &opt_prog;
 
     let mut plan = overlay::partition_program(program, external_asms)?;
-    if opts.auto_ram_base {
-        let probe_env =
-            PipelineEnv::new(program, external_asms, &opts, &ext_idents, &plan, ovl_align);
-        opts.ram_base = probe_env.resolve_auto_ram_base(&plan)?;
+    let mut env = PipelineEnv::new(program, external_asms, opts, &ext_idents, &plan, ovl_align);
+    if env.opts.auto_ram_base {
+        env.opts.ram_base = env.resolve_auto_ram_base(&plan)?;
     }
-    let env = PipelineEnv::new(program, external_asms, &opts, &ext_idents, &plan, ovl_align);
+    let opts = &env.opts;
     let layout = uchiguri::allocate_uchiguri_with_overlay_plan(
         program,
         &env.analysis,
@@ -869,7 +871,7 @@ pub fn compile_z80_with_external_asms(
         .assemble_resident(
             &plan,
             &layout,
-            &opts,
+            opts,
             &fn_private_ranges,
             &fn_sb_ranges,
             &empty_syms,
@@ -897,6 +899,10 @@ pub fn compile_z80_with_external_asms(
     } else {
         OverlayLinkResult::default()
     };
+    let (s1_hits, s1_misses) = env.stage1_cache.stats();
+    if s1_hits + s1_misses > 0 {
+        aun_ir::timings::note(|| format!("z80::stage1_cache hits={s1_hits} misses={s1_misses}"));
+    }
 
     let fn_tstates = pipeline_overlay::compute_resident_fn_tstates(program, &plan, &assembled);
     let mut stack_analysis = pipeline_overlay::analyze_program_stack(
@@ -904,7 +910,7 @@ pub fn compile_z80_with_external_asms(
         external_asms,
         &plan,
         &overlays,
-        &opts,
+        opts,
         resident_lir,
         blob_lir,
         &mut layout_warnings,
@@ -949,7 +955,7 @@ pub fn compile_z80_with_external_asms(
         &stack_analysis,
         &overlay_report_entries,
         ovl_align,
-        &opts,
+        opts,
         max_stack_bytes,
         &ram_top,
         &mut budget_errors,
@@ -1076,7 +1082,7 @@ fn link_overlays(
 ) -> Result<OverlayLinkResult, String> {
     let program = env.program;
     let external_asms = env.external_asms;
-    let opts = env.opts;
+    let opts = &env.opts;
     let analysis = &env.analysis;
     let implicit_global_externs = &env.implicit_global_externs;
     let effective_fn_alias = |f: &aun_ir::IrFunction| env.effective_fn_alias(f);
@@ -1292,6 +1298,7 @@ fn link_overlays(
             implicit_global_externs,
             remat_info: &remat_info,
             synth_cache: &blob_synth_cache,
+            stage1_cache: &env.stage1_cache,
         };
 
         let probe_blob = |cur_plan: &overlay::OverlayPlan,
@@ -1705,8 +1712,10 @@ fn link_overlays(
         let mut skipped_spill_notes: HashMap<(u32, u8), String> = HashMap::new();
         let mut spill_decisions_map: HashMap<(u32, u8), Vec<mem_report::OverlaySpillDecision>> =
             HashMap::new();
-        let mut res_outliners =
-            outliner::extract_outliner_catalog(resident_lir, "__aun_out_", forbidden_calls);
+        let mut res_outliners = pipeline_overlay::canonicalize_res_outliners(
+            &outliner::extract_outliner_catalog(resident_lir, "__aun_out_", forbidden_calls),
+            &assembled.symbols,
+        );
         if has_multi_space {
             let (spilled_plan, probed_sizes, skipped_notes, decisions) =
                 run_multi_space_spill(res_end, &assembled.symbols, &res_outliners, &extra_margins)?;
@@ -2265,8 +2274,10 @@ fn link_overlays(
             // Pass 3: re-assemble Resident with concrete overlay addresses & LoadOp (dst, size)
             let (new_full_asm, new_assembled, new_layout_warnings, new_lir) =
                 build_resident(plan, &resolved_overlay_syms, &resolved_blob_spans, false)?;
-            res_outliners =
-                outliner::extract_outliner_catalog(&new_lir, "__aun_out_", forbidden_calls);
+            res_outliners = pipeline_overlay::canonicalize_res_outliners(
+                &outliner::extract_outliner_catalog(&new_lir, "__aun_out_", forbidden_calls),
+                &new_assembled.symbols,
+            );
             *resident_lir = new_lir;
             let new_res_end = new_assembled
                 .origin

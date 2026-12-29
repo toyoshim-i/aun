@@ -3,8 +3,9 @@
 use super::super::liveness::{InterferenceGraph, SparseAdj, VmirCfg, VmirLiveness};
 use super::super::*;
 use super::bank_plan::BankPlan;
-use super::{RegAllocConfig, candidates_for_class};
-use std::collections::{HashMap, HashSet};
+use super::{PhysLocCandidates, RegAllocConfig, candidates_for_class};
+use std::cmp::Ordering;
+use std::collections::HashMap;
 
 /// Union-find over `0..n` virtual registers for coalescing bundles.
 pub(super) struct UnionFind {
@@ -57,6 +58,7 @@ pub(super) fn color_graph(
     let mut b_class: Vec<RegClass> = func.vregs.iter().map(|v| v.class).collect();
     let mut b_clob: Vec<RegMask> = graph.clobber_mask.clone();
     let mut b_adj: SparseAdj = graph.adj.clone();
+    let mut merge_buf: Vec<u32> = Vec::new();
     let mut coalesced = 0u32;
 
     let try_merge = |u: usize,
@@ -65,7 +67,8 @@ pub(super) fn color_graph(
                      uf: &mut UnionFind,
                      b_class: &mut [RegClass],
                      b_clob: &mut [RegMask],
-                     b_adj: &mut SparseAdj|
+                     b_adj: &mut SparseAdj,
+                     merge_buf: &mut Vec<u32>|
      -> bool {
         let ru = uf.find(u);
         let rv = uf.find(v);
@@ -83,14 +86,16 @@ pub(super) fn color_graph(
             // Conservative coalescing (George/Briggs adapted for Z80's irregular register classes):
             // never create an uncolorable bundle or starve a tight neighbor (`Fixed`/`Acc8`/`B8`/`Hl16`).
             let cands = candidates_for_class(new_cls, cfg, false);
-            let avail_cands: Vec<PhysLoc> = cands
-                .into_iter()
-                .filter(|c| !c.mask().intersects(new_clob))
-                .collect();
-            let avail = avail_cands.len();
-            if avail == 0 {
+            let mut avail_cands = PhysLocCandidates::new();
+            for &c in cands.iter() {
+                if !c.mask().intersects(new_clob) {
+                    avail_cands.push(c);
+                }
+            }
+            if avail_cands.is_empty() {
                 return false;
             }
+            let avail = avail_cands.len();
             let is_fixed_like = matches!(
                 new_cls,
                 RegClass::Fixed8(_)
@@ -163,23 +168,43 @@ pub(super) fn color_graph(
             };
             let mut ru_only = 0usize;
             let mut rv_only = 0usize;
-            for n in b_adj.neighbors(ru) {
-                if uf.find(n) == n {
-                    if !b_adj.contains(rv, n) {
+            let u_adj = b_adj.slice(ru);
+            let v_adj = b_adj.slice(rv);
+            let (mut i, mut j) = (0usize, 0usize);
+            while i < u_adj.len() && j < v_adj.len() {
+                let a = u_adj[i];
+                let b = v_adj[j];
+                let rn = match a.cmp(&b) {
+                    Ordering::Less => {
                         ru_only += 1;
+                        i += 1;
+                        a as usize
                     }
-                    if !check_nb(n) {
-                        return false;
+                    Ordering::Greater => {
+                        rv_only += 1;
+                        j += 1;
+                        b as usize
                     }
+                    Ordering::Equal => {
+                        i += 1;
+                        j += 1;
+                        a as usize
+                    }
+                };
+                if !check_nb(rn) {
+                    return false;
                 }
             }
-            for n in b_adj.neighbors(rv) {
-                let rn = uf.find(n);
-                if rn == n && !b_adj.contains(ru, rn) {
-                    rv_only += 1;
-                    if !check_nb(rn) {
-                        return false;
-                    }
+            for &n_u32 in &u_adj[i..] {
+                ru_only += 1;
+                if !check_nb(n_u32 as usize) {
+                    return false;
+                }
+            }
+            for &n_u32 in &v_adj[j..] {
+                rv_only += 1;
+                if !check_nb(n_u32 as usize) {
+                    return false;
                 }
             }
             // Subset-coalescing (exact George specialization): if merging `rv` into `ru` adds
@@ -201,13 +226,7 @@ pub(super) fn color_graph(
         let drop = if keep == ru { rv } else { ru };
         b_class[keep] = new_cls;
         b_clob[keep] = new_clob;
-        let drop_neighbors: Vec<usize> = b_adj.neighbors(drop).collect();
-        for n in drop_neighbors {
-            if n != keep {
-                b_adj.insert_sorted(keep, n);
-                b_adj.insert_sorted(n, keep);
-            }
-        }
+        b_adj.merge_roots(keep, drop, merge_buf);
         true
     };
 
@@ -221,6 +240,7 @@ pub(super) fn color_graph(
             &mut b_class,
             &mut b_clob,
             &mut b_adj,
+            &mut merge_buf,
         ) {
             coalesced += 1;
         }
@@ -238,12 +258,13 @@ pub(super) fn color_graph(
             &mut b_class,
             &mut b_clob,
             &mut b_adj,
+            &mut merge_buf,
         ) {
             coalesced += 1;
         }
     }
 
-    // Group active vregs into bundles keyed by root.
+    // Group active vregs into bundles keyed by dense root index.
     let mut used_vreg = vec![false; nv];
     for &(v, _) in &func.entry_params {
         used_vreg[v.0 as usize] = true;
@@ -257,28 +278,34 @@ pub(super) fn color_graph(
         bb.term.for_each_use(|v| used_vreg[v.0 as usize] = true);
     }
 
-    let mut members: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut members: Vec<Vec<usize>> = vec![Vec::new(); nv];
+    let mut active_root = vec![false; nv];
+    let mut roots: Vec<usize> = Vec::new();
     for (vi, &active) in used_vreg.iter().enumerate() {
         if active {
-            members.entry(uf.find(vi)).or_default().push(vi);
+            let r = uf.find(vi);
+            if !active_root[r] {
+                active_root[r] = true;
+                roots.push(r);
+            }
+            members[r].push(vi);
         }
     }
 
-    let mut roots: Vec<usize> = members.keys().copied().collect();
     // Precompute bundle stats for deterministic priority ordering.
-    let mut b_weight: HashMap<usize, u64> = HashMap::new();
-    let mut b_hint: HashMap<usize, PhysLoc> = HashMap::new();
-    let mut b_remat: HashMap<usize, bool> = HashMap::new();
-    let mut b_unspillable: HashMap<usize, bool> = HashMap::new();
-    let mut b_deg: HashMap<usize, usize> = HashMap::new();
-    let mut b_neighbors: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut b_weight: Vec<u64> = vec![0; nv];
+    let mut b_hint: Vec<Option<PhysLoc>> = vec![None; nv];
+    let mut b_remat: Vec<bool> = vec![false; nv];
+    let mut b_unspillable: Vec<bool> = vec![false; nv];
+    let mut b_deg: Vec<usize> = vec![0; nv];
+    let mut b_neighbors: Vec<Vec<usize>> = vec![Vec::new(); nv];
 
     for &r in &roots {
         let mut w = 0u64;
         let mut hint = None;
         let mut all_remat = true;
         let mut any_unspillable = false;
-        for &m in &members[&r] {
+        for &m in &members[r] {
             w = w.saturating_add(liveness.total_weight(VReg(m as u32)));
             if hint.is_none() {
                 hint = func.vregs[m].hint;
@@ -290,63 +317,74 @@ pub(super) fn color_graph(
                 any_unspillable = true;
             }
         }
-        let mut nset: HashSet<usize> = HashSet::new();
-        for n in b_adj.neighbors(r) {
-            let rn = uf.find(n);
-            if rn != r && members.contains_key(&rn) {
-                nset.insert(rn);
-            }
-        }
-        let mut nvec: Vec<usize> = nset.into_iter().collect();
-        nvec.sort_unstable();
-        b_deg.insert(r, nvec.len());
-        b_neighbors.insert(r, nvec);
-        b_weight.insert(r, w);
-        b_remat.insert(r, all_remat && !any_unspillable);
-        b_unspillable.insert(r, any_unspillable);
-        if let Some(h) = hint {
-            b_hint.insert(r, h);
-        }
+        // `b_adj.slice(r)` is already strictly sorted, deduplicated, self-loop-free, and
+        // contains only live roots thanks to `SparseAdj::merge_roots`.
+        let nvec: Vec<usize> = b_adj
+            .slice(r)
+            .iter()
+            .map(|&n| n as usize)
+            .filter(|&n| active_root[n])
+            .collect();
+        b_deg[r] = nvec.len();
+        b_neighbors[r] = nvec;
+        b_weight[r] = w;
+        b_remat[r] = all_remat && !any_unspillable;
+        b_unspillable[r] = any_unspillable;
+        b_hint[r] = hint;
     }
 
     // Build root-level copy, pair, and same-bank affinity lookup tables.
-    let mut copy_aff: HashMap<usize, Vec<(usize, u64)>> = HashMap::new();
+    let mut copy_aff: Vec<Vec<(usize, u64)>> = vec![Vec::new(); nv];
     for &(u, v, w) in &graph.copy_edges {
         let ru = uf.find(u.0 as usize);
         let rv = uf.find(v.0 as usize);
         if ru != rv {
-            copy_aff.entry(ru).or_default().push((rv, w));
-            copy_aff.entry(rv).or_default().push((ru, w));
+            copy_aff[ru].push((rv, w));
+            copy_aff[rv].push((ru, w));
         }
     }
-    let mut bank_aff: HashMap<usize, Vec<(usize, u64)>> = HashMap::new();
+    let mut bank_aff: Vec<Vec<(usize, u64)>> = vec![Vec::new(); nv];
     for &(u, v, w) in &graph.same_bank_edges {
         let ru = uf.find(u.0 as usize);
         let rv = uf.find(v.0 as usize);
         if ru != rv {
-            bank_aff.entry(ru).or_default().push((rv, w));
-            bank_aff.entry(rv).or_default().push((ru, w));
+            bank_aff[ru].push((rv, w));
+            bank_aff[rv].push((ru, w));
         }
     }
 
-    // Precompute PairSplit/PairJoin constraints so we prefer matching halves and forbid cross-swaps.
-    let mut pair_rel: Vec<(usize, usize, usize, u64)> = Vec::new();
+    // Precompute PairSplit/PairJoin constraints and index them by root (preserving exact
+    // per-edge bonus accumulation and ordering without deduping distinct edges).
+    let mut pair_rel: Vec<(usize, usize, usize, u64)> = Vec::with_capacity(graph.pair_edges.len());
+    let mut pair_indices_by_root: Vec<Vec<usize>> = vec![Vec::new(); nv];
     for &(p, hi, lo, w) in &graph.pair_edges {
-        pair_rel.push((
-            uf.find(p.0 as usize),
-            uf.find(hi.0 as usize),
-            uf.find(lo.0 as usize),
-            w,
-        ));
+        let rp = uf.find(p.0 as usize);
+        let rhi = uf.find(hi.0 as usize);
+        let rlo = uf.find(lo.0 as usize);
+        let idx = pair_rel.len();
+        pair_rel.push((rp, rhi, rlo, w));
+        pair_indices_by_root[rp].push(idx);
+        if rhi != rp {
+            pair_indices_by_root[rhi].push(idx);
+        }
+        if rlo != rp && rlo != rhi {
+            pair_indices_by_root[rlo].push(idx);
+        }
     }
 
     // Also detect `Add16` rhs compatibility constraints (`add ix, hl` is illegal on Z80!),
     // same-GPR-bank operand pairs for multi-GPR non-copy instructions (`LoadInd8`/`StoreInd8`,
     // `PairSplit`/`PairJoin`), and same-AF-bank operand pairs (`Alu8` lhs/rhs, `PairSplit`/`PairJoin`)
     // because Z80 cannot read `A` and `A'` in the same instruction.
-    let mut add16_rels: Vec<(usize, usize)> = Vec::new();
-    let mut same_gpr_rels: Vec<(usize, usize)> = Vec::new();
-    let mut same_af_rels: Vec<(usize, usize)> = Vec::new();
+    let mut add16_rels_by_root: Vec<Vec<(usize, usize)>> = vec![Vec::new(); nv];
+    let mut same_gpr_nbs: Vec<Vec<usize>> = vec![Vec::new(); nv];
+    let mut same_af_nbs: Vec<Vec<usize>> = vec![Vec::new(); nv];
+    let push_sym = |adj: &mut [Vec<usize>], a: usize, b: usize| {
+        if a != b {
+            adj[a].push(b);
+            adj[b].push(a);
+        }
+    };
     for bb in &func.blocks {
         for inst in &bb.insts {
             match *inst {
@@ -355,8 +393,11 @@ pub(super) fn color_graph(
                 | VmirInst::SbcHl { dst, rhs, .. } => {
                     let rd = uf.find(dst.0 as usize);
                     let rr = uf.find(rhs.0 as usize);
-                    add16_rels.push((rd, rr));
-                    same_gpr_rels.push((rd, rr));
+                    add16_rels_by_root[rd].push((rd, rr));
+                    if rr != rd {
+                        add16_rels_by_root[rr].push((rd, rr));
+                    }
+                    push_sym(&mut same_gpr_nbs, rd, rr);
                 }
                 VmirInst::Inc8 { dst, src }
                 | VmirInst::Dec8 { dst, src }
@@ -365,66 +406,86 @@ pub(super) fn color_graph(
                 | VmirInst::Res { dst, src, .. } => {
                     let rd = uf.find(dst.0 as usize);
                     let rs = uf.find(src.0 as usize);
-                    same_gpr_rels.push((rd, rs));
-                    same_af_rels.push((rd, rs));
+                    push_sym(&mut same_gpr_nbs, rd, rs);
+                    push_sym(&mut same_af_nbs, rd, rs);
                 }
                 VmirInst::Inc16 { dst, src } | VmirInst::Dec16 { dst, src } => {
-                    same_gpr_rels.push((uf.find(dst.0 as usize), uf.find(src.0 as usize)));
+                    let rd = uf.find(dst.0 as usize);
+                    let rs = uf.find(src.0 as usize);
+                    push_sym(&mut same_gpr_nbs, rd, rs);
                 }
                 VmirInst::Alu8 {
                     lhs,
                     rhs: VOp8::VReg(r),
                     ..
                 } => {
-                    same_af_rels.push((uf.find(lhs.0 as usize), uf.find(r.0 as usize)));
+                    let rl = uf.find(lhs.0 as usize);
+                    let rr = uf.find(r.0 as usize);
+                    push_sym(&mut same_af_nbs, rl, rr);
                 }
                 VmirInst::LoadInd8 { dst, base, .. } => {
-                    same_gpr_rels.push((uf.find(dst.0 as usize), uf.find(base.0 as usize)));
+                    let rd = uf.find(dst.0 as usize);
+                    let rb = uf.find(base.0 as usize);
+                    push_sym(&mut same_gpr_nbs, rd, rb);
                 }
                 VmirInst::StoreInd8 {
                     base,
                     src: VOp8::VReg(s),
                     ..
                 } => {
-                    same_gpr_rels.push((uf.find(base.0 as usize), uf.find(s.0 as usize)));
+                    let rb = uf.find(base.0 as usize);
+                    let rs = uf.find(s.0 as usize);
+                    push_sym(&mut same_gpr_nbs, rb, rs);
                 }
                 VmirInst::PairSplit { hi, lo, src } => {
                     let rs = uf.find(src.0 as usize);
                     let rhi = uf.find(hi.0 as usize);
                     let rlo = uf.find(lo.0 as usize);
-                    same_gpr_rels.push((rs, rhi));
-                    same_gpr_rels.push((rs, rlo));
-                    same_gpr_rels.push((rhi, rlo));
-                    same_af_rels.push((rhi, rlo));
+                    push_sym(&mut same_gpr_nbs, rs, rhi);
+                    push_sym(&mut same_gpr_nbs, rs, rlo);
+                    push_sym(&mut same_gpr_nbs, rhi, rlo);
+                    push_sym(&mut same_af_nbs, rhi, rlo);
                 }
                 VmirInst::PairJoin { dst, hi, lo } => {
                     let rd = uf.find(dst.0 as usize);
                     let rhi = uf.find(hi.0 as usize);
                     let rlo = uf.find(lo.0 as usize);
-                    same_gpr_rels.push((rd, rhi));
-                    same_gpr_rels.push((rd, rlo));
-                    same_gpr_rels.push((rhi, rlo));
-                    same_af_rels.push((rhi, rlo));
+                    push_sym(&mut same_gpr_nbs, rd, rhi);
+                    push_sym(&mut same_gpr_nbs, rd, rlo);
+                    push_sym(&mut same_gpr_nbs, rhi, rlo);
+                    push_sym(&mut same_af_nbs, rhi, rlo);
                 }
                 _ => {}
             }
         }
     }
+    for list in &mut add16_rels_by_root {
+        list.sort_unstable();
+        list.dedup();
+    }
+    for list in &mut same_gpr_nbs {
+        list.sort_unstable();
+        list.dedup();
+    }
+    for list in &mut same_af_nbs {
+        list.sort_unstable();
+        list.dedup();
+    }
 
     roots.sort_by(|&a, &b| {
-        let ua = !b_unspillable[&a];
-        let ub = !b_unspillable[&b];
+        let ua = !b_unspillable[a];
+        let ub = !b_unspillable[b];
         let ta = b_class[a].priority_tier();
         let tb = b_class[b].priority_tier();
         let sa = {
-            let w = b_weight[&a].max(1);
-            let adj_w = if b_remat[&a] { (w / 4).max(1) } else { w };
-            adj_w.saturating_mul(100) / (b_deg[&a] as u64 + 1)
+            let w = b_weight[a].max(1);
+            let adj_w = if b_remat[a] { (w / 4).max(1) } else { w };
+            adj_w.saturating_mul(100) / (b_deg[a] as u64 + 1)
         };
         let sb = {
-            let w = b_weight[&b].max(1);
-            let adj_w = if b_remat[&b] { (w / 4).max(1) } else { w };
-            adj_w.saturating_mul(100) / (b_deg[&b] as u64 + 1)
+            let w = b_weight[b].max(1);
+            let adj_w = if b_remat[b] { (w / 4).max(1) } else { w };
+            adj_w.saturating_mul(100) / (b_deg[b] as u64 + 1)
         };
         ua.cmp(&ub)
             .then_with(|| ta.cmp(&tb))
@@ -438,20 +499,19 @@ pub(super) fn color_graph(
         None
     };
 
-    let mut root_color: HashMap<usize, PhysLoc> = HashMap::new();
+    let mut root_color: Vec<Option<PhysLoc>> = vec![None; nv];
     let mut spilled_roots: Vec<usize> = Vec::new();
 
     for &r in &roots {
         let mut forbidden = b_clob[r];
-        for &n in &b_neighbors[&r] {
-            if let Some(&nloc) = root_color.get(&n) {
+        for &n in &b_neighbors[r] {
+            if let Some(nloc) = root_color[n] {
                 forbidden = forbidden.union(nloc.mask());
             }
         }
-        let prefer_acc = b_hint
-            .get(&r)
+        let prefer_acc = b_hint[r]
             .is_some_and(|h| matches!(h, PhysLoc::Reg8(PhysReg8::A | PhysReg8::AAlt)))
-            || b_deg[&r] <= 2;
+            || b_deg[r] <= 2;
         let cands = candidates_for_class(b_class[r], cfg, prefer_acc);
 
         let mut best: Option<(i64, usize, PhysLoc)> = None;
@@ -459,16 +519,16 @@ pub(super) fn color_graph(
             if cand.mask().intersects(forbidden) {
                 continue;
             }
-            if !pair_legality_ok(r, cand, &pair_rel, &root_color) {
+            if !pair_legality_ok(r, cand, &pair_rel, &pair_indices_by_root[r], &root_color) {
                 continue;
             }
-            if !add16_legality_ok(r, cand, &add16_rels, &root_color) {
+            if !add16_legality_ok(r, cand, &add16_rels_by_root[r], &root_color) {
                 continue;
             }
-            if !same_gpr_bank_ok(r, cand, &same_gpr_rels, &root_color) {
+            if !same_gpr_bank_ok(cand, &same_gpr_nbs[r], &root_color) {
                 continue;
             }
-            if !same_af_bank_ok(r, cand, &same_af_rels, &root_color) {
+            if !same_af_bank_ok(cand, &same_af_nbs[r], &root_color) {
                 continue;
             }
             // Never place a non-Acc8 bundle in `A'` if it has a loop-hot `Mov8` edge to Main `A`:
@@ -476,11 +536,9 @@ pub(super) fn color_graph(
             // plus conditional split-edge trampolines is strictly worse than a RAM spill.
             if cand == PhysLoc::Reg8(PhysReg8::AAlt)
                 && !matches!(b_class[r], RegClass::Acc8 | RegClass::Fixed8(_))
-                && copy_aff.get(&r).is_some_and(|affs| {
-                    affs.iter().any(|&(n, w)| {
-                        w >= 10 && root_color.get(&n) == Some(&PhysLoc::Reg8(PhysReg8::A))
-                    })
-                })
+                && copy_aff[r]
+                    .iter()
+                    .any(|&(n, w)| w >= 10 && root_color[n] == Some(PhysLoc::Reg8(PhysReg8::A)))
             {
                 continue;
             }
@@ -493,7 +551,7 @@ pub(super) fn color_graph(
                 .as_ref()
                 .is_some_and(|p| p.outer_carried_shadow.contains(&r))
                 && !matches!(b_class[r], RegClass::Fixed8(_) | RegClass::Fixed16(_));
-            if b_hint.get(&r) == Some(&cand) {
+            if b_hint[r] == Some(cand) {
                 // For outer-loop values carried across a GPR-saturated inner loop, do not let a
                 // one-time depth-0 entry/exit Main hint override parking in Shadow GPR bank.
                 if is_outer_carried && !cand.mask().intersects(RegMask::SHADOW_ALL) {
@@ -502,68 +560,67 @@ pub(super) fn color_graph(
                     score += 10_000;
                 }
             }
-            if let Some(affs) = copy_aff.get(&r) {
-                for &(n, w) in affs {
-                    if let Some(&nloc) = root_color.get(&n) {
-                        let wc = w.min(1000) as i64;
-                        if bank_plan.is_some() {
-                            if nloc == cand {
-                                score += wc * 80;
-                            } else {
-                                let cross_gpr = matches!(
-                                    (nloc.gpr_bank(), cand.gpr_bank()),
-                                    (Some(RegBank::Main), Some(RegBank::Alt))
-                                        | (Some(RegBank::Alt), Some(RegBank::Main))
-                                );
-                                let cross_af = matches!(
-                                    (nloc.af_bank(), cand.af_bank()),
-                                    (Some(RegBank::Main), Some(RegBank::Alt))
-                                        | (Some(RegBank::Alt), Some(RegBank::Main))
-                                );
-                                if cross_gpr || cross_af {
-                                    // Cross-bank Mov16 (`push; exx; pop; exx` = 29T) and Mov8
-                                    // (`ld a,r; exx; ld r',a; exx` = 16-38T) are dramatically
-                                    // costlier than intra-bank `ld r, r` (4-8T).
-                                    let pen = if matches!(cand, PhysLoc::Reg16(_)) {
-                                        200
-                                    } else {
-                                        150
-                                    };
-                                    score -= wc * pen;
-                                } else if nloc.gpr_bank().is_some()
-                                    && nloc.gpr_bank() == cand.gpr_bank()
-                                    && nloc.gpr_bank() != Some(RegBank::Shared)
-                                {
-                                    score += wc * 20;
-                                }
+            for &(n, w) in &copy_aff[r] {
+                if let Some(nloc) = root_color[n] {
+                    let wc = w.min(1000) as i64;
+                    if bank_plan.is_some() {
+                        if nloc == cand {
+                            score += wc * 80;
+                        } else {
+                            let cross_gpr = matches!(
+                                (nloc.gpr_bank(), cand.gpr_bank()),
+                                (Some(RegBank::Main), Some(RegBank::Alt))
+                                    | (Some(RegBank::Alt), Some(RegBank::Main))
+                            );
+                            let cross_af = matches!(
+                                (nloc.af_bank(), cand.af_bank()),
+                                (Some(RegBank::Main), Some(RegBank::Alt))
+                                    | (Some(RegBank::Alt), Some(RegBank::Main))
+                            );
+                            if cross_gpr || cross_af {
+                                // Cross-bank Mov16 (`push; exx; pop; exx` = 29T) and Mov8
+                                // (`ld a,r; exx; ld r',a; exx` = 16-38T) are dramatically
+                                // costlier than intra-bank `ld r, r` (4-8T).
+                                let pen = if matches!(cand, PhysLoc::Reg16(_)) {
+                                    200
+                                } else {
+                                    150
+                                };
+                                score -= wc * pen;
+                            } else if nloc.gpr_bank().is_some()
+                                && nloc.gpr_bank() == cand.gpr_bank()
+                                && nloc.gpr_bank() != Some(RegBank::Shared)
+                            {
+                                score += wc * 20;
                             }
-                        } else if nloc == cand {
-                            score += wc * 4;
                         }
+                    } else if nloc == cand {
+                        score += wc * 4;
                     }
                 }
             }
             // PairSplit / PairJoin half bonus: matching the exact hi/lo register eliminates a mov!
-            for &(rp, rhi, rlo, w) in &pair_rel {
+            for &pidx in &pair_indices_by_root[r] {
+                let (rp, rhi, rlo, w) = pair_rel[pidx];
                 let bonus = (w.min(1000) as i64) * if bank_plan.is_some() { 60 } else { 5 };
                 if r == rp
                     && let PhysLoc::Reg16(pr) = cand
                     && let Some((ph, pl)) = pr.halves()
                 {
-                    if root_color.get(&rhi) == Some(&PhysLoc::Reg8(ph)) {
+                    if root_color[rhi] == Some(PhysLoc::Reg8(ph)) {
                         score += bonus;
                     }
-                    if root_color.get(&rlo) == Some(&PhysLoc::Reg8(pl)) {
+                    if root_color[rlo] == Some(PhysLoc::Reg8(pl)) {
                         score += bonus;
                     }
                 } else if r == rhi
-                    && let Some(&PhysLoc::Reg16(pr)) = root_color.get(&rp)
+                    && let Some(PhysLoc::Reg16(pr)) = root_color[rp]
                     && let Some((ph, _)) = pr.halves()
                     && cand == PhysLoc::Reg8(ph)
                 {
                     score += bonus;
                 } else if r == rlo
-                    && let Some(&PhysLoc::Reg16(pr)) = root_color.get(&rp)
+                    && let Some(PhysLoc::Reg16(pr)) = root_color[rp]
                     && let Some((_, pl)) = pr.halves()
                     && cand == PhysLoc::Reg8(pl)
                 {
@@ -578,7 +635,7 @@ pub(super) fn color_graph(
                 if let Some(cb) = cand_gpr_bank {
                     if let Some(taffs) = plan.temporal_gpr_aff.get(&r) {
                         for &(n, w) in taffs {
-                            if let Some(&nloc) = root_color.get(&n)
+                            if let Some(nloc) = root_color[n]
                                 && let Some(nb) = nloc.gpr_bank().filter(|&b| b != RegBank::Shared)
                             {
                                 let wc = w.min(1000) as i64;
@@ -593,20 +650,18 @@ pub(super) fn color_graph(
                             }
                         }
                     }
-                    if let Some(baffs) = bank_aff.get(&r) {
-                        for &(n, w) in baffs {
-                            if let Some(&nloc) = root_color.get(&n)
-                                && let Some(nb) = nloc.gpr_bank().filter(|&b| b != RegBank::Shared)
-                            {
-                                let wc = w.min(1000) as i64;
-                                if nb == cb {
-                                    score += wc * if cb == RegBank::Alt { 40 } else { 20 };
-                                    if cb == RegBank::Alt {
-                                        has_alt_nb = true;
-                                    }
-                                } else {
-                                    score -= wc * 20;
+                    for &(n, w) in &bank_aff[r] {
+                        if let Some(nloc) = root_color[n]
+                            && let Some(nb) = nloc.gpr_bank().filter(|&b| b != RegBank::Shared)
+                        {
+                            let wc = w.min(1000) as i64;
+                            if nb == cb {
+                                score += wc * if cb == RegBank::Alt { 40 } else { 20 };
+                                if cb == RegBank::Alt {
+                                    has_alt_nb = true;
                                 }
+                            } else {
+                                score -= wc * 20;
                             }
                         }
                     }
@@ -621,7 +676,7 @@ pub(super) fn color_graph(
                         // Park outer-loop state cleanly in Shadow GPRs so the deeper inner loop
                         // keeps 100% of Main GPRs free with zero inner-loop `exx`.
                         score += 800;
-                    } else if b_remat[&r] && b_weight[&r] <= 2 && !has_alt_nb {
+                    } else if b_remat[r] && b_weight[r] <= 2 && !has_alt_nb {
                         // Strongly discourage bouncing a single-use constant into Alt bank inside
                         // a Main-bank block (avoids 2-4 `exx` transitions around one instruction).
                         score -= 6_000;
@@ -649,13 +704,13 @@ pub(super) fn color_graph(
             {
                 // Every non-indexed `(ix+0)`/`(iy+0)` (+12T, +2B) and `inc/dec ix|iy` (+4T, +1B)
                 // pays DD/FD prefix overhead relative to main/shadow GPR pairs (`(hl)/(de)/(bc)`).
-                score -= (b_weight[&r].min(1000) as i64) * 80;
+                score -= (b_weight[r].min(1000) as i64) * 80;
             }
             // Prefer HL/DE/BC over IX/IY for low-weight non-indexed pointers so one-shot
             // `disp == 0` pointers do not pay `push hl; pop iy` + DD/FD prefix overhead.
             if matches!(cand, PhysLoc::Reg16(PhysReg16::IX | PhysReg16::IY))
                 && b_class[r] != RegClass::Index16
-                && b_weight[&r] <= 4
+                && b_weight[r] <= 4
             {
                 score -= 120;
             }
@@ -665,7 +720,7 @@ pub(super) fn color_graph(
         }
 
         if let Some((_, _, chosen)) = best {
-            root_color.insert(r, chosen);
+            root_color[r] = Some(chosen);
         } else {
             spilled_roots.push(r);
         }
@@ -677,39 +732,40 @@ pub(super) fn color_graph(
         let mut victims = Vec::new();
         for &sr in &spilled_roots {
             let adj_weight = |n: usize| -> u64 {
-                let w = b_weight[&n];
-                if b_remat[&n] { w / 4 } else { w }
+                let w = b_weight[n];
+                if b_remat[n] { w / 4 } else { w }
             };
-            let must_delegate = b_unspillable[&sr]
+            let must_delegate = b_unspillable[sr]
                 || matches!(
                     b_class[sr],
                     RegClass::Fixed8(_) | RegClass::Fixed16(_) | RegClass::Acc8 | RegClass::B8
                 );
             let sr_cand_mask = candidates_for_class(b_class[sr], cfg, false)
-                .into_iter()
-                .fold(RegMask::NONE, |acc, c| acc.union(c.mask()));
+                .iter()
+                .fold(RegMask::NONE, |acc, &c| acc.union(c.mask()));
             let blocks_sr = |n: usize| -> bool {
-                if let Some(&nloc) = root_color.get(&n)
+                if let Some(nloc) = root_color[n]
                     && nloc.mask().intersects(sr_cand_mask)
                 {
                     return true;
                 }
-                same_gpr_rels
-                    .iter()
-                    .chain(same_af_rels.iter())
-                    .chain(add16_rels.iter())
-                    .any(|&(a, b)| (a == sr && b == n) || (b == sr && a == n))
-                    || pair_rel.iter().any(|&(p, hi, lo, _)| {
+                same_gpr_nbs[sr].binary_search(&n).is_ok()
+                    || same_af_nbs[sr].binary_search(&n).is_ok()
+                    || add16_rels_by_root[sr]
+                        .iter()
+                        .any(|&(a, b)| (a == sr && b == n) || (b == sr && a == n))
+                    || pair_indices_by_root[sr].iter().any(|&pidx| {
+                        let (p, hi, lo, _) = pair_rel[pidx];
                         (p == sr && (hi == n || lo == n))
                             || ((hi == sr || lo == sr) && (p == n || hi == n || lo == n))
                     })
             };
             let pick_from = |require_blocker: bool, skip_narrow: bool, skip_chosen: bool| {
-                b_neighbors[&sr]
+                b_neighbors[sr]
                     .iter()
                     .copied()
                     .filter(|&n| {
-                        !b_unspillable[&n]
+                        !b_unspillable[n]
                             && (!skip_chosen || !victims.contains(&n))
                             && !matches!(b_class[n], RegClass::Fixed8(_) | RegClass::Fixed16(_))
                             && (!skip_narrow
@@ -744,7 +800,7 @@ pub(super) fn color_graph(
                 victims.push(cheapest_nb);
                 continue;
             }
-            if !b_unspillable[&sr] {
+            if !b_unspillable[sr] {
                 victims.push(sr);
             }
         }
@@ -752,7 +808,7 @@ pub(super) fn color_graph(
         victims.dedup();
         let mut spill_vregs = Vec::new();
         for vr in victims {
-            for &m in &members[&vr] {
+            for &m in &members[vr] {
                 spill_vregs.push(VReg(m as u32));
             }
         }
@@ -768,9 +824,9 @@ pub(super) fn color_graph(
     }
 
     let mut allocated = HashMap::with_capacity(nv);
-    for (r, ms) in &members {
-        let loc = root_color[r];
-        for &m in ms {
+    for &r in &roots {
+        let loc = root_color[r].expect("every unspilled root has a color");
+        for &m in &members[r] {
             allocated.insert(VReg(m as u32), loc);
         }
     }
@@ -781,23 +837,21 @@ fn pair_legality_ok(
     r: usize,
     cand: PhysLoc,
     pair_rel: &[(usize, usize, usize, u64)],
-    root_color: &HashMap<usize, PhysLoc>,
+    pair_indices: &[usize],
+    root_color: &[Option<PhysLoc>],
 ) -> bool {
-    for &(rp, rhi, rlo, _) in pair_rel {
-        let p_loc = if r == rp {
-            Some(cand)
-        } else {
-            root_color.get(&rp).copied()
-        };
+    for &idx in pair_indices {
+        let (rp, rhi, rlo, _) = pair_rel[idx];
+        let p_loc = if r == rp { Some(cand) } else { root_color[rp] };
         let hi_loc = if r == rhi {
             Some(cand)
         } else {
-            root_color.get(&rhi).copied()
+            root_color[rhi]
         };
         let lo_loc = if r == rlo {
             Some(cand)
         } else {
-            root_color.get(&rlo).copied()
+            root_color[rlo]
         };
         if let (Some(PhysLoc::Reg16(pr)), Some(PhysLoc::Reg8(h)), Some(PhysLoc::Reg8(l))) =
             (p_loc, hi_loc, lo_loc)
@@ -811,24 +865,12 @@ fn pair_legality_ok(
     true
 }
 
-fn same_af_bank_ok(
-    r: usize,
-    cand: PhysLoc,
-    same_af_rels: &[(usize, usize)],
-    root_color: &HashMap<usize, PhysLoc>,
-) -> bool {
+fn same_af_bank_ok(cand: PhysLoc, same_af_nbs: &[usize], root_color: &[Option<PhysLoc>]) -> bool {
     let Some(cb) = cand.af_bank() else {
         return true;
     };
-    for &(a, b) in same_af_rels {
-        let other = if r == a {
-            root_color.get(&b).copied()
-        } else if r == b {
-            root_color.get(&a).copied()
-        } else {
-            None
-        };
-        if let Some(oloc) = other
+    for &other in same_af_nbs {
+        if let Some(oloc) = root_color[other]
             && let Some(ob) = oloc.af_bank()
             && ob != cb
         {
@@ -838,27 +880,15 @@ fn same_af_bank_ok(
     true
 }
 
-fn same_gpr_bank_ok(
-    r: usize,
-    cand: PhysLoc,
-    same_gpr_rels: &[(usize, usize)],
-    root_color: &HashMap<usize, PhysLoc>,
-) -> bool {
+fn same_gpr_bank_ok(cand: PhysLoc, same_gpr_nbs: &[usize], root_color: &[Option<PhysLoc>]) -> bool {
     let Some(cb) = cand.gpr_bank() else {
         return true;
     };
     if cb == RegBank::Shared {
         return true;
     }
-    for &(a, b) in same_gpr_rels {
-        let other = if r == a {
-            root_color.get(&b).copied()
-        } else if r == b {
-            root_color.get(&a).copied()
-        } else {
-            None
-        };
-        if let Some(oloc) = other
+    for &other in same_gpr_nbs {
+        if let Some(oloc) = root_color[other]
             && let Some(ob) = oloc.gpr_bank()
             && ob != RegBank::Shared
             && ob != cb
@@ -873,19 +903,11 @@ fn add16_legality_ok(
     r: usize,
     cand: PhysLoc,
     add16_rels: &[(usize, usize)],
-    root_color: &HashMap<usize, PhysLoc>,
+    root_color: &[Option<PhysLoc>],
 ) -> bool {
     for &(rd, rr) in add16_rels {
-        let d_loc = if r == rd {
-            Some(cand)
-        } else {
-            root_color.get(&rd).copied()
-        };
-        let r_loc = if r == rr {
-            Some(cand)
-        } else {
-            root_color.get(&rr).copied()
-        };
+        let d_loc = if r == rd { Some(cand) } else { root_color[rd] };
+        let r_loc = if r == rr { Some(cand) } else { root_color[rr] };
         if let (Some(PhysLoc::Reg16(d)), Some(PhysLoc::Reg16(rhs))) = (d_loc, r_loc) {
             let ok = match d {
                 PhysReg16::HL => matches!(rhs, PhysReg16::BC | PhysReg16::DE | PhysReg16::HL),

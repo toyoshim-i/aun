@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::lir::{ControlFlow, LirInst, LirItem, LirRegion, StackEffect, SymExpr};
 
-use super::analyze_hotness;
+use super::{analyze_hotness, reanalyze_single_fn_loops, recompute_loop_hot};
 
 /// Reorders movable top-level code units (functions and outlined helpers) within contiguous
 /// unpinned code sections so that unconditional tail jumps `jp target` become zero-byte
@@ -336,6 +336,18 @@ struct TailRun {
     segment: usize,
 }
 
+fn fn_span_around(item_fn: &[Option<usize>], anchor: usize, fid: usize) -> (usize, usize) {
+    let mut start = anchor;
+    while start > 0 && item_fn[start - 1] == Some(fid) {
+        start -= 1;
+    }
+    let mut end = anchor + 1;
+    while end < item_fn.len() && item_fn[end] == Some(fid) {
+        end += 1;
+    }
+    (start, end)
+}
+
 /// Cross-jumping over the final LIR: when two runs ending in the same unconditional
 /// terminator share an identical instruction suffix (`>= 2` instructions, `>= 5` bytes),
 /// replaces one copy with `jp <label>` into the other. Unlike the peephole-level
@@ -358,9 +370,9 @@ pub(super) fn merge_shared_tails(
         format!("{} items", items.len())
     });
     let mut merged = 0usize;
+    let mut hot = analyze_hotness(items);
 
     for _ in 0..MAX_ITERS {
-        let hot = analyze_hotness(items);
         let mut labels: HashSet<&str> = HashSet::new();
         let mut runs: Vec<TailRun> = Vec::new();
         {
@@ -511,13 +523,34 @@ pub(super) fn merge_shared_tails(
                 _ => break,
             }
         }
+        let victim_fn = hot.item_fn[v_start].expect("victim tail run has an owning function");
+        let keeper_fn = hot.item_fn[k_start].expect("keeper tail run has an owning function");
+        let k_any_in_loop = k_insts[k_insts.len() - k..].iter().any(|&i| hot.in_loop[i]);
+        let v_suffix_has_intra_branch =
+            v_insts[v_insts.len() - k..]
+                .iter()
+                .any(|&i| match &items[i] {
+                    LirItem::Inst(
+                        LirInst::Jp { target, .. }
+                        | LirInst::Jr { target, .. }
+                        | LirInst::Djnz(target),
+                    ) => {
+                        labels.contains(target.as_str())
+                            && (!hot.name_to_fn.contains_key(target.as_str())
+                                || hot.fn_names[victim_fn] == *target)
+                    }
+                    _ => false,
+                });
+        let need_reanalyze_keeper =
+            victim_fn == keeper_fn && (k_any_in_loop || v_suffix_has_intra_branch);
+        let need_reanalyze_victim = victim_fn != keeper_fn && v_suffix_has_intra_branch;
+
         let (target, insert) = match reuse {
             Some(l) => (l, false),
             None => {
-                let fid = hot.item_fn[k_start].expect("tail run has an owning function");
-                let base = hot.fn_names[fid]
+                let base = hot.fn_names[keeper_fn]
                     .strip_suffix("__ix")
-                    .unwrap_or(&hot.fn_names[fid]);
+                    .unwrap_or(&hot.fn_names[keeper_fn]);
                 let mut n = 9500u32;
                 let lbl = loop {
                     let cand = format!("{base}_tail{n}");
@@ -540,15 +573,22 @@ pub(super) fn merge_shared_tails(
         }
 
         let mut next: Vec<LirItem> = Vec::with_capacity(items.len() + 1);
+        let mut next_in_loop: Vec<bool> = Vec::with_capacity(items.len() + 1);
+        let mut next_item_fn: Vec<Option<usize>> = Vec::with_capacity(items.len() + 1);
         let mut next_annots: Option<Vec<crate::superopt::Annot>> = annots
             .as_deref()
             .map(|_| Vec::with_capacity(items.len() + 1));
+        let mut new_v_start = 0usize;
+        let mut new_k_start = 0usize;
         for (idx, it) in items.iter().enumerate() {
             if idx == v_start {
+                new_v_start = next.len();
                 next.push(LirItem::Inst(LirInst::Jp {
                     cond: None,
                     target: target.clone(),
                 }));
+                next_in_loop.push(false);
+                next_item_fn.push(hot.item_fn[idx]);
                 if let Some(na) = next_annots.as_mut() {
                     na.push(crate::superopt::Annot::default());
                 }
@@ -557,20 +597,54 @@ pub(super) fn merge_shared_tails(
             if idx > v_start && idx <= v_end && matches!(it, LirItem::Inst(_)) {
                 continue;
             }
-            if idx == k_start && insert {
-                next.push(LirItem::Label(target.clone()));
-                if let Some(na) = next_annots.as_mut() {
-                    na.push(crate::superopt::Annot::default());
+            if idx == k_start {
+                new_k_start = next.len();
+                if insert {
+                    next.push(LirItem::Label(target.clone()));
+                    next_in_loop.push(hot.in_loop[k_start]);
+                    next_item_fn.push(hot.item_fn[k_start]);
+                    if let Some(na) = next_annots.as_mut() {
+                        na.push(crate::superopt::Annot::default());
+                    }
                 }
             }
             next.push(it.clone());
+            next_in_loop.push(hot.in_loop[idx]);
+            next_item_fn.push(hot.item_fn[idx]);
             if let (Some(na), Some(a)) = (next_annots.as_mut(), annots.as_deref()) {
                 na.push(a[idx]);
             }
         }
         *items = next;
+        hot.in_loop = next_in_loop;
+        hot.item_fn = next_item_fn;
         if let (Some(na), Some(a)) = (next_annots, annots.as_deref_mut()) {
             *a = na;
+        }
+        let reanalyze_target = if need_reanalyze_keeper {
+            Some((new_k_start, keeper_fn))
+        } else if need_reanalyze_victim {
+            Some((new_v_start, victim_fn))
+        } else {
+            None
+        };
+        if let Some((anchor, fid)) = reanalyze_target {
+            let (fn_start, fn_end) = fn_span_around(&hot.item_fn, anchor, fid);
+            reanalyze_single_fn_loops(
+                items,
+                fn_start,
+                fn_end,
+                &hot.fn_names[fid],
+                &hot.name_to_fn,
+                &mut hot.in_loop,
+            );
+            hot.loop_hot = recompute_loop_hot(
+                items,
+                &hot.in_loop,
+                &hot.item_fn,
+                &hot.fn_names,
+                &hot.name_to_fn,
+            );
         }
         merged += 1;
     }

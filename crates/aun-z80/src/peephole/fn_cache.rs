@@ -14,6 +14,8 @@
 //! overlay lets all unchanged sibling functions hit the disk cache with bit-for-bit identical LIR.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use aun_ir::disk_cache::{Sha256, compiler_fingerprint};
 
@@ -22,6 +24,54 @@ use crate::analysis::{FnIxBaseInfo, FnWriteSummary, RematProgramInfo};
 use crate::lir::{LirItem, LirLine};
 
 const CACHE_MAGIC: &[u8; 5] = b"AUNL1";
+const MAX_STAGE1_CACHE_ENTRIES: usize = 16_384;
+
+/// Thread-safe per-compilation in-memory cache for Stage-1 intra-procedural peephole chunks.
+///
+/// Stores typed [`LirLine`] slices directly under the content-addressed [`compute_z80_fn_key`]
+/// hash so repeated passes within a compilation (Resident Pass 1 -> Pass 3, multi-space spill
+/// probes, overlay re-synthesis) reuse Stage-1 outputs with zero Zilog roundtrip.
+#[derive(Default)]
+pub(crate) struct Stage1FnCache {
+    entries: Mutex<HashMap<String, Arc<[LirLine]>>>,
+    hits: AtomicUsize,
+    misses: AtomicUsize,
+}
+
+impl Stage1FnCache {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn get(&self, key: &str) -> Option<Vec<LirLine>> {
+        let hit = {
+            let guard = self.entries.lock().expect("stage1 fn cache poisoned");
+            guard.get(key).cloned()
+        };
+        if let Some(lines) = hit {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            Some(lines.to_vec())
+        } else {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+    }
+
+    pub(crate) fn insert(&self, key: String, lines: &[LirLine]) {
+        let value: Arc<[LirLine]> = Arc::from(lines);
+        let mut guard = self.entries.lock().expect("stage1 fn cache poisoned");
+        if guard.len() < MAX_STAGE1_CACHE_ENTRIES {
+            guard.entry(key).or_insert(value);
+        }
+    }
+
+    pub(crate) fn stats(&self) -> (usize, usize) {
+        (
+            self.hits.load(Ordering::Relaxed),
+            self.misses.load(Ordering::Relaxed),
+        )
+    }
+}
 
 fn hash_write_summary(h: &mut Sha256, w: &FnWriteSummary) {
     h.update_bool(w.may_write_any);
@@ -103,7 +153,7 @@ pub(super) fn compute_z80_fn_key(
     remat_info: Option<&RematProgramInfo>,
 ) -> String {
     let mut h = Sha256::new();
-    h.update_str("aun-z80-fn-peep-v1");
+    h.update_str("aun-z80-fn-peep-v2");
     h.update_str(compiler_fingerprint());
     h.update_bool(size_mode);
     if let Some(eq) = uchiguri_equ {
@@ -156,6 +206,22 @@ pub(super) fn compute_z80_fn_key(
                 h.update_bool(false);
             }
         }
+    }
+
+    // Formatted `(__aun_ram ...)` keys referenced in this chunk that also appear in another chunk
+    // (`multi_fn_ram_syms` stores expressions like `"__aun_ram + 12"` that identifier-only
+    // `collect_ident_tokens` cannot match).
+    let multi_ram_keys: BTreeSet<String> = if multi_fn_ram_syms.is_empty() {
+        BTreeSet::new()
+    } else {
+        super::collect_ram_keys_in_chunk(chunk)
+            .into_iter()
+            .filter(|k| multi_fn_ram_syms.contains(k))
+            .collect()
+    };
+    h.update_u32(multi_ram_keys.len() as u32);
+    for key in &multi_ram_keys {
+        h.update_str(key);
     }
 
     // Callee and referenced-symbol metadata (only for tokens appearing in this chunk).
@@ -346,5 +412,92 @@ mod tests {
         assert_ne!(out1.resident_bin, out2_cached.resident_bin);
 
         let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn multi_fn_ram_syms_formatted_key_invalidates_fn_key() {
+        use super::*;
+        let chunk = LirLine::parse_legacy_lines(&[
+            "foo:".to_string(),
+            "    ld a, (__aun_ram + 12)".to_string(),
+            "    inc a".to_string(),
+            "    ld (__aun_ram + 12), a".to_string(),
+            "    ret".to_string(),
+        ]);
+        let empty_priv = HashMap::new();
+        let empty_sb = HashMap::new();
+        let empty_no_bc = HashSet::new();
+        let empty_summaries = ModuleCalleeSummaries::default();
+        let empty_dead = HashMap::new();
+
+        let multi_empty = HashSet::new();
+        let mut multi_hit = HashSet::new();
+        multi_hit.insert("__aun_ram + 12".to_string());
+        let mut multi_other = HashSet::new();
+        multi_other.insert("__aun_ram + 99".to_string());
+
+        let k_empty = compute_z80_fn_key(
+            &chunk,
+            None,
+            false,
+            &empty_priv,
+            &empty_sb,
+            &empty_no_bc,
+            &multi_empty,
+            &empty_summaries,
+            &empty_dead,
+            None,
+        );
+        let k_hit = compute_z80_fn_key(
+            &chunk,
+            None,
+            false,
+            &empty_priv,
+            &empty_sb,
+            &empty_no_bc,
+            &multi_hit,
+            &empty_summaries,
+            &empty_dead,
+            None,
+        );
+        let k_other = compute_z80_fn_key(
+            &chunk,
+            None,
+            false,
+            &empty_priv,
+            &empty_sb,
+            &empty_no_bc,
+            &multi_other,
+            &empty_summaries,
+            &empty_dead,
+            None,
+        );
+
+        assert_ne!(
+            k_empty, k_hit,
+            "formatted multi_fn_ram_syms entry '__aun_ram + 12' must change fn cache key"
+        );
+        assert_eq!(
+            k_empty, k_other,
+            "unrelated multi_fn_ram_syms entry must not invalidate fn cache key"
+        );
+    }
+
+    #[test]
+    fn stage1_fn_cache_roundtrips_typed_lines_and_tracks_stats() {
+        use super::*;
+        let cache = Stage1FnCache::new();
+        let lines = LirLine::parse_legacy_lines(&[
+            "foo:".to_string(),
+            "    ld a, 1".to_string(),
+            "    ret".to_string(),
+        ]);
+
+        assert!(cache.get("k1").is_none());
+        assert_eq!(cache.stats(), (0, 1));
+
+        cache.insert("k1".to_string(), &lines);
+        assert_eq!(cache.get("k1"), Some(lines));
+        assert_eq!(cache.stats(), (1, 1));
     }
 }

@@ -56,6 +56,7 @@ pub(crate) struct VmirCostProbe {
     helpers: ProbeHelperConfig,
     remat_info: RematProgramInfo,
     probe_fn_base: u16,
+    any_fn_allows_shadow: bool,
     #[cfg(test)]
     callee_dummy_base: u16,
 }
@@ -213,7 +214,7 @@ impl VmirCostProbe {
             overlay_base: probe_fn_base,
             ram_end: cursor.max(globals_start),
             init_bytes: Vec::new(),
-            global_addrs,
+            global_addrs: Arc::new(global_addrs),
             slot_addrs,
             fn_scratch_bases: HashMap::new(),
             fn_sb_scratch_ranges: HashMap::new(),
@@ -238,6 +239,8 @@ impl VmirCostProbe {
 
         let helpers = ProbeHelperConfig::compute(program, analysis, &layout, &plan, opts);
         let remat_info = analysis.remat_info(program, &layout);
+        let any_fn_allows_shadow = crate::features::Z80FeatureSet::resolve(program, opts)
+            .is_ok_and(|f| f.any_fn_allows_shadow(program));
 
         Self {
             layout,
@@ -245,6 +248,7 @@ impl VmirCostProbe {
             helpers,
             remat_info,
             probe_fn_base,
+            any_fn_allows_shadow,
             #[cfg(test)]
             callee_dummy_base,
         }
@@ -254,10 +258,18 @@ impl VmirCostProbe {
     /// contains only globals, `func.id`'s frame, and dummy `slot_addrs` for direct callees /
     /// HSM targets referenced by `func`.
     fn build_fn_probe_layout(&self, program: &IrProgram, func: &aun_ir::IrFunction) -> RamLayout {
-        let mut callee_ids: Vec<u32> = Vec::new();
+        let mut seen_callees: HashSet<u32> = HashSet::new();
+        let mut slot_addrs = HashMap::with_capacity(func.locals.len() + 8);
         let mut add_callee = |cid: u32| {
-            if cid != func.id && !callee_ids.contains(&cid) {
-                callee_ids.push(cid);
+            if cid != func.id
+                && seen_callees.insert(cid)
+                && let Some(cf) = program.functions.get(cid as usize)
+            {
+                for local in &cf.locals {
+                    if let Some(&addr) = self.layout.slot_addrs.get(&(cf.id, local.id)) {
+                        slot_addrs.insert((cf.id, local.id), addr);
+                    }
+                }
             }
         };
         for bb in &func.blocks {
@@ -291,23 +303,13 @@ impl VmirCostProbe {
                 }
             }
         }
-        let mut slot_addrs = HashMap::with_capacity(func.locals.len() + callee_ids.len() * 4);
-        for cid in callee_ids {
-            if let Some(cf) = program.functions.get(cid as usize) {
-                for local in &cf.locals {
-                    if let Some(&addr) = self.layout.slot_addrs.get(&(cf.id, local.id)) {
-                        slot_addrs.insert((cf.id, local.id), addr);
-                    }
-                }
-            }
-        }
         RamLayout {
             ram_base: self.layout.ram_base,
             init_ram_end: self.layout.init_ram_end,
             overlay_base: self.probe_fn_base,
             ram_end: self.layout.ram_end,
             init_bytes: Vec::new(),
-            global_addrs: self.layout.global_addrs.clone(),
+            global_addrs: Arc::clone(&self.layout.global_addrs),
             slot_addrs,
             fn_scratch_bases: HashMap::with_capacity(1),
             fn_sb_scratch_ranges: HashMap::with_capacity(1),
@@ -442,8 +444,7 @@ impl VmirCostProbe {
         analysis: &ProgramAnalysis,
         opts: &CompileOptions,
         fi: usize,
-        full_summaries: &ModuleCalleeSummaries,
-        stage1_summaries: Arc<ModuleCalleeSummaries>,
+        full_summaries: Arc<ModuleCalleeSummaries>,
     ) -> Option<SingleFnSummary> {
         let func = &program.functions[fi];
         let sym = z80_sym(&func.name);
@@ -466,13 +467,12 @@ impl VmirCostProbe {
             &legacy_no_bc,
             Some(&self.remat_info),
             full_summaries,
-            stage1_summaries,
         ))
     }
 
     /// Compares exact post-peephole LIR costs of Legacy vs VMIR for function `fi` using
-    /// precomputed wave `full_summaries` and `stage1_summaries` without appending raw callee
-    /// stubs (#1016). Thread-safe (`&self`).
+    /// precomputed wave `full_summaries` without appending raw callee stubs (#1016).
+    /// Thread-safe (`&self`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn compare_fn_with_summaries(
         &self,
@@ -482,7 +482,6 @@ impl VmirCostProbe {
         fi: usize,
         compiled: &VmirCompiledFn,
         full_summaries: Arc<ModuleCalleeSummaries>,
-        stage1_summaries: Arc<ModuleCalleeSummaries>,
         need_summary: bool,
     ) -> Option<ProbeComparison> {
         let func = &program.functions[fi];
@@ -511,7 +510,6 @@ impl VmirCostProbe {
             Some(&self.remat_info),
             size_mode,
             Arc::clone(&full_summaries),
-            Arc::clone(&stage1_summaries),
             need_summary,
         );
         let empty_callees = HashSet::new();
@@ -531,7 +529,6 @@ impl VmirCostProbe {
             size_mode,
             compiled,
             full_summaries,
-            stage1_summaries,
             need_summary,
         )?;
 
@@ -554,10 +551,8 @@ impl VmirCostProbe {
         compiled: &VmirCompiledFn,
     ) -> Option<(FnLirCost, FnLirCost)> {
         let full = Arc::new(ModuleCalleeSummaries::new_full());
-        let stage1 = ModuleCalleeSummaries::entry_dead_only(HashMap::new());
-        let cmp = self.compare_fn_with_summaries(
-            program, analysis, opts, fi, compiled, full, stage1, false,
-        )?;
+        let cmp =
+            self.compare_fn_with_summaries(program, analysis, opts, fi, compiled, full, false)?;
         Some((cmp.legacy, cmp.vmir))
     }
 
@@ -572,7 +567,6 @@ impl VmirCostProbe {
         fi: usize,
         compiled: &VmirCompiledFn,
         full_summaries: Arc<ModuleCalleeSummaries>,
-        stage1_summaries: Arc<ModuleCalleeSummaries>,
         need_summary: bool,
     ) -> Option<VmirProbeResult> {
         let func = &program.functions[fi];
@@ -589,7 +583,6 @@ impl VmirCostProbe {
             size_mode,
             compiled,
             full_summaries,
-            stage1_summaries,
             need_summary,
         )
     }
@@ -606,7 +599,6 @@ impl VmirCostProbe {
         size_mode: bool,
         compiled: &VmirCompiledFn,
         full_summaries: Arc<ModuleCalleeSummaries>,
-        stage1_summaries: Arc<ModuleCalleeSummaries>,
         need_summary: bool,
     ) -> Option<VmirProbeResult> {
         let fn_base = self.probe_fn_base;
@@ -632,7 +624,6 @@ impl VmirCostProbe {
             }
         }
         let isr_frame = if func.interrupt_source.is_some() {
-            let features = crate::features::Z80FeatureSet::resolve(program, opts).ok()?;
             let clobber_mask = analysis
                 .fn_clobbers
                 .get(fn_idx)
@@ -645,7 +636,7 @@ impl VmirCostProbe {
                     clobber_mask,
                     false,
                     false,
-                    features.any_fn_allows_shadow(program),
+                    self.any_fn_allows_shadow,
                 )
                 .ok()?,
             )
@@ -694,7 +685,6 @@ impl VmirCostProbe {
             Some(&self.remat_info),
             size_mode,
             full_summaries,
-            stage1_summaries,
             need_summary,
         );
         let empty_callees = HashSet::new();
@@ -821,6 +811,27 @@ pub(crate) fn partition_bottom_up_waves(callees: &[Vec<usize>]) -> Vec<Vec<usize
     waves
 }
 
+fn adopt_vmir_fn(
+    program: &IrProgram,
+    analysis: &mut ProgramAnalysis,
+    normal_isrs_reaching: &HashMap<usize, Vec<usize>>,
+    vmir_clobber_overrides: &mut HashMap<u32, RegMask>,
+    fi: usize,
+    compiled: VmirCompiledFn,
+) {
+    let fid = program.functions[fi].id;
+    let chosen_sh = RegMask(compiled.clobber_mask.0 & RegMask::SHADOW_ALL.0);
+    if chosen_sh != RegMask::NONE
+        && let Some(reaching_isrs) = normal_isrs_reaching.get(&fi)
+    {
+        for &isr_idx in reaching_isrs {
+            analysis.fn_clobbers[isr_idx] = analysis.fn_clobbers[isr_idx].union(chosen_sh);
+        }
+    }
+    vmir_clobber_overrides.insert(fid, compiled.clobber_mask);
+    analysis.vmir_fns.insert(fid, compiled);
+}
+
 /// Runs wave-parallel bottom-up VMIR compilation and exact single-function cost probing across
 /// `program`, mutating `analysis.vmir_fns` and `analysis.fn_clobbers` deterministically (#1016).
 #[allow(clippy::too_many_arguments)]
@@ -835,122 +846,21 @@ pub(crate) fn run_vmir_wave_probing(
     addr_taken_fns: &HashSet<usize>,
 ) -> HashMap<u32, RegMask> {
     let n = program.functions.len();
-    let full_call_graph = aun_ir::call_graph::build_call_graph(program);
-    let mut normal_isrs_reaching: HashMap<usize, Vec<usize>> = HashMap::new();
-    for (isr_idx, isr_fn) in program.functions.iter().enumerate() {
-        if isr_fn.interrupt_source.is_none() || isr_fn.isr_using == Some(aun_ir::ISR_USING_SHADOW) {
-            continue;
-        }
-        let mut seen = vec![false; n];
-        let mut stack = vec![isr_idx];
-        seen[isr_idx] = true;
-        while let Some(u) = stack.pop() {
-            normal_isrs_reaching.entry(u).or_default().push(isr_idx);
-            for &v in &full_call_graph[u] {
-                if !seen[v] {
-                    seen[v] = true;
-                    stack.push(v);
-                }
-            }
-        }
-    }
-    let waves = partition_bottom_up_waves(&full_call_graph);
-    let mut has_any_caller = vec![false; n];
-    for (u, targets) in full_call_graph.iter().enumerate() {
-        for &v in targets {
-            if v < n && v != u {
-                has_any_caller[v] = true;
-            }
-        }
-    }
-    let machine_has_boundaries: Vec<bool> = program
-        .machines
-        .iter()
-        .map(|m| {
-            m.states
-                .iter()
-                .any(|s| s.swap_boundary || s.overlay_slot.is_some())
-        })
-        .collect();
-    let use_memzero_helper = program
-        .globals
-        .iter()
-        .filter(|g| {
-            g.zero_on_enter
-                && !g.in_rom
-                && !g.is_extern
-                && g.owner_state.is_some()
-                && program.type_size(&g.ty) >= 5
-        })
-        .count()
-        >= 2;
-    let _t_vmir_probe = aun_ir::timings::phase_detail("z80::analysis::vmir_probe", || {
-        format!("{n} fns, {} waves", waves.len())
-    });
-    let mut vmir_clobber_overrides: HashMap<u32, RegMask> = HashMap::new();
-    let cost_probe = VmirCostProbe::new(program, analysis, opts);
-    let mut callee_summaries = ModuleCalleeSummaries::new_full();
-
-    enum WaveOutcome {
-        Skipped {
-            summary: Option<SingleFnSummary>,
-        },
-        Decided {
-            fi: usize,
-            chosen: Option<Box<VmirCompiledFn>>,
-            winning_summary: Option<SingleFnSummary>,
-        },
-        NeedsIsrGate(Box<IsrGatePending>),
-    }
-
-    struct IsrGatePending {
-        fi: usize,
-        cfg: crate::vmir::regalloc::RegAllocConfig,
-        goal: OptGoal,
-        scope: ShadowOptIn,
-        legacy_cost: FnLirCost,
-        legacy_summary: Option<SingleFnSummary>,
-        shadow_compiled: VmirCompiledFn,
-        shadow_cost: FnLirCost,
-        shadow_summary: Option<SingleFnSummary>,
-    }
-
-    for wave in &waves {
-        let vmir_call_clobbers: Vec<RegMask> = analysis
-            .fn_clobbers
-            .iter()
-            .enumerate()
-            .map(|(ci, &m)| {
-                if vmir_clobber_overrides.contains_key(&program.functions[ci].id) {
-                    m
-                } else {
-                    m.union(RegMask::A).union(RegMask::HL)
-                }
-            })
-            .collect();
-        let full_summaries = Arc::new(callee_summaries.clone());
-        let stage1_summaries =
-            ModuleCalleeSummaries::entry_dead_only(callee_summaries.fn_entry_dead_mask.clone());
-        let analysis_ref = &*analysis;
-        let probe_ref = &cost_probe;
-        let isr_reach_ref = &normal_isrs_reaching;
-
-        let outcomes: Vec<WaveOutcome> = aun_ir::parallel::par_map_indexed(wave, |_, &fi| {
-            let func = &program.functions[fi];
+    let fn_flags: Vec<(bool, bool)> =
+        aun_ir::parallel::par_map_indexed(&program.functions, |fi, func| {
             if func.is_test
                 || func.blocks.is_empty()
-                || crate::codegen::bcd::is_bcd_fast_fn(opts, func, &analysis_ref.fns[fi])
+                || crate::codegen::bcd::is_bcd_fast_fn(opts, func, &analysis.fns[fi])
             {
-                return WaveOutcome::Skipped { summary: None };
+                return (true, true);
             }
             let fn_shadow_mask = features.fn_allowed_shadow_mask(func);
             let scope = features.fn_shadow_opt_in_scope(func);
-            let need_summary = has_any_caller[fi];
-            let mut skip_vmir = fn_shadow_mask == RegMask::NONE && !opts.release;
-            if !skip_vmir && (scope == ShadowOptIn::Default || fn_shadow_mask == RegMask::NONE) {
+            let mut skip = fn_shadow_mask == RegMask::NONE && !opts.release;
+            if !skip && (scope == ShadowOptIn::Default || fn_shadow_mask == RegMask::NONE) {
                 let has_loop = func.blocks.len() >= 2
                     && !aun_ir::cfg::Cfg::build(func).natural_loops().is_empty();
-                let fa = &analysis_ref.fns[fi];
+                let fa = &analysis.fns[fi];
                 let legacy_spilled_bytes: u16 = if has_loop {
                     0
                 } else {
@@ -976,111 +886,322 @@ pub(crate) fn run_vmir_wave_probing(
                         .sum()
                 };
                 if !has_loop && func.blocks.len() < 3 && legacy_spilled_bytes < 4 {
-                    skip_vmir = true;
+                    skip = true;
                 }
             }
-            if skip_vmir {
-                let summary = need_summary
-                    .then(|| {
-                        probe_ref.summarize_legacy_fn(
+            (false, skip)
+        });
+    if fn_flags.iter().all(|&(_, skip)| skip) {
+        return HashMap::new();
+    }
+
+    let full_call_graph = aun_ir::call_graph::build_call_graph(program);
+    let mut needs_summary = vec![false; n];
+    let mut dfs_stack: Vec<usize> = fn_flags
+        .iter()
+        .enumerate()
+        .filter_map(|(u, &(_, skip))| (!skip).then_some(u))
+        .collect();
+    while let Some(u) = dfs_stack.pop() {
+        for &v in &full_call_graph[u] {
+            if v < n && v != u && !fn_flags[v].0 && !needs_summary[v] {
+                needs_summary[v] = true;
+                dfs_stack.push(v);
+            }
+        }
+    }
+
+    let mut normal_isrs_reaching: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (isr_idx, isr_fn) in program.functions.iter().enumerate() {
+        if isr_fn.interrupt_source.is_none() || isr_fn.isr_using == Some(aun_ir::ISR_USING_SHADOW) {
+            continue;
+        }
+        let mut seen = vec![false; n];
+        let mut stack = vec![isr_idx];
+        seen[isr_idx] = true;
+        while let Some(u) = stack.pop() {
+            normal_isrs_reaching.entry(u).or_default().push(isr_idx);
+            for &v in &full_call_graph[u] {
+                if !seen[v] {
+                    seen[v] = true;
+                    stack.push(v);
+                }
+            }
+        }
+    }
+    let waves = partition_bottom_up_waves(&full_call_graph);
+    let Some(last_candidate_wave) = waves
+        .iter()
+        .rposition(|wave| wave.iter().any(|&fi| !fn_flags[fi].1))
+    else {
+        return HashMap::new();
+    };
+    let machine_has_boundaries: Vec<bool> = program
+        .machines
+        .iter()
+        .map(|m| {
+            m.states
+                .iter()
+                .any(|s| s.swap_boundary || s.overlay_slot.is_some())
+        })
+        .collect();
+    let use_memzero_helper = program
+        .globals
+        .iter()
+        .filter(|g| {
+            g.zero_on_enter
+                && !g.in_rom
+                && !g.is_extern
+                && g.owner_state.is_some()
+                && program.type_size(&g.ty) >= 5
+        })
+        .count()
+        >= 2;
+
+    enum SwapCallee {
+        Fn(usize),
+        Fixed(RegMask),
+    }
+    let mut swap_callees: Vec<SwapCallee> = Vec::new();
+    if let Some(target) = &program.target {
+        let resolve_swap = |name: &str| {
+            if let Some(pos) = program.functions.iter().position(|f| f.name == name) {
+                SwapCallee::Fn(pos)
+            } else if let Some(ef) = program.externs.iter().find(|e| e.name == name) {
+                SwapCallee::Fixed(crate::regalloc::extern_clobber_mask(ef))
+            } else {
+                SwapCallee::Fixed(RegMask::MAIN_CALLER_SAVED.union(RegMask::SHADOW_ALL))
+            }
+        };
+        if let Some(swap_name) = target.on_swap_fn.as_deref() {
+            swap_callees.push(resolve_swap(swap_name));
+        } else {
+            for slot in &target.overlay_slots {
+                if let Some(load_name) = slot.load_fn.as_deref() {
+                    swap_callees.push(resolve_swap(load_name));
+                }
+            }
+        }
+    }
+
+    let _t_vmir_probe = aun_ir::timings::phase_detail("z80::analysis::vmir_probe", || {
+        format!("{n} fns, {} waves", waves.len())
+    });
+    let mut vmir_clobber_overrides: HashMap<u32, RegMask> = HashMap::new();
+    let cost_probe = VmirCostProbe::new(program, analysis, opts);
+    let mut callee_summaries = Arc::new(ModuleCalleeSummaries::new_full());
+
+    enum WaveOutcome {
+        Skipped {
+            summary: Option<SingleFnSummary>,
+        },
+        Decided {
+            fi: usize,
+            chosen: Option<Box<VmirCompiledFn>>,
+            winning_summary: Option<SingleFnSummary>,
+        },
+        NeedsIsrGate(Box<IsrGatePending>),
+    }
+
+    struct IsrGatePending {
+        fi: usize,
+        cfg: crate::vmir::regalloc::RegAllocConfig,
+        goal: OptGoal,
+        scope: ShadowOptIn,
+        legacy_cost: FnLirCost,
+        legacy_summary: Option<SingleFnSummary>,
+        shadow_compiled: VmirCompiledFn,
+        shadow_cost: FnLirCost,
+        shadow_summary: Option<SingleFnSummary>,
+    }
+
+    struct IsrMainFallback {
+        fi: usize,
+        main_cfg: crate::vmir::regalloc::RegAllocConfig,
+        goal: OptGoal,
+        legacy_cost: FnLirCost,
+        legacy_summary: Option<SingleFnSummary>,
+        need_summary: bool,
+    }
+
+    for (wave_idx, wave) in waves.iter().enumerate().take(last_candidate_wave + 1) {
+        let active_wave: Vec<usize> = wave
+            .iter()
+            .copied()
+            .filter(|&fi| !fn_flags[fi].1 || (needs_summary[fi] && wave_idx < last_candidate_wave))
+            .collect();
+        if active_wave.is_empty() {
+            continue;
+        }
+        let vmir_call_clobbers: Vec<RegMask> = analysis
+            .fn_clobbers
+            .iter()
+            .enumerate()
+            .map(|(ci, &m)| {
+                if vmir_clobber_overrides.contains_key(&program.functions[ci].id) {
+                    m
+                } else {
+                    m.union(RegMask::A).union(RegMask::HL)
+                }
+            })
+            .collect();
+        let wave_swap_clobbers = swap_callees.iter().fold(RegMask::NONE, |acc, sc| {
+            let m = match *sc {
+                SwapCallee::Fn(pos) => vmir_call_clobbers
+                    .get(pos)
+                    .copied()
+                    .unwrap_or(RegMask::MAIN_CALLER_SAVED.union(RegMask::SHADOW_ALL)),
+                SwapCallee::Fixed(mask) => mask,
+            };
+            acc.union(m)
+        });
+        let wave_summaries = Arc::clone(&callee_summaries);
+        let analysis_ref = &*analysis;
+        let probe_ref = &cost_probe;
+        let isr_reach_ref = &normal_isrs_reaching;
+
+        let outcomes: Vec<WaveOutcome> =
+            aun_ir::parallel::par_map_indexed(&active_wave, |_, &fi| {
+                let func = &program.functions[fi];
+                let need_summary = needs_summary[fi] && wave_idx < last_candidate_wave;
+                if fn_flags[fi].1 {
+                    let summary = need_summary
+                        .then(|| {
+                            probe_ref.summarize_legacy_fn(
+                                program,
+                                analysis_ref,
+                                opts,
+                                fi,
+                                Arc::clone(&wave_summaries),
+                            )
+                        })
+                        .flatten();
+                    return WaveOutcome::Skipped { summary };
+                }
+
+                let scope = features.fn_shadow_opt_in_scope(func);
+                let mut cfg = crate::vmir::regalloc::RegAllocConfig::from_features_for_fn(
+                    features,
+                    func,
+                    ix_reserved,
+                    must_preserve_ix[fi],
+                    iy_reserved,
+                );
+                if scope == ShadowOptIn::Default && addr_taken_fns.contains(&fi) {
+                    cfg.allowed_shadow_mask = RegMask::NONE;
+                }
+                if func.isr_using == Some(aun_ir::ISR_USING_SHADOW) {
+                    cfg.allowed_shadow_mask = RegMask::NONE;
+                }
+                let goal = program.fn_opt_goal(func.id);
+                let isel_opts = crate::vmir::isel::VmirIselOpts {
+                    check_bounds: opts.check_bounds,
+                    check_overflow: opts.check_overflow,
+                    check_transitions: opts.check_transitions,
+                    check_asserts: opts.check_asserts,
+                    check_range: opts.check_range,
+                    check_bank: opts.check_bank,
+                    smc_self_dropped: &analysis_ref.smc_self_dropped,
+                    machine_has_boundaries: &machine_has_boundaries,
+                    use_memzero_helper: use_memzero_helper
+                        && goal == OptGoal::Size
+                        && func.cycle_budget.is_none(),
+                    swap_callee_clobbers: Some(wave_swap_clobbers),
+                };
+                let compiled_opt = crate::vmir::isel::compile_mir_fn_via_vmir_with_opts(
+                    program,
+                    func,
+                    &analysis_ref.fns[fi],
+                    &analysis_ref.fns,
+                    &vmir_call_clobbers,
+                    &cfg,
+                    isel_opts,
+                );
+                let mut chosen: Option<VmirCompiledFn> = None;
+                let mut winning_summary: Option<SingleFnSummary> = None;
+                let mut rejected_shadow_legacy: Option<(FnLirCost, Option<SingleFnSummary>)> = None;
+                match compiled_opt {
+                    Ok(Some((compiled, _astats, _sstats))) => {
+                        if let Some(cmp) = probe_ref.compare_fn_with_summaries(
                             program,
                             analysis_ref,
                             opts,
                             fi,
-                            &full_summaries,
-                            Arc::clone(&stage1_summaries),
-                        )
-                    })
-                    .flatten();
-                return WaveOutcome::Skipped { summary };
-            }
-
-            let mut cfg = crate::vmir::regalloc::RegAllocConfig::from_features_for_fn(
-                features,
-                func,
-                ix_reserved,
-                must_preserve_ix[fi],
-                iy_reserved,
-            );
-            if scope == ShadowOptIn::Default && addr_taken_fns.contains(&fi) {
-                cfg.allowed_shadow_mask = RegMask::NONE;
-            }
-            if func.isr_using == Some(aun_ir::ISR_USING_SHADOW) {
-                cfg.allowed_shadow_mask = RegMask::NONE;
-            }
-            let goal = program.fn_opt_goal(func.id);
-            let isel_opts = crate::vmir::isel::VmirIselOpts {
-                check_bounds: opts.check_bounds,
-                check_overflow: opts.check_overflow,
-                check_transitions: opts.check_transitions,
-                check_asserts: opts.check_asserts,
-                check_range: opts.check_range,
-                check_bank: opts.check_bank,
-                smc_self_dropped: &analysis_ref.smc_self_dropped,
-                machine_has_boundaries: &machine_has_boundaries,
-                use_memzero_helper: use_memzero_helper
-                    && goal == OptGoal::Size
-                    && func.cycle_budget.is_none(),
-            };
-            let compiled_opt = crate::vmir::isel::compile_mir_fn_via_vmir_with_opts(
-                program,
-                func,
-                &analysis_ref.fns[fi],
-                &analysis_ref.fns,
-                &vmir_call_clobbers,
-                &cfg,
-                isel_opts,
-            );
-            let mut chosen: Option<VmirCompiledFn> = None;
-            let mut winning_summary: Option<SingleFnSummary> = None;
-            let mut rejected_shadow_legacy: Option<(FnLirCost, Option<SingleFnSummary>)> = None;
-            match compiled_opt {
-                Ok(Some((compiled, _astats, _sstats))) => {
-                    if let Some(cmp) = probe_ref.compare_fn_with_summaries(
-                        program,
-                        analysis_ref,
-                        opts,
-                        fi,
-                        &compiled,
-                        Arc::clone(&full_summaries),
-                        Arc::clone(&stage1_summaries),
-                        need_summary,
-                    ) {
-                        let uses_shadow = compiled.clobber_mask.intersects(RegMask::SHADOW_ALL);
-                        let needs_isr_gate = uses_shadow
-                            && (goal == OptGoal::Size || scope != ShadowOptIn::Function)
-                            && isr_reach_ref.contains_key(&fi);
-                        if needs_isr_gate {
-                            return WaveOutcome::NeedsIsrGate(Box::new(IsrGatePending {
-                                fi,
-                                cfg,
-                                goal,
-                                scope,
-                                legacy_cost: cmp.legacy,
-                                legacy_summary: cmp.legacy_summary,
-                                shadow_compiled: compiled,
-                                shadow_cost: cmp.vmir,
-                                shadow_summary: cmp.vmir_summary,
-                            }));
-                        }
-                        let adopt = if uses_shadow {
-                            should_adopt_vmir(cmp.legacy, cmp.vmir, goal, scope)
-                        } else {
-                            should_adopt_vmir_main_only(cmp.legacy, cmp.vmir, goal)
-                        };
-                        if adopt {
-                            chosen = Some(compiled);
-                            winning_summary = cmp.vmir_summary;
-                        } else if uses_shadow && opts.release {
-                            rejected_shadow_legacy = Some((cmp.legacy, cmp.legacy_summary));
-                        } else {
-                            winning_summary = cmp.legacy_summary;
+                            &compiled,
+                            Arc::clone(&wave_summaries),
+                            need_summary,
+                        ) {
+                            let uses_shadow = compiled.clobber_mask.intersects(RegMask::SHADOW_ALL);
+                            let needs_isr_gate = uses_shadow
+                                && (goal == OptGoal::Size || scope != ShadowOptIn::Function)
+                                && isr_reach_ref.contains_key(&fi);
+                            if needs_isr_gate {
+                                return WaveOutcome::NeedsIsrGate(Box::new(IsrGatePending {
+                                    fi,
+                                    cfg,
+                                    goal,
+                                    scope,
+                                    legacy_cost: cmp.legacy,
+                                    legacy_summary: cmp.legacy_summary,
+                                    shadow_compiled: compiled,
+                                    shadow_cost: cmp.vmir,
+                                    shadow_summary: cmp.vmir_summary,
+                                }));
+                            }
+                            let adopt = if uses_shadow {
+                                should_adopt_vmir(cmp.legacy, cmp.vmir, goal, scope)
+                            } else {
+                                should_adopt_vmir_main_only(cmp.legacy, cmp.vmir, goal)
+                            };
+                            if adopt {
+                                chosen = Some(compiled);
+                                winning_summary = cmp.vmir_summary;
+                            } else if uses_shadow && opts.release {
+                                rejected_shadow_legacy = Some((cmp.legacy, cmp.legacy_summary));
+                            } else {
+                                winning_summary = cmp.legacy_summary;
+                            }
                         }
                     }
+                    Err(_) if cfg.allowed_shadow_mask != RegMask::NONE && opts.release => {
+                        let mut main_cfg = cfg;
+                        main_cfg.allowed_shadow_mask = RegMask::NONE;
+                        if let Ok(Some((main_compiled, _, _))) =
+                            crate::vmir::isel::compile_mir_fn_via_vmir_with_opts(
+                                program,
+                                func,
+                                &analysis_ref.fns[fi],
+                                &analysis_ref.fns,
+                                &vmir_call_clobbers,
+                                &main_cfg,
+                                isel_opts,
+                            )
+                            && let Some(cmp) = probe_ref.compare_fn_with_summaries(
+                                program,
+                                analysis_ref,
+                                opts,
+                                fi,
+                                &main_compiled,
+                                Arc::clone(&wave_summaries),
+                                need_summary,
+                            )
+                        {
+                            if should_adopt_vmir_main_only(cmp.legacy, cmp.vmir, goal) {
+                                chosen = Some(main_compiled);
+                                winning_summary = cmp.vmir_summary;
+                            } else {
+                                winning_summary = cmp.legacy_summary;
+                            }
+                        }
+                    }
+                    _ => {}
                 }
-                Err(_) if cfg.allowed_shadow_mask != RegMask::NONE && opts.release => {
+                if chosen.is_none()
+                    && let Some((legacy_cost, legacy_summary)) = rejected_shadow_legacy
+                {
                     let mut main_cfg = cfg;
                     main_cfg.allowed_shadow_mask = RegMask::NONE;
+                    winning_summary = legacy_summary;
                     if let Ok(Some((main_compiled, _, _))) =
                         crate::vmir::isel::compile_mir_fn_via_vmir_with_opts(
                             program,
@@ -1091,82 +1212,47 @@ pub(crate) fn run_vmir_wave_probing(
                             &main_cfg,
                             isel_opts,
                         )
-                        && let Some(cmp) = probe_ref.compare_fn_with_summaries(
+                        && let Some(main_res) = probe_ref.measure_vmir_only_with_summaries(
                             program,
                             analysis_ref,
                             opts,
                             fi,
                             &main_compiled,
-                            Arc::clone(&full_summaries),
-                            Arc::clone(&stage1_summaries),
+                            Arc::clone(&wave_summaries),
                             need_summary,
                         )
+                        && should_adopt_vmir_main_only(legacy_cost, main_res.cost, goal)
                     {
-                        if should_adopt_vmir_main_only(cmp.legacy, cmp.vmir, goal) {
-                            chosen = Some(main_compiled);
-                            winning_summary = cmp.vmir_summary;
-                        } else {
-                            winning_summary = cmp.legacy_summary;
-                        }
+                        chosen = Some(main_compiled);
+                        winning_summary = main_res.summary;
                     }
                 }
-                _ => {}
-            }
-            if chosen.is_none()
-                && let Some((legacy_cost, legacy_summary)) = rejected_shadow_legacy
-            {
-                let mut main_cfg = cfg;
-                main_cfg.allowed_shadow_mask = RegMask::NONE;
-                winning_summary = legacy_summary;
-                if let Ok(Some((main_compiled, _, _))) =
-                    crate::vmir::isel::compile_mir_fn_via_vmir_with_opts(
-                        program,
-                        func,
-                        &analysis_ref.fns[fi],
-                        &analysis_ref.fns,
-                        &vmir_call_clobbers,
-                        &main_cfg,
-                        isel_opts,
-                    )
-                    && let Some(main_res) = probe_ref.measure_vmir_only_with_summaries(
+                if chosen.is_none() && winning_summary.is_none() && need_summary {
+                    winning_summary = probe_ref.summarize_legacy_fn(
                         program,
                         analysis_ref,
                         opts,
                         fi,
-                        &main_compiled,
-                        Arc::clone(&full_summaries),
-                        Arc::clone(&stage1_summaries),
-                        need_summary,
-                    )
-                    && should_adopt_vmir_main_only(legacy_cost, main_res.cost, goal)
-                {
-                    chosen = Some(main_compiled);
-                    winning_summary = main_res.summary;
+                        Arc::clone(&wave_summaries),
+                    );
                 }
-            }
-            if chosen.is_none() && winning_summary.is_none() && need_summary {
-                winning_summary = probe_ref.summarize_legacy_fn(
-                    program,
-                    analysis_ref,
-                    opts,
+                WaveOutcome::Decided {
                     fi,
-                    &full_summaries,
-                    Arc::clone(&stage1_summaries),
-                );
-            }
-            WaveOutcome::Decided {
-                fi,
-                chosen: chosen.map(Box::new),
-                winning_summary,
-            }
-        });
+                    chosen: chosen.map(Box::new),
+                    winning_summary,
+                }
+            });
 
+        // Phase 1 (serial): apply Skipped / Decided / ISR-amortized shadow adoptions in canonical
+        // order and collect rejected-shadow release fallbacks for parallel Phase 2.
         let mut wave_adopted = false;
+        let mut pending_summaries: Vec<SingleFnSummary> = Vec::new();
+        let mut isr_main_fallbacks: Vec<IsrMainFallback> = Vec::new();
         for outcome in outcomes {
             match outcome {
                 WaveOutcome::Skipped { summary } => {
                     if let Some(s) = summary {
-                        callee_summaries.merge(s);
+                        pending_summaries.push(s);
                     }
                 }
                 WaveOutcome::Decided {
@@ -1175,23 +1261,18 @@ pub(crate) fn run_vmir_wave_probing(
                     winning_summary,
                 } => {
                     if let Some(compiled) = chosen {
-                        let compiled = *compiled;
-                        let fid = program.functions[fi].id;
-                        let cand_sh = RegMask(compiled.clobber_mask.0 & RegMask::SHADOW_ALL.0);
-                        if cand_sh != RegMask::NONE
-                            && let Some(reaching_isrs) = normal_isrs_reaching.get(&fi)
-                        {
-                            for &isr_idx in reaching_isrs {
-                                analysis.fn_clobbers[isr_idx] =
-                                    analysis.fn_clobbers[isr_idx].union(cand_sh);
-                            }
-                        }
-                        vmir_clobber_overrides.insert(fid, compiled.clobber_mask);
-                        analysis.vmir_fns.insert(fid, compiled);
+                        adopt_vmir_fn(
+                            program,
+                            analysis,
+                            &normal_isrs_reaching,
+                            &mut vmir_clobber_overrides,
+                            fi,
+                            *compiled,
+                        );
                         wave_adopted = true;
                     }
                     if let Some(s) = winning_summary {
-                        callee_summaries.merge(s);
+                        pending_summaries.push(s);
                     }
                 }
                 WaveOutcome::NeedsIsrGate(pending) => {
@@ -1206,7 +1287,6 @@ pub(crate) fn run_vmir_wave_probing(
                         mut shadow_cost,
                         shadow_summary,
                     } = *pending;
-                    let func = &program.functions[fi];
                     let cand_sh = RegMask(shadow_compiled.clobber_mask.0 & RegMask::SHADOW_ALL.0);
                     if let Some(reaching_isrs) = normal_isrs_reaching.get(&fi) {
                         let mut isr_extra_bytes = 0u32;
@@ -1231,72 +1311,112 @@ pub(crate) fn run_vmir_wave_probing(
                             .weighted_tstates
                             .saturating_add(isr_extra_ts.saturating_mul(10));
                     }
-                    let mut chosen = None;
-                    let mut winning_summary = legacy_summary;
                     if should_adopt_vmir(legacy_cost, shadow_cost, goal, scope) {
-                        chosen = Some(shadow_compiled);
-                        winning_summary = shadow_summary;
+                        adopt_vmir_fn(
+                            program,
+                            analysis,
+                            &normal_isrs_reaching,
+                            &mut vmir_clobber_overrides,
+                            fi,
+                            shadow_compiled,
+                        );
+                        wave_adopted = true;
+                        if let Some(s) = shadow_summary {
+                            pending_summaries.push(s);
+                        }
                     } else if opts.release {
                         let mut main_cfg = cfg;
                         main_cfg.allowed_shadow_mask = RegMask::NONE;
-                        let isel_opts = crate::vmir::isel::VmirIselOpts {
-                            check_bounds: opts.check_bounds,
-                            check_overflow: opts.check_overflow,
-                            check_transitions: opts.check_transitions,
-                            check_asserts: opts.check_asserts,
-                            check_range: opts.check_range,
-                            check_bank: opts.check_bank,
-                            smc_self_dropped: &analysis.smc_self_dropped,
-                            machine_has_boundaries: &machine_has_boundaries,
-                            use_memzero_helper: use_memzero_helper
-                                && goal == OptGoal::Size
-                                && func.cycle_budget.is_none(),
-                        };
-                        if let Ok(Some((main_compiled, _, _))) =
-                            crate::vmir::isel::compile_mir_fn_via_vmir_with_opts(
-                                program,
-                                func,
-                                &analysis.fns[fi],
-                                &analysis.fns,
-                                &vmir_call_clobbers,
-                                &main_cfg,
-                                isel_opts,
-                            )
-                            && let Some(main_res) = cost_probe.measure_vmir_only_with_summaries(
-                                program,
-                                analysis,
-                                opts,
-                                fi,
-                                &main_compiled,
-                                Arc::clone(&full_summaries),
-                                Arc::clone(&stage1_summaries),
-                                has_any_caller[fi],
-                            )
-                            && should_adopt_vmir_main_only(legacy_cost, main_res.cost, goal)
-                        {
-                            chosen = Some(main_compiled);
-                            winning_summary = main_res.summary;
-                        }
-                    }
-                    if let Some(compiled) = chosen {
-                        let fid = func.id;
-                        let chosen_sh = RegMask(compiled.clobber_mask.0 & RegMask::SHADOW_ALL.0);
-                        if chosen_sh != RegMask::NONE
-                            && let Some(reaching_isrs) = normal_isrs_reaching.get(&fi)
-                        {
-                            for &isr_idx in reaching_isrs {
-                                analysis.fn_clobbers[isr_idx] =
-                                    analysis.fn_clobbers[isr_idx].union(chosen_sh);
-                            }
-                        }
-                        vmir_clobber_overrides.insert(fid, compiled.clobber_mask);
-                        analysis.vmir_fns.insert(fid, compiled);
-                        wave_adopted = true;
-                    }
-                    if let Some(s) = winning_summary {
-                        callee_summaries.merge(s);
+                        isr_main_fallbacks.push(IsrMainFallback {
+                            fi,
+                            main_cfg,
+                            goal,
+                            legacy_cost,
+                            legacy_summary,
+                            need_summary: needs_summary[fi] && wave_idx < last_candidate_wave,
+                        });
+                    } else if let Some(s) = legacy_summary {
+                        pending_summaries.push(s);
                     }
                 }
+            }
+        }
+
+        // Phase 2 (parallel): compile and probe main-bank fallbacks for rejected ISR-gated shadow fns.
+        let fallback_results: Vec<Option<(Box<VmirCompiledFn>, Option<SingleFnSummary>)>> =
+            if isr_main_fallbacks.is_empty() {
+                Vec::new()
+            } else {
+                let analysis_ref = &*analysis;
+                aun_ir::parallel::par_map_indexed(&isr_main_fallbacks, |_, fb| {
+                    let func = &program.functions[fb.fi];
+                    let isel_opts = crate::vmir::isel::VmirIselOpts {
+                        check_bounds: opts.check_bounds,
+                        check_overflow: opts.check_overflow,
+                        check_transitions: opts.check_transitions,
+                        check_asserts: opts.check_asserts,
+                        check_range: opts.check_range,
+                        check_bank: opts.check_bank,
+                        smc_self_dropped: &analysis_ref.smc_self_dropped,
+                        machine_has_boundaries: &machine_has_boundaries,
+                        use_memzero_helper: use_memzero_helper
+                            && fb.goal == OptGoal::Size
+                            && func.cycle_budget.is_none(),
+                        swap_callee_clobbers: Some(wave_swap_clobbers),
+                    };
+                    let Ok(Some((main_compiled, _, _))) =
+                        crate::vmir::isel::compile_mir_fn_via_vmir_with_opts(
+                            program,
+                            func,
+                            &analysis_ref.fns[fb.fi],
+                            &analysis_ref.fns,
+                            &vmir_call_clobbers,
+                            &fb.main_cfg,
+                            isel_opts,
+                        )
+                    else {
+                        return None;
+                    };
+                    let main_res = probe_ref.measure_vmir_only_with_summaries(
+                        program,
+                        analysis_ref,
+                        opts,
+                        fb.fi,
+                        &main_compiled,
+                        Arc::clone(&wave_summaries),
+                        fb.need_summary,
+                    )?;
+                    should_adopt_vmir_main_only(fb.legacy_cost, main_res.cost, fb.goal)
+                        .then_some((Box::new(main_compiled), main_res.summary))
+                })
+            };
+
+        // Phase 3 (serial, canonical order): apply fallback adoptions, release shared wave `Arc`,
+        // and merge all queued callee summaries in place with zero clone.
+        for (fb, res) in isr_main_fallbacks.into_iter().zip(fallback_results) {
+            if let Some((compiled, main_summary)) = res {
+                adopt_vmir_fn(
+                    program,
+                    analysis,
+                    &normal_isrs_reaching,
+                    &mut vmir_clobber_overrides,
+                    fb.fi,
+                    *compiled,
+                );
+                wave_adopted = true;
+                if let Some(s) = main_summary {
+                    pending_summaries.push(s);
+                }
+            } else if let Some(s) = fb.legacy_summary {
+                pending_summaries.push(s);
+            }
+        }
+        drop(wave_summaries);
+        if !pending_summaries.is_empty() {
+            debug_assert_eq!(Arc::strong_count(&callee_summaries), 1);
+            let summaries_mut = Arc::make_mut(&mut callee_summaries);
+            for s in pending_summaries {
+                summaries_mut.merge(s);
             }
         }
         if wave_adopted {
@@ -2076,7 +2196,7 @@ mod tests {
                 "callee dummy slot ({fid}, {sid}) collided with probe_fn_base: addr={addr:#06X}"
             );
         }
-        for (&gid, &addr) in &probe.layout.global_addrs {
+        for (&gid, &addr) in &*probe.layout.global_addrs {
             if program.globals[gid as usize].fixed_addr.is_none() {
                 assert!(
                     addr >= rb && addr.wrapping_sub(rb) < 0x8000,

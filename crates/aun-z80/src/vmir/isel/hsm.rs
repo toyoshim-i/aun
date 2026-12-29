@@ -55,6 +55,19 @@ fn resolve_resident_state_method_target(
     "__aun_noop_ret".to_string()
 }
 
+fn named_callee_clobber(program: &IrProgram, fn_clobbers: &[RegMask], name: &str) -> RegMask {
+    if let Some(pos) = program.functions.iter().position(|f| f.name == name) {
+        return fn_clobbers
+            .get(pos)
+            .copied()
+            .unwrap_or(RegMask::MAIN_CALLER_SAVED.union(RegMask::SHADOW_ALL));
+    }
+    if let Some(ef) = program.externs.iter().find(|e| e.name == name) {
+        return crate::regalloc::extern_clobber_mask(ef);
+    }
+    RegMask::MAIN_CALLER_SAVED.union(RegMask::SHADOW_ALL)
+}
+
 impl<'a> IselCtx<'a> {
     fn hsm_const8(&mut self, cls: RegClass, val: u8, insts: &mut Vec<VmirInst>) -> VReg {
         let dst = self.vmir.new_vreg(cls);
@@ -88,18 +101,8 @@ impl<'a> IselCtx<'a> {
             .unwrap_or(RegMask::MAIN_CALLER_SAVED.union(RegMask::SHADOW_ALL))
     }
 
-    fn named_callee_clobber(&self, name: &str) -> RegMask {
-        if let Some(pos) = self.program.functions.iter().position(|f| f.name == name) {
-            return self.fn_clobber(pos as u32);
-        }
-        if let Some(ef) = self.program.externs.iter().find(|e| e.name == name) {
-            return crate::regalloc::extern_clobber_mask(ef);
-        }
-        RegMask::MAIN_CALLER_SAVED.union(RegMask::SHADOW_ALL)
-    }
-
     fn boundary_transition_clobbers(
-        &self,
+        &mut self,
         mdef: &MachineDef,
         from_state: Option<u8>,
         to_state: u8,
@@ -135,18 +138,24 @@ impl<'a> IselCtx<'a> {
                 }
             }
         }
-        if let Some(target) = &self.program.target {
-            if let Some(swap_name) = target.on_swap_fn.as_deref() {
-                mask = mask.union(self.named_callee_clobber(swap_name));
-            } else {
-                for slot in &target.overlay_slots {
-                    if let Some(load_name) = slot.load_fn.as_deref() {
-                        mask = mask.union(self.named_callee_clobber(load_name));
+        let program = self.program;
+        let fn_clobbers = self.fn_clobbers;
+        let swap_mask = *self.swap_callee_clobbers_cache.get_or_insert_with(|| {
+            let mut sm = RegMask::NONE;
+            if let Some(target) = &program.target {
+                if let Some(swap_name) = target.on_swap_fn.as_deref() {
+                    sm = sm.union(named_callee_clobber(program, fn_clobbers, swap_name));
+                } else {
+                    for slot in &target.overlay_slots {
+                        if let Some(load_name) = slot.load_fn.as_deref() {
+                            sm = sm.union(named_callee_clobber(program, fn_clobbers, load_name));
+                        }
                     }
                 }
             }
-        }
-        mask
+            sm
+        });
+        mask.union(swap_mask)
     }
 
     fn addr_plus_const_binding(

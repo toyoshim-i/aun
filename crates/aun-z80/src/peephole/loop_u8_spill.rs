@@ -722,6 +722,84 @@ pub(super) fn promote_djnz_u8_spills_to_regs(
     out
 }
 
+/// Per-function $O(1)$/$O(\log L)$ label and `djnz`/`jr nz`/`jp nz` index built once per
+/// function (and rebuilt only after an actual splice/removal hit).
+struct FnLabelIndex {
+    first_label: HashMap<String, usize>,
+    dup_labels: HashMap<String, Vec<usize>>,
+    all_label_idxs: Vec<usize>,
+    first_nz_branch: HashMap<String, usize>,
+}
+
+impl FnLabelIndex {
+    fn build(fn_lines: &[LirLine]) -> Self {
+        let mut first_label: HashMap<String, usize> = HashMap::new();
+        let mut dup_labels: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut all_label_idxs: Vec<usize> = Vec::new();
+        let mut first_nz_branch: HashMap<String, usize> = HashMap::new();
+        for (idx, line) in fn_lines.iter().enumerate() {
+            match &line.item {
+                LirItem::Label(lbl) => {
+                    all_label_idxs.push(idx);
+                    match first_label.entry(lbl.clone()) {
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            e.insert(idx);
+                        }
+                        std::collections::hash_map::Entry::Occupied(e) => {
+                            let first = *e.get();
+                            dup_labels
+                                .entry(lbl.clone())
+                                .or_insert_with(|| vec![first])
+                                .push(idx);
+                        }
+                    }
+                }
+                LirItem::Inst(
+                    LirInst::Djnz(t)
+                    | LirInst::Jr {
+                        cond: Some(Cond::NZ),
+                        target: t,
+                    }
+                    | LirInst::Jp {
+                        cond: Some(Cond::NZ),
+                        target: t,
+                    },
+                ) => {
+                    first_nz_branch.entry(t.clone()).or_insert(idx);
+                }
+                _ => {}
+            }
+        }
+        Self {
+            first_label,
+            dup_labels,
+            all_label_idxs,
+            first_nz_branch,
+        }
+    }
+
+    fn first_label(&self, name: &str) -> Option<usize> {
+        self.first_label.get(name).copied()
+    }
+
+    fn label_before(&self, name: &str, limit: usize) -> Option<usize> {
+        if let Some(list) = self.dup_labels.get(name) {
+            list.iter().rev().copied().find(|&p| p < limit)
+        } else {
+            self.first_label.get(name).copied().filter(|&p| p < limit)
+        }
+    }
+
+    fn first_nz_branch(&self, target: &str) -> Option<usize> {
+        self.first_nz_branch.get(target).copied()
+    }
+
+    fn prev_label_before(&self, limit: usize) -> Option<usize> {
+        let pos = self.all_label_idxs.partition_point(|&p| p < limit);
+        pos.checked_sub(1).map(|i| self.all_label_idxs[i])
+    }
+}
+
 /// Rewrites straight-line `djnz` 3-accumulator 2-bit field deinterleave loops (#784):
 /// - Promotes the sequential `(ix+0)`/`(iy+0)` + `inc ix/iy` token cursor to `hl` (`ld a, (hl); inc hl`),
 /// - Remaps the third accumulator from `h` to `e` (freeing `hl`),
@@ -750,6 +828,7 @@ pub(super) fn optimize_djnz_2bit_deinterleave_and_hl_cursor(
             continue;
         }
         let mut fn_lines: Vec<LirLine> = lines[start..end].to_vec();
+        let mut fn_index: Option<FnLabelIndex> = None;
 
         let mut i = 0usize;
         while i < fn_lines.len() {
@@ -782,10 +861,8 @@ pub(super) fn optimize_djnz_2bit_deinterleave_and_hl_cursor(
                     continue;
                 }
             };
-            let Some(hdr) = fn_lines[..body_end]
-                .iter()
-                .rposition(|l| matches!(&l.item, LirItem::Label(lbl) if lbl == &tgt))
-            else {
+            let idx_view = fn_index.get_or_insert_with(|| FnLabelIndex::build(&fn_lines));
+            let Some(hdr) = idx_view.label_before(&tgt, body_end) else {
                 i += 1;
                 continue;
             };
@@ -1078,22 +1155,8 @@ pub(super) fn optimize_djnz_2bit_deinterleave_and_hl_cursor(
                     })
                     .count()
             };
-            if let Some(new_djnz) = fn_lines.iter().position(|l| {
-                matches!(
-                    &l.item,
-                    LirItem::Inst(
-                        LirInst::Djnz(t)
-                            | LirInst::Jr {
-                                cond: Some(crate::lir::Cond::NZ),
-                                target: t,
-                            }
-                            | LirInst::Jp {
-                                cond: Some(crate::lir::Cond::NZ),
-                                target: t,
-                            }
-                    ) if t == &tgt
-                )
-            }) {
+            let mut post_index = FnLabelIndex::build(&fn_lines);
+            if let Some(new_djnz) = post_index.first_nz_branch(&tgt) {
                 let mut to_remove: Vec<usize> = Vec::new();
                 let mut xor_candidates: Vec<usize> = Vec::new();
                 for reg in [Reg8::D, Reg8::E] {
@@ -1141,10 +1204,7 @@ pub(super) fn optimize_djnz_2bit_deinterleave_and_hl_cursor(
                         continue;
                     }
                     // Also check pre-loop `ld a, (sym); ld reg, a` initialized from `xor a; ld (sym), a`.
-                    let new_hdr = fn_lines[..new_djnz]
-                        .iter()
-                        .rposition(|l| matches!(&l.item, LirItem::Label(lbl) if lbl == &tgt))
-                        .unwrap_or(0);
+                    let new_hdr = post_index.label_before(&tgt, new_djnz).unwrap_or(0);
                     let pre_ld = (new_hdr.saturating_sub(8)..new_hdr).rev().find(|&k| {
                         k + 1 < new_hdr
                             && fn_lines[k].item
@@ -1230,11 +1290,15 @@ pub(super) fn optimize_djnz_2bit_deinterleave_and_hl_cursor(
                 }
                 to_remove.sort_unstable();
                 to_remove.dedup();
+                let had_removals = !to_remove.is_empty();
                 for idx in to_remove.into_iter().rev() {
                     fn_lines.remove(idx);
                 }
+                if had_removals {
+                    post_index = FnLabelIndex::build(&fn_lines);
+                }
             }
-            keep_outer_hl_cursor_across_columns(&mut fn_lines, &tgt);
+            keep_outer_hl_cursor_across_columns(&mut fn_lines, &tgt, &post_index);
             break;
         }
         out.extend(fn_lines);
@@ -1765,30 +1829,16 @@ fn parse_2bit_deinterleave_body(
 /// Eliminates per-column `k` reload + `hl = line + k` rebuild around a carry-rotated `hl`-cursor
 /// inner loop (#786): initializes `hl = *line_ptr` once before the outer loop, lets `hl` carry
 /// directly from column `c` to `c + 1`, and decrements the outer countdown slot directly via `A`.
-fn keep_outer_hl_cursor_across_columns(fn_lines: &mut Vec<LirLine>, inner_lbl: &str) {
+fn keep_outer_hl_cursor_across_columns(
+    fn_lines: &mut Vec<LirLine>,
+    inner_lbl: &str,
+    fn_index: &FnLabelIndex,
+) {
     use crate::lir::AluOp8;
-    let Some(inner_hdr) = fn_lines
-        .iter()
-        .position(|l| matches!(&l.item, LirItem::Label(lbl) if lbl == inner_lbl))
-    else {
+    let Some(inner_hdr) = fn_index.first_label(inner_lbl) else {
         return;
     };
-    let Some(inner_be) = fn_lines.iter().position(|l| {
-        matches!(
-            &l.item,
-            LirItem::Inst(
-                LirInst::Djnz(t)
-                    | LirInst::Jr {
-                        cond: Some(Cond::NZ),
-                        target: t,
-                    }
-                    | LirInst::Jp {
-                        cond: Some(Cond::NZ),
-                        target: t,
-                    }
-            ) if t == inner_lbl
-        )
-    }) else {
+    let Some(inner_be) = fn_index.first_nz_branch(inner_lbl) else {
         return;
     };
     // Find `ld b, N` right before `inner_hdr`.
@@ -1853,10 +1903,7 @@ fn keep_outer_hl_cursor_across_columns(fn_lines: &mut Vec<LirLine>, inner_lbl: &
         return;
     };
     // Find enclosing outer header label right before `rb0`.
-    let Some(outer_hdr) = fn_lines[..rb0]
-        .iter()
-        .rposition(|l| matches!(l.item, LirItem::Label(_)))
-    else {
+    let Some(outer_hdr) = fn_index.prev_label_before(rb0) else {
         return;
     };
     let LirItem::Label(outer_lbl) = fn_lines[outer_hdr].item.clone() else {

@@ -52,6 +52,7 @@ pub struct VmirIselOpts<'a> {
     pub smc_self_dropped: &'a HashSet<(u32, String)>,
     pub machine_has_boundaries: &'a [bool],
     pub use_memzero_helper: bool,
+    pub swap_callee_clobbers: Option<RegMask>,
 }
 
 fn default_machine_has_boundaries(program: &IrProgram) -> Vec<bool> {
@@ -91,6 +92,7 @@ pub fn compile_mir_fn_via_vmir(
         smc_self_dropped: &empty_smc,
         machine_has_boundaries: &machine_has_boundaries,
         use_memzero_helper: false,
+        swap_callee_clobbers: None,
     };
     compile_mir_fn_via_vmir_with_opts(program, func, fa, all_fns, fn_clobbers, cfg, isel_opts)
 }
@@ -286,6 +288,7 @@ struct IselCtx<'a> {
     pub(super) smc_self_dropped: &'a HashSet<(u32, String)>,
     pub(super) machine_has_boundaries: &'a [bool],
     pub(super) use_memzero_helper: bool,
+    pub(super) swap_callee_clobbers_cache: Option<RegMask>,
     can_use_index: bool,
     pub(super) ix_entry_vreg: Option<VReg>,
     pub(super) ix_hoisted_index_vals: HashSet<ValueId>,
@@ -491,6 +494,7 @@ pub fn lower_mir_to_vmir_with_index(
         smc_self_dropped: &empty_smc,
         machine_has_boundaries: &machine_has_boundaries,
         use_memzero_helper: false,
+        swap_callee_clobbers: None,
     };
     lower_mir_to_vmir_with_opts(
         program,
@@ -982,6 +986,7 @@ pub fn lower_mir_to_vmir_with_opts(
         smc_self_dropped: isel_opts.smc_self_dropped,
         machine_has_boundaries: isel_opts.machine_has_boundaries,
         use_memzero_helper: isel_opts.use_memzero_helper,
+        swap_callee_clobbers_cache: isel_opts.swap_callee_clobbers,
         can_use_index,
         ix_entry_vreg,
         ix_hoisted_index_vals,
