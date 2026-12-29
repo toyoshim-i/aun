@@ -142,9 +142,10 @@ pub fn allocate_vregs(
 
     // Hard memory & iteration guardrails: bound the O(V^2/8) interference bitset matrix so
     // pathological spill graphs fail fast in <1ms and <2MB RAM instead of growing unboundedly.
-    const MAX_ITERS: u32 = 12;
+    const MAX_ITERS: u32 = 32;
     const MAX_VREGS: usize = 2048;
     let vreg_budget = (func.vregs.len().saturating_mul(6) + 256).min(MAX_VREGS);
+    let mut last_spilled: Vec<VReg> = Vec::new();
     for iter in 0..MAX_ITERS {
         stats.iterations = iter + 1;
         normalize_two_address_ops(func, cfg);
@@ -196,13 +197,21 @@ pub fn allocate_vregs(
             return Ok(stats);
         }
 
+        last_spilled = spilled.clone();
         rewrite_spills(func, &vcfg, &liveness, &spilled, &mut stats)?;
         eliminate_dead_pure_defs(func);
     }
 
+    let detail: Vec<String> = last_spilled
+        .iter()
+        .take(8)
+        .map(|v| format!("{v:?}({:?})", func.vregs[v.0 as usize].class))
+        .collect();
     Err(format!(
-        "VMIR register allocation exceeded {MAX_ITERS} spill iterations in `{}`",
-        func.name
+        "VMIR register allocation exceeded {MAX_ITERS} spill iterations in `{}` (vregs={}, last_spilled=[{}])",
+        func.name,
+        func.vregs.len(),
+        detail.join(", ")
     ))
 }
 

@@ -704,12 +704,13 @@ pub(super) fn color_graph(
                             || ((hi == sr || lo == sr) && (p == n || hi == n || lo == n))
                     })
             };
-            let pick_from = |require_blocker: bool, skip_narrow: bool| {
+            let pick_from = |require_blocker: bool, skip_narrow: bool, skip_chosen: bool| {
                 b_neighbors[&sr]
                     .iter()
                     .copied()
                     .filter(|&n| {
                         !b_unspillable[&n]
+                            && (!skip_chosen || !victims.contains(&n))
                             && !matches!(b_class[n], RegClass::Fixed8(_) | RegClass::Fixed16(_))
                             && (!skip_narrow
                                 || !matches!(
@@ -721,15 +722,20 @@ pub(super) fn color_graph(
                     .min_by_key(|&n| (adj_weight(n), n))
             };
             if must_delegate {
-                if let Some(cheapest_nb) = pick_from(true, true)
-                    .or_else(|| pick_from(true, false))
-                    .or_else(|| pick_from(false, true))
-                    .or_else(|| pick_from(false, false))
+                if let Some(cheapest_nb) = pick_from(true, true, true)
+                    .or_else(|| pick_from(true, false, true))
+                    .or_else(|| pick_from(false, true, true))
+                    .or_else(|| pick_from(false, false, true))
+                    .or_else(|| pick_from(true, true, false))
+                    .or_else(|| pick_from(true, false, false))
+                    .or_else(|| pick_from(false, true, false))
+                    .or_else(|| pick_from(false, false, false))
                 {
                     victims.push(cheapest_nb);
                     continue;
                 }
-            } else if let Some(cheapest_nb) = pick_from(true, true)
+            } else if let Some(cheapest_nb) =
+                pick_from(true, true, true).or_else(|| pick_from(true, true, false))
                 && adj_weight(cheapest_nb) < adj_weight(sr)
             {
                 // Chaitin-Briggs spill cost rule: when a hot lower-tier bundle (e.g. a loop
