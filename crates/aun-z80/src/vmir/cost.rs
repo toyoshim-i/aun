@@ -26,8 +26,8 @@ pub(crate) struct FnLirCost {
     pub weighted_tstates: u64,
     /// Static Uchiguri frame bytes (locals + scratch for Legacy; `frame_bytes` for VMIR).
     pub frame_bytes: u16,
-    /// Number of shadow bank-switch instructions (`exx` / `ex af, af'`), which act as
-    /// outliner barriers (`outliner::is_outlinable == false`) under `OptGoal::Size`.
+    /// Number of shadow bank-switch instructions (`exx` / `ex af, af'`), which still constrain
+    /// split points and hoisting/sinking across bank boundaries in `outliner` under `OptGoal::Size`.
     pub shadow_switches: u32,
 }
 
@@ -620,7 +620,7 @@ pub(crate) fn should_adopt_vmir(
     if goal == OptGoal::Size {
         // Under OptGoal::Size (including per-function `#[opt(size)]`), guarantee strict code-size
         // reduction exceeding the outlining-fragmentation cost of introduced `exx` / `ex af, af'`
-        // barriers (`outliner::is_outlinable == false`), and refuse large loop speed regressions.
+        // bank-boundary constraints, and refuse large loop speed regressions.
         if vmir.bytes >= legacy.bytes {
             return false;
         }

@@ -13,8 +13,8 @@ pub(crate) mod builder;
 mod effects;
 mod emission;
 pub use effects::{
-    ControlFlow, FlagSet, InstEffects, MemoryAccess, MemoryAddress, MemoryKind, MemorySize, RegSet,
-    StackEffect,
+    BankSwitch, ControlFlow, FlagSet, InstEffects, MemoryAccess, MemoryAddress, MemoryKind,
+    MemorySize, RegSet, StackEffect,
 };
 pub use emission::{LirAnnotations, LirEmission, LirLine, LirRegion};
 

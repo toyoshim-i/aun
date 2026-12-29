@@ -286,6 +286,36 @@ impl<'a> InstEffects<'a> {
     pub const fn is_reg_opaque(self) -> bool {
         self.unknown || self.is_bank_switch()
     }
+
+    /// Returns `true` if this instruction has truly unknown semantics (such as `Raw` inline
+    /// assembly), as opposed to a modeled Z80 main↔shadow bank swap (`exx` / `ex af, af'`).
+    #[inline]
+    pub const fn is_truly_opaque(self) -> bool {
+        self.unknown
+    }
+
+    /// Returns `true` if this instruction does not switch the `AF`/`AF'` bank axis and does
+    /// not have unknown semantics (`exx` preserves the `AF` axis; `ex af, af'` and `Raw` do not).
+    #[inline]
+    pub const fn preserves_af_axis(self) -> bool {
+        !self.unknown && !matches!(self.bank_switch, BankSwitch::Af)
+    }
+
+    /// Returns `true` if this instruction does not switch the `BC`/`DE`/`HL` ↔ `BC'`/`DE'`/`HL'`
+    /// bank axis and does not have unknown semantics (`ex af, af'` preserves the GPR axis; `exx`
+    /// and `Raw` do not).
+    #[inline]
+    pub const fn preserves_gpr_axis(self) -> bool {
+        !self.unknown && !matches!(self.bank_switch, BankSwitch::Gpr)
+    }
+
+    /// Returns `true` if this instruction preserves the bank-independent plane (`IX`, `IY`, `SP`,
+    /// and RAM) as a modeled Z80 instruction (i.e., not truly unknown `Raw`). Both `exx` and
+    /// `ex af, af'` preserve `IX`, `IY`, `SP`, and RAM.
+    #[inline]
+    pub const fn preserves_shared_regs(self) -> bool {
+        !self.unknown
+    }
     fn memory(&mut self, address: MemoryAddress<'a>, size: MemorySize, kind: MemoryKind) {
         *self
             .memory
@@ -877,6 +907,47 @@ mod tests {
                     }),
                 ]
             ));
+        }
+    }
+
+    #[test]
+    fn bank_axis_helpers_distinguish_exx_ex_af_raw_and_normal() {
+        let exx_inst = inst("exx");
+        let exx = exx_inst.effects();
+        assert!(exx.is_bank_switch());
+        assert!(exx.is_reg_opaque());
+        assert!(!exx.is_truly_opaque());
+        assert!(exx.preserves_af_axis());
+        assert!(!exx.preserves_gpr_axis());
+        assert!(exx.preserves_shared_regs());
+
+        let ex_af_inst = inst("ex af, af'");
+        let ex_af = ex_af_inst.effects();
+        assert!(ex_af.is_bank_switch());
+        assert!(ex_af.is_reg_opaque());
+        assert!(!ex_af.is_truly_opaque());
+        assert!(!ex_af.preserves_af_axis());
+        assert!(ex_af.preserves_gpr_axis());
+        assert!(ex_af.preserves_shared_regs());
+
+        let raw_inst = LirInst::Raw("custom_op".into());
+        let raw = raw_inst.effects();
+        assert!(!raw.is_bank_switch());
+        assert!(raw.is_reg_opaque());
+        assert!(raw.is_truly_opaque());
+        assert!(!raw.preserves_af_axis());
+        assert!(!raw.preserves_gpr_axis());
+        assert!(!raw.preserves_shared_regs());
+
+        for text in ["ld a, b", "add ix, de", "ldi"] {
+            let normal_inst = inst(text);
+            let normal = normal_inst.effects();
+            assert!(!normal.is_bank_switch(), "{text}");
+            assert!(!normal.is_reg_opaque(), "{text}");
+            assert!(!normal.is_truly_opaque(), "{text}");
+            assert!(normal.preserves_af_axis(), "{text}");
+            assert!(normal.preserves_gpr_axis(), "{text}");
+            assert!(normal.preserves_shared_regs(), "{text}");
         }
     }
 }

@@ -521,7 +521,9 @@ fn issue976_static_base_broadened_cost_model_and_beats_tiny_local_loop() {
         .next()
         .unwrap();
     assert!(
-        fn_asm.contains("ld ix,") && fn_asm.contains("(ix +"),
+        out.asm_listing.contains("ld ix,")
+            && (fn_asm.contains("ld ix,") || fn_asm.contains("call __aun_out_"))
+            && fn_asm.contains("(ix +"),
         "issue #976: update_state_heavy_rmw should use IX static base addressing:\n{fn_asm}"
     );
     assert!(

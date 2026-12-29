@@ -1994,3 +1994,425 @@ child_cold:
         "issue #954: loop-hot child site must stay inline:\n{child_hot}"
     );
 }
+
+#[test]
+fn outlines_balanced_exx_and_ex_af_cold_sequences() {
+    // 1. Repeated cold balanced `exx; ...; exx` sequence outlines and preserves even parity.
+    let exx_asm = "\
+fn_exx_a:
+    exx
+    ld hl, 0x1234
+    ld de, 0x5678
+    add hl, de
+    ld (0xC000), hl
+    exx
+    ld a, 1
+    ret
+fn_exx_b:
+    exx
+    ld hl, 0x1234
+    ld de, 0x5678
+    add hl, de
+    ld (0xC000), hl
+    exx
+    ld a, 2
+    ret
+";
+    let mut items = parse_zilog_to_lir(exx_asm);
+    let helpers = outline_lir(&mut items);
+    let out = crate::lir::format_zilog_lir(&items);
+    assert_eq!(helpers, 1, "balanced exx sequence should outline:\n{out}");
+    assert_eq!(out.matches("call __aun_out_0").count(), 2, "{out}");
+    let helper_body = out.split("__aun_out_0:").nth(1).unwrap();
+    assert_eq!(
+        helper_body.matches("exx").count(),
+        2,
+        "outlined helper must keep exx parity balanced:\n{out}"
+    );
+
+    // 2. Repeated cold balanced `ex af, af'; ...; ex af, af'` sequence also outlines cleanly.
+    let ex_af_asm = "\
+fn_af_a:
+    ex af, af'
+    ld a, (0xC000)
+    add a, 0x05
+    ld (0xC001), a
+    ex af, af'
+    ld b, 1
+    ret
+fn_af_b:
+    ex af, af'
+    ld a, (0xC000)
+    add a, 0x05
+    ld (0xC001), a
+    ex af, af'
+    ld b, 2
+    ret
+";
+    let mut af_items = parse_zilog_to_lir(ex_af_asm);
+    let af_helpers = outline_lir(&mut af_items);
+    let af_out = crate::lir::format_zilog_lir(&af_items);
+    assert_eq!(
+        af_helpers, 1,
+        "balanced ex af, af' sequence should outline:\n{af_out}"
+    );
+    let af_helper_body = af_out.split("__aun_out_0:").nth(1).unwrap();
+    assert_eq!(
+        af_helper_body.matches("ex af, af'").count(),
+        2,
+        "outlined helper must keep ex af, af' parity balanced:\n{af_out}"
+    );
+
+    // 3. Parameterized hoisting/sinking must NEVER move a load/store across `exx`.
+    // Inner body without `ld b, imm` is 5 B (< 7 B speed cutoff), while `exx; ...; exx` is 7 B.
+    let no_hoist_asm = "\
+fn_nh_a:
+    exx
+    ld b, 0x11
+    add hl, bc
+    ld a, (hl)
+    ld (0xC000), a
+    exx
+    ld c, 1
+    ret
+fn_nh_b:
+    exx
+    ld b, 0x22
+    add hl, bc
+    ld a, (hl)
+    ld (0xC000), a
+    exx
+    ld c, 2
+    ret
+fn_nh_c:
+    exx
+    ld b, 0x33
+    add hl, bc
+    ld a, (hl)
+    ld (0xC000), a
+    exx
+    ld c, 3
+    ret
+";
+    let mut nh_items = parse_zilog_to_lir(no_hoist_asm);
+    let nh_helpers = outline_lir(&mut nh_items);
+    assert_eq!(
+        nh_helpers,
+        0,
+        "parameterized hoisting must not cross exx:\n{}",
+        crate::lir::format_zilog_lir(&nh_items)
+    );
+}
+
+#[test]
+fn never_outlines_unbalanced_bank_switch_or_call_while_swapped() {
+    // 1. Unbalanced `exx` (7 B with exx, 6 B without) must NOT outline.
+    let unbalanced_exx = "\
+fn_u1:
+    exx
+    ld hl, 0x1234
+    ld de, 0x5678
+    di
+    exx
+    ret
+fn_u2:
+    exx
+    ld hl, 0x1234
+    ld de, 0x5678
+    ei
+    exx
+    ret
+fn_u3:
+    exx
+    ld hl, 0x1234
+    ld de, 0x5678
+    halt
+    exx
+    ret
+";
+    let mut u_items = parse_zilog_to_lir(unbalanced_exx);
+    assert_eq!(
+        outline_lir(&mut u_items),
+        0,
+        "unbalanced exx must not outline:\n{}",
+        crate::lir::format_zilog_lir(&u_items)
+    );
+
+    // 2. `exx; ...; call foo; exx` (7 B total, 5 B without exx) must NOT outline.
+    let swapped_call = "\
+fn_c1:
+    exx
+    ld a, 0x01
+    call foo
+    exx
+    ld b, 1
+    ret
+fn_c2:
+    exx
+    ld a, 0x01
+    call foo
+    exx
+    ld b, 2
+    ret
+fn_c3:
+    exx
+    ld a, 0x01
+    call foo
+    exx
+    ld b, 3
+    ret
+";
+    let mut c_items = parse_zilog_to_lir(swapped_call);
+    assert_eq!(
+        outline_lir(&mut c_items),
+        0,
+        "call while GPR bank is swapped must not outline:\n{}",
+        crate::lir::format_zilog_lir(&c_items)
+    );
+
+    // 3. `ex af, af'; ...; call foo; ex af, af'` must NOT outline either.
+    let swapped_af_call = "\
+fn_ac1:
+    ex af, af'
+    ld a, 0x01
+    call foo
+    ex af, af'
+    ld b, 1
+    ret
+fn_ac2:
+    ex af, af'
+    ld a, 0x01
+    call foo
+    ex af, af'
+    ld b, 2
+    ret
+fn_ac3:
+    ex af, af'
+    ld a, 0x01
+    call foo
+    ex af, af'
+    ld b, 3
+    ret
+";
+    let mut ac_items = parse_zilog_to_lir(swapped_af_call);
+    assert_eq!(
+        outline_lir(&mut ac_items),
+        0,
+        "call while AF bank is swapped must not outline:\n{}",
+        crate::lir::format_zilog_lir(&ac_items)
+    );
+}
+
+#[test]
+fn shadow_isr_and_alt_bank_do_not_outline_bank_switching_windows() {
+    // 1. `using(shadow)` ISR body enters `(Alt, Alt)` via `ex af, af'; exx`; balanced
+    // `exx; ld hl, ...; ld de, ...; exx` inside it (8 B, inner 6 B < 7 B) must NOT outline.
+    let shadow_isr_asm = "\
+isr_shadow:
+    ex af, af'
+    exx
+    ld a, (0xC000)
+    or a
+    jr z, isr_shadow_bb1
+    exx
+    ld hl, 0x1234
+    ld de, 0x5678
+    exx
+isr_shadow_bb1:
+    exx
+    ld hl, 0x1234
+    ld de, 0x5678
+    exx
+    exx
+    ex af, af'
+    ei
+    reti
+";
+    let mut isr_items = parse_zilog_to_lir(shadow_isr_asm);
+    let main_bank = compute_item_main_bank(&isr_items);
+    let exx_indices: Vec<usize> = isr_items
+        .iter()
+        .enumerate()
+        .filter_map(|(i, it)| matches!(it, LirItem::Inst(LirInst::Exx)).then_some(i))
+        .collect();
+    // Every `exx` inside the shadow ISR has incoming `af == Alt`, so none is in `(Main, Main)`.
+    assert!(exx_indices.iter().all(|&i| !main_bank[i]), "{main_bank:?}");
+    assert_eq!(
+        outline_lir(&mut isr_items),
+        0,
+        "using(shadow) ISR body must not outline bank-switching windows:\n{}",
+        crate::lir::format_zilog_lir(&isr_items)
+    );
+
+    // 2. External catalog reuse: a balanced `exx; ...; exx` helper extracted from a main-bank
+    // caller may be reused in another `(Main, Main)` function, but NEVER in a `using(shadow)` ISR
+    // or after an ambiguous CFG merge / inline-asm poison.
+    let main_asm = "\
+main_a:
+    exx
+    ld hl, 0x1234
+    ld de, 0x5678
+    exx
+    ld a, 1
+    ret
+main_b:
+    exx
+    ld hl, 0x1234
+    ld de, 0x5678
+    exx
+    ld a, 2
+    ret
+main_c:
+    exx
+    ld hl, 0x1234
+    ld de, 0x5678
+    exx
+    ld a, 3
+    ret
+";
+    let mut main_items = parse_zilog_to_lir(main_asm);
+    assert_eq!(outline_lir(&mut main_items), 1);
+    let catalog = extract_outliner_catalog(&main_items, "__aun_out_", &HashSet::new());
+    assert_eq!(catalog.len(), 1);
+
+    let mixed_child_asm = "\
+child_isr:
+    ex af, af'
+    exx
+    exx
+    ld hl, 0x1234
+    ld de, 0x5678
+    exx
+    exx
+    ex af, af'
+    ei
+    reti
+child_merged:
+    or a
+    jr z, child_merged_bb1
+    exx
+child_merged_bb1:
+    exx
+    ld hl, 0x1234
+    ld de, 0x5678
+    exx
+    ld a, 7
+    ret
+child_asm_poison:
+; @aun:asm_begin
+    nop
+; @aun:asm_end
+    exx
+    ld hl, 0x1234
+    ld de, 0x5678
+    exx
+    ld a, 8
+    ret
+child_ok:
+    exx
+    ld hl, 0x1234
+    ld de, 0x5678
+    exx
+    ld a, 9
+    ret
+";
+    let mut child_items = parse_zilog_to_lir(mixed_child_asm);
+    outline_lir_with_goal_and_annots_and_catalog(
+        &mut child_items,
+        &HashSet::new(),
+        "__aun_out_c_",
+        &catalog,
+        None,
+        false,
+        &HashSet::new(),
+    );
+    let child_out = crate::lir::format_zilog_lir(&child_items);
+    let isr_part = child_out
+        .split("child_isr:")
+        .nth(1)
+        .unwrap()
+        .split("child_merged:")
+        .next()
+        .unwrap();
+    let merged_part = child_out
+        .split("child_merged:")
+        .nth(1)
+        .unwrap()
+        .split("child_asm_poison:")
+        .next()
+        .unwrap();
+    let poison_part = child_out
+        .split("child_asm_poison:")
+        .nth(1)
+        .unwrap()
+        .split("child_ok:")
+        .next()
+        .unwrap();
+    let ok_part = child_out.split("child_ok:").nth(1).unwrap();
+    assert!(
+        !isr_part.contains("__aun_out_0"),
+        "shadow ISR must not reuse bank-switching catalog helper:\n{child_out}"
+    );
+    assert!(
+        !merged_part.contains("__aun_out_0"),
+        "conflicting CFG merge must poison bank state:\n{child_out}"
+    );
+    assert!(
+        !poison_part.contains("__aun_out_0"),
+        "inline asm must poison subsequent bank state:\n{child_out}"
+    );
+    assert!(
+        ok_part.contains("call __aun_out_0"),
+        "main-bank caller should reuse bank-switching catalog helper:\n{child_out}"
+    );
+}
+
+#[test]
+fn extract_outliner_catalog_checks_bank_parity_and_swapped_calls() {
+    let helpers_asm = "\
+__aun_out_ok_exx:
+    exx
+    ld hl, 0x1234
+    ld de, 0x5678
+    exx
+    ret
+__aun_out_ok_af:
+    ex af, af'
+    ld a, (0xC000)
+    add a, 1
+    ex af, af'
+    ret
+__aun_out_ok_tail:
+    exx
+    ld hl, 0x1234
+    exx
+    jp helper_callee
+__aun_out_bad_exx:
+    exx
+    ld hl, 0x1234
+    ld de, 0x5678
+    ret
+__aun_out_bad_af:
+    ex af, af'
+    ld a, (0xC000)
+    add a, 1
+    ret
+__aun_out_bad_tail:
+    exx
+    ld hl, 0x1234
+    jp helper_callee
+__aun_out_bad_call:
+    exx
+    call helper_callee
+    exx
+    ret
+";
+    let items = parse_zilog_to_lir(helpers_asm);
+    let catalog = extract_outliner_catalog(&items, "__aun_out_", &HashSet::new());
+    let syms: Vec<&str> = catalog.iter().map(|e| e.sym.as_str()).collect();
+    assert_eq!(
+        syms,
+        vec!["__aun_out_ok_exx", "__aun_out_ok_af", "__aun_out_ok_tail"],
+        "catalog must accept balanced bank-switch helpers and reject unbalanced or swapped-call helpers"
+    );
+}

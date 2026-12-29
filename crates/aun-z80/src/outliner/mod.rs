@@ -62,8 +62,6 @@ fn is_outlinable(inst: &LirInst, forbidden_calls: &HashSet<String>) -> bool {
         | LirInst::OutCA
         | LirInst::ExSpIndex(_)
         | LirInst::ExSpHl
-        | LirInst::ExAf
-        | LirInst::Exx
         | LirInst::Raw(_) => false,
         LirInst::Call { cond: Some(_), .. } => false,
         LirInst::Call { cond: None, target } => {
@@ -181,6 +179,285 @@ fn sinkable_store_spec(inst: &LirInst) -> Option<(u16, u16, bool)> {
 /// preserving exact memory/register loads inside the helper body so sites sharing an identical
 /// memory load are not merged with unrelated sites that load a different address.
 /// Returns `(hoist_offsets, sink_offsets, normalized_key, used_extended)`.
+pub(super) use crate::lir::BankSwitch;
+
+#[inline]
+pub(super) fn bank_switch_of(effects: crate::lir::InstEffects<'_>) -> BankSwitch {
+    effects.bank_switch
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BankAxis {
+    Unreached,
+    Main,
+    Alt,
+    Unknown,
+}
+
+impl BankAxis {
+    #[inline]
+    fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Unreached, x) | (x, Self::Unreached) => x,
+            (a, b) if a == b => a,
+            _ => Self::Unknown,
+        }
+    }
+
+    #[inline]
+    fn flip(self) -> Self {
+        match self {
+            Self::Main => Self::Alt,
+            Self::Alt => Self::Main,
+            other => other,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BankState {
+    af: BankAxis,
+    gpr: BankAxis,
+}
+
+impl BankState {
+    const UNREACHED: Self = Self {
+        af: BankAxis::Unreached,
+        gpr: BankAxis::Unreached,
+    };
+    const MAIN: Self = Self {
+        af: BankAxis::Main,
+        gpr: BankAxis::Main,
+    };
+    const UNKNOWN: Self = Self {
+        af: BankAxis::Unknown,
+        gpr: BankAxis::Unknown,
+    };
+
+    #[inline]
+    fn join(self, other: Self) -> Self {
+        Self {
+            af: self.af.join(other.af),
+            gpr: self.gpr.join(other.gpr),
+        }
+    }
+
+    #[inline]
+    fn is_main(self) -> bool {
+        self.af == BankAxis::Main && self.gpr == BankAxis::Main
+    }
+}
+
+/// Computes intra-function forward CFG bank state `(af_bank, gpr_bank)` in $O(N)$ time,
+/// returning `true` at item `i` iff incoming `af == Main && gpr == Main`.
+///
+/// Each top-level function label (`!is_intra_fn_label(lbl)`) starts in `(Main, Main)`.
+/// `ExAf` flips `af`, `Exx` flips `gpr`, `Raw` and `AsmBegin..AsmEnd` poison both axes
+/// to `Unknown`, and conflicting merges poison that axis to `Unknown`.
+fn compute_item_main_bank(items: &[LirItem]) -> Vec<bool> {
+    let mut main_bank = vec![false; items.len()];
+    if items.is_empty() {
+        return main_bank;
+    }
+
+    // Partition items into top-level function spans in one O(N) pass, ignoring labels inside
+    // inline-assembly regions (`AsmBegin..AsmEnd`).
+    let mut fn_starts: Vec<usize> = Vec::new();
+    let mut cur_fn_name: Option<&str> = None;
+    let mut asm_depth = 0usize;
+    for (idx, it) in items.iter().enumerate() {
+        match it {
+            LirItem::Region(LirRegion::AsmBegin) => asm_depth += 1,
+            LirItem::Region(LirRegion::AsmEnd) => asm_depth = asm_depth.saturating_sub(1),
+            LirItem::Label(lbl)
+                if asm_depth == 0
+                    && !lbl.starts_with('.')
+                    && !crate::peephole::is_intra_fn_label(lbl, cur_fn_name) =>
+            {
+                fn_starts.push(idx);
+                cur_fn_name = Some(lbl.as_str());
+            }
+            _ => {}
+        }
+    }
+
+    // Include any leading items before the first top-level label as an initial span so
+    // label-less code fragments also start from `(Main, Main)`.
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(fn_starts.len() + 1);
+    if fn_starts.first().copied().unwrap_or(items.len()) > 0 {
+        spans.push((0, fn_starts.first().copied().unwrap_or(items.len())));
+    }
+    for (si, &start) in fn_starts.iter().enumerate() {
+        let end = fn_starts.get(si + 1).copied().unwrap_or(items.len());
+        spans.push((start, end));
+    }
+
+    let mut worklist: VecDeque<usize> = VecDeque::new();
+    for (fn_start, fn_end) in spans {
+        let len = fn_end - fn_start;
+        if len == 0 {
+            continue;
+        }
+        // Split the function span into basic blocks at every label outside `AsmBegin..AsmEnd`.
+        let mut block_starts: Vec<usize> = vec![0];
+        let mut local_labels: HashMap<&str, usize> = HashMap::new();
+        let mut scan_asm_depth = 0usize;
+        for k in 0..len {
+            match &items[fn_start + k] {
+                LirItem::Region(LirRegion::AsmBegin) => scan_asm_depth += 1,
+                LirItem::Region(LirRegion::AsmEnd) => {
+                    scan_asm_depth = scan_asm_depth.saturating_sub(1);
+                }
+                LirItem::Label(lbl) if scan_asm_depth == 0 => {
+                    let blk_id = if k == 0 {
+                        0
+                    } else {
+                        let id = block_starts.len();
+                        block_starts.push(k);
+                        id
+                    };
+                    local_labels.insert(lbl.as_str(), blk_id);
+                }
+                _ => {}
+            }
+        }
+
+        let num_blocks = block_starts.len();
+        let mut block_in = vec![BankState::UNREACHED; num_blocks];
+        let mut in_queue = vec![false; num_blocks];
+        block_in[0] = BankState::MAIN;
+        in_queue[0] = true;
+        worklist.clear();
+        worklist.push_back(0);
+
+        // Each axis has lattice height 2 (`Unreached < {Main, Alt} < Unknown`), so each block
+        // can change at most 4 times; enforce an explicit `8 * num_blocks` safety cap.
+        let max_steps = num_blocks.saturating_mul(8).max(8);
+        let mut steps = 0usize;
+        while let Some(b) = worklist.pop_front() {
+            in_queue[b] = false;
+            steps += 1;
+            if steps > max_steps {
+                break;
+            }
+            let blk_start = block_starts[b];
+            let blk_end = block_starts.get(b + 1).copied().unwrap_or(len);
+            let mut cur = block_in[b];
+            let mut blk_asm_depth = 0usize;
+            let mut falls_through = true;
+
+            for k in blk_start..blk_end {
+                let idx = fn_start + k;
+                let item = &items[idx];
+                match item {
+                    LirItem::Region(LirRegion::AsmBegin) => {
+                        blk_asm_depth += 1;
+                        cur = BankState::UNKNOWN;
+                        main_bank[idx] = false;
+                        continue;
+                    }
+                    LirItem::Region(LirRegion::AsmEnd) => {
+                        blk_asm_depth = blk_asm_depth.saturating_sub(1);
+                        cur = BankState::UNKNOWN;
+                        main_bank[idx] = false;
+                        continue;
+                    }
+                    _ => {}
+                }
+                if blk_asm_depth > 0 {
+                    cur = BankState::UNKNOWN;
+                    main_bank[idx] = false;
+                    if let LirItem::Inst(
+                        LirInst::Jp { target, .. }
+                        | LirInst::Jr { target, .. }
+                        | LirInst::Djnz(target),
+                    ) = item
+                        && let Some(&tb) = local_labels.get(target.as_str())
+                    {
+                        let merged = block_in[tb].join(BankState::UNKNOWN);
+                        if merged != block_in[tb] {
+                            block_in[tb] = merged;
+                            if !in_queue[tb] {
+                                in_queue[tb] = true;
+                                worklist.push_back(tb);
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                // Incoming bank state before executing item `idx`.
+                main_bank[idx] = cur.is_main();
+                if let LirItem::Inst(inst) = item {
+                    let effects = inst.effects();
+                    if effects.is_truly_opaque() {
+                        cur = BankState::UNKNOWN;
+                    } else {
+                        match bank_switch_of(effects) {
+                            BankSwitch::None => {}
+                            BankSwitch::Af => cur.af = cur.af.flip(),
+                            BankSwitch::Gpr => cur.gpr = cur.gpr.flip(),
+                        }
+                    }
+                    match inst {
+                        LirInst::Jp { cond, target } | LirInst::Jr { cond, target } => {
+                            if let Some(&tb) = local_labels.get(target.as_str()) {
+                                let merged = block_in[tb].join(cur);
+                                if merged != block_in[tb] {
+                                    block_in[tb] = merged;
+                                    if !in_queue[tb] {
+                                        in_queue[tb] = true;
+                                        worklist.push_back(tb);
+                                    }
+                                }
+                            }
+                            if cond.is_none() {
+                                falls_through = false;
+                                break;
+                            }
+                        }
+                        LirInst::Djnz(target) => {
+                            if let Some(&tb) = local_labels.get(target.as_str()) {
+                                let merged = block_in[tb].join(cur);
+                                if merged != block_in[tb] {
+                                    block_in[tb] = merged;
+                                    if !in_queue[tb] {
+                                        in_queue[tb] = true;
+                                        worklist.push_back(tb);
+                                    }
+                                }
+                            }
+                        }
+                        LirInst::Ret(None)
+                        | LirInst::Reti
+                        | LirInst::Retn
+                        | LirInst::Halt
+                        | LirInst::JpInd(_) => {
+                            falls_through = false;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            if falls_through && b + 1 < num_blocks {
+                let nb = b + 1;
+                let merged = block_in[nb].join(cur);
+                if merged != block_in[nb] {
+                    block_in[nb] = merged;
+                    if !in_queue[nb] {
+                        in_queue[nb] = true;
+                        worklist.push_back(nb);
+                    }
+                }
+            }
+        }
+    }
+
+    main_bank
+}
+
 /// Precomputed metadata for a single outlinable `LirInst` inside a contiguous run,
 /// avoiding repeated `LirInst` matching and heap allocations in the inner window loop (#420).
 #[derive(Clone, Copy)]
@@ -191,6 +468,8 @@ struct InstMeta {
     reg_mem: (u16, u16, bool, bool),
     /// `None` if stack effect is Assign/Unknown/ConditionalAdjust (disqualifies any window).
     stack_delta: Option<i32>,
+    bank_switch: BankSwitch,
+    is_call: bool,
     exact_id: u32,
     hoist_id: u32,
     sink_id: u32,
@@ -1005,6 +1284,7 @@ fn outline_lir_with_goal_and_annots_and_catalog(
 
     for _ in 0..MAX_ITERS {
         let hot = analyze_hotness(items);
+        let item_main_bank = compute_item_main_bank(items);
         let is_eligible = |i: usize| -> bool {
             if hot.is_protected(i, hot_fns) {
                 return false;
@@ -1089,6 +1369,8 @@ fn outline_lir_with_goal_and_annots_and_catalog(
                         sink_spec,
                         reg_mem: inst_reg_mem_info(i2),
                         stack_delta,
+                        bank_switch: bank_switch_of(effects),
+                        is_call: matches!(i2, LirInst::Call { .. }),
                         exact_id,
                         hoist_id,
                         sink_id,
@@ -1121,7 +1403,11 @@ fn outline_lir_with_goal_and_annots_and_catalog(
                     break;
                 }
                 let item_pos = *run_start + off;
+                let in_main_bank = item_main_bank[item_pos];
                 let mut depth: i32 = 0;
+                let mut af_parity = false;
+                let mut gpr_parity = false;
+                let mut has_switch = false;
                 let mut exact_key = [0u32; 16];
                 for w in 1..=max_w {
                     let m = run_metas[off + w - 1];
@@ -1132,9 +1418,26 @@ fn outline_lir_with_goal_and_annots_and_catalog(
                     if depth < 0 {
                         break;
                     }
+                    match m.bank_switch {
+                        BankSwitch::None => {}
+                        BankSwitch::Af => {
+                            af_parity = !af_parity;
+                            has_switch = true;
+                        }
+                        BankSwitch::Gpr => {
+                            gpr_parity = !gpr_parity;
+                            has_switch = true;
+                        }
+                    }
+                    if m.is_call && (af_parity || gpr_parity) {
+                        break;
+                    }
                     exact_key[w - 1] = m.exact_id;
-                    if w < MIN_LEN || depth != 0 {
+                    if w < MIN_LEN || depth != 0 || af_parity || gpr_parity {
                         continue;
+                    }
+                    if has_switch && !in_main_bank {
+                        break;
                     }
                     let entry = occs.entry((w as u8, exact_key)).or_default();
                     if entry.last().is_none_or(|&prev| prev + w <= item_pos) {
@@ -1206,6 +1509,16 @@ fn outline_lir_with_goal_and_annots_and_catalog(
             let Some(positions) = occs.get(&(len as u8, key)) else {
                 continue;
             };
+            let ext_has_switch = ext.seq.iter().any(|inst| inst.effects().is_bank_switch());
+            let positions: Vec<usize> = if ext_has_switch {
+                positions
+                    .iter()
+                    .copied()
+                    .filter(|&p| item_main_bank[p])
+                    .collect()
+            } else {
+                positions.clone()
+            };
             if positions.is_empty() {
                 continue;
             }
@@ -1218,16 +1531,18 @@ fn outline_lir_with_goal_and_annots_and_catalog(
             // fragments under size mode, also evaluate the cold-only subset so cold sites still
             // reuse the ancestor helper while hot sites stay inline (#954).
             let mut eval_sets: Vec<(Vec<usize>, bool)> = Vec::with_capacity(2);
-            eval_sets.push((positions.clone(), any_loop_hot));
             if size_mode && any_loop_hot {
                 let cold_only: Vec<usize> = positions
                     .iter()
                     .copied()
                     .filter(|&p| !hot.item_fn[p].is_some_and(|fid| hot.loop_hot[fid]))
                     .collect();
+                eval_sets.push((positions, any_loop_hot));
                 if !cold_only.is_empty() {
                     eval_sets.push((cold_only, false));
                 }
+            } else {
+                eval_sets.push((positions, any_loop_hot));
             }
             for (cand_positions, cand_loop_hot) in eval_sets {
                 let min_seq_bytes = if size_mode {

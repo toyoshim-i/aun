@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::lir::{AluOp8, Cond, ControlFlow, LirInst, LirItem, LirRegion, Op8, Reg8, StackEffect};
 
-use super::is_outlinable;
+use super::{BankSwitch, bank_switch_of, is_outlinable};
 
 /// #865: Recognizes recurring 5-6 B Z80 arithmetic idioms (`neg_hl`, `sat_dec_hl`, `sat_inc_hl`)
 /// that are profitable to outline under `--opt size` even when shorter than the generic 7 B cutoff.
@@ -295,6 +295,8 @@ pub fn extract_outliner_catalog(
         let mut j = i + 1;
         let mut seq: Vec<LirInst> = Vec::new();
         let mut depth: i32 = 0;
+        let mut af_parity = false;
+        let mut gpr_parity = false;
         let mut ok = false;
         while j < items.len() {
             match &items[j] {
@@ -302,12 +304,14 @@ pub fn extract_outliner_catalog(
                     j += 1;
                 }
                 LirItem::Inst(LirInst::Ret(None)) => {
-                    ok = depth == 0 && !seq.is_empty();
+                    ok = depth == 0 && !af_parity && !gpr_parity && !seq.is_empty();
                     j += 1;
                     break;
                 }
                 LirItem::Inst(LirInst::Jp { cond: None, target }) => {
                     if depth == 0
+                        && !af_parity
+                        && !gpr_parity
                         && !target.starts_with("__aun_out_")
                         && !target.starts_with("__aun_jt_")
                         && !target.starts_with('.')
@@ -327,6 +331,14 @@ pub fn extract_outliner_catalog(
                         break;
                     }
                     let effects = inst.effects();
+                    if matches!(inst, LirInst::Call { .. }) && (af_parity || gpr_parity) {
+                        break;
+                    }
+                    match bank_switch_of(effects) {
+                        BankSwitch::None => {}
+                        BankSwitch::Af => af_parity = !af_parity,
+                        BankSwitch::Gpr => gpr_parity = !gpr_parity,
+                    }
                     let delta = if effects.flow != ControlFlow::Next {
                         Some(0)
                     } else {
