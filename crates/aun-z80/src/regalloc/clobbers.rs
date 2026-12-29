@@ -149,6 +149,14 @@ fn incoming_reg_param_clobbers(program: &IrProgram, func: &IrFunction, fa: &FnAn
         // `in stack` prologue pops stack arguments via `pop hl; pop bc; ...; push hl` (#812).
         mask = mask.union(RegMask::BC);
     }
+    if func.param_count >= 1
+        && !func.locals.is_empty()
+        && !func.fixed_abi_stack_params.contains(&0)
+        && program.type_size(&func.locals[0].ty) == 4
+    {
+        // 4-byte param 0 uses `HLDE` (`DE` = lo16, `HL` = hi16); callers overwrite `DE`.
+        mask = mask.union(RegMask::DE);
+    }
     if fa.uses_reg_param1 {
         let p1_sz = program.type_size(&func.locals[1].ty);
         mask = mask.union(if p1_sz == 1 { RegMask::E } else { RegMask::DE });

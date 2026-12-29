@@ -288,7 +288,14 @@ impl<'a> IselCtx<'a> {
             op,
             IrBinOp::Eq | IrBinOp::Ne | IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge
         ) {
+            if is_scalar_32(self.program, ty) {
+                return self.lower_materialized_cmp_32(dst, op, is_signed_int(ty), lhs, rhs, insts);
+            }
             return self.lower_materialized_cmp(dst, op, ty, lhs, rhs, insts);
+        }
+
+        if is_scalar_32(self.program, ty) {
+            return self.lower_binop_32(dst, op, mode, ty, lhs, rhs, insts);
         }
 
         let w = is_scalar_1_or_2(self.program, ty)?;
@@ -2047,6 +2054,9 @@ impl<'a> IselCtx<'a> {
         val: ValueId,
         insts: &mut Vec<VmirInst>,
     ) -> Option<()> {
+        if is_scalar_32(self.program, ty) {
+            return self.lower_unop_32(dst, op, mode, ty, val, insts);
+        }
         let w = is_scalar_1_or_2(self.program, ty)?;
         let signed = is_signed_int(ty);
         self.val_width.insert(dst, w);

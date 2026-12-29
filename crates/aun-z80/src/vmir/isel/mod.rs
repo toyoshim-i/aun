@@ -15,6 +15,9 @@ mod arith;
 mod control;
 mod inst;
 mod special;
+mod wide32;
+
+use wide32::{is_scalar_32, parse_z80_pair32_locs};
 
 use super::liveness::pack_live_frame_slots;
 use super::regalloc::{RegAllocConfig, RegAllocStats};
@@ -107,9 +110,9 @@ fn is_scalar_1_or_2(program: &IrProgram, ty: &IrType) -> Option<VRegWidth> {
 fn is_signed_int(ty: &IrType) -> bool {
     matches!(
         ty,
-        IrType::Int(IntType::I8 | IntType::I16)
+        IrType::Int(IntType::I8 | IntType::I16 | IntType::I32)
             | IrType::Fixed {
-                base: IntType::I8 | IntType::I16,
+                base: IntType::I8 | IntType::I16 | IntType::I32,
                 ..
             }
     )
@@ -171,6 +174,13 @@ fn abi_ret_loc(program: &IrProgram, ret_ty: &IrType) -> Option<Option<PhysLoc>> 
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum ConstSlicePtr {
+    Global(u32, i16),
+    Addr(u16),
+    Frame(FrameSlotId, i16),
+}
+
 #[derive(Debug, Clone)]
 enum ValBinding {
     VReg(VReg),
@@ -184,6 +194,13 @@ enum ValBinding {
     /// Lazy `(ix+d)` / `(iy+d)` struct/array field address (materializes via `Inc16`/`Add16`
     /// if used as a plain pointer value, or folds into `LoadInd*`/`StoreInd*` if dereferenced).
     IndexedPtr(VReg, i8),
+    /// 32-bit scalar or 4-byte slice split into `(lo16, hi16)` virtual registers.
+    /// For `Slice`/`ConstSlice`, `lo16` is the pointer and `hi16` is the length.
+    Pair32(VReg, VReg),
+    /// Lazy 32-bit constant.
+    Const32(u32),
+    /// Lazy constant 4-byte slice `(ptr, len)`.
+    ConstSlice(ConstSlicePtr, u16),
 }
 
 struct IselCtx<'a> {
@@ -198,24 +215,32 @@ struct IselCtx<'a> {
     vmir: VmirFunction,
     /// Non-escaping 1B/2B local slots mapped directly to persistent virtual registers.
     slot_vreg: HashMap<SlotId, VReg>,
+    /// Non-escaping 4B local slots mapped directly to persistent `(lo16, hi16)` virtual registers.
+    slot_vreg32: HashMap<SlotId, (VReg, VReg)>,
     /// Slots written at most once (immutable locals / params) can be read directly without a copy.
     immutable_slots: HashSet<SlotId>,
-    /// Escaped or >2B local slots backed by pinned abstract frame slots.
+    /// Escaped or aggregate local slots backed by pinned abstract frame slots.
     slot_frame: HashMap<SlotId, FrameSlotId>,
     /// MIR `ValueId` -> current binding (materialized lazily when constant/address).
     vals: HashMap<ValueId, ValBinding>,
-    /// MIR `ValueId` -> width (for quick checks).
+    /// MIR `ValueId` -> width (for 1B/2B values).
     val_width: HashMap<ValueId, VRegWidth>,
+    /// 32-bit values known to fit in `u16` (for fast `__aun_mulu16_32`).
+    u16_bounded32: HashSet<ValueId>,
+    /// 32-bit values known to fit in `i16` (for fast `__aun_muls16_32`).
+    i16_bounded32: HashSet<ValueId>,
     /// MIR `BlockId` -> `VBlockId`.
     bb_map: HashMap<BlockId, VBlockId>,
     /// Number of MIR uses per `ValueId` (for branch-compare & djnz fusion).
     use_counts: HashMap<ValueId, usize>,
-    /// `ValueId`s whose `LoadLocal` can bind directly to the local's persistent `VReg` with
+    /// `ValueId`s whose `LoadLocal` can bind directly to the local's persistent `VReg`(s) with
     /// zero copy because all transitive uses finish within the same block before any
     /// subsequent `StoreLocal` to that slot.
     direct_load_vals: HashSet<ValueId>,
-    /// Memory-passed non-escaping parameters `(slot, pinned_frame_slot, vreg)` loaded at `bb0`.
+    /// Memory-passed non-escaping 1B/2B parameters `(slot, pinned_frame_slot, vreg)` loaded at `bb0`.
     mem_param_slots: Vec<(SlotId, FrameSlotId, VReg)>,
+    /// Memory-passed non-escaping 4B parameters `(slot, pinned_frame_slot, (lo16, hi16))` loaded at `bb0`.
+    mem_param_slots32: Vec<(SlotId, FrameSlotId, (VReg, VReg))>,
     /// Next synthetic block ID for multi-block lowerings (e.g. `Switch`, saturating ops, shifts).
     next_vbid: u32,
     /// Active block ID while lowering a MIR block (changes when `split_cur_block` splits mid-block).
@@ -271,8 +296,9 @@ pub fn lower_mir_to_vmir_with_index(
         return None;
     }
 
-    let ret_loc = abi_ret_loc(program, &func.ret_ty)?;
-    let _ = ret_loc;
+    if !is_scalar_32(program, &func.ret_ty) {
+        let _ = abi_ret_loc(program, &func.ret_ty)?;
+    }
 
     let sym = z80_sym(&func.name);
     let mut vmir = VmirFunction::new(func.id, func.name.clone(), sym);
@@ -298,7 +324,9 @@ pub fn lower_mir_to_vmir_with_index(
                 *use_counts.entry(*v).or_insert(0) += 1;
             }
             Terminator::Switch(sw) => {
-                is_scalar_1_or_2(program, &sw.ty)?;
+                if !is_scalar_32(program, &sw.ty) {
+                    is_scalar_1_or_2(program, &sw.ty)?;
+                }
                 *use_counts.entry(sw.discr).or_insert(0) += 1;
             }
             _ => {}
@@ -306,14 +334,59 @@ pub fn lower_mir_to_vmir_with_index(
     }
 
     let mut slot_vreg = HashMap::new();
+    let mut slot_vreg32 = HashMap::new();
     let mut immutable_slots = HashSet::new();
     let mut slot_frame = HashMap::new();
     let mut mem_param_slots: Vec<(SlotId, FrameSlotId, VReg)> = Vec::new();
+    let mut mem_param_slots32: Vec<(SlotId, FrameSlotId, (VReg, VReg))> = Vec::new();
 
     for (idx, local) in func.locals.iter().enumerate() {
         let escaped = addr_taken.contains(&local.id);
         let is_param = idx < func.param_count;
         if is_param {
+            if is_scalar_32(program, &local.ty) {
+                if idx == 0 {
+                    let lo = vmir.new_vreg(RegClass::Any16);
+                    let hi = vmir.new_vreg(RegClass::Any16);
+                    vmir.entry_params.push((lo, PhysLoc::Reg16(PhysReg16::DE)));
+                    vmir.entry_params.push((hi, PhysLoc::Reg16(PhysReg16::HL)));
+                    if escaped {
+                        let fsid = vmir.new_frame_slot(
+                            4,
+                            FrameSlotKind::Local(local.id),
+                            local.name.clone(),
+                            true,
+                        );
+                        slot_frame.insert(local.id, fsid);
+                        slot_vreg32.insert(local.id, (lo, hi));
+                    } else {
+                        slot_vreg32.insert(local.id, (lo, hi));
+                        if store_counts.get(&local.id).copied().unwrap_or(0) == 0 {
+                            immutable_slots.insert(local.id);
+                        }
+                    }
+                } else {
+                    // 4-byte param >= 1 passed via pinned 4-byte Uchiguri parameter slot.
+                    let fsid = vmir.new_frame_slot(
+                        4,
+                        FrameSlotKind::Local(local.id),
+                        local.name.clone(),
+                        true,
+                    );
+                    if escaped {
+                        slot_frame.insert(local.id, fsid);
+                    } else {
+                        let lo = vmir.new_vreg(RegClass::Any16);
+                        let hi = vmir.new_vreg(RegClass::Any16);
+                        slot_vreg32.insert(local.id, (lo, hi));
+                        mem_param_slots32.push((local.id, fsid, (lo, hi)));
+                        if store_counts.get(&local.id).copied().unwrap_or(0) == 0 {
+                            immutable_slots.insert(local.id);
+                        }
+                    }
+                }
+                continue;
+            }
             let w = is_scalar_1_or_2(program, &local.ty)?;
             if let Some(loc) = abi_param_loc(program, func, fa, idx) {
                 if escaped {
@@ -394,6 +467,18 @@ pub fn lower_mir_to_vmir_with_index(
             if store_counts.get(&local.id).copied().unwrap_or(0) == 1 && stores_in_entry == 1 {
                 immutable_slots.insert(local.id);
             }
+        } else if !escaped && is_scalar_32(program, &local.ty) {
+            let lo = vmir.new_vreg(RegClass::Any16);
+            let hi = vmir.new_vreg(RegClass::Any16);
+            slot_vreg32.insert(local.id, (lo, hi));
+            let stores_in_entry = func.blocks[0]
+                .insts
+                .iter()
+                .filter(|i| matches!(i, IrInst::StoreLocal { slot, .. } if *slot == local.id))
+                .count();
+            if store_counts.get(&local.id).copied().unwrap_or(0) == 1 && stores_in_entry == 1 {
+                immutable_slots.insert(local.id);
+            }
         } else {
             let sz = program.type_size(&local.ty).max(1);
             let fsid =
@@ -464,7 +549,12 @@ pub fn lower_mir_to_vmir_with_index(
             match inst {
                 IrInst::FieldAddr { dst, base, .. }
                 | IrInst::IndexAddr { dst, base, .. }
-                | IrInst::Cast { dst, val: base, .. } => {
+                | IrInst::Cast { dst, val: base, .. }
+                | IrInst::SlicePtr {
+                    dst, slice: base, ..
+                }
+                | IrInst::SliceLen { dst, slice: base }
+                | IrInst::FixedInt { dst, val: base, .. } => {
                     if trans_outside.contains(dst) {
                         trans_outside.insert(*base);
                     }
@@ -472,6 +562,20 @@ pub fn lower_mir_to_vmir_with_index(
                         let entry = last_use.entry(*base).or_insert(du);
                         if du > *entry {
                             *entry = du;
+                        }
+                    }
+                }
+                IrInst::MakeSlice { dst, ptr, len, .. } => {
+                    if trans_outside.contains(dst) {
+                        trans_outside.insert(*ptr);
+                        trans_outside.insert(*len);
+                    }
+                    if let Some(&du) = last_use.get(dst) {
+                        for b in [*ptr, *len] {
+                            let entry = last_use.entry(b).or_insert(du);
+                            if du > *entry {
+                                *entry = du;
+                            }
                         }
                     }
                 }
@@ -486,7 +590,7 @@ pub fn lower_mir_to_vmir_with_index(
         }
         for (ii, inst) in bb.insts.iter().enumerate() {
             if let IrInst::LoadLocal { dst, slot, .. } = inst
-                && slot_vreg.contains_key(slot)
+                && (slot_vreg.contains_key(slot) || slot_vreg32.contains_key(slot))
                 && !slot_frame.contains_key(slot)
                 && !trans_outside.contains(dst)
             {
@@ -513,14 +617,18 @@ pub fn lower_mir_to_vmir_with_index(
         can_use_index,
         vmir,
         slot_vreg,
+        slot_vreg32,
         immutable_slots,
         slot_frame,
         vals: HashMap::new(),
         val_width: HashMap::new(),
+        u16_bounded32: HashSet::new(),
+        i16_bounded32: HashSet::new(),
         bb_map,
         use_counts,
         direct_load_vals,
         mem_param_slots,
+        mem_param_slots32,
         next_vbid,
         cur_vbid: VBlockId(0),
         cur_first_block: None,
@@ -590,6 +698,9 @@ impl<'a> IselCtx<'a> {
             ValBinding::IndexedPtr(base, disp) => {
                 let off = u16::try_from(disp).ok()?;
                 Some(self.emit_ptr_add_const(base, off, insts))
+            }
+            ValBinding::Pair32(_, _) | ValBinding::Const32(_) | ValBinding::ConstSlice(_, _) => {
+                None
             }
         }
     }
@@ -697,6 +808,19 @@ impl<'a> IselCtx<'a> {
                         });
                     }
                 }
+            } else if let Some(&fsid) = self.slot_frame.get(&local.id)
+                && let Some(&(lo, hi)) = self.slot_vreg32.get(&local.id)
+            {
+                entry_prefix.push(VmirInst::StoreFrame16 {
+                    slot: fsid,
+                    offset: 0,
+                    src: lo,
+                });
+                entry_prefix.push(VmirInst::StoreFrame16 {
+                    slot: fsid,
+                    offset: 2,
+                    src: hi,
+                });
             }
         }
         let mem_params = std::mem::take(&mut self.mem_param_slots);
@@ -719,6 +843,19 @@ impl<'a> IselCtx<'a> {
                     });
                 }
             }
+        }
+        let mem_params32 = std::mem::take(&mut self.mem_param_slots32);
+        for (_, fsid, (lo, hi)) in mem_params32 {
+            entry_prefix.push(VmirInst::LoadFrame16 {
+                dst: lo,
+                slot: fsid,
+                offset: 0,
+            });
+            entry_prefix.push(VmirInst::LoadFrame16 {
+                dst: hi,
+                slot: fsid,
+                offset: 2,
+            });
         }
 
         // Visit reachable blocks in RPO order so dominating SSA ValueIds are always lowered
@@ -936,9 +1073,15 @@ impl<'a> IselCtx<'a> {
             Terminator::Return(val) => {
                 let mut vals = Vec::new();
                 if let Some(v) = *val {
-                    let loc = abi_ret_loc(self.program, &self.func.ret_ty)??;
-                    let vr = self.materialize_vreg(v, insts)?;
-                    vals.push((vr, loc));
+                    if is_scalar_32(self.program, &self.func.ret_ty) {
+                        let (lo, hi) = self.materialize_pair32(v, insts)?;
+                        vals.push((lo, PhysLoc::Reg16(PhysReg16::DE)));
+                        vals.push((hi, PhysLoc::Reg16(PhysReg16::HL)));
+                    } else {
+                        let loc = abi_ret_loc(self.program, &self.func.ret_ty)??;
+                        let vr = self.materialize_vreg(v, insts)?;
+                        vals.push((vr, loc));
+                    }
                 }
                 Some(VmirTerm::Ret { cond: None, vals })
             }

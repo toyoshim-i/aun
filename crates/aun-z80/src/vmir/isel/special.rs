@@ -438,6 +438,34 @@ impl<'a> IselCtx<'a> {
         if len == 0 {
             return Some(());
         }
+        if self.is_bound_32(index) {
+            if let Some(ValBinding::Const32(k)) = self.vals.get(&index).cloned() {
+                if k >= len {
+                    self.emit_panic_call(PanicCode::Bounds as u8, site_id, insts);
+                }
+                return Some(());
+            }
+            let (lo, hi) = self.materialize_pair32(index, insts)?;
+            let hl_lo = self.sp_mov16(RegClass::Hl16, lo, insts);
+            let len_lo = self.sp_const16(RegClass::BcDe16, len as u16, insts);
+            let len_hi = self.sp_const16(RegClass::BcDe16, (len >> 16) as u16, insts);
+            let diff_lo = self.vmir.new_vreg(RegClass::Hl16);
+            insts.push(VmirInst::ClearCarry);
+            insts.push(VmirInst::SbcHl {
+                dst: diff_lo,
+                lhs: hl_lo,
+                rhs: len_lo,
+            });
+            let hl_hi = self.sp_mov16(RegClass::Hl16, hi, insts);
+            let diff_hi = self.vmir.new_vreg(RegClass::Hl16);
+            insts.push(VmirInst::SbcHl {
+                dst: diff_hi,
+                lhs: hl_hi,
+                rhs: len_hi,
+            });
+            self.sp_panic_unless(Cond::C, PanicCode::Bounds as u8, site_id, insts);
+            return Some(());
+        }
         let w = *self.val_width.get(&index)?;
         let const_val = match (w, self.vals.get(&index)) {
             (VRegWidth::W8, Some(&ValBinding::Const8(b))) => Some(u32::from(b)),
@@ -626,9 +654,10 @@ impl<'a> IselCtx<'a> {
             _ => None,
         };
 
-        let mut v_args = Vec::with_capacity(args.len());
+        let mut v_args = Vec::with_capacity(args.len() + 1);
         let mut v_rets = Vec::new();
-        let mut dst_bind = None;
+        let mut dst_bind: Option<(ValueId, VRegWidth, VReg)> = None;
+        let mut dst_bind32: Option<(ValueId, VReg, VReg)> = None;
         let clobbers = if let Some(sig_id) = sig {
             let fsig = self.program.fn_ptr_sigs.get(sig_id as usize)?.clone();
             if args.len() != fsig.params.len() {
@@ -638,16 +667,34 @@ impl<'a> IselCtx<'a> {
                 if reg.eq_ignore_ascii_case("stack") {
                     return None;
                 }
-                let loc = self.parse_asm_phys_loc(reg, pty)?.1;
-                v_args.push((self.materialize_vreg(*av, insts)?, loc));
+                if is_scalar_32(self.program, pty) {
+                    let (lo_loc, hi_loc) = parse_z80_pair32_locs(reg)?;
+                    let (lo, hi) = self.materialize_pair32(*av, insts)?;
+                    v_args.push((lo, lo_loc));
+                    v_args.push((hi, hi_loc));
+                } else {
+                    let loc = self.parse_asm_phys_loc(reg, pty)?.1;
+                    v_args.push((self.materialize_vreg(*av, insts)?, loc));
+                }
             }
             match &fsig.ret {
                 Some((rty, rreg)) if !matches!(rty, IrType::Unit | IrType::Never) => {
-                    let (rw, rloc) = self.parse_asm_phys_loc(rreg, rty)?;
-                    if let Some(d) = dst {
-                        let rv = self.sp_vreg_for_width(rw);
-                        v_rets.push((rv, rloc));
-                        dst_bind = Some((d, rw, rv));
+                    if is_scalar_32(self.program, rty) {
+                        let (lo_loc, hi_loc) = parse_z80_pair32_locs(rreg)?;
+                        if let Some(d) = dst {
+                            let r_lo = self.vmir.new_vreg(RegClass::Any16);
+                            let r_hi = self.vmir.new_vreg(RegClass::Any16);
+                            v_rets.push((r_lo, lo_loc));
+                            v_rets.push((r_hi, hi_loc));
+                            dst_bind32 = Some((d, r_lo, r_hi));
+                        }
+                    } else {
+                        let (rw, rloc) = self.parse_asm_phys_loc(rreg, rty)?;
+                        if let Some(d) = dst {
+                            let rv = self.sp_vreg_for_width(rw);
+                            v_rets.push((rv, rloc));
+                            dst_bind = Some((d, rw, rv));
+                        }
                     }
                 }
                 _ if dst.is_some() => return None,
@@ -659,6 +706,15 @@ impl<'a> IselCtx<'a> {
                 return None;
             }
             for (i, (av, ty)) in args.iter().enumerate() {
+                if i == 0 && is_scalar_32(self.program, ty) {
+                    if args.len() > 1 {
+                        return None;
+                    }
+                    let (lo, hi) = self.materialize_pair32(*av, insts)?;
+                    v_args.push((lo, R_DE));
+                    v_args.push((hi, R_HL));
+                    continue;
+                }
                 let loc = match (i, is_scalar_1_or_2(self.program, ty)?) {
                     (0, VRegWidth::W8) => R_A,
                     (0, VRegWidth::W16) => R_HL,
@@ -709,11 +765,14 @@ impl<'a> IselCtx<'a> {
         if let Some((d, rw, rv)) = dst_bind {
             self.sp_bind(d, rw, rv);
         }
+        if let Some((d, r_lo, r_hi)) = dst_bind32 {
+            self.vals.insert(d, ValBinding::Pair32(r_lo, r_hi));
+        }
         Some(())
     }
 
     // -------------------------------------------------------------------------
-    // 4. Full InlineAsm (including labels and 1B/2B memory outputs)
+    // 4. Full InlineAsm (including labels and 1B/2B/4B memory outputs)
     // -------------------------------------------------------------------------
 
     pub(super) fn lower_inline_asm(
@@ -721,28 +780,53 @@ impl<'a> IselCtx<'a> {
         asm: &InlineAsmInst,
         insts: &mut Vec<VmirInst>,
     ) -> Option<()> {
-        let mut uses = Vec::with_capacity(asm.inputs.len());
+        let mut uses = Vec::with_capacity(asm.inputs.len() + 1);
         for (reg, val, ty) in &asm.inputs {
-            let loc = self.parse_asm_phys_loc(reg, ty)?.1;
-            uses.push((self.materialize_vreg(*val, insts)?, loc));
+            if is_scalar_32(self.program, ty) {
+                let (lo_loc, hi_loc) = parse_z80_pair32_locs(reg)?;
+                let (lo, hi) = self.materialize_pair32(*val, insts)?;
+                uses.push((lo, lo_loc));
+                uses.push((hi, hi_loc));
+            } else {
+                let loc = self.parse_asm_phys_loc(reg, ty)?.1;
+                uses.push((self.materialize_vreg(*val, insts)?, loc));
+            }
         }
-        let mut defs = Vec::with_capacity(usize::from(asm.dst.is_some()) + asm.outputs.len());
-        let dst_bind = match &asm.dst {
-            Some((reg, out_v, ty)) => {
+        let mut defs = Vec::with_capacity(usize::from(asm.dst.is_some()) + asm.outputs.len() + 1);
+        let mut dst_bind: Option<(ValueId, VRegWidth, VReg)> = None;
+        let mut dst_bind32: Option<(ValueId, VReg, VReg)> = None;
+        if let Some((reg, out_v, ty)) = &asm.dst {
+            if is_scalar_32(self.program, ty) {
+                let (lo_loc, hi_loc) = parse_z80_pair32_locs(reg)?;
+                let r_lo = self.vmir.new_vreg(RegClass::Any16);
+                let r_hi = self.vmir.new_vreg(RegClass::Any16);
+                defs.push((r_lo, lo_loc));
+                defs.push((r_hi, hi_loc));
+                dst_bind32 = Some((*out_v, r_lo, r_hi));
+            } else {
                 let (w, loc) = self.parse_asm_phys_loc(reg, ty)?;
                 let rv = self.sp_vreg_for_width(w);
                 defs.push((rv, loc));
-                Some((*out_v, w, rv))
+                dst_bind = Some((*out_v, w, rv));
             }
-            None => None,
-        };
+        }
         let mut out_stores = Vec::with_capacity(asm.outputs.len());
+        let mut out_stores32 = Vec::new();
         for (reg, addr_val, ty) in &asm.outputs {
             let binding = self.vals.get(addr_val)?.clone();
-            let (w, loc) = self.parse_asm_phys_loc(reg, ty)?;
-            let rv = self.sp_vreg_for_width(w);
-            defs.push((rv, loc));
-            out_stores.push((binding, rv, w));
+            if is_scalar_32(self.program, ty) {
+                let (lo_loc, hi_loc) = parse_z80_pair32_locs(reg)?;
+                let r_lo = self.vmir.new_vreg(RegClass::Any16);
+                let r_hi = self.vmir.new_vreg(RegClass::Any16);
+                defs.push((r_lo, lo_loc));
+                defs.push((r_hi, hi_loc));
+                out_stores32.push((binding, (r_lo, r_hi)));
+            } else {
+                let (w, loc) = self.parse_asm_phys_loc(reg, ty)?;
+                let rv = self.sp_vreg_for_width(w);
+                defs.push((rv, loc));
+                out_stores.push((binding, rv, w));
+            }
         }
         let clobbers = crate::regalloc::inline_asm_clobber_mask(
             &asm.template,
@@ -760,8 +844,14 @@ impl<'a> IselCtx<'a> {
         if let Some((out_v, w, rv)) = dst_bind {
             self.sp_bind(out_v, w, rv);
         }
+        if let Some((out_v, r_lo, r_hi)) = dst_bind32 {
+            self.vals.insert(out_v, ValBinding::Pair32(r_lo, r_hi));
+        }
         for (binding, rv, w) in out_stores {
             self.emit_store_vreg_to_binding(binding, rv, w, insts)?;
+        }
+        for (binding, pair) in out_stores32 {
+            self.emit_store_pair32_to_binding(binding, pair, false, insts)?;
         }
         Some(())
     }
@@ -916,9 +1006,23 @@ impl<'a> IselCtx<'a> {
             IntType::I8 => "i8",
             IntType::U16 => "u16",
             IntType::I16 => "i16",
-            IntType::U32 | IntType::I32 => return None,
+            IntType::U32 => "u32",
+            IntType::I32 => "i32",
         };
         let out_v = self.materialize_vreg(out, insts)?;
+        if int.byte_size() == 4 {
+            let (lo, hi) = self.materialize_pair32(val, insts)?;
+            insts.push(VmirInst::Push16(out_v));
+            insts.push(VmirInst::Call {
+                target: format!("__aun_bcd_from_{digits}_{ty}"),
+                args: vec![(hi, R_HL), (lo, R_DE)],
+                rets: Vec::new(),
+                clobbers: RegMask::MAIN_CALLER_SAVED,
+            });
+            let trash = self.vmir.new_vreg(RegClass::Fixed16(PhysReg16::BC));
+            insts.push(VmirInst::Pop16(trash));
+            return Some(());
+        }
         let raw_v = self.materialize_vreg(val, insts)?;
         let val_hl = if int.byte_size() == 1 {
             self.emit_ext8_to_16(raw_v, false, insts)
@@ -1445,9 +1549,7 @@ impl<'a> IselCtx<'a> {
         insts: &mut Vec<VmirInst>,
     ) -> Option<()> {
         let elem_size = self.program.type_size(elem_ty);
-        if elem_size > 0
-            && ((elem_ty.is_scalar() && elem_size > 2) || !self.vals.contains_key(&val))
-        {
+        if elem_size > 0 && !self.vals.contains_key(&val) {
             return None;
         }
         let (qm, mask) = self.load_queue_meta(queue_addr, elem_size, capacity, insts)?;
@@ -1456,7 +1558,10 @@ impl<'a> IselCtx<'a> {
 
         if elem_size > 0 {
             let slot_ptr = self.emit_scaled_slot_ptr(queue_addr, qm.tl, elem_size, insts)?;
-            if elem_ty.is_scalar() && elem_size == 1 {
+            if is_scalar_32(self.program, elem_ty) {
+                let pair = self.materialize_pair32(val, insts)?;
+                self.emit_store_pair32_ind(slot_ptr, pair, false, insts);
+            } else if elem_ty.is_scalar() && elem_size == 1 {
                 let src = match self.vals.get(&val) {
                     Some(ValBinding::Const8(b)) => VOp8::Imm(*b),
                     _ => VOp8::VReg(self.materialize_acc8(val, insts)?),

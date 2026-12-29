@@ -286,10 +286,21 @@ impl<'a> IselCtx<'a> {
         else {
             return None;
         };
-        let w = is_scalar_1_or_2(self.program, ty)?;
-        let signed = is_signed_int(ty);
         let v_then = self.bb_map[&then_bb];
         let v_else = self.bb_map[&else_bb];
+        if is_scalar_32(self.program, ty) {
+            return self.emit_fused_branch_cmp_32(
+                op,
+                is_signed_int(ty),
+                lhs,
+                rhs,
+                v_then,
+                v_else,
+                insts,
+            );
+        }
+        let w = is_scalar_1_or_2(self.program, ty)?;
+        let signed = is_signed_int(ty);
 
         match w {
             VRegWidth::W8 => {
@@ -625,6 +636,9 @@ impl<'a> IselCtx<'a> {
         let default_vbb = self.bb_map[&sw.default_bb];
         if sw.cases.is_empty() {
             return Some(VmirTerm::Jump(default_vbb));
+        }
+        if is_scalar_32(self.program, &sw.ty) {
+            return self.lower_switch_32(sw, insts);
         }
         let w = is_scalar_1_or_2(self.program, &sw.ty)?;
 
