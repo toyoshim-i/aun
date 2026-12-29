@@ -1792,7 +1792,7 @@ impl ProgramAnalysis {
                                 .map(|(_, l)| program.type_size(&l.ty))
                                 .sum()
                         };
-                        if !has_loop && legacy_spilled_bytes < 4 {
+                        if !has_loop && func.blocks.len() < 3 && legacy_spilled_bytes < 4 {
                             continue;
                         }
                     }

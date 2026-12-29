@@ -4,6 +4,7 @@ mod mul;
 mod smc_swap;
 
 pub(super) use bitcount::*;
+pub(crate) use bitcount::{bitcount_helper_info, count_size_bitcount_mask};
 pub(super) use div::*;
 pub(super) use mul::*;
 pub(crate) use smc_swap::owned_smc_table_states;

@@ -291,9 +291,6 @@ impl<'a> IselCtx<'a> {
         };
         let w = is_scalar_1_or_2(self.program, ty)?;
         let signed = is_signed_int(ty);
-        if signed && w == VRegWidth::W16 && !matches!(op, IrBinOp::Eq | IrBinOp::Ne) {
-            return None;
-        }
         let v_then = self.bb_map[&then_bb];
         let v_else = self.bb_map[&else_bb];
 
@@ -409,6 +406,159 @@ impl<'a> IselCtx<'a> {
                 })
             }
             VRegWidth::W16 => {
+                if signed && matches!(op, IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge) {
+                    // Fast-path sign-bit test vs 0 (`bit 7, hi`: 2B, 8T, no A!):
+                    // `x < 0` / `0 > x` -> bit 7 set (`NZ`); `x >= 0` / `0 <= x` -> bit 7 clear (`Z`).
+                    let zero_sign = match op {
+                        IrBinOp::Lt
+                            if matches!(self.vals.get(&rhs), Some(ValBinding::Const16(0))) =>
+                        {
+                            Some((lhs, Cond::NZ))
+                        }
+                        IrBinOp::Ge
+                            if matches!(self.vals.get(&rhs), Some(ValBinding::Const16(0))) =>
+                        {
+                            Some((lhs, Cond::Z))
+                        }
+                        IrBinOp::Gt
+                            if matches!(self.vals.get(&lhs), Some(ValBinding::Const16(0))) =>
+                        {
+                            Some((rhs, Cond::NZ))
+                        }
+                        IrBinOp::Le
+                            if matches!(self.vals.get(&lhs), Some(ValBinding::Const16(0))) =>
+                        {
+                            Some((rhs, Cond::Z))
+                        }
+                        _ => None,
+                    };
+                    if let Some((x_val, cond)) = zero_sign {
+                        let vx = self.materialize_vreg(x_val, insts)?;
+                        let hi = self.vmir.new_vreg(RegClass::Gpr8);
+                        let lo = self.vmir.new_vreg(RegClass::Gpr8);
+                        insts.push(VmirInst::PairSplit { hi, lo, src: vx });
+                        insts.push(VmirInst::Bit {
+                            bit: 7,
+                            target: VOp8::VReg(hi),
+                        });
+                        return Some(VmirTerm::CondJump {
+                            cond,
+                            then_bb: v_then,
+                            else_bb: v_else,
+                        });
+                    }
+
+                    // 256B-aligned high-byte signed 16-bit constant compare (`7B, 25-30T`, no `sbc hl, de`):
+                    //   x <  (hi<<8)       <=> (x_hi ^ 0x80) <u (hi ^ 0x80)   (C)
+                    //   x >= (hi<<8)       <=> (x_hi ^ 0x80) >=u (hi ^ 0x80)  (NC)
+                    //   x <= (hi<<8 | 0xFF)<=> x < ((hi+1)<<8)                (C)
+                    //   x >  (hi<<8 | 0xFF)<=> x >= ((hi+1)<<8)               (NC)
+                    let aligned_hi = {
+                        let normalized = match (self.vals.get(&lhs), self.vals.get(&rhs)) {
+                            (_, Some(ValBinding::Const16(k))) => Some((lhs, op, *k as i16)),
+                            (Some(ValBinding::Const16(k)), _) => {
+                                let flipped = match op {
+                                    IrBinOp::Lt => IrBinOp::Gt,
+                                    IrBinOp::Le => IrBinOp::Ge,
+                                    IrBinOp::Gt => IrBinOp::Lt,
+                                    IrBinOp::Ge => IrBinOp::Le,
+                                    _ => unreachable!(),
+                                };
+                                Some((rhs, flipped, *k as i16))
+                            }
+                            _ => None,
+                        };
+                        normalized.and_then(|(x_val, x_op, k)| {
+                            let (bound, want_lt) = match x_op {
+                                IrBinOp::Lt => (k, true),
+                                IrBinOp::Ge => (k, false),
+                                IrBinOp::Le => match k.checked_add(1) {
+                                    Some(b) => (b, true),
+                                    None => return Some((x_val, None, true)),
+                                },
+                                IrBinOp::Gt => match k.checked_add(1) {
+                                    Some(b) => (b, false),
+                                    None => return Some((x_val, None, false)),
+                                },
+                                _ => unreachable!(),
+                            };
+                            if bound == i16::MIN {
+                                Some((x_val, None, !want_lt))
+                            } else if (bound as u16 & 0xFF) == 0 {
+                                Some((x_val, Some(((bound as u16) >> 8) as u8 ^ 0x80), want_lt))
+                            } else {
+                                None
+                            }
+                        })
+                    };
+                    if let Some((x_val, biased_hi_opt, want_lt)) = aligned_hi {
+                        let Some(biased_hi) = biased_hi_opt else {
+                            return Some(VmirTerm::Jump(if want_lt { v_then } else { v_else }));
+                        };
+                        let vx = self.materialize_vreg(x_val, insts)?;
+                        let hi = self.vmir.new_vreg(RegClass::Gpr8);
+                        let lo = self.vmir.new_vreg(RegClass::Gpr8);
+                        insts.push(VmirInst::PairSplit { hi, lo, src: vx });
+                        let a0 = self.vmir.new_vreg(RegClass::Acc8);
+                        insts.push(VmirInst::Mov8 { dst: a0, src: hi });
+                        let a1 = self.vmir.new_vreg(RegClass::Acc8);
+                        insts.push(VmirInst::Alu8 {
+                            op: AluOp8::Xor,
+                            dst: Some(a1),
+                            lhs: a0,
+                            rhs: VOp8::Imm(0x80),
+                        });
+                        insts.push(VmirInst::Alu8 {
+                            op: AluOp8::Cp,
+                            dst: None,
+                            lhs: a1,
+                            rhs: VOp8::Imm(biased_hi),
+                        });
+                        return Some(VmirTerm::CondJump {
+                            cond: if want_lt { Cond::C } else { Cond::NC },
+                            then_bb: v_then,
+                            else_bb: v_else,
+                        });
+                    }
+
+                    // General signed 16-bit ordered compare via bias `x ^ 0x8000` -> unsigned `<u`:
+                    //   a <  b  <=> (a ^ 0x8000) <u (b ^ 0x8000)   (C)
+                    //   a >= b  <=> !((a ^ 0x8000) <u (b ^ 0x8000)) (NC)
+                    //   a >  b  <=> (b ^ 0x8000) <u (a ^ 0x8000)   (C)
+                    //   a <= b  <=> !((b ^ 0x8000) <u (a ^ 0x8000)) (NC)
+                    let (a_val, b_val, cond) = match op {
+                        IrBinOp::Lt => (lhs, rhs, Cond::C),
+                        IrBinOp::Ge => (lhs, rhs, Cond::NC),
+                        IrBinOp::Gt => (rhs, lhs, Cond::C),
+                        IrBinOp::Le => (rhs, lhs, Cond::NC),
+                        _ => unreachable!(),
+                    };
+                    let lhs_biased = self.bias_signed16(a_val, insts)?;
+                    let rhs_biased = self.bias_signed16(b_val, insts)?;
+                    let hl = self.vmir.new_vreg(RegClass::Hl16);
+                    insts.push(VmirInst::Mov16 {
+                        dst: hl,
+                        src: lhs_biased,
+                    });
+                    let de = self.vmir.new_vreg(RegClass::BcDe16);
+                    insts.push(VmirInst::Mov16 {
+                        dst: de,
+                        src: rhs_biased,
+                    });
+                    let tmp_hl = self.vmir.new_vreg(RegClass::Hl16);
+                    insts.push(VmirInst::ClearCarry);
+                    insts.push(VmirInst::SbcHl {
+                        dst: tmp_hl,
+                        lhs: hl,
+                        rhs: de,
+                    });
+                    return Some(VmirTerm::CondJump {
+                        cond,
+                        then_bb: v_then,
+                        else_bb: v_else,
+                    });
+                }
+
                 let (a_val, b_val, cond) = match op {
                     IrBinOp::Eq => (lhs, rhs, Cond::Z),
                     IrBinOp::Ne => (lhs, rhs, Cond::NZ),
@@ -436,6 +586,40 @@ impl<'a> IselCtx<'a> {
         }
     }
 
+    fn bias_signed16(&mut self, vid: ValueId, insts: &mut Vec<VmirInst>) -> Option<VReg> {
+        if let Some(ValBinding::Const16(k)) = self.vals.get(&vid) {
+            let biased = *k ^ 0x8000;
+            let dst = self.vmir.new_vreg(RegClass::Any16);
+            insts.push(VmirInst::Const16 {
+                dst,
+                val: SymExpr::Addr(biased),
+            });
+            return Some(dst);
+        }
+        let v = self.materialize_vreg(vid, insts)?;
+        let hi = self.vmir.new_vreg(RegClass::Gpr8);
+        let lo = self.vmir.new_vreg(RegClass::Gpr8);
+        insts.push(VmirInst::PairSplit { hi, lo, src: v });
+        let a = self.vmir.new_vreg(RegClass::Acc8);
+        insts.push(VmirInst::Mov8 { dst: a, src: hi });
+        let a2 = self.vmir.new_vreg(RegClass::Acc8);
+        insts.push(VmirInst::Alu8 {
+            op: AluOp8::Xor,
+            dst: Some(a2),
+            lhs: a,
+            rhs: VOp8::Imm(0x80),
+        });
+        let hi2 = self.vmir.new_vreg(RegClass::Gpr8);
+        insts.push(VmirInst::Mov8 { dst: hi2, src: a2 });
+        let biased = self.vmir.new_vreg(RegClass::Gpr16);
+        insts.push(VmirInst::PairJoin {
+            dst: biased,
+            hi: hi2,
+            lo,
+        });
+        Some(biased)
+    }
+
     pub(super) fn lower_switch(
         &mut self,
         sw: &SwitchTerm,
@@ -446,11 +630,6 @@ impl<'a> IselCtx<'a> {
             return Some(VmirTerm::Jump(default_vbb));
         }
         let w = is_scalar_1_or_2(self.program, &sw.ty)?;
-        let alloc_vbb = |this: &mut Self| -> VBlockId {
-            let id = VBlockId(this.next_vbid);
-            this.next_vbid += 1;
-            id
-        };
 
         match w {
             VRegWidth::W8 => {
@@ -459,7 +638,7 @@ impl<'a> IselCtx<'a> {
                 let mut next_ids = Vec::with_capacity(n);
                 for i in 0..n {
                     if i + 1 < n {
-                        next_ids.push(alloc_vbb(self));
+                        next_ids.push(self.alloc_vbid());
                     } else {
                         next_ids.push(default_vbb);
                     }
@@ -513,7 +692,7 @@ impl<'a> IselCtx<'a> {
                 let mut next_ids = Vec::with_capacity(n);
                 for i in 0..n {
                     if i + 1 < n {
-                        next_ids.push(alloc_vbb(self));
+                        next_ids.push(self.alloc_vbid());
                     } else {
                         next_ids.push(default_vbb);
                     }
@@ -522,7 +701,7 @@ impl<'a> IselCtx<'a> {
                 for (i, &(val, tgt)) in sw.cases.iter().enumerate() {
                     let tgt_vbb = self.bb_map[&tgt];
                     let else_vbb = next_ids[i];
-                    let hi_vbb = alloc_vbb(self);
+                    let hi_vbb = self.alloc_vbid();
                     let w16 = val as u16;
                     let a_lo = self.vmir.new_vreg(RegClass::Acc8);
                     let lo_insts = vec![

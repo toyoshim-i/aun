@@ -119,7 +119,21 @@ pub(super) fn rewrite_spills(
             }
         }
 
+        let mut in_volatile = 0usize;
         for (ii, mut inst) in old_insts.into_iter().enumerate() {
+            match inst {
+                VmirInst::VolatileBegin => {
+                    in_volatile = in_volatile.saturating_add(1);
+                    new_insts.push(inst);
+                    continue;
+                }
+                VmirInst::VolatileEnd => {
+                    in_volatile = in_volatile.saturating_sub(1);
+                    new_insts.push(inst);
+                    continue;
+                }
+                _ => {}
+            }
             // Drop original definitions of rematerializable vregs (uses will rematerialize locally).
             let mut is_remat_def = false;
             inst.for_each_def(|d| {
@@ -182,6 +196,8 @@ pub(super) fn rewrite_spills(
                     | VmirInst::StoreMem8 { .. }
                     | VmirInst::PortIn { .. }
                     | VmirInst::PortOut { .. }
+                    | VmirInst::PortInReg { .. }
+                    | VmirInst::PortOutReg { .. }
             );
             let a_busy = acc_live_after[ii] || inst_uses_acc;
 
@@ -205,8 +221,8 @@ pub(super) fn rewrite_spills(
                 use_repl.insert(u, tmp);
             }
 
-            // Drop pure definitions whose only def is dead and spilled.
-            if is_pure_flagless_inst(&inst) {
+            // Drop pure definitions whose only def is dead and spilled (never inside volatile).
+            if in_volatile == 0 && is_pure_flagless_inst(&inst) {
                 let mut any_live_def = false;
                 let mut any_def = false;
                 inst.for_each_def(|d| {
@@ -221,13 +237,13 @@ pub(super) fn rewrite_spills(
             }
 
             // Prepare fresh tiny-live-range vregs for every spilled DEF.
-            let mut def_repl: HashMap<VReg, (VReg, FrameSlotId, VRegWidth, bool)> = HashMap::new();
+            let mut def_repl: HashMap<VReg, (VReg, Option<FrameSlotId>, VRegWidth, bool)> =
+                HashMap::new();
             let mut defs_list = Vec::new();
             inst.for_each_def(|d| defs_list.push(d));
             for d in defs_list {
-                if let Some(&sid) = slot_map.get(&d)
-                    && !def_repl.contains_key(&d)
-                {
+                if spill_set.contains(&d) && !def_repl.contains_key(&d) {
+                    let sid = slot_map.get(&d).copied();
                     let d_cls = func.vregs[d.0 as usize].class;
                     let d_w = func.vregs[d.0 as usize].width;
                     let tmp = if let Some(&u_tmp) = use_repl.get(&d) {
@@ -235,7 +251,7 @@ pub(super) fn rewrite_spills(
                     } else {
                         func.new_unspillable_vreg(d_cls)
                     };
-                    let is_live = spilled_defs_live[ii].contains(&d);
+                    let is_live = sid.is_some() && spilled_defs_live[ii].contains(&d);
                     def_repl.insert(d, (tmp, sid, d_w, is_live));
                 }
             }
@@ -247,6 +263,9 @@ pub(super) fn rewrite_spills(
                 if !is_live {
                     continue;
                 }
+                let Some(sid) = sid else {
+                    continue;
+                };
                 let t_cls = func.vregs[tmp.0 as usize].class;
                 let via_ptr = acc_live_after[ii] && w == VRegWidth::W8 && t_cls != RegClass::Acc8;
                 emit_spill_store(func, &mut new_insts, tmp, sid, w, via_ptr);
@@ -499,7 +518,7 @@ fn emit_spill_store(
 fn rewrite_inst_vregs(
     inst: &mut VmirInst,
     use_repl: &HashMap<VReg, VReg>,
-    def_repl: &HashMap<VReg, (VReg, FrameSlotId, VRegWidth, bool)>,
+    def_repl: &HashMap<VReg, (VReg, Option<FrameSlotId>, VRegWidth, bool)>,
 ) {
     let ru = |v: &mut VReg| {
         if let Some(&t) = use_repl.get(v) {
@@ -550,6 +569,14 @@ fn rewrite_inst_vregs(
         | VmirInst::StoreMem16 { src, .. }
         | VmirInst::Push16(src)
         | VmirInst::PortOut { src, .. } => ru(src),
+        VmirInst::PortInReg { port, dst } => {
+            ru(port);
+            rd(dst);
+        }
+        VmirInst::PortOutReg { port, src } => {
+            ru(port);
+            ru(src);
+        }
         VmirInst::LoadInd8 { dst, base, .. } | VmirInst::LoadInd16 { dst, base, .. } => {
             ru(base);
             rd(dst);
@@ -624,6 +651,8 @@ fn rewrite_inst_vregs(
         | VmirInst::Ldir
         | VmirInst::Di
         | VmirInst::Ei
-        | VmirInst::Nop => {}
+        | VmirInst::Nop
+        | VmirInst::VolatileBegin
+        | VmirInst::VolatileEnd => {}
     }
 }

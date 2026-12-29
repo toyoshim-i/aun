@@ -168,8 +168,36 @@ fn forward_local_mem_and_kill_dead_stores(func: &mut VmirFunction) {
         let mut last_frame_store: HashMap<(FrameSlotId, i16, u8), usize> = HashMap::new();
         let mut dead_indices: Vec<usize> = Vec::new();
         let mut rewrites: Vec<(usize, VmirInst)> = Vec::new();
+        let mut in_volatile = 0usize;
 
         for (ii, inst) in bb.insts.iter().enumerate() {
+            match inst {
+                VmirInst::VolatileBegin => {
+                    in_volatile = in_volatile.saturating_add(1);
+                    known.clear();
+                    last_frame_store.retain(|&(s, _, _), _| !is_slot_escaped(s));
+                    continue;
+                }
+                VmirInst::VolatileEnd => {
+                    in_volatile = in_volatile.saturating_sub(1);
+                    known.clear();
+                    last_frame_store.retain(|&(s, _, _), _| !is_slot_escaped(s));
+                    continue;
+                }
+                _ => {}
+            }
+            if in_volatile > 0 {
+                match inst {
+                    VmirInst::LoadFrame8 { slot, .. }
+                    | VmirInst::LoadFrame16 { slot, .. }
+                    | VmirInst::StoreFrame8 { slot, .. }
+                    | VmirInst::StoreFrame16 { slot, .. } => {
+                        last_frame_store.retain(|&(s, _, _), _| s != *slot);
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             // 1. Check forwarding opportunities before invalidation/def updates.
             match inst {
                 VmirInst::LoadMem8 { dst, addr } => {
@@ -297,6 +325,8 @@ fn forward_local_mem_and_kill_dead_stores(func: &mut VmirFunction) {
                 | VmirInst::Ldir
                 | VmirInst::PortIn { .. }
                 | VmirInst::PortOut { .. }
+                | VmirInst::PortInReg { .. }
+                | VmirInst::PortOutReg { .. }
                 | VmirInst::Di
                 | VmirInst::Ei => {
                     known.retain(|k, _| match k {
@@ -388,9 +418,30 @@ fn chain_consecutive_static_byte_ops(func: &mut VmirFunction, size_mode: bool) {
         // direct cost (3B / 13T for `ld (nn), a`) rather than over-counting `ld a, k` (5B / 20T).
         let mut ops: Vec<ChainOp> = Vec::new();
         let mut prev_const_a: Option<u8> = None;
+        let mut in_volatile = 0usize;
         let mut i = 0usize;
         while i < n {
             let insts = &func.blocks[bi].insts;
+            match &insts[i] {
+                VmirInst::VolatileBegin => {
+                    in_volatile = in_volatile.saturating_add(1);
+                    prev_const_a = None;
+                    i += 1;
+                    continue;
+                }
+                VmirInst::VolatileEnd => {
+                    in_volatile = in_volatile.saturating_sub(1);
+                    prev_const_a = None;
+                    i += 1;
+                    continue;
+                }
+                _ if in_volatile > 0 => {
+                    prev_const_a = None;
+                    i += 1;
+                    continue;
+                }
+                _ => {}
+            }
             let mut next_const_a: Option<u8> = None;
             let matched = match &insts[i] {
                 VmirInst::LoadMem8 { dst: a, addr } => {

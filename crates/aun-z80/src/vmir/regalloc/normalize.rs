@@ -16,6 +16,7 @@ fn tighten_class(func: &mut VmirFunction, v: VReg, req: RegClass) {
 /// the operand's existing class (e.g. `Index16` vs `Gpr16` on a pointer also split or copied).
 pub(super) fn enforce_inst_operand_classes(func: &mut VmirFunction, cfg: &RegAllocConfig) {
     let mut updates: Vec<(VReg, RegClass)> = Vec::new();
+    let mut port_updates: Vec<(VReg, RegClass)> = Vec::new();
     for &(v, loc) in &func.entry_params {
         match loc {
             PhysLoc::Reg8(r) => updates.push((v, RegClass::Fixed8(r))),
@@ -65,6 +66,14 @@ pub(super) fn enforce_inst_operand_classes(func: &mut VmirFunction, cfg: &RegAll
                 VmirInst::StoreFrame8 { src, .. }
                 | VmirInst::StoreMem8 { src, .. }
                 | VmirInst::PortOut { src, .. } => updates.push((src, RegClass::Acc8)),
+                VmirInst::PortInReg { port, dst } => {
+                    port_updates.push((dst, RegClass::Acc8));
+                    port_updates.push((port, RegClass::Fixed8(PhysReg8::C)));
+                }
+                VmirInst::PortOutReg { port, src } => {
+                    port_updates.push((src, RegClass::Acc8));
+                    port_updates.push((port, RegClass::Fixed8(PhysReg8::C)));
+                }
                 VmirInst::LoadInd8 { dst, base, disp } => {
                     if disp != 0 {
                         updates.push((base, RegClass::Index16));
@@ -160,6 +169,9 @@ pub(super) fn enforce_inst_operand_classes(func: &mut VmirFunction, cfg: &RegAll
     for (v, req) in updates {
         tighten_class(func, v, req);
     }
+    for (v, req) in port_updates {
+        tighten_class(func, v, req);
+    }
 
     // Decouple any operand whose tightened class is still disjoint from an instruction's required
     // class (e.g. a struct pointer used both in `(ix+d)` and in `PairSplit`/`StoreInd16`).
@@ -197,6 +209,26 @@ pub(super) fn enforce_inst_operand_classes(func: &mut VmirFunction, cfg: &RegAll
                 .class
                 .intersect(RegClass::Gpr16)
                 .is_none(),
+            VmirInst::PortInReg { port, dst } => {
+                func.vregs[port.0 as usize]
+                    .class
+                    .intersect(RegClass::Fixed8(PhysReg8::C))
+                    .is_none()
+                    || func.vregs[dst.0 as usize]
+                        .class
+                        .intersect(RegClass::Acc8)
+                        .is_none()
+            }
+            VmirInst::PortOutReg { port, src } => {
+                func.vregs[port.0 as usize]
+                    .class
+                    .intersect(RegClass::Fixed8(PhysReg8::C))
+                    .is_none()
+                    || func.vregs[src.0 as usize]
+                        .class
+                        .intersect(RegClass::Acc8)
+                        .is_none()
+            }
             _ => false,
         });
         if !needs_fix {
@@ -205,6 +237,7 @@ pub(super) fn enforce_inst_operand_classes(func: &mut VmirFunction, cfg: &RegAll
         let old_insts = std::mem::take(&mut func.blocks[bi].insts);
         let mut new_insts = Vec::with_capacity(old_insts.len() + 2);
         for mut inst in old_insts {
+            let mut post_inst: Option<VmirInst> = None;
             match &mut inst {
                 VmirInst::Alu8 {
                     lhs,
@@ -290,9 +323,68 @@ pub(super) fn enforce_inst_operand_classes(func: &mut VmirFunction, cfg: &RegAll
                     });
                     *src = tmp;
                 }
+                VmirInst::PortInReg { port, dst } => {
+                    if func.vregs[port.0 as usize]
+                        .class
+                        .intersect(RegClass::Fixed8(PhysReg8::C))
+                        .is_none()
+                    {
+                        let orig = *port;
+                        let tmp = func.new_vreg(RegClass::Fixed8(PhysReg8::C));
+                        new_insts.push(VmirInst::Mov8 {
+                            dst: tmp,
+                            src: orig,
+                        });
+                        *port = tmp;
+                    }
+                    if func.vregs[dst.0 as usize]
+                        .class
+                        .intersect(RegClass::Acc8)
+                        .is_none()
+                    {
+                        let orig = *dst;
+                        let tmp = func.new_vreg(RegClass::Acc8);
+                        *dst = tmp;
+                        post_inst = Some(VmirInst::Mov8 {
+                            dst: orig,
+                            src: tmp,
+                        });
+                    }
+                }
+                VmirInst::PortOutReg { port, src } => {
+                    if func.vregs[port.0 as usize]
+                        .class
+                        .intersect(RegClass::Fixed8(PhysReg8::C))
+                        .is_none()
+                    {
+                        let orig = *port;
+                        let tmp = func.new_vreg(RegClass::Fixed8(PhysReg8::C));
+                        new_insts.push(VmirInst::Mov8 {
+                            dst: tmp,
+                            src: orig,
+                        });
+                        *port = tmp;
+                    }
+                    if func.vregs[src.0 as usize]
+                        .class
+                        .intersect(RegClass::Acc8)
+                        .is_none()
+                    {
+                        let orig = *src;
+                        let tmp = func.new_vreg(RegClass::Acc8);
+                        new_insts.push(VmirInst::Mov8 {
+                            dst: tmp,
+                            src: orig,
+                        });
+                        *src = tmp;
+                    }
+                }
                 _ => {}
             }
             new_insts.push(inst);
+            if let Some(post) = post_inst {
+                new_insts.push(post);
+            }
         }
         func.blocks[bi].insts = new_insts;
     }

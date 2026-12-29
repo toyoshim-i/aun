@@ -116,6 +116,7 @@ pub(super) fn emit_function(
     let analysis = env.analysis;
     let layout = env.layout;
     if let Some(compiled) = analysis.vmir_fns.get(&func.id) {
+        runtime_needs.record_vmir_fn(&compiled.vmir);
         return crate::vmir::lower::emit_vmir_compiled_fn(program, compiled, layout, asm);
     }
     let scratch_base = layout

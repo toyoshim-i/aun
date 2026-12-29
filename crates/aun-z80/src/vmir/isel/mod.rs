@@ -79,10 +79,21 @@ pub fn compile_mir_fn_via_vmir(
 
 fn is_scalar_1_or_2(program: &IrProgram, ty: &IrType) -> Option<VRegWidth> {
     match ty {
-        IrType::Bool | IrType::Int(IntType::U8 | IntType::I8) | IrType::Handle(_) => {
-            Some(VRegWidth::W8)
+        IrType::Bool
+        | IrType::Int(IntType::U8 | IntType::I8)
+        | IrType::Fixed {
+            base: IntType::U8 | IntType::I8,
+            ..
         }
-        IrType::Int(IntType::U16 | IntType::I16) | IrType::Ref { .. } => Some(VRegWidth::W16),
+        | IrType::Handle(_) => Some(VRegWidth::W8),
+        IrType::Int(IntType::U16 | IntType::I16)
+        | IrType::Fixed {
+            base: IntType::U16 | IntType::I16,
+            ..
+        }
+        | IrType::Ref { .. }
+        | IrType::VolatileRef { .. }
+        | IrType::FnPtr(_) => Some(VRegWidth::W16),
         IrType::Enum { .. } => match program.type_size(ty) {
             1 => Some(VRegWidth::W8),
             2 => Some(VRegWidth::W16),
@@ -93,7 +104,14 @@ fn is_scalar_1_or_2(program: &IrProgram, ty: &IrType) -> Option<VRegWidth> {
 }
 
 fn is_signed_int(ty: &IrType) -> bool {
-    matches!(ty, IrType::Int(IntType::I8 | IntType::I16))
+    matches!(
+        ty,
+        IrType::Int(IntType::I8 | IntType::I16)
+            | IrType::Fixed {
+                base: IntType::I8 | IntType::I16,
+                ..
+            }
+    )
 }
 
 /// Maps a function's WPO-ABI register parameter slot index to its incoming [`PhysLoc`].
@@ -167,6 +185,7 @@ enum ValBinding {
 struct IselCtx<'a> {
     program: &'a IrProgram,
     func: &'a IrFunction,
+    fa: &'a FnAnalysis,
     all_fns: &'a [FnAnalysis],
     fn_clobbers: &'a [RegMask],
     check_bounds: bool,
@@ -193,9 +212,13 @@ struct IselCtx<'a> {
     direct_load_vals: HashSet<ValueId>,
     /// Memory-passed non-escaping parameters `(slot, pinned_frame_slot, vreg)` loaded at `bb0`.
     mem_param_slots: Vec<(SlotId, FrameSlotId, VReg)>,
-    /// Next synthetic block ID for multi-block lowerings (e.g. `Terminator::Switch`).
+    /// Next synthetic block ID for multi-block lowerings (e.g. `Switch`, saturating ops, shifts).
     next_vbid: u32,
-    /// Additional synthetic blocks generated during terminator lowering.
+    /// Active block ID while lowering a MIR block (changes when `split_cur_block` splits mid-block).
+    cur_vbid: VBlockId,
+    /// First flushed chunk of the currently lowered MIR block (preserved at `lowered[bi]`).
+    cur_first_block: Option<VmirBlock>,
+    /// Additional synthetic blocks generated during mid-block or terminator lowering.
     extra_blocks: Vec<VmirBlock>,
 }
 
@@ -236,12 +259,10 @@ pub fn lower_mir_to_vmir_with_index(
     if func.is_test
         || func.blocks.is_empty()
         || func.interrupt_source.is_some()
-        || func.is_reentrant
         || func.is_fixed_abi
         || !func.fixed_abi_stack_params.is_empty()
         || fa.is_abs_i16_leaf
         || fa.has_ix_static_fast_entry
-        || !fa.byte_copy_loops.is_empty()
         || func.name.starts_with("__aun_bcd_")
     {
         return None;
@@ -481,6 +502,7 @@ pub fn lower_mir_to_vmir_with_index(
     let mut ctx = IselCtx {
         program,
         func,
+        fa,
         all_fns,
         fn_clobbers,
         check_bounds,
@@ -497,6 +519,8 @@ pub fn lower_mir_to_vmir_with_index(
         direct_load_vals,
         mem_param_slots,
         next_vbid,
+        cur_vbid: VBlockId(0),
+        cur_first_block: None,
         extra_blocks: Vec::new(),
     };
 
@@ -691,14 +715,83 @@ impl<'a> IselCtx<'a> {
         let n_blocks = self.func.blocks.len();
         let mut lowered: Vec<Option<VmirBlock>> = vec![None; n_blocks];
 
+        // Sentinel-free `byte_copy_loops` lower directly to hardware `ldir` (21T/B) on `hdr_bb`,
+        // skipping `step_bb` when distinct. Sentinel-guarded loops lower through normal VMIR.
+        let mut bcl_by_hdr: HashMap<BlockId, usize> = HashMap::new();
+        let mut bcl_skip_steps: HashSet<BlockId> = HashSet::new();
+        for (bi_bcl, bcl) in self.fa.byte_copy_loops.iter().enumerate() {
+            if bcl.sentinel.is_none() {
+                bcl_by_hdr.insert(bcl.hdr_bb, bi_bcl);
+                if bcl.step_bb != bcl.hdr_bb {
+                    bcl_skip_steps.insert(bcl.step_bb);
+                }
+            }
+        }
+
         for &bi in mir_cfg.rpo_indices() {
             let bb = &self.func.blocks[bi];
+            if bcl_skip_steps.contains(&bb.id) {
+                continue;
+            }
             let vbid = self.bb_map[&bb.id];
+            self.cur_vbid = vbid;
+            self.cur_first_block = None;
             let mut insts = if bi == 0 {
                 std::mem::take(&mut entry_prefix)
             } else {
                 Vec::new()
             };
+
+            if let Some(&bcl_idx) = bcl_by_hdr.get(&bb.id) {
+                let bcl = &self.fa.byte_copy_loops[bcl_idx];
+                let &src_v = self.slot_vreg.get(&bcl.src_slot)?;
+                let &dst_v = self.slot_vreg.get(&bcl.dst_slot)?;
+                let &cnt_v = self.slot_vreg.get(&bcl.cnt_slot)?;
+                let cnt16 = if bcl.is_u8_cnt {
+                    let hi = self.vmir.new_vreg(RegClass::Gpr8);
+                    insts.push(VmirInst::Const8 { dst: hi, val: 0 });
+                    let pair = self.vmir.new_vreg(RegClass::Gpr16);
+                    insts.push(VmirInst::PairJoin {
+                        dst: pair,
+                        hi,
+                        lo: cnt_v,
+                    });
+                    pair
+                } else {
+                    cnt_v
+                };
+                let mut defs = Vec::new();
+                let dst_out_opt = if bcl.dst_live_out {
+                    let d = self.vmir.new_vreg(RegClass::Any16);
+                    defs.push((d, PhysLoc::Reg16(PhysReg16::DE)));
+                    Some(d)
+                } else {
+                    None
+                };
+                insts.push(VmirInst::InlineAsm {
+                    template: "ldir".to_string(),
+                    uses: vec![
+                        (src_v, PhysLoc::Reg16(PhysReg16::HL)),
+                        (dst_v, PhysLoc::Reg16(PhysReg16::DE)),
+                        (cnt16, PhysLoc::Reg16(PhysReg16::BC)),
+                    ],
+                    defs,
+                    clobbers: RegMask::BC.union(RegMask::DE).union(RegMask::HL),
+                });
+                if let Some(dst_out) = dst_out_opt {
+                    insts.push(VmirInst::Mov16 {
+                        dst: dst_v,
+                        src: dst_out,
+                    });
+                }
+                lowered[bi] = Some(VmirBlock {
+                    id: vbid,
+                    label: None,
+                    insts,
+                    term: VmirTerm::Jump(self.bb_map[&bcl.exit_bound_bb]),
+                });
+                continue;
+            }
 
             let fused_branch_cmp = self.detect_fused_branch_cmp(bb);
             let fused_djnz = self.detect_fused_djnz(bb);
@@ -756,17 +849,51 @@ impl<'a> IselCtx<'a> {
                 self.lower_terminator(&bb.term, &mut insts)?
             };
 
-            lowered[bi] = Some(VmirBlock {
-                id: vbid,
+            let tail_blk = VmirBlock {
+                id: self.cur_vbid,
                 label: None,
                 insts,
                 term,
-            });
+            };
+            if let Some(first) = self.cur_first_block.take() {
+                lowered[bi] = Some(first);
+                self.extra_blocks.push(tail_blk);
+            } else {
+                lowered[bi] = Some(tail_blk);
+            }
         }
 
         self.vmir.blocks = lowered.into_iter().flatten().collect();
         self.vmir.blocks.append(&mut self.extra_blocks);
         Some(())
+    }
+
+    pub(super) fn alloc_vbid(&mut self) -> VBlockId {
+        let id = VBlockId(self.next_vbid);
+        self.next_vbid += 1;
+        id
+    }
+
+    /// Flushes the current in-progress VMIR block chunk with `term` and switches active emission
+    /// to `next_vbid`, preserving entry block `0` at `lowered[0]` even when `bb0` splits.
+    pub(super) fn split_cur_block(
+        &mut self,
+        insts: &mut Vec<VmirInst>,
+        term: VmirTerm,
+        next_vbid: VBlockId,
+    ) {
+        let blk = VmirBlock {
+            id: self.cur_vbid,
+            label: None,
+            insts: std::mem::take(insts),
+            term,
+        };
+        if self.cur_first_block.is_none() {
+            self.cur_first_block = Some(blk);
+        } else {
+            self.extra_blocks.push(blk);
+        }
+        self.cur_vbid = next_vbid;
     }
 
     fn lower_terminator(

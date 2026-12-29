@@ -257,7 +257,9 @@ fn lower_cross_bank_moves(
 fn inst_bank_need(func: &VmirFunction, inst: &VmirInst) -> (Option<RegBank>, Option<RegBank>) {
     match inst {
         VmirInst::PushAf(b) | VmirInst::PopAf(b) => return (Some(*b), None),
-        VmirInst::ExAf | VmirInst::Exx => return (None, None),
+        VmirInst::ExAf | VmirInst::Exx | VmirInst::VolatileBegin | VmirInst::VolatileEnd => {
+            return (None, None);
+        }
         _ => {}
     }
     if inst.requires_main_bank() {
@@ -326,6 +328,10 @@ fn is_sched_barrier(inst: &VmirInst) -> bool {
             | VmirInst::Ei
             | VmirInst::PortIn { .. }
             | VmirInst::PortOut { .. }
+            | VmirInst::PortInReg { .. }
+            | VmirInst::PortOutReg { .. }
+            | VmirInst::VolatileBegin
+            | VmirInst::VolatileEnd
             | VmirInst::Nop
     )
 }
@@ -362,7 +368,7 @@ fn inst_writes_mem(inst: &VmirInst) -> bool {
     )
 }
 
-fn inst_reads_flags(inst: &VmirInst) -> bool {
+pub(super) fn inst_reads_flags(inst: &VmirInst) -> bool {
     matches!(
         inst,
         VmirInst::AdcHl { .. }
@@ -380,7 +386,7 @@ fn inst_reads_flags(inst: &VmirInst) -> bool {
     )
 }
 
-fn inst_writes_flags(inst: &VmirInst) -> bool {
+pub(super) fn inst_writes_flags(inst: &VmirInst) -> bool {
     matches!(
         inst,
         VmirInst::Alu8 { .. }
@@ -397,6 +403,7 @@ fn inst_writes_flags(inst: &VmirInst) -> bool {
             | VmirInst::Rrca { .. }
             | VmirInst::Rla { .. }
             | VmirInst::Rra { .. }
+            | VmirInst::PortInReg { .. }
             | VmirInst::ClearCarry
     )
 }
@@ -447,13 +454,31 @@ fn schedule_blocks_for_bank_cohesion(func: &mut VmirFunction) {
             continue;
         }
         let term_end_gpr = term_bank_need(func, &func.blocks[bi].term).1;
+        let term_reads_flags = matches!(
+            func.blocks[bi].term,
+            VmirTerm::CondJump { .. } | VmirTerm::Ret { cond: Some(_), .. }
+        );
         let mut prev_af = if bi == 0 { Some(RegBank::Main) } else { None };
         let mut prev_gpr = if bi == 0 { Some(RegBank::Main) } else { None };
 
+        let mut in_volatile = 0usize;
         let mut pos = 0usize;
         while pos < n {
-            if is_sched_barrier(&func.blocks[bi].insts[pos]) {
-                let inst = &func.blocks[bi].insts[pos];
+            let inst = &func.blocks[bi].insts[pos];
+            match inst {
+                VmirInst::VolatileBegin => {
+                    in_volatile = in_volatile.saturating_add(1);
+                    pos += 1;
+                    continue;
+                }
+                VmirInst::VolatileEnd => {
+                    in_volatile = in_volatile.saturating_sub(1);
+                    pos += 1;
+                    continue;
+                }
+                _ => {}
+            }
+            if in_volatile > 0 || is_sched_barrier(inst) {
                 match inst {
                     VmirInst::ExAf => {
                         prev_af = prev_af.map(|b| match b {
@@ -553,6 +578,18 @@ fn schedule_blocks_for_bank_cohesion(func: &mut VmirFunction) {
                 wflg[k] = inst_writes_flags(inst);
             }
 
+            let mut flags_live_after = vec![false; m];
+            let mut flg_live = is_last_region && term_reads_flags;
+            for k in (0..m).rev() {
+                flags_live_after[k] = flg_live;
+                if wflg[k] {
+                    flg_live = false;
+                }
+                if rflg[k] {
+                    flg_live = true;
+                }
+            }
+
             let mut succ_mask = [0u64; MAX_REGION];
             let mut in_deg = [0u8; MAX_REGION];
             for i in 0..m {
@@ -562,7 +599,15 @@ fn schedule_blocks_for_bank_cohesion(func: &mut VmirFunction) {
                         || defs_m[i].intersects(defs_m[j]);
                     let mem_dep = (wmem[i] && (rmem[j] || wmem[j])) || (rmem[i] && wmem[j]);
                     let flg_dep = (wflg[i] && (rflg[j] || wflg[j])) || (rflg[i] && wflg[j]);
-                    if reg_dep || mem_dep || flg_dep {
+                    // Z80 `ex af, af'` swaps `F` along with `A`: never slide an AF-banked
+                    // instruction into a live-flag window `[w, r]` (including before a
+                    // flag-reading block terminator like `CondJump`).
+                    let af_flag_dep = (wflg[j]
+                        && flags_live_after[j]
+                        && needs[i].0.is_some()
+                        && needs[i].0 != needs[j].0)
+                        || (rflg[i] && needs[j].0.is_some() && needs[j].0 != needs[i].0);
+                    if reg_dep || mem_dep || flg_dep || af_flag_dep {
                         succ_mask[i] |= 1u64 << j;
                         in_deg[j] += 1;
                     }
@@ -961,6 +1006,7 @@ fn insert_lazy_switches(
 
     for bi in 0..nb {
         let mut cur = entry_states[bi];
+        let mut flag_bank: Option<RegBank> = None;
         let old_insts = std::mem::take(&mut func.blocks[bi].insts);
         let mut new_insts = Vec::with_capacity(old_insts.len() + 4);
 
@@ -985,18 +1031,63 @@ fn insert_lazy_switches(
                 _ => {}
             }
             let (need_af, need_gpr) = inst_bank_need(func, &inst);
+            let want_af = if inst_reads_flags(&inst)
+                && let Some(fb) = flag_bank
+            {
+                if let Some(naf) = need_af
+                    && naf != fb
+                {
+                    return Err(format!(
+                        "{}: bb{}: flag consumer requires AF bank {:?} but live flags are in {:?}",
+                        func.name, func.blocks[bi].id.0, naf, fb
+                    ));
+                }
+                fb
+            } else {
+                need_af.unwrap_or(cur.af)
+            };
             let want = BankState {
-                af: need_af.unwrap_or(cur.af),
+                af: want_af,
                 gpr: need_gpr.unwrap_or(cur.gpr),
             };
             emit_transition(&mut new_insts, &mut cur, want, true, true, stats);
+            let writes_flags = inst_writes_flags(&inst);
+            let clobbers_flags = matches!(
+                inst,
+                VmirInst::Call { .. }
+                    | VmirInst::CallInd { .. }
+                    | VmirInst::InlineAsm { .. }
+                    | VmirInst::PopAf(_)
+            );
             new_insts.push(inst);
+            if writes_flags {
+                flag_bank = Some(cur.af);
+            } else if clobbers_flags {
+                flag_bank = None;
+            }
         }
 
         // Satisfy terminator's own bank needs and reconcile outgoing edges with successor entry states.
         let mut term = std::mem::replace(&mut func.blocks[bi].term, VmirTerm::Unreachable);
         match &mut term {
             VmirTerm::Ret { cond, .. } => {
+                if cond.is_some()
+                    && let Some(fb) = flag_bank
+                    && cur.af != fb
+                {
+                    let cur_gpr = cur.gpr;
+                    emit_transition(
+                        &mut new_insts,
+                        &mut cur,
+                        BankState {
+                            af: fb,
+                            gpr: cur_gpr,
+                        },
+                        true,
+                        false,
+                        stats,
+                    );
+                }
                 if cond.is_some() && cur.af != RegBank::Main {
                     return Err(format!(
                         "{}: conditional Ret encountered in Alt AF bank (unsupported)",
@@ -1032,6 +1123,24 @@ fn insert_lazy_switches(
             VmirTerm::CondJump {
                 then_bb, else_bb, ..
             } => {
+                // If an intervening instruction switched AF bank after the flag producer,
+                // switch back to `flag_bank` BEFORE CondJump so it tests the producer's `F`!
+                if let Some(fb) = flag_bank
+                    && cur.af != fb
+                {
+                    let cur_gpr = cur.gpr;
+                    emit_transition(
+                        &mut new_insts,
+                        &mut cur,
+                        BankState {
+                            af: fb,
+                            gpr: cur_gpr,
+                        },
+                        true,
+                        false,
+                        stats,
+                    );
+                }
                 let st_then = entry_states[vcfg.block_idx[then_bb]];
                 let st_else = entry_states[vcfg.block_idx[else_bb]];
                 // `exx` preserves Z80 flags, so if both targets agree on GPR bank, switch before branch!
@@ -1042,7 +1151,7 @@ fn insert_lazy_switches(
                     };
                     emit_transition(&mut new_insts, &mut cur, want, false, true, stats);
                 }
-                // NEVER emit `ex af, af'` before CondJump (it swaps F flags!); split edges instead.
+                // NEVER emit `ex af, af'` away from `flag_bank` before CondJump; split edges instead.
                 if cur != st_then {
                     *then_bb = make_trampoline(cur, *then_bb, st_then, stats);
                 }

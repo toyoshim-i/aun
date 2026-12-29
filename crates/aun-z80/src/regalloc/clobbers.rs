@@ -35,13 +35,14 @@ pub fn compute_fn_clobbers_with_overrides(
     for (i, func) in program.functions.iter().enumerate() {
         if let Some(&vm_mask) = vmir_clobbers.get(&func.id) {
             clobbers[i] = vm_mask;
-            for bb in &func.blocks {
-                for inst in &bb.insts {
-                    if let IrInst::Call { func: cid, .. } = inst {
-                        callees[i].insert(*cid as usize);
-                    }
-                }
-            }
+            collect_fn_callees_and_indirect_clobbers(
+                program,
+                func,
+                iy_reserved,
+                on_swap_fn_id,
+                &mut clobbers[i],
+                &mut callees[i],
+            );
             continue;
         }
         if fns[i].is_abs_i16_leaf {
@@ -107,54 +108,14 @@ pub fn compute_fn_clobbers_with_overrides(
         }
         clobbers[i] = mask;
 
-        for bb in &func.blocks {
-            for inst in &bb.insts {
-                match inst {
-                    IrInst::Call { func: cid, .. } => {
-                        callees[i].insert(*cid as usize);
-                    }
-                    IrInst::CallIndirect { .. } => {
-                        if !iy_reserved {
-                            // Indirect call helper uses `jp (iy)` when `IY` is not reserved.
-                            clobbers[i] = clobbers[i].union(RegMask::IY);
-                        }
-                    }
-                    IrInst::StateDispatch {
-                        machine_id, method, ..
-                    } => {
-                        if !iy_reserved {
-                            clobbers[i] = clobbers[i].union(RegMask::IY);
-                        }
-                        if let Some(m) = program.machines.get(*machine_id as usize) {
-                            for st in &m.states {
-                                if let Some(&mid) = st.methods.get(method) {
-                                    callees[i].insert(mid as usize);
-                                }
-                            }
-                        }
-                    }
-                    IrInst::StateTransition { machine_id, .. } => {
-                        if !iy_reserved {
-                            clobbers[i] = clobbers[i].union(RegMask::IY);
-                        }
-                        if let Some(m) = program.machines.get(*machine_id as usize) {
-                            for st in &m.states {
-                                if let Some(eid) = st.on_enter {
-                                    callees[i].insert(eid as usize);
-                                }
-                                if let Some(xid) = st.on_exit {
-                                    callees[i].insert(xid as usize);
-                                }
-                            }
-                        }
-                        if let Some(swap_id) = on_swap_fn_id {
-                            callees[i].insert(swap_id);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
+        collect_fn_callees_and_indirect_clobbers(
+            program,
+            func,
+            iy_reserved,
+            on_swap_fn_id,
+            &mut clobbers[i],
+            &mut callees[i],
+        );
 
         let calls_ix_in_reg = callees[i]
             .iter()
@@ -186,4 +147,62 @@ pub fn compute_fn_clobbers_with_overrides(
         }
     }
     clobbers
+}
+
+fn collect_fn_callees_and_indirect_clobbers(
+    program: &IrProgram,
+    func: &IrFunction,
+    iy_reserved: bool,
+    on_swap_fn_id: Option<usize>,
+    clobbers: &mut RegMask,
+    callees: &mut BTreeSet<usize>,
+) {
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            match inst {
+                IrInst::Call { func: cid, .. } => {
+                    callees.insert(*cid as usize);
+                }
+                IrInst::CallIndirect { .. } => {
+                    if !iy_reserved {
+                        // Indirect call helper uses `jp (iy)` when `IY` is not reserved.
+                        *clobbers = clobbers.union(RegMask::IY);
+                    }
+                }
+                IrInst::StateDispatch {
+                    machine_id, method, ..
+                } => {
+                    if !iy_reserved {
+                        *clobbers = clobbers.union(RegMask::IY);
+                    }
+                    if let Some(m) = program.machines.get(*machine_id as usize) {
+                        for st in &m.states {
+                            if let Some(&mid) = st.methods.get(method) {
+                                callees.insert(mid as usize);
+                            }
+                        }
+                    }
+                }
+                IrInst::StateTransition { machine_id, .. } => {
+                    if !iy_reserved {
+                        *clobbers = clobbers.union(RegMask::IY);
+                    }
+                    if let Some(m) = program.machines.get(*machine_id as usize) {
+                        for st in &m.states {
+                            if let Some(eid) = st.on_enter {
+                                callees.insert(eid as usize);
+                            }
+                            if let Some(xid) = st.on_exit {
+                                callees.insert(xid as usize);
+                            }
+                        }
+                    }
+                    if let Some(swap_id) = on_swap_fn_id {
+                        callees.insert(swap_id);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }

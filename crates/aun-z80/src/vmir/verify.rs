@@ -261,6 +261,42 @@ fn verify_inst(
                 check_acc8(func, *src, ctx, "direct 8-bit store/out src", errs);
             }
         }
+        VmirInst::PortInReg { port, dst } => {
+            check_vreg(func, check_allocated, *port, VRegWidth::W8, ctx, errs);
+            check_vreg(func, check_allocated, *dst, VRegWidth::W8, ctx, errs);
+            if check_allocated {
+                if !matches!(
+                    func.allocated.get(port),
+                    Some(PhysLoc::Reg8(PhysReg8::C | PhysReg8::CAlt))
+                ) {
+                    errs.push(format!(
+                        "{}: {ctx}: PortInReg port {:?} must be in C/C', got {:?}",
+                        func.name,
+                        port,
+                        func.allocated.get(port)
+                    ));
+                }
+                check_acc8(func, *dst, ctx, "PortInReg dst", errs);
+            }
+        }
+        VmirInst::PortOutReg { port, src } => {
+            check_vreg(func, check_allocated, *port, VRegWidth::W8, ctx, errs);
+            check_vreg(func, check_allocated, *src, VRegWidth::W8, ctx, errs);
+            if check_allocated {
+                if !matches!(
+                    func.allocated.get(port),
+                    Some(PhysLoc::Reg8(PhysReg8::C | PhysReg8::CAlt))
+                ) {
+                    errs.push(format!(
+                        "{}: {ctx}: PortOutReg port {:?} must be in C/C', got {:?}",
+                        func.name,
+                        port,
+                        func.allocated.get(port)
+                    ));
+                }
+                check_acc8(func, *src, ctx, "PortOutReg src", errs);
+            }
+        }
         VmirInst::Const16 { dst, .. }
         | VmirInst::FrameAddr { dst, .. }
         | VmirInst::LoadFrame16 { dst, .. }
@@ -611,7 +647,9 @@ fn verify_inst(
         | VmirInst::Ldir
         | VmirInst::Di
         | VmirInst::Ei
-        | VmirInst::Nop => {}
+        | VmirInst::Nop
+        | VmirInst::VolatileBegin
+        | VmirInst::VolatileEnd => {}
     }
 }
 
@@ -685,17 +723,28 @@ fn verify_bank_consistency(func: &VmirFunction, errs: &mut Vec<String>) {
 
     while let Some(bid) = worklist.pop_front() {
         let mut st = entry_state[&bid];
+        let mut flag_bank: Option<RegBank> = None;
         let bb = &func.blocks[bb_idx[&bid]];
 
         for (ii, inst) in bb.insts.iter().enumerate() {
             match inst {
-                VmirInst::PushAf(want) | VmirInst::PopAf(want) => {
+                VmirInst::PushAf(want) => {
                     if *want != st.af {
                         errs.push(format!(
-                            "{}: bb{}:inst{ii}: PushAf/PopAf requires AF bank {:?}, found {:?}",
+                            "{}: bb{}:inst{ii}: PushAf requires AF bank {:?}, found {:?}",
                             func.name, bid.0, want, st.af
                         ));
                     }
+                    continue;
+                }
+                VmirInst::PopAf(want) => {
+                    if *want != st.af {
+                        errs.push(format!(
+                            "{}: bb{}:inst{ii}: PopAf requires AF bank {:?}, found {:?}",
+                            func.name, bid.0, want, st.af
+                        ));
+                    }
+                    flag_bank = None;
                     continue;
                 }
                 VmirInst::ExAf => {
@@ -712,6 +761,15 @@ fn verify_bank_consistency(func: &VmirFunction, errs: &mut Vec<String>) {
                 errs.push(format!(
                     "{}: bb{}:inst{ii}: instruction requires Main bank, found {:?}",
                     func.name, bid.0, st
+                ));
+            }
+            if super::shadow_bank::inst_reads_flags(inst)
+                && let Some(fb) = flag_bank
+                && fb != st.af
+            {
+                errs.push(format!(
+                    "{}: bb{}:inst{ii}: flag-reading instruction executed in AF bank {:?} but live flags are in {:?}",
+                    func.name, bid.0, st.af, fb
                 ));
             }
             let mut check_reg_bank = |v: VReg| {
@@ -736,6 +794,26 @@ fn verify_bank_consistency(func: &VmirFunction, errs: &mut Vec<String>) {
             };
             inst.for_each_use(&mut check_reg_bank);
             inst.for_each_def(&mut check_reg_bank);
+            if super::shadow_bank::inst_writes_flags(inst) {
+                flag_bank = Some(st.af);
+            } else if matches!(
+                inst,
+                VmirInst::Call { .. } | VmirInst::CallInd { .. } | VmirInst::InlineAsm { .. }
+            ) {
+                flag_bank = None;
+            }
+        }
+
+        if matches!(
+            bb.term,
+            VmirTerm::CondJump { .. } | VmirTerm::Ret { cond: Some(_), .. }
+        ) && let Some(fb) = flag_bank
+            && fb != st.af
+        {
+            errs.push(format!(
+                "{}: bb{}: flag-reading terminator executed in AF bank {:?} but live flags are in {:?}",
+                func.name, bid.0, st.af, fb
+            ));
         }
 
         if matches!(bb.term, VmirTerm::Ret { .. } | VmirTerm::Reti) && st != BankState::MAIN {

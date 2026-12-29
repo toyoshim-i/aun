@@ -18,7 +18,7 @@ pub(in crate::codegen) const BITCOUNT_CLZ16: u8 = 1 << 6;
 pub(in crate::codegen) const BITCOUNT_CLZ16_NZ: u8 = 1 << 7;
 
 /// Returns the `BITCOUNT_*` flag and runtime symbol name for `(op, src_ty, non_zero)`.
-pub(in crate::codegen) fn bitcount_helper_info(
+pub(crate) fn bitcount_helper_info(
     op: BitCountOp,
     src_ty: IntType,
     non_zero: bool,
@@ -38,7 +38,7 @@ pub(in crate::codegen) fn bitcount_helper_info(
 
 /// Counts `OptGoal::Size` (unbudgeted) `IrInst::BitCount` sites and returns the bitmask of
 /// `BITCOUNT_*` helpers whose shared outlined emission strictly saves ROM bytes over inlining.
-pub(in crate::codegen) fn count_size_bitcount_mask(program: &IrProgram) -> u8 {
+pub(crate) fn count_size_bitcount_mask(program: &IrProgram) -> u8 {
     // [ctz8, clz8, ctz16, clz16] -> (non_zero_false_sites, non_zero_true_sites)
     let mut counts = [(0usize, 0usize); 4];
     for f in &program.functions {

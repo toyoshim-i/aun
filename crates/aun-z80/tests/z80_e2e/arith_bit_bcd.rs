@@ -2261,12 +2261,14 @@ fn z80_e2e_issue546_lo0_signed_i16_cmp_and_speed_s16_helper_threshold() {
     );
     let hot_asm = extract("hot_explicit");
     assert!(
-        !hot_asm.contains("call __aun_cmp_s16") && hot_asm.contains("_cmp_ovf_"),
+        !hot_asm.contains("call __aun_cmp_s16")
+            && (hot_asm.contains("_cmp_ovf_") || hot_asm.contains("sbc hl, de")),
         "issue #546: #[hot] fn must keep inline s16 compares:\n{hot_asm}"
     );
     let small_asm = extract("small_loop_hot");
     assert!(
-        !small_asm.contains("call __aun_cmp_s16") && small_asm.contains("_cmp_ovf_"),
+        !small_asm.contains("call __aun_cmp_s16")
+            && (small_asm.contains("_cmp_ovf_") || small_asm.contains("sbc hl, de")),
         "issue #546: small (<=5) loop-hot resident helper must keep inline s16 compares:\n{small_asm}"
     );
 

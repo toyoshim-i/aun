@@ -426,6 +426,23 @@ fn eliminate_dead_pure_defs(func: &mut VmirFunction) {
                 continue;
             }
             let mut keep = vec![true; n_insts];
+            let mut in_volatile_at = vec![false; n_insts];
+            let mut in_volatile = 0usize;
+            for (ii, inst) in func.blocks[bi].insts.iter().enumerate() {
+                match inst {
+                    VmirInst::VolatileBegin => {
+                        in_volatile = in_volatile.saturating_add(1);
+                        in_volatile_at[ii] = true;
+                    }
+                    VmirInst::VolatileEnd => {
+                        in_volatile_at[ii] = true;
+                        in_volatile = in_volatile.saturating_sub(1);
+                    }
+                    _ => {
+                        in_volatile_at[ii] = in_volatile > 0;
+                    }
+                }
+            }
             let mut live = liveness.live_out[bi].clone();
             func.blocks[bi].term.for_each_def(|v| {
                 live.remove(v.0 as usize);
@@ -435,7 +452,7 @@ fn eliminate_dead_pure_defs(func: &mut VmirFunction) {
             });
             for ii in (0..n_insts).rev() {
                 let inst = &func.blocks[bi].insts[ii];
-                if is_pure_flagless_inst(inst) {
+                if !in_volatile_at[ii] && is_pure_flagless_inst(inst) {
                     let mut any_def = false;
                     let mut any_live = false;
                     inst.for_each_def(|d| {

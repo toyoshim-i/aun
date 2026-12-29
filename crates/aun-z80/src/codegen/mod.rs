@@ -16,7 +16,7 @@ pub(crate) mod func;
 mod inst;
 mod par_emit;
 mod runtime;
-pub(crate) use runtime::owned_smc_table_states;
+pub(crate) use runtime::{bitcount_helper_info, count_size_bitcount_mask, owned_smc_table_states};
 
 use crate::CompileOptions;
 pub use crate::analysis::z80_sym;
@@ -207,6 +207,78 @@ pub(super) struct RuntimeNeeds {
     pub trampolines: BTreeSet<TrampolineKey>,
 }
 
+impl RuntimeNeeds {
+    /// Scans an allocated VMIR function's direct and indirect calls and marks every
+    /// referenced Z80 runtime helper so resident/overlay codegen emits it.
+    pub(super) fn record_vmir_fn(&mut self, vmir: &crate::vmir::VmirFunction) {
+        use crate::vmir::VmirInst;
+        for bb in &vmir.blocks {
+            for inst in &bb.insts {
+                let sym = match inst {
+                    VmirInst::Call { target, .. } => target.as_str(),
+                    VmirInst::CallInd { helper, .. } => helper.as_str(),
+                    _ => continue,
+                };
+                match sym {
+                    "__aun_mul8" => self.mul8 = true,
+                    "__aun_mul16" => self.mul16 = true,
+                    "__aun_mul16x8" => self.mul16x8 = true,
+                    "__aun_mul32" => self.mul32 = true,
+                    "__aun_udiv8" | "__aun_urem8" | "__aun_udivmod8" => self.udiv8 = true,
+                    "__aun_sdiv8" | "__aun_srem8" => self.sdiv8 = true,
+                    "__aun_udiv16" | "__aun_urem16" | "__aun_udivmod16" => self.udiv16 = true,
+                    "__aun_sdiv16" | "__aun_srem16" => self.sdiv16 = true,
+                    "__aun_udivrem32_8" => self.udiv32_8 = true,
+                    "__aun_udiv32" | "__aun_urem32" | "__aun_udivrem32" | "__aun_udivmod32" => {
+                        self.udiv32 = true;
+                    }
+                    "__aun_sdiv32" | "__aun_srem32" | "__aun_sdivmod32" => {
+                        self.sdiv32 = true;
+                        self.udiv32 = true;
+                    }
+                    "__aun_mulu16_32" => self.mulu16_32 = true,
+                    "__aun_muls16_32" => {
+                        self.muls16_32 = true;
+                        self.mulu16_32 = true;
+                    }
+                    "__aun_mulfix_u16" => self.mulfix16_u16 = true,
+                    "__aun_mulfix_s16" => self.mulfix16 = true,
+                    "__aun_mulfix_s16_trunc" => self.mulfix16_trunc = true,
+                    "__aun_umulsat8" | "__aun_umulsat16" | "__aun_umulsat_wide" => {
+                        self.umulsat = true;
+                        self.mulu16_32 = true;
+                    }
+                    "__aun_smulsat8" | "__aun_smulsat16" | "__aun_smulsat_wide" => {
+                        self.smulsat = true;
+                        self.muls16_32 = true;
+                        self.mulu16_32 = true;
+                    }
+                    "__aun_umulsat32" => self.umulsat32 = true,
+                    "__aun_smulsat32" => {
+                        self.smulsat32 = true;
+                        self.umulsat32 = true;
+                    }
+                    "__aun_cmp_s16" => self.cmp_s16 = true,
+                    "__aun_ctz8" => self.bitcount |= runtime::BITCOUNT_CTZ8,
+                    "__aun_ctz8_nz" => self.bitcount |= runtime::BITCOUNT_CTZ8_NZ,
+                    "__aun_clz8" => self.bitcount |= runtime::BITCOUNT_CLZ8,
+                    "__aun_clz8_nz" => self.bitcount |= runtime::BITCOUNT_CLZ8_NZ,
+                    "__aun_ctz16" => self.bitcount |= runtime::BITCOUNT_CTZ16,
+                    "__aun_ctz16_nz" => self.bitcount |= runtime::BITCOUNT_CTZ16_NZ,
+                    "__aun_clz16" => self.bitcount |= runtime::BITCOUNT_CLZ16,
+                    "__aun_clz16_nz" => self.bitcount |= runtime::BITCOUNT_CLZ16_NZ,
+                    "__aun_memzero8" => self.memzero8 = true,
+                    "__aun_memzero" => self.memzero = true,
+                    "__aun_panic" => self.panic_stub = true,
+                    s if s.starts_with("__aun_jp_hl") => self.jp_hl = true,
+                    s if s.starts_with("__aun_jp_iy") => self.jp_iy = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
 /// Shared read-only program environment for emitting all functions into Z80 assembly.
 pub(super) struct EmitGlobalEnv<'a> {
     pub program: &'a IrProgram,
@@ -329,7 +401,7 @@ pub(crate) fn index_disp_fits(disp: i8, size: u16) -> bool {
     size > 0 && i32::from(disp) + i32::from(size) - 1 <= 127
 }
 
-pub(super) fn emit_add_hl_disp_preserve_de(asm: &mut LirEmission, disp: i8) {
+fn emit_add_hl_disp(asm: &mut LirEmission, disp: i8, preserve_de: bool) {
     match disp {
         0 => {}
         1..=3 => {
@@ -343,32 +415,24 @@ pub(super) fn emit_add_hl_disp_preserve_de(asm: &mut LirEmission, disp: i8) {
             }
         }
         _ => {
-            emit_inst!(asm, Push, b::r16(Reg16::DE)).unwrap();
+            if preserve_de {
+                emit_inst!(asm, Push, b::r16(Reg16::DE)).unwrap();
+            }
             emit_inst!(asm, Ld, b::r16(Reg16::DE), b::arg(&(disp as i16 as u16))).unwrap();
             emit_inst!(asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
-            emit_inst!(asm, Pop, b::r16(Reg16::DE)).unwrap();
+            if preserve_de {
+                emit_inst!(asm, Pop, b::r16(Reg16::DE)).unwrap();
+            }
         }
     }
 }
 
+pub(super) fn emit_add_hl_disp_preserve_de(asm: &mut LirEmission, disp: i8) {
+    emit_add_hl_disp(asm, disp, true);
+}
+
 pub(super) fn emit_add_hl_disp_clobber_de(asm: &mut LirEmission, disp: i8) {
-    match disp {
-        0 => {}
-        1..=3 => {
-            for _ in 0..disp {
-                emit_inst!(asm, Inc, b::r16(Reg16::HL)).unwrap();
-            }
-        }
-        -3..=-1 => {
-            for _ in 0..(-disp) {
-                emit_inst!(asm, Dec, b::r16(Reg16::HL)).unwrap();
-            }
-        }
-        _ => {
-            emit_inst!(asm, Ld, b::r16(Reg16::DE), b::arg(&(disp as i16 as u16))).unwrap();
-            emit_inst!(asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
-        }
-    }
+    emit_add_hl_disp(asm, disp, false);
 }
 
 pub(super) fn fmt_uchiguri_imm(ram_base: u16, addr: u16) -> b::Arg {
@@ -937,25 +1001,18 @@ impl<'a> EmitCtx<'a> {
                 b::index_arg(crate::lir::IndexReg::IX, b::arg(&(disp + 1)), false)
             )
             .unwrap();
-        } else if let Some(&disp) = self.ix_addrs.get(&v) {
+        } else if let Some((idx_reg, disp)) = self
+            .ix_addrs
+            .get(&v)
+            .map(|&d| (Reg16::IX, d))
+            .or_else(|| self.iy_addrs.get(&v).map(|&d| (Reg16::IY, d)))
+        {
             if disp == 0 {
-                emit_inst!(self.asm, Push, b::r16(Reg16::IX)).unwrap();
+                emit_inst!(self.asm, Push, b::r16(idx_reg)).unwrap();
                 emit_inst!(self.asm, Pop, b::r16(Reg16::DE)).unwrap();
             } else {
                 emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
-                emit_inst!(self.asm, Push, b::r16(Reg16::IX)).unwrap();
-                emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
-                emit_add_hl_disp_clobber_de(self.asm, disp);
-                emit_inst!(self.asm, Ex, b::r16(Reg16::DE), b::r16(Reg16::HL)).unwrap();
-                emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
-            }
-        } else if let Some(&disp) = self.iy_addrs.get(&v) {
-            if disp == 0 {
-                emit_inst!(self.asm, Push, b::r16(Reg16::IY)).unwrap();
-                emit_inst!(self.asm, Pop, b::r16(Reg16::DE)).unwrap();
-            } else {
-                emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
-                emit_inst!(self.asm, Push, b::r16(Reg16::IY)).unwrap();
+                emit_inst!(self.asm, Push, b::r16(idx_reg)).unwrap();
                 emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
                 emit_add_hl_disp_clobber_de(self.asm, disp);
                 emit_inst!(self.asm, Ex, b::r16(Reg16::DE), b::r16(Reg16::HL)).unwrap();
@@ -1088,21 +1145,14 @@ impl<'a> EmitCtx<'a> {
 
     pub(super) fn emit_store_dst_a(&mut self, dst: ValueId) {
         if let Some(&reg) = self.fa.direct_reg_dsts.get(&dst) {
-            match reg {
-                RegLoc::B => {
-                    emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::r8(Reg8::A)).unwrap();
-                }
-                RegLoc::C => {
-                    emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::r8(Reg8::A)).unwrap();
-                }
-                RegLoc::D => {
-                    emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::r8(Reg8::A)).unwrap();
-                }
-                RegLoc::E => {
-                    emit_inst!(self.asm, Ld, b::r8(Reg8::E), b::r8(Reg8::A)).unwrap();
-                }
+            let r8 = match reg {
+                RegLoc::B => Reg8::B,
+                RegLoc::C => Reg8::C,
+                RegLoc::D => Reg8::D,
+                RegLoc::E => Reg8::E,
                 RegLoc::BC | RegLoc::DE => unreachable!("1-byte direct_reg_dst cannot be BC/DE"),
-            }
+            };
+            emit_inst!(self.asm, Ld, b::r8(r8), b::r8(Reg8::A)).unwrap();
             if matches!(self.hl_ptr, Some((HlBase::BcReg, _))) && reg.mask().intersects(RegMask::BC)
             {
                 self.hl_ptr = None;
@@ -1135,22 +1185,18 @@ impl<'a> EmitCtx<'a> {
             }
             return;
         }
-        if let Some(&RegLoc::BC) = self.fa.direct_reg_dsts.get(&dst) {
-            emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::r8(Reg8::H)).unwrap();
-            emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::r8(Reg8::L)).unwrap();
+        if let Some(&reg @ (RegLoc::BC | RegLoc::DE)) = self.fa.direct_reg_dsts.get(&dst) {
+            let (hi, lo, mask) = if reg == RegLoc::BC {
+                (Reg8::B, Reg8::C, RegMask::BC)
+            } else {
+                (Reg8::D, Reg8::E, RegMask::DE)
+            };
+            emit_inst!(self.asm, Ld, b::r8(hi), b::r8(Reg8::H)).unwrap();
+            emit_inst!(self.asm, Ld, b::r8(lo), b::r8(Reg8::L)).unwrap();
             self.val_in_reg
-                .retain(|_, &mut vr| !RegMask::BC.intersects(vr.mask()));
+                .retain(|_, &mut vr| !mask.intersects(vr.mask()));
             self.index_cse.retain(|(_, ik, _), _| match *ik {
-                IndexKey::Reg(rk) => !rk.mask().intersects(RegMask::BC),
-                IndexKey::Mem(..) | IndexKey::Const(_) => true,
-            });
-        } else if let Some(&RegLoc::DE) = self.fa.direct_reg_dsts.get(&dst) {
-            emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::r8(Reg8::H)).unwrap();
-            emit_inst!(self.asm, Ld, b::r8(Reg8::E), b::r8(Reg8::L)).unwrap();
-            self.val_in_reg
-                .retain(|_, &mut vr| !RegMask::DE.intersects(vr.mask()));
-            self.index_cse.retain(|(_, ik, _), _| match *ik {
-                IndexKey::Reg(rk) => !rk.mask().intersects(RegMask::DE),
+                IndexKey::Reg(rk) => !rk.mask().intersects(mask),
                 IndexKey::Mem(..) | IndexKey::Const(_) => true,
             });
         } else {
@@ -1336,56 +1382,18 @@ pub fn emit_z80_lir_with_overlays(
     let mut runtime_needs = RuntimeNeeds::default();
     let mut needs_noop_ret = false;
 
-    // Count non-power-of-two IndexAddr/Pool `elem_size` constants across Resident functions:
-    // outline any `k >= 5` used >= 2 times into a shared `__aun_mul_hl_<k>` helper (3B call!).
-    let mut mul_counts: HashMap<u16, usize> = HashMap::new();
-    for f in &program.functions {
-        if f.is_test || plan.is_fn_in_overlay(f.id as usize) {
-            continue;
-        }
-        for bb in &f.blocks {
-            for inst in &bb.insts {
-                match inst {
-                    IrInst::IndexAddr { elem_size, len, .. }
-                        if *elem_size >= 5
-                            && !elem_size.is_power_of_two()
-                            && !runtime::is_small_u8_array_mul(*len as u16, *elem_size) =>
-                    {
-                        *mul_counts.entry(*elem_size).or_default() += 1;
-                    }
-                    IrInst::PoolElemAddr { elem_size, .. }
-                        if *elem_size >= 5 && !elem_size.is_power_of_two() =>
-                    {
-                        *mul_counts.entry(*elem_size).or_default() += 1;
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    let shared_muls: BTreeSet<u16> = mul_counts
-        .into_iter()
-        .filter(|&(_, cnt)| cnt >= 2)
-        .map(|(k, _)| k)
-        .collect();
-    let shared_bank_helpers = runtime::collect_shared_bank_helpers(program, opts.code_origin);
-
-    let use_cmp_s16_helper = binop::count_cold_signed_i16_cmps(program, analysis, plan) >= 3;
-    let (memzero8_sites, memzero16_sites) = count_size_memzero_sites(program, layout);
-    let use_memzero_helper = memzero8_sites + memzero16_sites >= 2;
-    let use_mul16_helper = count_size_mul16_sites(program, analysis) >= 2;
-    let size_bitcount_mask = runtime::count_size_bitcount_mask(program);
+    let helpers = ProbeHelperConfig::compute(program, analysis, layout, plan, &opts);
     let env = EmitGlobalEnv {
         program,
         analysis,
         layout,
         opts: opts.clone(),
-        shared_muls: &shared_muls,
-        shared_bank_helpers: &shared_bank_helpers,
-        use_cmp_s16_helper,
-        use_memzero_helper,
-        use_mul16_helper,
-        size_bitcount_mask,
+        shared_muls: &helpers.shared_muls,
+        shared_bank_helpers: &helpers.shared_bank_helpers,
+        use_cmp_s16_helper: helpers.use_cmp_s16_helper,
+        use_memzero_helper: helpers.use_memzero_helper,
+        use_mul16_helper: helpers.use_mul16_helper,
+        size_bitcount_mask: helpers.size_bitcount_mask,
         plan,
         resolved_overlay_syms,
         pass1_placeholders,
@@ -1452,13 +1460,13 @@ pub fn emit_z80_lir_with_overlays(
     if runtime_needs.jp_hl {
         runtime::emit_indirect_jump(&mut asm, program, Reg16::HL);
     }
-    if runtime_needs.cmp_s16 || (use_cmp_s16_helper && !plan.blobs.is_empty()) {
+    if runtime_needs.cmp_s16 || (helpers.use_cmp_s16_helper && !plan.blobs.is_empty()) {
         runtime::emit_cmp_s16_helper(&mut asm);
     }
     let need_memzero8 = runtime_needs.memzero8
-        || (use_memzero_helper && memzero8_sites > 0 && !plan.blobs.is_empty());
+        || (helpers.use_memzero_helper && helpers.memzero8_sites > 0 && !plan.blobs.is_empty());
     let need_memzero = runtime_needs.memzero
-        || (use_memzero_helper && memzero16_sites > 0 && !plan.blobs.is_empty());
+        || (helpers.use_memzero_helper && helpers.memzero16_sites > 0 && !plan.blobs.is_empty());
     if need_memzero8 {
         runtime::emit_memzero_helper(&mut asm, true);
     } else if need_memzero {
@@ -1468,9 +1476,9 @@ pub fn emit_z80_lir_with_overlays(
         &mut asm,
         &runtime_needs,
         program.opt_goal == aun_ir::OptGoal::Size,
-        use_mul16_helper && !plan.blobs.is_empty(),
+        helpers.use_mul16_helper && !plan.blobs.is_empty(),
         if !plan.blobs.is_empty() {
-            size_bitcount_mask
+            helpers.size_bitcount_mask
         } else {
             0
         },
@@ -1478,7 +1486,7 @@ pub fn emit_z80_lir_with_overlays(
     );
 
     // Emit shared `__aun_mul_a_<k>` / `__aun_mul_hl_<k>` helpers (clobbers HL, DE; preserves A/BC/IX)
-    for &k in &shared_muls {
+    for &k in &helpers.shared_muls {
         asm.emit_item(crate::lir::LirItem::Blank).unwrap();
         asm.emit_item(crate::lir::LirItem::Label(format!("__aun_mul_a_{}", k)))
             .unwrap();
@@ -1489,7 +1497,7 @@ pub fn emit_z80_lir_with_overlays(
         runtime::emit_mul_hl_const(k, &mut asm);
         emit_inst!(asm, Ret).unwrap();
     }
-    runtime::emit_shared_bank_helpers(program, layout, &shared_bank_helpers, &mut asm)?;
+    runtime::emit_shared_bank_helpers(program, layout, &helpers.shared_bank_helpers, &mut asm)?;
 
     // Emit state machine dispatch tables, SMC stubs, and transition bitmasks
     for mdef in &program.machines {
@@ -1900,28 +1908,9 @@ pub fn emit_overlay_blob_body_z80_lir(
         }
     }
 
-    if runtime_needs.jp_iy && !available_runtime_helpers.contains("__aun_jp_iy") {
-        runtime::emit_indirect_jump(&mut asm, program, Reg16::IY);
-    }
-    if runtime_needs.jp_hl && !available_runtime_helpers.contains("__aun_jp_hl") {
-        runtime::emit_indirect_jump(&mut asm, program, Reg16::HL);
-    }
-    if runtime_needs.cmp_s16 && !available_runtime_helpers.contains("__aun_cmp_s16") {
-        runtime::emit_cmp_s16_helper(&mut asm);
-    }
-    if runtime_needs.memzero8 && !available_runtime_helpers.contains("__aun_memzero8") {
-        runtime::emit_memzero_helper(&mut asm, true);
-    } else if runtime_needs.memzero && !available_runtime_helpers.contains("__aun_memzero") {
-        runtime::emit_memzero_helper(&mut asm, false);
-    }
-    runtime::emit_arith_helpers(
-        &mut asm,
-        &runtime_needs,
-        program.opt_goal == aun_ir::OptGoal::Size,
-        false,
-        0,
-        |name| available_runtime_helpers.contains(name),
-    );
+    emit_overlay_runtime_helpers(&mut asm, program, &runtime_needs, |name| {
+        available_runtime_helpers.contains(name)
+    });
     if runtime_needs.panic_stub && !available_runtime_helpers.contains("__aun_panic") {
         asm.emit_item(crate::lir::LirItem::Blank).unwrap();
         asm.emit_item(crate::lir::LirItem::Label("__aun_panic".to_string()))
@@ -2084,30 +2073,41 @@ pub fn emit_overlay_z80_lir(
         pass1_placeholders: false,
     };
     par_emit::emit_functions_parallel(&env, &ovl_fns, &mut runtime_needs, &mut asm)?;
-    if runtime_needs.jp_iy && !resident_symbols.contains_key("__aun_jp_iy") {
-        runtime::emit_indirect_jump(&mut asm, program, Reg16::IY);
+    emit_overlay_runtime_helpers(&mut asm, program, &runtime_needs, |name| {
+        resident_symbols.contains_key(name)
+    });
+
+    Ok(asm)
+}
+
+fn emit_overlay_runtime_helpers(
+    asm: &mut LirEmission,
+    program: &IrProgram,
+    runtime_needs: &RuntimeNeeds,
+    already_emitted: impl Fn(&str) -> bool,
+) {
+    if runtime_needs.jp_iy && !already_emitted("__aun_jp_iy") {
+        runtime::emit_indirect_jump(asm, program, Reg16::IY);
     }
-    if runtime_needs.jp_hl && !resident_symbols.contains_key("__aun_jp_hl") {
-        runtime::emit_indirect_jump(&mut asm, program, Reg16::HL);
+    if runtime_needs.jp_hl && !already_emitted("__aun_jp_hl") {
+        runtime::emit_indirect_jump(asm, program, Reg16::HL);
     }
-    if runtime_needs.cmp_s16 && !resident_symbols.contains_key("__aun_cmp_s16") {
-        runtime::emit_cmp_s16_helper(&mut asm);
+    if runtime_needs.cmp_s16 && !already_emitted("__aun_cmp_s16") {
+        runtime::emit_cmp_s16_helper(asm);
     }
-    if runtime_needs.memzero8 && !resident_symbols.contains_key("__aun_memzero8") {
-        runtime::emit_memzero_helper(&mut asm, true);
-    } else if runtime_needs.memzero && !resident_symbols.contains_key("__aun_memzero") {
-        runtime::emit_memzero_helper(&mut asm, false);
+    if runtime_needs.memzero8 && !already_emitted("__aun_memzero8") {
+        runtime::emit_memzero_helper(asm, true);
+    } else if runtime_needs.memzero && !already_emitted("__aun_memzero") {
+        runtime::emit_memzero_helper(asm, false);
     }
     runtime::emit_arith_helpers(
-        &mut asm,
-        &runtime_needs,
+        asm,
+        runtime_needs,
         program.opt_goal == aun_ir::OptGoal::Size,
         false,
         0,
-        |name| resident_symbols.contains_key(name),
+        already_emitted,
     );
-
-    Ok(asm)
 }
 
 /// Returns `true` only for tiny non-public `#[naked]` SMC state-method stubs (`<= 4` lines)
@@ -2265,6 +2265,8 @@ pub(crate) struct ProbeHelperConfig {
     pub(crate) use_memzero_helper: bool,
     pub(crate) use_mul16_helper: bool,
     pub(crate) size_bitcount_mask: u8,
+    memzero8_sites: usize,
+    memzero16_sites: usize,
 }
 
 impl ProbeHelperConfig {
@@ -2318,6 +2320,8 @@ impl ProbeHelperConfig {
             use_memzero_helper,
             use_mul16_helper,
             size_bitcount_mask,
+            memzero8_sites,
+            memzero16_sites,
         }
     }
 }

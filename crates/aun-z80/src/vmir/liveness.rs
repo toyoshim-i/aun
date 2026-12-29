@@ -297,7 +297,12 @@ impl VmirLiveness {
                         | VmirInst::Call { .. }
                         | VmirInst::CallInd { .. }
                         | VmirInst::InlineAsm { .. }
+                        | VmirInst::PortIn { .. }
                         | VmirInst::PortOut { .. }
+                        | VmirInst::PortInReg { .. }
+                        | VmirInst::PortOutReg { .. }
+                        | VmirInst::VolatileBegin
+                        | VmirInst::VolatileEnd
                         | VmirInst::Ldi
                         | VmirInst::Ldir
                         | VmirInst::Di
@@ -317,7 +322,13 @@ impl VmirLiveness {
 
         for (bi, bb) in func.blocks.iter().enumerate() {
             let w = cfg.block_weight(bi);
+            let mut in_volatile = 0usize;
             for inst in &bb.insts {
+                match inst {
+                    VmirInst::VolatileBegin => in_volatile = in_volatile.saturating_add(1),
+                    VmirInst::VolatileEnd => in_volatile = in_volatile.saturating_sub(1),
+                    _ => {}
+                }
                 inst.for_each_use(|v| {
                     let vi = v.0 as usize;
                     if !bb_def[bi].contains(vi) {
@@ -331,10 +342,10 @@ impl VmirLiveness {
                     VmirInst::FrameAddr { slot, offset, .. } => {
                         Some(RematOp::FrameAddr(*slot, *offset))
                     }
-                    VmirInst::LoadMem8 { addr, .. } if !has_mem_writes => {
+                    VmirInst::LoadMem8 { addr, .. } if !has_mem_writes && in_volatile == 0 => {
                         Some(RematOp::LoadMem8(addr.clone()))
                     }
-                    VmirInst::LoadMem16 { addr, .. } if !has_mem_writes => {
+                    VmirInst::LoadMem16 { addr, .. } if !has_mem_writes && in_volatile == 0 => {
                         Some(RematOp::LoadMem16(addr.clone()))
                     }
                     _ => None,

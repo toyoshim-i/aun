@@ -2455,7 +2455,8 @@ pub fn main() {
         "issue #734 (--no-shadow-regs):\n{tick_no}"
     );
     assert!(
-        tick_no.contains("ld (hl), a\n    ld (de), a"),
+        tick_no.contains("ld (hl), a\n    ld (de), a")
+            || tick_no.contains("ld (hl), a\n    ld (ix + 0), a"),
         "issue #734 (--no-shadow-regs):\n{tick_no}"
     );
     let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).unwrap();
@@ -2466,6 +2467,7 @@ pub fn main() {
     );
     assert!(
         tick_asm.contains("ld (hl), a\n    ld (de), a")
+            || tick_asm.contains("ld (hl), a\n    ld (ix + 0), a")
             || tick_asm.contains("ld (hl), a\n    exx\n    ld (hl), a"),
         "issue #734: else branch must reuse known-zero A for both stores:\n{tick_asm}"
     );

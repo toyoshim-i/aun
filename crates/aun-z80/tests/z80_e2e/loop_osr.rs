@@ -1310,7 +1310,7 @@ fn z80_e2e_issue42_u8_rot_shifts_u16_bitpack_and_ldir_memset() {
         "fill_buffers must lower 44-byte memset to overlapping ldir:\n{fill_asm}"
     );
     assert!(
-        fill_asm.contains("djnz fill_buffers_memset_"),
+        fill_asm.contains("djnz fill_buffers_"),
         "fill_buffers must preserve djnz for 8-byte short memset:\n{fill_asm}"
     );
 

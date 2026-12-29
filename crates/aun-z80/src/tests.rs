@@ -1303,10 +1303,20 @@ fn issue43_signed_i16_fallthrough_ovf_tail_and_high_byte_cmps() {
         .expect("compile_z80_sdasz80");
 
     for (label, text) in [("bin", &bin_out.asm_listing), ("sdasz80", &sdas)] {
-        // Fall-through signed i16 compare emits out-of-line `_cmp_ovf_` tail stub.
+        // Signed i16 compare avoids inline double-branch bloat: either Legacy's out-of-line
+        // `_cmp_ovf_` tail stub or VMIR's branchless sign-bias (`xor 0x80; sbc hl, de; jr c`).
+        let fn_gen_start = text.find("gen_cmp:").expect("gen_cmp: label");
+        let fn_gen_end = text[fn_gen_start..]
+            .find("\naligned_cmps:")
+            .map(|o| fn_gen_start + o)
+            .unwrap_or(text.len());
+        let gen_slice = &text[fn_gen_start..fn_gen_end];
         assert!(
-            text.contains("_cmp_ovf_"),
-            "expected out-of-line _cmp_ovf_ tail stub in {label}:\n{text}"
+            text.contains("_cmp_ovf_")
+                || ((gen_slice.contains("xor 0x80") || gen_slice.contains("xor #0x80"))
+                    && gen_slice.contains("sbc hl, de")
+                    && !gen_slice.contains("jp pe,")),
+            "expected compact signed i16 compare (_cmp_ovf_ tail stub or branchless xor 0x80) in {label}:\n{text}"
         );
         // Aligned high-byte compares (`aligned_cmps`) avoid `sbc hl, de`.
         let fn_aligned_start = text.find("aligned_cmps:").expect("aligned_cmps: label");

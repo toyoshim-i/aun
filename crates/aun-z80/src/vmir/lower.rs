@@ -2,7 +2,7 @@
 //! into pure typed [`LirEmission`].
 
 use super::*;
-use crate::lir::{LirEmission, LirInst, LirItem, Op8};
+use crate::lir::{LirEmission, LirInst, LirItem, LirRegion, Op8};
 use std::collections::HashMap;
 
 fn sym_with_offset(base: &SymExpr, delta: i16) -> SymExpr {
@@ -790,6 +790,30 @@ fn lower_inst(
         VmirInst::Nop => asm.emit_instruction(LirInst::Nop).unwrap(),
         VmirInst::PortIn { port, .. } => asm.emit_instruction(LirInst::InAImm(*port)).unwrap(),
         VmirInst::PortOut { port, .. } => asm.emit_instruction(LirInst::OutImmA(*port)).unwrap(),
+        VmirInst::PortInReg { port, dst } => {
+            let p = reg8_of(func, *port)?;
+            let d = reg8_of(func, *dst)?;
+            if p != Reg8::C || d != Reg8::A {
+                return Err(format!(
+                    "{}: PortInReg requires port in C/C' and dst in A/A', got port={p:?} dst={d:?}",
+                    func.name
+                ));
+            }
+            asm.emit_instruction(LirInst::InAC).unwrap();
+        }
+        VmirInst::PortOutReg { port, src } => {
+            let p = reg8_of(func, *port)?;
+            let s = reg8_of(func, *src)?;
+            if p != Reg8::C || s != Reg8::A {
+                return Err(format!(
+                    "{}: PortOutReg requires port in C/C' and src in A/A', got port={p:?} src={s:?}",
+                    func.name
+                ));
+            }
+            asm.emit_instruction(LirInst::OutCA).unwrap();
+        }
+        VmirInst::VolatileBegin => asm.emit_region(LirRegion::VolatileBegin).unwrap(),
+        VmirInst::VolatileEnd => asm.emit_region(LirRegion::VolatileEnd).unwrap(),
         VmirInst::InlineAsm { template, .. } => {
             for line in template.lines() {
                 let trimmed = line.trim();

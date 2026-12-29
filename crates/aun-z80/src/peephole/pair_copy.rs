@@ -1549,6 +1549,9 @@ struct StaticR8State {
     hl_addr: Option<NormStaticAddr>,
     a_mem: Option<NormStaticAddr>,
     r8_mem: [Option<NormStaticAddr>; 6],
+    /// `a_alias[i]` is true when GP8 register `i` currently holds the exact same byte as `A`.
+    /// Lets `ld c, a; ld (M), a` record `(M)` in both `A` and `C` just like `ld (M), a; ld c, a`.
+    a_alias: [bool; 6],
 }
 
 impl StaticR8State {
@@ -1556,6 +1559,7 @@ impl StaticR8State {
         self.hl_addr = None;
         self.a_mem = None;
         self.r8_mem = Default::default();
+        self.a_alias = [false; 6];
     }
 
     fn clear_mem_vals(&mut self) {
@@ -1581,11 +1585,13 @@ impl StaticR8State {
     fn invalidate_written_regs(&mut self, writes: RegSet) {
         if writes.contains(RegSet::r8(Reg8::A)) {
             self.a_mem = None;
+            self.a_alias = [false; 6];
         }
         let regs = [Reg8::B, Reg8::C, Reg8::D, Reg8::E, Reg8::H, Reg8::L];
         for (i, r) in regs.into_iter().enumerate() {
             if writes.contains(RegSet::r8(r)) {
                 self.r8_mem[i] = None;
+                self.a_alias[i] = false;
             }
         }
         if writes.contains(RegSet::r8(Reg8::H)) || writes.contains(RegSet::r8(Reg8::L)) {
@@ -1604,6 +1610,7 @@ impl StaticR8State {
             if self.r8_mem[i] != other.r8_mem[i] {
                 self.r8_mem[i] = None;
             }
+            self.a_alias[i] &= other.a_alias[i];
         }
     }
 }
@@ -1646,23 +1653,28 @@ fn forward_stored_static_reg8(lines: &[LirLine]) -> (LineBuffer, bool) {
         let mut reachable = true;
         let mut in_protected_region = false;
         let mut replace_lines: HashMap<usize, LirLine> = HashMap::new();
+        let mut delete_lines: HashSet<usize> = HashSet::new();
+        let mut prev_pure_ld_a: Option<usize> = None;
 
         for idx in start..end {
             match lines[idx].annotations.region {
                 Some(LirRegion::AsmBegin | LirRegion::VolatileBegin) => {
                     in_protected_region = true;
                     state.clear();
+                    prev_pure_ld_a = None;
                     continue;
                 }
                 Some(LirRegion::AsmEnd | LirRegion::VolatileEnd) => {
                     in_protected_region = false;
                     state.clear();
+                    prev_pure_ld_a = None;
                     continue;
                 }
                 _ => {}
             }
             if lines[idx].is_barrier() {
                 state.clear();
+                prev_pure_ld_a = None;
                 continue;
             }
             if in_protected_region {
@@ -1671,6 +1683,7 @@ fn forward_stored_static_reg8(lines: &[LirLine]) -> (LineBuffer, bool) {
 
             match &kinds[idx] {
                 RuleKind::Label(lbl) => {
+                    prev_pure_ld_a = None;
                     if idx == start || unsafe_labels.contains(lbl.as_str()) {
                         state.clear();
                     } else if let Some(inc) = incoming_label_state.remove(lbl.as_str()) {
@@ -1687,6 +1700,7 @@ fn forward_stored_static_reg8(lines: &[LirLine]) -> (LineBuffer, bool) {
                 }
                 RuleKind::Directive => {
                     state.clear();
+                    prev_pure_ld_a = None;
                     continue;
                 }
                 RuleKind::EmptyOrComment => continue,
@@ -1714,6 +1728,10 @@ fn forward_stored_static_reg8(lines: &[LirLine]) -> (LineBuffer, bool) {
                 && ops[0].eq_ignore_ascii_case("a")
                 && let Some(addr) = parse_direct_mem_addr(&ops[1])
             {
+                if let Some(dead_idx) = prev_pure_ld_a.take() {
+                    delete_lines.insert(dead_idx);
+                    changed = true;
+                }
                 if let Some((ri, _)) = state
                     .r8_mem
                     .iter()
@@ -1730,10 +1748,24 @@ fn forward_stored_static_reg8(lines: &[LirLine]) -> (LineBuffer, bool) {
                     );
                     changed = true;
                     state.a_mem = Some(addr);
+                    state.a_alias = [false; 6];
+                    state.a_alias[ri] = true;
+                    prev_pure_ld_a = Some(idx);
                     continue;
                 }
                 state.a_mem = Some(addr);
+                state.a_alias = [false; 6];
+                prev_pure_ld_a = Some(idx);
                 continue;
+            }
+
+            // Clear `prev_pure_ld_a` whenever `A` is read, written, or control flow/regions change.
+            if eff.reads.contains(RegSet::r8(Reg8::A))
+                || eff.writes.contains(RegSet::r8(Reg8::A))
+                || eff.is_reg_opaque()
+                || eff.flow != ControlFlow::Next
+            {
+                prev_pure_ld_a = None;
             }
 
             // Propagate state along forward branch edges before updating control flow.
@@ -1745,6 +1777,7 @@ fn forward_stored_static_reg8(lines: &[LirLine]) -> (LineBuffer, bool) {
                     let mut edge_state = state.clone();
                     if mnemonic == "djnz" {
                         edge_state.r8_mem[0] = None;
+                        edge_state.a_alias[0] = false;
                     }
                     incoming_label_state
                         .entry(tgt.as_str())
@@ -1753,6 +1786,7 @@ fn forward_stored_static_reg8(lines: &[LirLine]) -> (LineBuffer, bool) {
                 }
                 if mnemonic == "djnz" {
                     state.r8_mem[0] = None;
+                    state.a_alias[0] = false;
                 } else if ops.len() == 1 {
                     reachable = false;
                     state.clear();
@@ -1795,6 +1829,11 @@ fn forward_stored_static_reg8(lines: &[LirLine]) -> (LineBuffer, bool) {
                     let width = if src.eq_ignore_ascii_case("a") { 1 } else { 2 };
                     state.invalidate_addr(&addr, width);
                     if src.eq_ignore_ascii_case("a") {
+                        for i in 0..6 {
+                            if state.a_alias[i] {
+                                state.r8_mem[i] = Some(addr.clone());
+                            }
+                        }
                         state.a_mem = Some(addr);
                     }
                     continue;
@@ -1803,6 +1842,11 @@ fn forward_stored_static_reg8(lines: &[LirLine]) -> (LineBuffer, bool) {
                     if let Some(hl_a) = state.hl_addr.clone() {
                         state.invalidate_addr(&hl_a, 1);
                         if src.eq_ignore_ascii_case("a") {
+                            for i in 0..6 {
+                                if state.a_alias[i] {
+                                    state.r8_mem[i] = Some(hl_a.clone());
+                                }
+                            }
                             state.a_mem = Some(hl_a);
                         } else if let Some(si) = gp8_idx(src) {
                             state.r8_mem[si] = Some(hl_a);
@@ -1814,6 +1858,7 @@ fn forward_stored_static_reg8(lines: &[LirLine]) -> (LineBuffer, bool) {
                 }
                 if dst.eq_ignore_ascii_case("a") && src.eq_ignore_ascii_case("(hl)") {
                     state.a_mem = state.hl_addr.clone();
+                    state.a_alias = [false; 6];
                     continue;
                 }
                 if let Some(di) = gp8_idx(dst)
@@ -1830,18 +1875,23 @@ fn forward_stored_static_reg8(lines: &[LirLine]) -> (LineBuffer, bool) {
                     let val = state.a_mem.clone();
                     state.invalidate_written_regs(eff.writes);
                     state.r8_mem[di] = val;
+                    state.a_alias[di] = true;
                     continue;
                 }
                 if dst.eq_ignore_ascii_case("a")
                     && let Some(si) = gp8_idx(src)
                 {
                     state.a_mem = state.r8_mem[si].clone();
+                    state.a_alias = [false; 6];
+                    state.a_alias[si] = true;
                     continue;
                 }
                 if let (Some(di), Some(si)) = (gp8_idx(dst), gp8_idx(src)) {
                     let val = state.r8_mem[si].clone();
+                    let was_a = state.a_alias[si];
                     state.invalidate_written_regs(eff.writes);
                     state.r8_mem[di] = val;
+                    state.a_alias[di] = was_a;
                     continue;
                 }
             }
@@ -1859,6 +1909,9 @@ fn forward_stored_static_reg8(lines: &[LirLine]) -> (LineBuffer, bool) {
         }
 
         for (idx, line) in lines.iter().enumerate().take(end).skip(start) {
+            if delete_lines.contains(&idx) {
+                continue;
+            }
             if let Some(repl) = replace_lines.remove(&idx) {
                 out.push(repl);
             } else {

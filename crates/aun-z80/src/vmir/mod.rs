@@ -664,6 +664,20 @@ pub enum VmirInst {
         port: u8,
         src: VReg,
     },
+    /// Dynamic port read (`in a, (c)`): reads port in `C`/`C'` into `A`/`A'`.
+    PortInReg {
+        port: VReg,
+        dst: VReg,
+    },
+    /// Dynamic port write (`out (c), a`): writes `A`/`A'` to port in `C`/`C'`.
+    PortOutReg {
+        port: VReg,
+        src: VReg,
+    },
+    /// Volatile memory/I/O region begin marker (mirrors `LirRegion::VolatileBegin`).
+    VolatileBegin,
+    /// Volatile memory/I/O region end marker (mirrors `LirRegion::VolatileEnd`).
+    VolatileEnd,
     InlineAsm {
         template: String,
         uses: Vec<(VReg, PhysLoc)>,
@@ -698,6 +712,11 @@ impl VmirInst {
             | Self::PairSplit { src, .. }
             | Self::Push16(src)
             | Self::PortOut { src, .. } => f(*src),
+            Self::PortInReg { port, .. } => f(*port),
+            Self::PortOutReg { port, src } => {
+                f(*port);
+                f(*src);
+            }
             Self::LoadInd8 { base, .. } | Self::LoadInd16 { base, .. } => f(*base),
             Self::StoreInd8 { base, src, .. } => {
                 f(*base);
@@ -769,7 +788,9 @@ impl VmirInst {
             | Self::Di
             | Self::Ei
             | Self::Nop
-            | Self::PortIn { .. } => {}
+            | Self::PortIn { .. }
+            | Self::VolatileBegin
+            | Self::VolatileEnd => {}
         }
     }
 
@@ -805,7 +826,8 @@ impl VmirInst {
             | Self::Rra { dst, .. }
             | Self::PairJoin { dst, .. }
             | Self::Pop16(dst)
-            | Self::PortIn { dst, .. } => f(*dst),
+            | Self::PortIn { dst, .. }
+            | Self::PortInReg { dst, .. } => f(*dst),
             Self::Alu8 { dst: Some(d), .. } => f(*d),
             Self::PairSplit { hi, lo, .. } => {
                 f(*hi);
@@ -841,7 +863,10 @@ impl VmirInst {
             | Self::Di
             | Self::Ei
             | Self::Nop
-            | Self::PortOut { .. } => {}
+            | Self::PortOut { .. }
+            | Self::PortOutReg { .. }
+            | Self::VolatileBegin
+            | Self::VolatileEnd => {}
         }
     }
 
