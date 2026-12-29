@@ -1404,8 +1404,10 @@ pub(super) fn finalize_bb_folded_fields(
 
     let mut def_pos: HashMap<ValueId, usize> = HashMap::new();
     let mut last_use: HashMap<ValueId, usize> = HashMap::new();
-    for (i, inst) in bb.insts.iter().enumerate().take(emit_end) {
-        if let Some(d) = inst.dst() {
+    for (i, inst) in bb.insts.iter().enumerate() {
+        if i < emit_end
+            && let Some(d) = inst.dst()
+        {
             def_pos.insert(d, i);
         }
         inst.for_each_use(|v| {
@@ -1434,7 +1436,7 @@ pub(super) fn finalize_bb_folded_fields(
         let start_pos = def_pos.get(&root).map_or(0, |&rp| rp + 1);
         let r_start = val_addr(root);
         let r_end = r_start + u32::from(val_size(root).max(4));
-        for j in start_pos..lpos {
+        for j in start_pos..lpos.min(emit_end) {
             if let Some(d) = bb.insts[j].dst() {
                 if d == v
                     || elided_consts.contains(&d)
@@ -1583,11 +1585,14 @@ pub(super) fn inst_clobbers_d2(program: &IrProgram, inst: &IrInst) -> bool {
                 || matches!(to_ty, IrType::Fixed { frac_bits, .. } if *frac_bits > 0)
         }
         IrInst::BinOp { op, ty, .. } => {
-            matches!(
-                op,
-                IrBinOp::Mul | IrBinOp::MulFixedTrunc | IrBinOp::Div | IrBinOp::Rem
-            ) || matches!(ty, IrType::Fixed { frac_bits, .. } if *frac_bits > 0)
-                || (matches!(op, IrBinOp::Shl | IrBinOp::Shr) && type_size(program, ty) == 4)
+            let sz = type_size(program, ty);
+            let has_frac = matches!(ty, IrType::Fixed { frac_bits, .. } if *frac_bits > 0);
+            has_frac
+                || (matches!(
+                    op,
+                    IrBinOp::Mul | IrBinOp::MulFixedTrunc | IrBinOp::Div | IrBinOp::Rem
+                ) && sz == 4)
+                || (matches!(op, IrBinOp::Shl | IrBinOp::Shr) && sz == 4)
         }
         _ => false,
     }

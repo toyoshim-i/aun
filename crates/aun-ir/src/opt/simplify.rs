@@ -630,9 +630,12 @@ pub(super) fn fold_constants(func: &mut IrFunction, cfg: &OptConfig) -> bool {
                         *rhs = k_val;
                         changed = true;
                     }
-                    // #538: On 32-bit+ targets with fast multiply, rewrite `x % C` into
-                    // `x -% (q *% C)` when `q = x / C` was already computed in the same block.
+                    // #538 / #1011: On 32-bit+ targets without native divmod at this width,
+                    // rewrite `x % C` into `x -% (q *% C)` when `q = x / C` was already computed
+                    // in the same block. Skip when the target's hardware division natively
+                    // produces both quotient and remainder (e.g. M68k `divu.w`/`divs.w`).
                     if cfg.data_layout.pointer_bytes >= 4
+                        && it.byte_size() > cfg.native_divmod_max_bytes
                         && let Some(&(_, c)) = const_ints.get(rhs)
                         && c != 0
                         && !(!it.is_signed() && c > 0 && (c as u64).is_power_of_two())

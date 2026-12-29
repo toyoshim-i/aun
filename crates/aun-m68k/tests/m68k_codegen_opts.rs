@@ -1199,3 +1199,254 @@ fn m68k_e2e_issue1010_prefers_caller_saved_regs_and_shrink_wraps_cold_saves() {
         );
     }
 }
+
+#[test]
+fn m68k_e2e_issue1011_cses_divu_rem_and_uses_direct_imm_mem_operands() {
+    let src = r#"
+        target x68000 : m68k {
+            space Ram @ 0x000000..0x1FFFFF;
+        }
+
+        struct Decoded {
+            col: u16,
+            row: u8,
+            pad: u8,
+        }
+
+        struct SignedOut {
+            q: i16,
+            r: i16,
+        }
+
+        struct DataBlock {
+            bias: u16,
+            factor: u16,
+            flag: u8,
+            mode: u8,
+            hi: u8,
+            pad: u8,
+        }
+
+        static mut DEC: Decoded = Decoded { col: 0u16, row: 0u8, pad: 0u8 };
+        static mut SOUT: SignedOut = SignedOut { q: 0i16, r: 0i16 };
+        static mut DATA: DataBlock = DataBlock {
+            bias: 123u16,
+            factor: 13u16,
+            flag: 0u8,
+            mode: 5u8,
+            hi: 42u8,
+            pad: 0u8,
+        };
+
+        #[inline(never)]
+        pub fn decode_text_offset(addr: u16, out: &mut Decoded) {
+            let off: u16 = addr & 0x007Fu16;
+            let row: u8 = (off / 40u16) as u8;
+            let col: u16 = off % 40u16;
+            out.row = row;
+            out.col = col;
+        }
+
+        #[inline(never)]
+        pub fn signed_div_rem(x: i16, out: &mut SignedOut) {
+            let q: i16 = x / 7i16;
+            let r: i16 = x % 7i16;
+            out.q = q;
+            out.r = r;
+        }
+
+        #[inline(never)]
+        pub fn runtime_div_rem(x: u16, d: u16, out: &mut Decoded) {
+            let q: u16 = x / d;
+            let r: u16 = x % d;
+            out.row = q as u8;
+            out.col = r;
+        }
+
+        #[inline(never)]
+        pub fn scale_add_mem(s: &DataBlock, x: u16) -> u16 {
+            let scaled: u16 = 40u16 *% x;
+            scaled +% s.bias
+        }
+
+        #[inline(never)]
+        pub fn mul_mem_factor(s: &DataBlock, x: u16) -> u16 {
+            x *% s.factor
+        }
+
+        #[inline(never)]
+        pub fn check_mem_cmp(s: &DataBlock, limit: u8) -> u8 {
+            if s.flag == 0u8 {
+                return 10u8;
+            }
+            if s.mode == 5u8 {
+                return 20u8;
+            }
+            if limit < s.hi {
+                return 30u8;
+            }
+            40u8
+        }
+
+        pub fn main() -> u16 {
+            let mut a: u16 = 0u16;
+            while a < 160u16 {
+                decode_text_offset(a, &mut DEC);
+                let off: u16 = a & 0x7Fu16;
+                let exp_row: u8 = if off < 40u16 {
+                    0u8
+                } else if off < 80u16 {
+                    1u8
+                } else if off < 120u16 {
+                    2u8
+                } else {
+                    3u8
+                };
+                let exp_col: u16 = off -% ((exp_row as u16) *% 40u16);
+                if DEC.row != exp_row || DEC.col != exp_col {
+                    return 1u16 +% a;
+                }
+                a = a +% 1u16;
+            }
+
+            signed_div_rem(-25i16, &mut SOUT);
+            if SOUT.q != -3i16 || SOUT.r != -4i16 {
+                return 200u16;
+            }
+            signed_div_rem(25i16, &mut SOUT);
+            if SOUT.q != 3i16 || SOUT.r != 4i16 {
+                return 201u16;
+            }
+            signed_div_rem(-7i16, &mut SOUT);
+            if SOUT.q != -1i16 || SOUT.r != 0i16 {
+                return 202u16;
+            }
+
+            runtime_div_rem(317u16, 19u16, &mut DEC);
+            if DEC.row != 16u8 || DEC.col != 13u16 {
+                return 203u16;
+            }
+
+            if scale_add_mem(&DATA, 12u16) != 603u16 {
+                return 204u16;
+            }
+            if mul_mem_factor(&DATA, 9u16) != 117u16 {
+                return 205u16;
+            }
+
+            DATA.flag = 0u8;
+            if check_mem_cmp(&DATA, 10u8) != 10u8 {
+                return 206u16;
+            }
+            DATA.flag = 1u8;
+            DATA.mode = 5u8;
+            if check_mem_cmp(&DATA, 10u8) != 20u8 {
+                return 207u16;
+            }
+            DATA.mode = 2u8;
+            if check_mem_cmp(&DATA, 10u8) != 30u8 || check_mem_cmp(&DATA, 42u8) != 40u8 {
+                return 208u16;
+            }
+            0u16
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile #1011");
+
+    let extract_fn = |asm: &str, name: &str| -> String {
+        let start = asm.find(name).unwrap_or_else(|| {
+            panic!("missing `{name}` in listing:\n{asm}");
+        });
+        let rest = &asm[start..];
+        let end = rest
+            .find("\n    .align 2")
+            .map(|off| start + off)
+            .unwrap_or(asm.len());
+        asm[start..end].to_string()
+    };
+
+    for release in [true, false] {
+        let mut opts = if release {
+            CompileOptions::release()
+        } else {
+            CompileOptions::debug()
+        };
+        opts.x68k_exec = true;
+        opts.code_origin = 0;
+        let out = compile_m68k(&prog, opts)
+            .unwrap_or_else(|e| panic!("compile #1011 (release={release}): {e}"));
+
+        if release {
+            // 1. VRP-narrowed u8/u16 `decode_text_offset` emits ONE `divu.w #40, d0` + `swap d0`.
+            let dec_asm = extract_fn(&out.asm_listing, "__fn_decode_text_offset:");
+            assert_eq!(
+                dec_asm.matches("divu.w").count(),
+                1,
+                "#1011 decode_text_offset should fuse div+rem into one divu.w:\n{dec_asm}"
+            );
+            assert!(
+                dec_asm.contains("divu.w #40, d0") && dec_asm.contains("swap d0"),
+                "#1011 decode_text_offset should use direct immediate divu.w #40, d0 + swap d0:\n{dec_asm}"
+            );
+
+            // 2. Signed `signed_div_rem` emits ONE `divs.w` + `swap d0`.
+            let sgn_asm = extract_fn(&out.asm_listing, "__fn_signed_div_rem:");
+            assert_eq!(
+                sgn_asm.matches("divs.w").count(),
+                1,
+                "#1011 signed_div_rem should fuse div+rem into one divs.w:\n{sgn_asm}"
+            );
+            assert!(
+                sgn_asm.contains("divs.w #$0007, d0") && sgn_asm.contains("swap d0"),
+                "#1011 signed_div_rem should use direct immediate divs.w + swap d0:\n{sgn_asm}"
+            );
+
+            // 3. Runtime divisor `runtime_div_rem` emits ONE `divu.w` + `swap d0`.
+            let rt_asm = extract_fn(&out.asm_listing, "__fn_runtime_div_rem:");
+            assert_eq!(
+                rt_asm.matches("divu.w").count(),
+                1,
+                "#1011 runtime_div_rem should fuse div+rem into one divu.w:\n{rt_asm}"
+            );
+            assert!(
+                rt_asm.contains("swap d0"),
+                "#1011 runtime_div_rem should retrieve remainder via swap d0:\n{rt_asm}"
+            );
+
+            // 4. Direct immediate `mulu.w #40, d0` and memory-source `add.w` / `mulu.w`.
+            let scale_asm = extract_fn(&out.asm_listing, "__fn_scale_add_mem:");
+            assert!(
+                scale_asm.contains("mulu.w #40, d0") && !scale_asm.contains("moveq #40, d1"),
+                "#1011 scale_add_mem should use direct immediate mulu.w #40, d0:\n{scale_asm}"
+            );
+            assert!(
+                scale_asm.contains("add.w (a"),
+                "#1011 scale_add_mem should fold s.bias directly as memory-source add.w:\n{scale_asm}"
+            );
+            let mmul_asm = extract_fn(&out.asm_listing, "__fn_mul_mem_factor:");
+            assert!(
+                mmul_asm.contains("mulu.w 2(a"),
+                "#1011 mul_mem_factor should use direct memory-source mulu.w 2(aN), d0:\n{mmul_asm}"
+            );
+
+            // 5. Direct memory-source comparisons (`tst.b`, `cmpi.b`, `cmp.b`).
+            let cmp_asm = extract_fn(&out.asm_listing, "__fn_check_mem_cmp:");
+            assert!(
+                cmp_asm.contains("tst.b 4(a")
+                    && cmp_asm.contains("cmpi.b #$00000005, 5(a")
+                    && cmp_asm.contains("cmp.b 6(a"),
+                "#1011 check_mem_cmp should fold LoadPtr into tst.b/cmpi.b/cmp.b:\n{cmp_asm}"
+            );
+        }
+
+        let x = out.x68k_x.as_ref().expect("x68k_x");
+        for load_base in [0x0001_0000u32, 0x0005_0000u32] {
+            let mut vm = M68kVm::new();
+            vm.load_x68k_x(x, load_base).expect("load #1011 .X");
+            assert_eq!(
+                vm.run(1_000_000),
+                StopReason::DosExit(0),
+                "#1011 relocated execution failed (release={release}, load_base=0x{load_base:08X})"
+            );
+        }
+    }
+}

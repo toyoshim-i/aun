@@ -1388,6 +1388,7 @@ impl<'a> Codegen<'a> {
         let total_uses = &use_summary.total_uses;
         let cross_bb_vals = &use_summary.cross_block_vals;
         let addr_needed_vals = &use_summary.must_be_in_ram;
+        let escaped_locals = f.escaped_locals();
         let id_to_idx: std::collections::HashMap<BlockId, usize> = f
             .blocks
             .iter()
@@ -1420,7 +1421,15 @@ impl<'a> Codegen<'a> {
                 &self.elided_consts,
             );
             let fused_cmp = if fused_bit.is_none() {
-                aun_ir::regalloc::detect_fused_cmp_branch(bb, total_uses)
+                arith::detect_fused_cmp_branch(
+                    self.program,
+                    bb,
+                    total_uses,
+                    cross_bb_vals,
+                    addr_needed_vals,
+                    &self.elided_consts,
+                    &self.fn_even_ptrs,
+                )
             } else {
                 None
             };
@@ -1451,7 +1460,9 @@ impl<'a> Codegen<'a> {
             };
             let emit_end = if let Some(fb) = fused_bit {
                 bb.insts.len() - fb.absorbed
-            } else if fused_cmp.is_some() || tail_call.is_some() {
+            } else if let Some(fc) = fused_cmp {
+                bb.insts.len() - fc.absorbed
+            } else if tail_call.is_some() {
                 bb.insts.len() - 1
             } else {
                 bb.insts.len()
@@ -1529,10 +1540,28 @@ impl<'a> Codegen<'a> {
                     self.cur_folded_fields.entry(fv).or_insert(pair);
                 }
             }
+            let div_rem_plan = self.plan_bb_div_rem(
+                fid,
+                bb,
+                emit_end,
+                total_uses,
+                cross_bb_vals,
+                addr_needed_vals,
+                &escaped_locals,
+            );
             let saved_fn_asm = std::mem::take(&mut self.asm);
             let jt_start = self.fn_jump_tables.len();
             let mut ii = 0usize;
             while ii < emit_end {
+                if div_rem_plan.skip_insts.contains(&ii) {
+                    ii += 1;
+                    continue;
+                }
+                if let Some(&fused_dr) = div_rem_plan.fused_at.get(&ii) {
+                    self.emit_fused_div_rem(fid, fused_dr);
+                    ii += 1;
+                    continue;
+                }
                 let inst = &bb.insts[ii];
                 // Skip zero-copy LoadLocal whose immutable Ref slot already lives in `a6`/`a4`.
                 if let IrInst::LoadLocal { dst, .. } = inst
@@ -1542,7 +1571,7 @@ impl<'a> Codegen<'a> {
                     continue;
                 }
                 // Fuse non-volatile memory RMW (`LoadPtr` + ALU/UnOp + `StorePtr`) and
-                // direct memory-to-memory `move` (#1003).
+                // direct memory-to-memory `move` (#1003), then direct memory-source ALU/mul/div/cmp (#1011).
                 let rmw_n =
                     self.try_emit_mem_rmw(fid, &bb.insts, ii, emit_end, total_uses, cross_bb_vals);
                 if rmw_n > 0 {
@@ -1559,6 +1588,20 @@ impl<'a> Codegen<'a> {
                 );
                 if m2m_n > 0 {
                     ii += m2m_n;
+                    continue;
+                }
+                let ld_bin_n = self.try_emit_load_into_binop(
+                    fid,
+                    &bb.insts,
+                    ii,
+                    emit_end,
+                    total_uses,
+                    cross_bb_vals,
+                    addr_needed_vals,
+                    &div_rem_plan.claimed,
+                );
+                if ld_bin_n > 0 {
+                    ii += ld_bin_n;
                     continue;
                 }
                 // Zero-copy LoadLocal aliasing when the slot already lives in a callee-saved reg
@@ -1718,7 +1761,7 @@ impl<'a> Codegen<'a> {
         term: &Terminator,
         id_to_idx: &std::collections::HashMap<BlockId, usize>,
         phi_copies: &PhiCopyMap,
-        fused_cmp: Option<(IrBinOp, &IrType, ValueId, ValueId)>,
+        fused_cmp: Option<arith::FusedCmpBranch>,
         fused_bit: Option<arith::FusedBitBranch>,
     ) -> shrink_wrap::EmittedTerm {
         match term {
@@ -1750,43 +1793,8 @@ impl<'a> Codegen<'a> {
                 let saved = std::mem::take(&mut self.asm);
                 let (br_true, br_false) = if let Some(fb) = fused_bit {
                     self.emit_fused_bit_branch(fid, fb)
-                } else if let Some((op, ty, lhs, rhs)) = fused_cmp {
-                    let signed = is_signed_ty(ty);
-                    let l_sz = self.val_size(fid, lhs);
-                    let csf = sz_suf(l_sz);
-                    let l_reg = if let Some(r) = self.val_reg(lhs)
-                        && !r.starts_with('a')
-                    {
-                        r
-                    } else {
-                        let l_ea = self.val_ea(fid, lhs);
-                        let _ = writeln!(self.asm, "    move.{csf} {l_ea}, d0");
-                        "d0"
-                    };
-                    if let Some(&(rc, _)) = self.fn_consts.get(&rhs) {
-                        if rc == 0 {
-                            let _ = writeln!(self.asm, "    tst.{csf} {l_reg}");
-                        } else {
-                            let _ =
-                                writeln!(self.asm, "    cmpi.{csf} #${:08X}, {l_reg}", rc as u32);
-                        }
-                    } else {
-                        let r_ea = self.val_ea(fid, rhs);
-                        let _ = writeln!(self.asm, "    cmp.{csf} {r_ea}, {l_reg}");
-                    }
-                    match (op, signed) {
-                        (IrBinOp::Eq, _) => ("beq", "bne"),
-                        (IrBinOp::Ne, _) => ("bne", "beq"),
-                        (IrBinOp::Lt, false) => ("bcs", "bcc"),
-                        (IrBinOp::Le, false) => ("bls", "bhi"),
-                        (IrBinOp::Gt, false) => ("bhi", "bls"),
-                        (IrBinOp::Ge, false) => ("bcc", "bcs"),
-                        (IrBinOp::Lt, true) => ("blt", "bge"),
-                        (IrBinOp::Le, true) => ("ble", "bgt"),
-                        (IrBinOp::Gt, true) => ("bgt", "ble"),
-                        (IrBinOp::Ge, true) => ("bge", "blt"),
-                        _ => unreachable!(),
-                    }
+                } else if let Some(fc) = fused_cmp {
+                    self.emit_fused_cmp_branch(fid, fc)
                 } else {
                     let c_ea = self.val_ea(fid, *cond);
                     let _ = writeln!(self.asm, "    tst.b {c_ea}");
@@ -2313,7 +2321,7 @@ impl<'a> Codegen<'a> {
                 IrBinOp::Add | IrBinOp::Sub | IrBinOp::BitAnd | IrBinOp::BitOr | IrBinOp::BitXor
             ) =>
             {
-                self.emit_alu_binop_to_reg(fid, dst_reg, *op, *lhs, *rhs, ty);
+                self.emit_alu_binop_to_reg(fid, None, dst_reg, *op, *lhs, *rhs, ty);
                 Ok(true)
             }
             _ => Ok(false),

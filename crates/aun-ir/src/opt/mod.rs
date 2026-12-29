@@ -163,6 +163,11 @@ pub struct OptConfig {
     /// code. Enabled on tight-ROM 8-bit targets; disabled on 16/32-bit targets where call and
     /// callee-save spill overhead outweigh small fragment savings unless `OptGoal::Size` (#1008).
     pub outline_mir_in_speed: bool,
+    /// Maximum integer byte width for which hardware division natively yields both quotient and
+    /// remainder in one instruction (e.g. `2` for 68000 `divu.w`/`divs.w` and 8086 `div`/`idiv`).
+    /// Suppresses rewriting `x % C` into `x -% (q *% C)` at widths `<= native_divmod_max_bytes`
+    /// so the backend can CSE `div` + `rem` into one hardware division (#1011).
+    pub native_divmod_max_bytes: u16,
     /// Target pointer and slice sizes used by memory alias / overlap analyses.
     pub data_layout: DataLayout,
 }
@@ -191,6 +196,7 @@ impl OptConfig {
             recycle_phi_slots: false,
             specialize_singleton_refs: true,
             outline_mir_in_speed: true,
+            native_divmod_max_bytes: 0,
             data_layout: TargetArch::Z80.data_layout(),
         }
     }
@@ -218,6 +224,7 @@ impl OptConfig {
             recycle_phi_slots: false,
             specialize_singleton_refs: true,
             outline_mir_in_speed: true,
+            native_divmod_max_bytes: 0,
             data_layout: TargetArch::Mcs51.data_layout(),
         }
     }
@@ -245,6 +252,7 @@ impl OptConfig {
             recycle_phi_slots: false,
             specialize_singleton_refs: true,
             outline_mir_in_speed: true,
+            native_divmod_max_bytes: 0,
             data_layout: TargetArch::Mos6502.data_layout(),
         }
     }
@@ -272,6 +280,7 @@ impl OptConfig {
             recycle_phi_slots: false,
             specialize_singleton_refs: true,
             outline_mir_in_speed: true,
+            native_divmod_max_bytes: 0,
             data_layout: TargetArch::Wdc65816.data_layout(),
         }
     }
@@ -300,6 +309,7 @@ impl OptConfig {
             recycle_phi_slots: false,
             specialize_singleton_refs: true,
             outline_mir_in_speed: true,
+            native_divmod_max_bytes: 0,
             data_layout: TargetArch::Spc700.data_layout(),
         }
     }
@@ -328,6 +338,7 @@ impl OptConfig {
             recycle_phi_slots: false,
             specialize_singleton_refs: true,
             outline_mir_in_speed: false,
+            native_divmod_max_bytes: 2,
             data_layout: TargetArch::M68k.data_layout(),
         }
     }
@@ -356,6 +367,7 @@ impl OptConfig {
             recycle_phi_slots: false,
             specialize_singleton_refs: true,
             outline_mir_in_speed: false,
+            native_divmod_max_bytes: 2,
             data_layout: TargetArch::I8086.data_layout(),
         }
     }
@@ -384,6 +396,7 @@ impl OptConfig {
             recycle_phi_slots: true,
             specialize_singleton_refs: false,
             outline_mir_in_speed: false,
+            native_divmod_max_bytes: 0,
             data_layout: TargetArch::Arm.data_layout(),
         }
     }
@@ -411,6 +424,7 @@ impl OptConfig {
             recycle_phi_slots: false,
             specialize_singleton_refs: false,
             outline_mir_in_speed: false,
+            native_divmod_max_bytes: 0,
             data_layout: TargetArch::Aarch64.data_layout(),
         }
     }
@@ -438,6 +452,7 @@ impl OptConfig {
             recycle_phi_slots: false,
             specialize_singleton_refs: false,
             outline_mir_in_speed: false,
+            native_divmod_max_bytes: 0,
             data_layout: TargetArch::Pi32v2.data_layout(),
         }
     }
@@ -465,6 +480,7 @@ impl OptConfig {
             recycle_phi_slots: false,
             specialize_singleton_refs: true,
             outline_mir_in_speed: false,
+            native_divmod_max_bytes: 0,
             data_layout: TargetArch::Wasm32.data_layout(),
         }
     }
