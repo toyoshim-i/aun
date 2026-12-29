@@ -5,6 +5,7 @@ mod arith;
 mod mem;
 mod regalloc;
 mod runtime;
+mod shrink_wrap;
 
 use crate::asm::assemble_m68k;
 use crate::layout::{GlobalLoc, LayoutM68k, compute_layout, type_size};
@@ -1204,11 +1205,13 @@ impl<'a> Codegen<'a> {
         }
 
         let field_chains = regalloc::collect_field_chains(f);
+        let caller_areg_pool: [&'static str; 2] = ["a3", "a2"];
         let mut areg_pool: Vec<&'static str> = vec!["a6", "a4"];
         areg_pool.retain(|r| !blocked_regs.contains(r));
         let areg_plan = regalloc::plan_cross_block_aregs(
             self.program,
             f,
+            &caller_areg_pool,
             &areg_pool,
             &field_chains,
             &use_summary.must_be_in_ram,
@@ -1225,13 +1228,25 @@ impl<'a> Codegen<'a> {
             pool.push("d3");
         }
         pool.retain(|r| !blocked_regs.contains(r));
-        let alloc = aun_ir::regalloc::allocate_cross_block_regs_excluding_slots(
+        let callee_d_count = pool.len() as u8;
+        // Append caller-saved `d2` after callee-saved `d3..d7` so `aun-ir::regalloc` prefers
+        // zero-save `d2` for call/clobber-free cross-block slots (#1010).
+        let mut d_pool = pool.clone();
+        d_pool.push("d2");
+        let program_ref = self.program;
+        let d2_extra_clobber = |inst: &IrInst| {
+            regalloc::inst_clobbers_d2(program_ref, inst)
+                || regalloc::inst_forbids_d2_input(program_ref, inst)
+        };
+        let alloc = aun_ir::regalloc::allocate_cross_block_regs_with_caller_saved_excluding_slots(
             self.program,
             f,
             &std::collections::HashMap::new(),
             4,
-            pool.len() as u8,
+            callee_d_count,
+            1,
             &excluded_d_slots,
+            &d2_extra_clobber,
         );
         self.cur_slot_regs.clear();
         self.cur_saved_regs.clear();
@@ -1239,7 +1254,7 @@ impl<'a> Codegen<'a> {
         used_idx.sort_unstable();
         used_idx.dedup();
         for (&sid, &idx) in &alloc.slot_regs {
-            self.cur_slot_regs.insert(sid, pool[idx as usize]);
+            self.cur_slot_regs.insert(sid, d_pool[idx as usize]);
         }
         for (&sid, &areg) in &areg_plan.slot_aregs {
             self.cur_slot_regs.insert(sid, areg);
@@ -1261,7 +1276,8 @@ impl<'a> Codegen<'a> {
         }
 
         let used_slot_dregs: std::collections::HashSet<&'static str> =
-            used_idx.iter().map(|&idx| pool[idx as usize]).collect();
+            used_idx.iter().map(|&idx| d_pool[idx as usize]).collect();
+        let slot_uses_caller_d2 = used_slot_dregs.contains("d2");
         let free_dregs: Vec<&'static str> = pool
             .iter()
             .copied()
@@ -1270,6 +1286,7 @@ impl<'a> Codegen<'a> {
         let dreg_plan = regalloc::plan_cross_block_dregs(
             self.program,
             f,
+            !slot_uses_caller_d2,
             &free_dregs,
             &self.cur_slot_regs,
             &zext_param_bits,
@@ -1282,12 +1299,11 @@ impl<'a> Codegen<'a> {
             |v| self.val_size(fid, v),
         );
 
-        if is_rte_isr {
-            let _ = writeln!(self.asm, "    movem.l d0-d7/a0-a6, -(sp)");
-            self.emit_load_a5_base();
-        } else {
+        if !is_rte_isr {
             for idx in used_idx {
-                self.cur_saved_regs.push(pool[idx as usize]);
+                if idx < callee_d_count {
+                    self.cur_saved_regs.push(pool[idx as usize]);
+                }
             }
             for &r in &dreg_plan.used_dregs {
                 self.cur_saved_regs.push(r);
@@ -1295,15 +1311,9 @@ impl<'a> Codegen<'a> {
             for &r in &areg_plan.used_aregs {
                 self.cur_saved_regs.push(r);
             }
-            if self.cur_saved_regs.len() >= 3 {
-                let list = regalloc::format_movem_reglist(&self.cur_saved_regs);
-                let _ = writeln!(self.asm, "    movem.l {list}, -(sp)");
-            } else {
-                for &r in &self.cur_saved_regs {
-                    let _ = writeln!(self.asm, "    move.l {r}, -(sp)");
-                }
-            }
         }
+        let caller_areg_live_bbs = areg_plan.caller_areg_live_bbs;
+        let caller_d2_live_bbs = dreg_plan.caller_d2_live_bbs;
         self.fn_val_regs = areg_plan.val_aregs;
         self.fn_val_regs.extend(dreg_plan.val_dregs);
         self.zero_copy_load_vals = areg_plan.zero_copy_load_vals;
@@ -1317,41 +1327,56 @@ impl<'a> Codegen<'a> {
             &use_summary.phi_vals,
             &use_summary.must_be_in_ram,
         );
-        // Receive register-passed parameters (`d0..d2`) directly into slot registers (`d3..d7` or
-        // `a6`/`a4`) or Uchiguri slots, and load remaining memory-passed parameters into slot regs.
-        for (i, loc) in param_locs.iter().enumerate() {
-            let sid = i as SlotId;
-            let sz = type_size(self.program, &f.locals[i].ty);
-            match *loc {
-                IndirectArgLoc::Reg(arg_r) => {
-                    if let Some(&slot_r) = self.cur_slot_regs.get(&sid) {
-                        if slot_r.starts_with('a') {
-                            let _ = writeln!(self.asm, "    movea.l {arg_r}, {slot_r}");
-                        } else if sz == 4 || zext_param_bits.contains_key(&sid) {
-                            // Internal ABI callers already 32-bit zero-extended unsigned 1/2B args (#997/#998).
-                            let _ = writeln!(self.asm, "    move.l {arg_r}, {slot_r}");
+
+        let a5_init_asm = if is_rte_isr {
+            let saved = std::mem::take(&mut self.asm);
+            self.emit_load_a5_base();
+            std::mem::replace(&mut self.asm, saved)
+        } else {
+            String::new()
+        };
+
+        // Pre-render entry parameter reception in reverse order (`d2`, `d1`, `d0`) so moving
+        // `d0`/`d1` into caller-saved `d2` never clobbers an unread 3rd parameter in `d2` (#1010).
+        let entry_param_asm = {
+            let saved = std::mem::take(&mut self.asm);
+            for (i, loc) in param_locs.iter().enumerate().rev() {
+                let sid = i as SlotId;
+                let sz = type_size(self.program, &f.locals[i].ty);
+                match *loc {
+                    IndirectArgLoc::Reg(arg_r) => {
+                        if let Some(&slot_r) = self.cur_slot_regs.get(&sid) {
+                            if slot_r == arg_r {
+                                // Already in the assigned register (`d2` -> `d2`).
+                            } else if slot_r.starts_with('a') {
+                                let _ = writeln!(self.asm, "    movea.l {arg_r}, {slot_r}");
+                            } else if sz == 4 || zext_param_bits.contains_key(&sid) {
+                                // Internal ABI callers already 32-bit zero-extended unsigned 1/2B args (#997/#998).
+                                let _ = writeln!(self.asm, "    move.l {arg_r}, {slot_r}");
+                            } else {
+                                let sf = sz_suf(sz);
+                                let _ = writeln!(self.asm, "    move.{sf} {arg_r}, {slot_r}");
+                            }
                         } else {
-                            let sf = sz_suf(sz);
-                            let _ = writeln!(self.asm, "    move.{sf} {arg_r}, {slot_r}");
+                            let addr = self.slot_addr(fid, sid);
+                            self.emit_store_reg(arg_r, addr, sz);
                         }
-                    } else {
-                        let addr = self.slot_addr(fid, sid);
-                        self.emit_store_reg(arg_r, addr, sz);
                     }
-                }
-                IndirectArgLoc::Stack { .. } => {
-                    if let Some(&slot_r) = self.cur_slot_regs.get(&sid) {
-                        let ea = self.fmt_bss_ea(self.slot_addr(fid, sid));
-                        if slot_r.starts_with('a') {
-                            let _ = writeln!(self.asm, "    movea.l {ea}, {slot_r}");
-                        } else {
-                            let sf = sz_suf(sz);
-                            let _ = writeln!(self.asm, "    move.{sf} {ea}, {slot_r}");
+                    IndirectArgLoc::Stack { .. } => {
+                        if let Some(&slot_r) = self.cur_slot_regs.get(&sid) {
+                            let ea = self.fmt_bss_ea(self.slot_addr(fid, sid));
+                            if slot_r.starts_with('a') {
+                                let _ = writeln!(self.asm, "    movea.l {ea}, {slot_r}");
+                            } else {
+                                let sf = sz_suf(sz);
+                                let _ = writeln!(self.asm, "    move.{sf} {ea}, {slot_r}");
+                            }
                         }
                     }
                 }
             }
-        }
+            std::mem::replace(&mut self.asm, saved)
+        };
 
         let fn_folded_fields = regalloc::compute_fn_folded_fields(
             f,
@@ -1363,12 +1388,30 @@ impl<'a> Codegen<'a> {
         let total_uses = &use_summary.total_uses;
         let cross_bb_vals = &use_summary.cross_block_vals;
         let addr_needed_vals = &use_summary.must_be_in_ram;
+        let id_to_idx: std::collections::HashMap<BlockId, usize> = f
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.id, i))
+            .collect();
 
         self.fn_jump_tables.clear();
         let emit_order = aun_ir::cfg::compute_bb_emit_order(f);
+        let mut emitted_blocks: Vec<shrink_wrap::EmittedBlock> =
+            Vec::with_capacity(emit_order.len());
+        let mut busy_caller_regs: Vec<&'static str> = Vec::with_capacity(3);
         for (pos, &bi) in emit_order.iter().enumerate() {
             let bb = &f.blocks[bi];
             let next_bb = emit_order.get(pos + 1).map(|&nbi| f.blocks[nbi].id);
+            busy_caller_regs.clear();
+            for (&ar, bbs) in &caller_areg_live_bbs {
+                if bbs.contains(&bi) {
+                    busy_caller_regs.push(ar);
+                }
+            }
+            if slot_uses_caller_d2 || caller_d2_live_bbs.contains(&bi) {
+                busy_caller_regs.push("d2");
+            }
             let fused_bit = arith::detect_fused_bit_branch(
                 self.program,
                 bb,
@@ -1448,6 +1491,7 @@ impl<'a> Codegen<'a> {
                 &bb_folded_cands,
                 &bb_index_cands,
                 &self.cur_slot_regs,
+                &busy_caller_regs,
                 &self.fn_even_ptrs,
                 |v| self.val_size(fid, v),
             );
@@ -1485,7 +1529,8 @@ impl<'a> Codegen<'a> {
                     self.cur_folded_fields.entry(fv).or_insert(pair);
                 }
             }
-            let _ = writeln!(self.asm, "{lbl}_bb{}:", bb.id);
+            let saved_fn_asm = std::mem::take(&mut self.asm);
+            let jt_start = self.fn_jump_tables.len();
             let mut ii = 0usize;
             while ii < emit_end {
                 let inst = &bb.insts[ii];
@@ -1581,24 +1626,53 @@ impl<'a> Codegen<'a> {
                 }
                 ii += 1;
             }
-            if let Some((callee_fid, args)) = tail_call {
-                self.emit_tail_call(fid, callee_fid, args);
+            let body_asm = std::mem::take(&mut self.asm);
+            let term = if let Some((callee_fid, args)) = tail_call {
+                self.emit_tail_call_args(fid, callee_fid, args);
+                shrink_wrap::EmittedTerm::TailCall {
+                    args_asm: std::mem::take(&mut self.asm),
+                    target_lbl: fn_label(self.program, callee_fid),
+                }
             } else {
-                self.emit_term(
+                self.build_emitted_term(
                     fid,
                     &lbl,
                     bb.id,
                     next_bb,
                     &bb.term,
+                    &id_to_idx,
                     &phi_copies,
                     fused_cmp,
                     fused_bit,
-                );
-            }
+                )
+            };
+            self.asm = saved_fn_asm;
+            let jt_asm = self.fn_jump_tables[jt_start..].to_string();
+            emitted_blocks.push(shrink_wrap::EmittedBlock {
+                bi,
+                bb_id: bb.id,
+                body_asm,
+                term,
+                jt_asm,
+            });
             self.bb_val_regs.clear();
             self.bb_dst_regs.clear();
             self.cur_folded_index_addrs.clear();
         }
+        let mut out_asm = std::mem::take(&mut self.asm);
+        let saved_regs = self.cur_saved_regs.clone();
+        shrink_wrap::stitch_function(
+            &mut out_asm,
+            f,
+            &lbl,
+            is_rte_isr,
+            &a5_init_asm,
+            &saved_regs,
+            &entry_param_asm,
+            &emitted_blocks,
+            |prefix| self.fresh_lbl(prefix),
+        );
+        self.asm = out_asm;
         if !self.fn_jump_tables.is_empty() {
             self.asm.push_str(&self.fn_jump_tables);
             self.fn_jump_tables.clear();
@@ -1622,38 +1696,38 @@ impl<'a> Codegen<'a> {
         }
     }
 
-    pub(super) fn emit_epilogue_restore(&mut self) {
-        if self.cur_saved_regs.len() >= 3 {
-            let list = regalloc::format_movem_reglist(&self.cur_saved_regs);
-            let _ = writeln!(self.asm, "    movem.l (sp)+, {list}");
-        } else {
-            for &r in self.cur_saved_regs.iter().rev() {
-                if r.starts_with('a') {
-                    let _ = writeln!(self.asm, "    movea.l (sp)+, {r}");
-                } else {
-                    let _ = writeln!(self.asm, "    move.l (sp)+, {r}");
-                }
-            }
-        }
+    fn capture_phi_moves(
+        &mut self,
+        fid: u32,
+        from: BlockId,
+        to: BlockId,
+        phi_copies: &PhiCopyMap,
+    ) -> String {
+        let saved = std::mem::take(&mut self.asm);
+        self.emit_phi_moves(fid, from, to, phi_copies);
+        std::mem::replace(&mut self.asm, saved)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn emit_term(
+    fn build_emitted_term(
         &mut self,
         fid: u32,
         fn_lbl: &str,
         bb_id: BlockId,
         next_bb: Option<BlockId>,
         term: &Terminator,
+        id_to_idx: &std::collections::HashMap<BlockId, usize>,
         phi_copies: &PhiCopyMap,
         fused_cmp: Option<(IrBinOp, &IrType, ValueId, ValueId)>,
         fused_bit: Option<arith::FusedBitBranch>,
-    ) {
+    ) -> shrink_wrap::EmittedTerm {
         match term {
             Terminator::Goto(target) => {
-                self.emit_phi_moves(fid, bb_id, *target, phi_copies);
-                if next_bb != Some(*target) {
-                    let _ = writeln!(self.asm, "    bra {fn_lbl}_bb{target}");
+                let phi_asm = self.capture_phi_moves(fid, bb_id, *target, phi_copies);
+                shrink_wrap::EmittedTerm::Goto {
+                    target_bi: id_to_idx[target],
+                    target_id: *target,
+                    phi_asm,
                 }
             }
             Terminator::Branch {
@@ -1661,12 +1735,19 @@ impl<'a> Codegen<'a> {
                 then_bb,
                 else_bb,
             } => {
-                let has_then_phi = phi_copies
-                    .get(&(bb_id, *then_bb))
-                    .is_some_and(|v| !v.is_empty());
-                let has_else_phi = phi_copies
-                    .get(&(bb_id, *else_bb))
-                    .is_some_and(|v| !v.is_empty());
+                if fused_bit.is_none()
+                    && fused_cmp.is_none()
+                    && let Some(&(c, _)) = self.fn_consts.get(cond)
+                {
+                    let taken = if c != 0 { *then_bb } else { *else_bb };
+                    let phi_asm = self.capture_phi_moves(fid, bb_id, taken, phi_copies);
+                    return shrink_wrap::EmittedTerm::Goto {
+                        target_bi: id_to_idx[&taken],
+                        target_id: taken,
+                        phi_asm,
+                    };
+                }
+                let saved = std::mem::take(&mut self.asm);
                 let (br_true, br_false) = if let Some(fb) = fused_bit {
                     self.emit_fused_bit_branch(fid, fb)
                 } else if let Some((op, ty, lhs, rhs)) = fused_cmp {
@@ -1706,40 +1787,28 @@ impl<'a> Codegen<'a> {
                         (IrBinOp::Ge, true) => ("bge", "blt"),
                         _ => unreachable!(),
                     }
-                } else if let Some(&(c, _)) = self.fn_consts.get(cond) {
-                    let taken = if c != 0 { *then_bb } else { *else_bb };
-                    self.emit_phi_moves(fid, bb_id, taken, phi_copies);
-                    if next_bb != Some(taken) {
-                        let _ = writeln!(self.asm, "    bra {fn_lbl}_bb{taken}");
-                    }
-                    return;
                 } else {
                     let c_ea = self.val_ea(fid, *cond);
                     let _ = writeln!(self.asm, "    tst.b {c_ea}");
                     ("bne", "beq")
                 };
-                if !has_then_phi && !has_else_phi {
-                    if next_bb == Some(*then_bb) {
-                        let _ = writeln!(self.asm, "    {br_false} {fn_lbl}_bb{else_bb}");
-                    } else if next_bb == Some(*else_bb) {
-                        let _ = writeln!(self.asm, "    {br_true} {fn_lbl}_bb{then_bb}");
-                    } else {
-                        let _ = writeln!(self.asm, "    {br_false} {fn_lbl}_bb{else_bb}");
-                        let _ = writeln!(self.asm, "    bra {fn_lbl}_bb{then_bb}");
-                    }
-                } else {
-                    let else_lbl = self.fresh_lbl("br");
-                    let _ = writeln!(self.asm, "    {br_false} {else_lbl}");
-                    self.emit_phi_moves(fid, bb_id, *then_bb, phi_copies);
-                    let _ = writeln!(self.asm, "    bra {fn_lbl}_bb{then_bb}");
-                    let _ = writeln!(self.asm, "{else_lbl}:");
-                    self.emit_phi_moves(fid, bb_id, *else_bb, phi_copies);
-                    if next_bb != Some(*else_bb) {
-                        let _ = writeln!(self.asm, "    bra {fn_lbl}_bb{else_bb}");
-                    }
+                let cmp_asm = std::mem::replace(&mut self.asm, saved);
+                let then_phi_asm = self.capture_phi_moves(fid, bb_id, *then_bb, phi_copies);
+                let else_phi_asm = self.capture_phi_moves(fid, bb_id, *else_bb, phi_copies);
+                shrink_wrap::EmittedTerm::Branch {
+                    cmp_asm,
+                    br_true,
+                    br_false,
+                    then_bi: id_to_idx[then_bb],
+                    then_id: *then_bb,
+                    then_phi_asm,
+                    else_bi: id_to_idx[else_bb],
+                    else_id: *else_bb,
+                    else_phi_asm,
                 }
             }
             Terminator::Return(val_opt) => {
+                let saved = std::mem::take(&mut self.asm);
                 if let Some(v) = val_opt {
                     let ret_ty = &self.program.functions[fid as usize].ret_ty;
                     let ret_sz = type_size(self.program, ret_ty);
@@ -1750,25 +1819,20 @@ impl<'a> Codegen<'a> {
                         self.emit_copy_bytes(self.layout.ret_buf_addr, src, ret_sz);
                     }
                 }
-                if self.layout.rte_isrs.contains(&(fid as usize)) {
-                    let _ = writeln!(self.asm, "    movem.l (sp)+, d0-d7/a0-a6");
-                    let _ = writeln!(self.asm, "    rte");
-                } else {
-                    self.emit_epilogue_restore();
-                    let _ = writeln!(self.asm, "    rts");
+                let ret_val_asm = std::mem::replace(&mut self.asm, saved);
+                shrink_wrap::EmittedTerm::Return {
+                    ret_val_asm,
+                    is_rte_isr: self.layout.rte_isrs.contains(&(fid as usize)),
                 }
             }
-            Terminator::Unreachable => {
-                if self.layout.rte_isrs.contains(&(fid as usize)) {
-                    let _ = writeln!(self.asm, "    movem.l (sp)+, d0-d7/a0-a6");
-                    let _ = writeln!(self.asm, "    rte");
-                } else {
-                    self.emit_epilogue_restore();
-                    let _ = writeln!(self.asm, "    rts");
-                }
-            }
+            Terminator::Unreachable => shrink_wrap::EmittedTerm::Unreachable {
+                is_rte_isr: self.layout.rte_isrs.contains(&(fid as usize)),
+            },
             Terminator::Switch(sw) => {
+                let saved = std::mem::take(&mut self.asm);
                 self.emit_switch(fid, fn_lbl, bb_id, next_bb, sw, phi_copies);
+                let raw_asm = std::mem::replace(&mut self.asm, saved);
+                shrink_wrap::EmittedTerm::Switch { raw_asm }
             }
         }
     }

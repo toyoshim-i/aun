@@ -207,6 +207,13 @@ pub struct CrossBlockRegAllocPolicy {
     pub boost_likely_service_loop_objs: bool,
     /// Strongly prioritize loop-carried mutable slots in large multi-block loops (`body >= 12`).
     pub boost_large_loop_carried_slots: bool,
+    /// Prefer caller-saved colors over callee-saved colors for non-call-crossing objects even
+    /// in leaf functions (eliminates prologue/epilogue stack save/restore overhead, #1010).
+    pub prefer_caller_saved: bool,
+    /// When `true`, direct `Call` / `StateDispatch` argument setup preserves caller-saved
+    /// registers until the call executes, so an object that dies AT a `Call` / `StateDispatch`
+    /// (e.g. a tail-call argument) does not count as crossing the call (#1010).
+    pub caller_saved_survives_call_args: bool,
 }
 
 impl CrossBlockRegAllocPolicy {
@@ -218,19 +225,30 @@ impl CrossBlockRegAllocPolicy {
                 floor_cold_nested_loop_weight: false,
                 boost_likely_service_loop_objs: true,
                 boost_large_loop_carried_slots: false,
+                prefer_caller_saved: false,
+                caller_saved_survives_call_args: false,
             },
             TargetArch::Pi32v2 => Self {
                 caller_saved_clobber_reg: None,
                 floor_cold_nested_loop_weight: true,
                 boost_likely_service_loop_objs: false,
                 boost_large_loop_carried_slots: true,
+                prefer_caller_saved: false,
+                caller_saved_survives_call_args: false,
+            },
+            TargetArch::M68k => Self {
+                caller_saved_clobber_reg: None,
+                floor_cold_nested_loop_weight: false,
+                boost_likely_service_loop_objs: false,
+                boost_large_loop_carried_slots: false,
+                prefer_caller_saved: true,
+                caller_saved_survives_call_args: true,
             },
             TargetArch::Z80
             | TargetArch::Mcs51
             | TargetArch::Mos6502
             | TargetArch::Wdc65816
             | TargetArch::Spc700
-            | TargetArch::M68k
             | TargetArch::I8086
             | TargetArch::Aarch64
             | TargetArch::Wasm32 => Self {
@@ -238,6 +256,8 @@ impl CrossBlockRegAllocPolicy {
                 floor_cold_nested_loop_weight: false,
                 boost_likely_service_loop_objs: false,
                 boost_large_loop_carried_slots: false,
+                prefer_caller_saved: false,
+                caller_saved_survives_call_args: false,
             },
         }
     }
@@ -336,6 +356,37 @@ pub fn allocate_cross_block_regs_excluding_slots(
         0,
         policy,
         Some(excluded_slots),
+        &|_| false,
+    )
+}
+
+/// Runs function-wide cross-block register allocation with `callee_saved_regs` callee-saved
+/// colors (`0..callee_saved_regs`) plus `caller_saved_regs` caller-saved colors
+/// (`callee_saved_regs..callee_saved_regs + caller_saved_regs`), excluding `excluded_slots`
+/// and treating any instruction matching `is_extra_clobber` as clobbering caller-saved regs
+/// (#1010).
+#[allow(clippy::too_many_arguments)]
+pub fn allocate_cross_block_regs_with_caller_saved_excluding_slots(
+    program: &IrProgram,
+    func: &IrFunction,
+    val_sizes: &HashMap<ValueId, u16>,
+    max_scalar_bytes: u16,
+    callee_saved_regs: u8,
+    caller_saved_regs: u8,
+    excluded_slots: &HashSet<SlotId>,
+    is_extra_clobber: &dyn Fn(&IrInst) -> bool,
+) -> CrossBlockRegAlloc {
+    let policy = CrossBlockRegAllocPolicy::for_arch(program.target_arch());
+    allocate_cross_block_regs_impl(
+        program,
+        func,
+        val_sizes,
+        max_scalar_bytes,
+        callee_saved_regs,
+        caller_saved_regs,
+        policy,
+        Some(excluded_slots),
+        is_extra_clobber,
     )
 }
 
@@ -358,6 +409,7 @@ pub fn allocate_cross_block_regs_with_policy(
         caller_saved_regs,
         policy,
         None,
+        &|_| false,
     )
 }
 
@@ -371,6 +423,7 @@ fn allocate_cross_block_regs_impl(
     caller_saved_regs: u8,
     policy: CrossBlockRegAllocPolicy,
     excluded_slots: Option<&HashSet<SlotId>>,
+    is_extra_clobber: &dyn Fn(&IrInst) -> bool,
 ) -> CrossBlockRegAlloc {
     let num_regs = callee_saved_regs.saturating_add(caller_saved_regs);
     if num_regs == 0 || func.blocks.is_empty() {
@@ -946,21 +999,35 @@ fn allocate_cross_block_regs_impl(
                     && let Some(&last_u) = last_use_in_bb.get(dst)
                     && bb.insts[ii + 1..last_u.min(bb.insts.len())]
                         .iter()
-                        .any(|i| is_caller_saved_clobber_inst(i, policy.caller_saved_clobber_reg))
+                        .any(|i| {
+                            is_caller_saved_clobber_inst(i, policy.caller_saved_clobber_reg)
+                                || is_extra_clobber(i)
+                        })
                 {
                     crosses_call[*so] = true;
                 }
-                // Also protect `LoadLocal(slot)` consumed BY the clobbering instruction itself.
+                // Also protect `LoadLocal(slot)` consumed BY the clobbering instruction itself
+                // unless the target's call-arg setup safely reads caller-saved inputs before
+                // clobbering (`Call` / `StateDispatch` under `caller_saved_survives_call_args`).
                 if let IrInst::LoadLocal { dst, slot, .. } = inst
                     && let Some(Some(so)) = slot_to_obj.get(*slot as usize)
                     && let Some(&last_u) = last_use_in_bb.get(dst)
                     && last_u < bb.insts.len()
-                    && is_caller_saved_clobber_inst(
-                        &bb.insts[last_u],
-                        policy.caller_saved_clobber_reg,
-                    )
                 {
-                    crosses_call[*so] = true;
+                    let last_inst = &bb.insts[last_u];
+                    let safe_call_arg = policy.caller_saved_survives_call_args
+                        && matches!(
+                            last_inst,
+                            IrInst::Call { .. } | IrInst::StateDispatch { .. }
+                        );
+                    if !safe_call_arg
+                        && (is_caller_saved_clobber_inst(
+                            last_inst,
+                            policy.caller_saved_clobber_reg,
+                        ) || is_extra_clobber(last_inst))
+                    {
+                        crosses_call[*so] = true;
+                    }
                 }
             }
         }
@@ -971,7 +1038,10 @@ fn allocate_cross_block_regs_impl(
             }
             let d_opt = inst_def_obj(inst, &slot_to_obj, &val_to_obj);
             let clobbers_caller = caller_saved_regs > 0
-                && is_caller_saved_clobber_inst(inst, policy.caller_saved_clobber_reg);
+                && (is_caller_saved_clobber_inst(inst, policy.caller_saved_clobber_reg)
+                    || is_extra_clobber(inst));
+            let safe_call_arg = policy.caller_saved_survives_call_args
+                && matches!(inst, IrInst::Call { .. } | IrInst::StateDispatch { .. });
             if clobbers_caller {
                 live.for_each_set(|o| crosses_call[o] = true);
                 if let Some(d) = d_opt {
@@ -1024,12 +1094,13 @@ fn allocate_cross_block_regs_impl(
             inst.for_each_use(|v| {
                 if let Some(&o) = val_to_obj.get(&v) {
                     live.insert(o);
-                    if clobbers_caller {
+                    if clobbers_caller && !safe_call_arg {
                         crosses_call[o] = true;
                     }
                 }
             });
             if clobbers_caller
+                && !safe_call_arg
                 && let IrInst::LoadLocal { slot, .. } = inst
                 && let Some(Some(o)) = slot_to_obj.get(*slot as usize)
             {
@@ -1467,11 +1538,14 @@ fn allocate_cross_block_regs_impl(
                     }
                 }
             });
-            // When the function has call-crossing objects, prefer caller-saved colors for
-            // call-free values so callee-saved registers remain available for call-crossing
-            // loop variables (#667). Otherwise keep low/callee-saved colors first.
+            // Prefer caller-saved colors for call-free values whenever `prefer_caller_saved` is
+            // set (#1010) or when the function also has call-crossing objects (#667), keeping
+            // callee-saved registers free and eliminating prologue/epilogue stack saves.
             let pick_from = |avoid: u32| -> Option<u8> {
-                if has_call_crossing && !crosses_call[u] && caller_saved_regs > 0 {
+                if (has_call_crossing || policy.prefer_caller_saved)
+                    && !crosses_call[u]
+                    && caller_saved_regs > 0
+                {
                     for c in callee_saved_regs..num_regs {
                         if (forbidden & (1u32 << c)) == 0 && (avoid & (1u32 << c)) == 0 {
                             return Some(c);

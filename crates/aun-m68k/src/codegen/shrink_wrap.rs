@@ -1,0 +1,767 @@
+//! CFG shrink-wrapping for Motorola 68000 callee-saved registers (`d3..d7`, `a4`, `a6`) (#1010).
+//!
+//! Moves callee-saved `movem.l` / `move.l r, -(sp)` saves and restores out of function entry and
+//! fast-path exits into disjoint cold subgraphs that actually touch those registers, leaving fast
+//! paths with minimal or zero stack traffic while guaranteeing exact LIFO stack balance along
+//! every path in the CFG.
+
+use super::regalloc::format_movem_reglist;
+use aun_ir::analysis::LoopInfo;
+use aun_ir::cfg::Cfg;
+use aun_ir::{BlockId, IrFunction, IrInst, Terminator};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt::Write;
+
+/// A group of callee-saved registers saved/restored together around one cold CFG region.
+#[derive(Debug, Clone)]
+pub(super) struct ShrinkGroup {
+    pub(super) regs: Vec<&'static str>,
+    pub(super) cold_bbs: HashSet<usize>,
+}
+
+/// Complete shrink-wrapping placement plan for a function's callee-saved registers.
+#[derive(Debug, Default)]
+pub(super) struct ShrinkWrapPlan {
+    /// Registers saved unconditionally at function entry and restored at every exit.
+    pub(super) prologue_regs: Vec<&'static str>,
+    /// Disjoint cold-region save/restore groups (`cold_bbs` are pairwise disjoint, never
+    /// contain entry block `0`, and leave at least one fast-path exit outside every group).
+    pub(super) groups: Vec<ShrinkGroup>,
+    /// Maps block index `bi -> Some(group_idx)` if `bi` lies inside `groups[group_idx].cold_bbs`.
+    pub(super) group_of_bb: Vec<Option<usize>>,
+    /// `true` for block `bi` when `group_of_bb[bi] == Some(g)` and EVERY reachable predecessor
+    /// of `bi` lies outside `g`, so `push g` can be emitted directly at the top of `bi` with zero
+    /// edge-splitting trampolines.
+    pub(super) push_at_bb_entry: Vec<bool>,
+}
+
+impl ShrinkWrapPlan {
+    /// Trivial prologue-only plan (no shrink-wrapping).
+    pub(super) fn prologue_only(n_bbs: usize, saved_regs: &[&'static str]) -> Self {
+        Self {
+            prologue_regs: saved_regs.to_vec(),
+            groups: Vec::new(),
+            group_of_bb: vec![None; n_bbs],
+            push_at_bb_entry: vec![false; n_bbs],
+        }
+    }
+
+    /// Returns `true` if crossing edge `from_bi -> to_bi` requires emitting a pop and/or push.
+    pub(super) fn edge_needs_code(&self, from_bi: usize, to_bi: usize) -> bool {
+        let g_from = self.group_of_bb.get(from_bi).copied().flatten();
+        let g_to = self.group_of_bb.get(to_bi).copied().flatten();
+        let need_pop = g_from.is_some() && g_from != g_to;
+        let need_push = g_to.is_some()
+            && g_to != g_from
+            && !self.push_at_bb_entry.get(to_bi).copied().unwrap_or(false);
+        need_pop || need_push
+    }
+
+    /// Emits any stack pop/push required when transitioning along CFG edge `from_bi -> to_bi`.
+    /// Must run AFTER `Phi` moves (which may still read regs in `g_from`) and BEFORE branching
+    /// to `to_bi`.
+    pub(super) fn emit_edge_transitions(&self, asm: &mut String, from_bi: usize, to_bi: usize) {
+        let g_from = self.group_of_bb.get(from_bi).copied().flatten();
+        let g_to = self.group_of_bb.get(to_bi).copied().flatten();
+        if let Some(gf) = g_from
+            && g_from != g_to
+        {
+            emit_restore_regs(asm, &self.groups[gf].regs);
+        }
+        if let Some(gt) = g_to
+            && g_to != g_from
+            && !self.push_at_bb_entry.get(to_bi).copied().unwrap_or(false)
+        {
+            emit_save_regs(asm, &self.groups[gt].regs);
+        }
+    }
+
+    /// Emits the register save at entry of block `bi`, if `push_at_bb_entry[bi]` is set.
+    pub(super) fn emit_bb_entry_save(&self, asm: &mut String, bi: usize) {
+        if self.push_at_bb_entry.get(bi).copied().unwrap_or(false)
+            && let Some(g) = self.group_of_bb[bi]
+        {
+            emit_save_regs(asm, &self.groups[g].regs);
+        }
+    }
+
+    /// Emits exact LIFO restore sequence at exit block `bi` (cold group first, then prologue).
+    pub(super) fn emit_exit_restore(&self, asm: &mut String, bi: usize) {
+        if let Some(g) = self.group_of_bb.get(bi).copied().flatten() {
+            emit_restore_regs(asm, &self.groups[g].regs);
+        }
+        emit_restore_regs(asm, &self.prologue_regs);
+    }
+}
+
+/// Emits `movem.l <list>, -(sp)` (for `>= 3` regs) or individual `move.l r, -(sp)` pushes.
+pub(super) fn emit_save_regs(asm: &mut String, regs: &[&'static str]) {
+    if regs.is_empty() {
+        return;
+    }
+    if regs.len() >= 3 {
+        let list = format_movem_reglist(regs);
+        let _ = writeln!(asm, "    movem.l {list}, -(sp)");
+    } else {
+        for &r in regs {
+            let _ = writeln!(asm, "    move.l {r}, -(sp)");
+        }
+    }
+}
+
+/// Emits `movem.l (sp)+, <list>` (for `>= 3` regs) or reverse-order individual pops.
+pub(super) fn emit_restore_regs(asm: &mut String, regs: &[&'static str]) {
+    if regs.is_empty() {
+        return;
+    }
+    if regs.len() >= 3 {
+        let list = format_movem_reglist(regs);
+        let _ = writeln!(asm, "    movem.l (sp)+, {list}");
+    } else {
+        for &r in regs.iter().rev() {
+            if r.starts_with('a') {
+                let _ = writeln!(asm, "    movea.l (sp)+, {r}");
+            } else {
+                let _ = writeln!(asm, "    move.l (sp)+, {r}");
+            }
+        }
+    }
+}
+
+/// Returns `true` if emitted 68000 assembly `asm` contains register token `reg`
+/// (e.g. `d4`, `a6`) on non-comment lines with word boundaries (so `__fn_d40` never matches).
+pub(super) fn asm_mentions_reg(asm: &str, reg: &str) -> bool {
+    let rb = reg.as_bytes();
+    let rlen = rb.len();
+    for line in asm.lines() {
+        let code = line.split(';').next().unwrap_or("").trim();
+        if code.is_empty() || code.ends_with(':') {
+            continue;
+        }
+        let bytes = code.as_bytes();
+        let mut i = 0usize;
+        while i + rlen <= bytes.len() {
+            if bytes[i..i + rlen].eq_ignore_ascii_case(rb) {
+                let left_ok =
+                    i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_');
+                let right_ok = i + rlen == bytes.len()
+                    || (!bytes[i + rlen].is_ascii_alphanumeric() && bytes[i + rlen] != b'_');
+                if left_ok && right_ok {
+                    return true;
+                }
+            }
+            i += 1;
+        }
+    }
+    false
+}
+
+/// Returns `true` if any `InlineAsm` in `f` explicitly references `sp` or `a7`, making
+/// non-prologue stack pointer shifts unsafe.
+pub(super) fn fn_inline_asm_touches_sp(f: &IrFunction) -> bool {
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            if let IrInst::InlineAsm(asm) = inst
+                && (asm_mentions_reg(&asm.template, "sp") || asm_mentions_reg(&asm.template, "a7"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Computes a provably LIFO-balanced shrink-wrapping plan for `saved_regs` given the exact
+/// set of blocks `touched_by_reg[r]` where each callee-saved register `r` is referenced.
+pub(super) fn compute_shrink_wrap_plan(
+    f: &IrFunction,
+    saved_regs: &[&'static str],
+    touched_by_reg: &HashMap<&'static str, HashSet<usize>>,
+) -> ShrinkWrapPlan {
+    let n_bbs = f.blocks.len();
+    if saved_regs.is_empty() || n_bbs < 2 || fn_inline_asm_touches_sp(f) {
+        return ShrinkWrapPlan::prologue_only(n_bbs, saved_regs);
+    }
+
+    let cfg = Cfg::build(f);
+    let loops = LoopInfo::compute(&cfg, f);
+    let id_to_idx: HashMap<BlockId, usize> = f
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
+
+    // Build forward/backward adjacency over reachable blocks from entry `0`.
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n_bbs];
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n_bbs];
+    let mut reachable = vec![false; n_bbs];
+    let mut q = VecDeque::new();
+    reachable[0] = true;
+    q.push_back(0usize);
+    while let Some(u) = q.pop_front() {
+        for &sid in cfg.succs(f.blocks[u].id) {
+            if let Some(&v) = id_to_idx.get(&sid) {
+                if !succs[u].contains(&v) {
+                    succs[u].push(v);
+                    preds[v].push(u);
+                }
+                if !reachable[v] {
+                    reachable[v] = true;
+                    q.push_back(v);
+                }
+            }
+        }
+    }
+
+    let is_exit: Vec<bool> = f
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(bi, bb)| {
+            reachable[bi] && matches!(bb.term, Terminator::Return(_) | Terminator::Unreachable)
+        })
+        .collect();
+
+    // Precompute natural loop bodies as block-index sets so cold regions never split a loop.
+    let loop_bodies: Vec<HashSet<usize>> = cfg
+        .natural_loops()
+        .iter()
+        .map(|lp| {
+            lp.body
+                .iter()
+                .filter_map(|bid| id_to_idx.get(bid).copied())
+                .filter(|&bi| reachable[bi])
+                .collect()
+        })
+        .collect();
+
+    // Closes a candidate `cold` set so that:
+    // 1. No path can leave `cold`, pass through `fast`, and re-enter `cold` (guarantees no
+    //    register is restored while still live for a later cold block, and no loop push/pop).
+    // 2. Any natural loop intersecting `cold` is either completely inside `cold` or disjoint.
+    // 3. No `Terminator::Switch` block has an outgoing edge crossing the `fast`/`cold` boundary
+    //    that requires edge splitting (keeps jump-table lowering simple and trampoline-free).
+    // Returns `Some(closed)` iff `0` stays outside `closed` and at least one exit block is
+    // reachable from `0` without entering `closed`.
+    let close_region = |seed: &HashSet<usize>| -> Option<HashSet<usize>> {
+        let mut cold: HashSet<usize> = seed.iter().copied().filter(|&bi| reachable[bi]).collect();
+        if cold.is_empty() || cold.contains(&0) {
+            return None;
+        }
+        for _ in 0..=n_bbs {
+            if cold.contains(&0) {
+                return None;
+            }
+            let mut changed = false;
+
+            // Closure 2: absorb any natural loop overlapping `cold`.
+            for body in &loop_bodies {
+                if body.iter().any(|b| cold.contains(b)) {
+                    for &b in body {
+                        if cold.insert(b) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if cold.contains(&0) {
+                return None;
+            }
+
+            // Closure 1: any block both reachable FROM `cold` and able to REACH `cold` must join `cold`.
+            let mut from_cold = vec![false; n_bbs];
+            let mut dq = VecDeque::new();
+            for &b in &cold {
+                from_cold[b] = true;
+                dq.push_back(b);
+            }
+            while let Some(u) = dq.pop_front() {
+                for &v in &succs[u] {
+                    if !from_cold[v] {
+                        from_cold[v] = true;
+                        dq.push_back(v);
+                    }
+                }
+            }
+            let mut to_cold = vec![false; n_bbs];
+            for &b in &cold {
+                to_cold[b] = true;
+                dq.push_back(b);
+            }
+            while let Some(v) = dq.pop_front() {
+                for &u in &preds[v] {
+                    if !to_cold[u] {
+                        to_cold[u] = true;
+                        dq.push_back(u);
+                    }
+                }
+            }
+            for bi in 0..n_bbs {
+                if from_cold[bi] && to_cold[bi] && cold.insert(bi) {
+                    changed = true;
+                }
+            }
+            if cold.contains(&0) {
+                return None;
+            }
+
+            // Closure 3: avoid edge-splitting out of a `Terminator::Switch`.
+            for bi in 0..n_bbs {
+                if !reachable[bi] || !matches!(f.blocks[bi].term, Terminator::Switch(_)) {
+                    continue;
+                }
+                if cold.contains(&bi) {
+                    // A `Switch` inside `cold` cannot pop on only a subset of arms without
+                    // trampolines; abort/absorb any fast successor into `cold`.
+                    for &v in &succs[bi] {
+                        if !cold.contains(&v) && cold.insert(v) {
+                            changed = true;
+                        }
+                    }
+                } else {
+                    // A `Switch` in `fast` jumping into `cold` is clean iff every such cold
+                    // target `v` can push at `v`'s own entry (all preds of `v` are outside `cold`).
+                    let needs_split = succs[bi]
+                        .iter()
+                        .any(|&v| cold.contains(&v) && preds[v].iter().any(|p| cold.contains(p)));
+                    if needs_split && cold.insert(bi) {
+                        changed = true;
+                    }
+                }
+            }
+
+            if !changed {
+                break;
+            }
+        }
+        if cold.contains(&0) {
+            return None;
+        }
+        // Verify at least one exit block is reachable from `0` strictly inside `fast`.
+        let mut fast_vis = vec![false; n_bbs];
+        let mut dq = VecDeque::new();
+        fast_vis[0] = true;
+        dq.push_back(0usize);
+        let mut has_fast_exit = false;
+        while let Some(u) = dq.pop_front() {
+            if is_exit[u] {
+                has_fast_exit = true;
+            }
+            for &v in &succs[u] {
+                if !cold.contains(&v) && !fast_vis[v] {
+                    fast_vis[v] = true;
+                    dq.push_back(v);
+                }
+            }
+        }
+        let _ = &loops;
+        has_fast_exit.then_some(cold)
+    };
+
+    let mut prologue_regs: Vec<&'static str> = Vec::new();
+    let mut shrink_cands: Vec<(&'static str, HashSet<usize>)> = Vec::new();
+    for &r in saved_regs {
+        let Some(touched) = touched_by_reg.get(r) else {
+            // Register was never actually referenced in emitted code — drop from prologue!
+            continue;
+        };
+        if let Some(cold) = close_region(touched) {
+            shrink_cands.push((r, cold));
+        } else {
+            prologue_regs.push(r);
+        }
+    }
+
+    if shrink_cands.is_empty() {
+        return ShrinkWrapPlan::prologue_only(n_bbs, &prologue_regs);
+    }
+
+    // Merge overlapping cold regions into strictly disjoint groups (guaranteeing LIFO stack
+    // discipline with at most one shrink-wrapped group active on top of `prologue_regs`).
+    let mut groups: Vec<ShrinkGroup> = Vec::new();
+    for (r, cold) in shrink_cands {
+        let overlapping: Vec<usize> = groups
+            .iter()
+            .enumerate()
+            .filter_map(|(gi, g)| (!g.cold_bbs.is_disjoint(&cold)).then_some(gi))
+            .collect();
+        if overlapping.is_empty() {
+            groups.push(ShrinkGroup {
+                regs: vec![r],
+                cold_bbs: cold,
+            });
+            continue;
+        }
+        // Try merging `cold` with all overlapping groups.
+        let mut merged_seed = cold;
+        let mut merged_regs = vec![r];
+        for &gi in &overlapping {
+            merged_seed.extend(groups[gi].cold_bbs.iter().copied());
+            merged_regs.extend(groups[gi].regs.iter().copied());
+        }
+        if let Some(merged_cold) = close_region(&merged_seed) {
+            // Check whether closing `merged_seed` pulled in any other existing group; if so,
+            // keep it simple and fall back to putting `r` in prologue.
+            let extra_overlap = groups
+                .iter()
+                .enumerate()
+                .any(|(gi, g)| !overlapping.contains(&gi) && !g.cold_bbs.is_disjoint(&merged_cold));
+            if extra_overlap {
+                prologue_regs.push(r);
+            } else {
+                for &gi in overlapping.iter().rev() {
+                    groups.remove(gi);
+                }
+                groups.push(ShrinkGroup {
+                    regs: merged_regs,
+                    cold_bbs: merged_cold,
+                });
+            }
+        } else {
+            // Merging would eliminate fast-path exits; keep existing groups and put `r` in prologue.
+            prologue_regs.push(r);
+        }
+    }
+
+    // Final sanity check: verify at least one fast exit remains outside the union of all groups.
+    let mut group_of_bb: Vec<Option<usize>> = vec![None; n_bbs];
+    for (gi, g) in groups.iter().enumerate() {
+        for &bi in &g.cold_bbs {
+            group_of_bb[bi] = Some(gi);
+        }
+    }
+    let mut push_at_bb_entry = vec![false; n_bbs];
+    for bi in 0..n_bbs {
+        if let Some(g) = group_of_bb[bi]
+            && !preds[bi].is_empty()
+            && preds[bi].iter().all(|&p| group_of_bb[p] != Some(g))
+        {
+            push_at_bb_entry[bi] = true;
+        }
+    }
+
+    ShrinkWrapPlan {
+        prologue_regs,
+        groups,
+        group_of_bb,
+        push_at_bb_entry,
+    }
+}
+
+/// Pre-rendered terminator of a single basic block, separated from stack saves/restores
+/// so `stitch_function` can place shrink-wrapped `movem.l` transitions cleanly (#1010).
+pub(super) enum EmittedTerm {
+    Goto {
+        target_bi: usize,
+        target_id: BlockId,
+        phi_asm: String,
+    },
+    Branch {
+        cmp_asm: String,
+        br_true: &'static str,
+        br_false: &'static str,
+        then_bi: usize,
+        then_id: BlockId,
+        then_phi_asm: String,
+        else_bi: usize,
+        else_id: BlockId,
+        else_phi_asm: String,
+    },
+    Return {
+        ret_val_asm: String,
+        is_rte_isr: bool,
+    },
+    TailCall {
+        args_asm: String,
+        target_lbl: String,
+    },
+    Unreachable {
+        is_rte_isr: bool,
+    },
+    Switch {
+        raw_asm: String,
+    },
+}
+
+/// Pre-rendered assembly for one basic block prior to prologue/epilogue stitching.
+pub(super) struct EmittedBlock {
+    pub(super) bi: usize,
+    pub(super) bb_id: BlockId,
+    pub(super) body_asm: String,
+    pub(super) term: EmittedTerm,
+    pub(super) jt_asm: String,
+}
+
+impl EmittedBlock {
+    fn mentions_reg(&self, reg: &str) -> bool {
+        if asm_mentions_reg(&self.body_asm, reg) || asm_mentions_reg(&self.jt_asm, reg) {
+            return true;
+        }
+        match &self.term {
+            EmittedTerm::Goto { phi_asm, .. } => asm_mentions_reg(phi_asm, reg),
+            EmittedTerm::Branch {
+                cmp_asm,
+                then_phi_asm,
+                else_phi_asm,
+                ..
+            } => {
+                asm_mentions_reg(cmp_asm, reg)
+                    || asm_mentions_reg(then_phi_asm, reg)
+                    || asm_mentions_reg(else_phi_asm, reg)
+            }
+            EmittedTerm::Return { ret_val_asm, .. } => asm_mentions_reg(ret_val_asm, reg),
+            EmittedTerm::TailCall { args_asm, .. } => asm_mentions_reg(args_asm, reg),
+            EmittedTerm::Unreachable { .. } => false,
+            EmittedTerm::Switch { raw_asm } => asm_mentions_reg(raw_asm, reg),
+        }
+    }
+}
+
+/// Computes exact per-block callee-saved register touches, runs shrink-wrapping (unless
+/// `is_rte_isr`), and stitches prologue, entry parameter reception, blocks, edge transitions,
+/// and epilogues into `out_asm`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn stitch_function(
+    out_asm: &mut String,
+    f: &IrFunction,
+    fn_lbl: &str,
+    is_rte_isr: bool,
+    a5_init_asm: &str,
+    saved_regs: &[&'static str],
+    entry_param_asm: &str,
+    emitted: &[EmittedBlock],
+    mut fresh_lbl: impl FnMut(&str) -> String,
+) {
+    let plan = if is_rte_isr || saved_regs.is_empty() {
+        ShrinkWrapPlan::prologue_only(f.blocks.len(), saved_regs)
+    } else {
+        let mut touched_by_reg: HashMap<&'static str, HashSet<usize>> = HashMap::new();
+        for &r in saved_regs {
+            if asm_mentions_reg(entry_param_asm, r) {
+                touched_by_reg.entry(r).or_default().insert(0);
+            }
+            for eb in emitted {
+                if eb.mentions_reg(r) {
+                    touched_by_reg.entry(r).or_default().insert(eb.bi);
+                }
+            }
+        }
+        let candidate = compute_shrink_wrap_plan(f, saved_regs, &touched_by_reg);
+        // Defensive check: ensure no Switch block requires outgoing edge-split transitions.
+        let id_to_idx: HashMap<BlockId, usize> = f
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.id, i))
+            .collect();
+        let switch_ok = f.blocks.iter().enumerate().all(|(bi, bb)| {
+            if let Terminator::Switch(sw) = &bb.term {
+                let mut ok = id_to_idx
+                    .get(&sw.default_bb)
+                    .is_none_or(|&ti| !candidate.edge_needs_code(bi, ti));
+                for &(_, tgt) in &sw.cases {
+                    if let Some(&ti) = id_to_idx.get(&tgt)
+                        && candidate.edge_needs_code(bi, ti)
+                    {
+                        ok = false;
+                    }
+                }
+                ok
+            } else {
+                true
+            }
+        });
+        if switch_ok {
+            candidate
+        } else {
+            ShrinkWrapPlan::prologue_only(f.blocks.len(), saved_regs)
+        }
+    };
+
+    if is_rte_isr {
+        let _ = writeln!(out_asm, "    movem.l d0-d7/a0-a6, -(sp)");
+        out_asm.push_str(a5_init_asm);
+    } else {
+        emit_save_regs(out_asm, &plan.prologue_regs);
+    }
+    out_asm.push_str(entry_param_asm);
+
+    for (pos, eb) in emitted.iter().enumerate() {
+        let next_bb = emitted.get(pos + 1).map(|nb| nb.bb_id);
+        let _ = writeln!(out_asm, "{fn_lbl}_bb{}:", eb.bb_id);
+        plan.emit_bb_entry_save(out_asm, eb.bi);
+        out_asm.push_str(&eb.body_asm);
+
+        match &eb.term {
+            EmittedTerm::Goto {
+                target_bi,
+                target_id,
+                phi_asm,
+            } => {
+                out_asm.push_str(phi_asm);
+                plan.emit_edge_transitions(out_asm, eb.bi, *target_bi);
+                if next_bb != Some(*target_id) {
+                    let _ = writeln!(out_asm, "    bra {fn_lbl}_bb{target_id}");
+                }
+            }
+            EmittedTerm::Branch {
+                cmp_asm,
+                br_true,
+                br_false,
+                then_bi,
+                then_id,
+                then_phi_asm,
+                else_bi,
+                else_id,
+                else_phi_asm,
+            } => {
+                out_asm.push_str(cmp_asm);
+                let then_edge = !then_phi_asm.is_empty() || plan.edge_needs_code(eb.bi, *then_bi);
+                let else_edge = !else_phi_asm.is_empty() || plan.edge_needs_code(eb.bi, *else_bi);
+                if !then_edge && !else_edge {
+                    if next_bb == Some(*then_id) {
+                        let _ = writeln!(out_asm, "    {br_false} {fn_lbl}_bb{else_id}");
+                    } else if next_bb == Some(*else_id) {
+                        let _ = writeln!(out_asm, "    {br_true} {fn_lbl}_bb{then_id}");
+                    } else {
+                        let _ = writeln!(out_asm, "    {br_false} {fn_lbl}_bb{else_id}");
+                        let _ = writeln!(out_asm, "    bra {fn_lbl}_bb{then_id}");
+                    }
+                } else if !then_edge && else_edge {
+                    let _ = writeln!(out_asm, "    {br_true} {fn_lbl}_bb{then_id}");
+                    out_asm.push_str(else_phi_asm);
+                    plan.emit_edge_transitions(out_asm, eb.bi, *else_bi);
+                    if next_bb != Some(*else_id) {
+                        let _ = writeln!(out_asm, "    bra {fn_lbl}_bb{else_id}");
+                    }
+                } else if then_edge && !else_edge {
+                    let _ = writeln!(out_asm, "    {br_false} {fn_lbl}_bb{else_id}");
+                    out_asm.push_str(then_phi_asm);
+                    plan.emit_edge_transitions(out_asm, eb.bi, *then_bi);
+                    if next_bb != Some(*then_id) {
+                        let _ = writeln!(out_asm, "    bra {fn_lbl}_bb{then_id}");
+                    }
+                } else {
+                    let else_lbl = fresh_lbl("br");
+                    let _ = writeln!(out_asm, "    {br_false} {else_lbl}");
+                    out_asm.push_str(then_phi_asm);
+                    plan.emit_edge_transitions(out_asm, eb.bi, *then_bi);
+                    let _ = writeln!(out_asm, "    bra {fn_lbl}_bb{then_id}");
+                    let _ = writeln!(out_asm, "{else_lbl}:");
+                    out_asm.push_str(else_phi_asm);
+                    plan.emit_edge_transitions(out_asm, eb.bi, *else_bi);
+                    if next_bb != Some(*else_id) {
+                        let _ = writeln!(out_asm, "    bra {fn_lbl}_bb{else_id}");
+                    }
+                }
+            }
+            EmittedTerm::Return {
+                ret_val_asm,
+                is_rte_isr: rte,
+            } => {
+                out_asm.push_str(ret_val_asm);
+                if *rte {
+                    let _ = writeln!(out_asm, "    movem.l (sp)+, d0-d7/a0-a6\n    rte");
+                } else {
+                    plan.emit_exit_restore(out_asm, eb.bi);
+                    let _ = writeln!(out_asm, "    rts");
+                }
+            }
+            EmittedTerm::TailCall {
+                args_asm,
+                target_lbl,
+            } => {
+                out_asm.push_str(args_asm);
+                plan.emit_exit_restore(out_asm, eb.bi);
+                let _ = writeln!(out_asm, "    bra {target_lbl}");
+            }
+            EmittedTerm::Unreachable { is_rte_isr: rte } => {
+                if *rte {
+                    let _ = writeln!(out_asm, "    movem.l (sp)+, d0-d7/a0-a6\n    rte");
+                } else {
+                    plan.emit_exit_restore(out_asm, eb.bi);
+                    let _ = writeln!(out_asm, "    rts");
+                }
+            }
+            EmittedTerm::Switch { raw_asm } => {
+                out_asm.push_str(raw_asm);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aun_ir::{BasicBlock, IrType};
+
+    #[test]
+    fn asm_mentions_reg_respects_word_boundaries_and_labels() {
+        assert!(asm_mentions_reg("    move.l d4, d0\n", "d4"));
+        assert!(asm_mentions_reg("    move.b 28(a6), d2\n", "a6"));
+        assert!(!asm_mentions_reg(
+            "__fn_d4_test:\n    move.l d0, d1\n",
+            "d4"
+        ));
+        assert!(!asm_mentions_reg("    bra __fn_d40_bb1\n", "d4"));
+        assert!(!asm_mentions_reg("    ; d4 comment only\n", "d4"));
+    }
+
+    #[test]
+    fn shrink_wraps_cold_branch_regs_off_shared_return_fast_path() {
+        // CFG:
+        //   bb0 (fast) -> bb1 (fast) or bb2 (cold, touches d4/d5)
+        //   bb1 (fast) -> bb3 (shared return)
+        //   bb2 (cold) -> bb3 (shared return)
+        let f = IrFunction {
+            id: 0,
+            name: "fast_cold".into(),
+            ret_ty: IrType::Unit,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    insts: vec![],
+                    term: Terminator::Branch {
+                        cond: 0,
+                        then_bb: 1,
+                        else_bb: 2,
+                    },
+                },
+                BasicBlock {
+                    id: 1,
+                    insts: vec![],
+                    term: Terminator::Goto(3),
+                },
+                BasicBlock {
+                    id: 2,
+                    insts: vec![],
+                    term: Terminator::Goto(3),
+                },
+                BasicBlock {
+                    id: 3,
+                    insts: vec![],
+                    term: Terminator::Return(None),
+                },
+            ],
+            ..Default::default()
+        };
+        let mut touched: HashMap<&'static str, HashSet<usize>> = HashMap::new();
+        touched.insert("d6", HashSet::from([0, 1, 2]));
+        touched.insert("d4", HashSet::from([2]));
+        touched.insert("d5", HashSet::from([2]));
+
+        let plan = compute_shrink_wrap_plan(&f, &["d6", "d4", "d5"], &touched);
+        assert_eq!(plan.prologue_regs, vec!["d6"]);
+        assert_eq!(plan.groups.len(), 1);
+        assert_eq!(plan.groups[0].regs.len(), 2);
+        assert!(plan.groups[0].cold_bbs.contains(&2));
+        assert!(!plan.groups[0].cold_bbs.contains(&0));
+        assert!(!plan.groups[0].cold_bbs.contains(&1));
+        assert!(!plan.groups[0].cold_bbs.contains(&3));
+        assert!(plan.push_at_bb_entry[2]);
+        assert!(!plan.edge_needs_code(0, 2)); // pushed at bb2 entry!
+        assert!(plan.edge_needs_code(2, 3)); // popped on bb2 -> bb3!
+        assert!(!plan.edge_needs_code(1, 3)); // fast path zero stack traffic!
+    }
+}

@@ -33,9 +33,9 @@ fn clobbers_a5(
 }
 
 impl Codegen<'_> {
-    /// Emits a direct tail call (`bra {target}`) after passing arguments and restoring any
-    /// callee-saved registers (which never clobbers `d0..d2` argument registers) (#1004).
-    pub(super) fn emit_tail_call(&mut self, fid: u32, func: u32, args: &[ValueId]) {
+    /// Emits argument setup for a direct tail call (`bra {target}`), leaving callee-saved
+    /// register restoration and `bra {target}` to `shrink_wrap::stitch_function` (#1004, #1010).
+    pub(super) fn emit_tail_call_args(&mut self, fid: u32, func: u32, args: &[ValueId]) {
         let callee = &self.program.functions[func as usize];
         let param_tys: Vec<IrType> = (0..args.len())
             .map(|i| callee.locals[i].ty.clone())
@@ -54,9 +54,6 @@ impl Codegen<'_> {
                 self.emit_load_val_reg(reg, fid, args[i], p_sz, is_signed_ty(&param_tys[i]));
             }
         }
-        self.emit_epilogue_restore();
-        let target = fn_label(self.program, func);
-        let _ = writeln!(self.asm, "    bra {target}");
     }
 
     pub(super) fn emit_call(

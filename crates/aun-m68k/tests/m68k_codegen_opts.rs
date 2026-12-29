@@ -435,7 +435,7 @@ fn m68k_e2e_regalloc_bits_indexed_rmw_movem_and_tail_call() {
             let w: u16 = dev_read(&mut DEV, x) as u16;
             let u: u16 = dev_read(&mut DEV, y) as u16;
             let v: u16 = dev_read(&mut DEV, z) as u16;
-            x +% y +% z +% w +% u +% v
+            a +% b +% c +% x +% y +% z +% w +% u +% v
         }
 
         #[inline(never)]
@@ -486,8 +486,8 @@ fn m68k_e2e_regalloc_bits_indexed_rmw_movem_and_tail_call() {
             dev_write(&mut DEV, 2u16, 10u8);
             dev_write(&mut DEV, 4u16, 20u8);
             dev_write(&mut DEV, 6u16, 30u8);
-            // x=2, y=4, z=6, w=10, u=20, v=30 -> sum = 72
-            if tail_leaf_forward(1u16, 2u16, 3u16) != 72u16 { return 9u16; }
+            // a=1, b=2, c=3, x=2, y=4, z=6, w=10, u=20, v=30 -> sum = 78
+            if tail_leaf_forward(1u16, 2u16, 3u16) != 78u16 { return 9u16; }
 
             0u16
         }
@@ -1015,6 +1015,187 @@ fn m68k_e2e_issue1009_propagates_even_alignment_onto_ref_params_and_protects_odd
             vm.run(500_000),
             StopReason::DosExit(0),
             "#1009 relocated execution failed at load_base=0x{load_base:08X}"
+        );
+    }
+}
+
+#[test]
+fn m68k_e2e_issue1010_prefers_caller_saved_regs_and_shrink_wraps_cold_saves() {
+    // Regression for #1010:
+    // 1. Leaf multi-block functions (`leaf_half_track`) use caller-saved `a3`/`a2`/`d2` with
+    //    zero prologue/epilogue stack traffic.
+    // 2. Fast-path + tail-call slow-path functions (`fast_mmu_read`) keep non-call-crossing
+    //    `&Mmu` and `addr` in caller-saved regs with zero `-(sp)` saves on the fast path.
+    // 3. Fast-path + cold multi-call slow-path functions (`fast_mmu_write`) shrink-wrap cold-only
+    //    callee-saved registers out of the entry prologue and fast-path exit while remaining
+    //    100% stack-balanced across repeated alternating fast/slow calls.
+    let src = r#"
+        target x68000 : m68k {
+            space Ram @ 0x000000..0x1FFFFF;
+            stack UserStack @ 0x000000..0x003FFF;
+        }
+
+        pub struct MiniMmu {
+            mode_lc: u8,
+            mode_aux: u8,
+            last_io: u16,
+            vram_sum: u16,
+            ram: [u8; 256],
+        }
+
+        static mut MINI_MMU: MiniMmu = MiniMmu {
+            mode_lc: 0u8,
+            mode_aux: 0u8,
+            last_io: 0u16,
+            vram_sum: 0u16,
+            ram: [0u8; 256],
+        };
+
+        #[inline(never)]
+        pub fn leaf_half_track(m: &MiniMmu, sel: u8) -> u8 {
+            if sel == 0u8 {
+                return m.mode_lc;
+            }
+            m.mode_aux +% m.ram[sel as u16]
+        }
+
+        #[inline(never)]
+        fn slow_io_read(addr: u16) -> u8 {
+            ((addr ^ 0xA5u16) & 0xFFu16) as u8
+        }
+
+        #[inline(never)]
+        fn slow_aux_read(addr: u16) -> u8 {
+            ((addr +% 0x11u16) & 0xFFu16) as u8
+        }
+
+        #[inline(never)]
+        pub fn fast_mmu_read(addr: u16) -> u8 {
+            if MINI_MMU.mode_lc != 0u8 {
+                return slow_aux_read(addr);
+            }
+            if addr >= 0xC000u16 {
+                return slow_io_read(addr);
+            }
+            if MINI_MMU.mode_aux != 0u8 {
+                return slow_aux_read(addr +% 1u16);
+            }
+            MINI_MMU.ram[addr & 0xFFu16]
+        }
+
+        #[inline(never)]
+        fn cold_video_step(x: u16, y: u16) -> u16 {
+            (x ^ y) +% 7u16
+        }
+
+        #[inline(never)]
+        pub fn fast_mmu_write(addr: u16, val: u8) {
+            if addr < 256u16 && MINI_MMU.mode_lc == 0u8 {
+                MINI_MMU.ram[addr] = val;
+                return;
+            }
+            // Multi-block cold path (mirrors Mmu::write_u8 video/softswitch branches) with
+            // cross-block live values across calls forcing callee-saved d4/d5/d7 that must be
+            // shrink-wrapped off the fast path above.
+            let a1: u16 = addr +% 3u16;
+            let a2: u16 = addr ^ 0x0055u16;
+            let v1: u16 = (val as u16) +% 11u16;
+            let mut acc: u16 = cold_video_step(a1, v1);
+            if (addr & 1u16) != 0u16 {
+                acc = acc +% cold_video_step(a2, a1 +% v1);
+            } else {
+                acc = acc ^ cold_video_step(a1 +% a2, v1);
+            }
+            MINI_MMU.last_io = a1 +% a2 +% v1;
+            MINI_MMU.vram_sum = MINI_MMU.vram_sum +% acc +% a1 +% a2;
+        }
+
+        pub fn main() -> u16 {
+            MINI_MMU.mode_lc = 0u8;
+            MINI_MMU.mode_aux = 0u8;
+            fast_mmu_write(10u16, 0x42u8);
+            fast_mmu_write(20u16, 0x99u8);
+            if fast_mmu_read(10u16) != 0x42u8 || fast_mmu_read(20u16) != 0x99u8 {
+                return 1u16;
+            }
+            if fast_mmu_read(0xC012u16) != ((0xC012u16 ^ 0xA5u16) & 0xFFu16) as u8 {
+                return 2u16;
+            }
+            // Exercise cold path + fast path repeatedly to verify exact LIFO stack balance.
+            fast_mmu_write(0xC010u16, 0x05u8);
+            let expected_sum: u16 = MINI_MMU.vram_sum;
+            fast_mmu_write(30u16, 0x77u8);
+            fast_mmu_write(0xC010u16, 0x05u8);
+            if MINI_MMU.ram[30] != 0x77u8 || MINI_MMU.vram_sum != expected_sum *% 2u16 {
+                return 3u16;
+            }
+            MINI_MMU.mode_lc = 5u8;
+            MINI_MMU.mode_aux = 2u8;
+            if leaf_half_track(&MINI_MMU, 0u8) != 5u8
+                || leaf_half_track(&MINI_MMU, 10u8) != (2u8 +% 0x42u8)
+            {
+                return 4u16;
+            }
+            0u16
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile #1010");
+    let mut opts = CompileOptions::release();
+    opts.x68k_exec = true;
+    opts.code_origin = 0;
+    let out = compile_m68k(&prog, opts).expect("compile #1010");
+
+    let extract_fn = |name: &str| -> &str {
+        let start = out.asm_listing.find(name).unwrap_or_else(|| {
+            panic!("missing `{name}` in listing:\n{}", out.asm_listing);
+        });
+        let rest = &out.asm_listing[start..];
+        let end = rest
+            .find("\n    .align 2")
+            .map(|off| start + off)
+            .unwrap_or(out.asm_listing.len());
+        &out.asm_listing[start..end]
+    };
+
+    // 1. Leaf function uses caller-saved regs only: zero `-(sp)` stack saves!
+    let leaf_asm = extract_fn("__fn_leaf_half_track:");
+    assert!(
+        !leaf_asm.contains("-(sp)"),
+        "#1010 leaf_half_track should use caller-saved regs with zero stack saves:\n{leaf_asm}"
+    );
+
+    // 2. Fast-path + tail-call slow-path `fast_mmu_read` has zero `-(sp)` saves!
+    let read_asm = extract_fn("__fn_fast_mmu_read:");
+    assert!(
+        !read_asm.contains("-(sp)"),
+        "#1010 fast_mmu_read should keep non-call-crossing regs in caller-saved regs:\n{read_asm}"
+    );
+
+    // 3. `fast_mmu_write`: entry prologue before `_bb0:` must NOT push cold-only callee-saved
+    //    regs (they must be shrink-wrapped into the cold branch after the fast-path guard!).
+    let write_asm = extract_fn("__fn_fast_mmu_write:");
+    let bb0_pos = write_asm
+        .find("__fn_fast_mmu_write_bb0:")
+        .expect("bb0 label in fast_mmu_write");
+    let entry_prologue = &write_asm[..bb0_pos];
+    let rest_body = &write_asm[bb0_pos..];
+    assert!(
+        !entry_prologue.contains("movem.l"),
+        "#1010 fast_mmu_write entry prologue should shrink-wrap cold movem.l off fast path:\n{write_asm}"
+    );
+    assert!(
+        rest_body.contains("-(sp)"),
+        "#1010 expected cold-path register save inside fast_mmu_write body:\n{write_asm}"
+    );
+
+    let x = out.x68k_x.as_ref().expect("x68k_x");
+    for load_base in [0x0001_0000u32, 0x0005_0000u32] {
+        let mut vm = M68kVm::new();
+        vm.load_x68k_x(x, load_base).expect("load #1010 .X");
+        assert_eq!(
+            vm.run(1_000_000),
+            StopReason::DosExit(0),
+            "#1010 relocated execution failed at load_base=0x{load_base:08X}:\n{write_asm}"
         );
     }
 }

@@ -17,17 +17,21 @@ use std::collections::{HashMap, HashSet};
 /// Callee-saved `a4` and `a6` are reserved for cross-block pointer pinning (`CrossBlockAregPlan`).
 pub(super) const SCRATCH_AREGS: [&str; 2] = ["a2", "a3"];
 
-/// Result of cross-block callee-saved address register (`a6`, `a4`) allocation for a function.
+/// Result of cross-block address register (`a3`/`a2` caller-saved, `a6`/`a4` callee-saved)
+/// allocation for a function (#993, #1010).
 #[derive(Debug, Default)]
 pub(super) struct CrossBlockAregPlan {
-    /// Non-escaped `IrType::Ref` `LocalSlot`s pinned in callee-saved `a6`/`a4`.
+    /// Non-escaped `IrType::Ref` `LocalSlot`s pinned in `a3`/`a2`/`a6`/`a4`.
     pub(super) slot_aregs: HashMap<SlotId, &'static str>,
-    /// Cross-block 4-byte pointer SSA `ValueId`s pinned in callee-saved `a6`/`a4`.
+    /// Cross-block 4-byte pointer SSA `ValueId`s pinned in `a3`/`a2`/`a6`/`a4`.
     pub(super) val_aregs: HashMap<ValueId, &'static str>,
     /// `LoadLocal` destinations zero-cost aliased to an already-pinned immutable `Ref` slot reg.
     pub(super) zero_copy_load_vals: HashSet<ValueId>,
-    /// Distinct callee-saved `An` registers used (in deterministic save order).
+    /// Distinct callee-saved `An` registers (`a6`/`a4`) used (in deterministic save order).
     pub(super) used_aregs: Vec<&'static str>,
+    /// Blocks in which each cross-block caller-saved `An` (`a2`/`a3`) is live, so `plan_bb_regs`
+    /// never clobbers it with intra-block temporaries (#1010).
+    pub(super) caller_areg_live_bbs: HashMap<&'static str, HashSet<usize>>,
 }
 
 /// Raw function-wide `FieldAddr` chain summary and immutable `Ref` parameter load mapping.
@@ -180,19 +184,152 @@ fn inst_use_allows_areg(program: &IrProgram, inst: &IrInst, v: ValueId) -> bool 
     }
 }
 
-/// Allocates callee-saved address registers (`areg_pool`, up to `["a6", "a4"]`) to hot
-/// cross-block pointer parameters (e.g. `&mut self`) and cross-block pointer SSA values,
-/// crediting transitive `FieldAddr` accesses back to their root base pointer (#993).
+/// Returns `true` if SSA value `v` (or any folded child `FieldAddr` rooted at `v`) is live
+/// across a clobbering instruction matching `is_clobber` (`survives_call_args` allows `v` to
+/// die AT a `Call`/`StateDispatch` as an argument, e.g. tail-call fast/slow paths, #1010).
+fn val_crosses_clobber(
+    f: &IrFunction,
+    ssa_live: &SsaLiveness,
+    v: ValueId,
+    child_fields: &[ValueId],
+    is_clobber: impl Fn(&IrInst) -> bool,
+    survives_call_args: impl Fn(&IrInst) -> bool,
+) -> bool {
+    let matches_v = |u: ValueId| u == v || child_fields.contains(&u);
+    for (bi, bb) in f.blocks.iter().enumerate() {
+        let mut live = ssa_live.live_out[bi].contains(&v)
+            || child_fields
+                .iter()
+                .any(|fv| ssa_live.live_out[bi].contains(fv));
+        bb.term.for_each_use(|u| {
+            if matches_v(u) {
+                live = true;
+            }
+        });
+        for inst in bb.insts.iter().rev() {
+            if matches!(inst, IrInst::Phi { .. }) {
+                continue;
+            }
+            if is_clobber(inst) {
+                if live {
+                    return true;
+                }
+                if inst.dst().is_some_and(matches_v) && !survives_call_args(inst) {
+                    return true;
+                }
+                if !survives_call_args(inst) {
+                    let mut used = false;
+                    inst.for_each_use(|u| {
+                        if matches_v(u) {
+                            used = true;
+                        }
+                    });
+                    if used {
+                        return true;
+                    }
+                }
+            }
+            if inst.dst().is_some_and(matches_v) {
+                live = false;
+            }
+            inst.for_each_use(|u| {
+                if matches_v(u) {
+                    live = true;
+                }
+            });
+        }
+    }
+    false
+}
+
+/// Returns `true` if `slot` (an unmodified immutable parameter slot) is live across any
+/// clobbering instruction, computing exact backward slot liveness in $O(|B| + |I|)$ (#1010).
+#[allow(clippy::too_many_arguments)]
+fn imm_param_slot_crosses_clobber(
+    f: &IrFunction,
+    cfg: &Cfg,
+    ssa_live: &SsaLiveness,
+    slot: SlotId,
+    load_vals: &[ValueId],
+    fields_of_root: &HashMap<ValueId, Vec<ValueId>>,
+    is_clobber: impl Fn(&IrInst) -> bool,
+    survives_call_args: impl Fn(&IrInst) -> bool,
+) -> bool {
+    let n_bbs = f.blocks.len();
+    let id_to_idx: HashMap<aun_ir::BlockId, usize> = f
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
+    let mut bb_use = vec![false; n_bbs];
+    for (bi, bb) in f.blocks.iter().enumerate() {
+        for inst in &bb.insts {
+            if matches!(inst, IrInst::LoadLocal { slot: s, .. } if *s == slot) {
+                bb_use[bi] = true;
+                break;
+            }
+        }
+    }
+    let mut live_in = bb_use.clone();
+    let mut live_out = vec![false; n_bbs];
+    loop {
+        let mut changed = false;
+        for bi in (0..n_bbs).rev() {
+            let new_out = cfg
+                .succs(f.blocks[bi].id)
+                .iter()
+                .any(|sid| id_to_idx.get(sid).is_some_and(|&si| live_in[si]));
+            if new_out && !live_out[bi] {
+                live_out[bi] = true;
+                changed = true;
+            }
+            let new_in = bb_use[bi] || live_out[bi];
+            if new_in && !live_in[bi] {
+                live_in[bi] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for (bi, bb) in f.blocks.iter().enumerate() {
+        let mut live = live_out[bi];
+        for inst in bb.insts.iter().rev() {
+            if is_clobber(inst) && live {
+                return true;
+            }
+            if matches!(inst, IrInst::LoadLocal { slot: s, .. } if *s == slot) {
+                live = true;
+            }
+        }
+    }
+    for &lv in load_vals {
+        let children = fields_of_root.get(&lv).map(Vec::as_slice).unwrap_or(&[]);
+        if val_crosses_clobber(f, ssa_live, lv, children, &is_clobber, &survives_call_args) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Allocates cross-block address registers — preferring caller-saved `caller_areg_pool`
+/// (`["a3", "a2"]`) for call-free live ranges and falling back to callee-saved `callee_areg_pool`
+/// (`["a6", "a4"]`) — to hot pointer parameters (e.g. `&mut self`) and cross-block pointer SSA
+/// values, crediting transitive `FieldAddr` accesses back to their root base pointer (#993, #1010).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn plan_cross_block_aregs(
     program: &IrProgram,
     f: &IrFunction,
-    areg_pool: &[&'static str],
+    caller_areg_pool: &[&'static str],
+    callee_areg_pool: &[&'static str],
     chains: &FieldChainSummary,
     must_be_in_ram: &HashSet<ValueId>,
     even_ptrs: &HashSet<ValueId>,
     val_size: impl Fn(ValueId) -> u16,
 ) -> CrossBlockAregPlan {
-    if areg_pool.is_empty() || f.blocks.is_empty() {
+    if (caller_areg_pool.is_empty() && callee_areg_pool.is_empty()) || f.blocks.is_empty() {
         return CrossBlockAregPlan::default();
     }
 
@@ -281,7 +418,15 @@ pub(super) fn plan_cross_block_aregs(
         },
     }
 
-    let mut cands: Vec<(u64, u32, AregCand, HashSet<usize>)> = Vec::new();
+    // Map each root base pointer to all transitive FieldAddr values rooted at it so
+    // `CrossPtrVal` live ranges include intermediate blocks where a folded child FieldAddr
+    // is live in `ssa_live` (preventing a second CrossPtrVal from clobbering the register).
+    let mut fields_of_root: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+    for (&fv, &(root, _)) in &chains.transitive {
+        fields_of_root.entry(root).or_default().push(fv);
+    }
+
+    let mut cands: Vec<(u64, u32, AregCand, HashSet<usize>, bool)> = Vec::new();
     let mut covered_vals: HashSet<ValueId> = HashSet::new();
 
     // 1. Immutable Ref parameters (`&self`, `&mut self`, `&mut bus`, ...).
@@ -310,8 +455,6 @@ pub(super) fn plan_cross_block_aregs(
                 in_loop = true;
             }
         }
-        // Only justify prologue/epilogue save/restore when the pointer spans multiple blocks
-        // or executes inside a loop (single-block leaf functions use caller-saved a2/a3 for free).
         let is_cross_bb = all_bbs.len() >= 2
             || load_vals.iter().any(|v| {
                 chains
@@ -319,8 +462,22 @@ pub(super) fn plan_cross_block_aregs(
                     .get(v)
                     .is_some_and(|&(db, _)| all_bbs.iter().any(|&ub| ub != db))
             });
-        if (is_cross_bb && tot_uses >= 2) || (in_loop && tot_uses >= 1) {
-            // Entry parameter bonus (+2) since pinning also eliminates the entry RAM store.
+        let crosses_a = imm_param_slot_crosses_clobber(
+            f,
+            &cfg,
+            &ssa_live,
+            slot,
+            &load_vals,
+            &fields_of_root,
+            inst_clobbers_a_scratch,
+            |inst| matches!(inst, IrInst::Call { .. } | IrInst::StateDispatch { .. }),
+        );
+        // Justify pinning when spanning multiple blocks or inside a loop (or even 1-block >= 2
+        // uses when a zero-cost caller-saved `a3`/`a2` is available).
+        if (is_cross_bb && tot_uses >= 2)
+            || (in_loop && tot_uses >= 1)
+            || (!crosses_a && !caller_areg_pool.is_empty() && tot_uses >= 2)
+        {
             let score = tot_w.saturating_add(2);
             let live_bbs: HashSet<usize> = (0..n_bbs).collect();
             for &v in &load_vals {
@@ -331,16 +488,9 @@ pub(super) fn plan_cross_block_aregs(
                 slot,
                 AregCand::ImmRefParam { slot, load_vals },
                 live_bbs,
+                crosses_a,
             ));
         }
-    }
-
-    // Map each root base pointer to all transitive FieldAddr values rooted at it so
-    // `CrossPtrVal` live ranges include intermediate blocks where a folded child FieldAddr
-    // is live in `ssa_live` (preventing a second CrossPtrVal from clobbering the register).
-    let mut fields_of_root: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
-    for (&fv, &(root, _)) in &chains.transitive {
-        fields_of_root.entry(root).or_default().push(fv);
     }
 
     // 2. Other cross-block (or same-block call-spanning) 4-byte non-Phi pointer SSA values
@@ -406,12 +556,21 @@ pub(super) fn plan_cross_block_aregs(
                     live_bbs.insert(lbi);
                 }
             }
+            let crosses_a = val_crosses_clobber(
+                f,
+                &ssa_live,
+                dst,
+                child_fields,
+                inst_clobbers_a_scratch,
+                |inst| matches!(inst, IrInst::Call { .. } | IrInst::StateDispatch { .. }),
+            );
             let score = weighted_uses.get(&dst).copied().unwrap_or(0);
             cands.push((
                 score,
                 100_000 + dst,
                 AregCand::CrossPtrVal { val: dst },
                 live_bbs,
+                crosses_a,
             ));
         }
     }
@@ -419,20 +578,33 @@ pub(super) fn plan_cross_block_aregs(
     // Deterministic descending priority order: highest loop-weighted score first.
     cands.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
-    let mut reg_live_bbs: Vec<HashSet<usize>> = vec![HashSet::new(); areg_pool.len()];
+    let mut caller_live_bbs: Vec<HashSet<usize>> = vec![HashSet::new(); caller_areg_pool.len()];
+    let mut callee_live_bbs: Vec<HashSet<usize>> = vec![HashSet::new(); callee_areg_pool.len()];
     let mut plan = CrossBlockAregPlan::default();
-    let mut used_flags = vec![false; areg_pool.len()];
+    let mut callee_used_flags = vec![false; callee_areg_pool.len()];
 
-    for (_, _, cand, live_bbs) in cands {
-        let Some(ridx) = reg_live_bbs
+    for (_, _, cand, live_bbs, crosses_a) in cands {
+        // Prefer zero-prologue caller-saved `a3`/`a2` whenever live range never crosses a call.
+        let assigned_reg = if !crosses_a
+            && let Some(cidx) = caller_live_bbs
+                .iter()
+                .position(|used| used.is_disjoint(&live_bbs))
+        {
+            caller_live_bbs[cidx].extend(live_bbs);
+            Some(caller_areg_pool[cidx])
+        } else if let Some(ridx) = callee_live_bbs
             .iter()
             .position(|used| used.is_disjoint(&live_bbs))
-        else {
+        {
+            callee_live_bbs[ridx].extend(live_bbs);
+            callee_used_flags[ridx] = true;
+            Some(callee_areg_pool[ridx])
+        } else {
+            None
+        };
+        let Some(reg) = assigned_reg else {
             continue;
         };
-        let reg = areg_pool[ridx];
-        reg_live_bbs[ridx].extend(live_bbs);
-        used_flags[ridx] = true;
         match cand {
             AregCand::ImmRefParam { slot, load_vals } => {
                 plan.slot_aregs.insert(slot, reg);
@@ -447,9 +619,14 @@ pub(super) fn plan_cross_block_aregs(
         }
     }
 
-    for (idx, &used) in used_flags.iter().enumerate() {
+    for (idx, &used) in callee_used_flags.iter().enumerate() {
         if used {
-            plan.used_aregs.push(areg_pool[idx]);
+            plan.used_aregs.push(callee_areg_pool[idx]);
+        }
+    }
+    for (idx, bbs) in caller_live_bbs.into_iter().enumerate() {
+        if !bbs.is_empty() {
+            plan.caller_areg_live_bbs.insert(caller_areg_pool[idx], bbs);
         }
     }
     plan
@@ -765,18 +942,20 @@ pub(crate) enum RematAddr {
     Local(SlotId),
 }
 
-/// Result of cross-block callee-saved data register (`d3..d7`) allocation and unmodified
-/// slot-load zero-copy aliasing (#1000, #997, #998).
+/// Result of cross-block data register (`d2` caller-saved, `d3..d7` callee-saved) allocation
+/// and unmodified slot-load zero-copy aliasing (#1000, #997, #998, #1010).
 #[derive(Debug, Default)]
 pub(super) struct CrossBlockDregPlan {
-    /// Cross-block scalar SSA `ValueId`s (plus zero-copy aliased `LoadLocal`s) -> `d3..d7`.
+    /// Cross-block scalar SSA `ValueId`s (plus zero-copy aliased `LoadLocal`s) -> `d2`/`d3..d7`.
     pub(super) val_dregs: HashMap<ValueId, &'static str>,
-    /// `LoadLocal` destinations zero-cost aliased to an already-pinned `cur_slot_regs` `d3..d7`.
+    /// `LoadLocal` destinations zero-cost aliased to an already-pinned `cur_slot_regs` `d2`/`d3..d7`.
     pub(super) zero_copy_load_vals: HashSet<ValueId>,
     /// Distinct newly claimed callee-saved `Dn` registers (disjoint from slot-reg `d3..d7`).
     pub(super) used_dregs: Vec<&'static str>,
     /// Aliased `LoadLocal`s whose backing register is guaranteed 32-bit zero-extended to `bits`.
     pub(super) zext_load_bits: HashMap<ValueId, u8>,
+    /// Blocks in which cross-block caller-saved `d2` is live so `plan_bb_regs` skips `d2` (#1010).
+    pub(super) caller_d2_live_bbs: HashSet<usize>,
 }
 
 /// Computes `AddrGlobal`/`AddrLocal` values safe to rematerialize at use sites whenever they
@@ -867,6 +1046,7 @@ pub(super) fn compute_fn_remat_addrs(
 pub(super) fn plan_cross_block_dregs(
     program: &IrProgram,
     f: &IrFunction,
+    allow_caller_d2: bool,
     free_dregs: &[&'static str],
     cur_slot_regs: &HashMap<SlotId, &'static str>,
     zext_param_bits: &HashMap<SlotId, u8>,
@@ -1008,6 +1188,18 @@ pub(super) fn plan_cross_block_dregs(
                 ok
             };
             if safe {
+                if slot_r == "d2"
+                    && val_crosses_clobber(
+                        f,
+                        &ssa_live,
+                        *dst,
+                        &[],
+                        |i| inst_clobbers_d2(program, i) || inst_forbids_d2_input(program, i),
+                        |i| matches!(i, IrInst::Call { .. } | IrInst::StateDispatch { .. }),
+                    )
+                {
+                    continue;
+                }
                 plan.val_dregs.insert(*dst, slot_r);
                 plan.zero_copy_load_vals.insert(*dst);
                 if !reg_written.contains(&slot_r)
@@ -1019,12 +1211,13 @@ pub(super) fn plan_cross_block_dregs(
         }
     }
 
-    // Part 2: Allocate hot cross-block / loop-used scalar SSA values into free `d3..d7`.
-    if free_dregs.is_empty() {
+    // Part 2: Allocate hot cross-block / loop-used scalar SSA values into caller-saved `d2`
+    // (when call/clobber-free) or free callee-saved `d3..d7` (#1000, #1010).
+    if !allow_caller_d2 && free_dregs.is_empty() {
         return plan;
     }
 
-    let mut cands: Vec<(u64, ValueId, HashSet<usize>)> = Vec::new();
+    let mut cands: Vec<(u64, ValueId, HashSet<usize>, bool)> = Vec::new();
     for (bi, bb) in f.blocks.iter().enumerate() {
         for inst in &bb.insts {
             let Some(dst) = inst.dst() else {
@@ -1059,15 +1252,29 @@ pub(super) fn plan_cross_block_dregs(
                     live_bbs.insert(lbi);
                 }
             }
+            let crosses_d2 = !allow_caller_d2
+                || val_crosses_clobber(
+                    f,
+                    &ssa_live,
+                    dst,
+                    &[],
+                    |i| inst_clobbers_d2(program, i) || inst_forbids_d2_input(program, i),
+                    |i| matches!(i, IrInst::Call { .. } | IrInst::StateDispatch { .. }),
+                );
             let score = weighted_uses.get(&dst).copied().unwrap_or(0);
-            cands.push((score, dst, live_bbs));
+            cands.push((score, dst, live_bbs, crosses_d2));
         }
     }
 
     cands.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     let mut reg_live_bbs: Vec<HashSet<usize>> = vec![HashSet::new(); free_dregs.len()];
     let mut used_flags = vec![false; free_dregs.len()];
-    for (_, val, live_bbs) in cands {
+    for (_, val, live_bbs, crosses_d2) in cands {
+        if !crosses_d2 && plan.caller_d2_live_bbs.is_disjoint(&live_bbs) {
+            plan.caller_d2_live_bbs.extend(live_bbs);
+            plan.val_dregs.insert(val, "d2");
+            continue;
+        }
         let Some(ridx) = reg_live_bbs
             .iter()
             .position(|used| used.is_disjoint(&live_bbs))
@@ -1388,7 +1595,7 @@ pub(super) fn inst_clobbers_d2(program: &IrProgram, inst: &IrInst) -> bool {
 
 /// Returns `true` if `inst` must not read an input operand from `d2` because it loads
 /// arbitrary user-specified registers (potentially overwriting `d2` before reading it).
-fn inst_forbids_d2_input(program: &IrProgram, inst: &IrInst) -> bool {
+pub(super) fn inst_forbids_d2_input(program: &IrProgram, inst: &IrInst) -> bool {
     match inst {
         IrInst::InlineAsm(_) | IrInst::ExternCall { .. } => true,
         IrInst::CallIndirect { sig, .. } => sig
@@ -1509,7 +1716,8 @@ fn can_def_in_d2(program: &IrProgram, even_ptrs: &HashSet<ValueId>, inst: &IrIns
 }
 
 /// Plans intra-block caller-saved register assignments (`a2`/`a3` for pointers, `d2` for scalars)
-/// for block-local SSA temporaries in `bb` in $O(|bb|)$ time.
+/// for block-local SSA temporaries in `bb` in $O(|bb|)$ time, avoiding any caller-saved register
+/// in `busy_caller_regs` currently held by a cross-block value or slot (#1010).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plan_bb_regs(
     program: &IrProgram,
@@ -1524,6 +1732,7 @@ pub(super) fn plan_bb_regs(
     bb_folded_cands: &HashMap<ValueId, (ValueId, i16)>,
     bb_index_cands: &HashMap<ValueId, FoldedIndexAddr>,
     cur_slot_regs: &HashMap<SlotId, &'static str>,
+    busy_caller_regs: &[&'static str],
     even_ptrs: &HashSet<ValueId>,
     val_size: impl Fn(ValueId) -> u16,
 ) -> HashMap<ValueId, &'static str> {
@@ -1567,10 +1776,18 @@ pub(super) fn plan_bb_regs(
 
     let mut assigned: HashMap<ValueId, &'static str> = HashMap::new();
     // Active expiry index (`last_use_i`) for each caller-saved register.
-    // A register with expiry `e <= i` is dead by instruction `i` (usable at `i`, since `i` reads
-    // its inputs before writing its destination).
+    // Mark any caller-saved reg currently held by a cross-block value/slot as `usize::MAX`.
     let mut areg_free_at: [usize; SCRATCH_AREGS.len()] = [0; SCRATCH_AREGS.len()];
-    let mut d2_free_at: usize = 0;
+    for (idx, &r) in SCRATCH_AREGS.iter().enumerate() {
+        if busy_caller_regs.contains(&r) {
+            areg_free_at[idx] = usize::MAX;
+        }
+    }
+    let mut d2_free_at: usize = if busy_caller_regs.contains(&"d2") {
+        usize::MAX
+    } else {
+        0
+    };
 
     for (i, inst) in bb.insts.iter().enumerate().take(emit_end) {
         let Some(dst) = inst.dst() else {
