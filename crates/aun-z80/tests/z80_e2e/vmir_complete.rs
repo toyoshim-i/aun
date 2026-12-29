@@ -602,3 +602,61 @@ pub fn main() -> u16 {
         );
     }
 }
+
+#[test]
+fn issue1015_escaped_local_array_stores_survive_when_reg_locals_omitted_from_slot_addrs() {
+    let src = r#"
+target pc88sr : z80 {
+    space MainRam @ 0x0100..0xBFFF;
+    stack MainStack @ 0xBF00..0xBFFF;
+}
+static mut COND: u8 = 1u8;
+static mut OUT: u8 = 0u8;
+
+#[inline(never)]
+fn pick(r4: u8) {
+    let mut cand: [u8; 4] = [0u8; 4];
+    let mut n: u8 = 0u8;
+    if COND < 2u8 {
+        cand[n] = 7u8;
+        n = n +% 1u8;
+    }
+    if n > 0u8 {
+        let mut idx: u8 = r4;
+        while idx >= n { idx = idx -% n; }
+        OUT = cand[idx];
+    }
+}
+pub fn main() -> u16 {
+    pick(0u8);
+    OUT as u16
+}
+"#;
+    let opts = CompileOptions {
+        code_origin: 0x0100,
+        ram_base: 0xC000,
+        ..CompileOptions::release()
+    };
+    let (out_def, out_ns) = compile_both_modes(src, opts);
+    for (label, out) in [("default-ON", &out_def), ("no-shadow", &out_ns)] {
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        // Poison Uchiguri RAM with non-zero garbage so any elided store to `cand[0]` fails loudly.
+        for b in &mut cpu.ram[0xC000..0xC040] {
+            *b = 0xA5;
+        }
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        if let Some(&init) = out.symbols.get("__aun_startup_init") {
+            cpu.call(&mut hal, init, 0, 500_000);
+        }
+        let entry = out.symbols["main"];
+        cpu.call(&mut hal, entry, 0, 500_000);
+        assert_eq!(
+            cpu.hl(),
+            7,
+            "{label} #1015 cand[0] store was miscompiled/deleted:\n{}",
+            out.asm_listing
+        );
+    }
+}

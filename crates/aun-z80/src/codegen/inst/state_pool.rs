@@ -79,8 +79,10 @@ impl<'a> EmitCtx<'a> {
                     let callee = &self.program.functions[fid as usize];
                     for (idx, &arg_val) in args.iter().enumerate().skip(ram_start) {
                         let slot_idx = if self_dropped { idx } else { idx + 1 };
-                        if let Some(param_slot) = callee.locals.get(slot_idx) {
-                            let pa = self.layout.slot_addrs[&(callee.id, param_slot.id)];
+                        if let Some(param_slot) = callee.locals.get(slot_idx)
+                            && let Some(&pa) =
+                                self.layout.slot_addrs.get(&(callee.id, param_slot.id))
+                        {
                             if !written_slots.insert((pa, arg_val)) {
                                 continue;
                             }

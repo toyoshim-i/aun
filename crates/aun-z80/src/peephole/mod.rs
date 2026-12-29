@@ -163,13 +163,35 @@ pub(crate) fn build_fn_private_ranges(
             if let Some(func) = program.functions.get(frame.func_id as usize)
                 && let Some(fa) = fa
             {
+                // Defense-in-depth (#1015): collect escaped local byte ranges so no private range
+                // can ever overlap an address-taken local even if slots share offsets.
+                let escaped_ranges: Vec<(u16, u16)> = func
+                    .locals
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(slot_idx, local)| {
+                        if fa.escaped_locals.get(slot_idx).copied().unwrap_or(false)
+                            && let Some(&addr) = layout.slot_addrs.get(&(func.id, local.id))
+                        {
+                            let sz = program.type_size(&local.ty);
+                            (sz > 0).then_some((addr, addr.wrapping_add(sz)))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
                 for (slot_idx, local) in func.locals.iter().enumerate() {
                     if !fa.escaped_locals[slot_idx]
                         && let Some(&addr) = layout.slot_addrs.get(&(func.id, local.id))
                     {
                         let sz = program.type_size(&local.ty);
                         if sz > 0 {
-                            ranges.push((addr, addr.wrapping_add(sz)));
+                            let end = addr.wrapping_add(sz);
+                            let overlaps_escaped =
+                                escaped_ranges.iter().any(|&(es, ee)| addr < ee && end > es);
+                            if !overlaps_escaped {
+                                ranges.push((addr, end));
+                            }
                         }
                     }
                 }

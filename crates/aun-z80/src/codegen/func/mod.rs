@@ -947,53 +947,53 @@ pub(super) fn emit_function(
                 emit_inst!(asm, Ld, b::r8(Reg8::E), b::r8(Reg8::C)).unwrap();
             }
             None => {
-                let m2 = fmt_uchiguri_mem(layout.ram_base, layout.slot_addrs[&(func.id, p2.id)]);
-                if p2_sz == 2 {
-                    emit_inst!(asm, Ld, b::arg(&m2), b::r16(Reg16::BC)).unwrap();
-                } else {
-                    let p0_in_a = func.param_count > 0
-                        && fast_skip_slot != Some(0)
-                        && ix_param_slot != Some(0)
-                        && program.type_size(&func.locals[0].ty) == 1;
-                    if !p0_in_a {
-                        emit_inst!(asm, Ld, b::r8(Reg8::A), b::r8(Reg8::C)).unwrap();
-                        emit_inst!(asm, Ld, b::arg(&m2), b::r8(Reg8::A)).unwrap();
-                    } else if fa.reg_alloc.slot_reg(0) != Some(RegLoc::C)
-                        && !(p0_read_once_at_entry(func) && rest_of_prologue_keeps_a)
-                    {
-                        // Placing param 0 first leaves the `ld (slot), a` form, which the
-                        // peephole can turn into a stack spill.
-                        match fa.reg_alloc.slot_reg(0) {
-                            Some(RegLoc::B) => {
-                                emit_inst!(asm, Ld, b::r8(Reg8::B), b::r8(Reg8::A)).unwrap();
-                            }
-                            Some(RegLoc::D) => {
-                                emit_inst!(asm, Ld, b::r8(Reg8::D), b::r8(Reg8::A)).unwrap();
-                            }
-                            Some(RegLoc::E) => {
-                                emit_inst!(asm, Ld, b::r8(Reg8::E), b::r8(Reg8::A)).unwrap();
-                            }
-                            None => {
-                                let m0 = fmt_uchiguri_mem(
-                                    layout.ram_base,
-                                    layout.slot_addrs[&(func.id, func.locals[0].id)],
-                                );
-                                emit_inst!(asm, Ld, b::arg(&m0), b::r8(Reg8::A)).unwrap();
-                            }
-                            _ => {}
-                        }
-                        p0_unpacked = true;
-                        emit_inst!(asm, Ld, b::r8(Reg8::A), b::r8(Reg8::C)).unwrap();
-                        emit_inst!(asm, Ld, b::arg(&m2), b::r8(Reg8::A)).unwrap();
+                if let Some(&p2_addr) = layout.slot_addrs.get(&(func.id, p2.id)) {
+                    let m2 = fmt_uchiguri_mem(layout.ram_base, p2_addr);
+                    if p2_sz == 2 {
+                        emit_inst!(asm, Ld, b::arg(&m2), b::r16(Reg16::BC)).unwrap();
                     } else {
-                        // Keep param 0 in `A` for a register it moves to (directly or through
-                        // an entry copy); `HL` is free when param 0 is one byte.
-                        let i2 = super::fmt_uchiguri_imm(
-                            layout.ram_base,
-                            layout.slot_addrs[&(func.id, p2.id)],
-                        );
-                        emit_inst!(asm, Ld, b::r16(Reg16::HL), b::arg(&i2)).unwrap();
-                        emit_inst!(asm, Ld, b::mem(b::r16(Reg16::HL)), b::r8(Reg8::C)).unwrap();
+                        let p0_in_a = func.param_count > 0
+                            && fast_skip_slot != Some(0)
+                            && ix_param_slot != Some(0)
+                            && program.type_size(&func.locals[0].ty) == 1;
+                        if !p0_in_a {
+                            emit_inst!(asm, Ld, b::r8(Reg8::A), b::r8(Reg8::C)).unwrap();
+                            emit_inst!(asm, Ld, b::arg(&m2), b::r8(Reg8::A)).unwrap();
+                        } else if fa.reg_alloc.slot_reg(0) != Some(RegLoc::C)
+                            && !(p0_read_once_at_entry(func) && rest_of_prologue_keeps_a)
+                        {
+                            // Placing param 0 first leaves the `ld (slot), a` form, which the
+                            // peephole can turn into a stack spill.
+                            match fa.reg_alloc.slot_reg(0) {
+                                Some(RegLoc::B) => {
+                                    emit_inst!(asm, Ld, b::r8(Reg8::B), b::r8(Reg8::A)).unwrap();
+                                }
+                                Some(RegLoc::D) => {
+                                    emit_inst!(asm, Ld, b::r8(Reg8::D), b::r8(Reg8::A)).unwrap();
+                                }
+                                Some(RegLoc::E) => {
+                                    emit_inst!(asm, Ld, b::r8(Reg8::E), b::r8(Reg8::A)).unwrap();
+                                }
+                                None => {
+                                    if let Some(&p0_addr) =
+                                        layout.slot_addrs.get(&(func.id, func.locals[0].id))
+                                    {
+                                        let m0 = fmt_uchiguri_mem(layout.ram_base, p0_addr);
+                                        emit_inst!(asm, Ld, b::arg(&m0), b::r8(Reg8::A)).unwrap();
+                                    }
+                                }
+                                _ => {}
+                            }
+                            p0_unpacked = true;
+                            emit_inst!(asm, Ld, b::r8(Reg8::A), b::r8(Reg8::C)).unwrap();
+                            emit_inst!(asm, Ld, b::arg(&m2), b::r8(Reg8::A)).unwrap();
+                        } else {
+                            // Keep param 0 in `A` for a register it moves to (directly or through
+                            // an entry copy); `HL` is free when param 0 is one byte.
+                            let i2 = super::fmt_uchiguri_imm(layout.ram_base, p2_addr);
+                            emit_inst!(asm, Ld, b::r16(Reg16::HL), b::arg(&i2)).unwrap();
+                            emit_inst!(asm, Ld, b::mem(b::r16(Reg16::HL)), b::r8(Reg8::C)).unwrap();
+                        }
                     }
                 }
             }
@@ -1009,7 +1009,6 @@ pub(super) fn emit_function(
         && (p0_read || ix_param_slot == Some(0))
     {
         let p0 = &func.locals[0];
-        let p0_addr = layout.slot_addrs[&(func.id, p0.id)];
         if ix_param_slot == Some(0) {
             if !fa.ix_in_reg {
                 if save_ix && !ix_saved {
@@ -1042,7 +1041,7 @@ pub(super) fn emit_function(
                     emit_inst!(asm, Ld, b::r8(Reg8::E), b::r8(Reg8::L)).unwrap();
                 }
             }
-        } else {
+        } else if let Some(&p0_addr) = layout.slot_addrs.get(&(func.id, p0.id)) {
             let m0 = fmt_uchiguri_mem(layout.ram_base, p0_addr);
             match program.type_size(&p0.ty) {
                 1 => {
@@ -1069,7 +1068,6 @@ pub(super) fn emit_function(
         && (p1_read || ix_param_slot == Some(1))
     {
         let p1 = &func.locals[1];
-        let p1_addr = layout.slot_addrs[&(func.id, p1.id)];
         if ix_param_slot == Some(1) {
             if !fa.ix_in_reg {
                 if save_ix && !ix_saved {
@@ -1096,7 +1094,7 @@ pub(super) fn emit_function(
                 }
                 crate::regalloc::RegLoc::DE => {}
             }
-        } else {
+        } else if let Some(&p1_addr) = layout.slot_addrs.get(&(func.id, p1.id)) {
             let m1 = fmt_uchiguri_mem(layout.ram_base, p1_addr);
             match program.type_size(&p1.ty) {
                 1 => {
@@ -2307,10 +2305,10 @@ pub(super) fn emit_function(
             if escaped_mask.get(i).copied().unwrap_or(false)
                 && fa.reg_alloc.slot_reg(l.id).is_none()
             {
-                Some((
-                    layout.slot_addrs[&(func.id, l.id)],
-                    program.type_size(&l.ty).max(1),
-                ))
+                layout
+                    .slot_addrs
+                    .get(&(func.id, l.id))
+                    .map(|&addr| (addr, program.type_size(&l.ty).max(1)))
             } else {
                 None
             }

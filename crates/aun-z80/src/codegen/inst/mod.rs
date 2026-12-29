@@ -242,17 +242,23 @@ impl<'a> EmitCtx<'a> {
         // Invalidate same-block shift CSE, index CSE, and non-negative IX tracking on memory/local mutations
         match inst {
             IrInst::StoreLocal { slot, ty, .. } => {
-                if self.fa.is_ix_local_slot(*slot) {
+                if self.fa.is_ix_slot(*slot) || self.fa.is_ix_alias_slot(*slot) {
                     self.index_cse.retain(|(b, _, _), _| !b.starts_with("ix:"));
+                } else if self.fa.iy_local_slot.is_some_and(|(is, _)| is == *slot)
+                    || self.fa.is_iy_alias_slot(*slot)
+                    || self.fa.is_iy_stepped_slot(*slot)
+                {
+                    self.index_cse.retain(|(b, _, _), _| !b.starts_with("iy:"));
                 } else if let Some(reg) = self.fa.reg_alloc.slot_reg(*slot) {
                     self.index_cse.retain(|(_, ik, _), _| match *ik {
                         IndexKey::Reg(rk) => !rk.mask().intersects(reg.mask()),
                         IndexKey::Mem(..) | IndexKey::Const(_) => true,
                     });
-                } else if self.fa.remat_global_slots.contains_key(slot) {
-                    // Rematerialized global slot: StoreLocal is elided, no RAM slot written.
-                } else {
-                    let sa = self.layout.slot_addrs[&(self.func.id, *slot)];
+                } else if self.fa.remat_global_slots.contains_key(slot)
+                    || self.fa.entry_direct_params.contains_key(slot)
+                {
+                    // Kept in global/entry register: StoreLocal does not write a RAM slot.
+                } else if let Some(&sa) = self.layout.slot_addrs.get(&(self.func.id, *slot)) {
                     let ssz = self.program.type_size(ty).clamp(1, 4);
                     self.shift_cse
                         .retain(|&(src_a, _, _), _| !ranges_overlap(src_a, 2, sa, ssz));

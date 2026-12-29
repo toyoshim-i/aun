@@ -210,7 +210,7 @@ impl<'a> EmitCtx<'a> {
                                 return None;
                             }
                             Some((
-                                self.layout.slot_addrs[&(callee.id, p.id)],
+                                *self.layout.slot_addrs.get(&(callee.id, p.id))?,
                                 self.program.type_size(&p.ty),
                             ))
                         })

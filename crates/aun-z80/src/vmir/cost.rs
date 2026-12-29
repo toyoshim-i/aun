@@ -378,10 +378,16 @@ impl VmirCostProbe {
                     .map(|&a| (l.id, a))
             })
             .collect();
-        for (slot_idx, &rel) in rel_offs.iter().enumerate() {
-            self.layout
-                .slot_addrs
-                .insert((func.id, slot_idx as SlotId), fn_base.saturating_add(rel));
+        for (slot_idx, &rel_opt) in rel_offs.iter().enumerate() {
+            if let Some(rel) = rel_opt {
+                self.layout
+                    .slot_addrs
+                    .insert((func.id, slot_idx as SlotId), fn_base.saturating_add(rel));
+            } else {
+                self.layout
+                    .slot_addrs
+                    .remove(&(func.id, slot_idx as SlotId));
+            }
         }
         let scratch_base = fn_base.saturating_add(loc_sz);
         debug_assert!(
@@ -441,13 +447,31 @@ impl VmirCostProbe {
             if scratch_sz > 0 {
                 legacy_priv_vec.push((scratch_base, scratch_base.saturating_add(scratch_sz)));
             }
+            let escaped_ranges: Vec<(u16, u16)> = func
+                .locals
+                .iter()
+                .enumerate()
+                .filter_map(|(slot_idx, local)| {
+                    if fa.escaped_locals.get(slot_idx).copied().unwrap_or(false)
+                        && let Some(&addr) = self.layout.slot_addrs.get(&(func.id, local.id))
+                    {
+                        let sz = program.type_size(&local.ty);
+                        (sz > 0).then_some((addr, addr.saturating_add(sz)))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
             for (slot_idx, local) in func.locals.iter().enumerate() {
                 if !fa.escaped_locals.get(slot_idx).copied().unwrap_or(true)
                     && let Some(&addr) = self.layout.slot_addrs.get(&(func.id, local.id))
                 {
                     let sz = program.type_size(&local.ty);
                     if sz > 0 {
-                        legacy_priv_vec.push((addr, addr.saturating_add(sz)));
+                        let end = addr.saturating_add(sz);
+                        if !escaped_ranges.iter().any(|&(es, ee)| addr < ee && end > es) {
+                            legacy_priv_vec.push((addr, end));
+                        }
                     }
                 }
             }
@@ -490,6 +514,12 @@ impl VmirCostProbe {
 
         // Restore `fi`'s slots/frame back into the disjoint `callee_dummy_base` region so
         // probing callers later never collides with `fi`'s parameter addresses.
+        for local in &func.locals {
+            self.layout.slot_addrs.remove(&(func.id, local.id));
+        }
+        for local in &func.locals {
+            self.layout.slot_addrs.remove(&(func.id, local.id));
+        }
         for (sid, addr) in saved_slots {
             self.layout.slot_addrs.insert((func.id, sid), addr);
         }
@@ -538,6 +568,9 @@ impl VmirCostProbe {
             callee_stubs,
             &callee_entry_labels,
         );
+        for local in &func.locals {
+            self.layout.slot_addrs.remove(&(func.id, local.id));
+        }
         for (sid, addr) in saved_slots {
             self.layout.slot_addrs.insert((func.id, sid), addr);
         }
@@ -573,6 +606,9 @@ impl VmirCostProbe {
         );
         // Align `layout.slot_addrs` for local frame slots with VMIR's packed frame offsets so
         // `emit_vmir_compiled_fn_with_ctx` and `vmir_priv_vec` agree on every local address.
+        for local in &func.locals {
+            self.layout.slot_addrs.remove(&(func.id, local.id));
+        }
         for slot in &compiled.vmir.frame_slots {
             if let crate::vmir::FrameSlotKind::Local(lid) = slot.kind
                 && let Some(&rel_off) = compiled.slot_offsets.get(&slot.id)

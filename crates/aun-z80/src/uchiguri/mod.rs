@@ -703,7 +703,7 @@ pub fn allocate_uchiguri_with_overlay_plan(
     let mut scratch_sizes = vec![0u16; n];
     let mut dedicated_scratch_bytes = vec![0u16; n];
     let mut frame_sizes = vec![0u16; n];
-    let mut local_rel_offsets: Vec<Vec<u16>> = vec![Vec::new(); n];
+    let mut local_rel_offsets: Vec<Vec<Option<u16>>> = vec![Vec::new(); n];
     let mut fn_val_offsets: HashMap<u32, Vec<u16>> = HashMap::new();
     let mut outer_ix_spill_rel: Vec<Option<u16>> = vec![None; n];
     for (i, f) in program.functions.iter().enumerate() {
@@ -712,13 +712,13 @@ pub fn allocate_uchiguri_with_overlay_plan(
             // frame slots (0 bytes when all variables fit in main + opt-in shadow registers!),
             // while exporting pinned memory-parameter offsets in `local_rel_offsets` so legacy
             // callers write directly to the VMIR function's parameter slots.
-            let mut rel = vec![0u16; f.locals.len()];
+            let mut rel = vec![None; f.locals.len()];
             for slot in &vf.vmir.frame_slots {
                 if let crate::vmir::FrameSlotKind::Local(lid) = slot.kind
                     && let Some(&off) = vf.slot_offsets.get(&slot.id)
                     && (lid as usize) < rel.len()
                 {
-                    rel[lid as usize] = off;
+                    rel[lid as usize] = Some(off);
                 }
             }
             local_rel_offsets[i] = rel;
@@ -930,13 +930,15 @@ pub fn allocate_uchiguri_with_overlay_plan(
         }
         let func = &program.functions[i];
         let fn_base = overlay_base.wrapping_add(fn_overlay_offset[i]);
-        for (slot_idx, &rel) in local_rel_offsets[i].iter().enumerate() {
+        for (slot_idx, &rel_opt) in local_rel_offsets[i].iter().enumerate() {
             let sid = slot_idx as SlotId;
-            let addr = canonical_slot_override
+            if let Some(addr) = canonical_slot_override
                 .get(&(func.id, sid))
                 .copied()
-                .unwrap_or_else(|| fn_base.wrapping_add(rel));
-            slot_addrs.insert((func.id, sid), addr);
+                .or_else(|| rel_opt.map(|rel| fn_base.wrapping_add(rel)))
+            {
+                slot_addrs.insert((func.id, sid), addr);
+            }
         }
         let scratch_base = fn_base.wrapping_add(locals_sizes[i]);
         fn_scratch_bases.insert(func.id, scratch_base);
@@ -975,13 +977,15 @@ pub fn allocate_uchiguri_with_overlay_plan(
             }
             let func = &program.functions[i];
             let fn_base = cur_isr_base.wrapping_add(fn_overlay_offset[i]);
-            for (slot_idx, &rel) in local_rel_offsets[i].iter().enumerate() {
+            for (slot_idx, &rel_opt) in local_rel_offsets[i].iter().enumerate() {
                 let sid = slot_idx as SlotId;
-                let addr = canonical_slot_override
+                if let Some(addr) = canonical_slot_override
                     .get(&(func.id, sid))
                     .copied()
-                    .unwrap_or_else(|| fn_base.wrapping_add(rel));
-                slot_addrs.insert((func.id, sid), addr);
+                    .or_else(|| rel_opt.map(|rel| fn_base.wrapping_add(rel)))
+                {
+                    slot_addrs.insert((func.id, sid), addr);
+                }
             }
             let scratch_base = fn_base.wrapping_add(locals_sizes[i]);
             fn_scratch_bases.insert(func.id, scratch_base);
@@ -1242,13 +1246,15 @@ pub fn allocate_uchiguri_with_overlay_plan(
                 if frame_sizes[i] > 0 {
                     this_placed.push((i, fn_base, fn_base.wrapping_add(frame_sizes[i])));
                 }
-                for (slot_idx, &rel) in local_rel_offsets[i].iter().enumerate() {
+                for (slot_idx, &rel_opt) in local_rel_offsets[i].iter().enumerate() {
                     let sid = slot_idx as SlotId;
-                    let addr = canonical_slot_override
+                    if let Some(addr) = canonical_slot_override
                         .get(&(func.id, sid))
                         .copied()
-                        .unwrap_or_else(|| fn_base.wrapping_add(rel));
-                    slot_addrs.insert((func.id, sid), addr);
+                        .or_else(|| rel_opt.map(|rel| fn_base.wrapping_add(rel)))
+                    {
+                        slot_addrs.insert((func.id, sid), addr);
+                    }
                 }
                 let scratch_base = fn_base.wrapping_add(locals_sizes[i]);
                 fn_scratch_bases.insert(func.id, scratch_base);
@@ -1309,7 +1315,7 @@ pub(crate) fn color_fn_locals(
     program: &IrProgram,
     func: &IrFunction,
     fa: &crate::analysis::FnAnalysis,
-) -> (Vec<u16>, u16) {
+) -> (Vec<Option<u16>>, u16) {
     let n_slots = func.locals.len();
     if n_slots == 0 {
         return (Vec::new(), 0);
@@ -1319,7 +1325,7 @@ pub(crate) fn color_fn_locals(
         let mut offs = Vec::with_capacity(n_slots);
         let mut cur = 0u16;
         for local in &func.locals {
-            offs.push(cur);
+            offs.push(Some(cur));
             cur = cur.wrapping_add(program.type_size(&local.ty).max(1));
         }
         return (offs, cur);
@@ -1527,7 +1533,7 @@ pub(crate) fn color_fn_locals(
         }
     }
 
-    let mut offsets = vec![0u16; n_slots];
+    let mut offsets: Vec<Option<u16>> = vec![None; n_slots];
     let mut dedicated_end = 0u16;
     let mut colorable: Vec<(usize, usize, u16, usize)> = Vec::new(); // (lo, hi, size, slot_idx)
 
@@ -1546,11 +1552,12 @@ pub(crate) fn color_fn_locals(
             || fa.entry_direct_params.contains_key(&(s as SlotId))
         {
             // Kept in register (`IX`/`IY`/`B`/`C`/`BC`), rematerialized from a global, or consumed
-            // directly from its entry register in `bb0`; never stored in RAM.
+            // directly from its entry register in `bb0`; never stored in RAM (#1015: leave `None`
+            // so `slot_addrs` never receives a phantom offset 0 overlapping an escaped local).
             continue;
         }
         if (s < func.param_count && !is_reg_param) || addr_escaped[s] {
-            offsets[s] = dedicated_end;
+            offsets[s] = Some(dedicated_end);
             dedicated_end = dedicated_end.wrapping_add(sz);
         } else if let (Some(lo), Some(hi)) = (min_pos[s], max_pos[s]) {
             colorable.push((lo, hi, sz, s));
@@ -1576,7 +1583,7 @@ pub(crate) fn color_fn_locals(
             if let Some((_, pe, _, _)) = conflict {
                 cand = pe;
             } else {
-                offsets[s] = cand;
+                offsets[s] = Some(cand);
                 placed.push((cand, cand_end, lo, hi));
                 total_end = total_end.max(cand_end);
                 break;

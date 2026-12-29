@@ -716,3 +716,78 @@ fn multi_priority_isrs_get_disjoint_ram_and_additive_stack() {
             .all(|frame| frame.stack_depth.is_none())
     );
 }
+
+#[test]
+fn issue1015_unallocated_reg_locals_omitted_from_slot_addrs_and_private_ranges() {
+    let src = r#"
+target pc88sr : z80 {
+    space MainRam @ 0x0100..0xBFFF;
+    stack MainStack @ 0xBF00..0xBFFF;
+}
+static mut COND: u8 = 1u8;
+static mut OUT: u8 = 0u8;
+
+#[inline(never)]
+fn pick(r4: u8) {
+    let mut cand: [u8; 4] = [0u8; 4];
+    let mut n: u8 = 0u8;
+    if COND < 2u8 {
+        cand[n] = 7u8;
+        n = n +% 1u8;
+    }
+    if n > 0u8 {
+        let mut idx: u8 = r4;
+        while idx >= n { idx = idx -% n; }
+        OUT = cand[idx];
+    }
+}
+fn main() { pick(0u8); }
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front compile #1015");
+    let mut opts = crate::CompileOptions::release();
+    opts.no_shadow_regs = true;
+    let analysis = crate::analysis::ProgramAnalysis::analyze_with_options(&prog, &opts);
+    let layout = allocate_uchiguri_with_analysis(&prog, &analysis, 0xC000).expect("uchiguri #1015");
+    let fi = prog
+        .functions
+        .iter()
+        .position(|f| f.name == "pick")
+        .expect("pick fn");
+    let func = &prog.functions[fi];
+    let fa = &analysis.fns[fi];
+
+    // Escaped array `cand` must occupy RAM, while register-allocated locals (`n`, `idx`) must NOT
+    // receive phantom entries in `slot_addrs` overlapping `cand`.
+    let cand_idx = func
+        .locals
+        .iter()
+        .position(|l| l.name == "cand")
+        .expect("cand local");
+    let cand_addr = layout
+        .slot_addrs
+        .get(&(func.id, func.locals[cand_idx].id))
+        .copied()
+        .expect("escaped cand must have a RAM slot");
+    let cand_end = cand_addr + 4;
+    for (s, l) in func.locals.iter().enumerate() {
+        if fa.reg_alloc.slot_reg(l.id).is_some() {
+            assert!(
+                !layout.slot_addrs.contains_key(&(func.id, l.id)),
+                "register-allocated local `{}` (slot {s}) must not appear in slot_addrs",
+                l.name
+            );
+        }
+    }
+
+    // `build_fn_private_ranges` must never overlap the escaped `cand[0..4]` range.
+    let priv_ranges = crate::peephole::build_fn_private_ranges(&prog, &analysis, &layout);
+    let pick_priv = priv_ranges
+        .get(&crate::analysis::z80_sym(&func.name))
+        .expect("pick private ranges");
+    for &(ps, pe) in pick_priv {
+        assert!(
+            !(ps < cand_end && pe > cand_addr),
+            "private range [{ps:#06X}..{pe:#06X}) overlaps escaped cand [{cand_addr:#06X}..{cand_end:#06X})"
+        );
+    }
+}
