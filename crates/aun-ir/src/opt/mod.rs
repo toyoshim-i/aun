@@ -88,20 +88,21 @@ impl InlinePolicy {
         }
     }
 
-    /// 16/32-bit targets (M68k, i8086) with generous ROM/RAM budgets and higher call overhead.
+    /// 16/32-bit targets (M68k, i8086, ARM, AArch64, Pi32v2, Wasm32) with generous ROM/RAM
+    /// budgets, multiple address/pointer registers, and higher call+callee-save overhead (#1008).
     pub const fn wide_16_32bit() -> Self {
         Self {
             max_single_caller_insts: 96,
             max_hot_single_caller_insts: 180,
             max_tiny_leaf_insts: 10,
-            max_hot_leaf_helper_insts: 96,
-            max_hot_nonleaf_helper_insts: 48,
-            max_hot_leaf_total_dup_insts: 360,
-            max_hot_nonleaf_total_dup_insts: 160,
+            max_hot_leaf_helper_insts: 112,
+            max_hot_nonleaf_helper_insts: 64,
+            max_hot_leaf_total_dup_insts: 480,
+            max_hot_nonleaf_total_dup_insts: 240,
             max_small_hot_leaf_partial_insts: 80,
-            max_ref_mismatch_insts: 24,
+            max_ref_mismatch_insts: usize::MAX,
             max_caller_insts_after_inline: 800,
-            max_hot_caller_insts_after_inline: 1000,
+            max_hot_caller_insts_after_inline: 2000,
             max_inline_rounds: 4,
         }
     }
@@ -158,6 +159,10 @@ pub struct OptConfig {
     /// static global address. Enabled on targets with direct absolute addressing; disabled on
     /// RISC targets where keeping a base pointer in a register beats re-materializing globals.
     pub specialize_singleton_refs: bool,
+    /// Allow semantic MIR outlining (`__aun_mir_out_*`) inside `OptGoal::Speed` non-loop cold
+    /// code. Enabled on tight-ROM 8-bit targets; disabled on 16/32-bit targets where call and
+    /// callee-save spill overhead outweigh small fragment savings unless `OptGoal::Size` (#1008).
+    pub outline_mir_in_speed: bool,
     /// Target pointer and slice sizes used by memory alias / overlap analyses.
     pub data_layout: DataLayout,
 }
@@ -185,6 +190,7 @@ impl OptConfig {
             remat_u16_offsets: false,
             recycle_phi_slots: false,
             specialize_singleton_refs: true,
+            outline_mir_in_speed: true,
             data_layout: TargetArch::Z80.data_layout(),
         }
     }
@@ -211,6 +217,7 @@ impl OptConfig {
             remat_u16_offsets: false,
             recycle_phi_slots: false,
             specialize_singleton_refs: true,
+            outline_mir_in_speed: true,
             data_layout: TargetArch::Mcs51.data_layout(),
         }
     }
@@ -237,6 +244,7 @@ impl OptConfig {
             remat_u16_offsets: false,
             recycle_phi_slots: false,
             specialize_singleton_refs: true,
+            outline_mir_in_speed: true,
             data_layout: TargetArch::Mos6502.data_layout(),
         }
     }
@@ -263,6 +271,7 @@ impl OptConfig {
             remat_u16_offsets: false,
             recycle_phi_slots: false,
             specialize_singleton_refs: true,
+            outline_mir_in_speed: true,
             data_layout: TargetArch::Wdc65816.data_layout(),
         }
     }
@@ -290,6 +299,7 @@ impl OptConfig {
             remat_u16_offsets: false,
             recycle_phi_slots: false,
             specialize_singleton_refs: true,
+            outline_mir_in_speed: true,
             data_layout: TargetArch::Spc700.data_layout(),
         }
     }
@@ -317,6 +327,7 @@ impl OptConfig {
             remat_u16_offsets: false,
             recycle_phi_slots: false,
             specialize_singleton_refs: true,
+            outline_mir_in_speed: false,
             data_layout: TargetArch::M68k.data_layout(),
         }
     }
@@ -344,6 +355,7 @@ impl OptConfig {
             remat_u16_offsets: false,
             recycle_phi_slots: false,
             specialize_singleton_refs: true,
+            outline_mir_in_speed: false,
             data_layout: TargetArch::I8086.data_layout(),
         }
     }
@@ -371,6 +383,7 @@ impl OptConfig {
             remat_u16_offsets: true,
             recycle_phi_slots: true,
             specialize_singleton_refs: false,
+            outline_mir_in_speed: false,
             data_layout: TargetArch::Arm.data_layout(),
         }
     }
@@ -397,6 +410,7 @@ impl OptConfig {
             remat_u16_offsets: false,
             recycle_phi_slots: false,
             specialize_singleton_refs: false,
+            outline_mir_in_speed: false,
             data_layout: TargetArch::Aarch64.data_layout(),
         }
     }
@@ -423,6 +437,7 @@ impl OptConfig {
             remat_u16_offsets: false,
             recycle_phi_slots: false,
             specialize_singleton_refs: false,
+            outline_mir_in_speed: false,
             data_layout: TargetArch::Pi32v2.data_layout(),
         }
     }
@@ -449,6 +464,7 @@ impl OptConfig {
             remat_u16_offsets: false,
             recycle_phi_slots: false,
             specialize_singleton_refs: true,
+            outline_mir_in_speed: false,
             data_layout: TargetArch::Wasm32.data_layout(),
         }
     }
@@ -600,7 +616,7 @@ pub fn optimize_program_with_cost_model(
         });
     }
     bank::coalesce_bank_regions(program);
-    crate::outline::outline_semantic_mir(program);
+    crate::outline::outline_semantic_mir_with_config(program, cfg);
     eliminate_unreachable_functions_with_options(program, cfg.keep_test_roots);
 }
 

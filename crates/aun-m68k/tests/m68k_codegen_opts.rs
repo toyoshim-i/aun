@@ -699,3 +699,168 @@ fn m68k_e2e_big_endian_narrowing_cast_from_spill_slot() {
         );
     }
 }
+
+#[test]
+fn m68k_e2e_issue1008_inlines_small_leaf_and_hot_helpers_without_mir_outlining() {
+    // Regression for #1008:
+    // 1. Small multi-block `pub` leaf getters (`cur_half_track`) and `#[hot] pub` helpers
+    //    (including non-leaf `fetch_u8` calling `read_u8`) inline under default Speed goal.
+    // 2. Repeated fragments inside `#[hot]` / Speed functions are not MIR-outlined into
+    //    `__aun_mir_out_*`.
+    let src = r#"
+        target x68000 : m68k {
+            space Ram @ 0x000000..0x1FFFFF;
+            stack UserStack @ 0x000000..0x003FFF;
+        }
+
+        pub struct DiskCtrl {
+            drive: u8,
+            track0: u8,
+            track1: u8,
+        }
+
+        pub struct Bus {
+            ram: [u8; 64],
+            vram: [u16; 32],
+            disk: DiskCtrl,
+        }
+
+        pub struct Cpu {
+            pc: u16,
+            a: u8,
+            flags: u8,
+        }
+
+        static mut BUS: Bus = Bus {
+            ram: [0u8; 64],
+            vram: [0u16; 32],
+            disk: DiskCtrl { drive: 0u8, track0: 12u8, track1: 34u8 },
+        };
+        static mut CPU: Cpu = Cpu { pc: 0u16, a: 0u8, flags: 0u8 };
+
+        pub fn cur_half_track(d: &DiskCtrl) -> u8 {
+            if d.drive == 0u8 {
+                return d.track0;
+            }
+            d.track1
+        }
+
+        #[inline(never)]
+        fn cold_io_read(addr: u16) -> u8 {
+            ((addr ^ 0x5Au16) & 0xFFu16) as u8
+        }
+
+        #[hot]
+        pub fn bus_read_u8(b: &Bus, addr: u16) -> u8 {
+            if addr < 64u16 {
+                return b.ram[addr];
+            }
+            cold_io_read(addr)
+        }
+
+        #[hot]
+        pub fn cpu_fetch_u8(c: &mut Cpu, b: &Bus) -> u8 {
+            let v: u8 = bus_read_u8(b, c.pc);
+            c.pc = c.pc +% 1u16;
+            v
+        }
+
+        #[hot]
+        pub fn cpu_set_nz(c: &mut Cpu, val: u8) {
+            let mut fl: u8 = c.flags & 0x7Du8;
+            if val == 0u8 {
+                fl = fl | 0x02u8;
+            }
+            if (val & 0x80u8) != 0u8 {
+                fl = fl | 0x80u8;
+            }
+            c.flags = fl;
+        }
+
+        #[hot]
+        #[inline(never)]
+        pub fn bus_write_hires(b: &mut Bus, mode: u8, x: u16, y: u16) {
+            if mode == 0u8 {
+                let off: u16 = ((((x >> 8u16) << 3u16) | ((y >> 8u16) >> 2u16)) << 8u16)
+                    | (x & 0xFFu16);
+                b.vram[0] = off;
+            } else if mode == 1u8 {
+                let off: u16 = ((((x >> 8u16) << 3u16) | ((y >> 8u16) >> 2u16)) << 8u16)
+                    | (x & 0xFFu16);
+                b.vram[1] = off ^ 0x00FFu16;
+            } else {
+                let off: u16 = ((((x >> 8u16) << 3u16) | ((y >> 8u16) >> 2u16)) << 8u16)
+                    | (x & 0xFFu16);
+                b.vram[2] = off +% 1u16;
+            }
+        }
+
+        #[inline(never)]
+        pub fn step_once(c: &mut Cpu, b: &mut Bus) -> u8 {
+            let op: u8 = cpu_fetch_u8(c, b);
+            let trk: u8 = cur_half_track(&b.disk);
+            c.a = op +% trk;
+            cpu_set_nz(c, c.a);
+            c.a
+        }
+
+        pub fn main() -> u16 {
+            BUS.ram[0] = 0x10u8;
+            BUS.ram[1] = 0x80u8;
+            let r0: u8 = step_once(&mut CPU, &mut BUS); // 0x10 + 12 = 28 (0x1C)
+            if r0 != 0x1Cu8 || CPU.flags != 0u8 {
+                return 1u16;
+            }
+            BUS.disk.drive = 1u8;
+            let r1: u8 = step_once(&mut CPU, &mut BUS); // 0x80 + 34 = 0xA2 (N flag = 0x80)
+            if r1 != 0xA2u8 || CPU.flags != 0x80u8 {
+                return 2u16;
+            }
+            bus_write_hires(&mut BUS, 0u8, 0x0325u16, 0x0800u16);
+            bus_write_hires(&mut BUS, 1u8, 0x0325u16, 0x0800u16);
+            bus_write_hires(&mut BUS, 2u8, 0x0325u16, 0x0800u16);
+            // ((3 << 3) | (8 >> 2)) << 8 | 0x25 = ((24 | 2) << 8) | 0x25 = 0x1A25
+            if BUS.vram[0] != 0x1A25u16
+                || BUS.vram[1] != (0x1A25u16 ^ 0x00FFu16)
+                || BUS.vram[2] != 0x1A26u16
+            {
+                return 3u16;
+            }
+            0u16
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile #1008");
+    let mut opts = CompileOptions::release();
+    opts.x68k_exec = true;
+    opts.code_origin = 0;
+    let out = compile_m68k(&prog, opts).expect("compile #1008");
+
+    assert!(
+        !out.asm_listing.contains("__aun_mir_out_"),
+        "#1008 must not MIR-outline hot/Speed fragments on m68k:\n{}",
+        out.asm_listing
+    );
+    let step_start = out.asm_listing.find("__fn_step_once:").unwrap();
+    let step_rest = &out.asm_listing[step_start..];
+    let step_end = step_rest
+        .find("\n    .align 2")
+        .map(|off| step_start + off)
+        .unwrap_or(out.asm_listing.len());
+    let step_asm = &out.asm_listing[step_start..step_end];
+    for helper in [
+        "__fn_cur_half_track",
+        "__fn_cpu_fetch_u8",
+        "__fn_bus_read_u8",
+        "__fn_cpu_set_nz",
+    ] {
+        assert!(
+            !step_asm.contains(helper),
+            "#1008 expected `{helper}` to inline into `step_once`:\n{step_asm}"
+        );
+    }
+
+    let x = out.x68k_x.as_ref().expect("x68k_x");
+    let mut vm = M68kVm::new();
+    vm.load_x68k_x(x, 0x0003_0000).expect("load #1008 .X");
+    assert_eq!(vm.run(500_000), StopReason::DosExit(0));
+}

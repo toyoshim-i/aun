@@ -8,9 +8,10 @@
 //! slices regardless of how each caller's values are later allocated.
 
 use crate::cfg::Cfg;
+use crate::opt::OptConfig;
 use crate::{
     ArithMode, BasicBlock, BlockId, InlineHint, IntType, IrBinOp, IrFunction, IrInst, IrProgram,
-    IrType, IrUnOp, LocalSlot, Terminator, ValueId,
+    IrType, IrUnOp, LocalSlot, OptGoal, Terminator, ValueId,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
@@ -530,7 +531,8 @@ fn compute_hotness(program: &IrProgram) -> (Vec<bool>, Vec<HashSet<BlockId>>) {
                 loop_blocks[fid].insert(bid);
             }
         }
-        if (func.interrupt_source.is_some()
+        if (func.is_hot
+            || func.interrupt_source.is_some()
             || program.is_isr_root(func)
             || func.cycle_budget.is_some())
             && !hot_fn[fid]
@@ -538,18 +540,54 @@ fn compute_hotness(program: &IrProgram) -> (Vec<bool>, Vec<HashSet<BlockId>>) {
             hot_fn[fid] = true;
             work.push_back(fid);
         }
+        let mut record_edge = |cid: usize, in_lp: bool| {
+            if cid < n {
+                callees[fid].push(cid);
+                if in_lp && !hot_fn[cid] {
+                    hot_fn[cid] = true;
+                    work.push_back(cid);
+                }
+            }
+        };
         for bb in &func.blocks {
             let in_lp = loop_blocks[fid].contains(&bb.id);
             for inst in &bb.insts {
-                if let IrInst::Call { func: cid, .. } = inst {
-                    let cid = *cid as usize;
-                    if cid < n {
-                        callees[fid].push(cid);
-                        if in_lp && !hot_fn[cid] {
-                            hot_fn[cid] = true;
-                            work.push_back(cid);
+                match inst {
+                    IrInst::Call { func: cid, .. } => {
+                        record_edge(*cid as usize, in_lp);
+                    }
+                    IrInst::StateTransition {
+                        machine_id,
+                        from_state,
+                        to_state,
+                        ..
+                    } => {
+                        if let Some(mdef) = program.machines.get(*machine_id as usize) {
+                            if let Some(enter_fn) =
+                                mdef.states.get(*to_state as usize).and_then(|s| s.on_enter)
+                            {
+                                record_edge(enter_fn as usize, in_lp);
+                            }
+                            if let Some(from) = from_state
+                                && let Some(exit_fn) =
+                                    mdef.states.get(*from as usize).and_then(|s| s.on_exit)
+                            {
+                                record_edge(exit_fn as usize, in_lp);
+                            }
                         }
                     }
+                    IrInst::StateDispatch {
+                        machine_id, method, ..
+                    } => {
+                        if let Some(mdef) = program.machines.get(*machine_id as usize) {
+                            for st in &mdef.states {
+                                if let Some(&cid) = st.methods.get(method) {
+                                    record_edge(cid as usize, in_lp);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -573,6 +611,7 @@ fn collect_fn_candidates(
     has_overlays: bool,
     is_hot_fn: bool,
     loop_bbs: &HashSet<BlockId>,
+    outline_in_speed: bool,
 ) -> FnCandidateMap {
     let mut candidates: FnCandidateMap = HashMap::new();
     let func = &program.functions[fid];
@@ -582,6 +621,7 @@ fn collect_fn_candidates(
         || func.inline_hint == InlineHint::Always
         || func.name.starts_with("__aun_mir_out_")
         || is_hot_fn
+        || (!outline_in_speed && program.fn_opt_goal(func.id) != OptGoal::Size)
     {
         return candidates;
     }
@@ -774,9 +814,16 @@ fn collect_fn_candidates(
     candidates
 }
 
-/// Outlines recurring cold semantic MIR slices into private helper functions.
-/// Returns the number of helpers created.
+/// Outlines recurring cold semantic MIR slices into private helper functions using the
+/// default 8-bit configuration. Returns the number of helpers created.
 pub fn outline_semantic_mir(program: &mut IrProgram) -> usize {
+    outline_semantic_mir_with_config(program, &OptConfig::default())
+}
+
+/// Outlines recurring cold semantic MIR slices into private helper functions, respecting
+/// target `OptConfig` (`outline_mir_in_speed` and wide-target call/callee-save overhead) (#1008).
+/// Returns the number of helpers created.
+pub fn outline_semantic_mir_with_config(program: &mut IrProgram, cfg: &OptConfig) -> usize {
     let has_overlays = program.machines.iter().any(|m| {
         m.states
             .iter()
@@ -784,13 +831,22 @@ pub fn outline_semantic_mir(program: &mut IrProgram) -> usize {
     });
 
     let orig_fn_count = program.functions.len();
+    let outline_in_speed = cfg.outline_mir_in_speed;
+    let wide_call_abi = cfg.data_layout.pointer_bytes >= 4;
     // Outlining only rewrites cold, non-loop basic blocks into calls to new `__aun_mir_out_*`
     // helpers (which are never scanned), so hotness and loop-block sets for `0..orig_fn_count`
     // remain invariant across iterations.
     let (hot_fn, loop_blocks) = compute_hotness(program);
     let mut per_fn_candidates: Vec<FnCandidateMap> =
         crate::parallel::par_map_indexed(&program.functions[..orig_fn_count], |fid, _| {
-            collect_fn_candidates(program, fid, has_overlays, hot_fn[fid], &loop_blocks[fid])
+            collect_fn_candidates(
+                program,
+                fid,
+                has_overlays,
+                hot_fn[fid],
+                &loop_blocks[fid],
+                outline_in_speed,
+            )
         });
 
     let mut helper_count = 0usize;
@@ -813,22 +869,29 @@ pub fn outline_semantic_mir(program: &mut IrProgram) -> usize {
             if count < 2 {
                 continue;
             }
-            let call_site_bytes: usize =
-                3 + key.param_tys.iter().map(param_setup_bytes).sum::<usize>();
-            let has_ref_param = key
-                .param_tys
-                .iter()
-                .any(|ty| matches!(ty, IrType::Ref { .. }));
-            let distinct_callers: usize = if has_ref_param {
-                occs.iter().map(|o| o.fn_idx).collect::<HashSet<_>>().len()
+            let (call_site_bytes, helper_bytes, extra_overhead) = if wide_call_abi {
+                // Wide 16/32-bit targets (M68k, ARM, AArch64, Pi32v2, Wasm32) pay higher
+                // per-site call/argument marshaling and callee-saved register prologue/epilogue
+                // overhead than Z80's 3B `call` + 1B `ret` (#1008).
+                let cs = 6 + key.param_tys.len() * 4 + usize::from(key.ret_idx.is_some()) * 2;
+                let hb = helper_body_bytes + 8 + key.param_tys.len() * 8;
+                (cs, hb, 0usize)
             } else {
-                0
+                let cs: usize = 3 + key.param_tys.iter().map(param_setup_bytes).sum::<usize>();
+                let has_ref_param = key
+                    .param_tys
+                    .iter()
+                    .any(|ty| matches!(ty, IrType::Ref { .. }));
+                let distinct_callers: usize = if has_ref_param {
+                    occs.iter().map(|o| o.fn_idx).collect::<HashSet<_>>().len()
+                } else {
+                    0
+                };
+                // Each caller passing a Ref param may need `push ix; pop ix` (4 B) if IX was otherwise unused.
+                (cs, helper_body_bytes + 1, 4 * distinct_callers)
             };
-            // Each caller passing a Ref param may need `push ix; pop ix` (4 B) if IX was otherwise unused.
-            let ix_save_overhead = 4 * distinct_callers;
-            let helper_bytes = helper_body_bytes + 1;
             let savings = (count * est_bytes) as isize
-                - (count * call_site_bytes + helper_bytes + ix_save_overhead) as isize;
+                - (count * call_site_bytes + helper_bytes + extra_overhead) as isize;
             if savings < MIN_NET_SAVINGS {
                 continue;
             }
@@ -961,7 +1024,14 @@ pub fn outline_semantic_mir(program: &mut IrProgram) -> usize {
         // Only rescan the functions that were modified by this outlining step.
         let rescanned: Vec<FnCandidateMap> =
             crate::parallel::par_map_indexed(&touched_fns, |_, &fid| {
-                collect_fn_candidates(program, fid, has_overlays, hot_fn[fid], &loop_blocks[fid])
+                collect_fn_candidates(
+                    program,
+                    fid,
+                    has_overlays,
+                    hot_fn[fid],
+                    &loop_blocks[fid],
+                    outline_in_speed,
+                )
             });
         for (fid, cands) in touched_fns.into_iter().zip(rescanned) {
             per_fn_candidates[fid] = cands;
@@ -1082,5 +1152,130 @@ mod tests {
         assert_eq!(prog.functions.len(), 4);
         assert_eq!(prog.functions[3].name, "__aun_mir_out_0");
         verify_program(&prog).expect("outlined MIR program must pass SSA verification");
+    }
+
+    #[test]
+    fn issue1008_skips_hot_functions_and_wide_speed_targets() {
+        let make_fn = |id: u32, name: &str, is_hot: bool| -> IrFunction {
+            IrFunction {
+                id,
+                name: name.to_string(),
+                is_pub: true,
+                inline_hint: InlineHint::Auto,
+                is_hot,
+                branch_hints: Default::default(),
+                unroll_hints: Default::default(),
+                param_count: 2,
+                locals: vec![
+                    LocalSlot::new(0, "a".into(), IrType::Int(IntType::U8), false),
+                    LocalSlot::new(1, "b".into(), IrType::Int(IntType::U8), false),
+                ],
+                ret_ty: IrType::Int(IntType::U8),
+                is_test: false,
+                expected_panic: None,
+                is_reentrant: false,
+                interrupt_source: None,
+                isr_using: None,
+                allow_regs: Vec::new(),
+                requires_banks: Vec::new(),
+                requires_di: false,
+                overlay_state: None,
+                owner_state: None,
+                mock_target: None,
+                export_name: None,
+                cycle_budget: None,
+                loop_bounds: HashMap::new(),
+                blocks: vec![BasicBlock {
+                    id: 0,
+                    insts: vec![
+                        IrInst::LoadLocal {
+                            dst: 0,
+                            slot: 0,
+                            ty: IrType::Int(IntType::U8),
+                        },
+                        IrInst::LoadLocal {
+                            dst: 1,
+                            slot: 1,
+                            ty: IrType::Int(IntType::U8),
+                        },
+                        IrInst::ConstInt {
+                            dst: 2,
+                            ty: IrType::Int(IntType::U8),
+                            val: 3,
+                        },
+                        IrInst::BinOp {
+                            dst: 3,
+                            op: IrBinOp::Add,
+                            mode: ArithMode::Saturating,
+                            ty: IrType::Int(IntType::U8),
+                            lhs: 0,
+                            rhs: 1,
+                            site_id: 1,
+                        },
+                        IrInst::BinOp {
+                            dst: 4,
+                            op: IrBinOp::Sub,
+                            mode: ArithMode::Saturating,
+                            ty: IrType::Int(IntType::U8),
+                            lhs: 3,
+                            rhs: 2,
+                            site_id: 2,
+                        },
+                        IrInst::BinOp {
+                            dst: 5,
+                            op: IrBinOp::Add,
+                            mode: ArithMode::Saturating,
+                            ty: IrType::Int(IntType::U8),
+                            lhs: 4,
+                            rhs: 0,
+                            site_id: 3,
+                        },
+                        IrInst::BinOp {
+                            dst: 6,
+                            op: IrBinOp::BitXor,
+                            mode: ArithMode::Wrapping,
+                            ty: IrType::Int(IntType::U8),
+                            lhs: 5,
+                            rhs: 2,
+                            site_id: 4,
+                        },
+                    ],
+                    term: Terminator::Return(Some(6)),
+                }],
+                next_val: 7,
+                ..Default::default()
+            }
+        };
+
+        // 1. Even on 8-bit Z80, `#[hot]` functions are never outlined.
+        let mut hot_prog = IrProgram {
+            functions: vec![
+                make_fn(0, "hot_a", true),
+                make_fn(1, "hot_b", true),
+                make_fn(2, "hot_c", true),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            outline_semantic_mir_with_config(&mut hot_prog, &OptConfig::z80()),
+            0,
+            "#[hot] functions must never be MIR-outlined"
+        );
+
+        // 2. Wide 16/32-bit targets (e.g. M68k) do not MIR-outline under default `OptGoal::Speed`.
+        let mut m68k_prog = IrProgram {
+            opt_goal: OptGoal::Speed,
+            functions: vec![
+                make_fn(0, "speed_a", false),
+                make_fn(1, "speed_b", false),
+                make_fn(2, "speed_c", false),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            outline_semantic_mir_with_config(&mut m68k_prog, &OptConfig::m68k()),
+            0,
+            "wide targets must not MIR-outline under OptGoal::Speed"
+        );
     }
 }
