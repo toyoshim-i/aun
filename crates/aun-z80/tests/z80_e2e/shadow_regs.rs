@@ -825,14 +825,16 @@ fn aun_allow_regs_shadow_improves_high_pressure_loop_over_non_shadow_on_z80_vm()
         static mut IN: [u8; 8] = [3u8, 5u8, 7u8, 11u8, 13u8, 17u8, 19u8, 23u8];
         #[inline(never)]
         pub fn mix_loop(iters: u8) -> u8 {
-            let a0: u8 = IN[0];
-            let a1: u8 = IN[1];
-            let a2: u8 = IN[2];
-            let a3: u8 = IN[3];
-            let a4: u8 = IN[4];
-            let a5: u8 = IN[5];
-            let a6: u8 = IN[6];
-            let a7: u8 = IN[7];
+            // XOR with `iters` so `a0..a7` are genuine non-rematerializable loop-invariant
+            // values (pure read-only `IN[0..7]` now achieves 0B frame even in main-bank VMIR!).
+            let a0: u8 = IN[0] ^ iters;
+            let a1: u8 = IN[1] ^ iters;
+            let a2: u8 = IN[2] ^ iters;
+            let a3: u8 = IN[3] ^ iters;
+            let a4: u8 = IN[4] ^ iters;
+            let a5: u8 = IN[5] ^ iters;
+            let a6: u8 = IN[6] ^ iters;
+            let a7: u8 = IN[7] ^ iters;
             let mut acc: u8 = 0u8;
             let mut i: u8 = iters;
             while i > 0u8 {
@@ -908,7 +910,7 @@ fn aun_allow_regs_shadow_improves_high_pressure_loop_over_non_shadow_on_z80_vm()
 
     let expected: u8 = [3u8, 5, 7, 11, 13, 17, 19, 23]
         .iter()
-        .fold(0u8, |a, &x| a.wrapping_add(x))
+        .fold(0u8, |a, &x| a.wrapping_add(x ^ 16))
         .wrapping_mul(16);
 
     let (res_main, ts_main) = run(&out_main);
@@ -942,14 +944,14 @@ fn aun_vmir_shadow_propagates_exact_16bit_ipra_to_normal_isr_on_z80_vm() {
         static mut OUT_SUM: u8 = 0u8;
         #[inline(never)]
         fn mix_step(iters: u8) -> u8 {
-            let a0: u8 = IN[0];
-            let a1: u8 = IN[1];
-            let a2: u8 = IN[2];
-            let a3: u8 = IN[3];
-            let a4: u8 = IN[4];
-            let a5: u8 = IN[5];
-            let a6: u8 = IN[6];
-            let a7: u8 = IN[7];
+            let a0: u8 = IN[0] ^ iters;
+            let a1: u8 = IN[1] ^ iters;
+            let a2: u8 = IN[2] ^ iters;
+            let a3: u8 = IN[3] ^ iters;
+            let a4: u8 = IN[4] ^ iters;
+            let a5: u8 = IN[5] ^ iters;
+            let a6: u8 = IN[6] ^ iters;
+            let a7: u8 = IN[7] ^ iters;
             let mut acc: u8 = 0u8;
             let mut i: u8 = iters;
             while i > 0u8 {
@@ -1034,10 +1036,13 @@ fn aun_vmir_shadow_propagates_exact_16bit_ipra_to_normal_isr_on_z80_vm() {
         .find(|g| g.name == "OUT_SUM")
         .unwrap()
         .addr as usize;
-    let expected: u8 = (1u8 + 2 + 3 + 4 + 5 + 6 + 7 + 8).wrapping_mul(4);
+    let expected: u8 = [1u8, 2, 3, 4, 5, 6, 7, 8]
+        .iter()
+        .fold(0u8, |a, &x| a.wrapping_add(x ^ 4))
+        .wrapping_mul(4);
     assert_eq!(
         cpu.ram[out_addr], expected,
-        "OUT_SUM must equal 36 * 4 = 144\nmix_step:\n{mix_asm}\nisr:\n{isr_asm}"
+        "OUT_SUM mismatch\nmix_step:\n{mix_asm}\nisr:\n{isr_asm}"
     );
 }
 

@@ -60,6 +60,8 @@ pub fn compile_mir_fn_via_vmir(
     ) else {
         return Ok(None);
     };
+    let size_mode = program.fn_opt_goal(func.id) == OptGoal::Size && func.cycle_budget.is_none();
+    super::opt::optimize_vmir_pre_alloc(&mut vmir, size_mode);
     let (alloc_stats, switch_stats) = allocate_and_switch(&mut vmir, cfg)?;
     let (slot_offsets, frame_bytes) = pack_live_frame_slots(&vmir);
     let clobber_mask = vmir.clobber_mask;

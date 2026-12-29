@@ -8,6 +8,7 @@ pub(crate) mod cost;
 pub mod isel;
 pub mod liveness;
 pub mod lower;
+pub mod opt;
 pub mod regalloc;
 pub mod shadow_bank;
 pub mod verify;

@@ -369,6 +369,10 @@ fn inst_reads_flags(inst: &VmirInst) -> bool {
             | VmirInst::SbcHl { .. }
             | VmirInst::Rla { .. }
             | VmirInst::Rra { .. }
+            | VmirInst::Shift8 {
+                op: ShiftOp::Rl | ShiftOp::Rr,
+                ..
+            }
             | VmirInst::Alu8 {
                 op: AluOp8::Adc | AluOp8::Sbc,
                 ..
