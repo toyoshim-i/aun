@@ -8,7 +8,7 @@ use std::collections::HashMap;
 /// stub (`M_disp_<method>`) and (for `#[dispatch(patchable)]`) an entry in each state's
 /// SMC table (#820). Methods whose call sites were all devirtualized (e.g. narrowed
 /// `match G { B(s) => s.only_b() }`) or never dispatched are omitted.
-pub(in crate::codegen) fn smc_methods(program: &IrProgram, mdef: &MachineDef) -> Vec<String> {
+pub(crate) fn smc_methods(program: &IrProgram, mdef: &MachineDef) -> Vec<String> {
     let mut all_methods: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for st in &mdef.states {
         for m in st.methods.keys() {
@@ -74,7 +74,7 @@ pub(in crate::codegen) fn smc_methods(program: &IrProgram, mdef: &MachineDef) ->
         .collect()
 }
 
-pub(in crate::codegen) fn smc_uses_table_binder(
+pub(crate) fn smc_uses_table_binder(
     mdef: &MachineDef,
     method_count: usize,
     has_boundaries: bool,
@@ -82,11 +82,11 @@ pub(in crate::codegen) fn smc_uses_table_binder(
     mdef.smc && (method_count >= 2 || (has_boundaries && method_count >= 1))
 }
 
-pub(in crate::codegen) fn smc_table_label(mdef: &MachineDef, state_id: u8) -> String {
+pub(crate) fn smc_table_label(mdef: &MachineDef, state_id: u8) -> String {
     format!("{}_smc_tbl_s{state_id}", mdef.name)
 }
 
-pub(in crate::codegen) fn smc_bind_label(mdef: &MachineDef) -> String {
+pub(crate) fn smc_bind_label(mdef: &MachineDef) -> String {
     format!("__aun_smc_bind_{}", mdef.name)
 }
 
@@ -329,11 +329,7 @@ pub(in crate::codegen) fn emit_port_write_op(
 }
 
 /// Returns `true` if `state_id` owns any mutable non-ROM `#[zero_on_enter]` buffer.
-pub(in crate::codegen) fn has_zero_state_buffers(
-    program: &IrProgram,
-    machine_id: u32,
-    state_id: u8,
-) -> bool {
+pub(crate) fn has_zero_state_buffers(program: &IrProgram, machine_id: u32, state_id: u8) -> bool {
     program.globals.iter().any(|g| {
         g.owner_state == Some((machine_id, state_id))
             && g.zero_on_enter

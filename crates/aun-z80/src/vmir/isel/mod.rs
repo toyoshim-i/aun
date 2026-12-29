@@ -13,6 +13,7 @@
 
 mod arith;
 mod control;
+mod hsm;
 mod inst;
 mod special;
 mod wide32;
@@ -38,6 +39,30 @@ pub struct VmirCompiledFn {
     pub clobber_mask: RegMask,
 }
 
+/// Options controlling MIR -> VMIR instruction selection (bounds/overflow/transition checks,
+/// SMC self-drop metadata, HSM overlay boundaries, and `OptGoal::Size` helper outlining).
+#[derive(Debug, Clone, Copy)]
+pub struct VmirIselOpts<'a> {
+    pub check_bounds: bool,
+    pub check_overflow: bool,
+    pub check_transitions: bool,
+    pub smc_self_dropped: &'a HashSet<(u32, String)>,
+    pub machine_has_boundaries: &'a [bool],
+    pub use_memzero_helper: bool,
+}
+
+fn default_machine_has_boundaries(program: &IrProgram) -> Vec<bool> {
+    program
+        .machines
+        .iter()
+        .map(|m| {
+            m.states
+                .iter()
+                .any(|s| s.swap_boundary || s.overlay_slot.is_some())
+        })
+        .collect()
+}
+
 /// Lowers `func` from MIR to VMIR, runs unified allocation + lazy shadow mode switching, and packs
 /// surviving live frame slots. Returns `Ok(None)` if `func` uses constructs outside the VMIR subset.
 #[allow(clippy::too_many_arguments)]
@@ -51,16 +76,46 @@ pub fn compile_mir_fn_via_vmir(
     check_bounds: bool,
     check_overflow: bool,
 ) -> Result<Option<(VmirCompiledFn, RegAllocStats, ShadowSwitchStats)>, String> {
+    let empty_smc = HashSet::new();
+    let machine_has_boundaries = default_machine_has_boundaries(program);
+    let isel_opts = VmirIselOpts {
+        check_bounds,
+        check_overflow,
+        check_transitions: check_bounds,
+        smc_self_dropped: &empty_smc,
+        machine_has_boundaries: &machine_has_boundaries,
+        use_memzero_helper: false,
+    };
+    compile_mir_fn_via_vmir_with_opts(program, func, fa, all_fns, fn_clobbers, cfg, isel_opts)
+}
+
+/// Same as [`compile_mir_fn_via_vmir`], accepting full [`VmirIselOpts`] (HSM boundaries,
+/// SMC self-drop info, transition-check policy, and `memzero` helper outlining).
+#[allow(clippy::too_many_arguments)]
+pub fn compile_mir_fn_via_vmir_with_opts(
+    program: &IrProgram,
+    func: &IrFunction,
+    fa: &FnAnalysis,
+    all_fns: &[FnAnalysis],
+    fn_clobbers: &[RegMask],
+    cfg: &RegAllocConfig,
+    isel_opts: VmirIselOpts<'_>,
+) -> Result<Option<(VmirCompiledFn, RegAllocStats, ShadowSwitchStats)>, String> {
     let can_use_index = cfg.has_index_regs && !(cfg.reserved_ix && cfg.reserved_iy);
-    let Some(mut vmir) = lower_mir_to_vmir_with_index(
+    if fa.uses_ix_static_fast_entry(isel_opts.check_bounds)
+        && (!cfg.has_index_regs || cfg.reserved_ix)
+    {
+        return Ok(None);
+    }
+    let Some(mut vmir) = lower_mir_to_vmir_with_opts(
         program,
         func,
         fa,
         all_fns,
         fn_clobbers,
-        check_bounds,
-        check_overflow,
+        isel_opts,
         can_use_index,
+        cfg.save_ix_if_used,
     ) else {
         return Ok(None);
     };
@@ -211,7 +266,13 @@ struct IselCtx<'a> {
     fn_clobbers: &'a [RegMask],
     check_bounds: bool,
     check_overflow: bool,
+    pub(super) check_transitions: bool,
+    pub(super) smc_self_dropped: &'a HashSet<(u32, String)>,
+    pub(super) machine_has_boundaries: &'a [bool],
+    pub(super) use_memzero_helper: bool,
     can_use_index: bool,
+    pub(super) ix_entry_vreg: Option<VReg>,
+    pub(super) ix_hoisted_index_vals: HashSet<ValueId>,
     vmir: VmirFunction,
     /// Non-escaping 1B/2B local slots mapped directly to persistent virtual registers.
     slot_vreg: HashMap<SlotId, VReg>,
@@ -274,6 +335,121 @@ pub fn lower_mir_to_vmir(
     )
 }
 
+fn slot_is_read(func: &IrFunction, target: SlotId) -> bool {
+    func.blocks.iter().any(|bb| {
+        bb.insts.iter().any(|i| {
+            matches!(
+                i,
+                IrInst::LoadLocal { slot, .. } | IrInst::AddrLocal { slot, .. }
+                    if *slot == target
+            )
+        })
+    })
+}
+
+/// Builds a pure-VMIR `abs(v: i16) -> i16` leaf (`bit 7, h; ret z; xor a; sub l; ld l, a;
+/// sbc a, a; sub h; ld h, a; ret`) with 0B RAM and exact `A | HL` clobbers.
+fn build_abs_i16_leaf_vmir(func: &IrFunction) -> VmirFunction {
+    let sym = z80_sym(&func.name);
+    let mut vmir = VmirFunction::new(func.id, func.name.clone(), sym);
+    let r_hl = PhysLoc::Reg16(PhysReg16::HL);
+    let r_h = PhysLoc::Reg8(PhysReg8::H);
+    let r_l = PhysLoc::Reg8(PhysReg8::L);
+    let r_a = PhysLoc::Reg8(PhysReg8::A);
+
+    let v_in = vmir.new_vreg(RegClass::Fixed16(PhysReg16::HL));
+    vmir.entry_params.push((v_in, r_hl));
+
+    let h = vmir.new_vreg_with_hint(RegClass::Gpr8, r_h);
+    let l = vmir.new_vreg_with_hint(RegClass::Gpr8, r_l);
+    let out_pos = vmir.new_vreg_with_hint(RegClass::Gpr16, r_hl);
+
+    let a0 = vmir.new_vreg_with_hint(RegClass::Acc8, r_a);
+    let a1 = vmir.new_vreg_with_hint(RegClass::Acc8, r_a);
+    let l2 = vmir.new_vreg_with_hint(RegClass::Gpr8, r_l);
+    let a2 = vmir.new_vreg_with_hint(RegClass::Acc8, r_a);
+    let a3 = vmir.new_vreg_with_hint(RegClass::Acc8, r_a);
+    let h2 = vmir.new_vreg_with_hint(RegClass::Gpr8, r_h);
+    let out = vmir.new_vreg_with_hint(RegClass::Gpr16, r_hl);
+
+    let bb0 = VBlockId(0);
+    let bb1_ret = VBlockId(1);
+    let bb2_neg = VBlockId(2);
+
+    vmir.blocks = vec![
+        VmirBlock {
+            id: bb0,
+            label: None,
+            insts: vec![
+                VmirInst::PairSplit {
+                    hi: h,
+                    lo: l,
+                    src: v_in,
+                },
+                VmirInst::Bit {
+                    bit: 7,
+                    target: VOp8::VReg(h),
+                },
+            ],
+            term: VmirTerm::CondJump {
+                cond: Cond::Z,
+                then_bb: bb1_ret,
+                else_bb: bb2_neg,
+            },
+        },
+        VmirBlock {
+            id: bb1_ret,
+            label: None,
+            insts: vec![VmirInst::PairJoin {
+                dst: out_pos,
+                hi: h,
+                lo: l,
+            }],
+            term: VmirTerm::Ret {
+                cond: None,
+                vals: vec![(out_pos, r_hl)],
+            },
+        },
+        VmirBlock {
+            id: bb2_neg,
+            label: None,
+            insts: vec![
+                VmirInst::Const8 { dst: a0, val: 0 },
+                VmirInst::Alu8 {
+                    op: AluOp8::Sub,
+                    dst: Some(a1),
+                    lhs: a0,
+                    rhs: VOp8::VReg(l),
+                },
+                VmirInst::Mov8 { dst: l2, src: a1 },
+                VmirInst::Alu8 {
+                    op: AluOp8::Sbc,
+                    dst: Some(a2),
+                    lhs: a1,
+                    rhs: VOp8::VReg(a1),
+                },
+                VmirInst::Alu8 {
+                    op: AluOp8::Sub,
+                    dst: Some(a3),
+                    lhs: a2,
+                    rhs: VOp8::VReg(h),
+                },
+                VmirInst::Mov8 { dst: h2, src: a3 },
+                VmirInst::PairJoin {
+                    dst: out,
+                    hi: h2,
+                    lo: l2,
+                },
+            ],
+            term: VmirTerm::Ret {
+                cond: None,
+                vals: vec![(out, r_hl)],
+            },
+        },
+    ];
+    vmir
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn lower_mir_to_vmir_with_index(
     program: &IrProgram,
@@ -285,14 +461,54 @@ pub fn lower_mir_to_vmir_with_index(
     check_overflow: bool,
     can_use_index: bool,
 ) -> Option<VmirFunction> {
-    if func.is_test
-        || func.blocks.is_empty()
-        || func.interrupt_source.is_some()
-        || !func.fixed_abi_stack_params.is_empty()
-        || fa.is_abs_i16_leaf
-        || fa.has_ix_static_fast_entry
-        || func.name.starts_with("__aun_bcd_")
+    let empty_smc = HashSet::new();
+    let machine_has_boundaries = default_machine_has_boundaries(program);
+    let isel_opts = VmirIselOpts {
+        check_bounds,
+        check_overflow,
+        check_transitions: check_bounds,
+        smc_self_dropped: &empty_smc,
+        machine_has_boundaries: &machine_has_boundaries,
+        use_memzero_helper: false,
+    };
+    lower_mir_to_vmir_with_opts(
+        program,
+        func,
+        fa,
+        all_fns,
+        fn_clobbers,
+        isel_opts,
+        can_use_index,
+        fa.save_ix,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn lower_mir_to_vmir_with_opts(
+    program: &IrProgram,
+    func: &IrFunction,
+    fa: &FnAnalysis,
+    all_fns: &[FnAnalysis],
+    fn_clobbers: &[RegMask],
+    isel_opts: VmirIselOpts<'_>,
+    can_use_index: bool,
+    save_ix_if_used: bool,
+) -> Option<VmirFunction> {
+    if func.is_test || func.blocks.is_empty() || func.name.starts_with("__aun_bcd_") {
+        return None;
+    }
+
+    if fa.is_abs_i16_leaf
+        && func.param_count == 1
+        && func.fixed_abi_stack_params.is_empty()
+        && func.interrupt_source.is_none()
     {
+        return Some(build_abs_i16_leaf_vmir(func));
+    }
+
+    let has_fixed_stack_params = !func.fixed_abi_stack_params.is_empty();
+    let use_ix_fast_entry = fa.uses_ix_static_fast_entry(isel_opts.check_bounds);
+    if use_ix_fast_entry && (!can_use_index || has_fixed_stack_params) {
         return None;
     }
 
@@ -302,6 +518,63 @@ pub fn lower_mir_to_vmir_with_index(
 
     let sym = z80_sym(&func.name);
     let mut vmir = VmirFunction::new(func.id, func.name.clone(), sym);
+    if func.interrupt_source.is_some() {
+        vmir.is_isr = true;
+    }
+    if has_fixed_stack_params {
+        vmir.fixed_stack_prologue = Some(VmirFixedStackPrologue {
+            spill_p0: slot_is_read(func, 0),
+            spill_p1: fa.uses_reg_param1 && slot_is_read(func, 1),
+        });
+        let mut extra = RegMask::A.union(RegMask::HL).union(RegMask::BC);
+        if (func.param_count > 0
+            && !func.fixed_abi_stack_params.contains(&0)
+            && program.type_size(&func.locals[0].ty) == 4)
+            || (fa.uses_reg_param1
+                && func.param_count > 1
+                && !func.fixed_abi_stack_params.contains(&1))
+        {
+            extra = extra.union(RegMask::DE);
+        }
+        vmir.extra_clobbers = vmir.extra_clobbers.union(extra);
+    }
+
+    let only_fast = fa.uses_ix_static_only_fast(isel_opts.check_bounds);
+    let mut ix_entry_vreg: Option<VReg> = None;
+    let mut ix_hoisted_index_vals: HashSet<ValueId> = HashSet::new();
+    let mut dead_ix_hoist_slot: Option<SlotId> = None;
+    if use_ix_fast_entry {
+        let ise = fa.ix_static_elem.as_ref()?;
+        let idx_slot = ise.hoist_param?;
+        let ix_v = vmir.new_vreg(RegClass::Fixed16(PhysReg16::IX));
+        vmir.entry_params
+            .push((ix_v, PhysLoc::Reg16(PhysReg16::IX)));
+        ix_entry_vreg = Some(ix_v);
+        ix_hoisted_index_vals = ise.index_vals.iter().copied().collect();
+        if ise.hoist_param_dead_in_body {
+            dead_ix_hoist_slot = Some(idx_slot);
+        }
+        if !only_fast {
+            vmir.ix_fast_entry = Some(VmirIxFastEntry {
+                idx_slot,
+                global: ise.global,
+                base_offset: ise.base_offset,
+                elem_size: ise.elem_size,
+                len: u32::from(ise.len),
+                hoist_param_dead_in_body: ise.hoist_param_dead_in_body,
+                save_ix: save_ix_if_used,
+                uses_reg_param1: fa.uses_reg_param1,
+                uses_reg_param2: fa.uses_reg_param2,
+                extra_uses_b: fa.extra_reg_params.iter().any(|&(_, r)| r == RegLoc::B),
+                extra_uses_d: fa.extra_reg_params.iter().any(|&(_, r)| r == RegLoc::D),
+            });
+            let mut extra = RegMask::A.union(RegMask::DE).union(RegMask::HL);
+            if !save_ix_if_used {
+                extra = extra.union(RegMask::IX);
+            }
+            vmir.extra_clobbers = vmir.extra_clobbers.union(extra);
+        }
+    }
 
     // Count local slot stores and identify address-taken locals.
     let mut addr_taken: HashSet<SlotId> = HashSet::new();
@@ -344,6 +617,73 @@ pub fn lower_mir_to_vmir_with_index(
         let escaped = addr_taken.contains(&local.id);
         let is_param = idx < func.param_count;
         if is_param {
+            if has_fixed_stack_params {
+                if is_scalar_32(program, &local.ty) {
+                    let fsid = vmir.new_frame_slot(
+                        4,
+                        FrameSlotKind::Local(local.id),
+                        local.name.clone(),
+                        true,
+                    );
+                    if escaped {
+                        slot_frame.insert(local.id, fsid);
+                    } else {
+                        let lo = vmir.new_vreg(RegClass::Any16);
+                        let hi = vmir.new_vreg(RegClass::Any16);
+                        slot_vreg32.insert(local.id, (lo, hi));
+                        if slot_is_read(func, local.id) {
+                            mem_param_slots32.push((local.id, fsid, (lo, hi)));
+                        }
+                        if store_counts.get(&local.id).copied().unwrap_or(0) == 0 {
+                            immutable_slots.insert(local.id);
+                        }
+                    }
+                    continue;
+                }
+                let w = is_scalar_1_or_2(program, &local.ty)?;
+                let fsid = vmir.new_frame_slot(
+                    program.type_size(&local.ty).max(1),
+                    FrameSlotKind::Local(local.id),
+                    local.name.clone(),
+                    true,
+                );
+                if escaped {
+                    slot_frame.insert(local.id, fsid);
+                } else {
+                    let v = vmir.new_vreg(match w {
+                        VRegWidth::W8 => RegClass::Any8,
+                        VRegWidth::W16 => RegClass::Any16,
+                    });
+                    vmir.vregs[v.0 as usize].home_slot = Some(fsid);
+                    slot_vreg.insert(local.id, v);
+                    if slot_is_read(func, local.id) {
+                        mem_param_slots.push((local.id, fsid, v));
+                    }
+                    if store_counts.get(&local.id).copied().unwrap_or(0) == 0 {
+                        immutable_slots.insert(local.id);
+                    }
+                }
+                continue;
+            }
+            if dead_ix_hoist_slot == Some(local.id) {
+                let w = is_scalar_1_or_2(program, &local.ty)?;
+                if !only_fast && abi_param_loc(program, func, fa, idx).is_none() {
+                    // Slow `{sym}:` wrapper reads memory-passed `idx_slot` from Uchiguri RAM.
+                    let _ = vmir.new_frame_slot(
+                        program.type_size(&local.ty).max(1),
+                        FrameSlotKind::Local(local.id),
+                        local.name.clone(),
+                        true,
+                    );
+                }
+                let v = vmir.new_vreg(match w {
+                    VRegWidth::W8 => RegClass::Any8,
+                    VRegWidth::W16 => RegClass::Any16,
+                });
+                slot_vreg.insert(local.id, v);
+                immutable_slots.insert(local.id);
+                continue;
+            }
             if is_scalar_32(program, &local.ty) {
                 if idx == 0 {
                     let lo = vmir.new_vreg(RegClass::Any16);
@@ -612,9 +952,15 @@ pub fn lower_mir_to_vmir_with_index(
         fa,
         all_fns,
         fn_clobbers,
-        check_bounds,
-        check_overflow,
+        check_bounds: isel_opts.check_bounds,
+        check_overflow: isel_opts.check_overflow,
+        check_transitions: isel_opts.check_transitions,
+        smc_self_dropped: isel_opts.smc_self_dropped,
+        machine_has_boundaries: isel_opts.machine_has_boundaries,
+        use_memzero_helper: isel_opts.use_memzero_helper,
         can_use_index,
+        ix_entry_vreg,
+        ix_hoisted_index_vals,
         vmir,
         slot_vreg,
         slot_vreg32,
@@ -1071,6 +1417,26 @@ impl<'a> IselCtx<'a> {
                 })
             }
             Terminator::Return(val) => {
+                if let Some(ref src_name) = self.func.interrupt_source {
+                    if val.is_some() {
+                        return None;
+                    }
+                    if let Some(target) = &self.program.target {
+                        for ic in &target.interrupt_controllers {
+                            if let Some(src) = ic.sources.iter().find(|s| &s.name == src_name) {
+                                let ops = if !src.rearm.is_empty() {
+                                    &src.rearm
+                                } else {
+                                    &ic.default_rearm
+                                };
+                                for op in ops {
+                                    self.lower_port_write_op(op, insts)?;
+                                }
+                            }
+                        }
+                    }
+                    return Some(VmirTerm::Reti);
+                }
                 let mut vals = Vec::new();
                 if let Some(v) = *val {
                     if is_scalar_32(self.program, &self.func.ret_ty) {

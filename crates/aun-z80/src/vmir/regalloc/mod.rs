@@ -174,13 +174,13 @@ pub fn allocate_vregs(
                 .filter(|loc| loc.mask().intersects(RegMask::SHADOW_ALL))
                 .count() as u32;
             func.clobber_mask = func.compute_allocated_clobbers();
-            if cfg.save_ix_if_used && func.clobber_mask.contains(RegMask::IX) {
+            if !func.is_isr && cfg.save_ix_if_used && func.clobber_mask.contains(RegMask::IX) {
                 func.save_ix = true;
                 func.clobber_mask = RegMask(func.clobber_mask.0 & !RegMask::IX.0);
             } else {
                 func.save_ix = false;
             }
-            if cfg.save_iy_if_used && func.clobber_mask.contains(RegMask::IY) {
+            if !func.is_isr && cfg.save_iy_if_used && func.clobber_mask.contains(RegMask::IY) {
                 func.save_iy = true;
                 func.clobber_mask = RegMask(func.clobber_mask.0 & !RegMask::IY.0);
             } else {

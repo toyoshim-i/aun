@@ -17,18 +17,52 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Resolved prologue/epilogue save plan for a Z80 `#[interrupt]` handler.
 #[derive(Debug, Clone, Copy, Default)]
-pub(super) struct IsrFramePlan {
-    pub(super) using_shadow: bool,
-    pub(super) save_ix: bool,
-    pub(super) save_iy: bool,
-    pub(super) save_shadow_af: bool,
-    pub(super) save_shadow_bc: bool,
-    pub(super) save_shadow_de: bool,
-    pub(super) save_shadow_hl: bool,
+pub(crate) struct IsrFramePlan {
+    pub(crate) using_shadow: bool,
+    pub(crate) save_ix: bool,
+    pub(crate) save_iy: bool,
+    pub(crate) save_shadow_af: bool,
+    pub(crate) save_shadow_bc: bool,
+    pub(crate) save_shadow_de: bool,
+    pub(crate) save_shadow_hl: bool,
 }
 
 impl IsrFramePlan {
-    pub(super) fn emit_prologue(self, asm: &mut LirEmission) {
+    pub(crate) fn compute(
+        func: &IrFunction,
+        fn_clobber_mask: RegMask,
+        uses_ix_hint: bool,
+        uses_iy_hint: bool,
+        may_interrupt_shadow: bool,
+    ) -> Result<Self, String> {
+        if func.isr_using == Some(aun_ir::ISR_USING_SHADOW) {
+            if fn_clobber_mask.intersects(RegMask::SHADOW_ALL) {
+                return Err(format!(
+                    "`#[interrupt(..., using(shadow))]` handler `{}` (or its callees) clobbers shadow registers, which hold the interrupted context's main registers; add explicit `clobbers(...)` on any `extern \"asm\"` or `asm!` that preserves shadow registers",
+                    func.name
+                ));
+            }
+            Ok(Self {
+                using_shadow: true,
+                save_ix: fn_clobber_mask.intersects(RegMask::IX) || uses_ix_hint,
+                save_iy: fn_clobber_mask.intersects(RegMask::IY) || uses_iy_hint,
+                ..Default::default()
+            })
+        } else {
+            Ok(Self {
+                using_shadow: false,
+                save_ix: true,
+                save_iy: true,
+                save_shadow_af: may_interrupt_shadow
+                    && fn_clobber_mask.intersects(RegMask::SHADOW_AF),
+                save_shadow_bc: may_interrupt_shadow && fn_clobber_mask.intersects(RegMask::BC_ALT),
+                save_shadow_de: may_interrupt_shadow && fn_clobber_mask.intersects(RegMask::DE_ALT),
+                save_shadow_hl: may_interrupt_shadow && fn_clobber_mask.intersects(RegMask::HL_ALT),
+            })
+        }
+    }
+
+    pub(crate) fn emit_prologue(self, asm: &mut LirEmission) {
         if self.using_shadow {
             asm.emit_instruction(LirInst::ExAf).unwrap();
             asm.emit_instruction(LirInst::Exx).unwrap();
@@ -67,7 +101,7 @@ impl IsrFramePlan {
         }
     }
 
-    pub(super) fn emit_epilogue(self, asm: &mut LirEmission) {
+    pub(crate) fn emit_epilogue(self, asm: &mut LirEmission) {
         if self.using_shadow {
             if self.save_iy {
                 emit_inst!(asm, Pop, b::r16(Reg16::IY)).unwrap();
@@ -117,17 +151,35 @@ pub(super) fn emit_function(
     let layout = env.layout;
     if let Some(compiled) = analysis.vmir_fns.get(&func.id) {
         runtime_needs.record_vmir_fn(&compiled.vmir);
+        let isr_frame = if func.interrupt_source.is_some() {
+            let features = crate::features::Z80FeatureSet::resolve(program, &env.opts)?;
+            let fn_clobber_mask = analysis
+                .fn_clobbers
+                .get(func.id as usize)
+                .copied()
+                .unwrap_or(compiled.clobber_mask);
+            Some(IsrFramePlan::compute(
+                func,
+                fn_clobber_mask,
+                false,
+                false,
+                features.any_fn_allows_shadow(program),
+            )?)
+        } else {
+            None
+        };
         let ovl_ctx = crate::vmir::lower::VmirOverlayCtx {
             plan: env.plan,
             resolved_overlay_syms: env.resolved_overlay_syms,
             pass1_placeholders: env.pass1_placeholders,
         };
-        return crate::vmir::lower::emit_vmir_compiled_fn_with_overlay(
-            program,
-            compiled,
-            layout,
-            Some(&ovl_ctx),
-            asm,
+        let emit_ctx = crate::vmir::lower::VmirEmitCtx {
+            overlay: Some(&ovl_ctx),
+            isr_frame,
+            shared_muls: Some(env.shared_muls),
+        };
+        return crate::vmir::lower::emit_vmir_compiled_fn_with_ctx(
+            program, compiled, layout, &emit_ctx, asm,
         );
     }
     let scratch_base = layout
@@ -150,32 +202,13 @@ pub(super) fn emit_function(
     let fa = &analysis.fns[func.id as usize];
     let isr_frame = if func.interrupt_source.is_some() {
         let features = crate::features::Z80FeatureSet::resolve(program, &env.opts)?;
-        let plan = if func.isr_using == Some(aun_ir::ISR_USING_SHADOW) {
-            if fn_clobber_mask.intersects(RegMask::SHADOW_ALL) {
-                return Err(format!(
-                    "`#[interrupt(..., using(shadow))]` handler `{}` (or its callees) clobbers shadow registers, which hold the interrupted context's main registers; add explicit `clobbers(...)` on any `extern \"asm\"` or `asm!` that preserves shadow registers",
-                    func.name
-                ));
-            }
-            IsrFramePlan {
-                using_shadow: true,
-                save_ix: fn_clobber_mask.intersects(RegMask::IX) || fa.uses_ix(),
-                save_iy: fn_clobber_mask.intersects(RegMask::IY) || fa.uses_iy(),
-                ..Default::default()
-            }
-        } else {
-            let may_interrupt_shadow = features.any_fn_allows_shadow(program);
-            IsrFramePlan {
-                using_shadow: false,
-                save_ix: true,
-                save_iy: true,
-                save_shadow_af: may_interrupt_shadow
-                    && fn_clobber_mask.intersects(RegMask::SHADOW_AF),
-                save_shadow_bc: may_interrupt_shadow && fn_clobber_mask.intersects(RegMask::BC_ALT),
-                save_shadow_de: may_interrupt_shadow && fn_clobber_mask.intersects(RegMask::DE_ALT),
-                save_shadow_hl: may_interrupt_shadow && fn_clobber_mask.intersects(RegMask::HL_ALT),
-            }
-        };
+        let plan = IsrFramePlan::compute(
+            func,
+            fn_clobber_mask,
+            fa.uses_ix(),
+            fa.uses_iy(),
+            features.any_fn_allows_shadow(program),
+        )?;
         plan.emit_prologue(asm);
         plan
     } else {

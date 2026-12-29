@@ -7,15 +7,18 @@ pub(super) use bitcount::*;
 pub(crate) use bitcount::{bitcount_helper_info, count_size_bitcount_mask};
 pub(super) use div::*;
 pub(super) use mul::*;
-pub(crate) use smc_swap::owned_smc_table_states;
 pub(super) use smc_swap::*;
+pub(crate) use smc_swap::{
+    has_zero_state_buffers, owned_smc_table_states, smc_bind_label, smc_methods, smc_table_label,
+    smc_uses_table_binder,
+};
 
 use crate::lir::builder as b;
 use crate::lir::{LirEmission, Reg8, Reg16};
 
 /// Returns `true` when `IndexAddr` on a fixed-length array (`len > 0`) with a non-power-of-two
 /// `elem_size` has all valid byte offsets fitting in `u8` (`(len - 1) * elem_size <= 255`).
-pub(super) fn is_small_u8_array_mul(len: u16, elem_size: u16) -> bool {
+pub(crate) fn is_small_u8_array_mul(len: u16, elem_size: u16) -> bool {
     len > 0
         && (2..=255).contains(&elem_size)
         && !elem_size.is_power_of_two()
@@ -28,7 +31,7 @@ pub(super) fn is_small_u8_array_mul(len: u16, elem_size: u16) -> bool {
 ///
 /// Precondition: `(A as u16) * k <= 255` for all valid runtime inputs.
 /// Clobbers `A, F, H, L`; preserves `B, C, D, E, IX, IY`.
-pub(super) fn emit_mul_u8_const(k: u16, src_reg: &str, asm: &mut LirEmission) {
+pub(crate) fn emit_mul_u8_const(k: u16, src_reg: &str, asm: &mut LirEmission) {
     debug_assert!((1..=255).contains(&k));
     debug_assert!(src_reg != "a" && src_reg != "h");
     if k == 1 {
@@ -50,7 +53,7 @@ pub(super) fn emit_mul_u8_const(k: u16, src_reg: &str, asm: &mut LirEmission) {
 }
 
 /// Multiplies `HL` by a compile-time constant `k` in-place (clobbers `DE`).
-pub(super) fn emit_mul_hl_const(k: u16, asm: &mut LirEmission) {
+pub(crate) fn emit_mul_hl_const(k: u16, asm: &mut LirEmission) {
     match k {
         0 => {
             emit_inst!(asm, Ld, b::r16(Reg16::HL), b::imm(0)).unwrap();

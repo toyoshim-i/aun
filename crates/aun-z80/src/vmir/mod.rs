@@ -641,6 +641,8 @@ pub enum VmirInst {
         clobbers: RegMask,
     },
     Push16(VReg),
+    /// Push a 1-byte stack argument (`push af; inc sp`, `src` in `Acc8`).
+    PushByte8(VReg),
     Pop16(VReg),
     /// Save `AF` (or `AF'` when `RegBank::Alt`) onto the hardware stack.
     PushAf(RegBank),
@@ -711,6 +713,7 @@ impl VmirInst {
             | Self::Rra { src, .. }
             | Self::PairSplit { src, .. }
             | Self::Push16(src)
+            | Self::PushByte8(src)
             | Self::PortOut { src, .. } => f(*src),
             Self::PortInReg { port, .. } => f(*port),
             Self::PortOutReg { port, src } => {
@@ -852,6 +855,7 @@ impl VmirInst {
             | Self::StoreInd16 { .. }
             | Self::Bit { .. }
             | Self::Push16(_)
+            | Self::PushByte8(_)
             | Self::PushAf(_)
             | Self::PopAf(_)
             | Self::ClearCarry
@@ -1013,6 +1017,31 @@ pub struct VmirBlock {
     pub term: VmirTerm,
 }
 
+/// Metadata for emitting a dual-entry `{sym}:` -> `{sym}__ix:` wrapper around a VMIR
+/// static-array `IX`-hoisted body (mirrors legacy `codegen/func/mod.rs`).
+#[derive(Debug, Clone)]
+pub struct VmirIxFastEntry {
+    pub idx_slot: SlotId,
+    pub global: u32,
+    pub base_offset: u16,
+    pub elem_size: u16,
+    pub len: u32,
+    pub hoist_param_dead_in_body: bool,
+    pub save_ix: bool,
+    pub uses_reg_param1: bool,
+    pub uses_reg_param2: bool,
+    pub extra_uses_b: bool,
+    pub extra_uses_d: bool,
+}
+
+/// Metadata for emitting a callee-cleanup `in stack` (`fixed_abi_stack_params`) prologue
+/// before `bb0` (unpacking incoming register params and popping stack args into Uchiguri slots).
+#[derive(Debug, Clone, Copy)]
+pub struct VmirFixedStackPrologue {
+    pub spill_p0: bool,
+    pub spill_p1: bool,
+}
+
 /// Structured Z80 virtual-register function ready for unified register allocation,
 /// shadow-bank mode switching, post-regalloc Uchiguri frame binding, and LIR lowering.
 #[derive(Debug, Clone)]
@@ -1028,12 +1057,20 @@ pub struct VmirFunction {
     pub allocated: HashMap<VReg, PhysLoc>,
     /// Full 16-bit physical clobber mask computed from actual allocation + callee clobbers.
     pub clobber_mask: RegMask,
+    /// Additional clobbers imposed by function-level prologues (e.g. `in stack` `BC`/`HL`/`A`).
+    pub extra_clobbers: RegMask,
     /// `true` once lazy bank-switching (`ExAf`/`Exx`) has been inserted (`4.4.3c`).
     pub bank_switched: bool,
     /// When `true`, emit callee-saved `push ix` at function entry and `pop ix` before every `ret`.
     pub save_ix: bool,
     /// When `true`, emit callee-saved `push iy` at function entry and `pop iy` before every `ret`.
     pub save_iy: bool,
+    /// `true` for `#[interrupt]` handlers whose prologue/epilogue are managed by `IsrFramePlan`.
+    pub is_isr: bool,
+    /// Optional `in stack` callee-cleanup prologue emitted before `bb0`.
+    pub fixed_stack_prologue: Option<VmirFixedStackPrologue>,
+    /// Optional dual-entry `{sym}:` -> `{sym}__ix:` wrapper emitted before `bb0`.
+    pub ix_fast_entry: Option<VmirIxFastEntry>,
 }
 
 impl VmirFunction {
@@ -1048,9 +1085,13 @@ impl VmirFunction {
             entry_params: Vec::new(),
             allocated: HashMap::new(),
             clobber_mask: RegMask::NONE,
+            extra_clobbers: RegMask::NONE,
             bank_switched: false,
             save_ix: false,
             save_iy: false,
+            is_isr: false,
+            fixed_stack_prologue: None,
+            ix_fast_entry: None,
         }
     }
 
@@ -1145,7 +1186,7 @@ impl VmirFunction {
     /// Computes the exact 16-bit physical register clobber mask of this allocated function
     /// (covering both main and alternate/shadow registers).
     pub fn compute_allocated_clobbers(&self) -> RegMask {
-        let mut mask = RegMask::NONE;
+        let mut mask = self.extra_clobbers;
         for bb in &self.blocks {
             for inst in &bb.insts {
                 mask = mask.union(inst.extra_clobbers());
@@ -1190,6 +1231,33 @@ impl VmirFunction {
             };
             if let Some((gid, off)) = parsed {
                 *expr = resolve(gid, off);
+            }
+        };
+        for bb in &mut self.blocks {
+            for inst in &mut bb.insts {
+                match inst {
+                    VmirInst::Const16 { val, .. } => rewrite_sym(val),
+                    VmirInst::LoadMem8 { addr, .. }
+                    | VmirInst::StoreMem8 { addr, .. }
+                    | VmirInst::LoadMem16 { addr, .. }
+                    | VmirInst::StoreMem16 { addr, .. } => rewrite_sym(addr),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Rewrites abstract HSM staging placeholders (`__aun_vmir_stage`) into concrete
+    /// `layout.machine_stage_addr + offset` expressions once Uchiguri layout is finalized.
+    pub fn resolve_stage_syms(&mut self, mut resolve: impl FnMut(i16) -> SymExpr) {
+        let mut rewrite_sym = |expr: &mut SymExpr| {
+            let off = match expr {
+                SymExpr::Sym(s) if s == "__aun_vmir_stage" => Some(0i16),
+                SymExpr::SymOffset(s, o) if s == "__aun_vmir_stage" => Some(*o),
+                _ => None,
+            };
+            if let Some(o) = off {
+                *expr = resolve(o);
             }
         };
         for bb in &mut self.blocks {

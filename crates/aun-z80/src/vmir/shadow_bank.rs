@@ -316,6 +316,7 @@ fn is_sched_barrier(inst: &VmirInst) -> bool {
             | VmirInst::CallInd { .. }
             | VmirInst::InlineAsm { .. }
             | VmirInst::Push16(_)
+            | VmirInst::PushByte8(_)
             | VmirInst::Pop16(_)
             | VmirInst::PushAf(_)
             | VmirInst::PopAf(_)

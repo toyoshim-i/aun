@@ -1,7 +1,7 @@
 //! Lowering for special non-32-bit, non-HSM MIR instructions:
 //! - Panic / Assert / Check / IndexAddr bounds & non-power-of-two scaling
 //! - `DelayCycles` & custom `CriticalEnter` / `CriticalExit`
-//! - `AddrFn` & `CallIndirect` (1B/2B register-only signatures + `call_u16`)
+//! - `AddrFn` & `CallIndirect` (1B/2B/4B register + `in stack` signatures + `call_u16`)
 //! - Full `InlineAsm` (including labels and 1B/2B memory `outputs`)
 //! - Hardware BCD (`BcdCompare`, `BcdRight`, `BcdFromInt`, `BcdChain`, `BcdChainConst`,
 //!   `BcdByte`, `BcdShiftByte`)
@@ -272,7 +272,7 @@ impl<'a> IselCtx<'a> {
         Some(self.emit_ptr_add_const(base, off, insts))
     }
 
-    fn emit_store_vreg_to_binding(
+    pub(super) fn emit_store_vreg_to_binding(
         &mut self,
         binding: ValBinding,
         val: VReg,
@@ -349,7 +349,13 @@ impl<'a> IselCtx<'a> {
         }
     }
 
-    fn emit_copy_bytes(&mut self, src: VReg, dst: VReg, size: u16, insts: &mut Vec<VmirInst>) {
+    pub(super) fn emit_copy_bytes(
+        &mut self,
+        src: VReg,
+        dst: VReg,
+        size: u16,
+        insts: &mut Vec<VmirInst>,
+    ) {
         if size == 1 {
             let tmp = self.sp_load_ind8(RegClass::Acc8, src, insts);
             push_store_ind8(insts, dst, VOp8::VReg(tmp));
@@ -658,14 +664,41 @@ impl<'a> IselCtx<'a> {
         let mut v_rets = Vec::new();
         let mut dst_bind: Option<(ValueId, VRegWidth, VReg)> = None;
         let mut dst_bind32: Option<(ValueId, VReg, VReg)> = None;
+        let mut has_stack_args = false;
         let clobbers = if let Some(sig_id) = sig {
             let fsig = self.program.fn_ptr_sigs.get(sig_id as usize)?.clone();
             if args.len() != fsig.params.len() {
                 return None;
             }
+            let stack_args: Vec<(ValueId, &IrType)> = args
+                .iter()
+                .zip(&fsig.params)
+                .filter_map(|((av, _), (pty, reg))| {
+                    reg.eq_ignore_ascii_case("stack").then_some((*av, pty))
+                })
+                .collect();
+            has_stack_args = !stack_args.is_empty();
+            for (av, pty) in stack_args.into_iter().rev() {
+                if is_scalar_32(self.program, pty) {
+                    let (lo, hi) = self.materialize_pair32(av, insts)?;
+                    insts.push(VmirInst::Push16(hi));
+                    insts.push(VmirInst::Push16(lo));
+                } else {
+                    match is_scalar_1_or_2(self.program, pty)? {
+                        VRegWidth::W8 => {
+                            let a = self.materialize_acc8(av, insts)?;
+                            insts.push(VmirInst::PushByte8(a));
+                        }
+                        VRegWidth::W16 => {
+                            let v = self.materialize_vreg(av, insts)?;
+                            insts.push(VmirInst::Push16(v));
+                        }
+                    }
+                }
+            }
             for ((av, _), (pty, reg)) in args.iter().zip(&fsig.params) {
                 if reg.eq_ignore_ascii_case("stack") {
-                    return None;
+                    continue;
                 }
                 if is_scalar_32(self.program, pty) {
                     let (lo_loc, hi_loc) = parse_z80_pair32_locs(reg)?;
@@ -736,7 +769,7 @@ impl<'a> IselCtx<'a> {
             });
         } else {
             let uses_mask = |m: RegMask| v_args.iter().any(|&(_, l)| l.mask().intersects(m));
-            let (helper, tgt_cls, extra) = if !uses_mask(RegMask::HL) {
+            let (helper_base, tgt_cls, extra) = if !uses_mask(RegMask::HL) {
                 (
                     "__aun_jp_hl",
                     RegClass::Fixed16(PhysReg16::HL),
@@ -752,11 +785,16 @@ impl<'a> IselCtx<'a> {
                 }
                 ("__aun_jp_iy", RegClass::Fixed16(PhysReg16::IY), RegMask::IY)
             };
+            let helper = if has_stack_args && let Some(sig_id) = sig {
+                format!("{helper_base}_sig{sig_id}")
+            } else {
+                helper_base.to_string()
+            };
             let addr_v = self.materialize_vreg(addr, insts)?;
             let target = self.sp_mov16(tgt_cls, addr_v, insts);
             insts.push(VmirInst::CallInd {
                 target,
-                helper: helper.into(),
+                helper,
                 args: v_args,
                 rets: v_rets,
                 clobbers: clobbers.union(extra),

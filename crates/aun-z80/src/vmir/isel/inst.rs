@@ -165,6 +165,13 @@ impl<'a> IselCtx<'a> {
                 len,
                 site_id,
             } => {
+                if self.ix_hoisted_index_vals.contains(dst)
+                    && let Some(ix_v) = self.ix_entry_vreg
+                {
+                    self.val_width.insert(*dst, VRegWidth::W16);
+                    self.vals.insert(*dst, ValBinding::VReg(ix_v));
+                    return Some(());
+                }
                 if self.check_bounds && *len > 0 {
                     self.emit_index_bounds_check(*index, *len, *site_id, insts)?;
                 }
@@ -348,86 +355,7 @@ impl<'a> IselCtx<'a> {
             } => self.lower_bitcount(*dst, *op, *src_ty, *val, *non_zero, insts),
             IrInst::Call {
                 dst, func, args, ..
-            } => {
-                let callee = self.program.functions.get(*func as usize)?;
-                let callee_fa = self.all_fns.get(*func as usize)?;
-                if !callee.fixed_abi_stack_params.is_empty()
-                    || callee_fa.uses_ix_static_only_fast(self.check_bounds)
-                {
-                    return None;
-                }
-                let mut v_args = Vec::with_capacity(args.len() + 1);
-                for (pi, &av) in args.iter().enumerate() {
-                    let p_local = callee.locals.get(pi)?;
-                    if is_scalar_32(self.program, &p_local.ty) {
-                        let (lo, hi) = self.materialize_pair32(av, insts)?;
-                        if pi == 0 {
-                            v_args.push((lo, PhysLoc::Reg16(PhysReg16::DE)));
-                            v_args.push((hi, PhysLoc::Reg16(PhysReg16::HL)));
-                        } else {
-                            let sym = format!("__aun_vmir_p{}_{}", callee.id, p_local.id);
-                            insts.push(VmirInst::StoreMem16 {
-                                addr: SymExpr::Sym(sym.clone()),
-                                src: lo,
-                            });
-                            insts.push(VmirInst::StoreMem16 {
-                                addr: SymExpr::SymOffset(sym, 2),
-                                src: hi,
-                            });
-                        }
-                    } else if let Some(loc) = abi_param_loc(self.program, callee, callee_fa, pi) {
-                        let vr = self.materialize_vreg(av, insts)?;
-                        v_args.push((vr, loc));
-                    } else {
-                        // Memory-passed parameter written directly to callee's Uchiguri param slot.
-                        let pw = is_scalar_1_or_2(self.program, &p_local.ty)?;
-                        let addr =
-                            SymExpr::Sym(format!("__aun_vmir_p{}_{}", callee.id, p_local.id));
-                        match pw {
-                            VRegWidth::W8 => {
-                                let a = self.materialize_acc8(av, insts)?;
-                                insts.push(VmirInst::StoreMem8 { addr, src: a });
-                            }
-                            VRegWidth::W16 => {
-                                let vr = self.materialize_vreg(av, insts)?;
-                                insts.push(VmirInst::StoreMem16 { addr, src: vr });
-                            }
-                        }
-                    }
-                }
-                let mut v_rets = Vec::new();
-                if let Some(d) = *dst {
-                    if is_scalar_32(self.program, &callee.ret_ty) {
-                        let r_lo = self.vmir.new_vreg(RegClass::Any16);
-                        let r_hi = self.vmir.new_vreg(RegClass::Any16);
-                        v_rets.push((r_lo, PhysLoc::Reg16(PhysReg16::DE)));
-                        v_rets.push((r_hi, PhysLoc::Reg16(PhysReg16::HL)));
-                        self.vals.insert(d, ValBinding::Pair32(r_lo, r_hi));
-                    } else {
-                        let ret_loc = abi_ret_loc(self.program, &callee.ret_ty)??;
-                        let rw = is_scalar_1_or_2(self.program, &callee.ret_ty)?;
-                        self.val_width.insert(d, rw);
-                        let rv = self.vmir.new_vreg(match rw {
-                            VRegWidth::W8 => RegClass::Any8,
-                            VRegWidth::W16 => RegClass::Any16,
-                        });
-                        v_rets.push((rv, ret_loc));
-                        self.vals.insert(d, ValBinding::VReg(rv));
-                    }
-                }
-                let clob = self
-                    .fn_clobbers
-                    .get(*func as usize)
-                    .copied()
-                    .unwrap_or(RegMask::ALL);
-                insts.push(VmirInst::Call {
-                    target: z80_sym(&callee.name),
-                    args: v_args,
-                    rets: v_rets,
-                    clobbers: clob,
-                });
-                Some(())
-            }
+            } => self.lower_call(*dst, *func, args, insts),
             IrInst::ExternCall {
                 dst,
                 extern_fn,
@@ -782,8 +710,261 @@ impl<'a> IselCtx<'a> {
                 }
                 Some(())
             }
+            IrInst::StateDispatch {
+                dst,
+                machine_addr,
+                machine_id,
+                method,
+                args,
+            } => self.lower_state_dispatch(*dst, *machine_addr, *machine_id, method, args, insts),
+            IrInst::StateTransition {
+                machine_addr,
+                machine_id,
+                from_state,
+                to_state,
+                field_vals,
+                site_id,
+            } => self.lower_state_transition(
+                *machine_addr,
+                *machine_id,
+                *from_state,
+                *to_state,
+                field_vals,
+                *site_id,
+                insts,
+            ),
             _ => None,
         }
+    }
+
+    fn lower_call(
+        &mut self,
+        dst: Option<ValueId>,
+        func: u32,
+        args: &[ValueId],
+        insts: &mut Vec<VmirInst>,
+    ) -> Option<()> {
+        let callee = self.program.functions.get(func as usize)?;
+        let callee_fa = self.all_fns.get(func as usize)?;
+
+        let mut ix_fast_arg: Option<VReg> = None;
+        let mut skip_idx: Option<usize> = None;
+        if callee_fa.uses_ix_static_only_fast(self.check_bounds) {
+            let ix_res = self
+                .program
+                .target
+                .as_ref()
+                .is_some_and(|t| t.reserved_regs.iter().any(|r| r.eq_ignore_ascii_case("ix")));
+            if !self.can_use_index || ix_res {
+                return None;
+            }
+            let callee_ise = callee_fa.ix_static_elem.as_ref()?;
+            let idx_slot = callee_ise.hoist_param?;
+            let idx_pi = idx_slot as usize;
+            let idx_arg_val = *args.get(idx_pi)?;
+            skip_idx = callee_ise.hoist_param_dead_in_body.then_some(idx_pi);
+
+            let reused = self.ix_entry_vreg.filter(|_| {
+                self.fa.ix_static_elem.as_ref().is_some_and(|my_ise| {
+                    my_ise.global == callee_ise.global
+                        && my_ise.base_offset == callee_ise.base_offset
+                        && my_ise.elem_size == callee_ise.elem_size
+                        && my_ise.hoist_param.is_some_and(|my_hp| {
+                            my_ise.hoist_param_vals.contains(&idx_arg_val)
+                                || self.slot_vreg.get(&my_hp).copied().is_some_and(|sv| {
+                                    matches!(
+                                        self.vals.get(&idx_arg_val),
+                                        Some(ValBinding::VReg(v)) if *v == sv
+                                    )
+                                })
+                        })
+                })
+            });
+            let ix_v = if let Some(my_ix) = reused {
+                my_ix
+            } else {
+                self.emit_ix_static_elem_addr(callee_ise, idx_arg_val, insts)?
+            };
+            ix_fast_arg = Some(ix_v);
+        }
+
+        // Write Uchiguri RAM-passed parameters before pushing stack args (uses A/HL without SP).
+        for (pi, &av) in args.iter().enumerate() {
+            if skip_idx == Some(pi) || callee.fixed_abi_stack_params.contains(&pi) {
+                continue;
+            }
+            let p_local = callee.locals.get(pi)?;
+            if is_scalar_32(self.program, &p_local.ty) {
+                if pi == 0 {
+                    continue;
+                }
+                let (lo, hi) = self.materialize_pair32(av, insts)?;
+                let sym = format!("__aun_vmir_p{}_{}", callee.id, p_local.id);
+                insts.push(VmirInst::StoreMem16 {
+                    addr: SymExpr::Sym(sym.clone()),
+                    src: lo,
+                });
+                insts.push(VmirInst::StoreMem16 {
+                    addr: SymExpr::SymOffset(sym, 2),
+                    src: hi,
+                });
+            } else if abi_param_loc(self.program, callee, callee_fa, pi).is_none() {
+                let pw = is_scalar_1_or_2(self.program, &p_local.ty)?;
+                let addr = SymExpr::Sym(format!("__aun_vmir_p{}_{}", callee.id, p_local.id));
+                match pw {
+                    VRegWidth::W8 => {
+                        let a = self.materialize_acc8(av, insts)?;
+                        insts.push(VmirInst::StoreMem8 { addr, src: a });
+                    }
+                    VRegWidth::W16 => {
+                        let vr = self.materialize_vreg(av, insts)?;
+                        insts.push(VmirInst::StoreMem16 { addr, src: vr });
+                    }
+                }
+            }
+        }
+
+        // Push `fixed_abi_stack_params` (`in stack`) right-to-left before register arg setup.
+        for &p_idx in callee.fixed_abi_stack_params.iter().rev() {
+            let av = *args.get(p_idx)?;
+            let p_local = callee.locals.get(p_idx)?;
+            if is_scalar_32(self.program, &p_local.ty) {
+                let (lo, hi) = self.materialize_pair32(av, insts)?;
+                insts.push(VmirInst::Push16(hi));
+                insts.push(VmirInst::Push16(lo));
+            } else {
+                match is_scalar_1_or_2(self.program, &p_local.ty)? {
+                    VRegWidth::W8 => {
+                        let a = self.materialize_acc8(av, insts)?;
+                        insts.push(VmirInst::PushByte8(a));
+                    }
+                    VRegWidth::W16 => {
+                        let v = self.materialize_vreg(av, insts)?;
+                        insts.push(VmirInst::Push16(v));
+                    }
+                }
+            }
+        }
+
+        let mut v_args = Vec::with_capacity(args.len() + 2);
+        if let Some(ix_v) = ix_fast_arg {
+            v_args.push((ix_v, PhysLoc::Reg16(PhysReg16::IX)));
+        }
+        for (pi, &av) in args.iter().enumerate() {
+            if skip_idx == Some(pi) || callee.fixed_abi_stack_params.contains(&pi) {
+                continue;
+            }
+            let p_local = callee.locals.get(pi)?;
+            if is_scalar_32(self.program, &p_local.ty) {
+                if pi == 0 {
+                    let (lo, hi) = self.materialize_pair32(av, insts)?;
+                    v_args.push((lo, PhysLoc::Reg16(PhysReg16::DE)));
+                    v_args.push((hi, PhysLoc::Reg16(PhysReg16::HL)));
+                }
+            } else if let Some(loc) = abi_param_loc(self.program, callee, callee_fa, pi) {
+                let vr = self.materialize_vreg(av, insts)?;
+                v_args.push((vr, loc));
+            }
+        }
+
+        let mut v_rets = Vec::new();
+        if let Some(d) = dst {
+            if is_scalar_32(self.program, &callee.ret_ty) {
+                let r_lo = self.vmir.new_vreg(RegClass::Any16);
+                let r_hi = self.vmir.new_vreg(RegClass::Any16);
+                v_rets.push((r_lo, PhysLoc::Reg16(PhysReg16::DE)));
+                v_rets.push((r_hi, PhysLoc::Reg16(PhysReg16::HL)));
+                self.vals.insert(d, ValBinding::Pair32(r_lo, r_hi));
+            } else {
+                let ret_loc = abi_ret_loc(self.program, &callee.ret_ty)??;
+                let rw = is_scalar_1_or_2(self.program, &callee.ret_ty)?;
+                self.val_width.insert(d, rw);
+                let rv = self.vmir.new_vreg(match rw {
+                    VRegWidth::W8 => RegClass::Any8,
+                    VRegWidth::W16 => RegClass::Any16,
+                });
+                v_rets.push((rv, ret_loc));
+                self.vals.insert(d, ValBinding::VReg(rv));
+            }
+        }
+        let clob = self
+            .fn_clobbers
+            .get(func as usize)
+            .copied()
+            .unwrap_or(RegMask::ALL);
+        insts.push(VmirInst::Call {
+            target: z80_sym(&callee.name),
+            args: v_args,
+            rets: v_rets,
+            clobbers: clob,
+        });
+        Some(())
+    }
+
+    fn emit_ix_static_elem_addr(
+        &mut self,
+        callee_ise: &crate::analysis::IxStaticElem,
+        idx_val: ValueId,
+        insts: &mut Vec<VmirInst>,
+    ) -> Option<VReg> {
+        let const_idx = match self.vals.get(&idx_val) {
+            Some(ValBinding::Const8(b)) => Some(u16::from(*b)),
+            Some(ValBinding::Const16(w)) => Some(*w),
+            Some(ValBinding::Const32(c)) => u16::try_from(*c).ok(),
+            _ => None,
+        };
+        if let Some(k) = const_idx
+            && let Some(byte_off) = k.checked_mul(callee_ise.elem_size)
+            && let Some(total_off) = callee_ise.base_offset.checked_add(byte_off)
+            && let Ok(off16) = i16::try_from(total_off)
+        {
+            let dst = self.vmir.new_vreg(RegClass::Ptr16);
+            insts.push(VmirInst::Const16 {
+                dst,
+                val: self.global_sym(callee_ise.global, off16),
+            });
+            return Some(dst);
+        }
+        if callee_ise.elem_size == 0 {
+            let dst = self.vmir.new_vreg(RegClass::Ptr16);
+            insts.push(VmirInst::Const16 {
+                dst,
+                val: self.global_sym(callee_ise.global, callee_ise.base_offset as i16),
+            });
+            return Some(dst);
+        }
+        let idx16 = if self.is_bound_32(idx_val) {
+            self.materialize_pair32(idx_val, insts)?.0
+        } else {
+            match *self.val_width.get(&idx_val)? {
+                VRegWidth::W8 => {
+                    let lo = self.materialize_vreg(idx_val, insts)?;
+                    self.emit_ext8_to_16(lo, false, insts)
+                }
+                VRegWidth::W16 => self.materialize_vreg(idx_val, insts)?,
+            }
+        };
+        let scaled = if callee_ise.elem_size == 1 {
+            idx16
+        } else {
+            self.emit_scale_index_non_pow2(idx16, callee_ise.elem_size, insts)?
+        };
+        let out = self.vmir.new_vreg(RegClass::Ptr16);
+        insts.push(VmirInst::Const16 {
+            dst: out,
+            val: self.global_sym(callee_ise.global, callee_ise.base_offset as i16),
+        });
+        let rhs = self.vmir.new_vreg(RegClass::BcDe16);
+        insts.push(VmirInst::Mov16 {
+            dst: rhs,
+            src: scaled,
+        });
+        insts.push(VmirInst::Add16 {
+            dst: out,
+            lhs: out,
+            rhs,
+        });
+        Some(out)
     }
 
     pub(super) fn emit_ldir(
@@ -1916,7 +2097,11 @@ impl<'a> IselCtx<'a> {
         Some(())
     }
 
-    fn lower_port_write_op(&mut self, op: &PortWriteOp, insts: &mut Vec<VmirInst>) -> Option<()> {
+    pub(super) fn lower_port_write_op(
+        &mut self,
+        op: &PortWriteOp,
+        insts: &mut Vec<VmirInst>,
+    ) -> Option<()> {
         let expr = op.val_expr.trim();
         if let Some(val) = parse_hex_or_dec_u16(expr).and_then(|v| u8::try_from(v).ok()) {
             let a = self.vmir.new_vreg(RegClass::Acc8);

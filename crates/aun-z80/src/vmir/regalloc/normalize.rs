@@ -65,6 +65,7 @@ pub(super) fn enforce_inst_operand_classes(func: &mut VmirFunction, cfg: &RegAll
                 | VmirInst::PortIn { dst, .. } => updates.push((dst, RegClass::Acc8)),
                 VmirInst::StoreFrame8 { src, .. }
                 | VmirInst::StoreMem8 { src, .. }
+                | VmirInst::PushByte8(src)
                 | VmirInst::PortOut { src, .. } => updates.push((src, RegClass::Acc8)),
                 VmirInst::PortInReg { port, dst } => {
                     port_updates.push((dst, RegClass::Acc8));
@@ -350,6 +351,20 @@ pub(super) fn enforce_inst_operand_classes(func: &mut VmirFunction, cfg: &RegAll
                             src: tmp,
                         });
                     }
+                }
+                VmirInst::PushByte8(src)
+                    if func.vregs[src.0 as usize]
+                        .class
+                        .intersect(RegClass::Acc8)
+                        .is_none() =>
+                {
+                    let orig = *src;
+                    let tmp = func.new_vreg(RegClass::Acc8);
+                    new_insts.push(VmirInst::Mov8 {
+                        dst: tmp,
+                        src: orig,
+                    });
+                    *src = tmp;
                 }
                 VmirInst::PortOutReg { port, src } => {
                     if func.vregs[port.0 as usize]

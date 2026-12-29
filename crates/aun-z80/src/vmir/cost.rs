@@ -92,9 +92,30 @@ impl VmirCostProbe {
         //   disjoint from `probe_fn_base` (never accumulates all functions sequentially).
         // - `[ram_base + 0x1400 .. ram_base + 0x7EFF]`: machine stage + non-fixed globals
         //   (strictly `< ram_base + 0x8000` so every `__aun_ram + off` offset stays positive `i16`).
+        let machine_has_boundaries: Vec<bool> = program
+            .machines
+            .iter()
+            .map(|m| {
+                m.states
+                    .iter()
+                    .any(|s| s.swap_boundary || s.overlay_slot.is_some())
+            })
+            .collect();
+        let max_machine_payload = program
+            .machines
+            .iter()
+            .map(|m| m.total_size.saturating_sub(m.payload_offset))
+            .max()
+            .unwrap_or(0);
+        let stage_reserve = max_machine_payload.clamp(0x10, 0x1000);
         let probe_fn_base = ram_base.saturating_add(0x0010);
         let callee_dummy_base = ram_base.saturating_add(0x1000);
-        let globals_start = align_up(ram_base.saturating_add(0x1410), 256);
+        let globals_start = align_up(
+            ram_base
+                .saturating_add(0x1400)
+                .saturating_add(stage_reserve),
+            256,
+        );
         let globals_limit = u32::from(ram_base).saturating_add(0x7F00).min(0xFF00);
 
         let machine_stage_addr = if program.machines.is_empty() {
@@ -194,7 +215,7 @@ impl VmirCostProbe {
         };
 
         let plan = OverlayPlan {
-            machine_has_boundaries: vec![false; program.machines.len()],
+            machine_has_boundaries,
             fn_owner: vec![OverlayOwner::Resident; program.functions.len()],
             rom_global_owner: vec![OverlayOwner::Resident; program.globals.len()],
             ext_asm_owner: Vec::new(),
@@ -250,10 +271,16 @@ impl VmirCostProbe {
                 }
                 let lines = if let Some(compiled) = analysis.vmir_fns.get(&cid) {
                     let mut em = LirEmission::new();
-                    if crate::vmir::lower::emit_vmir_compiled_fn(
+                    let emit_ctx = crate::vmir::lower::VmirEmitCtx {
+                        overlay: None,
+                        isr_frame: None,
+                        shared_muls: Some(&self.helpers.shared_muls),
+                    };
+                    if crate::vmir::lower::emit_vmir_compiled_fn_with_ctx(
                         program,
                         compiled,
                         &self.layout,
+                        &emit_ctx,
                         &mut em,
                     )
                     .is_ok()
@@ -428,7 +455,9 @@ impl VmirCostProbe {
             // 3. Emit & peephole-optimize VMIR LIR.
             let vmir_cost = self.emit_and_measure_vmir(
                 program,
+                analysis,
                 opts,
+                fi,
                 func,
                 frame_idx,
                 &sym,
@@ -478,7 +507,9 @@ impl VmirCostProbe {
         let callee_stubs = self.collect_callee_stubs(program, analysis, opts, func);
         let res = self.emit_and_measure_vmir(
             program,
+            analysis,
             opts,
+            fi,
             func,
             frame_idx,
             &sym,
@@ -497,7 +528,9 @@ impl VmirCostProbe {
     fn emit_and_measure_vmir(
         &mut self,
         program: &IrProgram,
+        analysis: &ProgramAnalysis,
         opts: &CompileOptions,
+        fn_idx: usize,
         func: &aun_ir::IrFunction,
         frame_idx: usize,
         sym: &str,
@@ -517,7 +550,7 @@ impl VmirCostProbe {
                 .saturating_add(16),
         );
         // Align `layout.slot_addrs` for local frame slots with VMIR's packed frame offsets so
-        // `emit_vmir_compiled_fn` and `vmir_priv_vec` agree on every local address.
+        // `emit_vmir_compiled_fn_with_ctx` and `vmir_priv_vec` agree on every local address.
         for slot in &compiled.vmir.frame_slots {
             if let crate::vmir::FrameSlotKind::Local(lid) = slot.kind
                 && let Some(&rel_off) = compiled.slot_offsets.get(&slot.id)
@@ -527,12 +560,44 @@ impl VmirCostProbe {
                     .insert((func.id, lid), fn_base.saturating_add(rel_off));
             }
         }
+        let isr_frame = if func.interrupt_source.is_some() {
+            let features = crate::features::Z80FeatureSet::resolve(program, opts).ok()?;
+            let clobber_mask = analysis
+                .fn_clobbers
+                .get(fn_idx)
+                .copied()
+                .unwrap_or(compiled.clobber_mask)
+                .union(compiled.clobber_mask);
+            Some(
+                crate::codegen::func::IsrFramePlan::compute(
+                    func,
+                    clobber_mask,
+                    false,
+                    false,
+                    features.any_fn_allows_shadow(program),
+                )
+                .ok()?,
+            )
+        } else {
+            None
+        };
         let mut vmir_raw = LirEmission::new();
         vmir_raw
             .emit_item(LirItem::Equ("__aun_ram".to_string(), self.layout.ram_base))
             .ok()?;
-        crate::vmir::lower::emit_vmir_compiled_fn(program, compiled, &self.layout, &mut vmir_raw)
-            .ok()?;
+        let emit_ctx = crate::vmir::lower::VmirEmitCtx {
+            overlay: None,
+            isr_frame,
+            shared_muls: Some(&self.helpers.shared_muls),
+        };
+        crate::vmir::lower::emit_vmir_compiled_fn_with_ctx(
+            program,
+            compiled,
+            &self.layout,
+            &emit_ctx,
+            &mut vmir_raw,
+        )
+        .ok()?;
         let mut vmir_lines = vmir_raw.into_lines();
         vmir_lines.extend(callee_stubs);
         let vmir_raw = LirEmission::from_lines(vmir_lines);
@@ -601,7 +666,12 @@ pub(crate) fn should_adopt_vmir_main_only(
     vmir: FnLirCost,
     goal: OptGoal,
 ) -> bool {
-    debug_assert_eq!(vmir.shadow_switches, 0);
+    debug_assert!(
+        vmir.shadow_switches <= legacy.shadow_switches,
+        "main-only VMIR introduced shadow switches: vmir={} legacy={}",
+        vmir.shadow_switches,
+        legacy.shadow_switches
+    );
     if goal == OptGoal::Size {
         return vmir.bytes < legacy.bytes && vmir.weighted_tstates <= legacy.weighted_tstates;
     }

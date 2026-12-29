@@ -935,8 +935,20 @@ pub fn main() {
     let (asm, _, report) =
         crate::compile_z80_sdasz80("callback", &program, crate::CompileOptions::release()).unwrap();
     assert!(report.unknowns.is_empty(), "{report:?}\n{asm}");
-    assert!(report.max_stack_bytes.is_some());
-    assert_eq!(report.max_stack_bytes, Some(12));
+    // VMIR keeps loop counter `i` in shadow `C'` across the `clobbers(A..L, F)` indirect
+    // stack-arg call (2B entry + 2B pushed `ticks` + 2B call + 4B `#[stack(4)]` = 10B, saving
+    // 2B over legacy `push bc`).
+    assert_eq!(report.max_stack_bytes, Some(10), "\n{asm}");
+    let mut no_shadow = crate::CompileOptions::release();
+    no_shadow.no_shadow_regs = true;
+    let (asm_ns, _, report_ns) =
+        crate::compile_z80_sdasz80("callback", &program, no_shadow).unwrap();
+    assert!(report_ns.unknowns.is_empty(), "{report_ns:?}\n{asm_ns}");
+    assert!(
+        matches!(report_ns.max_stack_bytes, Some(10 | 12)),
+        "unexpected --no-shadow-regs stack depth: {:?}\n{asm_ns}",
+        report_ns.max_stack_bytes
+    );
     assert!(
         report
             .assumptions

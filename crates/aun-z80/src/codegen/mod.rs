@@ -16,7 +16,7 @@ pub(crate) mod func;
 mod inst;
 pub(crate) use inst::expand_asm_template_for_program;
 mod par_emit;
-mod runtime;
+pub(crate) mod runtime;
 pub(crate) use runtime::{bitcount_helper_info, count_size_bitcount_mask, owned_smc_table_states};
 
 use crate::CompileOptions;
@@ -30,7 +30,7 @@ use aun_ir::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub(super) struct TrampolineKey {
+pub(crate) struct TrampolineKey {
     pub machine_id: u32,
     pub from_state: Option<u8>,
     pub to_state: u8,
@@ -39,7 +39,7 @@ pub(super) struct TrampolineKey {
 }
 
 impl TrampolineKey {
-    pub(super) fn label(self) -> String {
+    pub(crate) fn label(self) -> String {
         match self.from_state {
             Some(f) => format!(
                 "__aun_tr_m{}_f{}_t{}_{}_{}",
@@ -440,14 +440,14 @@ pub(super) fn emit_add_hl_disp_clobber_de(asm: &mut LirEmission, disp: i8) {
     emit_add_hl_disp(asm, disp, false);
 }
 
-pub(super) fn fmt_uchiguri_imm(ram_base: u16, addr: u16) -> b::Arg {
+pub(crate) fn fmt_uchiguri_imm(ram_base: u16, addr: u16) -> b::Arg {
     if addr >= ram_base {
         b::offset(b::symbol("__aun_ram"), i32::from(addr - ram_base))
     } else {
         b::arg(&addr)
     }
 }
-pub(super) fn fmt_uchiguri_mem(ram_base: u16, addr: u16) -> b::Arg {
+pub(crate) fn fmt_uchiguri_mem(ram_base: u16, addr: u16) -> b::Arg {
     b::mem(fmt_uchiguri_imm(ram_base, addr))
 }
 

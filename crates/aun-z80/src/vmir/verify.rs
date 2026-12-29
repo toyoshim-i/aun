@@ -309,6 +309,12 @@ fn verify_inst(
         | VmirInst::Push16(src) => {
             check_vreg(func, check_allocated, *src, VRegWidth::W16, ctx, errs);
         }
+        VmirInst::PushByte8(src) => {
+            check_vreg(func, check_allocated, *src, VRegWidth::W8, ctx, errs);
+            if check_allocated {
+                check_acc8(func, *src, ctx, "PushByte8 src", errs);
+            }
+        }
         VmirInst::LoadInd8 { dst, base, disp } => {
             check_vreg(func, check_allocated, *dst, VRegWidth::W8, ctx, errs);
             check_vreg(func, check_allocated, *base, VRegWidth::W16, ctx, errs);

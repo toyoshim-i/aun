@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::lir::{LirEmission, LirInst, LirItem, LirRegion, Op8};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 fn sym_with_offset(base: &SymExpr, delta: i16) -> SymExpr {
     if delta == 0 {
@@ -110,6 +110,15 @@ pub struct VmirOverlayCtx<'a> {
     pub pass1_placeholders: bool,
 }
 
+/// Optional emission context for lowering a [`VmirCompiledFn`] into LIR (overlay resolution,
+/// `#[interrupt]` frame saves, and shared constant-multiply helper tables).
+#[derive(Default)]
+pub(crate) struct VmirEmitCtx<'a> {
+    pub overlay: Option<&'a VmirOverlayCtx<'a>>,
+    pub isr_frame: Option<crate::codegen::func::IsrFramePlan>,
+    pub shared_muls: Option<&'a BTreeSet<u16>>,
+}
+
 /// Resolves concrete global addresses and post-regalloc *Uchiguri* frame addresses for `compiled`
 /// and lowers it into pure typed [`LirEmission`].
 pub fn emit_vmir_compiled_fn(
@@ -118,7 +127,7 @@ pub fn emit_vmir_compiled_fn(
     layout: &crate::uchiguri::RamLayout,
     asm: &mut LirEmission,
 ) -> Result<(), String> {
-    emit_vmir_compiled_fn_with_overlay(program, compiled, layout, None, asm)
+    emit_vmir_compiled_fn_with_ctx(program, compiled, layout, &VmirEmitCtx::default(), asm)
 }
 
 /// Same as [`emit_vmir_compiled_fn`], additionally resolving Resident-to-overlay direct calls
@@ -130,25 +139,57 @@ pub fn emit_vmir_compiled_fn_with_overlay(
     overlay: Option<&VmirOverlayCtx<'_>>,
     asm: &mut LirEmission,
 ) -> Result<(), String> {
+    let ctx = VmirEmitCtx {
+        overlay,
+        ..Default::default()
+    };
+    emit_vmir_compiled_fn_with_ctx(program, compiled, layout, &ctx, asm)
+}
+
+/// Same as [`emit_vmir_compiled_fn`], accepting full overlay, ISR frame, and helper context.
+pub(crate) fn emit_vmir_compiled_fn_with_ctx(
+    program: &aun_ir::IrProgram,
+    compiled: &super::isel::VmirCompiledFn,
+    layout: &crate::uchiguri::RamLayout,
+    ctx: &VmirEmitCtx<'_>,
+    asm: &mut LirEmission,
+) -> Result<(), String> {
     let mut resolved = compiled.vmir.clone();
-    if let Some(ovl) = overlay
+    if let Some(ovl) = ctx.overlay
         && !ovl.plan.is_fn_in_overlay(resolved.func_id as usize)
     {
-        let mut overlay_fn_idx: HashMap<String, usize> = HashMap::new();
+        let mut overlay_sym_placeholder: HashMap<String, u16> = HashMap::new();
         for (cidx, f) in program.functions.iter().enumerate() {
             if ovl.plan.is_fn_in_overlay(cidx) {
                 let sym = crate::analysis::z80_sym(&f.name);
-                overlay_fn_idx.insert(format!("{sym}__ix"), cidx);
-                overlay_fn_idx.insert(sym, cidx);
+                let ph = 0xF001u16.wrapping_add(cidx as u16);
+                overlay_sym_placeholder.insert(format!("{sym}__ix"), ph);
+                overlay_sym_placeholder.insert(sym, ph);
             }
         }
-        if !overlay_fn_idx.is_empty() {
+        for (eidx, ef) in program.externs.iter().enumerate() {
+            let in_overlay = ef.owner_state.is_some_and(|st| {
+                ovl.plan
+                    .blobs
+                    .iter()
+                    .any(|b| (b.machine_id, b.state_id) == st)
+            });
+            if in_overlay {
+                let sym = program
+                    .naked_bodies
+                    .get(&(eidx as u32))
+                    .and_then(|b| b.export_name.clone())
+                    .unwrap_or_else(|| crate::analysis::z80_sym(&ef.name));
+                overlay_sym_placeholder.insert(sym, 0xF801u16.wrapping_add(eidx as u16));
+            }
+        }
+        if !overlay_sym_placeholder.is_empty() {
             let resolve_addr = |sym: &str| -> Option<u16> {
-                let &cidx = overlay_fn_idx.get(sym)?;
+                let &ph = overlay_sym_placeholder.get(sym)?;
                 if let Some(&addr) = ovl.resolved_overlay_syms.get(sym) {
                     Some(addr)
                 } else if ovl.pass1_placeholders {
-                    Some(0xF001u16.wrapping_add(cidx as u16))
+                    Some(ph)
                 } else {
                     None
                 }
@@ -190,6 +231,10 @@ pub fn emit_vmir_compiled_fn_with_overlay(
             SymExpr::Addr(addr)
         }
     };
+    if let Some(stage_base) = layout.machine_stage_addr {
+        resolved
+            .resolve_stage_syms(|off| uchiguri_addr_to_sym(stage_base.wrapping_add(off as u16)));
+    }
     resolved.resolve_global_syms(|gid, off| {
         if let Some(g) = program.globals.get(gid as usize) {
             if g.in_rom || g.is_extern {
@@ -246,7 +291,14 @@ pub fn emit_vmir_compiled_fn_with_overlay(
         };
         frame_addrs.insert(sid, uchiguri_addr_to_sym(addr));
     }
-    lower_vmir_to_lir_with_program(Some(program), &resolved, &frame_addrs, asm)
+    lower_vmir_to_lir_full(
+        Some(program),
+        Some(layout),
+        ctx,
+        &resolved,
+        &frame_addrs,
+        asm,
+    )
 }
 
 /// Orders reachable blocks in greedy fallthrough order (entry block `0` always first) to
@@ -313,11 +365,442 @@ pub fn lower_vmir_to_lir(
     frame_addrs: &HashMap<FrameSlotId, SymExpr>,
     asm: &mut LirEmission,
 ) -> Result<(), String> {
-    lower_vmir_to_lir_with_program(None, func, frame_addrs, asm)
+    lower_vmir_to_lir_full(None, None, &VmirEmitCtx::default(), func, frame_addrs, asm)
 }
 
+fn uchiguri_sym_expr(layout: &crate::uchiguri::RamLayout, addr: u16) -> SymExpr {
+    if addr >= layout.ram_base && addr < layout.ram_end {
+        let delta = addr.wrapping_sub(layout.ram_base);
+        if delta == 0 {
+            SymExpr::Sym("__aun_ram".into())
+        } else if let Ok(d16) = i16::try_from(delta) {
+            SymExpr::SymOffset("__aun_ram".into(), d16)
+        } else {
+            SymExpr::Addr(addr)
+        }
+    } else {
+        SymExpr::Addr(addr)
+    }
+}
+
+fn emit_fixed_stack_prologue(
+    program: &aun_ir::IrProgram,
+    layout: &crate::uchiguri::RamLayout,
+    ir_fn: &aun_ir::IrFunction,
+    sp: VmirFixedStackPrologue,
+    asm: &mut LirEmission,
+) {
+    let stack_params = &ir_fn.fixed_abi_stack_params;
+    if sp.spill_p0
+        && ir_fn.param_count > 0
+        && !stack_params.contains(&0)
+        && let Some(&p0_addr) = layout.slot_addrs.get(&(ir_fn.id, ir_fn.locals[0].id))
+    {
+        let m0 = uchiguri_sym_expr(layout, p0_addr);
+        match program.type_size(&ir_fn.locals[0].ty) {
+            1 => asm
+                .emit_instruction(LirInst::StMem8 {
+                    addr: m0,
+                    src: Reg8::A,
+                })
+                .unwrap(),
+            2 => asm
+                .emit_instruction(LirInst::St16Mem {
+                    addr: m0,
+                    src: Reg16::HL,
+                })
+                .unwrap(),
+            4 => {
+                let m2 = uchiguri_sym_expr(layout, p0_addr.wrapping_add(2));
+                asm.emit_instruction(LirInst::St16Mem {
+                    addr: m0,
+                    src: Reg16::DE,
+                })
+                .unwrap();
+                asm.emit_instruction(LirInst::St16Mem {
+                    addr: m2,
+                    src: Reg16::HL,
+                })
+                .unwrap();
+            }
+            _ => {}
+        }
+    }
+    if sp.spill_p1
+        && ir_fn.param_count > 1
+        && !stack_params.contains(&1)
+        && let Some(&p1_addr) = layout.slot_addrs.get(&(ir_fn.id, ir_fn.locals[1].id))
+    {
+        let m1 = uchiguri_sym_expr(layout, p1_addr);
+        match program.type_size(&ir_fn.locals[1].ty) {
+            1 => {
+                asm.emit_instruction(LirInst::Ld8 {
+                    dst: Reg8::A,
+                    src: Op8::Reg(Reg8::E),
+                })
+                .unwrap();
+                asm.emit_instruction(LirInst::StMem8 {
+                    addr: m1,
+                    src: Reg8::A,
+                })
+                .unwrap();
+            }
+            2 => asm
+                .emit_instruction(LirInst::St16Mem {
+                    addr: m1,
+                    src: Reg16::DE,
+                })
+                .unwrap(),
+            _ => {}
+        }
+    }
+    asm.emit_instruction(LirInst::Pop(Reg16::HL)).unwrap();
+    let mut si = 0usize;
+    while si < stack_params.len() {
+        let p_idx = stack_params[si];
+        let p = &ir_fn.locals[p_idx];
+        let sz = program.type_size(&p.ty);
+        let addr = layout.slot_addrs.get(&(ir_fn.id, p.id)).copied();
+        if sz == 4 {
+            asm.emit_instruction(LirInst::Pop(Reg16::BC)).unwrap();
+            if let Some(a) = addr {
+                asm.emit_instruction(LirInst::St16Mem {
+                    addr: uchiguri_sym_expr(layout, a),
+                    src: Reg16::BC,
+                })
+                .unwrap();
+            }
+            asm.emit_instruction(LirInst::Pop(Reg16::BC)).unwrap();
+            if let Some(a) = addr {
+                asm.emit_instruction(LirInst::St16Mem {
+                    addr: uchiguri_sym_expr(layout, a.wrapping_add(2)),
+                    src: Reg16::BC,
+                })
+                .unwrap();
+            }
+            si += 1;
+        } else if sz == 2 {
+            asm.emit_instruction(LirInst::Pop(Reg16::BC)).unwrap();
+            if let Some(a) = addr {
+                asm.emit_instruction(LirInst::St16Mem {
+                    addr: uchiguri_sym_expr(layout, a),
+                    src: Reg16::BC,
+                })
+                .unwrap();
+            }
+            si += 1;
+        } else if si + 1 < stack_params.len()
+            && program.type_size(&ir_fn.locals[stack_params[si + 1]].ty) == 1
+        {
+            let next_p = &ir_fn.locals[stack_params[si + 1]];
+            let next_addr = layout.slot_addrs.get(&(ir_fn.id, next_p.id)).copied();
+            asm.emit_instruction(LirInst::Pop(Reg16::BC)).unwrap();
+            if let Some(a0) = addr {
+                asm.emit_instruction(LirInst::Ld8 {
+                    dst: Reg8::A,
+                    src: Op8::Reg(Reg8::C),
+                })
+                .unwrap();
+                asm.emit_instruction(LirInst::StMem8 {
+                    addr: uchiguri_sym_expr(layout, a0),
+                    src: Reg8::A,
+                })
+                .unwrap();
+            }
+            if let Some(a1) = next_addr {
+                asm.emit_instruction(LirInst::Ld8 {
+                    dst: Reg8::A,
+                    src: Op8::Reg(Reg8::B),
+                })
+                .unwrap();
+                asm.emit_instruction(LirInst::StMem8 {
+                    addr: uchiguri_sym_expr(layout, a1),
+                    src: Reg8::A,
+                })
+                .unwrap();
+            }
+            si += 2;
+        } else {
+            asm.emit_instruction(LirInst::Pop(Reg16::BC)).unwrap();
+            asm.emit_instruction(LirInst::Dec16(Reg16::SP)).unwrap();
+            if let Some(a0) = addr {
+                asm.emit_instruction(LirInst::Ld8 {
+                    dst: Reg8::A,
+                    src: Op8::Reg(Reg8::C),
+                })
+                .unwrap();
+                asm.emit_instruction(LirInst::StMem8 {
+                    addr: uchiguri_sym_expr(layout, a0),
+                    src: Reg8::A,
+                })
+                .unwrap();
+            }
+            si += 1;
+        }
+    }
+    asm.emit_instruction(LirInst::Push(Reg16::HL)).unwrap();
+}
+
+fn emit_ix_fast_entry_wrapper(
+    program: &aun_ir::IrProgram,
+    layout: &crate::uchiguri::RamLayout,
+    ir_fn: &aun_ir::IrFunction,
+    sym: &str,
+    fe: &VmirIxFastEntry,
+    shared_muls: Option<&BTreeSet<u16>>,
+    asm: &mut LirEmission,
+) {
+    let idx_slot = fe.idx_slot;
+    if fe.save_ix {
+        asm.emit_instruction(LirInst::Push(Reg16::IX)).unwrap();
+    }
+    let p0_sz = if ir_fn.param_count > 0 {
+        program.type_size(&ir_fn.locals[0].ty)
+    } else {
+        0
+    };
+    let preserve_p0 = ir_fn.param_count > 0 && (idx_slot != 0 || !fe.hoist_param_dead_in_body);
+    let preserve_p1 =
+        (fe.uses_reg_param1 && (idx_slot != 1 || !fe.hoist_param_dead_in_body)) || fe.extra_uses_d;
+    let preserve_p2 =
+        (fe.uses_reg_param2 && (idx_slot != 2 || !fe.hoist_param_dead_in_body)) || fe.extra_uses_b;
+    if preserve_p0 {
+        match p0_sz {
+            1 => asm.emit_instruction(LirInst::Push(Reg16::AF)).unwrap(),
+            2 => asm.emit_instruction(LirInst::Push(Reg16::HL)).unwrap(),
+            4 => {
+                asm.emit_instruction(LirInst::Push(Reg16::HL)).unwrap();
+                asm.emit_instruction(LirInst::Push(Reg16::DE)).unwrap();
+            }
+            _ => {}
+        }
+    }
+    if preserve_p1 {
+        asm.emit_instruction(LirInst::Push(Reg16::DE)).unwrap();
+    }
+    if preserve_p2 {
+        asm.emit_instruction(LirInst::Push(Reg16::BC)).unwrap();
+    }
+
+    let idx_size = program.type_size(&ir_fn.locals[idx_slot as usize].ty);
+    let small_u8_mul = crate::codegen::runtime::is_small_u8_array_mul(fe.len as u16, fe.elem_size);
+    let use_mul_a =
+        idx_size == 1 && !small_u8_mul && shared_muls.is_some_and(|m| m.contains(&fe.elem_size));
+    let load_idx_slot_a = |asm: &mut LirEmission| {
+        let sa = layout.slot_addrs[&(ir_fn.id, idx_slot)];
+        asm.emit_instruction(LirInst::LdMem8 {
+            dst: Reg8::A,
+            addr: uchiguri_sym_expr(layout, sa),
+        })
+        .unwrap();
+    };
+    if small_u8_mul {
+        if idx_slot == 0 {
+            let (dst, src) = if idx_size == 1 {
+                (Reg8::L, Reg8::A)
+            } else {
+                (Reg8::A, Reg8::L)
+            };
+            asm.emit_instruction(LirInst::Ld8 {
+                dst,
+                src: Op8::Reg(src),
+            })
+            .unwrap();
+        } else if idx_slot == 1 && fe.uses_reg_param1 {
+            asm.emit_instruction(LirInst::Ld8 {
+                dst: Reg8::A,
+                src: Op8::Reg(Reg8::E),
+            })
+            .unwrap();
+            asm.emit_instruction(LirInst::Ld8 {
+                dst: Reg8::L,
+                src: Op8::Reg(Reg8::A),
+            })
+            .unwrap();
+        } else if idx_slot == 2 && fe.uses_reg_param2 {
+            asm.emit_instruction(LirInst::Ld8 {
+                dst: Reg8::A,
+                src: Op8::Reg(Reg8::C),
+            })
+            .unwrap();
+            asm.emit_instruction(LirInst::Ld8 {
+                dst: Reg8::L,
+                src: Op8::Reg(Reg8::A),
+            })
+            .unwrap();
+        } else {
+            load_idx_slot_a(asm);
+            asm.emit_instruction(LirInst::Ld8 {
+                dst: Reg8::L,
+                src: Op8::Reg(Reg8::A),
+            })
+            .unwrap();
+        }
+        crate::codegen::runtime::emit_mul_u8_const(fe.elem_size, "l", asm);
+    } else if use_mul_a {
+        if idx_slot == 1 && fe.uses_reg_param1 {
+            asm.emit_instruction(LirInst::Ld8 {
+                dst: Reg8::A,
+                src: Op8::Reg(Reg8::E),
+            })
+            .unwrap();
+        } else if idx_slot == 2 && fe.uses_reg_param2 {
+            asm.emit_instruction(LirInst::Ld8 {
+                dst: Reg8::A,
+                src: Op8::Reg(Reg8::C),
+            })
+            .unwrap();
+        } else if idx_slot != 0 {
+            load_idx_slot_a(asm);
+        }
+        asm.emit_instruction(LirInst::Call {
+            cond: None,
+            target: format!("__aun_mul_a_{}", fe.elem_size),
+        })
+        .unwrap();
+    } else {
+        if idx_size == 1 {
+            if idx_slot == 0 {
+                asm.emit_instruction(LirInst::Ld8 {
+                    dst: Reg8::L,
+                    src: Op8::Reg(Reg8::A),
+                })
+                .unwrap();
+            } else if idx_slot == 1 && fe.uses_reg_param1 {
+                asm.emit_instruction(LirInst::Ld8 {
+                    dst: Reg8::L,
+                    src: Op8::Reg(Reg8::E),
+                })
+                .unwrap();
+            } else if idx_slot == 2 && fe.uses_reg_param2 {
+                asm.emit_instruction(LirInst::Ld8 {
+                    dst: Reg8::L,
+                    src: Op8::Reg(Reg8::C),
+                })
+                .unwrap();
+            } else {
+                load_idx_slot_a(asm);
+                asm.emit_instruction(LirInst::Ld8 {
+                    dst: Reg8::L,
+                    src: Op8::Reg(Reg8::A),
+                })
+                .unwrap();
+            }
+            asm.emit_instruction(LirInst::Ld8 {
+                dst: Reg8::H,
+                src: Op8::Imm(0),
+            })
+            .unwrap();
+        } else if idx_slot == 1 && fe.uses_reg_param1 {
+            asm.emit_instruction(LirInst::ExDeHl).unwrap();
+        } else if idx_slot == 2 && fe.uses_reg_param2 {
+            asm.emit_instruction(LirInst::Ld8 {
+                dst: Reg8::H,
+                src: Op8::Reg(Reg8::B),
+            })
+            .unwrap();
+            asm.emit_instruction(LirInst::Ld8 {
+                dst: Reg8::L,
+                src: Op8::Reg(Reg8::C),
+            })
+            .unwrap();
+        } else if idx_slot != 0 {
+            let sa = layout.slot_addrs[&(ir_fn.id, idx_slot)];
+            asm.emit_instruction(LirInst::Ld16Mem {
+                dst: Reg16::HL,
+                addr: uchiguri_sym_expr(layout, sa),
+            })
+            .unwrap();
+        }
+        if shared_muls.is_some_and(|m| m.contains(&fe.elem_size)) {
+            asm.emit_instruction(LirInst::Call {
+                cond: None,
+                target: format!("__aun_mul_hl_{}", fe.elem_size),
+            })
+            .unwrap();
+        } else {
+            crate::codegen::runtime::emit_mul_hl_const(fe.elem_size, asm);
+        }
+    }
+
+    let g = &program.globals[fe.global as usize];
+    let base_sym = if g.in_rom || g.is_extern {
+        if fe.base_offset == 0 {
+            SymExpr::Sym(g.name.clone())
+        } else {
+            SymExpr::SymOffset(g.name.clone(), fe.base_offset as i16)
+        }
+    } else {
+        let ga = layout.global_addrs[&fe.global].wrapping_add(fe.base_offset);
+        if g.fixed_addr.is_none() && g.space.is_none() {
+            uchiguri_sym_expr(layout, ga)
+        } else {
+            SymExpr::Addr(ga)
+        }
+    };
+    asm.emit_instruction(LirInst::Ld16Imm {
+        dst: Reg16::DE,
+        val: base_sym,
+    })
+    .unwrap();
+    asm.emit_instruction(LirInst::Add16 {
+        dst: Reg16::HL,
+        src: Reg16::DE,
+    })
+    .unwrap();
+    asm.emit_instruction(LirInst::Push(Reg16::HL)).unwrap();
+    asm.emit_instruction(LirInst::Pop(Reg16::IX)).unwrap();
+
+    if preserve_p2 {
+        asm.emit_instruction(LirInst::Pop(Reg16::BC)).unwrap();
+    }
+    if preserve_p1 {
+        asm.emit_instruction(LirInst::Pop(Reg16::DE)).unwrap();
+    }
+    if preserve_p0 {
+        match p0_sz {
+            1 => asm.emit_instruction(LirInst::Pop(Reg16::AF)).unwrap(),
+            2 => asm.emit_instruction(LirInst::Pop(Reg16::HL)).unwrap(),
+            4 => {
+                asm.emit_instruction(LirInst::Pop(Reg16::DE)).unwrap();
+                asm.emit_instruction(LirInst::Pop(Reg16::HL)).unwrap();
+            }
+            _ => {}
+        }
+    }
+    if fe.save_ix {
+        asm.emit_instruction(LirInst::Call {
+            cond: None,
+            target: format!("{sym}__ix"),
+        })
+        .unwrap();
+        asm.emit_instruction(LirInst::Pop(Reg16::IX)).unwrap();
+        asm.emit_instruction(LirInst::Ret(None)).unwrap();
+    }
+    asm.emit_item(LirItem::Label(format!("{sym}__ix"))).unwrap();
+}
+
+#[cfg(test)]
 fn lower_vmir_to_lir_with_program(
     program: Option<&aun_ir::IrProgram>,
+    func: &VmirFunction,
+    frame_addrs: &HashMap<FrameSlotId, SymExpr>,
+    asm: &mut LirEmission,
+) -> Result<(), String> {
+    lower_vmir_to_lir_full(
+        program,
+        None,
+        &VmirEmitCtx::default(),
+        func,
+        frame_addrs,
+        asm,
+    )
+}
+
+fn lower_vmir_to_lir_full(
+    program: Option<&aun_ir::IrProgram>,
+    layout: Option<&crate::uchiguri::RamLayout>,
+    ctx: &VmirEmitCtx<'_>,
     func: &VmirFunction,
     frame_addrs: &HashMap<FrameSlotId, SymExpr>,
     asm: &mut LirEmission,
@@ -332,6 +815,19 @@ fn lower_vmir_to_lir_with_program(
 
     asm.emit_item(LirItem::Blank).unwrap();
     asm.emit_item(LirItem::Label(func.sym.clone())).unwrap();
+    if let Some(plan) = ctx.isr_frame {
+        plan.emit_prologue(asm);
+    }
+    if let (Some(prog), Some(lay), Some(sp)) = (program, layout, func.fixed_stack_prologue)
+        && let Some(ir_fn) = prog.functions.get(func.func_id as usize)
+    {
+        emit_fixed_stack_prologue(prog, lay, ir_fn, sp, asm);
+    }
+    if let (Some(prog), Some(lay), Some(fe)) = (program, layout, func.ix_fast_entry.as_ref())
+        && let Some(ir_fn) = prog.functions.get(func.func_id as usize)
+    {
+        emit_ix_fast_entry_wrapper(prog, lay, ir_fn, &func.sym, fe, ctx.shared_muls, asm);
+    }
     if func.save_ix {
         asm.emit_instruction(LirInst::Push(Reg16::IX)).unwrap();
     }
@@ -454,6 +950,10 @@ fn lower_vmir_to_lir_with_program(
                 asm.emit_instruction(LirInst::Ret(*cond)).unwrap();
             }
             VmirTerm::Reti => {
+                if let Some(plan) = ctx.isr_frame {
+                    plan.emit_epilogue(asm);
+                    asm.emit_instruction(LirInst::Ei).unwrap();
+                }
                 asm.emit_instruction(LirInst::Reti).unwrap();
             }
             VmirTerm::JpInd(v) => {
@@ -855,6 +1355,14 @@ fn lower_inst(
         VmirInst::Push16(v) => {
             let r = reg16_of(func, *v)?.base_lir();
             asm.emit_instruction(LirInst::Push(r)).unwrap();
+        }
+        VmirInst::PushByte8(v) => {
+            let r = reg8_of(func, *v)?;
+            if r != Reg8::A {
+                return Err(format!("{}: PushByte8 requires A/A', got {r:?}", func.name));
+            }
+            asm.emit_instruction(LirInst::Push(Reg16::AF)).unwrap();
+            asm.emit_instruction(LirInst::Inc16(Reg16::SP)).unwrap();
         }
         VmirInst::Pop16(v) => {
             let r = reg16_of(func, *v)?.base_lir();

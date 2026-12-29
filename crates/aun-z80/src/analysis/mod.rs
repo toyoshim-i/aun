@@ -1749,6 +1749,27 @@ impl ProgramAnalysis {
                         }
                     }
                 }
+                let machine_has_boundaries: Vec<bool> = program
+                    .machines
+                    .iter()
+                    .map(|m| {
+                        m.states
+                            .iter()
+                            .any(|s| s.swap_boundary || s.overlay_slot.is_some())
+                    })
+                    .collect();
+                let use_memzero_helper = program
+                    .globals
+                    .iter()
+                    .filter(|g| {
+                        g.zero_on_enter
+                            && !g.in_rom
+                            && !g.is_extern
+                            && g.owner_state.is_some()
+                            && program.type_size(&g.ty) >= 5
+                    })
+                    .count()
+                    >= 2;
                 let mut vmir_clobber_overrides: HashMap<u32, RegMask> = HashMap::new();
                 let mut cost_probe =
                     crate::vmir::cost::VmirCostProbe::new(program, &analysis, opts);
@@ -1810,6 +1831,11 @@ impl ProgramAnalysis {
                     {
                         cfg.allowed_shadow_mask = RegMask::NONE;
                     }
+                    // `#[interrupt(..., using(shadow))]` swaps main/shadow banks on entry, so
+                    // shadow registers hold the interrupted context's main registers.
+                    if func.isr_using == Some(aun_ir::ISR_USING_SHADOW) {
+                        cfg.allowed_shadow_mask = RegMask::NONE;
+                    }
                     // Legacy `compute_fn_clobbers` tracks `{B, C, D, E, IX, IY}` + shadow masks,
                     // implicitly assuming legacy codegen always clobbers `A` and `HL`. Union
                     // `A | HL` onto any non-VMIR callee so VMIR callers never keep live values in
@@ -1826,17 +1852,26 @@ impl ProgramAnalysis {
                             }
                         })
                         .collect();
-                    let compiled_opt = crate::vmir::isel::compile_mir_fn_via_vmir(
+                    let goal = program.fn_opt_goal(func.id);
+                    let isel_opts = crate::vmir::isel::VmirIselOpts {
+                        check_bounds: opts.check_bounds,
+                        check_overflow: opts.check_overflow,
+                        check_transitions: opts.check_transitions,
+                        smc_self_dropped: &analysis.smc_self_dropped,
+                        machine_has_boundaries: &machine_has_boundaries,
+                        use_memzero_helper: use_memzero_helper
+                            && goal == aun_ir::OptGoal::Size
+                            && func.cycle_budget.is_none(),
+                    };
+                    let compiled_opt = crate::vmir::isel::compile_mir_fn_via_vmir_with_opts(
                         program,
                         func,
                         &analysis.fns[fi],
                         &analysis.fns,
                         &vmir_call_clobbers,
                         &cfg,
-                        opts.check_bounds,
-                        opts.check_overflow,
+                        isel_opts,
                     );
-                    let goal = program.fn_opt_goal(func.id);
                     let mut chosen: Option<crate::vmir::isel::VmirCompiledFn> = None;
                     let mut rejected_shadow_legacy_cost: Option<crate::vmir::cost::FnLirCost> =
                         None;
@@ -1858,6 +1893,9 @@ impl ProgramAnalysis {
                                         let mut isr_extra_bytes = 0u32;
                                         let mut isr_extra_ts = 0u64;
                                         for &isr_idx in reaching_isrs {
+                                            if isr_idx == fi {
+                                                continue;
+                                            }
                                             let old_sh = RegMask(
                                                 analysis.fn_clobbers[isr_idx].0
                                                     & RegMask::SHADOW_ALL.0,
@@ -1908,15 +1946,14 @@ impl ProgramAnalysis {
                             let mut main_cfg = cfg;
                             main_cfg.allowed_shadow_mask = RegMask::NONE;
                             if let Ok(Some((main_compiled, _, _))) =
-                                crate::vmir::isel::compile_mir_fn_via_vmir(
+                                crate::vmir::isel::compile_mir_fn_via_vmir_with_opts(
                                     program,
                                     func,
                                     &analysis.fns[fi],
                                     &analysis.fns,
                                     &vmir_call_clobbers,
                                     &main_cfg,
-                                    opts.check_bounds,
-                                    opts.check_overflow,
+                                    isel_opts,
                                 )
                                 && let Some((legacy_cost, main_cost)) = cost_probe.compare_fn(
                                     program,
@@ -1942,15 +1979,14 @@ impl ProgramAnalysis {
                         let mut main_cfg = cfg;
                         main_cfg.allowed_shadow_mask = RegMask::NONE;
                         if let Ok(Some((main_compiled, _, _))) =
-                            crate::vmir::isel::compile_mir_fn_via_vmir(
+                            crate::vmir::isel::compile_mir_fn_via_vmir_with_opts(
                                 program,
                                 func,
                                 &analysis.fns[fi],
                                 &analysis.fns,
                                 &vmir_call_clobbers,
                                 &main_cfg,
-                                opts.check_bounds,
-                                opts.check_overflow,
+                                isel_opts,
                             )
                             && let Some(main_cost) = cost_probe.measure_vmir_only(
                                 program,

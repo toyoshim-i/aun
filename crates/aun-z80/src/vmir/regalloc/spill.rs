@@ -568,6 +568,7 @@ fn rewrite_inst_vregs(
         | VmirInst::StoreMem8 { src, .. }
         | VmirInst::StoreMem16 { src, .. }
         | VmirInst::Push16(src)
+        | VmirInst::PushByte8(src)
         | VmirInst::PortOut { src, .. } => ru(src),
         VmirInst::PortInReg { port, dst } => {
             ru(port);
