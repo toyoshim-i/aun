@@ -628,3 +628,95 @@ pub fn main() -> u8 {
         );
     }
 }
+
+#[test]
+fn issue1013_legacy_caller_preserves_live_reg_across_vmir_readonly_reg_param_callee() {
+    // Regression test for #1013: when a VMIR-compiled callee receives read-only register
+    // parameters (e.g. `p1` in `E`, `p2` in `C`, `p3` in `B`, `p4` in `D`), `fn_clobbers`
+    // must still include those setup registers so legacy callers do not allocate a live local
+    // to `E`/`C`/`B`/`D` without saving it across the call site.
+    let src = r#"
+pub struct Sprite {
+    x: u8,
+    y: u8,
+    drawn_key: u8,
+}
+
+static mut SPRITES: [Sprite; 4] = [
+    Sprite { x: 10u8, y: 20u8, drawn_key: 0u8 },
+    Sprite { x: 30u8, y: 40u8, drawn_key: 0u8 },
+    Sprite { x: 50u8, y: 60u8, drawn_key: 0u8 },
+    Sprite { x: 70u8, y: 80u8, drawn_key: 0u8 },
+];
+static mut HITS: u8 = 0u8;
+static mut TICK_U32: u32 = 0u32;
+
+// Multi-branch callee compiled by VMIR whose params `y` (E), `w` (C), `h` (B), `lim` (D)
+// are read-only inside the body.
+#[inline(never)]
+#[allow_regs(AF', BC', DE', HL')]
+fn overlap_rect(x: u8, y: u8, w: u8, h: u8, lim: u8) -> u8 {
+    if x >= lim {
+        return 0u8;
+    }
+    if y >= lim {
+        return 0u8;
+    }
+    if (x +% w) < 25u8 {
+        return 0u8;
+    }
+    if (y +% h) < 35u8 {
+        return 0u8;
+    }
+    1u8
+}
+
+// Legacy caller (uses u32 counter) keeping `key` live across `overlap_rect(...)`.
+#[inline(never)]
+pub fn update_sprites(phase: u8) -> u8 {
+    let mut sum: u8 = 0u8;
+    for i in 0u8..4u8 {
+        let sp: &mut Sprite = &mut SPRITES[i];
+        let key: u8 = ((i +% 1u8) << 4u8) | (phase & 0x0Fu8);
+        let hit: u8 = overlap_rect(sp.x, sp.y, 16u8, 16u8, 60u8);
+        if hit != 0u8 {
+            HITS = HITS +% 1u8;
+        }
+        // `key` must survive untouched across `overlap_rect`!
+        sp.drawn_key = key;
+        sum = sum +% key;
+        TICK_U32 = TICK_U32 +% 1u32;
+    }
+    sum
+}
+
+pub fn main() -> u8 {
+    let s: u8 = update_sprites(0x0Au8);
+    // Expected keys: 0x1A, 0x2A, 0x3A, 0x4A => sum = 0xC8; hits for sprites 0 (10,20) and 1 (30,40)
+    // and sprite 2 (50,60 -> y>=60 => 0) => hits == 2.
+    if SPRITES[0].drawn_key != 0x1Au8 { return 1u8; }
+    if SPRITES[1].drawn_key != 0x2Au8 { return 2u8; }
+    if SPRITES[2].drawn_key != 0x3Au8 { return 3u8; }
+    if SPRITES[3].drawn_key != 0x4Au8 { return 4u8; }
+    if HITS != 2u8 { return 5u8; }
+    if s != (0x1Au8 +% 0x2Au8 +% 0x3Au8 +% 0x4Au8) { return 6u8; }
+    0u8
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front #1013");
+    for (tag, no_shadow) in [("default", false), ("no-shadow", true)] {
+        let opts = CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x8000,
+            no_shadow_regs: no_shadow,
+            ..CompileOptions::release()
+        };
+        let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("z80 #1013");
+        let (cpu, _) = run_z80_main(&out);
+        assert_eq!(
+            cpu.a, 0u8,
+            "issue #1013 ({tag}): live local corrupted across VMIR callee (code {}):\n{}",
+            cpu.a, out.asm_listing
+        );
+    }
+}

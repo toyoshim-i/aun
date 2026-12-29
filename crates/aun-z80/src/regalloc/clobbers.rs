@@ -33,8 +33,12 @@ pub fn compute_fn_clobbers_with_overrides(
         .and_then(|name| program.functions.iter().position(|f| f.name == name));
 
     for (i, func) in program.functions.iter().enumerate() {
+        let param_clobbers = incoming_reg_param_clobbers(program, func, &fns[i]);
         if let Some(&vm_mask) = vmir_clobbers.get(&func.id) {
-            clobbers[i] = vm_mask;
+            // Legacy callers (`regalloc` and `codegen/inst/call.rs` `need_save_bc`/`need_save_de`)
+            // rely on `fn_clobbers[callee]` including incoming register-parameter setup registers
+            // even when the VMIR callee body only reads (never writes) those registers (#1013).
+            clobbers[i] = vm_mask.union(param_clobbers);
             collect_fn_callees_and_indirect_clobbers(
                 program,
                 func,
@@ -50,22 +54,9 @@ pub fn compute_fn_clobbers_with_overrides(
             continue;
         }
         let (mut mask, _, _, _, _) = analyze_internal_reg_constraints(program, func);
-        mask = mask.union(fns[i].reg_alloc.used_mask());
-        if !func.fixed_abi_stack_params.is_empty() {
-            // `in stack` prologue pops stack arguments via `pop hl; pop bc; ...; push hl` (#812).
-            mask = mask.union(RegMask::BC);
-        }
-        if fns[i].uses_reg_param1 {
-            let p1_sz = program.type_size(&func.locals[1].ty);
-            mask = mask.union(if p1_sz == 1 { RegMask::E } else { RegMask::DE });
-        }
-        if fns[i].uses_reg_param2 {
-            let p2_sz = program.type_size(&func.locals[2].ty);
-            mask = mask.union(if p2_sz == 1 { RegMask::C } else { RegMask::BC });
-        }
-        for &(_, reg) in &fns[i].extra_reg_params {
-            mask = mask.union(reg.mask());
-        }
+        mask = mask
+            .union(fns[i].reg_alloc.used_mask())
+            .union(param_clobbers);
         for bcl in &fns[i].byte_copy_loops {
             mask = mask.union(if bcl.is_u8_cnt {
                 RegMask::B.union(RegMask::DE)
@@ -149,6 +140,29 @@ pub fn compute_fn_clobbers_with_overrides(
     clobbers
 }
 
+/// Incoming register-parameter setup registers that callers overwrite at the call site
+/// (plus `BC` for `in stack` prologues) and therefore must always appear in `fn_clobbers`
+/// even when the callee body only reads them (#1013).
+fn incoming_reg_param_clobbers(program: &IrProgram, func: &IrFunction, fa: &FnAnalysis) -> RegMask {
+    let mut mask = RegMask::NONE;
+    if !func.fixed_abi_stack_params.is_empty() {
+        // `in stack` prologue pops stack arguments via `pop hl; pop bc; ...; push hl` (#812).
+        mask = mask.union(RegMask::BC);
+    }
+    if fa.uses_reg_param1 {
+        let p1_sz = program.type_size(&func.locals[1].ty);
+        mask = mask.union(if p1_sz == 1 { RegMask::E } else { RegMask::DE });
+    }
+    if fa.uses_reg_param2 {
+        let p2_sz = program.type_size(&func.locals[2].ty);
+        mask = mask.union(if p2_sz == 1 { RegMask::C } else { RegMask::BC });
+    }
+    for &(_, reg) in &fa.extra_reg_params {
+        mask = mask.union(reg.mask());
+    }
+    mask
+}
+
 fn collect_fn_callees_and_indirect_clobbers(
     program: &IrProgram,
     func: &IrFunction,
@@ -203,6 +217,51 @@ fn collect_fn_callees_and_indirect_clobbers(
                 }
                 _ => {}
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis::ProgramAnalysis;
+
+    #[test]
+    fn issue1013_vmir_override_preserves_incoming_reg_param_clobbers() {
+        let src = r#"
+            #[inline(never)]
+            fn callee5(a: u8, b: u8, c: u8, d: u8, e: u8) -> u8 {
+                if a > b { c } else if d > e { 1u8 } else { 0u8 }
+            }
+            pub fn main() -> u8 {
+                callee5(1u8, 2u8, 3u8, 4u8, 5u8)
+            }
+        "#;
+        let prog = aun_front::compile_str(0, src).expect("front");
+        let pa = ProgramAnalysis::analyze(&prog);
+        let ci = prog
+            .functions
+            .iter()
+            .position(|f| f.name == "callee5")
+            .expect("callee5");
+        assert!(pa.fns[ci].uses_reg_param1, "expected reg param 1 (E)");
+        assert!(pa.fns[ci].uses_reg_param2, "expected reg param 2 (C)");
+        let mut overrides = HashMap::new();
+        // Simulate a VMIR callee whose body only writes `A` (reads `E`/`C`/`B`/`D`).
+        overrides.insert(prog.functions[ci].id, RegMask::A);
+        let clob = compute_fn_clobbers_with_overrides(&prog, &pa.fns, &overrides);
+        assert!(
+            clob[ci].contains(RegMask::E) && clob[ci].contains(RegMask::C),
+            "issue #1013: VMIR override must retain incoming reg-param clobbers E/C, got {:?}",
+            clob[ci]
+        );
+        for &(_, reg) in &pa.fns[ci].extra_reg_params {
+            assert!(
+                clob[ci].contains(reg.mask()),
+                "issue #1013: VMIR override must retain extra_reg_param {:?}, got {:?}",
+                reg,
+                clob[ci]
+            );
         }
     }
 }
