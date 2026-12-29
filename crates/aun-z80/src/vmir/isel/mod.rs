@@ -286,6 +286,8 @@ struct IselCtx<'a> {
     vals: HashMap<ValueId, ValBinding>,
     /// MIR `ValueId` -> width (for 1B/2B values).
     val_width: HashMap<ValueId, VRegWidth>,
+    /// 32-bit values known to fit in `u8` (for inline 8-iteration `u16 * u8 -> u32` loop).
+    u8_bounded32: HashSet<ValueId>,
     /// 32-bit values known to fit in `u16` (for fast `__aun_mulu16_32`).
     u16_bounded32: HashSet<ValueId>,
     /// 32-bit values known to fit in `i16` (for fast `__aun_muls16_32`).
@@ -968,6 +970,7 @@ pub fn lower_mir_to_vmir_with_opts(
         slot_frame,
         vals: HashMap::new(),
         val_width: HashMap::new(),
+        u8_bounded32: HashSet::new(),
         u16_bounded32: HashSet::new(),
         i16_bounded32: HashSet::new(),
         bb_map,
