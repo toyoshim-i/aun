@@ -14,6 +14,7 @@
 mod arith;
 mod control;
 mod inst;
+mod special;
 
 use super::liveness::pack_live_frame_slots;
 use super::regalloc::{RegAllocConfig, RegAllocStats};
@@ -177,6 +178,9 @@ enum ValBinding {
     Const16(u16),
     GlobalAddr(u32, i16),
     FrameAddr(FrameSlotId, i16),
+    /// Direct function address from `IrInst::AddrFn` (devirtualizes `CallIndirect` or
+    /// materializes via `Const16(SymExpr::Sym(fn_sym))`).
+    FnAddr(u32),
     /// Lazy `(ix+d)` / `(iy+d)` struct/array field address (materializes via `Inc16`/`Add16`
     /// if used as a plain pointer value, or folds into `LoadInd*`/`StoreInd*` if dereferenced).
     IndexedPtr(VReg, i8),
@@ -259,7 +263,6 @@ pub fn lower_mir_to_vmir_with_index(
     if func.is_test
         || func.blocks.is_empty()
         || func.interrupt_source.is_some()
-        || func.is_fixed_abi
         || !func.fixed_abi_stack_params.is_empty()
         || fa.is_abs_i16_leaf
         || fa.has_ix_static_fast_entry
@@ -572,6 +575,15 @@ impl<'a> IselCtx<'a> {
                     dst,
                     slot: sid,
                     offset: off,
+                });
+                Some(dst)
+            }
+            ValBinding::FnAddr(fid) => {
+                let sym = z80_sym(&self.program.functions.get(fid as usize)?.name);
+                let dst = self.vmir.new_vreg(RegClass::Any16);
+                insts.push(VmirInst::Const16 {
+                    dst,
+                    val: SymExpr::Sym(sym),
                 });
                 Some(dst)
             }

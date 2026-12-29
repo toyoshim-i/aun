@@ -230,10 +230,7 @@ impl<'a> IselCtx<'a> {
                     lhs,
                     rhs,
                     ..
-                } if *dst == dec_val
-                    && *mode != ArithMode::Saturating
-                    && (!self.check_overflow || *mode == ArithMode::Wrapping) =>
-                {
+                } if *dst == dec_val && *mode != ArithMode::Saturating => {
                     if (*op == IrBinOp::Sub && is_one(*rhs))
                         || (*op == IrBinOp::Add && is_neg_one(*rhs))
                     {

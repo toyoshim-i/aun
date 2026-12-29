@@ -14,6 +14,22 @@ pub(super) fn bcd_from_int_helper_name(int: IntType, digits: u8) -> String {
     format!("__aun_bcd_from_{digits}_{ty}")
 }
 
+pub(super) fn parse_bcd_from_int_sym(sym: &str) -> Option<(aun_ir::IntType, u8)> {
+    let rest = sym.strip_prefix("__aun_bcd_from_")?;
+    let (digits_str, ty_str) = rest.split_once('_')?;
+    let digits = digits_str.parse::<u8>().ok()?;
+    let int = match ty_str {
+        "u8" => IntType::U8,
+        "i8" => IntType::I8,
+        "u16" => IntType::U16,
+        "i16" => IntType::I16,
+        "u32" => IntType::U32,
+        "i32" => IntType::I32,
+        _ => return None,
+    };
+    Some((int, digits))
+}
+
 fn bcd_write_byte_to(asm: &mut LirEmission, reg: b::Arg, index: u8, bytes: u8, digits: u8) {
     if digits % 2 == 1 && index + 1 == bytes {
         emit_inst!(asm, Ld, b::r8(Reg8::A), b::arg(&reg)).unwrap();
@@ -919,5 +935,31 @@ impl EmitCtx<'_> {
         self.clear_hl_tracking();
         self.val_in_reg
             .retain(|_, r| !RegMask::BC.union(RegMask::DE).intersects(r.mask()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_bcd_from_int_sym_roundtrips_and_rejects_non_helpers() {
+        for int in [
+            IntType::U8,
+            IntType::I8,
+            IntType::U16,
+            IntType::I16,
+            IntType::U32,
+            IntType::I32,
+        ] {
+            for digits in [1u8, 4, 10] {
+                let sym = bcd_from_int_helper_name(int, digits);
+                assert_eq!(parse_bcd_from_int_sym(&sym), Some((int, digits)));
+            }
+        }
+        assert_eq!(parse_bcd_from_int_sym("__aun_bcd_from_10_u32_lp"), None);
+        assert_eq!(parse_bcd_from_int_sym("__aun_bcd_to_ascii_4"), None);
+        assert_eq!(parse_bcd_from_int_sym("__aun_bcd_from_bad_u8"), None);
+        assert_eq!(parse_bcd_from_int_sym("__aun_bcd_from_4_u64"), None);
     }
 }

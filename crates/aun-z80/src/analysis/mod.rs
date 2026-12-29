@@ -1801,7 +1801,7 @@ impl ProgramAnalysis {
                         func,
                         ix_reserved,
                         must_preserve_ix[fi],
-                        iy_reserved || !can_use_iy[fi],
+                        iy_reserved,
                     );
                     // Preserve `fn(...) clobbers(AF, BC, DE, HL)` ABI contracts for address-taken
                     // functions unless the user explicitly opted into shadow regs.

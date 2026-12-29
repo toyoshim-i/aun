@@ -14,6 +14,7 @@ mod binop;
 pub(crate) use binop::shrink_truthy_only_slots;
 pub(crate) mod func;
 mod inst;
+pub(crate) use inst::expand_asm_template_for_program;
 mod par_emit;
 mod runtime;
 pub(crate) use runtime::{bitcount_helper_info, count_size_bitcount_mask, owned_smc_table_states};
@@ -272,7 +273,11 @@ impl RuntimeNeeds {
                     "__aun_panic" => self.panic_stub = true,
                     s if s.starts_with("__aun_jp_hl") => self.jp_hl = true,
                     s if s.starts_with("__aun_jp_iy") => self.jp_iy = true,
-                    _ => {}
+                    s => {
+                        if let Some(pair) = bcd::parse_bcd_from_int_sym(s) {
+                            self.bcd_from_int.insert(pair);
+                        }
+                    }
                 }
             }
         }

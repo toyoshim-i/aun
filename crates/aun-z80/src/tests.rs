@@ -1427,8 +1427,9 @@ fn issue51_codegen_hl_walk_and_invalidation_negative_cases() {
 
     let inv = fn_body("walk_invalidate_on_call");
     assert!(
-        inv.contains("call touch_extern") && inv.contains("0x000A"),
-        "walk_invalidate_on_call must invalidate HL across call and reload +10:\n{inv}"
+        inv.contains("call touch_extern")
+            && (inv.contains("0x000A") || inv.contains("(ix + 10)") || inv.contains("(iy + 10)")),
+        "walk_invalidate_on_call must invalidate HL across call (reload +10) or keep base in preserved IX/IY:\n{inv}"
     );
 
     let w16 = fn_body("walk_after_16bit_read");

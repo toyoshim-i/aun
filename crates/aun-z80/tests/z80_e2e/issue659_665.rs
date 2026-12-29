@@ -811,12 +811,25 @@ fn issue687_hoist_di_and_bank_restore_out_of_multi_plane_loop() {
         let body = &asm[start..end];
         // `di`, default-bank restore (`out (0x5F)` / `out (0xE4)` / `ei`), and `0xC000 + g`
         // base addition must all be hoisted out of the loop body.
-        let loop_start = body.find("_bb").expect("missing loop label");
-        let loop_body_end = body
-            .rfind("jr nz,")
-            .or_else(|| body.rfind("djnz "))
-            .or_else(|| body.rfind("jr c,"))
-            .expect("missing loop backedge");
+        // Locate the actual loop backedge (`djnz <lbl>` or backward `jr nz/c, <lbl>`) and
+        // slice `[label_pos..backedge_pos]` so out-of-line exit blocks placed before the loop
+        // body are not misread as part of the loop.
+        let (loop_start, loop_body_end) = ["djnz ", "jr nz, ", "jr c, "]
+            .into_iter()
+            .filter_map(|kw| {
+                let mut search_end = body.len();
+                while let Some(pos) = body[..search_end].rfind(kw) {
+                    let tgt = body[pos + kw.len()..].lines().next().unwrap_or("").trim();
+                    let def = format!("\n{tgt}:");
+                    if let Some(lbl_pos) = body[..pos].find(&def) {
+                        return Some((lbl_pos + 1, pos));
+                    }
+                    search_end = pos;
+                }
+                None
+            })
+            .next()
+            .unwrap_or_else(|| panic!("missing loop backedge in {name}:\n{body}"));
         let loop_body = &body[loop_start..loop_body_end];
         assert!(
             !loop_body.contains("\n    di\n")

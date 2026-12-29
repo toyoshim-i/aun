@@ -183,7 +183,7 @@ pub fn emit_vmir_compiled_fn(
         };
         frame_addrs.insert(sid, uchiguri_addr_to_sym(addr));
     }
-    lower_vmir_to_lir(&resolved, &frame_addrs, asm)
+    lower_vmir_to_lir_with_program(Some(program), &resolved, &frame_addrs, asm)
 }
 
 /// Orders reachable blocks in greedy fallthrough order (entry block `0` always first) to
@@ -250,6 +250,15 @@ pub fn lower_vmir_to_lir(
     frame_addrs: &HashMap<FrameSlotId, SymExpr>,
     asm: &mut LirEmission,
 ) -> Result<(), String> {
+    lower_vmir_to_lir_with_program(None, func, frame_addrs, asm)
+}
+
+fn lower_vmir_to_lir_with_program(
+    program: Option<&aun_ir::IrProgram>,
+    func: &VmirFunction,
+    frame_addrs: &HashMap<FrameSlotId, SymExpr>,
+    asm: &mut LirEmission,
+) -> Result<(), String> {
     if let Err(errs) = verify::verify_vmir(func, true) {
         return Err(format!(
             "VMIR verification failed before lowering `{}`:\n{}",
@@ -273,6 +282,7 @@ pub fn lower_vmir_to_lir(
     let mut counted_items = asm.lines().len();
     let mut cur_bytes = 0usize;
     let mut block_byte_start: HashMap<VBlockId, usize> = HashMap::new();
+    let mut asm_uid = 0u32;
 
     // Order reachable blocks greedily for fallthroughs (entry block 0 always first) so
     // `CondJump`/`Djnz` fall straight into their continuation or exit without double-jumps.
@@ -293,7 +303,7 @@ pub fn lower_vmir_to_lir(
         let next_bb_id = emit_order.get(pos + 1).map(|&nbi| func.blocks[nbi].id);
 
         for inst in &bb.insts {
-            lower_inst(func, frame_addrs, inst, asm)?;
+            lower_inst(program, func, frame_addrs, inst, &mut asm_uid, asm)?;
         }
         for line in &asm.lines()[counted_items..] {
             cur_bytes += line.item.byte_len();
@@ -395,9 +405,11 @@ pub fn lower_vmir_to_lir(
 }
 
 fn lower_inst(
+    program: Option<&aun_ir::IrProgram>,
     func: &VmirFunction,
     frame_addrs: &HashMap<FrameSlotId, SymExpr>,
     inst: &VmirInst,
+    asm_uid: &mut u32,
     asm: &mut LirEmission,
 ) -> Result<(), String> {
     match inst {
@@ -757,7 +769,20 @@ fn lower_inst(
             })
             .unwrap();
         }
-        VmirInst::CallInd { helper, .. } => {
+        VmirInst::CallInd { target, helper, .. } => {
+            let r = reg16_of(func, *target)?;
+            if helper.starts_with("__aun_jp_hl") && r != PhysReg16::HL {
+                return Err(format!(
+                    "{}: CallInd helper `{helper}` requires target in HL, got {r:?}",
+                    func.name
+                ));
+            }
+            if helper.starts_with("__aun_jp_iy") && r != PhysReg16::IY {
+                return Err(format!(
+                    "{}: CallInd helper `{helper}` requires target in IY, got {r:?}",
+                    func.name
+                ));
+            }
             asm.emit_instruction(LirInst::Call {
                 cond: None,
                 target: helper.clone(),
@@ -814,16 +839,107 @@ fn lower_inst(
         }
         VmirInst::VolatileBegin => asm.emit_region(LirRegion::VolatileBegin).unwrap(),
         VmirInst::VolatileEnd => asm.emit_region(LirRegion::VolatileEnd).unwrap(),
-        VmirInst::InlineAsm { template, .. } => {
-            for line in template.lines() {
-                let trimmed = line.trim();
-                if !trimmed.is_empty() {
-                    asm.emit_item(crate::lir::parse_line(trimmed)).unwrap();
+        VmirInst::InlineAsm {
+            template,
+            uses,
+            defs,
+            clobbers,
+        } => {
+            if template == "ldir" {
+                asm.emit_instruction(LirInst::Ldir).unwrap();
+                return Ok(());
+            }
+            let uid = *asm_uid;
+            *asm_uid += 1;
+            let expanded = if let Some(prog) = program {
+                crate::codegen::expand_asm_template_for_program(prog, &func.sym, uid, template)
+            } else {
+                let empty = aun_ir::IrProgram::default();
+                crate::codegen::expand_asm_template_for_program(&empty, &func.sym, uid, template)
+            };
+            let mut asm_uses_vec = Vec::new();
+            let mut asm_uses_ok = true;
+            for &(_, loc) in uses {
+                if !push_phys_loc_reg8s(loc, &mut asm_uses_vec) {
+                    asm_uses_ok = false;
+                    break;
                 }
             }
+            let asm_uses = asm_uses_ok.then_some(asm_uses_vec);
+            let mut asm_clob_vec = Vec::new();
+            for &(_, loc) in defs {
+                push_phys_loc_reg8s(loc, &mut asm_clob_vec);
+            }
+            push_regmask_reg8s(*clobbers, &mut asm_clob_vec);
+            asm.emit_asm_begin(asm_uses, Some(asm_clob_vec)).unwrap();
+            if expanded.contains('\n') {
+                for line in expanded.lines() {
+                    let t = line.trim();
+                    if t.is_empty() {
+                        continue;
+                    }
+                    if t.ends_with(':') && !t.starts_with(';') {
+                        asm.emit_inline_fmt(format_args!("{t}")).unwrap();
+                    } else {
+                        asm.emit_inline_fmt(format_args!("    {t}")).unwrap();
+                    }
+                }
+            } else {
+                for line in expanded.split(';') {
+                    let t = line.trim();
+                    if t.is_empty() {
+                        continue;
+                    }
+                    if t.ends_with(':') && !t.starts_with(';') {
+                        asm.emit_inline_fmt(format_args!("{t}")).unwrap();
+                    } else {
+                        asm.emit_inline_fmt(format_args!("    {t}")).unwrap();
+                    }
+                }
+            }
+            asm.emit_region(LirRegion::AsmEnd).unwrap();
         }
     }
     Ok(())
+}
+
+fn push_reg8_unique(out: &mut Vec<Reg8>, r: Reg8) {
+    if !out.contains(&r) {
+        out.push(r);
+    }
+}
+
+fn push_phys_loc_reg8s(loc: PhysLoc, out: &mut Vec<Reg8>) -> bool {
+    match loc {
+        PhysLoc::Reg8(r) => {
+            push_reg8_unique(out, r.base_lir());
+            true
+        }
+        PhysLoc::Reg16(r) => {
+            if let Some((hi, lo)) = r.halves() {
+                push_reg8_unique(out, hi.base_lir());
+                push_reg8_unique(out, lo.base_lir());
+            }
+            true
+        }
+        PhysLoc::Frame(_) => false,
+    }
+}
+
+fn push_regmask_reg8s(mask: RegMask, out: &mut Vec<Reg8>) {
+    for (bit, r) in [
+        (RegMask::A, Reg8::A),
+        (RegMask::B, Reg8::B),
+        (RegMask::C, Reg8::C),
+        (RegMask::D, Reg8::D),
+        (RegMask::E, Reg8::E),
+        (RegMask::H, Reg8::H),
+        (RegMask::L, Reg8::L),
+    ] {
+        if mask.intersects(bit) {
+            push_reg8_unique(out, r);
+        }
+    }
 }
 
 fn emit_load_mem8(
@@ -1060,5 +1176,147 @@ mod tests {
             text.contains("ROM_TBL + 4"),
             "expected ROM global as symbolic offset:\n{text}"
         );
+    }
+
+    #[test]
+    fn vmir_lower_inline_asm_expands_templates_annotations_and_keeps_ldir_fast_path() {
+        let mut program = IrProgram::default();
+        program
+            .globals
+            .push(dummy_global("ROM_TBL", true, None, None));
+
+        let mut vmir = VmirFunction::new(0, "asm_test", "asm_test");
+        let v_a = vmir.new_vreg(RegClass::Fixed8(PhysReg8::A));
+        let v_hl = vmir.new_vreg(RegClass::Fixed16(PhysReg16::HL));
+        let v_de = vmir.new_vreg(RegClass::Fixed16(PhysReg16::DE));
+        let v_bc = vmir.new_vreg(RegClass::Fixed16(PhysReg16::BC));
+        vmir.allocated.insert(v_a, PhysLoc::Reg8(PhysReg8::A));
+        vmir.allocated.insert(v_hl, PhysLoc::Reg16(PhysReg16::HL));
+        vmir.allocated.insert(v_de, PhysLoc::Reg16(PhysReg16::DE));
+        vmir.allocated.insert(v_bc, PhysLoc::Reg16(PhysReg16::BC));
+
+        vmir.blocks.push(VmirBlock {
+            id: VBlockId(0),
+            label: None,
+            insts: vec![
+                VmirInst::InlineAsm {
+                    template: "ldir".to_string(),
+                    uses: vec![
+                        (v_hl, PhysLoc::Reg16(PhysReg16::HL)),
+                        (v_de, PhysLoc::Reg16(PhysReg16::DE)),
+                        (v_bc, PhysLoc::Reg16(PhysReg16::BC)),
+                    ],
+                    defs: Vec::new(),
+                    clobbers: RegMask::BC.union(RegMask::DE).union(RegMask::HL),
+                },
+                VmirInst::InlineAsm {
+                    template: "1$:\n    ld hl, @aun_sym(ROM_TBL)\n    im 2\n    djnz 1$"
+                        .to_string(),
+                    uses: vec![(v_a, PhysLoc::Reg8(PhysReg8::A))],
+                    defs: vec![(v_hl, PhysLoc::Reg16(PhysReg16::HL))],
+                    clobbers: RegMask::B,
+                },
+                VmirInst::InlineAsm {
+                    template: "1$:\n    nop\n    jr 1$".to_string(),
+                    uses: Vec::new(),
+                    defs: Vec::new(),
+                    clobbers: RegMask::NONE,
+                },
+                VmirInst::InlineAsm {
+                    template: "di; nop".to_string(),
+                    uses: Vec::new(),
+                    defs: Vec::new(),
+                    clobbers: RegMask::NONE,
+                },
+            ],
+            term: VmirTerm::Ret {
+                cond: None,
+                vals: Vec::new(),
+            },
+        });
+
+        let mut asm = LirEmission::new();
+        lower_vmir_to_lir_with_program(Some(&program), &vmir, &HashMap::new(), &mut asm)
+            .expect("lower inline asm");
+
+        // Built-in `ldir` emits bare LirInst::Ldir before the first AsmBegin.
+        assert_eq!(asm.lines()[2].item, LirItem::Inst(LirInst::Ldir));
+        assert!(!asm.lines()[2].inline_asm);
+
+        let text = asm.into_text();
+        assert!(
+            text.contains("; @aun:asm_begin @uses=a @clobbers=h,l,b\n__aun_asm_asm_test_0_L1:\n    ld hl, ROM_TBL\n    im 2\n    djnz __aun_asm_asm_test_0_L1\n; @aun:asm_end"),
+            "unexpected expanded multi-line inline asm:\n{text}"
+        );
+        assert!(
+            text.contains("__aun_asm_asm_test_1_L1:\n    nop\n    jr __aun_asm_asm_test_1_L1"),
+            "expected unique uid=1 label mangling:\n{text}"
+        );
+        assert!(
+            text.contains("; @aun:asm_begin @uses=- @clobbers=-\n    di\n    nop\n; @aun:asm_end"),
+            "expected single-line semicolon-split inline asm:\n{text}"
+        );
+    }
+
+    #[test]
+    fn vmir_lower_call_ind_validates_hl_and_iy_targets() {
+        let mut vmir = VmirFunction::new(0, "ind_ok", "ind_ok");
+        let v_hl = vmir.new_vreg(RegClass::Fixed16(PhysReg16::HL));
+        let v_iy = vmir.new_vreg(RegClass::Fixed16(PhysReg16::IY));
+        let v_de = vmir.new_vreg(RegClass::Fixed16(PhysReg16::DE));
+        vmir.allocated.insert(v_hl, PhysLoc::Reg16(PhysReg16::HL));
+        vmir.allocated.insert(v_iy, PhysLoc::Reg16(PhysReg16::IY));
+        vmir.allocated.insert(v_de, PhysLoc::Reg16(PhysReg16::DE));
+        vmir.blocks.push(VmirBlock {
+            id: VBlockId(0),
+            label: None,
+            insts: vec![
+                VmirInst::CallInd {
+                    target: v_hl,
+                    helper: "__aun_jp_hl".to_string(),
+                    args: Vec::new(),
+                    rets: Vec::new(),
+                    clobbers: RegMask::MAIN_CALLER_SAVED,
+                },
+                VmirInst::CallInd {
+                    target: v_iy,
+                    helper: "__aun_jp_iy_sig0".to_string(),
+                    args: Vec::new(),
+                    rets: Vec::new(),
+                    clobbers: RegMask::MAIN_CALLER_SAVED,
+                },
+            ],
+            term: VmirTerm::Ret {
+                cond: None,
+                vals: Vec::new(),
+            },
+        });
+        let mut asm = LirEmission::new();
+        lower_vmir_to_lir(&vmir, &HashMap::new(), &mut asm).expect("CallInd HL and IY");
+        let text = asm.into_text();
+        assert!(text.contains("call __aun_jp_hl"), "{text}");
+        assert!(text.contains("call __aun_jp_iy_sig0"), "{text}");
+
+        vmir.blocks[0].insts = vec![VmirInst::CallInd {
+            target: v_de,
+            helper: "__aun_jp_hl".to_string(),
+            args: Vec::new(),
+            rets: Vec::new(),
+            clobbers: RegMask::MAIN_CALLER_SAVED,
+        }];
+        let err = lower_vmir_to_lir(&vmir, &HashMap::new(), &mut LirEmission::new())
+            .expect_err("must reject DE for __aun_jp_hl");
+        assert!(err.contains("requires target in HL"), "{err}");
+
+        vmir.blocks[0].insts = vec![VmirInst::CallInd {
+            target: v_hl,
+            helper: "__aun_jp_iy".to_string(),
+            args: Vec::new(),
+            rets: Vec::new(),
+            clobbers: RegMask::MAIN_CALLER_SAVED,
+        }];
+        let err = lower_vmir_to_lir(&vmir, &HashMap::new(), &mut LirEmission::new())
+            .expect_err("must reject HL for __aun_jp_iy");
+        assert!(err.contains("requires target in IY"), "{err}");
     }
 }

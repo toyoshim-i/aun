@@ -153,10 +153,10 @@ impl<'a> IselCtx<'a> {
                 index,
                 elem_size,
                 len,
-                ..
+                site_id,
             } => {
                 if self.check_bounds && *len > 0 {
-                    return None;
+                    self.emit_index_bounds_check(*index, *len, *site_id, insts)?;
                 }
                 self.val_width.insert(*dst, VRegWidth::W16);
                 // Constant index folding into GlobalAddr / FrameAddr / IndexedPtr / Inc16!
@@ -204,8 +204,7 @@ impl<'a> IselCtx<'a> {
                         _ => {}
                     }
                 }
-                // Dynamic index: require power-of-2 elem_size (1, 2, 4, 8, 16).
-                if *elem_size == 0 || !elem_size.is_power_of_two() || *elem_size > 16 {
+                if *elem_size == 0 {
                     return None;
                 }
                 let mut idx16 = match *self.val_width.get(index)? {
@@ -219,22 +218,26 @@ impl<'a> IselCtx<'a> {
                     }
                     VRegWidth::W16 => self.materialize_vreg(*index, insts)?,
                 };
-                let shifts = elem_size.trailing_zeros();
-                if shifts > 0 {
-                    let tmp = self.vmir.new_vreg(RegClass::Hl16);
-                    insts.push(VmirInst::Mov16 {
-                        dst: tmp,
-                        src: idx16,
-                    });
-                    idx16 = tmp;
-                    for _ in 0..shifts {
-                        let next = self.vmir.new_vreg(RegClass::Hl16);
-                        insts.push(VmirInst::Add16 {
-                            dst: next,
-                            lhs: idx16,
-                            rhs: idx16,
+                if *elem_size > 1 {
+                    if elem_size.is_power_of_two() && *elem_size <= 16 {
+                        let shifts = elem_size.trailing_zeros();
+                        let tmp = self.vmir.new_vreg(RegClass::Hl16);
+                        insts.push(VmirInst::Mov16 {
+                            dst: tmp,
+                            src: idx16,
                         });
-                        idx16 = next;
+                        idx16 = tmp;
+                        for _ in 0..shifts {
+                            let next = self.vmir.new_vreg(RegClass::Hl16);
+                            insts.push(VmirInst::Add16 {
+                                dst: next,
+                                lhs: idx16,
+                                rhs: idx16,
+                            });
+                            idx16 = next;
+                        }
+                    } else {
+                        idx16 = self.emit_scale_index_non_pow2(idx16, *elem_size, insts)?;
                     }
                 }
                 let vb = self.materialize_vreg(*base, insts)?;
@@ -320,8 +323,7 @@ impl<'a> IselCtx<'a> {
             } => {
                 let callee = self.program.functions.get(*func as usize)?;
                 let callee_fa = self.all_fns.get(*func as usize)?;
-                if callee.is_fixed_abi
-                    || !callee.fixed_abi_stack_params.is_empty()
+                if !callee.fixed_abi_stack_params.is_empty()
                     || callee_fa.uses_ix_static_only_fast(self.check_bounds)
                 {
                     return None;
@@ -513,72 +515,135 @@ impl<'a> IselCtx<'a> {
                 self.emit_ldir(dst, dst_next, copy_bytes, insts);
                 Some(())
             }
-            IrInst::InlineAsm(asm) => {
-                if !asm.outputs.is_empty() {
-                    return None;
+            IrInst::InlineAsm(asm) => self.lower_inline_asm(asm, insts),
+            IrInst::CriticalEnter => self.lower_critical_enter_or_exit(true, insts),
+            IrInst::CriticalExit => self.lower_critical_enter_or_exit(false, insts),
+            IrInst::DelayCycles { cycles } => self.lower_delay_cycles(*cycles, insts),
+            IrInst::Panic { code, site_id } => self.lower_panic(*code, *site_id, insts),
+            IrInst::Assert {
+                cond,
+                site_id,
+                kind,
+            } => {
+                if matches!(kind, AssertKind::Bounds) && !self.check_bounds {
+                    return Some(());
                 }
-                // Keep branch/label-bearing inline asm on legacy codegen.
-                if asm.template.contains(':') {
-                    return None;
-                }
-                let mut uses = Vec::with_capacity(asm.inputs.len());
-                for (reg, val, ty) in &asm.inputs {
-                    let w = is_scalar_1_or_2(self.program, ty)?;
-                    let loc = parse_z80_phys_loc(reg, w)?;
-                    let vr = self.materialize_vreg(*val, insts)?;
-                    uses.push((vr, loc));
-                }
-                let mut defs = Vec::new();
-                if let Some((reg, out_v, ty)) = &asm.dst {
-                    let w = is_scalar_1_or_2(self.program, ty)?;
-                    let loc = parse_z80_phys_loc(reg, w)?;
-                    self.val_width.insert(*out_v, w);
-                    let rv = self.vmir.new_vreg(match w {
-                        VRegWidth::W8 => RegClass::Any8,
-                        VRegWidth::W16 => RegClass::Any16,
-                    });
-                    defs.push((rv, loc));
-                    self.vals.insert(*out_v, ValBinding::VReg(rv));
-                }
-                let clobbers = crate::regalloc::inline_asm_clobber_mask(
-                    &asm.template,
-                    &asm.inputs,
-                    &asm.outputs,
-                    &asm.dst,
-                    &asm.clobbers,
-                );
-                insts.push(VmirInst::InlineAsm {
-                    template: asm.template.clone(),
-                    uses,
-                    defs,
-                    clobbers,
-                });
-                Some(())
+                self.lower_assert(*cond, *site_id, insts)
             }
-            IrInst::CriticalEnter => {
-                let has_custom = self.program.target.as_ref().is_some_and(|t| {
-                    t.interrupt_controllers
-                        .iter()
-                        .any(|ic| !ic.disable_asm.is_empty())
-                });
-                if has_custom {
-                    return None;
-                }
-                insts.push(VmirInst::Di);
-                Some(())
-            }
-            IrInst::CriticalExit => {
-                let has_custom = self.program.target.as_ref().is_some_and(|t| {
-                    t.interrupt_controllers
-                        .iter()
-                        .any(|ic| !ic.enable_asm.is_empty())
-                });
-                if has_custom {
-                    return None;
-                }
-                insts.push(VmirInst::Ei);
-                Some(())
-            }
+            IrInst::Check {
+                cond,
+                site,
+                code,
+                kind,
+            } => self.lower_check(*cond, *site, *code, *kind, insts),
+            IrInst::AddrFn { dst, target } => self.lower_addr_fn(*dst, *target, insts),
+            IrInst::CallIndirect {
+                dst,
+                addr,
+                args,
+                sig,
+            } => self.lower_call_indirect(*dst, *addr, args, *sig, insts),
+            IrInst::BcdCompare {
+                dst,
+                lhs,
+                rhs,
+                digits,
+                op,
+            } => self.lower_bcd_compare(*dst, *lhs, *rhs, *digits, *op, insts),
+            IrInst::BcdRight {
+                out,
+                val,
+                digits,
+                amount,
+            } => self.lower_bcd_right(*out, *val, *digits, *amount, insts),
+            IrInst::BcdFromInt {
+                out,
+                val,
+                int,
+                digits,
+            } => self.lower_bcd_from_int(*out, *val, *int, *digits, insts),
+            IrInst::BcdChain {
+                dst,
+                out,
+                lhs,
+                rhs,
+                digits,
+                subtract,
+            } => self.lower_bcd_chain(*dst, *out, *lhs, *rhs, *digits, *subtract, insts),
+            IrInst::BcdChainConst {
+                dst,
+                out,
+                lhs,
+                imm0,
+                digits,
+                subtract,
+                in_place,
+            } => self.lower_bcd_chain_const(
+                *dst, *out, *lhs, *imm0, *digits, *subtract, *in_place, insts,
+            ),
+            IrInst::BcdByte {
+                dst,
+                lhs,
+                rhs,
+                carry,
+                subtract,
+            } => self.lower_bcd_byte(*dst, *lhs, *rhs, *carry, *subtract, insts),
+            IrInst::BcdShiftByte {
+                dst,
+                addr,
+                carry,
+                left,
+            } => self.lower_bcd_shift_byte(*dst, *addr, *carry, *left, insts),
+            IrInst::PoolAlloc {
+                dst,
+                pool_addr,
+                init_addr,
+                elem_size,
+                capacity,
+            } => self.lower_pool_alloc(*dst, *pool_addr, *init_addr, *elem_size, *capacity, insts),
+            IrInst::PoolFree {
+                pool_addr,
+                handle,
+                elem_size,
+                capacity,
+                site_id,
+            } => self.lower_pool_free(*pool_addr, *handle, *elem_size, *capacity, *site_id, insts),
+            IrInst::PoolElemAddr {
+                dst,
+                pool_addr,
+                handle,
+                elem_size,
+                capacity,
+                site_id,
+            } => self.lower_pool_elem_addr(
+                *dst, *pool_addr, *handle, *elem_size, *capacity, *site_id, insts,
+            ),
+            IrInst::QueuePush {
+                dst,
+                queue_addr,
+                val,
+                elem_ty,
+                capacity,
+            } => self.lower_queue_push(*dst, *queue_addr, *val, elem_ty, *capacity, insts),
+            IrInst::QueuePop {
+                dst,
+                queue_addr,
+                out_addr,
+                elem_size,
+                capacity,
+            } => self.lower_queue_pop(*dst, *queue_addr, *out_addr, *elem_size, *capacity, insts),
+            IrInst::QueueIsEmpty {
+                dst,
+                queue_addr,
+                elem_size,
+                capacity,
+            } => self.lower_queue_is_empty(*dst, *queue_addr, *elem_size, *capacity, insts),
+            IrInst::QueueLen {
+                dst,
+                queue_addr,
+                elem_size,
+                capacity,
+            } => self.lower_queue_len(*dst, *queue_addr, *elem_size, *capacity, insts),
             IrInst::BankEnter {
                 group,
                 banks,
@@ -653,7 +718,13 @@ impl<'a> IselCtx<'a> {
         }
     }
 
-    fn emit_ldir(&mut self, src: VReg, dst: VReg, count: u16, insts: &mut Vec<VmirInst>) {
+    pub(super) fn emit_ldir(
+        &mut self,
+        src: VReg,
+        dst: VReg,
+        count: u16,
+        insts: &mut Vec<VmirInst>,
+    ) {
         let cnt = self.vmir.new_vreg(RegClass::Any16);
         insts.push(VmirInst::Const16 {
             dst: cnt,
@@ -671,13 +742,18 @@ impl<'a> IselCtx<'a> {
         });
     }
 
-    fn emit_mov8_to(&mut self, src: VReg, cls: RegClass, insts: &mut Vec<VmirInst>) -> VReg {
+    pub(super) fn emit_mov8_to(
+        &mut self,
+        src: VReg,
+        cls: RegClass,
+        insts: &mut Vec<VmirInst>,
+    ) -> VReg {
         let dst = self.vmir.new_vreg(cls);
         insts.push(VmirInst::Mov8 { dst, src });
         dst
     }
 
-    fn emit_alu8_acc(
+    pub(super) fn emit_alu8_acc(
         &mut self,
         op: AluOp8,
         lhs: VReg,
@@ -694,7 +770,7 @@ impl<'a> IselCtx<'a> {
         dst
     }
 
-    fn emit_load_from_binding(
+    pub(super) fn emit_load_from_binding(
         &mut self,
         binding: ValBinding,
         w: VRegWidth,
@@ -762,6 +838,10 @@ impl<'a> IselCtx<'a> {
                     Some(self.emit_load_ind_vreg(base, w, volatile, insts))
                 }
             },
+            ValBinding::FnAddr(fid) => {
+                let sym = z80_sym(&self.program.functions.get(fid as usize)?.name);
+                Some(self.emit_load_mem_sym(SymExpr::Sym(sym), w, volatile, insts))
+            }
             ValBinding::VReg(base) => Some(self.emit_load_ind_vreg(base, w, volatile, insts)),
             ValBinding::Const8(_) => None,
         }
@@ -1011,7 +1091,12 @@ impl<'a> IselCtx<'a> {
         Some(())
     }
 
-    fn emit_ext8_to_16(&mut self, val: VReg, signed: bool, insts: &mut Vec<VmirInst>) -> VReg {
+    pub(super) fn emit_ext8_to_16(
+        &mut self,
+        val: VReg,
+        signed: bool,
+        insts: &mut Vec<VmirInst>,
+    ) -> VReg {
         let (hi, lo) = if signed {
             let lo = self.emit_mov8_to(val, RegClass::Gpr8, insts);
             let a_sign = self.emit_sign_mask_acc8(val, insts);
@@ -1058,7 +1143,7 @@ impl<'a> IselCtx<'a> {
         }
     }
 
-    fn emit_const_shr8(
+    pub(super) fn emit_const_shr8(
         &mut self,
         src: VReg,
         k: u8,
@@ -1104,7 +1189,7 @@ impl<'a> IselCtx<'a> {
         cur
     }
 
-    fn emit_const_shl16(&mut self, src: VReg, k: u8, insts: &mut Vec<VmirInst>) -> VReg {
+    pub(super) fn emit_const_shl16(&mut self, src: VReg, k: u8, insts: &mut Vec<VmirInst>) -> VReg {
         match k {
             0 => src,
             1..=7 => {
@@ -1882,7 +1967,7 @@ fn parse_hex_or_dec_u16(s: &str) -> Option<u16> {
     }
 }
 
-fn parse_z80_phys_loc(reg: &str, w: VRegWidth) -> Option<PhysLoc> {
+pub(super) fn parse_z80_phys_loc(reg: &str, w: VRegWidth) -> Option<PhysLoc> {
     let r = reg.trim().to_ascii_lowercase();
     match (w, r.as_str()) {
         (VRegWidth::W8, "a") => Some(PhysLoc::Reg8(PhysReg8::A)),

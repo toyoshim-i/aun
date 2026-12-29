@@ -617,9 +617,30 @@ fn verify_inst(
             }
         }
         VmirInst::CallInd {
-            target, args, rets, ..
+            target,
+            helper,
+            args,
+            rets,
+            ..
         } => {
             check_vreg(func, check_allocated, *target, VRegWidth::W16, ctx, errs);
+            if check_allocated {
+                let tloc = func.allocated.get(target);
+                if helper.starts_with("__aun_jp_hl") && tloc != Some(&PhysLoc::Reg16(PhysReg16::HL))
+                {
+                    errs.push(format!(
+                        "{}: {ctx}: CallInd helper `{helper}` requires target in HL, got {tloc:?}",
+                        func.name
+                    ));
+                } else if helper.starts_with("__aun_jp_iy")
+                    && tloc != Some(&PhysLoc::Reg16(PhysReg16::IY))
+                {
+                    errs.push(format!(
+                        "{}: {ctx}: CallInd helper `{helper}` requires target in IY, got {tloc:?}",
+                        func.name
+                    ));
+                }
+            }
             for &(v, _) in args.iter().chain(rets.iter()) {
                 if let Some(info) = func.vregs.get(v.0 as usize) {
                     check_vreg(func, check_allocated, v, info.width, ctx, errs);
