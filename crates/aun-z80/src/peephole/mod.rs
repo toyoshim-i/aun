@@ -1211,6 +1211,9 @@ pub(crate) fn is_intra_fn_label(lbl: &str, cur_fn_name: Option<&str>) -> bool {
     lbl.starts_with("__scan_cold_save_")
         || lbl.starts_with("__scan_reenter_")
         || lbl.starts_with("__aun_asm_")
+        || lbl.starts_with("__aun_sldi_")
+        || lbl.starts_with("__aun_ldi_run_")
+        || lbl.starts_with("__aun_ldi8_")
         || INTRA_SUBSTRS.iter().any(|p| lbl.contains(p))
 }
 

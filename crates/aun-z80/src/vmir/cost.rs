@@ -248,7 +248,7 @@ impl VmirCostProbe {
         analysis: &ProgramAnalysis,
         opts: &CompileOptions,
         func: &aun_ir::IrFunction,
-    ) -> Vec<LirLine> {
+    ) -> (Vec<LirLine>, HashSet<String>) {
         let mut callee_ids: Vec<u32> = Vec::new();
         for bb in &func.blocks {
             for inst in &bb.insts {
@@ -261,7 +261,16 @@ impl VmirCostProbe {
             }
         }
         let mut stubs = Vec::new();
+        let mut callee_entry_labels = HashSet::new();
         for cid in callee_ids {
+            if let Some(cf) = program.functions.get(cid as usize) {
+                let csym = z80_sym(&cf.name);
+                callee_entry_labels.insert(format!("{csym}__ix"));
+                callee_entry_labels.insert(csym);
+                if let Some(exp) = &cf.export_name {
+                    callee_entry_labels.insert(exp.clone());
+                }
+            }
             if !self.callee_lir_cache.contains_key(&cid) {
                 let Some(cf) = program.functions.get(cid as usize) else {
                     continue;
@@ -323,10 +332,17 @@ impl VmirCostProbe {
                 self.callee_lir_cache.insert(cid, lines);
             }
             if let Some(lines) = self.callee_lir_cache.get(&cid) {
+                if let Some(LirItem::Label(first_lbl)) = lines
+                    .iter()
+                    .map(|l| &l.item)
+                    .find(|it| matches!(it, LirItem::Label(_)))
+                {
+                    callee_entry_labels.insert(first_lbl.clone());
+                }
                 stubs.extend(lines.iter().cloned());
             }
         }
-        stubs
+        (stubs, callee_entry_labels)
     }
 
     /// Compares exact post-peephole LIR costs of Legacy vs VMIR for function `fi`, returning
@@ -405,7 +421,8 @@ impl VmirCostProbe {
 
         // 2. Emit & peephole-optimize Legacy LIR (including direct callee stubs, remat_info,
         //    shared size helpers, and superopt so Legacy matches the real release pipeline).
-        let callee_stubs = self.collect_callee_stubs(program, analysis, opts, func);
+        let (callee_stubs, callee_entry_labels) =
+            self.collect_callee_stubs(program, analysis, opts, func);
         let legacy_res = (|| -> Option<(FnLirCost, FnLirCost)> {
             let legacy_raw = crate::codegen::emit_legacy_fn_for_probe(
                 program,
@@ -448,7 +465,8 @@ impl VmirCostProbe {
                 Some(&self.remat_info),
                 size_mode,
             );
-            let mut legacy_items = extract_and_superopt_fn_items(&sym, legacy_opt, opts.release);
+            let mut legacy_items =
+                extract_and_superopt_fn_items(&sym, &callee_entry_labels, legacy_opt, opts.release);
             relax_jp_to_jr(&mut legacy_items);
             let legacy_cost = measure_lir_cost(&legacy_items, loc_sz.saturating_add(scratch_sz));
 
@@ -464,6 +482,7 @@ impl VmirCostProbe {
                 size_mode,
                 compiled,
                 callee_stubs,
+                &callee_entry_labels,
             )?;
 
             Some((legacy_cost, vmir_cost))
@@ -504,7 +523,8 @@ impl VmirCostProbe {
                     .map(|&a| (l.id, a))
             })
             .collect();
-        let callee_stubs = self.collect_callee_stubs(program, analysis, opts, func);
+        let (callee_stubs, callee_entry_labels) =
+            self.collect_callee_stubs(program, analysis, opts, func);
         let res = self.emit_and_measure_vmir(
             program,
             analysis,
@@ -516,6 +536,7 @@ impl VmirCostProbe {
             size_mode,
             compiled,
             callee_stubs,
+            &callee_entry_labels,
         );
         for (sid, addr) in saved_slots {
             self.layout.slot_addrs.insert((func.id, sid), addr);
@@ -537,6 +558,7 @@ impl VmirCostProbe {
         size_mode: bool,
         compiled: &VmirCompiledFn,
         callee_stubs: Vec<crate::lir::LirLine>,
+        callee_entry_labels: &HashSet<String>,
     ) -> Option<FnLirCost> {
         let fn_base = self.probe_fn_base;
         self.layout.fn_frames[frame_idx].locals_base = fn_base;
@@ -626,7 +648,8 @@ impl VmirCostProbe {
             Some(&self.remat_info),
             size_mode,
         );
-        let mut vmir_items = extract_and_superopt_fn_items(sym, vmir_opt, opts.release);
+        let mut vmir_items =
+            extract_and_superopt_fn_items(sym, callee_entry_labels, vmir_opt, opts.release);
         relax_jp_to_jr(&mut vmir_items);
         Some(measure_lir_cost(&vmir_items, compiled.frame_bytes))
     }
@@ -758,28 +781,43 @@ pub(crate) fn should_adopt_vmir(
 }
 
 /// Extracts only the items + annotations belonging to function `sym` (dropping trailing
-/// appended callee stubs) and optionally runs `superopt::optimize_lir` (matching release codegen).
+/// appended callee stubs whose entry symbols are listed in `callee_entry_labels`) and
+/// optionally runs `superopt::optimize_lir` (matching release codegen).
+///
+/// Stopping only at `callee_entry_labels` outside `AsmBegin..AsmEnd` guarantees compiler-
+/// synthesized intra-function labels (`__aun_asm_*`, `__aun_sldi_*`, `__aun_ldi_run_*`,
+/// `__aun_ldi8_*`, `__scan_cold_save_*`, `__scan_reenter_*`, etc.) never prematurely truncate
+/// cost measurement (#1014).
 fn extract_and_superopt_fn_items(
     sym: &str,
+    callee_entry_labels: &HashSet<String>,
     stream: LirEmission,
     run_superopt: bool,
 ) -> Vec<LirItem> {
-    let prefix = format!("{sym}_");
+    let ix_sym = format!("{sym}__ix");
     let (all_items, all_annots) = crate::superopt::emission_parts(stream);
     let mut in_fn = false;
+    let mut in_asm = false;
     let mut items = Vec::new();
     let mut annots = Vec::new();
     for (item, annot) in all_items.into_iter().zip(all_annots) {
+        if matches!(item, LirItem::Region(crate::lir::LirRegion::AsmBegin)) {
+            in_asm = true;
+        }
+        let is_asm_end = matches!(item, LirItem::Region(crate::lir::LirRegion::AsmEnd));
         if let LirItem::Label(ref lbl) = item {
-            if lbl == sym {
+            if !in_fn && (lbl == sym || lbl == &ix_sym) {
                 in_fn = true;
-            } else if in_fn && !lbl.starts_with(&prefix) {
+            } else if in_fn && !in_asm && callee_entry_labels.contains(lbl) {
                 break;
             }
         }
         if in_fn {
             items.push(item);
             annots.push(annot);
+        }
+        if is_asm_end {
+            in_asm = false;
         }
     }
     if run_superopt && !items.is_empty() {
@@ -1395,5 +1433,187 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn issue1014_extract_keeps_body_past_aun_asm_and_sldi_labels_until_callee_stub() {
+        use crate::lir::{Cond, LirInst, LirRegion, Op8, Reg8, Reg16, SymExpr};
+
+        let mut em = LirEmission::new();
+        em.emit_item(LirItem::Equ("__aun_ram".into(), 0xC000))
+            .unwrap();
+        em.emit_item(LirItem::Label("demo".into())).unwrap();
+        // Small prefix before synthetic internal labels (2 bytes).
+        em.emit_instruction(LirInst::Ld8 {
+            dst: Reg8::B,
+            src: Op8::Imm(4),
+        })
+        .unwrap();
+        // Hardware BCD / inline asm block with `__aun_asm_*` label.
+        em.emit_item(LirItem::Region(LirRegion::AsmBegin)).unwrap();
+        em.emit_item(LirItem::Label("__aun_asm_demo_0_L3".into()))
+            .unwrap();
+        em.emit_instruction(LirInst::Inc8(Op8::Reg(Reg8::A)))
+            .unwrap();
+        em.emit_item(LirItem::Region(LirRegion::AsmEnd)).unwrap();
+        // Strided LDI loop with `__aun_sldi_*` label.
+        em.emit_item(LirItem::Region(LirRegion::AsmBegin)).unwrap();
+        em.emit_item(LirItem::Label("__aun_sldi_155_5".into()))
+            .unwrap();
+        em.emit_instruction(LirInst::Ldi).unwrap();
+        em.emit_instruction(LirInst::Dec8(Op8::Reg(Reg8::A)))
+            .unwrap();
+        em.emit_instruction(LirInst::Jr {
+            cond: Some(Cond::NZ),
+            target: "__aun_sldi_155_5".into(),
+        })
+        .unwrap();
+        em.emit_item(LirItem::Region(LirRegion::AsmEnd)).unwrap();
+        // Trailing inner loop after both synthetic labels (must be included & loop-weighted!).
+        em.emit_item(LirItem::Label("demo_bb12".into())).unwrap();
+        em.emit_instruction(LirInst::Push(Reg16::IX)).unwrap();
+        em.emit_instruction(LirInst::Pop(Reg16::IX)).unwrap();
+        em.emit_instruction(LirInst::Djnz("demo_bb12".into()))
+            .unwrap();
+        em.emit_instruction(LirInst::Call {
+            cond: None,
+            target: "callee_stub".into(),
+        })
+        .unwrap();
+        em.emit_instruction(LirInst::Ret(None)).unwrap();
+        // Trailing appended callee stub — must be dropped!
+        em.emit_item(LirItem::Label("callee_stub".into())).unwrap();
+        em.emit_instruction(LirInst::Ld16Imm {
+            dst: Reg16::HL,
+            val: SymExpr::Addr(0x1234),
+        })
+        .unwrap();
+        em.emit_instruction(LirInst::Ret(None)).unwrap();
+
+        let callee_labels: HashSet<String> = ["callee_stub".to_string()].into_iter().collect();
+        let items = extract_and_superopt_fn_items("demo", &callee_labels, em, false);
+        let cost = measure_lir_cost(&items, 0);
+
+        // Must NOT contain trailing callee stub (`ld hl, 0x1234` = 3B + `ret` = 1B).
+        assert!(
+            !items
+                .iter()
+                .any(|it| matches!(it, LirItem::Label(l) if l == "callee_stub")),
+            "callee stub must be excluded"
+        );
+        // Verify `peephole::is_intra_fn_label` also classifies every synthetic prefix as intra-fn.
+        for lbl in [
+            "__aun_asm_demo_0_L3",
+            "__aun_sldi_155_5",
+            "__aun_ldi_run_155_7",
+            "__aun_ldi8_155_9",
+            "__scan_cold_save_demo_1",
+            "__scan_reenter_demo_1",
+        ] {
+            assert!(
+                crate::peephole::is_intra_fn_label(lbl, Some("demo")),
+                "{lbl} must be recognized as an intra-function label"
+            );
+        }
+        assert!(!crate::peephole::is_intra_fn_label(
+            "callee_stub",
+            Some("demo")
+        ));
+
+        // Full body of `demo`:
+        // ld b,4 (2) + inc a (1) + ldi (2) + dec a (1) + jr nz (2)
+        // + push ix (2) + pop ix (2) + djnz (2) + call (3) + ret (1) = 18 bytes.
+        assert_eq!(
+            cost.bytes, 18,
+            "cost truncated at __aun_asm_ / __aun_sldi_ label: {items:?}"
+        );
+        // Both loops (`__aun_sldi_155_5` and `demo_bb12`) must receive 10x natural-loop weight:
+        // `push ix` (15T) + `pop ix` (14T) + `djnz` (13T) = 42T * 10 = 420T alone!
+        assert!(
+            cost.weighted_tstates >= 600,
+            "inner loops after synthetic labels lost loop weighting: ts={}",
+            cost.weighted_tstates
+        );
+    }
+
+    #[test]
+    fn issue1014_compare_fn_measures_full_bcd_function_past_aun_asm_label() {
+        let src = r#"
+static mut SCORE: bcd<6> = bcd(0);
+static mut HIGH: bcd<6> = bcd(100);
+static mut OUT: [u8; 8] = [0u8; 8];
+
+#[inline(never)]
+fn helper(v: u8) -> u8 {
+    v ^ 0x5Au8
+}
+
+#[inline(never)]
+#[allow_regs(BC', DE', HL')]
+pub fn hud_step(x: u8) -> u8 {
+    // Emits hardware BCD comparison (`__aun_asm_hud_step_0_L*` internal labels) early in fn.
+    let beat: bool = SCORE >= HIGH;
+    let mut acc: u8 = if beat { x +% 1u8 } else { x };
+    // Substantial loop AFTER the BCD comparison that must be included in probe cost.
+    for i in 0u8..8u8 {
+        let v: u8 = helper(acc +% i);
+        OUT[i] = v;
+        acc = acc +% v;
+    }
+    acc
+}
+
+pub fn main() -> u8 {
+    hud_step(7u8)
+}
+"#;
+        let mut prog = aun_front::compile_str(0, src).expect("front compile");
+        prog.opt_goal = OptGoal::Size;
+        let opts = CompileOptions::release();
+        let analysis = ProgramAnalysis::analyze_with_options(&prog, &opts);
+        let fi = prog
+            .functions
+            .iter()
+            .position(|f| f.name == "hud_step")
+            .expect("hud_step");
+        let features = crate::features::Z80FeatureSet::resolve(&prog, &opts).unwrap();
+        let cfg = crate::vmir::regalloc::RegAllocConfig::from_features_for_fn(
+            features,
+            &prog.functions[fi],
+            false,
+            false,
+            false,
+        );
+        let call_clobbers: Vec<RegMask> = analysis
+            .fn_clobbers
+            .iter()
+            .map(|&m| m.union(RegMask::A).union(RegMask::HL))
+            .collect();
+        let compiled = crate::vmir::isel::compile_mir_fn_via_vmir(
+            &prog,
+            &prog.functions[fi],
+            &analysis.fns[fi],
+            &analysis.fns,
+            &call_clobbers,
+            &cfg,
+            false,
+            false,
+        )
+        .expect("vmir ok")
+        .expect("vmir compiled")
+        .0;
+        let mut probe = VmirCostProbe::new(&prog, &analysis, &opts);
+        let (legacy_cost, vmir_cost) = probe
+            .compare_fn(&prog, &analysis, &opts, fi, &compiled)
+            .expect("probe compared");
+        // Before #1014 fix, VMIR broke at `__aun_asm_hud_step_0_*` with ~10-20B and no loop weight.
+        assert!(
+            legacy_cost.bytes >= 40 && vmir_cost.bytes >= 40,
+            "full function after BCD __aun_asm_ label must be measured: legacy={legacy_cost:?} vmir={vmir_cost:?}"
+        );
+        assert!(
+            vmir_cost.weighted_tstates >= 400,
+            "post-BCD loop must contribute weighted T-states: legacy={legacy_cost:?} vmir={vmir_cost:?}"
+        );
     }
 }
