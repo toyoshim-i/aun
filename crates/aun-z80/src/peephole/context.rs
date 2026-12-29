@@ -18,8 +18,8 @@ use crate::lir::{
 
 /// Whole-module callee clobber, register-preservation, and entry-dead-register summaries
 /// precomputed before per-function parallel peephole splits the LIR stream (#732, #775).
-#[derive(Debug, Default)]
-pub(super) struct ModuleCalleeSummaries {
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ModuleCalleeSummaries {
     pub fn_clobbers: HashMap<String, RegSet>,
     pub fn_kills_a: HashSet<String>,
     /// Registers preserved (neither read, written, nor live-out on `ret`) by local leaf callees.
@@ -35,14 +35,57 @@ pub(super) struct ModuleCalleeSummaries {
     pub has_full_summaries: bool,
 }
 
+/// Incremental callee summary extracted from a single Stage-1-optimized function for
+/// wave-parallel `VmirCostProbe` propagation without appending raw callee bodies (#1016).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SingleFnSummary {
+    pub clobbers: Vec<(String, RegSet)>,
+    pub kills_a: Vec<String>,
+    pub preserves_regs: Vec<(String, RegSet)>,
+    pub no_hl_input: Vec<String>,
+    pub no_mem_write: Vec<String>,
+    pub entry_dead_mask: Vec<(String, u8)>,
+}
+
 impl ModuleCalleeSummaries {
+    /// Creates an empty full-summary table ready for incremental bottom-up wave merges (#1016).
+    pub(crate) fn new_full() -> Self {
+        Self {
+            has_full_summaries: true,
+            ..Self::default()
+        }
+    }
+
     /// Builds a Stage-1 summary carrying only per-callee entry dead-register bitmasks.
-    pub(super) fn entry_dead_only(fn_entry_dead_mask: HashMap<String, u8>) -> Arc<Self> {
+    pub(crate) fn entry_dead_only(fn_entry_dead_mask: HashMap<String, u8>) -> Arc<Self> {
         Arc::new(Self {
             fn_entry_dead_mask,
             has_full_summaries: false,
             ..Self::default()
         })
+    }
+
+    /// Merges a single finalized function's post-Stage-1 summary into the shared table.
+    pub(crate) fn merge(&mut self, s: SingleFnSummary) {
+        self.has_full_summaries = true;
+        for (name, mask) in s.clobbers {
+            self.fn_clobbers.insert(name, mask);
+        }
+        for name in s.kills_a {
+            self.fn_kills_a.insert(name);
+        }
+        for (name, mask) in s.preserves_regs {
+            self.fn_preserves_regs.insert(name, mask);
+        }
+        for name in s.no_hl_input {
+            self.fn_no_hl_input.insert(name);
+        }
+        for name in s.no_mem_write {
+            self.fn_no_mem_write.insert(name);
+        }
+        for (name, mask) in s.entry_dead_mask {
+            self.fn_entry_dead_mask.insert(name, mask);
+        }
     }
 }
 
@@ -607,6 +650,44 @@ pub(super) fn dead_reg_mask_bit(reg: &str) -> u8 {
     }
 }
 
+fn compute_entry_dead_regs_for_spans(
+    lines: &[LirLine],
+    kinds: &[RuleKind],
+    fn_spans: &[(usize, usize)],
+    called_targets: Option<&HashSet<&str>>,
+) -> HashMap<String, u8> {
+    let mut map: HashMap<String, u8> = HashMap::new();
+    for &(fn_s, fn_e) in fn_spans {
+        let RuleKind::Label(lbl) = &kinds[fn_s] else {
+            continue;
+        };
+        if let Some(filter) = called_targets
+            && !filter.contains(lbl.as_str())
+        {
+            continue;
+        }
+        let label_pos = build_label_pos(kinds, fn_s, fn_e);
+        let mut mask = 0u8;
+        for (reg_name, r8) in [
+            ("a", Reg8::A),
+            ("b", Reg8::B),
+            ("c", Reg8::C),
+            ("d", Reg8::D),
+            ("e", Reg8::E),
+            ("h", Reg8::H),
+            ("l", Reg8::L),
+        ] {
+            if is_overwritten_on_entry(lines, kinds, fn_e, &label_pos, fn_s + 1, RegSet::r8(r8)) {
+                mask |= dead_reg_mask_bit(reg_name);
+            }
+        }
+        if mask != 0 {
+            map.insert(lbl.clone(), mask);
+        }
+    }
+    map
+}
+
 pub(super) fn compute_callee_entry_dead_regs(lines: &[LirLine]) -> Arc<HashMap<String, u8>> {
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let mut called_targets: HashSet<&str> = HashSet::new();
@@ -620,34 +701,12 @@ pub(super) fn compute_callee_entry_dead_regs(lines: &[LirLine]) -> Arc<HashMap<S
         }
     }
     let fn_spans = collect_fn_spans(lines, &kinds);
-    let mut map: HashMap<String, u8> = HashMap::new();
-    for (fn_s, fn_e) in fn_spans {
-        let RuleKind::Label(lbl) = &kinds[fn_s] else {
-            continue;
-        };
-        if !called_targets.contains(lbl.as_str()) {
-            continue;
-        }
-        let label_pos = build_label_pos(&kinds, fn_s, fn_e);
-        let mut mask = 0u8;
-        for (reg_name, r8) in [
-            ("a", Reg8::A),
-            ("b", Reg8::B),
-            ("c", Reg8::C),
-            ("d", Reg8::D),
-            ("e", Reg8::E),
-            ("h", Reg8::H),
-            ("l", Reg8::L),
-        ] {
-            if is_overwritten_on_entry(lines, &kinds, fn_e, &label_pos, fn_s + 1, RegSet::r8(r8)) {
-                mask |= dead_reg_mask_bit(reg_name);
-            }
-        }
-        if mask != 0 {
-            map.insert(lbl.clone(), mask);
-        }
-    }
-    Arc::new(map)
+    Arc::new(compute_entry_dead_regs_for_spans(
+        lines,
+        &kinds,
+        &fn_spans,
+        Some(&called_targets),
+    ))
 }
 
 pub(super) fn all_gpr_mask() -> RegSet {
@@ -659,20 +718,11 @@ pub(super) fn all_gpr_mask() -> RegSet {
         | RegSet::r16(Reg16::IY)
 }
 
-pub(super) fn compute_module_callee_summaries(
+fn compute_fn_preserves_regs(
     lines: &[LirLine],
-    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
-) -> Arc<ModuleCalleeSummaries> {
-    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
-    let fn_spans = collect_fn_spans(lines, &kinds);
-    let fn_clobbers = compute_lir_fn_clobbers(lines, &kinds, &fn_spans)
-        .into_iter()
-        .map(|(k, v)| (k.to_string(), v))
-        .collect();
-    let fn_kills_a = compute_fn_kills_a_on_entry(lines, &fn_spans)
-        .into_iter()
-        .map(str::to_string)
-        .collect();
+    kinds: &[RuleKind],
+    fn_spans: &[(usize, usize)],
+) -> HashMap<String, RegSet> {
     let mut fn_preserves_regs: HashMap<String, RegSet> = HashMap::new();
     let check_regs = [Reg16::HL, Reg16::IX, Reg16::IY];
     for (fi, &(fs, fe)) in fn_spans.iter().enumerate() {
@@ -782,14 +832,33 @@ pub(super) fn compute_module_callee_summaries(
             fn_preserves_regs.insert(name.clone(), preserved);
         }
     }
+    fn_preserves_regs
+}
+
+pub(super) fn compute_module_callee_summaries(
+    lines: &[LirLine],
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+) -> Arc<ModuleCalleeSummaries> {
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let fn_spans = collect_fn_spans(lines, &kinds);
+    let fn_clobbers = compute_lir_fn_clobbers_with_base(lines, &kinds, &fn_spans, None)
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+    let fn_kills_a = compute_fn_kills_a_on_entry(lines, &fn_spans)
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let fn_preserves_regs = compute_fn_preserves_regs(lines, &kinds, &fn_spans);
     let fn_no_hl_input = compute_fn_no_hl_input(lines, &fn_spans)
         .into_iter()
         .map(str::to_string)
         .collect();
-    let fn_no_mem_write = compute_fn_no_mem_write(lines, &kinds, &fn_spans, fn_private_ranges)
-        .into_iter()
-        .map(str::to_string)
-        .collect();
+    let fn_no_mem_write =
+        compute_fn_no_mem_write_with_base(lines, &kinds, &fn_spans, fn_private_ranges, None)
+            .into_iter()
+            .map(str::to_string)
+            .collect();
     let fn_entry_dead_mask = Arc::unwrap_or_clone(compute_callee_entry_dead_regs(lines));
     Arc::new(ModuleCalleeSummaries {
         fn_clobbers,
@@ -802,6 +871,49 @@ pub(super) fn compute_module_callee_summaries(
     })
 }
 
+/// Extracts an incremental [`SingleFnSummary`] for the single function in `lines` (already
+/// post-Stage-1), consulting `base` for transitive clobber and no-memory-write properties of
+/// previously finalized callees (#1016).
+pub(crate) fn summarize_single_fn(
+    lines: &[LirLine],
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+    base: &ModuleCalleeSummaries,
+) -> SingleFnSummary {
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let fn_spans = collect_fn_spans(lines, &kinds);
+    let clobbers = compute_lir_fn_clobbers_with_base(lines, &kinds, &fn_spans, Some(base))
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+    let kills_a = compute_fn_kills_a_on_entry(lines, &fn_spans)
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let preserves_regs = compute_fn_preserves_regs(lines, &kinds, &fn_spans)
+        .into_iter()
+        .collect();
+    let no_hl_input = compute_fn_no_hl_input(lines, &fn_spans)
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let no_mem_write =
+        compute_fn_no_mem_write_with_base(lines, &kinds, &fn_spans, fn_private_ranges, Some(base))
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+    let entry_dead_mask = compute_entry_dead_regs_for_spans(lines, &kinds, &fn_spans, None)
+        .into_iter()
+        .collect();
+    SingleFnSummary {
+        clobbers,
+        kills_a,
+        preserves_regs,
+        no_hl_input,
+        no_mem_write,
+        entry_dead_mask,
+    }
+}
+
 /// Computes conservative transitive register clobber sets for every local function in `lines`
 /// using fixed-point propagation over `Call` / cross-function `Jp` targets and
 /// `known_runtime_call_abi` (#714).
@@ -809,6 +921,15 @@ pub(super) fn compute_lir_fn_clobbers<'a>(
     lines: &'a [LirLine],
     kinds: &[RuleKind],
     fn_spans: &[(usize, usize)],
+) -> HashMap<&'a str, RegSet> {
+    compute_lir_fn_clobbers_with_base(lines, kinds, fn_spans, None)
+}
+
+fn compute_lir_fn_clobbers_with_base<'a>(
+    lines: &'a [LirLine],
+    kinds: &[RuleKind],
+    fn_spans: &[(usize, usize)],
+    base: Option<&ModuleCalleeSummaries>,
 ) -> HashMap<&'a str, RegSet> {
     let all_regs = all_gpr_mask();
     let mut fn_names: Vec<Option<&'a str>> = Vec::with_capacity(fn_spans.len());
@@ -923,7 +1044,11 @@ pub(super) fn compute_lir_fn_clobbers<'a>(
         for fi in 0..fn_spans.len() {
             let mut cur = summary[fi];
             for &tgt in &callees[fi] {
-                let add = name_to_idx.get(tgt).map_or(all_regs, |&ti| summary[ti]);
+                let add = name_to_idx
+                    .get(tgt)
+                    .map(|&ti| summary[ti])
+                    .or_else(|| base.and_then(|b| b.fn_clobbers.get(tgt).copied()))
+                    .unwrap_or(all_regs);
                 cur |= add;
             }
             if cur != summary[fi] {
@@ -1159,6 +1284,16 @@ pub(super) fn compute_fn_no_mem_write<'a>(
     fn_spans: &[(usize, usize)],
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
 ) -> HashSet<&'a str> {
+    compute_fn_no_mem_write_with_base(lines, kinds, fn_spans, fn_private_ranges, None)
+}
+
+fn compute_fn_no_mem_write_with_base<'a>(
+    lines: &'a [LirLine],
+    kinds: &[RuleKind],
+    fn_spans: &[(usize, usize)],
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+    base: Option<&ModuleCalleeSummaries>,
+) -> HashSet<&'a str> {
     let uchiguri_base = detect_uchiguri_base(lines).unwrap_or(0);
     let mut fn_names: Vec<Option<&'a str>> = Vec::with_capacity(fn_spans.len());
     let mut writes_mem: Vec<bool> = Vec::with_capacity(fn_spans.len());
@@ -1262,7 +1397,10 @@ pub(super) fn compute_fn_no_mem_write<'a>(
                 continue;
             }
             for &tgt in &callees[fi] {
-                let callee_writes = name_to_idx.get(tgt).is_none_or(|&ti| writes_mem[ti]);
+                let callee_writes = name_to_idx
+                    .get(tgt)
+                    .map(|&ti| writes_mem[ti])
+                    .unwrap_or_else(|| !base.is_some_and(|b| b.fn_no_mem_write.contains(tgt)));
                 if callee_writes {
                     writes_mem[fi] = true;
                     changed = true;

@@ -18,6 +18,7 @@ use crate::lir::{
     AluOp8, ControlFlow, LirInst, LirItem, Op8, Reg8, Reg16, RegSet, ShiftOp, SymExpr,
 };
 use std::collections::HashMap;
+use std::sync::{OnceLock, RwLock};
 
 /// Longest window searched.
 const MAX_WINDOW: usize = 4;
@@ -913,11 +914,52 @@ fn search(window: &[LirInst], live: u16) -> Option<Vec<LirInst>> {
 
 /// Rewrites register-only windows into verified cheaper equivalents; returns the rewrite count.
 /// `annots` must be index-aligned with `items` (see [`parse_annotations`]); it is kept aligned.
+const MAX_SHARED_CACHE_ENTRIES: usize = 65_536;
+
+type SuperoptCacheMap = HashMap<(Vec<LirInst>, u16), Option<Vec<LirInst>>>;
+
+fn shared_search_cache() -> &'static RwLock<SuperoptCacheMap> {
+    static CACHE: OnceLock<RwLock<SuperoptCacheMap>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn cached_search(local: &mut SuperoptCacheMap, key: (Vec<LirInst>, u16)) -> Option<Vec<LirInst>> {
+    if let Some(hit) = local.get(&key) {
+        return hit.clone();
+    }
+    if let Ok(guard) = shared_search_cache().read()
+        && let Some(hit) = guard.get(&key)
+    {
+        let cloned = hit.clone();
+        local.insert(key, cloned.clone());
+        return cloned;
+    }
+    let result = search(&key.0, key.1);
+    if let Ok(mut guard) = shared_search_cache().write()
+        && guard.len() < MAX_SHARED_CACHE_ENTRIES
+    {
+        guard.entry(key.clone()).or_insert_with(|| result.clone());
+    }
+    local.insert(key, result.clone());
+    result
+}
+
+/// Runs verified register-only peephole superoptimization on a typed LIR stream.
 pub fn optimize_lir(items: &mut Vec<LirItem>, annots: &mut Vec<Annot>) -> usize {
     let _t_sup =
         aun_ir::timings::phase_detail("z80::superopt", || format!("{} items", items.len()));
+    optimize_lir_inner(items, annots)
+}
+
+/// Quiet variant of [`optimize_lir`] for per-function `VmirCostProbe` workers so parallel
+/// probes do not spam `--timings` stderr output (#1016).
+pub(crate) fn optimize_lir_quiet(items: &mut Vec<LirItem>, annots: &mut Vec<Annot>) -> usize {
+    optimize_lir_inner(items, annots)
+}
+
+fn optimize_lir_inner(items: &mut Vec<LirItem>, annots: &mut Vec<Annot>) -> usize {
     annots.resize(items.len(), Annot::default());
-    let mut cache: HashMap<(Vec<LirInst>, u16), Option<Vec<LirInst>>> = HashMap::new();
+    let mut cache: SuperoptCacheMap = HashMap::new();
     let mut total = 0usize;
     // One liveness solve per pass is sound for every rewrite in the pass: a verified
     // replacement never depends on a register value the original window did not, so rewrites
@@ -956,14 +998,7 @@ pub fn optimize_lir(items: &mut Vec<LirItem>, annots: &mut Vec<Annot>) -> usize 
                     })
                     .collect();
                 let key = (window, live_after[idx] & 0xFF);
-                let found = match cache.get(&key) {
-                    Some(r) => r.clone(),
-                    None => {
-                        let r = search(&key.0, key.1);
-                        cache.insert(key, r.clone());
-                        r
-                    }
-                };
+                let found = cached_search(&mut cache, key);
                 if let Some(repl) = found {
                     rewrites.push((pos[0], idx, repl));
                     run.clear();

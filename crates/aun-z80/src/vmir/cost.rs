@@ -9,13 +9,15 @@ use crate::CompileOptions;
 use crate::analysis::{ProgramAnalysis, RematProgramInfo, z80_sym};
 use crate::codegen::ProbeHelperConfig;
 use crate::features::ShadowOptIn;
-use crate::lir::{LirEmission, LirInst, LirItem, LirLine, relax_jp_to_jr};
+use crate::lir::{LirEmission, LirInst, LirItem, relax_jp_to_jr};
 use crate::overlay::{OverlayOwner, OverlayPlan};
+use crate::peephole::{ModuleCalleeSummaries, SingleFnSummary};
 use crate::regalloc::RegMask;
 use crate::uchiguri::{FnRamFrame, RamLayout};
 use crate::vmir::isel::VmirCompiledFn;
 use aun_ir::{IrProgram, OptGoal, SlotId};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// Exact post-peephole, post-`relax_jp_to_jr` cost metrics for one Z80 function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,19 +33,31 @@ pub(crate) struct FnLirCost {
     pub shadow_switches: u32,
 }
 
-/// Reusable lightweight layout + resident overlay plan for single-function cost probing.
+/// Result of comparing Legacy vs VMIR for a single candidate function, including optional
+/// post-Stage-1 callee summaries for incremental bottom-up wave propagation (#1016).
+pub(crate) struct ProbeComparison {
+    pub legacy: FnLirCost,
+    pub legacy_summary: Option<SingleFnSummary>,
+    pub vmir: FnLirCost,
+    pub vmir_summary: Option<SingleFnSummary>,
+}
+
+/// Result of measuring an alternate VMIR candidate (e.g. main-bank-only fallback).
+pub(crate) struct VmirProbeResult {
+    pub cost: FnLirCost,
+    pub summary: Option<SingleFnSummary>,
+}
+
+/// Reusable immutable (`Sync`) layout + resident overlay plan for parallel single-function
+/// cost probing (#1016).
 pub(crate) struct VmirCostProbe {
     layout: RamLayout,
     plan: OverlayPlan,
     helpers: ProbeHelperConfig,
     remat_info: RematProgramInfo,
-    frame_idx_by_fn_id: HashMap<u32, usize>,
     probe_fn_base: u16,
+    #[cfg(test)]
     callee_dummy_base: u16,
-    /// Lazily cached single-function LIR bodies of direct callees so Stage-2 inter-procedural
-    /// peepholes (`compute_module_callee_summaries`) see exact callee clobber sets (e.g. `HL`-clean
-    /// leaf helpers) during single-function Legacy vs VMIR probing.
-    callee_lir_cache: HashMap<u32, Vec<LirLine>>,
 }
 
 fn collect_fixed_global_ranges(program: &IrProgram) -> Vec<(u32, u32)> {
@@ -174,7 +188,6 @@ impl VmirCostProbe {
         // without colliding with `probe_fn_base` or wrapping `u16`.
         let mut slot_addrs = HashMap::new();
         let mut fn_frames = Vec::with_capacity(program.functions.len());
-        let mut frame_idx_by_fn_id = HashMap::with_capacity(program.functions.len());
         for f in &program.functions {
             let mut foff = 0u16;
             for local in &f.locals {
@@ -183,8 +196,6 @@ impl VmirCostProbe {
                 slot_addrs.insert((f.id, local.id), callee_dummy_base.saturating_add(rel));
                 foff = foff.saturating_add(sz).min(0x01F0);
             }
-            let idx = fn_frames.len();
-            frame_idx_by_fn_id.insert(f.id, idx);
             fn_frames.push(FnRamFrame {
                 func_id: f.id,
                 name: f.name.clone(),
@@ -233,387 +244,389 @@ impl VmirCostProbe {
             plan,
             helpers,
             remat_info,
-            frame_idx_by_fn_id,
             probe_fn_base,
+            #[cfg(test)]
             callee_dummy_base,
-            callee_lir_cache: HashMap::new(),
         }
     }
 
-    /// Collects and caches LIR bodies of direct internal callees of `func` so inter-procedural
-    /// Stage-2 peepholes see exact callee register preservation during cost probing.
-    fn collect_callee_stubs(
-        &mut self,
+    /// Builds a lightweight single-function `RamLayout` for thread-safe parallel probing (#1016):
+    /// contains only globals, `func.id`'s frame, and dummy `slot_addrs` for direct callees /
+    /// HSM targets referenced by `func`.
+    fn build_fn_probe_layout(&self, program: &IrProgram, func: &aun_ir::IrFunction) -> RamLayout {
+        let mut callee_ids: Vec<u32> = Vec::new();
+        let mut add_callee = |cid: u32| {
+            if cid != func.id && !callee_ids.contains(&cid) {
+                callee_ids.push(cid);
+            }
+        };
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                match inst {
+                    aun_ir::IrInst::Call { func: cid, .. } => add_callee(*cid),
+                    aun_ir::IrInst::StateDispatch {
+                        machine_id, method, ..
+                    } => {
+                        if let Some(m) = program.machines.get(*machine_id as usize) {
+                            for st in &m.states {
+                                if let Some(&fid) = st.methods.get(method) {
+                                    add_callee(fid);
+                                }
+                            }
+                        }
+                    }
+                    aun_ir::IrInst::StateTransition { machine_id, .. } => {
+                        if let Some(m) = program.machines.get(*machine_id as usize) {
+                            for st in &m.states {
+                                if let Some(fid) = st.on_enter {
+                                    add_callee(fid);
+                                }
+                                if let Some(fid) = st.on_exit {
+                                    add_callee(fid);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut slot_addrs = HashMap::with_capacity(func.locals.len() + callee_ids.len() * 4);
+        for cid in callee_ids {
+            if let Some(cf) = program.functions.get(cid as usize) {
+                for local in &cf.locals {
+                    if let Some(&addr) = self.layout.slot_addrs.get(&(cf.id, local.id)) {
+                        slot_addrs.insert((cf.id, local.id), addr);
+                    }
+                }
+            }
+        }
+        RamLayout {
+            ram_base: self.layout.ram_base,
+            init_ram_end: self.layout.init_ram_end,
+            overlay_base: self.probe_fn_base,
+            ram_end: self.layout.ram_end,
+            init_bytes: Vec::new(),
+            global_addrs: self.layout.global_addrs.clone(),
+            slot_addrs,
+            fn_scratch_bases: HashMap::with_capacity(1),
+            fn_sb_scratch_ranges: HashMap::with_capacity(1),
+            fn_outer_ix_spill_addrs: HashMap::with_capacity(1),
+            fn_val_offsets: HashMap::with_capacity(1),
+            global_entries: Vec::new(),
+            fn_frames: vec![FnRamFrame {
+                func_id: func.id,
+                name: func.name.clone(),
+                locals_base: self.probe_fn_base,
+                locals_size: 0,
+                scratch_base: self.probe_fn_base,
+                scratch_size: 0,
+                stack_depth: None,
+            }],
+            machine_stage_addr: self.layout.machine_stage_addr,
+            boundary_ram_regions: HashMap::new(),
+        }
+    }
+
+    /// Populates Legacy locals/scratch layout and private/single-block ranges for `func` inside
+    /// a dedicated per-worker `RamLayout`.
+    #[allow(clippy::type_complexity)]
+    fn prepare_legacy_probe_layout(
+        &self,
+        program: &IrProgram,
+        analysis: &ProgramAnalysis,
+        fi: usize,
+        func: &aun_ir::IrFunction,
+        sym: &str,
+    ) -> (
+        RamLayout,
+        u16,
+        HashMap<String, Vec<(u16, u16)>>,
+        HashMap<String, (u16, u16)>,
+        HashSet<String>,
+    ) {
+        let fa = &analysis.fns[fi];
+        let mut fn_layout = self.build_fn_probe_layout(program, func);
+        let (rel_offs, loc_sz) = crate::uchiguri::color_fn_locals(program, func, fa);
+        let (val_offs, scratch_sz, ded_bytes, outer_ix_spill_rel) =
+            crate::uchiguri::color_fn_scratch(program, func, fa, &analysis.fn_clobbers);
+        let fn_base = self.probe_fn_base;
+        for (slot_idx, &rel_opt) in rel_offs.iter().enumerate() {
+            if let Some(rel) = rel_opt {
+                fn_layout
+                    .slot_addrs
+                    .insert((func.id, slot_idx as SlotId), fn_base.saturating_add(rel));
+            }
+        }
+        let scratch_base = fn_base.saturating_add(loc_sz);
+        debug_assert!(
+            fn_base >= fn_layout.ram_base && scratch_base >= fn_layout.ram_base,
+            "VmirCostProbe frame must stay >= ram_base for __aun_ram peepholes"
+        );
+        fn_layout.fn_scratch_bases.insert(func.id, scratch_base);
+        fn_layout.fn_val_offsets.insert(func.id, val_offs);
+        if let Some(rel) = outer_ix_spill_rel {
+            fn_layout
+                .fn_outer_ix_spill_addrs
+                .insert(func.id, scratch_base.saturating_add(rel));
+        }
+        let sb_lo = scratch_base.saturating_add(ded_bytes);
+        let sb_hi = scratch_base.saturating_add(scratch_sz);
+        let mut legacy_sb: HashMap<String, (u16, u16)> = HashMap::new();
+        if sb_hi > sb_lo {
+            fn_layout
+                .fn_sb_scratch_ranges
+                .insert(func.id, (sb_lo, sb_hi));
+            legacy_sb.insert(sym.to_string(), (sb_lo, sb_hi));
+        }
+        fn_layout.fn_frames[0].locals_base = fn_base;
+        fn_layout.fn_frames[0].locals_size = loc_sz;
+        fn_layout.fn_frames[0].scratch_base = scratch_base;
+        fn_layout.fn_frames[0].scratch_size = scratch_sz;
+        fn_layout.ram_end = fn_layout
+            .ram_end
+            .max(scratch_base.saturating_add(scratch_sz).saturating_add(16));
+
+        let mut legacy_priv_vec: Vec<(u16, u16)> = Vec::new();
+        if scratch_sz > 0 {
+            legacy_priv_vec.push((scratch_base, scratch_base.saturating_add(scratch_sz)));
+        }
+        let escaped_ranges: Vec<(u16, u16)> = func
+            .locals
+            .iter()
+            .enumerate()
+            .filter_map(|(slot_idx, local)| {
+                if fa.escaped_locals.get(slot_idx).copied().unwrap_or(false)
+                    && let Some(&addr) = fn_layout.slot_addrs.get(&(func.id, local.id))
+                {
+                    let sz = program.type_size(&local.ty);
+                    (sz > 0).then_some((addr, addr.saturating_add(sz)))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (slot_idx, local) in func.locals.iter().enumerate() {
+            if !fa.escaped_locals.get(slot_idx).copied().unwrap_or(true)
+                && let Some(&addr) = fn_layout.slot_addrs.get(&(func.id, local.id))
+            {
+                let sz = program.type_size(&local.ty);
+                if sz > 0 {
+                    let end = addr.saturating_add(sz);
+                    if !escaped_ranges.iter().any(|&(es, ee)| addr < ee && end > es) {
+                        legacy_priv_vec.push((addr, end));
+                    }
+                }
+            }
+        }
+        let mut legacy_priv = HashMap::new();
+        legacy_priv.insert(sym.to_string(), legacy_priv_vec);
+        let mut legacy_no_bc = HashSet::new();
+        if !analysis.fn_clobbers[fi].contains(RegMask::BC) {
+            legacy_no_bc.insert(sym.to_string());
+        }
+        (
+            fn_layout,
+            loc_sz.saturating_add(scratch_sz),
+            legacy_priv,
+            legacy_sb,
+            legacy_no_bc,
+        )
+    }
+
+    /// Runs Stage-1 intra-procedural peepholes on a non-candidate Legacy callee to extract its
+    /// [`SingleFnSummary`] for higher-wave callers (#1016).
+    pub(crate) fn summarize_legacy_fn(
+        &self,
         program: &IrProgram,
         analysis: &ProgramAnalysis,
         opts: &CompileOptions,
-        func: &aun_ir::IrFunction,
-    ) -> (Vec<LirLine>, HashSet<String>) {
-        let mut callee_ids: Vec<u32> = Vec::new();
-        for bb in &func.blocks {
-            for inst in &bb.insts {
-                if let aun_ir::IrInst::Call { func: cid, .. } = inst
-                    && *cid != func.id
-                    && !callee_ids.contains(cid)
-                {
-                    callee_ids.push(*cid);
-                }
-            }
-        }
-        let mut stubs = Vec::new();
-        let mut callee_entry_labels = HashSet::new();
-        for cid in callee_ids {
-            if let Some(cf) = program.functions.get(cid as usize) {
-                let csym = z80_sym(&cf.name);
-                callee_entry_labels.insert(format!("{csym}__ix"));
-                callee_entry_labels.insert(csym);
-                if let Some(exp) = &cf.export_name {
-                    callee_entry_labels.insert(exp.clone());
-                }
-            }
-            if !self.callee_lir_cache.contains_key(&cid) {
-                let Some(cf) = program.functions.get(cid as usize) else {
-                    continue;
-                };
-                if cf.is_test || cf.blocks.is_empty() {
-                    continue;
-                }
-                let lines = if let Some(compiled) = analysis.vmir_fns.get(&cid) {
-                    let mut em = LirEmission::new();
-                    let emit_ctx = crate::vmir::lower::VmirEmitCtx {
-                        overlay: None,
-                        isr_frame: None,
-                        shared_muls: Some(&self.helpers.shared_muls),
-                    };
-                    if crate::vmir::lower::emit_vmir_compiled_fn_with_ctx(
-                        program,
-                        compiled,
-                        &self.layout,
-                        &emit_ctx,
-                        &mut em,
-                    )
-                    .is_ok()
-                    {
-                        em.into_lines()
-                    } else {
-                        Vec::new()
-                    }
-                } else {
-                    let cfa = &analysis.fns[cid as usize];
-                    let (val_offs, _scratch_sz, _, outer_rel) =
-                        crate::uchiguri::color_fn_scratch(program, cf, cfa, &analysis.fn_clobbers);
-                    let sbase = self.callee_dummy_base.saturating_add(0x0200);
-                    self.layout.fn_scratch_bases.insert(cid, sbase);
-                    self.layout.fn_val_offsets.insert(cid, val_offs);
-                    if let Some(rel) = outer_rel {
-                        self.layout
-                            .fn_outer_ix_spill_addrs
-                            .insert(cid, sbase.saturating_add(rel));
-                    }
-                    crate::codegen::emit_legacy_fn_for_probe(
-                        program,
-                        analysis,
-                        &self.layout,
-                        &self.plan,
-                        opts,
-                        &self.helpers,
-                        cf,
-                    )
-                    .map(|em| {
-                        em.into_lines()
-                            .into_iter()
-                            .filter(|l| {
-                                !matches!(&l.item, LirItem::Equ(name, _) if name == "__aun_ram")
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default()
-                };
-                self.callee_lir_cache.insert(cid, lines);
-            }
-            if let Some(lines) = self.callee_lir_cache.get(&cid) {
-                if let Some(LirItem::Label(first_lbl)) = lines
-                    .iter()
-                    .map(|l| &l.item)
-                    .find(|it| matches!(it, LirItem::Label(_)))
-                {
-                    callee_entry_labels.insert(first_lbl.clone());
-                }
-                stubs.extend(lines.iter().cloned());
-            }
-        }
-        (stubs, callee_entry_labels)
+        fi: usize,
+        full_summaries: &ModuleCalleeSummaries,
+        stage1_summaries: Arc<ModuleCalleeSummaries>,
+    ) -> Option<SingleFnSummary> {
+        let func = &program.functions[fi];
+        let sym = z80_sym(&func.name);
+        let (fn_layout, _frame_bytes, legacy_priv, legacy_sb, legacy_no_bc) =
+            self.prepare_legacy_probe_layout(program, analysis, fi, func, &sym);
+        let legacy_raw = crate::codegen::emit_legacy_fn_for_probe(
+            program,
+            analysis,
+            &fn_layout,
+            &self.plan,
+            opts,
+            &self.helpers,
+            func,
+        )
+        .ok()?;
+        Some(crate::peephole::summarize_single_fn_for_probe(
+            legacy_raw,
+            &legacy_priv,
+            &legacy_sb,
+            &legacy_no_bc,
+            Some(&self.remat_info),
+            full_summaries,
+            stage1_summaries,
+        ))
     }
 
-    /// Compares exact post-peephole LIR costs of Legacy vs VMIR for function `fi`, returning
-    /// `Some((legacy_cost, vmir_cost))` when both lower cleanly.
+    /// Compares exact post-peephole LIR costs of Legacy vs VMIR for function `fi` using
+    /// precomputed wave `full_summaries` and `stage1_summaries` without appending raw callee
+    /// stubs (#1016). Thread-safe (`&self`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn compare_fn_with_summaries(
+        &self,
+        program: &IrProgram,
+        analysis: &ProgramAnalysis,
+        opts: &CompileOptions,
+        fi: usize,
+        compiled: &VmirCompiledFn,
+        full_summaries: Arc<ModuleCalleeSummaries>,
+        stage1_summaries: Arc<ModuleCalleeSummaries>,
+        need_summary: bool,
+    ) -> Option<ProbeComparison> {
+        let func = &program.functions[fi];
+        let sym = z80_sym(&func.name);
+        let size_mode =
+            program.fn_opt_goal(func.id) == OptGoal::Size && func.cycle_budget.is_none();
+
+        // 1. Emit & peephole-optimize Legacy LIR (single function only, zero callee stubs).
+        let (fn_layout, legacy_frame_bytes, legacy_priv, legacy_sb, legacy_no_bc) =
+            self.prepare_legacy_probe_layout(program, analysis, fi, func, &sym);
+        let legacy_raw = crate::codegen::emit_legacy_fn_for_probe(
+            program,
+            analysis,
+            &fn_layout,
+            &self.plan,
+            opts,
+            &self.helpers,
+            func,
+        )
+        .ok()?;
+        let (legacy_opt, legacy_summary) = crate::peephole::optimize_single_fn_for_probe(
+            legacy_raw,
+            &legacy_priv,
+            &legacy_sb,
+            &legacy_no_bc,
+            Some(&self.remat_info),
+            size_mode,
+            Arc::clone(&full_summaries),
+            Arc::clone(&stage1_summaries),
+            need_summary,
+        );
+        let empty_callees = HashSet::new();
+        let mut legacy_items =
+            extract_and_superopt_fn_items(&sym, &empty_callees, legacy_opt, opts.release);
+        relax_jp_to_jr(&mut legacy_items);
+        let legacy = measure_lir_cost(&legacy_items, legacy_frame_bytes);
+
+        // 2. Emit & peephole-optimize VMIR LIR (single function only, zero callee stubs).
+        let vmir_res = self.emit_and_measure_vmir(
+            program,
+            analysis,
+            opts,
+            fi,
+            func,
+            &sym,
+            size_mode,
+            compiled,
+            full_summaries,
+            stage1_summaries,
+            need_summary,
+        )?;
+
+        Some(ProbeComparison {
+            legacy,
+            legacy_summary,
+            vmir: vmir_res.cost,
+            vmir_summary: vmir_res.summary,
+        })
+    }
+
+    /// Convenience wrapper for single-function unit tests.
+    #[cfg(test)]
     pub(crate) fn compare_fn(
-        &mut self,
+        &self,
         program: &IrProgram,
         analysis: &ProgramAnalysis,
         opts: &CompileOptions,
         fi: usize,
         compiled: &VmirCompiledFn,
     ) -> Option<(FnLirCost, FnLirCost)> {
-        let func = &program.functions[fi];
-        let fa = &analysis.fns[fi];
-        let sym = z80_sym(&func.name);
-        let size_mode =
-            program.fn_opt_goal(func.id) == OptGoal::Size && func.cycle_budget.is_none();
-
-        // 1. Populate exact single-function Legacy locals + scratch layout for `fi` inside the
-        //    dedicated `[probe_fn_base .. callee_dummy_base)` region (guaranteed `>= ram_base`
-        //    and disjoint from all callee dummy param slots).
-        let (rel_offs, loc_sz) = crate::uchiguri::color_fn_locals(program, func, fa);
-        let (val_offs, scratch_sz, ded_bytes, outer_ix_spill_rel) =
-            crate::uchiguri::color_fn_scratch(program, func, fa, &analysis.fn_clobbers);
-        let fn_base = self.probe_fn_base;
-        let saved_slots: Vec<(SlotId, u16)> = func
-            .locals
-            .iter()
-            .filter_map(|l| {
-                self.layout
-                    .slot_addrs
-                    .get(&(func.id, l.id))
-                    .map(|&a| (l.id, a))
-            })
-            .collect();
-        for (slot_idx, &rel_opt) in rel_offs.iter().enumerate() {
-            if let Some(rel) = rel_opt {
-                self.layout
-                    .slot_addrs
-                    .insert((func.id, slot_idx as SlotId), fn_base.saturating_add(rel));
-            } else {
-                self.layout
-                    .slot_addrs
-                    .remove(&(func.id, slot_idx as SlotId));
-            }
-        }
-        let scratch_base = fn_base.saturating_add(loc_sz);
-        debug_assert!(
-            fn_base >= self.layout.ram_base && scratch_base >= self.layout.ram_base,
-            "VmirCostProbe frame must stay >= ram_base for __aun_ram peepholes"
-        );
-        self.layout.fn_scratch_bases.insert(func.id, scratch_base);
-        self.layout.fn_val_offsets.insert(func.id, val_offs);
-        if let Some(rel) = outer_ix_spill_rel {
-            self.layout
-                .fn_outer_ix_spill_addrs
-                .insert(func.id, scratch_base.saturating_add(rel));
-        } else {
-            self.layout.fn_outer_ix_spill_addrs.remove(&func.id);
-        }
-        let sb_lo = scratch_base.saturating_add(ded_bytes);
-        let sb_hi = scratch_base.saturating_add(scratch_sz);
-        let mut legacy_sb: HashMap<String, (u16, u16)> = HashMap::new();
-        if sb_hi > sb_lo {
-            self.layout
-                .fn_sb_scratch_ranges
-                .insert(func.id, (sb_lo, sb_hi));
-            legacy_sb.insert(sym.clone(), (sb_lo, sb_hi));
-        } else {
-            self.layout.fn_sb_scratch_ranges.remove(&func.id);
-        }
-        let frame_idx = *self.frame_idx_by_fn_id.get(&func.id)?;
-        let saved_frame = self.layout.fn_frames[frame_idx].clone();
-        self.layout.fn_frames[frame_idx].locals_base = fn_base;
-        self.layout.fn_frames[frame_idx].locals_size = loc_sz;
-        self.layout.fn_frames[frame_idx].scratch_base = scratch_base;
-        self.layout.fn_frames[frame_idx].scratch_size = scratch_sz;
-        self.layout.ram_end = self
-            .layout
-            .ram_end
-            .max(scratch_base.saturating_add(scratch_sz).saturating_add(16));
-
-        // 2. Emit & peephole-optimize Legacy LIR (including direct callee stubs, remat_info,
-        //    shared size helpers, and superopt so Legacy matches the real release pipeline).
-        let (callee_stubs, callee_entry_labels) =
-            self.collect_callee_stubs(program, analysis, opts, func);
-        let legacy_res = (|| -> Option<(FnLirCost, FnLirCost)> {
-            let legacy_raw = crate::codegen::emit_legacy_fn_for_probe(
-                program,
-                analysis,
-                &self.layout,
-                &self.plan,
-                opts,
-                &self.helpers,
-                func,
-            )
-            .ok()?;
-            let mut legacy_lines = legacy_raw.into_lines();
-            legacy_lines.extend(callee_stubs.iter().cloned());
-            let legacy_raw = LirEmission::from_lines(legacy_lines);
-            let mut legacy_priv_vec: Vec<(u16, u16)> = Vec::new();
-            if scratch_sz > 0 {
-                legacy_priv_vec.push((scratch_base, scratch_base.saturating_add(scratch_sz)));
-            }
-            let escaped_ranges: Vec<(u16, u16)> = func
-                .locals
-                .iter()
-                .enumerate()
-                .filter_map(|(slot_idx, local)| {
-                    if fa.escaped_locals.get(slot_idx).copied().unwrap_or(false)
-                        && let Some(&addr) = self.layout.slot_addrs.get(&(func.id, local.id))
-                    {
-                        let sz = program.type_size(&local.ty);
-                        (sz > 0).then_some((addr, addr.saturating_add(sz)))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            for (slot_idx, local) in func.locals.iter().enumerate() {
-                if !fa.escaped_locals.get(slot_idx).copied().unwrap_or(true)
-                    && let Some(&addr) = self.layout.slot_addrs.get(&(func.id, local.id))
-                {
-                    let sz = program.type_size(&local.ty);
-                    if sz > 0 {
-                        let end = addr.saturating_add(sz);
-                        if !escaped_ranges.iter().any(|&(es, ee)| addr < ee && end > es) {
-                            legacy_priv_vec.push((addr, end));
-                        }
-                    }
-                }
-            }
-            let mut legacy_priv = HashMap::new();
-            legacy_priv.insert(sym.clone(), legacy_priv_vec);
-            let mut legacy_no_bc = HashSet::new();
-            if !analysis.fn_clobbers[fi].contains(RegMask::BC) {
-                legacy_no_bc.insert(sym.clone());
-            }
-            let legacy_opt = crate::peephole::optimize_lir_full_with_goal(
-                legacy_raw,
-                &legacy_priv,
-                &legacy_sb,
-                &legacy_no_bc,
-                Some(&self.remat_info),
-                size_mode,
-            );
-            let mut legacy_items =
-                extract_and_superopt_fn_items(&sym, &callee_entry_labels, legacy_opt, opts.release);
-            relax_jp_to_jr(&mut legacy_items);
-            let legacy_cost = measure_lir_cost(&legacy_items, loc_sz.saturating_add(scratch_sz));
-
-            // 3. Emit & peephole-optimize VMIR LIR.
-            let vmir_cost = self.emit_and_measure_vmir(
-                program,
-                analysis,
-                opts,
-                fi,
-                func,
-                frame_idx,
-                &sym,
-                size_mode,
-                compiled,
-                callee_stubs,
-                &callee_entry_labels,
-            )?;
-
-            Some((legacy_cost, vmir_cost))
-        })();
-
-        // Restore `fi`'s slots/frame back into the disjoint `callee_dummy_base` region so
-        // probing callers later never collides with `fi`'s parameter addresses.
-        for local in &func.locals {
-            self.layout.slot_addrs.remove(&(func.id, local.id));
-        }
-        for local in &func.locals {
-            self.layout.slot_addrs.remove(&(func.id, local.id));
-        }
-        for (sid, addr) in saved_slots {
-            self.layout.slot_addrs.insert((func.id, sid), addr);
-        }
-        self.layout.fn_frames[frame_idx] = saved_frame;
-        legacy_res
+        let full = Arc::new(ModuleCalleeSummaries::new_full());
+        let stage1 = ModuleCalleeSummaries::entry_dead_only(HashMap::new());
+        let cmp = self.compare_fn_with_summaries(
+            program, analysis, opts, fi, compiled, full, stage1, false,
+        )?;
+        Some((cmp.legacy, cmp.vmir))
     }
 
     /// Measures exact post-peephole LIR cost for an alternate VMIR candidate (such as the
     /// main-bank-only fallback when a shadow-bank candidate is rejected) without re-probing Legacy.
-    pub(crate) fn measure_vmir_only(
-        &mut self,
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn measure_vmir_only_with_summaries(
+        &self,
         program: &IrProgram,
         analysis: &ProgramAnalysis,
         opts: &CompileOptions,
         fi: usize,
         compiled: &VmirCompiledFn,
-    ) -> Option<FnLirCost> {
+        full_summaries: Arc<ModuleCalleeSummaries>,
+        stage1_summaries: Arc<ModuleCalleeSummaries>,
+        need_summary: bool,
+    ) -> Option<VmirProbeResult> {
         let func = &program.functions[fi];
         let sym = z80_sym(&func.name);
         let size_mode =
             program.fn_opt_goal(func.id) == OptGoal::Size && func.cycle_budget.is_none();
-        let frame_idx = *self.frame_idx_by_fn_id.get(&func.id)?;
-        let saved_frame = self.layout.fn_frames[frame_idx].clone();
-        let saved_slots: Vec<(SlotId, u16)> = func
-            .locals
-            .iter()
-            .filter_map(|l| {
-                self.layout
-                    .slot_addrs
-                    .get(&(func.id, l.id))
-                    .map(|&a| (l.id, a))
-            })
-            .collect();
-        let (callee_stubs, callee_entry_labels) =
-            self.collect_callee_stubs(program, analysis, opts, func);
-        let res = self.emit_and_measure_vmir(
+        self.emit_and_measure_vmir(
             program,
             analysis,
             opts,
             fi,
             func,
-            frame_idx,
             &sym,
             size_mode,
             compiled,
-            callee_stubs,
-            &callee_entry_labels,
-        );
-        for local in &func.locals {
-            self.layout.slot_addrs.remove(&(func.id, local.id));
-        }
-        for (sid, addr) in saved_slots {
-            self.layout.slot_addrs.insert((func.id, sid), addr);
-        }
-        self.layout.fn_frames[frame_idx] = saved_frame;
-        res
+            full_summaries,
+            stage1_summaries,
+            need_summary,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     fn emit_and_measure_vmir(
-        &mut self,
+        &self,
         program: &IrProgram,
         analysis: &ProgramAnalysis,
         opts: &CompileOptions,
         fn_idx: usize,
         func: &aun_ir::IrFunction,
-        frame_idx: usize,
         sym: &str,
         size_mode: bool,
         compiled: &VmirCompiledFn,
-        callee_stubs: Vec<crate::lir::LirLine>,
-        callee_entry_labels: &HashSet<String>,
-    ) -> Option<FnLirCost> {
+        full_summaries: Arc<ModuleCalleeSummaries>,
+        stage1_summaries: Arc<ModuleCalleeSummaries>,
+        need_summary: bool,
+    ) -> Option<VmirProbeResult> {
         let fn_base = self.probe_fn_base;
-        self.layout.fn_frames[frame_idx].locals_base = fn_base;
-        self.layout.fn_frames[frame_idx].locals_size = compiled.frame_bytes;
-        self.layout.fn_frames[frame_idx].scratch_base =
-            fn_base.saturating_add(compiled.frame_bytes);
-        self.layout.fn_frames[frame_idx].scratch_size = 0;
-        self.layout.ram_end = self.layout.ram_end.max(
+        let mut fn_layout = self.build_fn_probe_layout(program, func);
+        fn_layout.fn_frames[0].locals_base = fn_base;
+        fn_layout.fn_frames[0].locals_size = compiled.frame_bytes;
+        fn_layout.fn_frames[0].scratch_base = fn_base.saturating_add(compiled.frame_bytes);
+        fn_layout.fn_frames[0].scratch_size = 0;
+        fn_layout.ram_end = fn_layout.ram_end.max(
             fn_base
                 .saturating_add(compiled.frame_bytes)
                 .saturating_add(16),
         );
         // Align `layout.slot_addrs` for local frame slots with VMIR's packed frame offsets so
         // `emit_vmir_compiled_fn_with_ctx` and `vmir_priv_vec` agree on every local address.
-        for local in &func.locals {
-            self.layout.slot_addrs.remove(&(func.id, local.id));
-        }
         for slot in &compiled.vmir.frame_slots {
             if let crate::vmir::FrameSlotKind::Local(lid) = slot.kind
                 && let Some(&rel_off) = compiled.slot_offsets.get(&slot.id)
             {
-                self.layout
+                fn_layout
                     .slot_addrs
                     .insert((func.id, lid), fn_base.saturating_add(rel_off));
             }
@@ -641,7 +654,7 @@ impl VmirCostProbe {
         };
         let mut vmir_raw = LirEmission::new();
         vmir_raw
-            .emit_item(LirItem::Equ("__aun_ram".to_string(), self.layout.ram_base))
+            .emit_item(LirItem::Equ("__aun_ram".to_string(), fn_layout.ram_base))
             .ok()?;
         let emit_ctx = crate::vmir::lower::VmirEmitCtx {
             overlay: None,
@@ -651,14 +664,11 @@ impl VmirCostProbe {
         crate::vmir::lower::emit_vmir_compiled_fn_with_ctx(
             program,
             compiled,
-            &self.layout,
+            &fn_layout,
             &emit_ctx,
             &mut vmir_raw,
         )
         .ok()?;
-        let mut vmir_lines = vmir_raw.into_lines();
-        vmir_lines.extend(callee_stubs);
-        let vmir_raw = LirEmission::from_lines(vmir_lines);
         let mut vmir_priv_vec: Vec<(u16, u16)> = Vec::new();
         for slot in &compiled.vmir.frame_slots {
             if !slot.addr_taken
@@ -676,19 +686,619 @@ impl VmirCostProbe {
             vmir_no_bc.insert(sym.to_string());
         }
         let empty_sb = HashMap::new();
-        let vmir_opt = crate::peephole::optimize_lir_full_with_goal(
+        let (vmir_opt, summary) = crate::peephole::optimize_single_fn_for_probe(
             vmir_raw,
             &vmir_priv,
             &empty_sb,
             &vmir_no_bc,
             Some(&self.remat_info),
             size_mode,
+            full_summaries,
+            stage1_summaries,
+            need_summary,
         );
+        let empty_callees = HashSet::new();
         let mut vmir_items =
-            extract_and_superopt_fn_items(sym, callee_entry_labels, vmir_opt, opts.release);
+            extract_and_superopt_fn_items(sym, &empty_callees, vmir_opt, opts.release);
         relax_jp_to_jr(&mut vmir_items);
-        Some(measure_lir_cost(&vmir_items, compiled.frame_bytes))
+        Some(VmirProbeResult {
+            cost: measure_lir_cost(&vmir_items, compiled.frame_bytes),
+            summary,
+        })
     }
+}
+
+/// Partitions a call graph (`callees[u]` = direct callees of `u`) into bottom-up DAG waves
+/// via iterative Tarjan SCC so every function's callees appear strictly in earlier waves
+/// (mutually recursive SCCs are serialized deterministically at their topological level) (#1016).
+pub(crate) fn partition_bottom_up_waves(callees: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    let n = callees.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut index = vec![usize::MAX; n];
+    let mut lowlink = vec![0usize; n];
+    let mut on_stack = vec![false; n];
+    let mut tarjan_stack: Vec<usize> = Vec::with_capacity(n);
+    let mut cur_index = 0usize;
+    let mut sccs: Vec<Vec<usize>> = Vec::new();
+    let mut scc_of = vec![usize::MAX; n];
+
+    for root in 0..n {
+        if index[root] != usize::MAX {
+            continue;
+        }
+        let mut call_stack: Vec<(usize, usize)> = vec![(root, 0)];
+        index[root] = cur_index;
+        lowlink[root] = cur_index;
+        cur_index += 1;
+        tarjan_stack.push(root);
+        on_stack[root] = true;
+
+        while let Some((u, ci)) = call_stack.last_mut() {
+            let u = *u;
+            if *ci < callees[u].len() {
+                let v = callees[u][*ci];
+                *ci += 1;
+                if v >= n {
+                    continue;
+                }
+                if index[v] == usize::MAX {
+                    index[v] = cur_index;
+                    lowlink[v] = cur_index;
+                    cur_index += 1;
+                    tarjan_stack.push(v);
+                    on_stack[v] = true;
+                    call_stack.push((v, 0));
+                } else if on_stack[v] {
+                    lowlink[u] = lowlink[u].min(index[v]);
+                }
+            } else {
+                call_stack.pop();
+                if let Some(&(parent, _)) = call_stack.last() {
+                    lowlink[parent] = lowlink[parent].min(lowlink[u]);
+                }
+                if lowlink[u] == index[u] {
+                    let scc_id = sccs.len();
+                    let mut comp = Vec::new();
+                    while let Some(w) = tarjan_stack.pop() {
+                        on_stack[w] = false;
+                        scc_of[w] = scc_id;
+                        comp.push(w);
+                        if w == u {
+                            break;
+                        }
+                    }
+                    comp.sort_unstable();
+                    sccs.push(comp);
+                }
+            }
+        }
+    }
+
+    let mut scc_level = vec![0usize; sccs.len()];
+    let mut max_level = 0usize;
+    for (sid, comp) in sccs.iter().enumerate() {
+        let mut lvl = 0usize;
+        for &u in comp {
+            for &v in &callees[u] {
+                if v < n {
+                    let tv = scc_of[v];
+                    if tv != sid {
+                        lvl = lvl.max(scc_level[tv] + 1);
+                    }
+                }
+            }
+        }
+        scc_level[sid] = lvl;
+        max_level = max_level.max(lvl);
+    }
+
+    let mut parallel_at_level: Vec<Vec<usize>> = vec![Vec::new(); max_level + 1];
+    let mut cyclic_at_level: Vec<Vec<Vec<usize>>> = vec![Vec::new(); max_level + 1];
+    for (sid, comp) in sccs.into_iter().enumerate() {
+        let lvl = scc_level[sid];
+        if comp.len() == 1 {
+            parallel_at_level[lvl].push(comp[0]);
+        } else {
+            cyclic_at_level[lvl].push(comp);
+        }
+    }
+
+    let mut waves: Vec<Vec<usize>> = Vec::new();
+    for lvl in 0..=max_level {
+        if !parallel_at_level[lvl].is_empty() {
+            parallel_at_level[lvl].sort_unstable();
+            waves.push(std::mem::take(&mut parallel_at_level[lvl]));
+        }
+        cyclic_at_level[lvl].sort_by_key(|c| c[0]);
+        for comp in &cyclic_at_level[lvl] {
+            for &fi in comp {
+                waves.push(vec![fi]);
+            }
+        }
+    }
+    waves
+}
+
+/// Runs wave-parallel bottom-up VMIR compilation and exact single-function cost probing across
+/// `program`, mutating `analysis.vmir_fns` and `analysis.fn_clobbers` deterministically (#1016).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_vmir_wave_probing(
+    program: &IrProgram,
+    analysis: &mut ProgramAnalysis,
+    opts: &CompileOptions,
+    features: crate::features::Z80FeatureSet,
+    ix_reserved: bool,
+    iy_reserved: bool,
+    must_preserve_ix: &[bool],
+    addr_taken_fns: &HashSet<usize>,
+) -> HashMap<u32, RegMask> {
+    let n = program.functions.len();
+    let full_call_graph = aun_ir::call_graph::build_call_graph(program);
+    let mut normal_isrs_reaching: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (isr_idx, isr_fn) in program.functions.iter().enumerate() {
+        if isr_fn.interrupt_source.is_none() || isr_fn.isr_using == Some(aun_ir::ISR_USING_SHADOW) {
+            continue;
+        }
+        let mut seen = vec![false; n];
+        let mut stack = vec![isr_idx];
+        seen[isr_idx] = true;
+        while let Some(u) = stack.pop() {
+            normal_isrs_reaching.entry(u).or_default().push(isr_idx);
+            for &v in &full_call_graph[u] {
+                if !seen[v] {
+                    seen[v] = true;
+                    stack.push(v);
+                }
+            }
+        }
+    }
+    let waves = partition_bottom_up_waves(&full_call_graph);
+    let mut has_any_caller = vec![false; n];
+    for (u, targets) in full_call_graph.iter().enumerate() {
+        for &v in targets {
+            if v < n && v != u {
+                has_any_caller[v] = true;
+            }
+        }
+    }
+    let machine_has_boundaries: Vec<bool> = program
+        .machines
+        .iter()
+        .map(|m| {
+            m.states
+                .iter()
+                .any(|s| s.swap_boundary || s.overlay_slot.is_some())
+        })
+        .collect();
+    let use_memzero_helper = program
+        .globals
+        .iter()
+        .filter(|g| {
+            g.zero_on_enter
+                && !g.in_rom
+                && !g.is_extern
+                && g.owner_state.is_some()
+                && program.type_size(&g.ty) >= 5
+        })
+        .count()
+        >= 2;
+    let _t_vmir_probe = aun_ir::timings::phase_detail("z80::analysis::vmir_probe", || {
+        format!("{n} fns, {} waves", waves.len())
+    });
+    let mut vmir_clobber_overrides: HashMap<u32, RegMask> = HashMap::new();
+    let cost_probe = VmirCostProbe::new(program, analysis, opts);
+    let mut callee_summaries = ModuleCalleeSummaries::new_full();
+
+    enum WaveOutcome {
+        Skipped {
+            summary: Option<SingleFnSummary>,
+        },
+        Decided {
+            fi: usize,
+            chosen: Option<Box<VmirCompiledFn>>,
+            winning_summary: Option<SingleFnSummary>,
+        },
+        NeedsIsrGate(Box<IsrGatePending>),
+    }
+
+    struct IsrGatePending {
+        fi: usize,
+        cfg: crate::vmir::regalloc::RegAllocConfig,
+        goal: OptGoal,
+        scope: ShadowOptIn,
+        legacy_cost: FnLirCost,
+        legacy_summary: Option<SingleFnSummary>,
+        shadow_compiled: VmirCompiledFn,
+        shadow_cost: FnLirCost,
+        shadow_summary: Option<SingleFnSummary>,
+    }
+
+    for wave in &waves {
+        let vmir_call_clobbers: Vec<RegMask> = analysis
+            .fn_clobbers
+            .iter()
+            .enumerate()
+            .map(|(ci, &m)| {
+                if vmir_clobber_overrides.contains_key(&program.functions[ci].id) {
+                    m
+                } else {
+                    m.union(RegMask::A).union(RegMask::HL)
+                }
+            })
+            .collect();
+        let full_summaries = Arc::new(callee_summaries.clone());
+        let stage1_summaries =
+            ModuleCalleeSummaries::entry_dead_only(callee_summaries.fn_entry_dead_mask.clone());
+        let analysis_ref = &*analysis;
+        let probe_ref = &cost_probe;
+        let isr_reach_ref = &normal_isrs_reaching;
+
+        let outcomes: Vec<WaveOutcome> = aun_ir::parallel::par_map_indexed(wave, |_, &fi| {
+            let func = &program.functions[fi];
+            if func.is_test || func.blocks.is_empty() {
+                return WaveOutcome::Skipped { summary: None };
+            }
+            let fn_shadow_mask = features.fn_allowed_shadow_mask(func);
+            let scope = features.fn_shadow_opt_in_scope(func);
+            let need_summary = has_any_caller[fi];
+            let mut skip_vmir = fn_shadow_mask == RegMask::NONE && !opts.release;
+            if !skip_vmir && (scope == ShadowOptIn::Default || fn_shadow_mask == RegMask::NONE) {
+                let has_loop = func.blocks.len() >= 2
+                    && !aun_ir::cfg::Cfg::build(func).natural_loops().is_empty();
+                let fa = &analysis_ref.fns[fi];
+                let legacy_spilled_bytes: u16 = if has_loop {
+                    0
+                } else {
+                    func.locals
+                        .iter()
+                        .enumerate()
+                        .filter(|&(s, l)| {
+                            let sid = s as SlotId;
+                            let sz = program.type_size(&l.ty);
+                            sz > 0
+                                && sz <= 2
+                                && !fa.escaped_locals.get(s).copied().unwrap_or(true)
+                                && fa.reg_alloc.slot_reg(sid).is_none()
+                                && !fa.is_ix_slot(sid)
+                                && !fa.is_ix_alias_slot(sid)
+                                && fa.iy_param_slot != Some(sid)
+                                && !fa.is_iy_alias_slot(sid)
+                                && !fa.is_iy_stepped_slot(sid)
+                                && !fa.entry_direct_params.contains_key(&sid)
+                                && !fa.remat_global_slots.contains_key(&sid)
+                        })
+                        .map(|(_, l)| program.type_size(&l.ty))
+                        .sum()
+                };
+                if !has_loop && func.blocks.len() < 3 && legacy_spilled_bytes < 4 {
+                    skip_vmir = true;
+                }
+            }
+            if skip_vmir {
+                let summary = need_summary
+                    .then(|| {
+                        probe_ref.summarize_legacy_fn(
+                            program,
+                            analysis_ref,
+                            opts,
+                            fi,
+                            &full_summaries,
+                            Arc::clone(&stage1_summaries),
+                        )
+                    })
+                    .flatten();
+                return WaveOutcome::Skipped { summary };
+            }
+
+            let mut cfg = crate::vmir::regalloc::RegAllocConfig::from_features_for_fn(
+                features,
+                func,
+                ix_reserved,
+                must_preserve_ix[fi],
+                iy_reserved,
+            );
+            if scope == ShadowOptIn::Default && addr_taken_fns.contains(&fi) {
+                cfg.allowed_shadow_mask = RegMask::NONE;
+            }
+            if func.isr_using == Some(aun_ir::ISR_USING_SHADOW) {
+                cfg.allowed_shadow_mask = RegMask::NONE;
+            }
+            let goal = program.fn_opt_goal(func.id);
+            let isel_opts = crate::vmir::isel::VmirIselOpts {
+                check_bounds: opts.check_bounds,
+                check_overflow: opts.check_overflow,
+                check_transitions: opts.check_transitions,
+                smc_self_dropped: &analysis_ref.smc_self_dropped,
+                machine_has_boundaries: &machine_has_boundaries,
+                use_memzero_helper: use_memzero_helper
+                    && goal == OptGoal::Size
+                    && func.cycle_budget.is_none(),
+            };
+            let compiled_opt = crate::vmir::isel::compile_mir_fn_via_vmir_with_opts(
+                program,
+                func,
+                &analysis_ref.fns[fi],
+                &analysis_ref.fns,
+                &vmir_call_clobbers,
+                &cfg,
+                isel_opts,
+            );
+            let mut chosen: Option<VmirCompiledFn> = None;
+            let mut winning_summary: Option<SingleFnSummary> = None;
+            let mut rejected_shadow_legacy: Option<(FnLirCost, Option<SingleFnSummary>)> = None;
+            match compiled_opt {
+                Ok(Some((compiled, _astats, _sstats))) => {
+                    if let Some(cmp) = probe_ref.compare_fn_with_summaries(
+                        program,
+                        analysis_ref,
+                        opts,
+                        fi,
+                        &compiled,
+                        Arc::clone(&full_summaries),
+                        Arc::clone(&stage1_summaries),
+                        need_summary,
+                    ) {
+                        let uses_shadow = compiled.clobber_mask.intersects(RegMask::SHADOW_ALL);
+                        let needs_isr_gate = uses_shadow
+                            && (goal == OptGoal::Size || scope != ShadowOptIn::Function)
+                            && isr_reach_ref.contains_key(&fi);
+                        if needs_isr_gate {
+                            return WaveOutcome::NeedsIsrGate(Box::new(IsrGatePending {
+                                fi,
+                                cfg,
+                                goal,
+                                scope,
+                                legacy_cost: cmp.legacy,
+                                legacy_summary: cmp.legacy_summary,
+                                shadow_compiled: compiled,
+                                shadow_cost: cmp.vmir,
+                                shadow_summary: cmp.vmir_summary,
+                            }));
+                        }
+                        let adopt = if uses_shadow {
+                            should_adopt_vmir(cmp.legacy, cmp.vmir, goal, scope)
+                        } else {
+                            should_adopt_vmir_main_only(cmp.legacy, cmp.vmir, goal)
+                        };
+                        if adopt {
+                            chosen = Some(compiled);
+                            winning_summary = cmp.vmir_summary;
+                        } else if uses_shadow && opts.release {
+                            rejected_shadow_legacy = Some((cmp.legacy, cmp.legacy_summary));
+                        } else {
+                            winning_summary = cmp.legacy_summary;
+                        }
+                    }
+                }
+                Err(_) if cfg.allowed_shadow_mask != RegMask::NONE && opts.release => {
+                    let mut main_cfg = cfg;
+                    main_cfg.allowed_shadow_mask = RegMask::NONE;
+                    if let Ok(Some((main_compiled, _, _))) =
+                        crate::vmir::isel::compile_mir_fn_via_vmir_with_opts(
+                            program,
+                            func,
+                            &analysis_ref.fns[fi],
+                            &analysis_ref.fns,
+                            &vmir_call_clobbers,
+                            &main_cfg,
+                            isel_opts,
+                        )
+                        && let Some(cmp) = probe_ref.compare_fn_with_summaries(
+                            program,
+                            analysis_ref,
+                            opts,
+                            fi,
+                            &main_compiled,
+                            Arc::clone(&full_summaries),
+                            Arc::clone(&stage1_summaries),
+                            need_summary,
+                        )
+                    {
+                        if should_adopt_vmir_main_only(cmp.legacy, cmp.vmir, goal) {
+                            chosen = Some(main_compiled);
+                            winning_summary = cmp.vmir_summary;
+                        } else {
+                            winning_summary = cmp.legacy_summary;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if chosen.is_none()
+                && let Some((legacy_cost, legacy_summary)) = rejected_shadow_legacy
+            {
+                let mut main_cfg = cfg;
+                main_cfg.allowed_shadow_mask = RegMask::NONE;
+                winning_summary = legacy_summary;
+                if let Ok(Some((main_compiled, _, _))) =
+                    crate::vmir::isel::compile_mir_fn_via_vmir_with_opts(
+                        program,
+                        func,
+                        &analysis_ref.fns[fi],
+                        &analysis_ref.fns,
+                        &vmir_call_clobbers,
+                        &main_cfg,
+                        isel_opts,
+                    )
+                    && let Some(main_res) = probe_ref.measure_vmir_only_with_summaries(
+                        program,
+                        analysis_ref,
+                        opts,
+                        fi,
+                        &main_compiled,
+                        Arc::clone(&full_summaries),
+                        Arc::clone(&stage1_summaries),
+                        need_summary,
+                    )
+                    && should_adopt_vmir_main_only(legacy_cost, main_res.cost, goal)
+                {
+                    chosen = Some(main_compiled);
+                    winning_summary = main_res.summary;
+                }
+            }
+            if chosen.is_none() && winning_summary.is_none() && need_summary {
+                winning_summary = probe_ref.summarize_legacy_fn(
+                    program,
+                    analysis_ref,
+                    opts,
+                    fi,
+                    &full_summaries,
+                    Arc::clone(&stage1_summaries),
+                );
+            }
+            WaveOutcome::Decided {
+                fi,
+                chosen: chosen.map(Box::new),
+                winning_summary,
+            }
+        });
+
+        let mut wave_adopted = false;
+        for outcome in outcomes {
+            match outcome {
+                WaveOutcome::Skipped { summary } => {
+                    if let Some(s) = summary {
+                        callee_summaries.merge(s);
+                    }
+                }
+                WaveOutcome::Decided {
+                    fi,
+                    chosen,
+                    winning_summary,
+                } => {
+                    if let Some(compiled) = chosen {
+                        let compiled = *compiled;
+                        let fid = program.functions[fi].id;
+                        let cand_sh = RegMask(compiled.clobber_mask.0 & RegMask::SHADOW_ALL.0);
+                        if cand_sh != RegMask::NONE
+                            && let Some(reaching_isrs) = normal_isrs_reaching.get(&fi)
+                        {
+                            for &isr_idx in reaching_isrs {
+                                analysis.fn_clobbers[isr_idx] =
+                                    analysis.fn_clobbers[isr_idx].union(cand_sh);
+                            }
+                        }
+                        vmir_clobber_overrides.insert(fid, compiled.clobber_mask);
+                        analysis.vmir_fns.insert(fid, compiled);
+                        wave_adopted = true;
+                    }
+                    if let Some(s) = winning_summary {
+                        callee_summaries.merge(s);
+                    }
+                }
+                WaveOutcome::NeedsIsrGate(pending) => {
+                    let IsrGatePending {
+                        fi,
+                        cfg,
+                        goal,
+                        scope,
+                        legacy_cost,
+                        legacy_summary,
+                        shadow_compiled,
+                        mut shadow_cost,
+                        shadow_summary,
+                    } = *pending;
+                    let func = &program.functions[fi];
+                    let cand_sh = RegMask(shadow_compiled.clobber_mask.0 & RegMask::SHADOW_ALL.0);
+                    if let Some(reaching_isrs) = normal_isrs_reaching.get(&fi) {
+                        let mut isr_extra_bytes = 0u32;
+                        let mut isr_extra_ts = 0u64;
+                        for &isr_idx in reaching_isrs {
+                            if isr_idx == fi {
+                                continue;
+                            }
+                            let old_sh =
+                                RegMask(analysis.fn_clobbers[isr_idx].0 & RegMask::SHADOW_ALL.0);
+                            let new_sh = old_sh.union(cand_sh);
+                            if new_sh != old_sh {
+                                let (ob, ot) = isr_shadow_save_cost(old_sh);
+                                let (nb, nt) = isr_shadow_save_cost(new_sh);
+                                isr_extra_bytes =
+                                    isr_extra_bytes.saturating_add(nb.saturating_sub(ob));
+                                isr_extra_ts = isr_extra_ts.saturating_add(nt.saturating_sub(ot));
+                            }
+                        }
+                        shadow_cost.bytes = shadow_cost.bytes.saturating_add(isr_extra_bytes);
+                        shadow_cost.weighted_tstates = shadow_cost
+                            .weighted_tstates
+                            .saturating_add(isr_extra_ts.saturating_mul(10));
+                    }
+                    let mut chosen = None;
+                    let mut winning_summary = legacy_summary;
+                    if should_adopt_vmir(legacy_cost, shadow_cost, goal, scope) {
+                        chosen = Some(shadow_compiled);
+                        winning_summary = shadow_summary;
+                    } else if opts.release {
+                        let mut main_cfg = cfg;
+                        main_cfg.allowed_shadow_mask = RegMask::NONE;
+                        let isel_opts = crate::vmir::isel::VmirIselOpts {
+                            check_bounds: opts.check_bounds,
+                            check_overflow: opts.check_overflow,
+                            check_transitions: opts.check_transitions,
+                            smc_self_dropped: &analysis.smc_self_dropped,
+                            machine_has_boundaries: &machine_has_boundaries,
+                            use_memzero_helper: use_memzero_helper
+                                && goal == OptGoal::Size
+                                && func.cycle_budget.is_none(),
+                        };
+                        if let Ok(Some((main_compiled, _, _))) =
+                            crate::vmir::isel::compile_mir_fn_via_vmir_with_opts(
+                                program,
+                                func,
+                                &analysis.fns[fi],
+                                &analysis.fns,
+                                &vmir_call_clobbers,
+                                &main_cfg,
+                                isel_opts,
+                            )
+                            && let Some(main_res) = cost_probe.measure_vmir_only_with_summaries(
+                                program,
+                                analysis,
+                                opts,
+                                fi,
+                                &main_compiled,
+                                Arc::clone(&full_summaries),
+                                Arc::clone(&stage1_summaries),
+                                has_any_caller[fi],
+                            )
+                            && should_adopt_vmir_main_only(legacy_cost, main_res.cost, goal)
+                        {
+                            chosen = Some(main_compiled);
+                            winning_summary = main_res.summary;
+                        }
+                    }
+                    if let Some(compiled) = chosen {
+                        let fid = func.id;
+                        let chosen_sh = RegMask(compiled.clobber_mask.0 & RegMask::SHADOW_ALL.0);
+                        if chosen_sh != RegMask::NONE
+                            && let Some(reaching_isrs) = normal_isrs_reaching.get(&fi)
+                        {
+                            for &isr_idx in reaching_isrs {
+                                analysis.fn_clobbers[isr_idx] =
+                                    analysis.fn_clobbers[isr_idx].union(chosen_sh);
+                            }
+                        }
+                        vmir_clobber_overrides.insert(fid, compiled.clobber_mask);
+                        analysis.vmir_fns.insert(fid, compiled);
+                        wave_adopted = true;
+                    }
+                    if let Some(s) = winning_summary {
+                        callee_summaries.merge(s);
+                    }
+                }
+            }
+        }
+        if wave_adopted {
+            analysis.fn_clobbers = crate::regalloc::compute_fn_clobbers_with_overrides(
+                program,
+                &analysis.fns,
+                &vmir_clobber_overrides,
+            );
+        }
+    }
+    vmir_clobber_overrides
 }
 
 /// Exact Resident code-byte and per-invocation T-state cost of saving/restoring shadow
@@ -857,7 +1467,7 @@ fn extract_and_superopt_fn_items(
         }
     }
     if run_superopt && !items.is_empty() {
-        crate::superopt::optimize_lir(&mut items, &mut annots);
+        crate::superopt::optimize_lir_quiet(&mut items, &mut annots);
     }
     items
 }
@@ -1638,7 +2248,7 @@ pub fn main() -> u8 {
         .expect("vmir ok")
         .expect("vmir compiled")
         .0;
-        let mut probe = VmirCostProbe::new(&prog, &analysis, &opts);
+        let probe = VmirCostProbe::new(&prog, &analysis, &opts);
         let (legacy_cost, vmir_cost) = probe
             .compare_fn(&prog, &analysis, &opts, fi, &compiled)
             .expect("probe compared");
@@ -1650,6 +2260,72 @@ pub fn main() -> u8 {
         assert!(
             vmir_cost.weighted_tstates >= 400,
             "post-BCD loop must contribute weighted T-states: legacy={legacy_cost:?} vmir={vmir_cost:?}"
+        );
+    }
+
+    #[test]
+    fn issue1016_partition_bottom_up_waves_handles_dags_and_cycles() {
+        // 0 is leaf, 1 and 2 call 0 (parallel wave), 3 calls 1 & 2, 4 <-> 5 cycle calling 0.
+        let callees = vec![
+            vec![],     // 0
+            vec![0],    // 1
+            vec![0],    // 2
+            vec![1, 2], // 3
+            vec![0, 5], // 4
+            vec![4],    // 5
+        ];
+        let waves = partition_bottom_up_waves(&callees);
+        assert_eq!(waves, vec![vec![0], vec![1, 2], vec![4], vec![5], vec![3]]);
+    }
+
+    #[test]
+    fn issue1016_parallel_wave_probing_matches_single_threaded_output() {
+        let src = r#"
+static mut A: [u8; 16] = [0u8; 16];
+static mut B: [u8; 16] = [0u8; 16];
+static mut C: [u8; 16] = [0u8; 16];
+static mut D: [u8; 16] = [0u8; 16];
+
+#[inline(never)]
+fn leaf_mix(k: u8) -> u8 {
+    let mut acc: u8 = 0u8;
+    for i in 0u8..16u8 {
+        acc = acc +% ((A[i] ^ B[i]) +% (C[i] ^ D[i]) +% k);
+    }
+    acc
+}
+
+#[inline(never)]
+fn leaf_xor(k: u8) -> u8 {
+    let mut acc: u8 = 0u8;
+    for i in 0u8..16u8 {
+        let v: u8 = (A[i] +% C[i]) ^ (B[i] +% D[i]);
+        A[i] = v ^ k;
+        acc = acc +% v;
+    }
+    acc
+}
+
+pub fn main() -> u8 {
+    leaf_mix(3u8) +% leaf_xor(5u8)
+}
+"#;
+        let prog = aun_front::compile_str(0, src).expect("front compile #1016");
+        let opts = CompileOptions::release();
+        struct ResetJobs;
+        impl Drop for ResetJobs {
+            fn drop(&mut self) {
+                aun_ir::parallel::set_jobs(0);
+            }
+        }
+        let _guard = ResetJobs;
+        aun_ir::parallel::set_jobs(1);
+        let out_j1 = crate::compile_z80_with_options(&prog, &[], opts.clone()).expect("jobs=1");
+        aun_ir::parallel::set_jobs(4);
+        let out_j4 = crate::compile_z80_with_options(&prog, &[], opts.clone()).expect("jobs=4");
+        assert_eq!(
+            out_j1.resident_bin, out_j4.resident_bin,
+            "wave-parallel VMIR probing must be bit-for-bit deterministic across --jobs 1 and 4"
         );
     }
 }

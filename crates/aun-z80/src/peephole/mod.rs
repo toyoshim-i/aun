@@ -226,6 +226,8 @@ pub(crate) fn optimize_lir_full(
     )
 }
 
+pub(crate) use context::{ModuleCalleeSummaries, SingleFnSummary};
+
 pub(crate) fn optimize_lir_full_with_goal(
     stream: LirEmission,
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
@@ -242,6 +244,89 @@ pub(crate) fn optimize_lir_full_with_goal(
         remat_info,
         size_mode,
     ))
+}
+
+thread_local! {
+    static SUPPRESS_PEEP_TIMING_NOTE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn with_suppressed_peep_note<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SUPPRESS_PEEP_TIMING_NOTE.with(|c| c.set(self.0));
+        }
+    }
+    let prev = SUPPRESS_PEEP_TIMING_NOTE.with(|c| c.replace(true));
+    let _guard = Reset(prev);
+    f()
+}
+
+/// Runs full single-function Stage-1 + Stage-2 peepholes for `VmirCostProbe` using
+/// precomputed `full_summaries` and `stage1_summaries` instead of appending and re-optimizing
+/// raw callee bodies (#1016). Returns `(optimized_stream, post_stage1_summary)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn optimize_single_fn_for_probe(
+    stream: LirEmission,
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+    fn_sb_ranges: &HashMap<String, (u16, u16)>,
+    no_bc_fns: &HashSet<String>,
+    remat_info: Option<&crate::analysis::RematProgramInfo>,
+    size_mode: bool,
+    full_summaries: std::sync::Arc<ModuleCalleeSummaries>,
+    stage1_summaries: std::sync::Arc<ModuleCalleeSummaries>,
+    need_summary: bool,
+) -> (LirEmission, Option<SingleFnSummary>) {
+    with_suppressed_peep_note(|| {
+        let lines = stream.into_lines();
+        let stage1 = context::with_module_callee_summaries(stage1_summaries, || {
+            optimize_chunk_intra(
+                lines.into(),
+                fn_private_ranges,
+                fn_sb_ranges,
+                no_bc_fns,
+                remat_info,
+                None,
+            )
+        });
+        let summary = need_summary
+            .then(|| context::summarize_single_fn(&stage1, fn_private_ranges, &full_summaries));
+        let mut out = context::with_module_callee_summaries(full_summaries, || {
+            optimize_chunk_inter(stage1.into(), fn_private_ranges, no_bc_fns, size_mode)
+        });
+        size_peep_ext2::forward_spilled_reg_reloads(&mut out);
+        for line in &mut out {
+            line.strip_asm_begin_annotations();
+        }
+        (LirEmission::from_lines(out), summary)
+    })
+}
+
+/// Runs only Stage-1 intra-procedural peepholes on a non-candidate callee to extract its
+/// [`SingleFnSummary`] for higher-wave callers in `VmirCostProbe` (#1016).
+pub(crate) fn summarize_single_fn_for_probe(
+    stream: LirEmission,
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+    fn_sb_ranges: &HashMap<String, (u16, u16)>,
+    no_bc_fns: &HashSet<String>,
+    remat_info: Option<&crate::analysis::RematProgramInfo>,
+    full_summaries: &ModuleCalleeSummaries,
+    stage1_summaries: std::sync::Arc<ModuleCalleeSummaries>,
+) -> SingleFnSummary {
+    with_suppressed_peep_note(|| {
+        let lines = stream.into_lines();
+        let stage1 = context::with_module_callee_summaries(stage1_summaries, || {
+            optimize_chunk_intra(
+                lines.into(),
+                fn_private_ranges,
+                fn_sb_ranges,
+                no_bc_fns,
+                remat_info,
+                None,
+            )
+        });
+        context::summarize_single_fn(&stage1, fn_private_ranges, full_summaries)
+    })
 }
 
 fn is_uncond_term_line(line: &LirLine) -> bool {
@@ -863,7 +948,9 @@ fn optimize_chunk_intra(
             break;
         }
     }
-    aun_ir::timings::note(|| format!("z80::peephole iters={iters} converged={converged}"));
+    if !SUPPRESS_PEEP_TIMING_NOTE.with(|c| c.get()) {
+        aun_ir::timings::note(|| format!("z80::peephole iters={iters} converged={converged}"));
+    }
     if !converged {
         let (next, _) = run_pass(&lines);
         let (next, _) = bit_ops::run_pass(&next);
