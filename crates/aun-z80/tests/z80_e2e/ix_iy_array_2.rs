@@ -801,8 +801,28 @@ fn z80_e2e_issue127_scan_loops_avoid_unnecessary_ix_promotion() {
         "clear_lines should keep HL without IX plumbing or dead ld b, 0:\n{cl}"
     );
     assert!(
-        cl.contains("push hl") && cl.contains("pop hl") && cl.contains("ld (hl), 0x00"),
-        "clear_lines should save HL on stack around call and write (hl):\n{cl}"
+        ((cl.contains("push hl") && cl.contains("pop hl")) || cl.contains("exx"))
+            && cl.contains("ld (hl), 0x00"),
+        "clear_lines should preserve HL across call (stack or shadow bank) and write (hl):\n{cl}"
+    );
+    let mut no_shadow = CompileOptions::release();
+    no_shadow.no_shadow_regs = true;
+    let out_ns = aun_z80::compile_z80_with_options(&prog, &[], no_shadow)
+        .expect("z80 release --no-shadow-regs");
+    let cl_ns = out_ns
+        .asm_listing
+        .split("\nclear_lines:\n")
+        .nth(1)
+        .expect("missing clear_lines in --no-shadow-regs")
+        .split("\n\n")
+        .next()
+        .unwrap();
+    assert!(
+        !cl_ns.contains("push ix")
+            && cl_ns.contains("push hl")
+            && cl_ns.contains("pop hl")
+            && cl_ns.contains("ld (hl), 0x00"),
+        "--no-shadow-regs clear_lines should save HL on stack around call and write (hl):\n{cl_ns}"
     );
     let sp = slice_fn("spawn");
     assert!(
