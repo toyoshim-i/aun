@@ -11,19 +11,19 @@
 | Architecture | Target Syntax / Variants | Example Platforms | Outputs | Status |
 | --- | --- | --- | --- | :---: |
 | **Z80** | `z80` | PC-8801, MSX, generic Z80 | `.bin`, `.elf`, SDASZ80 `.s` | ◎ |
-| **MCS-51** | `mcs51`, `mcs51(ch559)` | WCH CH559, E8051 1T | `.ihx`, `.bin`, `.elf` | ○ |
-| **MOS 6502** | `mos6502`, `mos6502(rp2a03)`, `mos6502(huc6280)` | Famicom / NES, PC Engine / TG-16 | `.nes`, `.pce`, `.bin`, `.elf` | △ |
+| **MCS-51** | `mcs51`, `mcs51(ch559)` | WCH CH559, E8051 1T | `.ihx`, `.bin`, `.elf` | ◎ |
+| **MOS 6502** | `mos6502`, `mos6502(rp2a03)`, `mos6502(huc6280)` | Famicom / NES, PC Engine / TG-16 | `.nes`, `.pce`, `.bin`, `.elf` | ○ |
 | **WDC 65C816** | `wdc65816`, `wdc65816(5a22)` | Super Famicom / SNES | `.sfc`, `.bin`, `.elf` | △ |
 | **Sony SPC700** | `spc700` | SNES S-SMP Audio CPU | `.spc`, `.bin`, `.elf` | △ |
-| **Motorola 68000** | `m68k` | Mega Drive / Genesis, MVS, X68000 | `.bin`, `.elf`, `.md` (`--format md`) | △ |
+| **Motorola 68000** | `m68k` | Mega Drive / Genesis, MVS, X68000 | `.bin`, `.elf`, `.md` (`--format md`) | ○ |
 | **Intel 8086** | `i8086` | IBM PC / MS-DOS (`.COM`) | `.bin`, `.elf`, `.com` (`--format com`) | △ |
 | **ARM Cortex-M33** | `arm(cortex_m33)` | Raspberry Pi Pico 2 (RP2350) | `.uf2`, `.bin`, `.elf` | ◎ |
 | **AArch64** | `aarch64` | macOS (Apple Silicon) / Linux linkable modules | `.s` (`--format darwin-s`, `elf-s`), `.h` | ○ |
 | **JieLi pi32v2** | `pi32v2`, `pi32v2(r3)` | M-VAVE FM-1 (AC791N / WL82) linkable modules | `.s`, `.h` | ◎ |
 | **WebAssembly** | `wasm32`, `wasm32(mvp)` | Web / AudioWorklet / WASI modules | `.wasm`, `.o`, `.h` | ◎ |
 
-- **◎ Production-proven**: Refined end-to-end through developing a complete original title (`bbb88`), a real-world YM2203 sound driver (`mdxnt`), and an RP2350 synthesizer firmware ([toyoshim-i/tsc](https://github.com/toyoshim-i/tsc)).
-- **○ Library-verified**: Validated by porting real firmware libraries ([toyoshim/chlib](https://github.com/toyoshim/chlib)), consistently generating smaller and faster code than SDCC.
+- **◎ Production-proven**: Refined end-to-end through developing a complete original title (`bbb88`), a real-world YM2203 sound driver (`mdxnt`), WCH CH559 firmware libraries ([toyoshim/chlib](https://github.com/toyoshim/chlib)), and an RP2350/FM-1/Web synthesizer firmware ([toyoshim-i/tsc](https://github.com/toyoshim-i/tsc)).
+- **○ Active / Real-world verified**: Validated on active real-world projects, including the Famicom/NES player and VST3 plugin in [toyoshim-i/tsc](https://github.com/toyoshim-i/tsc) and [toyoshim-i/RinGoTo](https://github.com/toyoshim-i/RinGoTo) (an Apple IIe emulator for X68000).
 - **△ Experimental**: Playable sample demos build and run on emulators/players and built-in test VMs, though broader real-world verification and deeper codegen optimization are still in progress.
 
 ## Overview
