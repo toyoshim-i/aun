@@ -883,37 +883,66 @@ pub fn slots_interfere(func: &IrFunction, a: SlotId, b: SlotId) -> bool {
 }
 
 pub fn merge_single_pred_gotos(func: &mut IrFunction) {
-    loop {
-        let mut in_deg: HashMap<BlockId, usize> = HashMap::new();
-        for bb in &func.blocks {
-            bb.term
-                .for_each_succ(|t| *in_deg.entry(t).or_default() += 1);
+    let n = func.blocks.len();
+    if n < 2 {
+        return;
+    }
+    let entry_id = func.blocks[0].id;
+    let id_to_idx: HashMap<BlockId, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
+    let mut in_deg = vec![0usize; n];
+    for bb in &func.blocks {
+        bb.term.for_each_succ(|t| {
+            if let Some(&ti) = id_to_idx.get(&t) {
+                in_deg[ti] += 1;
+            }
+        });
+    }
+    let has_phi: Vec<bool> = func
+        .blocks
+        .iter()
+        .map(|bb| {
+            bb.insts
+                .iter()
+                .any(|inst| matches!(inst, IrInst::Phi { .. }))
+        })
+        .collect();
+    let mut dead = vec![false; n];
+    let mut any_merged = false;
+    for i in 0..n {
+        if dead[i] {
+            continue;
         }
-        let entry_id = func.blocks.first().map(|b| b.id);
-        let mut merged = false;
-        for i in 0..func.blocks.len() {
-            if let Terminator::Goto(target) = func.blocks[i].term
-                && Some(target) != entry_id
-                && target != func.blocks[i].id
-                && in_deg.get(&target).copied() == Some(1)
-                && let Some(ti) = func.blocks.iter().position(|b| b.id == target)
-                && !func.blocks[ti]
-                    .insts
-                    .iter()
-                    .any(|inst| matches!(inst, IrInst::Phi { .. }))
-            {
-                let target_insts = std::mem::take(&mut func.blocks[ti].insts);
-                let target_term = func.blocks[ti].term.clone();
-                func.blocks[i].insts.extend(target_insts);
-                func.blocks[i].term = target_term;
-                func.blocks.remove(ti);
-                merged = true;
+        let src_id = func.blocks[i].id;
+        while let Terminator::Goto(target) = func.blocks[i].term {
+            if target == entry_id || target == src_id {
                 break;
             }
+            let Some(&ti) = id_to_idx.get(&target) else {
+                break;
+            };
+            if dead[ti] || in_deg[ti] != 1 || has_phi[ti] {
+                break;
+            }
+            let target_insts = std::mem::take(&mut func.blocks[ti].insts);
+            let target_term = func.blocks[ti].term.clone();
+            func.blocks[i].insts.extend(target_insts);
+            func.blocks[i].term = target_term;
+            dead[ti] = true;
+            any_merged = true;
         }
-        if !merged {
-            break;
-        }
+    }
+    if any_merged {
+        let mut idx = 0usize;
+        func.blocks.retain(|_| {
+            let keep = !dead[idx];
+            idx += 1;
+            keep
+        });
     }
 }
 

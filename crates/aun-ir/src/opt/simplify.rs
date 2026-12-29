@@ -1312,62 +1312,107 @@ pub(crate) fn simplify_cfg(func: &mut IrFunction) -> bool {
     }
 
     // 4. Merge single-predecessor `Goto` chains (`A -> B` where `in_deg(B) == 1 && B != entry`)
-    let mut in_deg: HashMap<BlockId, usize> = HashMap::new();
+    let n = func.blocks.len();
+    let id_to_idx: HashMap<BlockId, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
+    let mut in_deg = vec![0usize; n];
     for bb in &func.blocks {
         bb.term.for_each_succ(|t| {
-            *in_deg.entry(t).or_default() += 1;
+            if let Some(&ti) = id_to_idx.get(&t) {
+                in_deg[ti] += 1;
+            }
         });
     }
-    let mut merged = true;
-    while merged {
-        merged = false;
-        for i in 0..func.blocks.len() {
-            if let Terminator::Goto(target) = func.blocks[i].term
-                && target != entry_id
-                && target != func.blocks[i].id
-                && in_deg.get(&target).copied() == Some(1)
-                && let Some(tidx) = func.blocks.iter().position(|b| b.id == target)
-                && !func.blocks[tidx]
-                    .insts
-                    .first()
-                    .is_some_and(|inst| matches!(inst, IrInst::Phi { .. }))
-            {
-                let mut target_bb = func.blocks.remove(tidx);
-                let src_idx = if tidx < i { i - 1 } else { i };
-                let src_id = func.blocks[src_idx].id;
-                let mut succs = Vec::new();
-                target_bb.term.for_each_succ(|s| succs.push(s));
-                func.blocks[src_idx].insts.append(&mut target_bb.insts);
-                func.blocks[src_idx].term = target_bb.term;
-                for succ_id in succs {
-                    if let Some(succ_bb) = func.blocks.iter_mut().find(|b| b.id == succ_id) {
-                        for inst in &mut succ_bb.insts {
-                            let IrInst::Phi { incoming, .. } = inst else {
-                                break;
-                            };
-                            for (pred, _) in incoming {
-                                if *pred == target {
-                                    *pred = src_id;
-                                }
-                            }
-                        }
+    let has_leading_phi: Vec<bool> = func
+        .blocks
+        .iter()
+        .map(|bb| {
+            bb.insts
+                .first()
+                .is_some_and(|inst| matches!(inst, IrInst::Phi { .. }))
+        })
+        .collect();
+    let mut dead = vec![false; n];
+    let mut pred_remap: HashMap<BlockId, BlockId> = HashMap::new();
+    for i in 0..n {
+        if dead[i] {
+            continue;
+        }
+        let src_id = func.blocks[i].id;
+        while let Terminator::Goto(target) = func.blocks[i].term {
+            if target == entry_id || target == src_id {
+                break;
+            }
+            let Some(&tidx) = id_to_idx.get(&target) else {
+                break;
+            };
+            if dead[tidx] || in_deg[tidx] != 1 || has_leading_phi[tidx] {
+                break;
+            }
+            let target_insts = std::mem::take(&mut func.blocks[tidx].insts);
+            let target_term = func.blocks[tidx].term.clone();
+            func.blocks[i].insts.extend(target_insts);
+            func.blocks[i].term = target_term;
+            if let Some(bound) = func.loop_bounds.remove(&target) {
+                func.loop_bounds.entry(src_id).or_insert(bound);
+            }
+            if let Some(pct) = func.unroll_hints.remove(&target) {
+                func.unroll_hints.entry(src_id).or_insert(pct);
+            }
+            if let Some(hint) = func.branch_hints.remove(&target) {
+                func.branch_hints.insert(src_id, hint);
+            } else {
+                func.branch_hints.remove(&src_id);
+            }
+            dead[tidx] = true;
+            pred_remap.insert(target, src_id);
+            changed = true;
+        }
+    }
+    if !pred_remap.is_empty() {
+        let mut idx = 0usize;
+        func.blocks.retain(|_| {
+            let keep = !dead[idx];
+            idx += 1;
+            keep
+        });
+        let mut resolved: HashMap<BlockId, BlockId> = HashMap::with_capacity(pred_remap.len());
+        let mut resolve_pred = |b: BlockId| -> BlockId {
+            if let Some(&r) = resolved.get(&b) {
+                return r;
+            }
+            let mut cur = b;
+            while let Some(&next) = pred_remap.get(&cur) {
+                if let Some(&r) = resolved.get(&next) {
+                    cur = r;
+                    break;
+                }
+                cur = next;
+            }
+            let mut node = b;
+            while node != cur {
+                resolved.insert(node, cur);
+                let Some(&next) = pred_remap.get(&node) else {
+                    break;
+                };
+                node = next;
+            }
+            cur
+        };
+        for bb in &mut func.blocks {
+            for inst in &mut bb.insts {
+                let IrInst::Phi { incoming, .. } = inst else {
+                    break;
+                };
+                for (pred, _) in incoming {
+                    if pred_remap.contains_key(pred) {
+                        *pred = resolve_pred(*pred);
                     }
                 }
-                if let Some(bound) = func.loop_bounds.remove(&target) {
-                    func.loop_bounds.entry(src_id).or_insert(bound);
-                }
-                if let Some(pct) = func.unroll_hints.remove(&target) {
-                    func.unroll_hints.entry(src_id).or_insert(pct);
-                }
-                if let Some(hint) = func.branch_hints.remove(&target) {
-                    func.branch_hints.insert(src_id, hint);
-                } else {
-                    func.branch_hints.remove(&src_id);
-                }
-                in_deg.remove(&target);
-                changed = true;
-                merged = true;
-                break;
             }
         }
     }

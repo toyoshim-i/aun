@@ -601,10 +601,10 @@ fn merge_single_pred_block(func: &mut IrFunction, merge_id: BlockId) {
     if pred_id == merge_id {
         return;
     }
-    let Some(pi) = func.blocks.iter().position(|b| b.id == pred_id) else {
+    let Some(pi) = cfg.block_idx(pred_id) else {
         return;
     };
-    let Some(mi) = func.blocks.iter().position(|b| b.id == merge_id) else {
+    let Some(mi) = cfg.block_idx(merge_id) else {
         return;
     };
     if !matches!(func.blocks[pi].term, Terminator::Goto(g) if g == merge_id) {
@@ -840,61 +840,106 @@ fn replace_val_in_term(term: &mut Terminator, map: &HashMap<ValueId, ValueId>) {
 /// `Phi`s and `A` is `B`'s sole predecessor) so inner `else if` merge blocks become directly
 /// adjacent to the following `Branch` for `fuse_same_cond_diamonds` (#573).
 fn merge_single_pred_gotos_ssa(func: &mut IrFunction) -> bool {
+    let n = func.blocks.len();
+    if n < 2 {
+        return false;
+    }
+    let cfg = Cfg::build(func);
+    let Some(entry_id) = cfg.entry_block() else {
+        return false;
+    };
+    let id_to_idx: HashMap<BlockId, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
+    let reachable: Vec<bool> = func
+        .blocks
+        .iter()
+        .map(|bb| cfg.is_reachable(bb.id))
+        .collect();
+    let in_deg: Vec<usize> = func
+        .blocks
+        .iter()
+        .map(|bb| cfg.preds(bb.id).len())
+        .collect();
+    let has_phi: Vec<bool> = func
+        .blocks
+        .iter()
+        .map(|bb| bb.insts.iter().any(|i| matches!(i, IrInst::Phi { .. })))
+        .collect();
+
+    let mut dead = vec![false; n];
+    let mut pred_remap: HashMap<BlockId, BlockId> = HashMap::new();
     let mut any = false;
-    loop {
-        let cfg = Cfg::build(func);
-        let Some(entry_id) = cfg.entry_block() else {
-            break;
-        };
-        let bb_idx: HashMap<BlockId, usize> = func
-            .blocks
-            .iter()
-            .enumerate()
-            .map(|(i, b)| (b.id, i))
-            .collect();
-        let mut pair: Option<(BlockId, BlockId)> = None;
-        for bb in &func.blocks {
-            if !cfg.is_reachable(bb.id) {
-                continue;
-            }
-            if let Terminator::Goto(succ) = bb.term
-                && succ != bb.id
-                && succ != entry_id
-                && cfg.preds(succ) == [bb.id]
-                && let Some(&si) = bb_idx.get(&succ)
-                && !func.blocks[si]
-                    .insts
-                    .iter()
-                    .any(|i| matches!(i, IrInst::Phi { .. }))
-            {
-                pair = Some((bb.id, succ));
+    for i in 0..n {
+        if dead[i] || !reachable[i] {
+            continue;
+        }
+        let src_id = func.blocks[i].id;
+        while let Terminator::Goto(succ) = func.blocks[i].term {
+            if succ == src_id || succ == entry_id {
                 break;
             }
+            let Some(&si) = id_to_idx.get(&succ) else {
+                break;
+            };
+            if dead[si] || in_deg[si] != 1 || has_phi[si] {
+                break;
+            }
+            let b_insts = std::mem::take(&mut func.blocks[si].insts);
+            let b_term = func.blocks[si].term.clone();
+            func.blocks[i].insts.extend(b_insts);
+            func.blocks[i].term = b_term;
+            dead[si] = true;
+            pred_remap.insert(succ, src_id);
+            any = true;
         }
-        let Some((a, b)) = pair else {
-            break;
+    }
+    if any {
+        let mut idx = 0usize;
+        func.blocks.retain(|_| {
+            let keep = !dead[idx];
+            idx += 1;
+            keep
+        });
+        let mut resolved: HashMap<BlockId, BlockId> = HashMap::with_capacity(pred_remap.len());
+        let mut resolve_pred = |b: BlockId| -> BlockId {
+            if let Some(&r) = resolved.get(&b) {
+                return r;
+            }
+            let mut cur = b;
+            while let Some(&next) = pred_remap.get(&cur) {
+                if let Some(&r) = resolved.get(&next) {
+                    cur = r;
+                    break;
+                }
+                cur = next;
+            }
+            let mut node = b;
+            while node != cur {
+                resolved.insert(node, cur);
+                let Some(&next) = pred_remap.get(&node) else {
+                    break;
+                };
+                node = next;
+            }
+            cur
         };
-        let bi = bb_idx[&b];
-        let b_insts = std::mem::take(&mut func.blocks[bi].insts);
-        let b_term = func.blocks[bi].term.clone();
-        let ai = bb_idx[&a];
-        func.blocks[ai].insts.extend(b_insts);
-        func.blocks[ai].term = b_term;
         for blk in &mut func.blocks {
             for inst in &mut blk.insts {
                 let IrInst::Phi { incoming, .. } = inst else {
                     break;
                 };
                 for (pred, _) in incoming.iter_mut() {
-                    if *pred == b {
-                        *pred = a;
+                    if pred_remap.contains_key(pred) {
+                        *pred = resolve_pred(*pred);
                     }
                 }
                 incoming.sort_by_key(|&(p, _)| p);
             }
         }
-        func.blocks.retain(|blk| blk.id != b);
-        any = true;
     }
     any
 }
@@ -937,28 +982,41 @@ pub fn fuse_same_cond_diamonds(func: &mut IrFunction) -> bool {
             }
         }
 
-        let branches: Vec<(BlockId, ValueId, BlockId, BlockId)> = func
+        let bb_has_mem_write: Vec<bool> = func
             .blocks
             .iter()
-            .filter_map(|bb| {
-                if !cfg.is_reachable(bb.id) {
-                    return None;
-                }
-                if let Terminator::Branch {
-                    cond,
-                    then_bb,
-                    else_bb,
-                } = bb.term
-                    && then_bb != else_bb
-                    && then_bb != bb.id
-                    && else_bb != bb.id
-                {
-                    Some((bb.id, cond, then_bb, else_bb))
-                } else {
-                    None
-                }
-            })
+            .map(|bb| bb.insts.iter().any(is_mem_write_or_barrier))
             .collect();
+        let mut dom_subtree_mem_write = bb_has_mem_write.clone();
+        for &bid in cfg.rpo().iter().rev() {
+            let bi = bb_idx[&bid];
+            for &child in cfg.dom_children(bid) {
+                if dom_subtree_mem_write[bb_idx[&child]] {
+                    dom_subtree_mem_write[bi] = true;
+                }
+            }
+        }
+
+        let mut branches: Vec<(BlockId, ValueId, BlockId, BlockId)> = Vec::new();
+        let mut branch_info: Vec<Option<(ValueId, BlockId, BlockId)>> =
+            vec![None; func.blocks.len()];
+        for (bi, bb) in func.blocks.iter().enumerate() {
+            if !cfg.is_reachable(bb.id) {
+                continue;
+            }
+            if let Terminator::Branch {
+                cond,
+                then_bb,
+                else_bb,
+            } = bb.term
+                && then_bb != else_bb
+                && then_bb != bb.id
+                && else_bb != bb.id
+            {
+                branches.push((bb.id, cond, then_bb, else_bb));
+                branch_info[bi] = Some((cond, then_bb, else_bb));
+            }
+        }
 
         let mut fused_one = false;
 
@@ -966,20 +1024,29 @@ pub fn fuse_same_cond_diamonds(func: &mut IrFunction) -> bool {
             if cfg.preds(t1) != [b0] || cfg.preds(e1) != [b0] {
                 continue;
             }
-            for &(m1, c2, t2_raw, e2_raw) in &branches {
-                if m1 == b0 || m1 == t1 || m1 == e1 {
-                    continue;
-                }
-                if !cfg.dominates(b0, m1) {
-                    continue;
-                }
-                let region_is_mem_ro = !func.blocks.iter().any(|bb| {
-                    (bb.id == b0
-                        || cfg.dominates(t1, bb.id)
-                        || cfg.dominates(e1, bb.id)
-                        || bb.id == m1)
-                        && bb.insts.iter().any(is_mem_write_or_barrier)
-                });
+            let b0i = bb_idx[&b0];
+            let t1i = bb_idx[&t1];
+            let e1i = bb_idx[&e1];
+            // Any valid merge `m1` with predecessors in both `dom(t1)` and `dom(e1)` must
+            // have `idom(m1) == b0`; sort by block index to preserve first-match fusion order.
+            let mut m1_cands: Vec<_> = cfg
+                .dom_children(b0)
+                .iter()
+                .filter_map(|&m1| {
+                    if m1 == b0 || m1 == t1 || m1 == e1 {
+                        return None;
+                    }
+                    let m1i = bb_idx[&m1];
+                    let (c2, t2_raw, e2_raw) = branch_info[m1i]?;
+                    Some((m1i, m1, c2, t2_raw, e2_raw))
+                })
+                .collect();
+            m1_cands.sort_unstable_by_key(|&(m1i, _, _, _, _)| m1i);
+            for (m1i, m1, c2, t2_raw, e2_raw) in m1_cands {
+                let region_is_mem_ro = !(bb_has_mem_write[b0i]
+                    || dom_subtree_mem_write[t1i]
+                    || dom_subtree_mem_write[e1i]
+                    || bb_has_mem_write[m1i]);
                 let swapped = if c2 == c1 {
                     false
                 } else if not_of.get(&c2) == Some(&c1) || not_of.get(&c1) == Some(&c2) {
@@ -1044,7 +1111,6 @@ pub fn fuse_same_cond_diamonds(func: &mut IrFunction) -> bool {
                     continue;
                 }
 
-                let m1i = bb_idx[&m1];
                 let phi_count = func.blocks[m1i]
                     .insts
                     .iter()
@@ -1099,17 +1165,18 @@ pub fn fuse_same_cond_diamonds(func: &mut IrFunction) -> bool {
                     continue;
                 }
 
-                let mut dom_t2: HashSet<BlockId> = HashSet::new();
-                let mut dom_e2: HashSet<BlockId> = HashSet::new();
-                for bb in &func.blocks {
-                    if cfg.is_reachable(bb.id) {
-                        if cfg.dominates(t2, bb.id) {
-                            dom_t2.insert(bb.id);
-                        } else if cfg.dominates(e2, bb.id) {
-                            dom_e2.insert(bb.id);
+                let collect_dom_subtree = |root: BlockId| -> HashSet<BlockId> {
+                    let mut set = HashSet::new();
+                    let mut stack = vec![root];
+                    while let Some(b) = stack.pop() {
+                        if set.insert(b) {
+                            stack.extend_from_slice(cfg.dom_children(b));
                         }
                     }
-                }
+                    set
+                };
+                let dom_t2 = collect_dom_subtree(t2);
+                let dom_e2 = collect_dom_subtree(e2);
                 let mut exit_targets: BTreeSet<BlockId> = BTreeSet::new();
                 for &b in dom_t2.iter().chain(dom_e2.iter()) {
                     for &s in cfg.succs(b) {

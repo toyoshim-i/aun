@@ -590,6 +590,13 @@ pub(super) fn reduce_loop_index_addrs_impl(
         return false;
     }
 
+    let mut fixed_addr_first: HashMap<u32, u32> = HashMap::new();
+    for (idx, g) in globals.iter().enumerate() {
+        if let Some(addr) = g.fixed_addr {
+            fixed_addr_first.entry(addr).or_insert(idx as u32);
+        }
+    }
+
     let mut any_changed = false;
     let mut processed_headers: HashSet<BlockId> = HashSet::new();
 
@@ -762,8 +769,8 @@ pub(super) fn reduce_loop_index_addrs_impl(
                 let gid = globals
                     .get(gid as usize)
                     .and_then(|g| g.fixed_addr)
-                    .and_then(|a| globals.iter().position(|o| o.fixed_addr == Some(a)))
-                    .map_or(gid, |p| p as u32);
+                    .and_then(|a| fixed_addr_first.get(&a).copied())
+                    .unwrap_or(gid);
                 return Some(if off == 0 {
                     (OsrBaseKey::Global(gid), false)
                 } else {

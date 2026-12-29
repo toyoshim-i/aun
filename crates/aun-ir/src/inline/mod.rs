@@ -208,13 +208,20 @@ fn count_hot_direct_calls(program: &IrProgram, hot_info: &LoopHotInfo) -> Vec<us
 }
 
 fn caller_ref_param_origin_slots(caller: &IrFunction) -> HashSet<ValueId> {
+    let ref_param_slots: HashSet<SlotId> = caller.locals
+        [..caller.param_count.min(caller.locals.len())]
+        .iter()
+        .filter(|l| matches!(l.ty, IrType::Ref { .. }))
+        .map(|l| l.id)
+        .collect();
+    if ref_param_slots.is_empty() {
+        return HashSet::new();
+    }
     let mut param_ref_vals = HashSet::new();
     for bb in &caller.blocks {
         for inst in &bb.insts {
             if let IrInst::LoadLocal { dst, slot, .. } = inst
-                && let Some(pos) = caller.locals.iter().position(|l| l.id == *slot)
-                && pos < caller.param_count
-                && matches!(caller.locals[pos].ty, IrType::Ref { .. })
+                && ref_param_slots.contains(slot)
             {
                 param_ref_vals.insert(*dst);
             }

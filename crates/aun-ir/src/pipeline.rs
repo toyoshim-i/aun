@@ -585,6 +585,7 @@ where
     }
 
     if profile.split_slice_params {
+        let _t = crate::timings::phase("ir::slice_params");
         crate::slice_params::split_slice_params(&mut prog, &opt_config);
         crate::slice_params::scalarize_small_sret(&mut prog, &opt_config);
         crate::slice_params::scalarize_small_ref_params(&mut prog, &opt_config);
@@ -632,12 +633,18 @@ where
         }
     }
 
-    crate::loop_opt::optimize_mir_loops_with_policy(&mut prog, &profile.loop_opt, opts.release);
-    if opts.release {
-        crate::opt::coalesce_bank_regions(&mut prog);
+    {
+        let _t = crate::timings::phase_detail("ir::loop_opt", || {
+            format!("{} fns", prog.functions.len())
+        });
+        crate::loop_opt::optimize_mir_loops_with_policy(&mut prog, &profile.loop_opt, opts.release);
+        if opts.release {
+            crate::opt::coalesce_bank_regions(&mut prog);
+        }
     }
 
     if opts.release && profile.max_native_select_bytes > 0 {
+        let _t = crate::timings::phase("ir::form_selects");
         match profile.select_form_mode {
             SelectFormMode::Basic => {
                 crate::select::form_selects(&mut prog, profile.max_native_select_bytes);

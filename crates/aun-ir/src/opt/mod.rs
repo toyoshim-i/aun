@@ -549,90 +549,124 @@ pub fn optimize_program_with_cost_model(
     let cfg = &cfg;
     // Elide redundant BCD operand snapshots before LICM + SSA destruction can hoist and
     // demote `Cast(snapshot_addr as u16)` across loop boundaries (#545).
-    elide_bcd_operand_snapshots(program);
-    let goal = program.opt_goal;
-    // Keep all functions in persistent SSA across initial optimization, inlining, specialization,
-    // LUT tabulation, finite-domain branch folding, correlated-branch threading, and loop
-    // unswitching, then destruct SSA exactly once before post-destruction layout/loop passes.
-    crate::parallel::par_for_each_mut_vec(&mut program.functions, |_, func| {
-        let fn_goal = func.opt_goal.unwrap_or(goal);
-        optimize_function_in_ssa_for_goal(func, cfg, fn_goal);
-    });
-    fold_const_rom_loads(program, cfg);
-    elide_bcd_operand_snapshots(program);
-    optimize_bcd_chains(program);
-    crate::inline::inline_functions_in_ssa_with_cost_model(program, cfg, cost_model);
-    fold_const_rom_loads(program, cfg);
-    crate::specialize::specialize_call_contexts_in_ssa(program, cfg);
-    if crate::tabulate::tabulate_pure_functions(program) > 0 {
-        // Re-run inlining so tiny tabulated ROM lookup wrappers can inline into callers.
+    {
+        let _t = crate::timings::phase_detail("ir::opt::initial_ssa", || {
+            format!("{} fns", program.functions.len())
+        });
+        elide_bcd_operand_snapshots(program);
+        let goal = program.opt_goal;
+        // Keep all functions in persistent SSA across initial optimization, inlining, specialization,
+        // LUT tabulation, finite-domain branch folding, correlated-branch threading, and loop
+        // unswitching, then destruct SSA exactly once before post-destruction layout/loop passes.
+        crate::parallel::par_for_each_mut_vec(&mut program.functions, |_, func| {
+            let fn_goal = func.opt_goal.unwrap_or(goal);
+            optimize_function_in_ssa_for_goal(func, cfg, fn_goal);
+        });
+        fold_const_rom_loads(program, cfg);
+        elide_bcd_operand_snapshots(program);
+        optimize_bcd_chains(program);
+    }
+    {
+        let _t = crate::timings::phase_detail("ir::opt::inline", || {
+            format!("{} fns", program.functions.len())
+        });
         crate::inline::inline_functions_in_ssa_with_cost_model(program, cfg, cost_model);
         fold_const_rom_loads(program, cfg);
     }
-    if elide_bcd_operand_snapshots(program) | optimize_bcd_chains(program) {
-        crate::parallel::par_for_each_mut_vec(&mut program.functions, |_, func| {
-            run_cleanup_loop(func, cfg);
-        });
+    {
+        let _t = crate::timings::phase("ir::opt::specialize");
+        crate::specialize::specialize_call_contexts_in_ssa(program, cfg);
+    }
+    {
+        let _t = crate::timings::phase("ir::opt::tabulate");
+        if crate::tabulate::tabulate_pure_functions(program) > 0 {
+            // Re-run inlining so tiny tabulated ROM lookup wrappers can inline into callers.
+            crate::inline::inline_functions_in_ssa_with_cost_model(program, cfg, cost_model);
+            fold_const_rom_loads(program, cfg);
+        }
+        if elide_bcd_operand_snapshots(program) | optimize_bcd_chains(program) {
+            crate::parallel::par_for_each_mut_vec(&mut program.functions, |_, func| {
+                run_cleanup_loop(func, cfg);
+            });
+        }
     }
     // Drop unreachable private functions before finite value-set analysis so dead callers'
     // stores do not pollute reachable globals' proven value sets (#708).
     eliminate_unreachable_functions_with_options(program, cfg.keep_test_roots);
-    if cfg.specialize_singleton_refs
-        && crate::specialize::specialize_singleton_ref_params(program, cfg, true) > 0
+    if cfg.specialize_singleton_refs {
+        let _t = crate::timings::phase("ir::opt::specialize_refs");
+        if crate::specialize::specialize_singleton_ref_params(program, cfg, true) > 0 {
+            fold_const_rom_loads(program, cfg);
+        }
+    }
     {
-        fold_const_rom_loads(program, cfg);
+        let _t = crate::timings::phase("ir::opt::finite_branches");
+        if crate::finite::fold_proven_branches_in_ssa(program, cfg) {
+            crate::parallel::par_for_each_mut_vec(&mut program.functions, |_, func| {
+                run_cleanup_loop(func, cfg);
+            });
+        }
     }
-    if crate::finite::fold_proven_branches_in_ssa(program, cfg) {
-        crate::parallel::par_for_each_mut_vec(&mut program.functions, |_, func| {
-            run_cleanup_loop(func, cfg);
-        });
-    }
-    let fn_goals: Vec<crate::OptGoal> = program
-        .functions
-        .iter()
-        .map(|f| program.fn_opt_goal(f.id))
-        .collect();
-    crate::parallel::par_for_each_mut_vec(&mut program.functions, |idx, func| {
-        if fn_goals[idx] == crate::OptGoal::Speed {
-            let mut changed = thread_correlated_branches(func);
-            if !cfg.unroll_small_loops && !func.blocks.is_empty() {
-                let mut unswitch_done = std::collections::HashSet::new();
-                if crate::loop_opt::unswitch_hot_invariant_loop_branches_tracking(
-                    func,
-                    &mut unswitch_done,
-                ) {
-                    changed = true;
+    {
+        let _t = crate::timings::phase("ir::opt::correlated_unswitch");
+        let fn_goals: Vec<crate::OptGoal> = program
+            .functions
+            .iter()
+            .map(|f| program.fn_opt_goal(f.id))
+            .collect();
+        crate::parallel::par_for_each_mut_vec(&mut program.functions, |idx, func| {
+            if fn_goals[idx] == crate::OptGoal::Speed {
+                let mut changed = thread_correlated_branches(func);
+                if !cfg.unroll_small_loops && !func.blocks.is_empty() {
+                    let mut unswitch_done = std::collections::HashSet::new();
+                    if crate::loop_opt::unswitch_hot_invariant_loop_branches_tracking(
+                        func,
+                        &mut unswitch_done,
+                    ) {
+                        changed = true;
+                    }
+                }
+                if changed {
+                    run_cleanup_loop(func, cfg);
                 }
             }
-            if changed {
-                run_cleanup_loop(func, cfg);
-            }
-        }
-    });
+        });
+    }
     // Single SSA destruction point for the whole optimization pipeline.
-    crate::parallel::par_for_each_mut_vec(&mut program.functions, |_, func| {
-        destruct_ssa_for_config(func, cfg);
-    });
-    if cfg.recycle_phi_slots {
-        crate::ssa::recycle_phi_slots(program);
-    }
-    if cfg.rematerialize_local_loads
-        && global_remat::rematerialize_unmodified_global_locals(program)
     {
+        let _t = crate::timings::phase("ir::opt::destruct_ssa");
         crate::parallel::par_for_each_mut_vec(&mut program.functions, |_, func| {
-            run_cleanup_loop(func, cfg);
+            destruct_ssa_for_config(func, cfg);
         });
+        if cfg.recycle_phi_slots {
+            crate::ssa::recycle_phi_slots(program);
+        }
     }
-    const_init_ldir::outline_const_static_init_tables(program);
-    const_init_ldir::hoist_param_stores_to_local_structs(program);
-    const_init_ldir::hoist_diamond_temp_slot_copies(program);
-    if !cfg.demote_cross_block_ssa {
-        crate::parallel::par_for_each_mut_vec(&mut program.functions, |_, func| {
-            sink::sink_pure_defs(func, true);
+    {
+        let _t = crate::timings::phase("ir::opt::post_ssa");
+        if cfg.rematerialize_local_loads
+            && global_remat::rematerialize_unmodified_global_locals(program)
+        {
+            crate::parallel::par_for_each_mut_vec(&mut program.functions, |_, func| {
+                run_cleanup_loop(func, cfg);
+            });
+        }
+        const_init_ldir::outline_const_static_init_tables(program);
+        const_init_ldir::hoist_param_stores_to_local_structs(program);
+        const_init_ldir::hoist_diamond_temp_slot_copies(program);
+        if !cfg.demote_cross_block_ssa {
+            crate::parallel::par_for_each_mut_vec(&mut program.functions, |_, func| {
+                sink::sink_pure_defs(func, true);
+            });
+        }
+        bank::coalesce_bank_regions(program);
+    }
+    {
+        let _t = crate::timings::phase_detail("ir::opt::outline", || {
+            format!("{} fns", program.functions.len())
         });
+        crate::outline::outline_semantic_mir_with_config(program, cfg);
     }
-    bank::coalesce_bank_regions(program);
-    crate::outline::outline_semantic_mir_with_config(program, cfg);
     eliminate_unreachable_functions_with_options(program, cfg.keep_test_roots);
 }
 
@@ -771,12 +805,17 @@ fn run_cleanup_loop_with_sroa_flag(func: &mut IrFunction, cfg: &OptConfig) -> bo
 /// when `cond` does not depend on an unfused comparison (so replacing a branch diamond with
 /// `add a, k` / `xor 1; add a, k` / `add a, a; add a, k` is strictly smaller and faster, #604).
 fn resolve_zero_one_cond(
+    blocks: &[BasicBlock],
     const_ints: &HashMap<ValueId, i64>,
-    def_inst: &HashMap<ValueId, &IrInst>,
+    def_inst_loc: &HashMap<ValueId, (usize, usize)>,
     mut cur: ValueId,
 ) -> Option<(ValueId, IrType, bool)> {
+    let lookup_def = |v: ValueId| {
+        let &(bi, ii) = def_inst_loc.get(&v)?;
+        blocks.get(bi)?.insts.get(ii)
+    };
     let is_u8_or_i8_zero_one = |v: ValueId| -> Option<IrType> {
-        let inst = def_inst.get(&v)?;
+        let inst = lookup_def(v)?;
         match inst {
             IrInst::BinOp {
                 op: IrBinOp::BitAnd,
@@ -803,7 +842,7 @@ fn resolve_zero_one_cond(
     };
     let mut inverted = false;
     for _ in 0..4 {
-        let inst = def_inst.get(&cur)?;
+        let inst = lookup_def(cur)?;
         match inst {
             IrInst::UnOp {
                 op: IrUnOp::Not,
@@ -943,130 +982,125 @@ fn fold_bool_select_diamonds(func: &mut IrFunction) -> bool {
                 (&func.blocks[ti].term, &func.blocks[ei].term)
             && let (Some(&tc), Some(&ec)) = (const_ints.get(tv), const_ints.get(ev))
             && matches!(func.ret_ty, IrType::Int(IntType::U8 | IntType::I8))
+            && let Some((b01_val, b01_ty, cond_inv)) =
+                resolve_zero_one_cond(&func.blocks, &const_ints, &def_inst_loc, cond)
         {
-            let def_inst: HashMap<ValueId, &IrInst> = def_inst_loc
-                .iter()
-                .filter_map(|(&v, &(bi, ii))| func.blocks.get(bi)?.insts.get(ii).map(|i| (v, i)))
-                .collect();
-            if let Some((b01_val, b01_ty, cond_inv)) =
-                resolve_zero_one_cond(&const_ints, &def_inst, cond)
-            {
-                let t8 = tc as u8;
-                let e8 = ec as u8;
-                let affine = if t8 == e8.wrapping_add(1) {
-                    Some((e8, 0u8, false))
-                } else if e8 == t8.wrapping_add(1) {
-                    Some((t8, 0u8, true))
-                } else if t8 == e8.wrapping_add(2) {
-                    Some((e8, 1u8, false))
-                } else if e8 == t8.wrapping_add(2) {
-                    Some((t8, 1u8, true))
+            let t8 = tc as u8;
+            let e8 = ec as u8;
+            let affine = if t8 == e8.wrapping_add(1) {
+                Some((e8, 0u8, false))
+            } else if e8 == t8.wrapping_add(1) {
+                Some((t8, 0u8, true))
+            } else if t8 == e8.wrapping_add(2) {
+                Some((e8, 1u8, false))
+            } else if e8 == t8.wrapping_add(2) {
+                Some((t8, 1u8, true))
+            } else {
+                None
+            };
+            if let Some((base, shift, inverted)) = affine {
+                let ty = func.ret_ty.clone();
+                let eff_inv = inverted ^ cond_inv;
+                let mut next_val = func.next_val;
+                let mut new_insts = Vec::with_capacity(6);
+                let mut cur = if b01_ty == ty {
+                    b01_val
                 } else {
-                    None
+                    let v = next_val;
+                    next_val += 1;
+                    new_insts.push(IrInst::Cast {
+                        dst: v,
+                        val: b01_val,
+                        from_ty: b01_ty,
+                        to_ty: ty.clone(),
+                    });
+                    v
                 };
-                if let Some((base, shift, inverted)) = affine {
-                    let ty = func.ret_ty.clone();
-                    let eff_inv = inverted ^ cond_inv;
-                    let mut next_val = func.next_val;
-                    let mut new_insts = Vec::with_capacity(6);
-                    let mut cur = if b01_ty == ty {
-                        b01_val
-                    } else {
-                        let v = next_val;
-                        next_val += 1;
-                        new_insts.push(IrInst::Cast {
-                            dst: v,
-                            val: b01_val,
-                            from_ty: b01_ty,
-                            to_ty: ty.clone(),
-                        });
-                        v
-                    };
-                    if eff_inv {
-                        let c1 = next_val;
-                        next_val += 1;
-                        let v = next_val;
-                        next_val += 1;
-                        new_insts.push(IrInst::ConstInt {
-                            dst: c1,
-                            ty: ty.clone(),
-                            val: 1,
-                        });
-                        new_insts.push(IrInst::BinOp {
-                            dst: v,
-                            op: IrBinOp::BitXor,
-                            mode: ArithMode::Wrapping,
-                            ty: ty.clone(),
-                            lhs: cur,
-                            rhs: c1,
-                            site_id: 0,
-                        });
-                        cur = v;
-                    }
-                    if shift > 0 {
-                        let cs = next_val;
-                        next_val += 1;
-                        let v = next_val;
-                        next_val += 1;
-                        new_insts.push(IrInst::ConstInt {
-                            dst: cs,
-                            ty: ty.clone(),
-                            val: i64::from(shift),
-                        });
-                        new_insts.push(IrInst::BinOp {
-                            dst: v,
-                            op: IrBinOp::Shl,
-                            mode: ArithMode::Wrapping,
-                            ty: ty.clone(),
-                            lhs: cur,
-                            rhs: cs,
-                            site_id: 0,
-                        });
-                        cur = v;
-                    }
-                    if base != 0 {
-                        let cb = next_val;
-                        next_val += 1;
-                        let v = next_val;
-                        next_val += 1;
-                        let base_val = if matches!(ty, IrType::Int(IntType::I8)) {
-                            i64::from(base as i8)
-                        } else {
-                            i64::from(base)
-                        };
-                        new_insts.push(IrInst::ConstInt {
-                            dst: cb,
-                            ty: ty.clone(),
-                            val: base_val,
-                        });
-                        new_insts.push(IrInst::BinOp {
-                            dst: v,
-                            op: IrBinOp::Add,
-                            mode: ArithMode::Wrapping,
-                            ty,
-                            lhs: cur,
-                            rhs: cb,
-                            site_id: 0,
-                        });
-                        cur = v;
-                    }
-                    func.next_val = next_val;
-                    func.blocks[ci].insts.extend(new_insts);
-                    func.blocks[ci].term = Terminator::Return(Some(cur));
-                    dead_arms.insert(then_bb);
-                    dead_arms.insert(else_bb);
-                    def_inst_loc.retain(|_, &mut (bi, _)| bi != ci);
-                    for (ii, inst) in func.blocks[ci].insts.iter().enumerate() {
-                        if let Some(d) = inst.dst() {
-                            def_inst_loc.insert(d, (ci, ii));
-                        }
-                        if let IrInst::ConstInt { dst, val, .. } = inst {
-                            const_ints.insert(*dst, *val);
-                        }
-                    }
-                    any_changed = true;
-                    continue;
+                if eff_inv {
+                    let c1 = next_val;
+                    next_val += 1;
+                    let v = next_val;
+                    next_val += 1;
+                    new_insts.push(IrInst::ConstInt {
+                        dst: c1,
+                        ty: ty.clone(),
+                        val: 1,
+                    });
+                    new_insts.push(IrInst::BinOp {
+                        dst: v,
+                        op: IrBinOp::BitXor,
+                        mode: ArithMode::Wrapping,
+                        ty: ty.clone(),
+                        lhs: cur,
+                        rhs: c1,
+                        site_id: 0,
+                    });
+                    cur = v;
                 }
+                if shift > 0 {
+                    let cs = next_val;
+                    next_val += 1;
+                    let v = next_val;
+                    next_val += 1;
+                    new_insts.push(IrInst::ConstInt {
+                        dst: cs,
+                        ty: ty.clone(),
+                        val: i64::from(shift),
+                    });
+                    new_insts.push(IrInst::BinOp {
+                        dst: v,
+                        op: IrBinOp::Shl,
+                        mode: ArithMode::Wrapping,
+                        ty: ty.clone(),
+                        lhs: cur,
+                        rhs: cs,
+                        site_id: 0,
+                    });
+                    cur = v;
+                }
+                if base != 0 {
+                    let cb = next_val;
+                    next_val += 1;
+                    let v = next_val;
+                    next_val += 1;
+                    let base_val = if matches!(ty, IrType::Int(IntType::I8)) {
+                        i64::from(base as i8)
+                    } else {
+                        i64::from(base)
+                    };
+                    new_insts.push(IrInst::ConstInt {
+                        dst: cb,
+                        ty: ty.clone(),
+                        val: base_val,
+                    });
+                    new_insts.push(IrInst::BinOp {
+                        dst: v,
+                        op: IrBinOp::Add,
+                        mode: ArithMode::Wrapping,
+                        ty,
+                        lhs: cur,
+                        rhs: cb,
+                        site_id: 0,
+                    });
+                    cur = v;
+                }
+                func.next_val = next_val;
+                let old_len = func.blocks[ci].insts.len();
+                func.blocks[ci].insts.extend(new_insts);
+                func.blocks[ci].term = Terminator::Return(Some(cur));
+                dead_arms.insert(then_bb);
+                dead_arms.insert(else_bb);
+                for (offset, inst) in func.blocks[ci].insts[old_len..].iter().enumerate() {
+                    let ii = old_len + offset;
+                    if let Some(d) = inst.dst() {
+                        def_inst_loc.insert(d, (ci, ii));
+                    }
+                    if let IrInst::ConstInt { dst, val, .. } = inst {
+                        const_ints.insert(*dst, *val);
+                    }
+                }
+                any_changed = true;
+                continue;
             }
         }
 
@@ -1113,11 +1147,7 @@ fn fold_bool_select_diamonds(func: &mut IrFunction) -> bool {
             continue;
         }
 
-        let def_inst: HashMap<ValueId, &IrInst> = def_inst_loc
-            .iter()
-            .filter_map(|(&v, &(bi, ii))| func.blocks.get(bi)?.insts.get(ii).map(|i| (v, i)))
-            .collect();
-        let zero_one_cond = resolve_zero_one_cond(&const_ints, &def_inst, cond);
+        let zero_one_cond = resolve_zero_one_cond(&func.blocks, &const_ints, &def_inst_loc, cond);
 
         let mut replacements: Vec<SelectRepl> = Vec::with_capacity(phi_count);
         let mut all_ok = true;
@@ -1350,12 +1380,16 @@ fn fold_bool_select_diamonds(func: &mut IrFunction) -> bool {
             }
         }
         func.next_val = next_val;
+        for inst in &func.blocks[mi].insts[..phi_count] {
+            if let Some(d) = inst.dst() {
+                def_inst_loc.remove(&d);
+            }
+        }
         func.blocks[mi].insts.splice(0..phi_count, new_insts);
         func.blocks[ci].term = Terminator::Goto(merge_id);
         for arm in kill_arms {
             dead_arms.insert(arm);
         }
-        def_inst_loc.retain(|_, &mut (bi, _)| bi != mi);
         for (ii, inst) in func.blocks[mi].insts.iter().enumerate() {
             if let Some(d) = inst.dst() {
                 def_inst_loc.insert(d, (mi, ii));

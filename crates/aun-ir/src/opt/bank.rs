@@ -333,19 +333,8 @@ fn hoist_loop_bank_exits(
             if !processed_headers.insert(lp.header) {
                 continue;
             }
-            let id_to_idx: HashMap<BlockId, usize> = func
-                .blocks
-                .iter()
-                .enumerate()
-                .map(|(i, b)| (b.id, i))
-                .collect();
-            let mut preds: HashMap<BlockId, Vec<BlockId>> = HashMap::new();
-            for bb in &func.blocks {
-                bb.term
-                    .for_each_succ(|t| preds.entry(t).or_default().push(bb.id));
-            }
 
-            let hdr_preds = preds.get(&lp.header).map_or(&[][..], Vec::as_slice);
+            let hdr_preds = cfg.preds(lp.header);
             let outside_preds: Vec<BlockId> = hdr_preds
                 .iter()
                 .copied()
@@ -355,15 +344,12 @@ fn hoist_loop_bank_exits(
                 continue;
             }
             let pre_id = outside_preds[0];
-            if !id_to_idx.contains_key(&pre_id) || !id_to_idx.contains_key(&lp.header) {
+            if cfg.block_idx(pre_id).is_none() || cfg.block_idx(lp.header).is_none() {
                 continue;
             }
             // Reject loops with any external entry into a non-header block of `lp.body`.
             let has_secondary_entry = lp.body.iter().any(|&bid| {
-                bid != lp.header
-                    && preds
-                        .get(&bid)
-                        .is_some_and(|ps| ps.iter().any(|p| !lp.body.contains(p)))
+                bid != lp.header && cfg.preds(bid).iter().any(|p| !lp.body.contains(p))
             });
             if has_secondary_entry {
                 continue;
@@ -385,7 +371,7 @@ fn hoist_loop_bank_exits(
                 let mut ok = true;
 
                 for &bid in &lp.body {
-                    let Some(&bidx) = id_to_idx.get(&bid) else {
+                    let Some(bidx) = cfg.block_idx(bid) else {
                         ok = false;
                         break;
                     };
@@ -461,7 +447,7 @@ fn hoist_loop_bank_exits(
                 // Second pass over `lp.body` now that `group` and `restore_ei` are known:
                 // verify `needs_di` consistency and bank-transparency outside active bank regions.
                 for &bid in &lp.body {
-                    let bidx = id_to_idx[&bid];
+                    let bidx = cfg.block_idx(bid).unwrap();
                     let mut in_bank = false;
                     for inst in &func.blocks[bidx].insts {
                         match inst {
@@ -501,7 +487,7 @@ fn hoist_loop_bank_exits(
             let mut exit_edges: Vec<(BlockId, BlockId)> = Vec::new();
             let mut return_blocks: Vec<BlockId> = Vec::new();
             for &bid in &lp.body {
-                let bidx = id_to_idx[&bid];
+                let bidx = cfg.block_idx(bid).unwrap();
                 if matches!(func.blocks[bidx].term, Terminator::Return(_)) {
                     return_blocks.push(bid);
                 } else {
@@ -516,29 +502,42 @@ fn hoist_loop_bank_exits(
                 continue;
             }
 
+            if restore_ei {
+                let pre_idx = cfg.block_idx(pre_id).unwrap();
+                if !matches!(func.blocks[pre_idx].term, Terminator::Goto(t) if t == lp.header)
+                    && !matches!(func.blocks[pre_idx].term, Terminator::Branch { .. })
+                {
+                    continue;
+                }
+            }
+
             let mut next_bb_id = func.blocks.iter().map(|b| b.id).max().unwrap_or(0) + 1;
+            let mut bb_idx: HashMap<BlockId, usize> = func
+                .blocks
+                .iter()
+                .enumerate()
+                .map(|(i, b)| (b.id, i))
+                .collect();
 
             // 1. Hoist `CriticalEnter` onto `pre_id -> lp.header` edge (if `restore_ei`).
             if restore_ei {
-                let pre_idx = func.blocks.iter().position(|b| b.id == pre_id).unwrap();
-                let hdr_idx = func.blocks.iter().position(|b| b.id == lp.header).unwrap();
+                let pre_idx = bb_idx[&pre_id];
+                let hdr_idx = bb_idx[&lp.header];
                 if matches!(func.blocks[pre_idx].term, Terminator::Goto(t) if t == lp.header) {
                     func.blocks[pre_idx].insts.push(IrInst::CriticalEnter);
                 } else {
                     let pre_bank_id = next_bb_id;
                     next_bb_id += 1;
-                    match &mut func.blocks[pre_idx].term {
-                        Terminator::Branch {
-                            then_bb, else_bb, ..
-                        } => {
-                            if *then_bb == lp.header {
-                                *then_bb = pre_bank_id;
-                            }
-                            if *else_bb == lp.header {
-                                *else_bb = pre_bank_id;
-                            }
+                    if let Terminator::Branch {
+                        then_bb, else_bb, ..
+                    } = &mut func.blocks[pre_idx].term
+                    {
+                        if *then_bb == lp.header {
+                            *then_bb = pre_bank_id;
                         }
-                        _ => continue,
+                        if *else_bb == lp.header {
+                            *else_bb = pre_bank_id;
+                        }
                     }
                     for inst in &mut func.blocks[hdr_idx].insts {
                         if let IrInst::Phi { incoming, .. } = inst {
@@ -557,20 +556,26 @@ fn hoist_loop_bank_exits(
                             term: Terminator::Goto(lp.header),
                         },
                     );
+                    for idx in bb_idx.values_mut() {
+                        if *idx >= hdr_idx {
+                            *idx += 1;
+                        }
+                    }
+                    bb_idx.insert(pre_bank_id, hdr_idx);
                 }
             }
 
             // 2. Strip `needs_di` from all `BankEnter`s and remove all `BankExit`s in `lp.body`.
-            for bb in &mut func.blocks {
-                if !lp.body.contains(&bb.id) {
-                    continue;
-                }
-                for inst in &mut bb.insts {
-                    if let IrInst::BankEnter { needs_di, .. } = inst {
-                        *needs_di = false;
+            for &bid in &lp.body {
+                if let Some(&bidx) = bb_idx.get(&bid) {
+                    let bb = &mut func.blocks[bidx];
+                    for inst in &mut bb.insts {
+                        if let IrInst::BankEnter { needs_di, .. } = inst {
+                            *needs_di = false;
+                        }
                     }
+                    bb.insts.retain(|i| !matches!(i, IrInst::BankExit { .. }));
                 }
-                bb.insts.retain(|i| !matches!(i, IrInst::BankExit { .. }));
             }
 
             // 3. Emit `BankExit` on every exit edge and before every `Return` inside `lp.body`.
@@ -580,30 +585,13 @@ fn hoist_loop_bank_exits(
                 restore_ei,
             };
             for rbid in return_blocks {
-                if let Some(ridx) = func.blocks.iter().position(|b| b.id == rbid) {
+                if let Some(&ridx) = bb_idx.get(&rbid) {
                     func.blocks[ridx].insts.push(bank_exit_inst.clone());
                 }
             }
             for (src_id, dst_id) in exit_edges {
-                // Count current predecessors of `dst_id`.
-                let mut dst_pred_count = 0usize;
-                for bb in &func.blocks {
-                    match bb.term {
-                        Terminator::Goto(t) if t == dst_id => dst_pred_count += 1,
-                        Terminator::Branch {
-                            then_bb, else_bb, ..
-                        } => {
-                            if then_bb == dst_id {
-                                dst_pred_count += 1;
-                            }
-                            if else_bb == dst_id && else_bb != then_bb {
-                                dst_pred_count += 1;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                let dst_idx = func.blocks.iter().position(|b| b.id == dst_id).unwrap();
+                let dst_pred_count = cfg.preds(dst_id).len();
+                let dst_idx = bb_idx[&dst_id];
                 if dst_pred_count == 1 {
                     let insert_pos = func.blocks[dst_idx]
                         .insts
@@ -616,7 +604,7 @@ fn hoist_loop_bank_exits(
                 } else {
                     let post_bank_id = next_bb_id;
                     next_bb_id += 1;
-                    let src_idx = func.blocks.iter().position(|b| b.id == src_id).unwrap();
+                    let src_idx = bb_idx[&src_id];
                     match &mut func.blocks[src_idx].term {
                         Terminator::Goto(t) if *t == dst_id => *t = post_bank_id,
                         Terminator::Branch {
@@ -648,6 +636,12 @@ fn hoist_loop_bank_exits(
                             term: Terminator::Goto(dst_id),
                         },
                     );
+                    for idx in bb_idx.values_mut() {
+                        if *idx >= dst_idx {
+                            *idx += 1;
+                        }
+                    }
+                    bb_idx.insert(post_bank_id, dst_idx);
                 }
             }
 

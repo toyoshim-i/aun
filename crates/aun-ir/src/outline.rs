@@ -837,7 +837,22 @@ pub fn outline_semantic_mir_with_config(program: &mut IrProgram, cfg: &OptConfig
     // helpers (which are never scanned), so hotness and loop-block sets for `0..orig_fn_count`
     // remain invariant across iterations.
     let (hot_fn, loop_blocks) = compute_hotness(program);
-    let mut per_fn_candidates: Vec<FnCandidateMap> =
+    struct GlobalCandidate {
+        /// Per-function `(est_bytes, helper_body_bytes, occs)` keyed by ascending `fn_idx`.
+        by_fn: BTreeMap<usize, (usize, usize, Vec<Occurrence>)>,
+        total_count: usize,
+    }
+
+    #[derive(Clone, Copy)]
+    struct BestCandidate<'a> {
+        savings: isize,
+        est_bytes: usize,
+        first_pos: (usize, usize, usize),
+        inst_len: usize,
+        key: &'a CanonKey,
+    }
+
+    let initial_fn_candidates: Vec<FnCandidateMap> =
         crate::parallel::par_map_indexed(&program.functions[..orig_fn_count], |fid, _| {
             collect_fn_candidates(
                 program,
@@ -848,27 +863,45 @@ pub fn outline_semantic_mir_with_config(program: &mut IrProgram, cfg: &OptConfig
                 outline_in_speed,
             )
         });
+    let mut global_candidates: HashMap<CanonKey, GlobalCandidate> = HashMap::new();
+    let mut per_fn_keys: Vec<Vec<CanonKey>> = vec![Vec::new(); orig_fn_count];
+    for (fid, fn_cands) in initial_fn_candidates.into_iter().enumerate() {
+        let keys = &mut per_fn_keys[fid];
+        keys.reserve(fn_cands.len());
+        for (key, (est_bytes, helper_body_bytes, occs)) in fn_cands {
+            if occs.is_empty() {
+                continue;
+            }
+            let count = occs.len();
+            keys.push(key.clone());
+            let entry = global_candidates
+                .entry(key)
+                .or_insert_with(|| GlobalCandidate {
+                    by_fn: BTreeMap::new(),
+                    total_count: 0,
+                });
+            entry.total_count += count;
+            entry
+                .by_fn
+                .insert(fid, (est_bytes, helper_body_bytes, occs));
+        }
+    }
 
     let mut helper_count = 0usize;
     for _ in 0..MAX_HELPERS {
-        // Merge per-function candidate maps in canonical `0..orig_fn_count` order.
-        let mut candidates: FnCandidateMap = HashMap::new();
-        for fn_cands in &per_fn_candidates {
-            for (key, (est_bytes, helper_body_bytes, occs)) in fn_cands {
-                let entry = candidates
-                    .entry(key.clone())
-                    .or_insert_with(|| (*est_bytes, *helper_body_bytes, Vec::new()));
-                entry.2.extend(occs.iter().cloned());
-            }
-        }
-
         // Pick the candidate with the highest estimated net byte savings (deterministic tie-break).
-        let mut best: Option<(isize, usize, CanonKey, Vec<Occurrence>)> = None;
-        for (key, (est_bytes, helper_body_bytes, occs)) in candidates {
-            let count = occs.len();
+        let mut best: Option<BestCandidate<'_>> = None;
+        for (key, entry) in &global_candidates {
+            let count = entry.total_count;
             if count < 2 {
                 continue;
             }
+            let Some((est_bytes, helper_body_bytes, first_occs)) = entry.by_fn.values().next()
+            else {
+                continue;
+            };
+            let est_bytes = *est_bytes;
+            let helper_body_bytes = *helper_body_bytes;
             let (call_site_bytes, helper_bytes, extra_overhead) = if wide_call_abi {
                 // Wide 16/32-bit targets (M68k, ARM, AArch64, Pi32v2, Wasm32) pay higher
                 // per-site call/argument marshaling and callee-saved register prologue/epilogue
@@ -882,11 +915,7 @@ pub fn outline_semantic_mir_with_config(program: &mut IrProgram, cfg: &OptConfig
                     .param_tys
                     .iter()
                     .any(|ty| matches!(ty, IrType::Ref { .. }));
-                let distinct_callers: usize = if has_ref_param {
-                    occs.iter().map(|o| o.fn_idx).collect::<HashSet<_>>().len()
-                } else {
-                    0
-                };
+                let distinct_callers: usize = if has_ref_param { entry.by_fn.len() } else { 0 };
                 // Each caller passing a Ref param may need `push ix; pop ix` (4 B) if IX was otherwise unused.
                 (cs, helper_body_bytes + 1, 4 * distinct_callers)
             };
@@ -895,33 +924,42 @@ pub fn outline_semantic_mir_with_config(program: &mut IrProgram, cfg: &OptConfig
             if savings < MIN_NET_SAVINGS {
                 continue;
             }
-            let first = &occs[0];
+            let first = &first_occs[0];
+            let first_pos = (first.fn_idx, first.bb_idx, first.start);
             let rank = (
                 savings,
                 est_bytes,
-                std::cmp::Reverse((first.fn_idx, first.bb_idx, first.start)),
+                std::cmp::Reverse(first_pos),
                 key.insts.len(),
             );
-            let better = match &best {
-                None => true,
-                Some((bs, bb, bk, bo)) => {
-                    let bf = &bo[0];
-                    rank > (
-                        *bs,
-                        *bb,
-                        std::cmp::Reverse((bf.fn_idx, bf.bb_idx, bf.start)),
-                        bk.insts.len(),
-                    )
-                }
-            };
+            let better = best.is_none_or(|b| {
+                rank > (
+                    b.savings,
+                    b.est_bytes,
+                    std::cmp::Reverse(b.first_pos),
+                    b.inst_len,
+                )
+            });
             if better {
-                best = Some((savings, est_bytes, key, occs));
+                best = Some(BestCandidate {
+                    savings,
+                    est_bytes,
+                    first_pos,
+                    inst_len: key.insts.len(),
+                    key,
+                });
             }
         }
 
-        let Some((_, _, key, occs)) = best else {
+        let Some(best_cand) = best else {
             break;
         };
+        let key = best_cand.key.clone();
+        let occs: Vec<Occurrence> = global_candidates[&key]
+            .by_fn
+            .values()
+            .flat_map(|(_, _, fn_occs)| fn_occs.iter().cloned())
+            .collect();
 
         // Synthesize the helper function from the first occurrence.
         let helper_id = program.functions.len() as u32;
@@ -1021,7 +1059,8 @@ pub fn outline_semantic_mir_with_config(program: &mut IrProgram, cfg: &OptConfig
                 bb.insts.splice(occ.start..occ.end, std::iter::once(call));
             }
         }
-        // Only rescan the functions that were modified by this outlining step.
+        // Only rescan the functions that were modified by this outlining step and update the
+        // persistent global candidate map incrementally.
         let rescanned: Vec<FnCandidateMap> =
             crate::parallel::par_map_indexed(&touched_fns, |_, &fid| {
                 collect_fn_candidates(
@@ -1034,7 +1073,38 @@ pub fn outline_semantic_mir_with_config(program: &mut IrProgram, cfg: &OptConfig
                 )
             });
         for (fid, cands) in touched_fns.into_iter().zip(rescanned) {
-            per_fn_candidates[fid] = cands;
+            for old_key in std::mem::take(&mut per_fn_keys[fid]) {
+                if let std::collections::hash_map::Entry::Occupied(mut occ) =
+                    global_candidates.entry(old_key)
+                {
+                    let entry = occ.get_mut();
+                    if let Some((_, _, old_occs)) = entry.by_fn.remove(&fid) {
+                        entry.total_count -= old_occs.len();
+                    }
+                    if entry.by_fn.is_empty() {
+                        occ.remove();
+                    }
+                }
+            }
+            let keys = &mut per_fn_keys[fid];
+            keys.reserve(cands.len());
+            for (cand_key, (est_bytes, helper_body_bytes, fn_occs)) in cands {
+                if fn_occs.is_empty() {
+                    continue;
+                }
+                let count = fn_occs.len();
+                keys.push(cand_key.clone());
+                let entry = global_candidates
+                    .entry(cand_key)
+                    .or_insert_with(|| GlobalCandidate {
+                        by_fn: BTreeMap::new(),
+                        total_count: 0,
+                    });
+                entry.total_count += count;
+                entry
+                    .by_fn
+                    .insert(fid, (est_bytes, helper_body_bytes, fn_occs));
+            }
         }
     }
 

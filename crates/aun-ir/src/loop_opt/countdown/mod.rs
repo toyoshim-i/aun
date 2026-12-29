@@ -1146,7 +1146,7 @@ pub fn convert_trip_counters_to_countdown(func: &mut IrFunction) -> bool {
                     if !body.contains(&pred_id) || pred_id == cur_id {
                         break;
                     }
-                    let Some(pbi) = func.blocks.iter().position(|b| b.id == pred_id) else {
+                    let Some(pbi) = cfg.block_idx(pred_id) else {
                         break;
                     };
                     if let Some(&(_, pii, pdst)) =
