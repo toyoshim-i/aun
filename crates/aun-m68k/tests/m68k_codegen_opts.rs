@@ -574,3 +574,128 @@ fn m68k_e2e_regalloc_bits_indexed_rmw_movem_and_tail_call() {
         );
     }
 }
+
+#[test]
+fn m68k_e2e_big_endian_narrowing_cast_from_spill_slot() {
+    // Regression for #1007: narrowing a spilled u16/u32 value into a register must read from
+    // big-endian low-byte offset `from_sz - to_sz` (+1 for u16->u8, +3 for u32->u8, +2 for u32->u16),
+    // not offset +0 (MSB).
+    let src = r#"
+        target x68000 : m68k {
+            space Ram @ 0x000000..0x1FFFFF;
+            stack UserStack @ 0x000000..0x003FFF;
+        }
+
+        static mut SINK: u32 = 0u32;
+
+        #[inline(never)]
+        fn make_u16(seed: u16) -> u16 {
+            0x1E00u16 | (seed & 0x00FFu16)
+        }
+
+        #[inline(never)]
+        fn make_u32(seed: u8) -> u32 {
+            0x1234_5600u32 | (seed as u32)
+        }
+
+        #[inline(never)]
+        fn clobber_call(x: u32) -> u32 {
+            SINK = SINK +% x;
+            x ^ 0x5Au32
+        }
+
+        #[inline(never)]
+        fn narrow_spilled_values(a: u16, b: u8) -> u32 {
+            // Keep >= 8 live values across calls so d3..d7 are saturated and spill slots are used.
+            let k0: u16 = make_u16(a);
+            let k1: u16 = make_u16(a +% 1u16);
+            let k2: u16 = make_u16(a +% 2u16);
+            let w0: u32 = make_u32(b);
+            let w1: u32 = make_u32(b +% 1u8);
+            let w2: u32 = make_u32(b +% 2u8);
+            let m0: u16 = (k0 & 0x007Fu16);
+            let _ = clobber_call(w0 +% w1 +% w2);
+
+            // Case 1 (#1007): u16 -> u8 followed by division by 40 (reads low byte, not MSB 0x00).
+            let row: u8 = (m0 as u8) / 40u8;
+            // Case 2 (#1007): u16 -> u8 after masking / call spill (reads low byte, not scan MSB 0x1E).
+            let ch0: u8 = (k0 & 0x00FFu16) as u8;
+            let ch1: u8 = k1 as u8;
+            let ch2: u8 = k2 as u8;
+            // Case 3 (#1007): u32 -> u8 and u32 -> u16 from spilled u32 slots.
+            let b0: u8 = w0 as u8;
+            let b1: u8 = w1 as u8;
+            let b2: u8 = w2 as u8;
+            let lo16: u16 = w0 as u16;
+            let lo16_2: u16 = w2 as u16;
+
+            let _ = clobber_call((ch0 as u32) +% (b0 as u32));
+            (row as u32)
+                +% ((ch0 as u32) << 4u32)
+                +% ((ch1 as u32) << 8u32)
+                +% (ch2 as u32)
+                +% (b0 as u32)
+                +% (b1 as u32)
+                +% (b2 as u32)
+                +% (lo16 as u32)
+                +% (lo16_2 as u32)
+        }
+
+        pub fn main() -> u16 {
+            // a = 0x0050 (80):
+            //   k0 = 0x1E50, m0 = 0x0050 -> row = 80 / 40 = 2
+            //   ch0 = 0x50, ch1 = 0x51, ch2 = 0x52
+            // b = 0x78:
+            //   w0 = 0x12345678, w1 = 0x12345679, w2 = 0x1234567A
+            //   b0 = 0x78, b1 = 0x79, b2 = 0x7A
+            //   lo16 = 0x5678, lo16_2 = 0x567A
+            let got: u32 = narrow_spilled_values(0x0050u16, 0x78u8);
+            let expected: u32 = 2u32
+                +% (0x50u32 << 4u32)
+                +% (0x51u32 << 8u32)
+                +% 0x52u32
+                +% 0x78u32
+                +% 0x79u32
+                +% 0x7Au32
+                +% 0x5678u32
+                +% 0x567Au32;
+            if got != expected {
+                return 1u16;
+            }
+            0u16
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile #1007");
+    for release in [false, true] {
+        let mut opts = if release {
+            CompileOptions::release()
+        } else {
+            CompileOptions::debug()
+        };
+        opts.x68k_exec = true;
+        opts.code_origin = 0;
+        let out = compile_m68k(&prog, opts).expect("compile #1007");
+        if release {
+            let fn_start = out.asm_listing.find("__fn_narrow_spilled_values:").unwrap();
+            let fn_rest = &out.asm_listing[fn_start..];
+            let fn_end = fn_rest
+                .find("\n    .align 2")
+                .map(|off| fn_start + off)
+                .unwrap_or(out.asm_listing.len());
+            let fn_asm = &out.asm_listing[fn_start..fn_end];
+            // Ensure the test actually exercises spilled-slot narrowing loads from a5-relative RAM.
+            assert!(
+                fn_asm.contains("move.b -") && fn_asm.contains("(a5), d"),
+                "#1007 test should exercise spill-slot narrowing loads:\n{fn_asm}"
+            );
+        }
+        let x = out.x68k_x.as_ref().expect("x68k_x");
+        let mut vm = M68kVm::new();
+        vm.load_x68k_x(x, 0x0003_0000).expect("load #1007 .X");
+        assert_eq!(
+            vm.run(500_000),
+            StopReason::DosExit(0),
+            "#1007 narrowing from big-endian spill slot failed (release={release})"
+        );
+    }
+}

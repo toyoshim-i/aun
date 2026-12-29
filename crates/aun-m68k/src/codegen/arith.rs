@@ -349,7 +349,11 @@ impl Codegen<'_> {
                         // Truncating or same-width cast directly into `dst_r` (#997/#998).
                         if let Some(src_r) = self.val_reg(val) {
                             if src_r != dst_r {
-                                let sf = sz_suf(to_sz);
+                                let sf = if src_r.starts_with('a') && to_sz == 1 {
+                                    "w" // 68000 forbids `move.b An, Dn`.
+                                } else {
+                                    sz_suf(to_sz)
+                                };
                                 let _ = writeln!(self.asm, "    move.{sf} {src_r}, {dst_r}");
                             }
                         } else if let Some(&(c, _)) = self.fn_consts.get(&val) {
@@ -363,9 +367,17 @@ impl Codegen<'_> {
                             if to_sz < 4 {
                                 self.zext_reg_bits.insert(dst, (to_sz * 8) as u8);
                             }
+                        } else if self.fn_remat_addrs.contains_key(&val)
+                            || self.cur_folded_fields.contains_key(&val)
+                        {
+                            self.emit_load_val_reg(dst_r, fid, val, from_sz, from_signed);
                         } else {
+                            // Big-endian spill slot: low `to_sz` bytes sit at byte offset
+                            // `from_sz - to_sz` (+1 for u16->u8, +3 for u32->u8, +2 for u32->u16)
+                            // (#1007).
                             let sf = sz_suf(to_sz);
-                            let v_ea = self.val_ea(fid, val);
+                            let be_off = u32::from(from_sz - to_sz);
+                            let v_ea = self.fmt_bss_ea(self.val_addr(fid, val) + be_off);
                             let _ = writeln!(self.asm, "    move.{sf} {v_ea}, {dst_r}");
                         }
                     } else {

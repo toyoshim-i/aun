@@ -391,7 +391,9 @@ impl<'a> Codegen<'a> {
             self.emit_materialize_folded_field(reg, fid, base, disp);
             return;
         }
-        let addr = self.val_addr(fid, v);
+        let v_sz = self.val_size(fid, v);
+        let be_off = u32::from(v_sz.saturating_sub(sz));
+        let addr = self.val_addr(fid, v) + be_off;
         self.emit_load_reg(reg, addr, sz, signed);
     }
 
