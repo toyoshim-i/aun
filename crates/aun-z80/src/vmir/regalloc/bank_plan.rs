@@ -63,22 +63,46 @@ fn is_main_fixed_gpr(cls: RegClass) -> bool {
     }
 }
 
-fn inst_is_main_anchor(func: &VmirFunction, inst: &VmirInst) -> bool {
-    if inst.requires_main_bank() {
-        return true;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MainAnchorKind {
+    None,
+    /// Shadow-clean call (`clobbers & SHADOW_ALL == 0`, e.g. runtime `__aun_mul16`):
+    /// still anchors local Main-bank ops, but never penalizes outer-loop-carried shadow state.
+    ShadowCleanCall,
+    /// True Main-bank anchor (`entry`, `Ret`, `Ldi`/`Ldir`, `InlineAsm`, shadow-clobbering call,
+    /// or Main-fixed GPR operands).
+    Hard,
+}
+
+fn inst_main_anchor_kind(func: &VmirFunction, inst: &VmirInst) -> MainAnchorKind {
+    match inst {
+        VmirInst::Call { clobbers, .. } | VmirInst::CallInd { clobbers, .. } => {
+            if clobbers.intersects(RegMask::SHADOW_ALL) {
+                MainAnchorKind::Hard
+            } else {
+                MainAnchorKind::ShadowCleanCall
+            }
+        }
+        _ if inst.requires_main_bank() => MainAnchorKind::Hard,
+        _ => {
+            let mut has_main_fixed = false;
+            inst.for_each_use(|v| {
+                if is_main_fixed_gpr(func.vregs[v.0 as usize].class) {
+                    has_main_fixed = true;
+                }
+            });
+            inst.for_each_def(|v| {
+                if is_main_fixed_gpr(func.vregs[v.0 as usize].class) {
+                    has_main_fixed = true;
+                }
+            });
+            if has_main_fixed {
+                MainAnchorKind::Hard
+            } else {
+                MainAnchorKind::None
+            }
+        }
     }
-    let mut has_main_fixed = false;
-    inst.for_each_use(|v| {
-        if is_main_fixed_gpr(func.vregs[v.0 as usize].class) {
-            has_main_fixed = true;
-        }
-    });
-    inst.for_each_def(|v| {
-        if is_main_fixed_gpr(func.vregs[v.0 as usize].class) {
-            has_main_fixed = true;
-        }
-    });
-    has_main_fixed
 }
 
 fn inst_gpr_vregs(func: &VmirFunction, inst: &VmirInst) -> SmallGprs {
@@ -117,7 +141,8 @@ impl BankPlan {
         let nb = func.blocks.len();
         let nv = func.vregs.len();
         let mut edge_weights: HashMap<(usize, usize), u64> = HashMap::new();
-        let mut main_anchor_w: HashMap<usize, u64> = HashMap::new();
+        let mut hard_main_anchor_w: HashMap<usize, u64> = HashMap::new();
+        let mut clean_call_anchor_w: HashMap<usize, u64> = HashMap::new();
         let mut first_gprs: Vec<SmallGprs> = vec![([VReg(0); 3], 0); nb];
         let mut last_gprs: Vec<SmallGprs> = vec![([VReg(0); 3], 0); nb];
 
@@ -130,7 +155,7 @@ impl BankPlan {
             let rv = uf.find(v.0 as usize);
             max_use_depth.entry(rv).or_insert(0);
             if loc.gpr_bank() == Some(RegBank::Main) {
-                *main_anchor_w.entry(rv).or_insert(0) += 1;
+                *hard_main_anchor_w.entry(rv).or_insert(0) += 1;
             }
         }
 
@@ -142,7 +167,11 @@ impl BankPlan {
             // Track touched vregs in this block for both loop-depth profiling and inner pressure.
             let mut bb_touched = BitSet::new(nv);
             let mut prev_gprs: SmallGprs = ([VReg(0); 3], 0);
-            let mut prev_was_main_anchor = bi == 0;
+            let mut prev_anchor = if bi == 0 {
+                MainAnchorKind::Hard
+            } else {
+                MainAnchorKind::None
+            };
 
             for inst in &bb.insts {
                 inst.for_each_use(|v| {
@@ -164,17 +193,20 @@ impl BankPlan {
                         .or_insert(depth);
                 });
 
-                if inst_is_main_anchor(func, inst) {
+                let anchor_kind = inst_main_anchor_kind(func, inst);
+                if anchor_kind != MainAnchorKind::None {
+                    let target_map = match anchor_kind {
+                        MainAnchorKind::Hard => &mut hard_main_anchor_w,
+                        MainAnchorKind::ShadowCleanCall => &mut clean_call_anchor_w,
+                        MainAnchorKind::None => unreachable!(),
+                    };
                     for &u in &prev_gprs.0[..prev_gprs.1] {
                         let ru = uf.find(u.0 as usize);
-                        *main_anchor_w.entry(ru).or_insert(0) = main_anchor_w
-                            .get(&ru)
-                            .copied()
-                            .unwrap_or(0)
-                            .saturating_add(w);
+                        *target_map.entry(ru).or_insert(0) =
+                            target_map.get(&ru).copied().unwrap_or(0).saturating_add(w);
                     }
                     prev_gprs = ([VReg(0); 3], 0);
-                    prev_was_main_anchor = true;
+                    prev_anchor = anchor_kind;
                     continue;
                 }
 
@@ -187,14 +219,16 @@ impl BankPlan {
                 if first_gprs[bi].1 == 0 {
                     first_gprs[bi] = cur_gprs;
                 }
-                if prev_was_main_anchor {
+                if prev_anchor != MainAnchorKind::None {
+                    let target_map = match prev_anchor {
+                        MainAnchorKind::Hard => &mut hard_main_anchor_w,
+                        MainAnchorKind::ShadowCleanCall => &mut clean_call_anchor_w,
+                        MainAnchorKind::None => unreachable!(),
+                    };
                     for &v in &cur_gprs.0[..cur_gprs.1] {
                         let rv = uf.find(v.0 as usize);
-                        *main_anchor_w.entry(rv).or_insert(0) = main_anchor_w
-                            .get(&rv)
-                            .copied()
-                            .unwrap_or(0)
-                            .saturating_add(w);
+                        *target_map.entry(rv).or_insert(0) =
+                            target_map.get(&rv).copied().unwrap_or(0).saturating_add(w);
                     }
                 }
                 for &u in &prev_gprs.0[..prev_gprs.1] {
@@ -209,7 +243,7 @@ impl BankPlan {
                     }
                 }
                 prev_gprs = cur_gprs;
-                prev_was_main_anchor = false;
+                prev_anchor = MainAnchorKind::None;
             }
 
             // Terminator effects on loop depth, temporal chain, and Main anchors.
@@ -252,7 +286,7 @@ impl BankPlan {
                 VmirTerm::Ret { .. } | VmirTerm::Reti => {
                     for &u in &prev_gprs.0[..prev_gprs.1] {
                         let ru = uf.find(u.0 as usize);
-                        *main_anchor_w.entry(ru).or_insert(0) = main_anchor_w
+                        *hard_main_anchor_w.entry(ru).or_insert(0) = hard_main_anchor_w
                             .get(&ru)
                             .copied()
                             .unwrap_or(0)
@@ -342,6 +376,16 @@ impl BankPlan {
             let pressure = max_carried_pressure.get(&r).copied().unwrap_or(0);
             if cdepth > udepth && pressure > MAIN_GPR_BYTE_SLOTS {
                 outer_carried_shadow.insert(r);
+            }
+        }
+
+        // Shadow-clean calls (`clobbers & SHADOW_ALL == 0`, e.g. `__aun_mul16`) preserve Alt
+        // registers completely; do not let them penalize outer-loop-carried values parked in Alt.
+        let mut main_anchor_w = hard_main_anchor_w;
+        for (r, cw) in clean_call_anchor_w {
+            if !outer_carried_shadow.contains(&r) {
+                let entry = main_anchor_w.entry(r).or_insert(0);
+                *entry = entry.saturating_add(cw);
             }
         }
 

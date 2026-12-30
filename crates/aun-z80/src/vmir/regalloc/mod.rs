@@ -346,23 +346,26 @@ pub(crate) fn candidates_for_class(
             }
         }
         RegClass::Gpr8 => {
+            // Pack short-lived 8-bit temps into `DE` (`E, D`) and `HL` (`L, H`) before touching
+            // `C`, and keep `B` strictly last so leaf callees preserve `BC`/`B` (`DJNZ`) via IPRA
+            // and 16-bit loop IVs keep `BC` free.
             for r in [
-                PhysReg8::C,
-                PhysReg8::B,
                 PhysReg8::E,
                 PhysReg8::D,
                 PhysReg8::L,
                 PhysReg8::H,
+                PhysReg8::C,
+                PhysReg8::B,
             ] {
                 out.push(PhysLoc::Reg8(r));
             }
             for r in [
-                PhysReg8::CAlt,
-                PhysReg8::BAlt,
                 PhysReg8::EAlt,
                 PhysReg8::DAlt,
                 PhysReg8::LAlt,
                 PhysReg8::HAlt,
+                PhysReg8::CAlt,
+                PhysReg8::BAlt,
             ] {
                 let loc = PhysLoc::Reg8(r);
                 if allow_shadow(loc) {
@@ -375,12 +378,12 @@ pub(crate) fn candidates_for_class(
                 out.push(PhysLoc::Reg8(PhysReg8::A));
             }
             for r in [
-                PhysReg8::C,
-                PhysReg8::B,
                 PhysReg8::E,
                 PhysReg8::D,
                 PhysReg8::L,
                 PhysReg8::H,
+                PhysReg8::C,
+                PhysReg8::B,
             ] {
                 out.push(PhysLoc::Reg8(r));
             }
@@ -391,12 +394,12 @@ pub(crate) fn candidates_for_class(
             // scratch GPR needed), leaving `A'` last because Z80 cannot move `A <-> A'` directly
             // without clobbering a main GPR or `push/pop af`.
             for r in [
-                PhysReg8::CAlt,
-                PhysReg8::BAlt,
                 PhysReg8::EAlt,
                 PhysReg8::DAlt,
                 PhysReg8::LAlt,
                 PhysReg8::HAlt,
+                PhysReg8::CAlt,
+                PhysReg8::BAlt,
                 PhysReg8::AAlt,
             ] {
                 let loc = PhysLoc::Reg8(r);
@@ -618,10 +621,49 @@ fn try_offload_ptr_to_index_for_spill(
         .map(|info| info.class.intersect(RegClass::Index16).is_none())
         .collect();
     let mut is_deref_ptr = vec![false; nv];
+    let mut deref_count = vec![0u32; nv];
     let mut read_w = vec![0u64; nv];
     let mut write_w = vec![0u64; nv];
     let mut max_depth = vec![0u32; nv];
     let mut own_overhead = vec![0u64; nv];
+
+    // Identify vregs carried live across at least one natural-loop back-edge (`u -> h` where `h`
+    // dominates `u`) and vregs live across any block boundary (`multi_block`), so single-block
+    // one-shot `disp == 0` pointers (`PairJoin`/`Add16` -> 1 `LoadInd8`/`StoreInd8`) are rejected.
+    let dominates = |h: usize, mut u: usize| -> bool {
+        if vcfg.idom[u].is_none() || vcfg.idom[h].is_none() {
+            return false;
+        }
+        loop {
+            if u == h {
+                return true;
+            }
+            let p = vcfg.idom[u].unwrap();
+            if p == u {
+                return false;
+            }
+            u = p;
+        }
+    };
+    let mut live_across_loop = vec![false; nv];
+    let mut multi_block = vec![false; nv];
+    for &bi in &vcfg.rpo {
+        for vi in liveness.live_in[bi].iter() {
+            multi_block[vi] = true;
+        }
+        for vi in liveness.live_out[bi].iter() {
+            multi_block[vi] = true;
+        }
+        for &si in &vcfg.succs[bi] {
+            if dominates(si, bi) {
+                for vi in liveness.live_in[si].iter() {
+                    if liveness.live_out[bi].contains(vi) {
+                        live_across_loop[vi] = true;
+                    }
+                }
+            }
+        }
+    }
 
     let is_index_loc = |loc: PhysLoc| matches!(loc, PhysLoc::Reg16(PhysReg16::IX | PhysReg16::IY));
     for &(v, loc) in &func.entry_params {
@@ -752,19 +794,26 @@ fn try_offload_ptr_to_index_for_spill(
                 VmirInst::Add16 { dst, lhs, .. } => {
                     let di = dst.0 as usize;
                     let li = lhs.0 as usize;
-                    if !illegal_for_index[di] && !illegal_for_index[li] {
+                    if !illegal_for_index[di]
+                        && !illegal_for_index[li]
+                        && !graph.adj.contains(di, li)
+                    {
                         union(&mut parent, di, li);
+                    } else {
+                        mov16_edges.push((di, li, w));
                     }
                     own_overhead[di] = own_overhead[di].saturating_add(4 * w);
                 }
                 VmirInst::LoadInd8 { base, disp: 0, .. } => {
                     let bi_v = base.0 as usize;
                     is_deref_ptr[bi_v] = true;
+                    deref_count[bi_v] = deref_count[bi_v].saturating_add(1);
                     own_overhead[bi_v] = own_overhead[bi_v].saturating_add(12 * w);
                 }
                 VmirInst::StoreInd8 { base, disp: 0, src } => {
                     let bi_v = base.0 as usize;
                     is_deref_ptr[bi_v] = true;
+                    deref_count[bi_v] = deref_count[bi_v].saturating_add(1);
                     let delta = if matches!(src, VOp8::Imm(_)) { 9 } else { 12 };
                     own_overhead[bi_v] = own_overhead[bi_v].saturating_add(delta * w);
                 }
@@ -778,6 +827,7 @@ fn try_offload_ptr_to_index_for_spill(
                 } => {
                     let bi_v = base.0 as usize;
                     is_deref_ptr[bi_v] = true;
+                    deref_count[bi_v] = deref_count[bi_v].saturating_add(1);
                     own_overhead[bi_v] = own_overhead[bi_v].saturating_add(12 * w);
                 }
                 VmirInst::Const16 { dst, .. }
@@ -885,7 +935,7 @@ fn try_offload_ptr_to_index_for_spill(
         )
     };
 
-    let mut best: Option<(i64, u64, usize)> = None;
+    let mut candidates: Vec<(i64, u64, usize)> = Vec::new();
     for r in 0..nv {
         let members = &comp_members[r];
         if members.is_empty() {
@@ -898,6 +948,17 @@ fn try_offload_ptr_to_index_for_spill(
             continue;
         }
         if members.iter().all(|&v| is_already_index(v)) {
+            continue;
+        }
+
+        // Reject single-block one-shot `disp == 0` pointers (`PairJoin`/`Add16` -> 1 deref) and
+        // per-iteration non-loop-carried pointers (`!live_across_loop`): promoting them pays
+        // `push; pop` (+17..25T) + `(ix+0)` (+12T) on every hit and can bloat `Const16` loops.
+        let comp_live_across_loop = members.iter().any(|&v| live_across_loop[v]);
+        let comp_multi_block = members.iter().any(|&v| multi_block[v]);
+        let comp_derefs: u32 = members.iter().map(|&v| deref_count[v]).sum();
+        let comp_max_depth = members.iter().map(|&v| max_depth[v]).max().unwrap_or(0);
+        if !comp_live_across_loop && (comp_max_depth > 0 || !comp_multi_block || comp_derefs <= 1) {
             continue;
         }
 
@@ -932,7 +993,6 @@ fn try_offload_ptr_to_index_for_spill(
         if inter_spills.is_empty() {
             continue;
         }
-        let comp_max_depth = members.iter().map(|&v| max_depth[v]).max().unwrap_or(0);
         let max_spill_depth = inter_spills.iter().map(|&(_, d, _)| d).max().unwrap_or(0);
         if comp_max_depth > max_spill_depth {
             continue;
@@ -963,26 +1023,57 @@ fn try_offload_ptr_to_index_for_spill(
             total_overhead = total_overhead.saturating_add(29);
         }
 
-        if total_benefit >= total_overhead {
+        if total_benefit > total_overhead {
             let gain = (total_benefit - total_overhead) as i64;
-            let cand = (gain, total_overhead, r);
-            if best.is_none_or(|prev| {
-                cand.0 > prev.0
-                    || (cand.0 == prev.0
-                        && (cand.1 < prev.1 || (cand.1 == prev.1 && cand.2 < prev.2)))
-            }) {
-                best = Some(cand);
-            }
+            candidates.push((gain, total_overhead, r));
         }
     }
 
-    let Some((_, _, chosen_r)) = best else {
+    if candidates.is_empty() {
         return false;
+    }
+    candidates.sort_unstable_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+
+    let total_spill_weight = |sp: &[VReg]| -> u64 {
+        sp.iter()
+            .map(|&v| {
+                let w = liveness.total_weight(v).max(1);
+                if liveness.is_rematerializable(v).is_some() {
+                    (w / 4).max(1)
+                } else {
+                    w
+                }
+            })
+            .sum()
     };
-    for &v in &comp_members[chosen_r] {
-        if let Some(inter) = func.vregs[v].class.intersect(RegClass::Index16) {
-            func.vregs[v].class = inter;
+    let orig_spill_w = total_spill_weight(spilled);
+
+    // Speculatively apply the top candidate(s) and verify via `color_graph` that total spill
+    // weight strictly decreases; otherwise roll back to original register classes.
+    for &(_, _, chosen_r) in candidates.iter().take(2) {
+        let saved_classes: Vec<(usize, RegClass)> = comp_members[chosen_r]
+            .iter()
+            .map(|&v| (v, func.vregs[v].class))
+            .collect();
+        for &v in &comp_members[chosen_r] {
+            if let Some(inter) = func.vregs[v].class.intersect(RegClass::Index16) {
+                func.vregs[v].class = inter;
+            }
+        }
+        let improved = match color_graph(func, vcfg, liveness, graph, cfg) {
+            Ok((_, new_spilled, _)) => total_spill_weight(&new_spilled) < orig_spill_w,
+            Err(_) => false,
+        };
+        if improved {
+            return true;
+        }
+        for (v, orig_cls) in saved_classes {
+            func.vregs[v].class = orig_cls;
         }
     }
-    true
+    false
 }

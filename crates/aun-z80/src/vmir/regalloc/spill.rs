@@ -76,15 +76,29 @@ pub(super) fn rewrite_spills(
 
     let nb = func.blocks.len();
     for bi in 0..nb {
-        // Compute exact `acc_live_before[ii]`, `acc_live_after[ii]`, `term_a_busy`, and
-        // `entry_a_busy` in O(I) via an incremental count of live unspilled `is_acc_class` vregs,
-        // plus which spilled defs are actually live after their defining instruction.
+        // Compute exact `acc_live_before[ii]`, `acc_live_after[ii]`, `hl_pinned_before[ii]`,
+        // `hl_pinned_after[ii]`, `term_*`, and `entry_*` in O(I) via incremental counts of live
+        // unspilled `Acc8` and `HL`-pinned vregs, plus which spilled defs are live after their def.
         let n_insts = func.blocks[bi].insts.len();
         let mut acc_live_before = vec![false; n_insts];
         let mut acc_live_after = vec![false; n_insts];
+        let mut hl_pinned_before = vec![false; n_insts];
+        let mut hl_pinned_after = vec![false; n_insts];
         let mut spilled_defs_live = vec![Vec::<VReg>::new(); n_insts];
         let is_unspilled_acc = |vi: usize| -> bool {
             !spill_set.contains(&VReg(vi as u32)) && is_acc_class(func.vregs[vi].class)
+        };
+        let is_unspilled_hl_pinned = |vi: usize| -> bool {
+            if spill_set.contains(&VReg(vi as u32)) {
+                return false;
+            }
+            let info = &func.vregs[vi];
+            class_occupies_hl(info.class)
+                || (info.unspillable
+                    && matches!(
+                        info.class,
+                        RegClass::Ptr16 | RegClass::Gpr16 | RegClass::Any16
+                    ))
         };
         let mut live = liveness.live_out[bi].clone();
         func.blocks[bi].term.for_each_def(|v| {
@@ -94,10 +108,13 @@ pub(super) fn rewrite_spills(
             live.insert(v.0 as usize);
         });
         let mut live_acc_count = live.iter().filter(|&vi| is_unspilled_acc(vi)).count();
+        let mut live_hl_count = live.iter().filter(|&vi| is_unspilled_hl_pinned(vi)).count();
         let term_a_busy = live_acc_count > 0;
+        let term_hl_busy = live_hl_count > 0;
         for ii in (0..n_insts).rev() {
             let inst = &func.blocks[bi].insts[ii];
             acc_live_after[ii] = live_acc_count > 0;
+            hl_pinned_after[ii] = live_hl_count > 0;
             inst.for_each_def(|v| {
                 if slot_map.contains_key(&v) && live.contains(v.0 as usize) {
                     spilled_defs_live[ii].push(v);
@@ -105,41 +122,63 @@ pub(super) fn rewrite_spills(
             });
             inst.for_each_def(|v| {
                 let vi = v.0 as usize;
-                if live.remove(vi) && is_unspilled_acc(vi) {
-                    live_acc_count -= 1;
+                if live.remove(vi) {
+                    if is_unspilled_acc(vi) {
+                        live_acc_count -= 1;
+                    }
+                    if is_unspilled_hl_pinned(vi) {
+                        live_hl_count -= 1;
+                    }
                 }
             });
             inst.for_each_use(|v| {
                 let vi = v.0 as usize;
-                if live.insert(vi) && is_unspilled_acc(vi) {
-                    live_acc_count += 1;
+                if live.insert(vi) {
+                    if is_unspilled_acc(vi) {
+                        live_acc_count += 1;
+                    }
+                    if is_unspilled_hl_pinned(vi) {
+                        live_hl_count += 1;
+                    }
                 }
             });
             acc_live_before[ii] = live_acc_count > 0;
+            hl_pinned_before[ii] = live_hl_count > 0;
         }
         let entry_a_busy = live_acc_count > 0;
+        let entry_hl_busy = live_hl_count > 0;
 
         let old_insts = std::mem::take(&mut func.blocks[bi].insts);
         let mut new_insts = Vec::with_capacity(old_insts.len() + 8);
 
         if bi == 0 {
-            for &(_, _, tmp, sid, w) in &entry_spills {
+            for (ei, &(_, _, tmp, sid, w)) in entry_spills.iter().enumerate() {
                 let t_cls = func.vregs[tmp.0 as usize].class;
                 let via_ptr = entry_a_busy && w == VRegWidth::W8 && !is_acc_class(t_cls);
-                emit_spill_store(func, &mut new_insts, tmp, sid, w, via_ptr);
+                let hl_busy = entry_hl_busy
+                    || class_occupies_hl(t_cls)
+                    || entry_spills[ei + 1..].iter().any(|&(_, _, t2, _, _)| {
+                        class_occupies_hl(func.vregs[t2.0 as usize].class)
+                    });
+                emit_spill_store(func, &mut new_insts, tmp, sid, w, via_ptr, hl_busy);
             }
         }
 
+        // Track unspilled vregs holding a fresh copy of `FrameSlot(sid, 0)` with no intervening
+        // writes so `LoadFrame(sid) -> Mov -> StoreFrame(sid)` no-op stores are skipped.
+        let mut loaded_from_slot: HashMap<VReg, (FrameSlotId, VRegWidth)> = HashMap::new();
         let mut in_volatile = 0usize;
         for (ii, mut inst) in old_insts.into_iter().enumerate() {
             match inst {
                 VmirInst::VolatileBegin => {
                     in_volatile = in_volatile.saturating_add(1);
+                    loaded_from_slot.clear();
                     new_insts.push(inst);
                     continue;
                 }
                 VmirInst::VolatileEnd => {
                     in_volatile = in_volatile.saturating_sub(1);
+                    loaded_from_slot.clear();
                     new_insts.push(inst);
                     continue;
                 }
@@ -156,6 +195,128 @@ pub(super) fn rewrite_spills(
                 continue;
             }
 
+            // Skip literal self-slot `Mov` (`slot[sid] = slot[sid]`) no-ops.
+            if in_volatile == 0
+                && let VmirInst::Mov8 { dst, src } | VmirInst::Mov16 { dst, src } = inst
+                && let Some(&dsid) = slot_map.get(&dst)
+                && slot_map.get(&src) == Some(&dsid)
+            {
+                continue;
+            }
+
+            // Dead-half `PairSplit { hi, lo, src }` on a spilled W16 slot: emit a single 1-byte
+            // `LoadFrame8 { offset: 0 | 1 }` directly instead of reloading all 16 bits.
+            if in_volatile == 0
+                && let VmirInst::PairSplit { hi, lo, src } = inst
+                && let Some(&sid) = slot_map.get(&src)
+            {
+                let hi_dead = use_counts.get(&hi).copied().unwrap_or(0) == 0;
+                let lo_dead = use_counts.get(&lo).copied().unwrap_or(0) == 0;
+                if hi_dead && lo_dead {
+                    loaded_from_slot.remove(&hi);
+                    loaded_from_slot.remove(&lo);
+                    continue;
+                }
+                if hi_dead || (lo_dead && func.frame_slots[sid.0 as usize].size >= 2) {
+                    let (live_dst, byte_off) = if hi_dead { (lo, 0i16) } else { (hi, 1i16) };
+                    loaded_from_slot.remove(&hi);
+                    loaded_from_slot.remove(&lo);
+                    let live_cls = func.vregs[live_dst.0 as usize].class;
+                    let dst_spilled = spill_set.contains(&live_dst);
+                    let target_dst = if dst_spilled {
+                        func.new_unspillable_vreg(live_cls)
+                    } else {
+                        live_dst
+                    };
+                    let via_ptr = acc_live_before[ii] && !is_acc_class(live_cls);
+                    let hl_busy = hl_pinned_before[ii] || class_occupies_hl(live_cls);
+                    emit_spill_load_at(
+                        func,
+                        &mut new_insts,
+                        target_dst,
+                        sid,
+                        byte_off,
+                        VRegWidth::W8,
+                        via_ptr,
+                        hl_busy,
+                    );
+                    if dst_spilled
+                        && spilled_defs_live[ii].contains(&live_dst)
+                        && let Some(&dst_sid) = slot_map.get(&live_dst)
+                        && !(dst_sid == sid && byte_off == 0)
+                    {
+                        let store_via_ptr = acc_live_after[ii] && !is_acc_class(live_cls);
+                        let store_hl_busy = hl_pinned_after[ii] || class_occupies_hl(live_cls);
+                        emit_spill_store(
+                            func,
+                            &mut new_insts,
+                            target_dst,
+                            dst_sid,
+                            VRegWidth::W8,
+                            store_via_ptr,
+                            store_hl_busy,
+                        );
+                        loaded_from_slot.retain(|_, &mut (s, _)| s != dst_sid);
+                    }
+                    continue;
+                }
+            }
+
+            let orig_load_frame_slot: Option<(FrameSlotId, VRegWidth)> = match inst {
+                VmirInst::LoadFrame8 {
+                    slot, offset: 0, ..
+                } => Some((slot, VRegWidth::W8)),
+                VmirInst::LoadFrame16 {
+                    slot, offset: 0, ..
+                } => Some((slot, VRegWidth::W16)),
+                VmirInst::Mov8 { src, .. } => loaded_from_slot
+                    .get(&src)
+                    .copied()
+                    .filter(|&(_, w)| w == VRegWidth::W8),
+                VmirInst::Mov16 { src, .. } => loaded_from_slot
+                    .get(&src)
+                    .copied()
+                    .filter(|&(_, w)| w == VRegWidth::W16),
+                _ => None,
+            };
+            let orig_unspilled_load_dst: Option<(VReg, FrameSlotId, VRegWidth)> = match inst {
+                VmirInst::LoadFrame8 {
+                    dst,
+                    slot,
+                    offset: 0,
+                } if !spill_set.contains(&dst) => Some((dst, slot, VRegWidth::W8)),
+                VmirInst::LoadFrame16 {
+                    dst,
+                    slot,
+                    offset: 0,
+                } if !spill_set.contains(&dst) => Some((dst, slot, VRegWidth::W16)),
+                VmirInst::Mov8 { dst, .. } if !spill_set.contains(&dst) => {
+                    orig_load_frame_slot.map(|(s, w)| (dst, s, w))
+                }
+                VmirInst::Mov16 { dst, .. } if !spill_set.contains(&dst) => {
+                    orig_load_frame_slot.map(|(s, w)| (dst, s, w))
+                }
+                _ => None,
+            };
+            let inst_clobbers_all_slots = matches!(
+                inst,
+                VmirInst::StoreMem8 { .. }
+                    | VmirInst::StoreMem16 { .. }
+                    | VmirInst::StoreInd8 { .. }
+                    | VmirInst::StoreInd16 { .. }
+                    | VmirInst::Call { .. }
+                    | VmirInst::CallInd { .. }
+                    | VmirInst::InlineAsm { .. }
+                    | VmirInst::Ldi
+                    | VmirInst::Ldir
+            );
+            let inst_stored_frame_slot = match inst {
+                VmirInst::StoreFrame8 { slot, .. } | VmirInst::StoreFrame16 { slot, .. } => {
+                    Some(slot)
+                }
+                _ => None,
+            };
+
             // Special fast Z80 folding: `Alu8 { lhs, rhs: VOp8::VReg(v) }` with spilled or
             // global-remat `v != lhs` folds directly into `Imm(k)` / `FrameAddr`/`Const16` + `(hl)`.
             if let VmirInst::Alu8 {
@@ -166,10 +327,15 @@ pub(super) fn rewrite_spills(
                 && let VOp8::VReg(rv) = *rhs
                 && rv != *lhs
             {
+                let ptr_cls = if hl_pinned_before[ii] {
+                    RegClass::Ptr16
+                } else {
+                    RegClass::Hl16
+                };
                 if let Some(RematOp::Const8(k)) = remat_map.get(&rv) {
                     *rhs = VOp8::Imm(*k);
                 } else if let Some(RematOp::LoadMem8(sym)) = remat_map.get(&rv) {
-                    let v_ptr = func.new_unspillable_vreg(RegClass::Ptr16);
+                    let v_ptr = func.new_unspillable_vreg(ptr_cls);
                     new_insts.push(VmirInst::Const16 {
                         dst: v_ptr,
                         val: sym.clone(),
@@ -179,7 +345,7 @@ pub(super) fn rewrite_spills(
                         disp: 0,
                     };
                 } else if let Some(&sid) = slot_map.get(&rv) {
-                    let v_ptr = func.new_unspillable_vreg(RegClass::Ptr16);
+                    let v_ptr = func.new_unspillable_vreg(ptr_cls);
                     new_insts.push(VmirInst::FrameAddr {
                         dst: v_ptr,
                         slot: sid,
@@ -211,12 +377,18 @@ pub(super) fn rewrite_spills(
             for u in spilled_uses {
                 let u_cls = func.vregs[u.0 as usize].class;
                 let u_w = func.vregs[u.0 as usize].width;
+                let hl_busy = hl_pinned_before[ii]
+                    || inst_other_operand_occupies_hl(func, &inst, Some(u))
+                    || use_repl.values().any(|&t| {
+                        let c = func.vregs[t.0 as usize].class;
+                        class_occupies_hl(c) || c == RegClass::Ptr16
+                    });
                 let tmp = func.new_unspillable_vreg(u_cls);
                 if let Some(op) = remat_map.get(&u) {
-                    emit_remat(func, &mut new_insts, tmp, op, a_busy);
+                    emit_remat(func, &mut new_insts, tmp, op, a_busy, hl_busy);
                 } else if let Some(&sid) = slot_map.get(&u) {
                     let via_ptr = a_busy && u_w == VRegWidth::W8 && !is_acc_class(u_cls);
-                    emit_spill_load(func, &mut new_insts, tmp, sid, u_w, via_ptr);
+                    emit_spill_load_at(func, &mut new_insts, tmp, sid, 0, u_w, via_ptr, hl_busy);
                 }
                 use_repl.insert(u, tmp);
             }
@@ -242,6 +414,9 @@ pub(super) fn rewrite_spills(
             let mut def_stores: Vec<(u8, u32, VReg, FrameSlotId, VRegWidth)> = Vec::new();
             let mut defs_list = Vec::new();
             inst.for_each_def(|d| defs_list.push(d));
+            for &d in &defs_list {
+                loaded_from_slot.remove(&d);
+            }
             for d in defs_list {
                 if spill_set.contains(&d) && !def_repl.contains_key(&d) {
                     let sid = slot_map.get(&d).copied();
@@ -255,6 +430,7 @@ pub(super) fn rewrite_spills(
                     def_repl.insert(d, tmp);
                     if let Some(sid) = sid
                         && spilled_defs_live[ii].contains(&d)
+                        && !(in_volatile == 0 && orig_load_frame_slot == Some((sid, d_w)))
                     {
                         def_stores.push((store_bucket(d_cls, d_w), d.0, tmp, sid, d_w));
                     }
@@ -265,10 +441,31 @@ pub(super) fn rewrite_spills(
             new_insts.push(inst);
 
             def_stores.sort_unstable_by_key(|&(bucket, d_id, _, _, _)| (bucket, d_id));
-            for (_, _, tmp, sid, w) in def_stores {
+            for (si, &(_, _, tmp, sid, w)) in def_stores.iter().enumerate() {
                 let t_cls = func.vregs[tmp.0 as usize].class;
                 let via_ptr = acc_live_after[ii] && w == VRegWidth::W8 && !is_acc_class(t_cls);
-                emit_spill_store(func, &mut new_insts, tmp, sid, w, via_ptr);
+                let hl_busy = hl_pinned_after[ii]
+                    || class_occupies_hl(t_cls)
+                    || def_stores[si + 1..].iter().any(|&(_, _, t2, _, _)| {
+                        class_occupies_hl(func.vregs[t2.0 as usize].class)
+                    });
+                emit_spill_store(func, &mut new_insts, tmp, sid, w, via_ptr, hl_busy);
+            }
+
+            if inst_clobbers_all_slots {
+                loaded_from_slot.clear();
+            } else {
+                if let Some(ss) = inst_stored_frame_slot {
+                    loaded_from_slot.retain(|_, &mut (s, _)| s != ss);
+                }
+                for &(_, _, _, sid, _) in &def_stores {
+                    loaded_from_slot.retain(|_, &mut (s, _)| s != sid);
+                }
+                if in_volatile == 0
+                    && let Some((dst, sid, w)) = orig_unspilled_load_dst
+                {
+                    loaded_from_slot.insert(dst, (sid, w));
+                }
             }
         }
 
@@ -333,12 +530,27 @@ pub(super) fn rewrite_spills(
         for u in spilled_term_uses {
             let u_cls = func.vregs[u.0 as usize].class;
             let u_w = func.vregs[u.0 as usize].width;
+            let mut term_other_hl = false;
+            func.blocks[bi].term.for_each_use(|v| {
+                if v != u {
+                    let c = func.vregs[v.0 as usize].class;
+                    if class_occupies_hl(c) || c == RegClass::Ptr16 {
+                        term_other_hl = true;
+                    }
+                }
+            });
+            let hl_busy = term_hl_busy
+                || term_other_hl
+                || term_repl.values().any(|&t| {
+                    let c = func.vregs[t.0 as usize].class;
+                    class_occupies_hl(c) || c == RegClass::Ptr16
+                });
             let tmp = func.new_unspillable_vreg(u_cls);
             if let Some(op) = remat_map.get(&u) {
-                emit_remat(func, &mut new_insts, tmp, op, term_a_busy);
+                emit_remat(func, &mut new_insts, tmp, op, term_a_busy, hl_busy);
             } else if let Some(&sid) = slot_map.get(&u) {
                 let via_ptr = term_a_busy && u_w == VRegWidth::W8 && !is_acc_class(u_cls);
-                emit_spill_load(func, &mut new_insts, tmp, sid, u_w, via_ptr);
+                emit_spill_load_at(func, &mut new_insts, tmp, sid, 0, u_w, via_ptr, hl_busy);
             }
             term_repl.insert(u, tmp);
         }
@@ -401,12 +613,42 @@ fn store_bucket(class: RegClass, width: VRegWidth) -> u8 {
     }
 }
 
+fn class_occupies_hl(class: RegClass) -> bool {
+    matches!(
+        class,
+        RegClass::Hl16
+            | RegClass::Fixed16(PhysReg16::HL | PhysReg16::HLAlt)
+            | RegClass::Fixed8(PhysReg8::H | PhysReg8::L | PhysReg8::HAlt | PhysReg8::LAlt)
+    )
+}
+
+fn inst_other_operand_occupies_hl(
+    func: &VmirFunction,
+    inst: &VmirInst,
+    skip_v: Option<VReg>,
+) -> bool {
+    let mut occupied = false;
+    let check = |v: VReg, occupied: &mut bool| {
+        if Some(v) == skip_v {
+            return;
+        }
+        let c = func.vregs[v.0 as usize].class;
+        if class_occupies_hl(c) || c == RegClass::Ptr16 {
+            *occupied = true;
+        }
+    };
+    inst.for_each_use(|v| check(v, &mut occupied));
+    inst.for_each_def(|v| check(v, &mut occupied));
+    occupied
+}
+
 fn emit_remat(
     func: &mut VmirFunction,
     out: &mut Vec<VmirInst>,
     dst: VReg,
     op: &RematOp,
     a_busy: bool,
+    hl_busy: bool,
 ) {
     match op {
         RematOp::Const8(val) => out.push(VmirInst::Const8 { dst, val: *val }),
@@ -426,7 +668,12 @@ fn emit_remat(
                     addr: addr.clone(),
                 });
             } else if a_busy {
-                let ptr = func.new_unspillable_vreg(RegClass::Ptr16);
+                let ptr_cls = if hl_busy {
+                    RegClass::Ptr16
+                } else {
+                    RegClass::Hl16
+                };
+                let ptr = func.new_unspillable_vreg(ptr_cls);
                 out.push(VmirInst::Const16 {
                     dst: ptr,
                     val: addr.clone(),
@@ -452,33 +699,33 @@ fn emit_remat(
     }
 }
 
-fn emit_spill_load(
+#[allow(clippy::too_many_arguments)]
+fn emit_spill_load_at(
     func: &mut VmirFunction,
     out: &mut Vec<VmirInst>,
     dst: VReg,
     slot: FrameSlotId,
+    offset: i16,
     width: VRegWidth,
     via_ptr: bool,
+    hl_busy: bool,
 ) {
     match width {
-        VRegWidth::W16 => out.push(VmirInst::LoadFrame16 {
-            dst,
-            slot,
-            offset: 0,
-        }),
+        VRegWidth::W16 => out.push(VmirInst::LoadFrame16 { dst, slot, offset }),
         VRegWidth::W8 => {
             if is_acc_class(func.vregs[dst.0 as usize].class) {
-                out.push(VmirInst::LoadFrame8 {
-                    dst,
-                    slot,
-                    offset: 0,
-                });
+                out.push(VmirInst::LoadFrame8 { dst, slot, offset });
             } else if via_ptr {
-                let ptr = func.new_unspillable_vreg(RegClass::Ptr16);
+                let ptr_cls = if hl_busy {
+                    RegClass::Ptr16
+                } else {
+                    RegClass::Hl16
+                };
+                let ptr = func.new_unspillable_vreg(ptr_cls);
                 out.push(VmirInst::FrameAddr {
                     dst: ptr,
                     slot,
-                    offset: 0,
+                    offset,
                 });
                 out.push(VmirInst::LoadInd8 {
                     dst,
@@ -490,7 +737,7 @@ fn emit_spill_load(
                 out.push(VmirInst::LoadFrame8 {
                     dst: acc,
                     slot,
-                    offset: 0,
+                    offset,
                 });
                 out.push(VmirInst::Mov8 { dst, src: acc });
             }
@@ -505,6 +752,7 @@ fn emit_spill_store(
     slot: FrameSlotId,
     width: VRegWidth,
     via_ptr: bool,
+    hl_busy: bool,
 ) {
     match width {
         VRegWidth::W16 => out.push(VmirInst::StoreFrame16 {
@@ -520,7 +768,12 @@ fn emit_spill_store(
                     src,
                 });
             } else if via_ptr {
-                let ptr = func.new_unspillable_vreg(RegClass::Ptr16);
+                let ptr_cls = if hl_busy {
+                    RegClass::Ptr16
+                } else {
+                    RegClass::Hl16
+                };
+                let ptr = func.new_unspillable_vreg(ptr_cls);
                 out.push(VmirInst::FrameAddr {
                     dst: ptr,
                     slot,
@@ -684,5 +937,102 @@ fn rewrite_inst_vregs(
         | VmirInst::Nop
         | VmirInst::VolatileBegin
         | VmirInst::VolatileEnd => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::RegAllocStats;
+    use super::*;
+
+    #[test]
+    fn dead_half_pairsplit_emits_single_load_frame8_and_skips_noop_self_store() {
+        let mut f = VmirFunction::new(200, "spill_opts", "spill_opts");
+        let w_slot = f.new_frame_slot(2, FrameSlotKind::Local(0), "w", false);
+        let b_slot = f.new_frame_slot(1, FrameSlotKind::Local(1), "b", false);
+
+        let v_w = f.new_vreg(RegClass::Any16);
+        f.vregs[v_w.0 as usize].home_slot = Some(w_slot);
+        let v_hi = f.new_vreg(RegClass::Acc8);
+        let v_lo_dead = f.new_vreg(RegClass::Any8);
+
+        let v_b = f.new_vreg(RegClass::Acc8);
+        f.vregs[v_b.0 as usize].home_slot = Some(b_slot);
+        let v_sum = f.new_vreg(RegClass::Acc8);
+
+        f.blocks = vec![VmirBlock {
+            id: VBlockId(0),
+            label: None,
+            insts: vec![
+                // Self-slot load of spilled `v_b` must NOT emit a redundant `StoreFrame8(b_slot)`.
+                VmirInst::LoadFrame8 {
+                    dst: v_b,
+                    slot: b_slot,
+                    offset: 0,
+                },
+                VmirInst::LoadFrame16 {
+                    dst: v_w,
+                    slot: w_slot,
+                    offset: 0,
+                },
+                // `v_lo_dead` is never used -> must reload ONLY high byte via `LoadFrame8(offset: 1)`.
+                VmirInst::PairSplit {
+                    hi: v_hi,
+                    lo: v_lo_dead,
+                    src: v_w,
+                },
+                VmirInst::Alu8 {
+                    op: AluOp8::Add,
+                    dst: Some(v_sum),
+                    lhs: v_hi,
+                    rhs: VOp8::VReg(v_b),
+                },
+            ],
+            term: VmirTerm::Ret {
+                cond: None,
+                vals: vec![(v_sum, PhysLoc::Reg8(PhysReg8::A))],
+            },
+        }];
+
+        let vcfg = VmirCfg::build(&f);
+        let liveness = VmirLiveness::compute(&f, &vcfg);
+        let mut stats = RegAllocStats::default();
+        rewrite_spills(&mut f, &vcfg, &liveness, &[v_w, v_b], &mut stats).expect("rewrite_spills");
+
+        let insts = &f.blocks[0].insts;
+        assert!(
+            !insts
+                .iter()
+                .any(|i| matches!(i, VmirInst::StoreFrame8 { slot, .. } if *slot == b_slot)),
+            "must skip redundant StoreFrame8 after LoadFrame8 of same slot: {insts:?}"
+        );
+        assert!(
+            !insts
+                .iter()
+                .any(|i| matches!(i, VmirInst::PairSplit { .. })),
+            "dead-half PairSplit on spilled W16 must lower directly to 1-byte load: {insts:?}"
+        );
+        assert!(
+            insts.iter().any(|i| matches!(
+                i,
+                VmirInst::LoadFrame8 {
+                    slot,
+                    offset: 1,
+                    ..
+                } if *slot == w_slot
+            )),
+            "expected single-byte LoadFrame8(w_slot, offset: 1) for live high half: {insts:?}"
+        );
+        // Folded `Alu8` rhs `FrameAddr` temporary must be `Hl16` (not `Ptr16` / `IX`!).
+        let frame_addr_dst = insts.iter().find_map(|i| match *i {
+            VmirInst::FrameAddr { dst, slot, .. } if slot == b_slot => Some(dst),
+            _ => None,
+        });
+        let dst = frame_addr_dst.expect("expected folded FrameAddr for Alu8 spilled rhs");
+        assert_eq!(
+            f.vregs[dst.0 as usize].class,
+            RegClass::Hl16,
+            "folded Alu8 FrameAddr temp must use Hl16 when HL is free"
+        );
     }
 }

@@ -26,11 +26,29 @@ pub fn compute_fn_clobbers_with_overrides(
         .target
         .as_ref()
         .is_some_and(|t| t.reserved_regs.iter().any(|r| r.eq_ignore_ascii_case("iy")));
-    let on_swap_fn_id = program
-        .target
-        .as_ref()
-        .and_then(|t| t.on_swap_fn.as_deref())
-        .and_then(|name| program.functions.iter().position(|f| f.name == name));
+    let mut on_swap_fn_ids: Vec<usize> = Vec::new();
+    let mut on_swap_ext_clobbers = RegMask::NONE;
+    if let Some(target) = &program.target {
+        let mut collect_swap_name = |name: &str| {
+            if let Some(pos) = program.functions.iter().position(|f| f.name == name) {
+                if !on_swap_fn_ids.contains(&pos) {
+                    on_swap_fn_ids.push(pos);
+                }
+            } else if let Some(ef) = program.externs.iter().find(|e| e.name == name) {
+                on_swap_ext_clobbers =
+                    on_swap_ext_clobbers.union(crate::regalloc::extern_clobber_mask(ef));
+            }
+        };
+        if let Some(swap_name) = target.on_swap_fn.as_deref() {
+            collect_swap_name(swap_name);
+        } else {
+            for slot in &target.overlay_slots {
+                if let Some(load_name) = slot.load_fn.as_deref() {
+                    collect_swap_name(load_name);
+                }
+            }
+        }
+    }
 
     for (i, func) in program.functions.iter().enumerate() {
         let param_clobbers = incoming_reg_param_clobbers(program, func, &fns[i]);
@@ -43,7 +61,8 @@ pub fn compute_fn_clobbers_with_overrides(
                 program,
                 func,
                 iy_reserved,
-                on_swap_fn_id,
+                &on_swap_fn_ids,
+                on_swap_ext_clobbers,
                 &mut clobbers[i],
                 &mut callees[i],
             );
@@ -103,7 +122,8 @@ pub fn compute_fn_clobbers_with_overrides(
             program,
             func,
             iy_reserved,
-            on_swap_fn_id,
+            &on_swap_fn_ids,
+            on_swap_ext_clobbers,
             &mut clobbers[i],
             &mut callees[i],
         );
@@ -175,7 +195,8 @@ fn collect_fn_callees_and_indirect_clobbers(
     program: &IrProgram,
     func: &IrFunction,
     iy_reserved: bool,
-    on_swap_fn_id: Option<usize>,
+    on_swap_fn_ids: &[usize],
+    on_swap_ext_clobbers: RegMask,
     clobbers: &mut RegMask,
     callees: &mut BTreeSet<usize>,
 ) {
@@ -194,9 +215,9 @@ fn collect_fn_callees_and_indirect_clobbers(
                 IrInst::StateDispatch {
                     machine_id, method, ..
                 } => {
-                    if !iy_reserved {
-                        *clobbers = clobbers.union(RegMask::IY);
-                    }
+                    // Z80 vtable dispatch uses `push de; ret` and SMC uses `jp target` (never `IY`):
+                    // exact clobbers (including `IY` if any state method uses it) propagate from the
+                    // implementing methods via `callees` and any naked state method declarations.
                     if let Some(m) = program.machines.get(*machine_id as usize) {
                         for st in &m.states {
                             if let Some(&mid) = st.methods.get(method) {
@@ -204,11 +225,22 @@ fn collect_fn_callees_and_indirect_clobbers(
                             }
                         }
                     }
+                    if let Some(naked_map) = program
+                        .naked_state_methods
+                        .get(&(*machine_id, method.clone()))
+                    {
+                        for &eid in naked_map.values() {
+                            if let Some(ef) = program.externs.get(eid as usize) {
+                                *clobbers =
+                                    clobbers.union(crate::regalloc::extern_clobber_mask(ef));
+                            }
+                        }
+                    }
                 }
                 IrInst::StateTransition { machine_id, .. } => {
-                    if !iy_reserved {
-                        *clobbers = clobbers.union(RegMask::IY);
-                    }
+                    // Neither VMIR (`vmir/isel/hsm.rs`) nor legacy (`codegen/inst/state_pool.rs`,
+                    // `codegen/runtime/smc_swap.rs`) touches `IY` in transition glue itself; exact
+                    // hook and overlay-swap clobbers propagate from `on_enter`/`on_exit`/swap callees.
                     if let Some(m) = program.machines.get(*machine_id as usize) {
                         for st in &m.states {
                             if let Some(eid) = st.on_enter {
@@ -219,9 +251,10 @@ fn collect_fn_callees_and_indirect_clobbers(
                             }
                         }
                     }
-                    if let Some(swap_id) = on_swap_fn_id {
+                    for &swap_id in on_swap_fn_ids {
                         callees.insert(swap_id);
                     }
+                    *clobbers = clobbers.union(on_swap_ext_clobbers);
                 }
                 _ => {}
             }
@@ -271,5 +304,89 @@ mod tests {
                 clob[ci]
             );
         }
+    }
+
+    #[test]
+    fn hsm_state_dispatch_and_transition_propagate_exact_iy_clobbers() {
+        let src = r#"
+            machine Lamp {
+                state Off;
+                state On;
+                transitions {
+                    Off -> On;
+                    On -> Off;
+                }
+                on Off {
+                    fn on_enter(&mut self) {}
+                    fn on_exit(&mut self) {}
+                    fn tick(&mut self) -> u8 {
+                        goto On;
+                        0u8
+                    }
+                }
+                on On {
+                    fn on_enter(&mut self) {}
+                    fn on_exit(&mut self) {}
+                    fn tick(&mut self) -> u8 { 1u8 }
+                }
+                initial Off;
+            }
+            #[inline(never)]
+            fn drive(m: &mut Lamp) -> u8 {
+                m.tick()
+            }
+            pub fn main() -> u8 {
+                let mut m = Lamp::new();
+                drive(&mut m)
+            }
+        "#;
+        let prog = aun_front::compile_str(0, src).expect("front");
+        let pa = ProgramAnalysis::analyze(&prog);
+        let drive_i = prog
+            .functions
+            .iter()
+            .position(|f| f.name == "drive")
+            .expect("drive");
+        let tick_off_i = prog
+            .functions
+            .iter()
+            .position(|f| f.name.contains("Off") && f.name.contains("tick"))
+            .expect("Off::tick");
+        let tick_on_i = prog
+            .functions
+            .iter()
+            .position(|f| f.name.contains("On") && f.name.contains("tick"))
+            .expect("On::tick");
+
+        // All VMIR overrides clean of IY: neither StateDispatch (`drive`) nor StateTransition
+        // (`Off::tick`) spuriously adds IY.
+        let mut clean_overrides = HashMap::new();
+        for f in &prog.functions {
+            clean_overrides.insert(f.id, RegMask::A.union(RegMask::HL));
+        }
+        let clean_clob = compute_fn_clobbers_with_overrides(&prog, &pa.fns, &clean_overrides);
+        assert!(
+            !clean_clob[tick_off_i].contains(RegMask::IY),
+            "IY-clean StateTransition must not spuriously clobber IY: {:?}",
+            clean_clob[tick_off_i]
+        );
+        assert!(
+            !clean_clob[drive_i].contains(RegMask::IY),
+            "IY-clean StateDispatch must not spuriously clobber IY: {:?}",
+            clean_clob[drive_i]
+        );
+
+        // When an implementing state method actually clobbers IY, IPRA propagates it to `drive`.
+        let mut dirty_overrides = clean_overrides;
+        dirty_overrides.insert(
+            prog.functions[tick_on_i].id,
+            RegMask::A.union(RegMask::HL).union(RegMask::IY),
+        );
+        let dirty_clob = compute_fn_clobbers_with_overrides(&prog, &pa.fns, &dirty_overrides);
+        assert!(
+            dirty_clob[drive_i].contains(RegMask::IY),
+            "StateDispatch must propagate implementing method's IY clobber: {:?}",
+            dirty_clob[drive_i]
+        );
     }
 }

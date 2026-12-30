@@ -4,8 +4,120 @@ use super::super::liveness::{InterferenceGraph, SparseAdj, VmirCfg, VmirLiveness
 use super::super::*;
 use super::bank_plan::BankPlan;
 use super::{PhysLocCandidates, RegAllocConfig, candidates_for_class};
-use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::cmp::{Ordering, Reverse};
+use std::collections::{HashMap, VecDeque};
+
+#[inline]
+fn is_gpr16_only_class(c: RegClass) -> bool {
+    matches!(
+        c,
+        RegClass::Hl16
+            | RegClass::BcDe16
+            | RegClass::Gpr16
+            | RegClass::Fixed16(
+                PhysReg16::BC
+                    | PhysReg16::DE
+                    | PhysReg16::HL
+                    | PhysReg16::BCAlt
+                    | PhysReg16::DEAlt
+                    | PhysReg16::HLAlt
+            )
+    )
+}
+
+#[inline]
+fn is_idx_loc(loc: PhysLoc) -> bool {
+    matches!(loc, PhysLoc::Reg16(PhysReg16::IX | PhysReg16::IY))
+}
+
+#[inline]
+fn expand_to_pair_mask(m: RegMask) -> RegMask {
+    let mut out = m;
+    for pair in [
+        RegMask::BC,
+        RegMask::DE,
+        RegMask::HL,
+        RegMask::BC_ALT,
+        RegMask::DE_ALT,
+        RegMask::HL_ALT,
+    ] {
+        if m.intersects(pair) {
+            out = out.union(pair);
+        }
+    }
+    out
+}
+
+/// Computes per-block weights discounting conditional arms inside loops that do not execute on
+/// every iteration (i.e. blocks in natural loop `L(h)` that fail to dominate all latches of `h`,
+/// which is equivalent to not post-dominating `h` along paths to loop back-edges).
+fn compute_eff_block_weights(vcfg: &VmirCfg) -> Vec<u64> {
+    let nb = vcfg.loop_depth.len();
+    let mut eff_w: Vec<u64> = (0..nb).map(|bi| vcfg.block_weight(bi)).collect();
+    if nb == 0 || !vcfg.loop_depth.iter().any(|&d| d > 0) {
+        return eff_w;
+    }
+
+    let dominates = |h: usize, mut u: usize| -> bool {
+        if vcfg.idom[u].is_none() || vcfg.idom[h].is_none() {
+            return false;
+        }
+        loop {
+            if u == h {
+                return true;
+            }
+            let p = vcfg.idom[u].unwrap();
+            if p == u {
+                return false;
+            }
+            u = p;
+        }
+    };
+
+    let mut latches_by_hdr: Vec<Vec<usize>> = vec![Vec::new(); nb];
+    for &u in &vcfg.rpo {
+        for &h in &vcfg.succs[u] {
+            if dominates(h, u) {
+                latches_by_hdr[h].push(u);
+            }
+        }
+    }
+
+    let mut in_loop = vec![false; nb];
+    let mut members: Vec<usize> = Vec::new();
+    let mut wl: VecDeque<usize> = VecDeque::new();
+    for (h, latches) in latches_by_hdr.iter().enumerate() {
+        if latches.is_empty() {
+            continue;
+        }
+        members.clear();
+        in_loop[h] = true;
+        members.push(h);
+        for &latch in latches {
+            if !in_loop[latch] {
+                in_loop[latch] = true;
+                members.push(latch);
+                wl.push_back(latch);
+            }
+        }
+        while let Some(curr) = wl.pop_front() {
+            for &p in &vcfg.preds[curr] {
+                if vcfg.idom[p].is_some() && !in_loop[p] {
+                    in_loop[p] = true;
+                    members.push(p);
+                    wl.push_back(p);
+                }
+            }
+        }
+        for &bi in &members {
+            if !latches.iter().all(|&l| dominates(bi, l)) {
+                eff_w[bi] = (eff_w[bi] / 2).max(1);
+            }
+            in_loop[bi] = false;
+        }
+    }
+    eff_w
+}
 
 /// Union-find over `0..n` virtual registers for coalescing bundles.
 pub(super) struct UnionFind {
@@ -54,12 +166,131 @@ pub(super) fn color_graph(
     cfg: &RegAllocConfig,
 ) -> Result<ColorOutcome, String> {
     let nv = func.vregs.len();
+    let eff_block_w = compute_eff_block_weights(vcfg);
     let mut uf = UnionFind::new(nv);
     let mut b_class: Vec<RegClass> = func.vregs.iter().map(|v| v.class).collect();
     let mut b_clob: Vec<RegMask> = graph.clobber_mask.clone();
     let mut b_adj: SparseAdj = graph.adj.clone();
     let mut b_has_unsp: Vec<bool> = func.vregs.iter().map(|v| v.unspillable).collect();
     let mut b_all_unsp: Vec<bool> = b_has_unsp.clone();
+    let mut b_ind_base: Vec<bool> = vec![false; nv];
+    let mut b_static_gpr_use: Vec<bool> = vec![false; nv];
+    let mut b_vreg_max_depth: Vec<u32> = vec![0; nv];
+
+    // Precompute per-vreg indirect-base and GPR16-use flags before coalescing so heterogeneous
+    // Briggs knows that non-pointer `Any16` scalars cannot compete for `IX`/`IY`.
+    for &(v, loc) in &func.entry_params {
+        if !is_idx_loc(loc) && func.vregs[v.0 as usize].width == VRegWidth::W16 {
+            b_static_gpr_use[v.0 as usize] = true;
+        }
+    }
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        let d = vcfg.loop_depth[bi];
+        for inst in &bb.insts {
+            inst.for_each_use(|v| {
+                let vi = v.0 as usize;
+                b_vreg_max_depth[vi] = b_vreg_max_depth[vi].max(d);
+            });
+            inst.for_each_def(|v| {
+                let vi = v.0 as usize;
+                b_vreg_max_depth[vi] = b_vreg_max_depth[vi].max(d);
+            });
+            match inst {
+                VmirInst::LoadInd8 { base, .. }
+                | VmirInst::LoadInd16 { base, .. }
+                | VmirInst::StoreInd16 { base, .. } => {
+                    b_ind_base[base.0 as usize] = true;
+                }
+                VmirInst::StoreInd8 { base, src, .. } => {
+                    b_ind_base[base.0 as usize] = true;
+                    if let VOp8::Ind { base: ib, .. } = *src {
+                        b_ind_base[ib.0 as usize] = true;
+                    }
+                }
+                VmirInst::Alu8 {
+                    rhs: VOp8::Ind { base, .. },
+                    ..
+                }
+                | VmirInst::Bit {
+                    target: VOp8::Ind { base, .. },
+                    ..
+                } => {
+                    b_ind_base[base.0 as usize] = true;
+                }
+                VmirInst::Mov16 { dst, src } => {
+                    let di = dst.0 as usize;
+                    let si = src.0 as usize;
+                    if is_gpr16_only_class(func.vregs[si].class) {
+                        b_static_gpr_use[di] = true;
+                    }
+                    if is_gpr16_only_class(func.vregs[di].class) {
+                        b_static_gpr_use[si] = true;
+                    }
+                }
+                VmirInst::PairSplit { src, .. } => b_static_gpr_use[src.0 as usize] = true,
+                VmirInst::PairJoin { dst, .. } => b_static_gpr_use[dst.0 as usize] = true,
+                VmirInst::AdcHl { dst, lhs, rhs } | VmirInst::SbcHl { dst, lhs, rhs } => {
+                    b_static_gpr_use[dst.0 as usize] = true;
+                    b_static_gpr_use[lhs.0 as usize] = true;
+                    b_static_gpr_use[rhs.0 as usize] = true;
+                }
+                VmirInst::Add16 { lhs, rhs, .. } if rhs != lhs => {
+                    b_static_gpr_use[rhs.0 as usize] = true;
+                }
+                VmirInst::Call { args, rets, .. }
+                | VmirInst::InlineAsm {
+                    uses: args,
+                    defs: rets,
+                    ..
+                } => {
+                    for &(v, loc) in args.iter().chain(rets.iter()) {
+                        if !is_idx_loc(loc) && func.vregs[v.0 as usize].width == VRegWidth::W16 {
+                            b_static_gpr_use[v.0 as usize] = true;
+                        }
+                    }
+                }
+                VmirInst::CallInd {
+                    target,
+                    helper,
+                    args,
+                    rets,
+                    ..
+                } => {
+                    if helper.starts_with("__aun_jp_iy") {
+                        b_ind_base[target.0 as usize] = true;
+                    } else {
+                        b_static_gpr_use[target.0 as usize] = true;
+                    }
+                    for &(v, loc) in args.iter().chain(rets.iter()) {
+                        if !is_idx_loc(loc) && func.vregs[v.0 as usize].width == VRegWidth::W16 {
+                            b_static_gpr_use[v.0 as usize] = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        bb.term.for_each_use(|v| {
+            let vi = v.0 as usize;
+            b_vreg_max_depth[vi] = b_vreg_max_depth[vi].max(d);
+        });
+        bb.term.for_each_def(|v| {
+            let vi = v.0 as usize;
+            b_vreg_max_depth[vi] = b_vreg_max_depth[vi].max(d);
+        });
+        match &bb.term {
+            VmirTerm::JpInd(v) => b_ind_base[v.0 as usize] = true,
+            VmirTerm::Ret { vals, .. } => {
+                for &(v, loc) in vals {
+                    if !is_idx_loc(loc) && func.vregs[v.0 as usize].width == VRegWidth::W16 {
+                        b_static_gpr_use[v.0 as usize] = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     let mut merge_buf: Vec<u32> = Vec::new();
     let mut coalesced = 0u32;
 
@@ -72,6 +303,9 @@ pub(super) fn color_graph(
                      b_adj: &mut SparseAdj,
                      b_has_unsp: &mut [bool],
                      b_all_unsp: &mut [bool],
+                     b_ind_base: &mut [bool],
+                     b_static_gpr_use: &mut [bool],
+                     b_vreg_max_depth: &mut [u32],
                      merge_buf: &mut Vec<u32>|
      -> bool {
         let ru = uf.find(u);
@@ -90,8 +324,9 @@ pub(super) fn color_graph(
         };
         let new_clob = b_clob[ru].union(b_clob[rv]);
         if !mandatory {
-            // Conservative coalescing (George/Briggs adapted for Z80's irregular register classes):
-            // never create an uncolorable bundle or starve a tight neighbor (`Fixed`/`Acc8`/`B8`/`Hl16`).
+            // Generalized heterogeneous Briggs/George coalescing for Z80's irregular register
+            // classes: count interfering neighbors ONLY when their legal candidate mask intersects
+            // `avail_mask`, never starving tight neighbors (`Fixed`/`Acc8`/`B8`/`Hl16`).
             let cands = candidates_for_class(new_cls, cfg, false);
             let mut avail_cands = PhysLocCandidates::new();
             for &c in cands.iter() {
@@ -127,27 +362,70 @@ pub(super) fn color_graph(
             };
             let class_tightened = b_class[ru] != new_cls || b_class[rv] != new_cls;
             let mut merged_deg = 0usize;
+            let mut ru_only = 0usize;
+            let mut rv_only = 0usize;
             let mut tight_overlap_nbs = 0usize;
             let mut has_16bit_pair_conflict = false;
-            let mut check_nb = |rn: usize| -> bool {
-                merged_deg += 1;
+            let mut check_nb = |rn: usize, side: u8| -> bool {
+                let nb_cands = candidates_for_class(b_class[rn], cfg, false);
+                let rn_vetoes_idx = b_class[rn] == RegClass::Any16
+                    && !b_ind_base[rn]
+                    && b_static_gpr_use[rn]
+                    && !b_all_unsp[rn]
+                    && (b_vreg_max_depth[rn] > 0
+                        || cfg.save_ix_if_used
+                        || cfg.save_iy_if_used
+                        || nb_cands.iter().any(|c| {
+                            matches!(c, PhysLoc::Reg16(rr) if rr.is_gpr_bank())
+                                && !c.mask().intersects(b_clob[rn])
+                        }));
+                let rn_cand_ok = |c: PhysLoc| -> bool {
+                    if c.mask().intersects(b_clob[rn]) {
+                        return false;
+                    }
+                    !(rn_vetoes_idx && is_idx_loc(c))
+                };
+                let mut nb_avail_mask = RegMask::NONE;
+                for &c in nb_cands.iter() {
+                    if rn_cand_ok(c) {
+                        nb_avail_mask = nb_avail_mask.union(c.mask());
+                    }
+                }
+                if nb_avail_mask.intersects(avail_mask) {
+                    let weight = if new_cls.width() == VRegWidth::W8
+                        && b_class[rn].width() == VRegWidth::W16
+                    {
+                        let mut max_hit = 0usize;
+                        for &nc in nb_cands.iter() {
+                            if rn_cand_ok(nc) {
+                                let hit = (nc.mask().0 & avail_mask.0).count_ones() as usize;
+                                if hit > max_hit {
+                                    max_hit = hit;
+                                }
+                            }
+                        }
+                        max_hit.max(1)
+                    } else {
+                        1
+                    };
+                    merged_deg += weight;
+                    if side == 1 {
+                        ru_only += 1;
+                    } else if side == 2 {
+                        rv_only += 1;
+                    }
+                }
                 if is_fixed_like {
-                    let nb_cands = candidates_for_class(b_class[rn], cfg, false);
                     if fixed_pair_mask != RegMask::NONE
                         && b_class[rn].width() == VRegWidth::W16
-                        && nb_cands
-                            .iter()
-                            .any(|c| c.mask().intersects(fixed_pair_mask))
+                        && nb_avail_mask.intersects(fixed_pair_mask)
                     {
                         has_16bit_pair_conflict = true;
                     }
                     if avail == 1 {
                         let nb_left = nb_cands
                             .iter()
-                            .filter(|c| {
-                                !c.mask().intersects(b_clob[rn])
-                                    && !c.mask().intersects(primary_mask)
-                            })
+                            .filter(|&&c| rn_cand_ok(c) && !c.mask().intersects(primary_mask))
                             .count();
                         if nb_left == 0 {
                             return false;
@@ -163,7 +441,7 @@ pub(super) fn color_graph(
                             | RegClass::Acc8
                             | RegClass::B8
                             | RegClass::Hl16
-                    ) && nb_cands.iter().any(|c| c.mask().intersects(avail_mask))
+                    ) && nb_avail_mask.intersects(avail_mask)
                     {
                         tight_overlap_nbs += 1;
                         if avail == 1 || class_tightened || tight_overlap_nbs >= avail {
@@ -173,53 +451,46 @@ pub(super) fn color_graph(
                 }
                 true
             };
-            let mut ru_only = 0usize;
-            let mut rv_only = 0usize;
             let u_adj = b_adj.slice(ru);
             let v_adj = b_adj.slice(rv);
             let (mut i, mut j) = (0usize, 0usize);
             while i < u_adj.len() && j < v_adj.len() {
                 let a = u_adj[i];
                 let b = v_adj[j];
-                let rn = match a.cmp(&b) {
+                let (rn, side) = match a.cmp(&b) {
                     Ordering::Less => {
-                        ru_only += 1;
                         i += 1;
-                        a as usize
+                        (a as usize, 1u8)
                     }
                     Ordering::Greater => {
-                        rv_only += 1;
                         j += 1;
-                        b as usize
+                        (b as usize, 2u8)
                     }
                     Ordering::Equal => {
                         i += 1;
                         j += 1;
-                        a as usize
+                        (a as usize, 0u8)
                     }
                 };
-                if !check_nb(rn) {
+                if !check_nb(rn, side) {
                     return false;
                 }
             }
             for &n_u32 in &u_adj[i..] {
-                ru_only += 1;
-                if !check_nb(n_u32 as usize) {
+                if !check_nb(n_u32 as usize, 1) {
                     return false;
                 }
             }
             for &n_u32 in &v_adj[j..] {
-                rv_only += 1;
-                if !check_nb(n_u32 as usize) {
+                if !check_nb(n_u32 as usize, 2) {
                     return false;
                 }
             }
             // Subset-coalescing (exact George specialization): if merging `rv` into `ru` adds
-            // zero new edges and zero tighter class/clobber constraints to `ru` (or vice versa),
-            // it strictly reduces move count without ever hurting colorability!
+            // zero new color-conflicting edges and zero tighter class/clobber constraints to `ru`
+            // (or vice versa), it strictly reduces move count without ever hurting colorability.
             // Coalescing into `Fixed8`/`Fixed16` is also safe whenever no interfering 16-bit pair
-            // overlaps the pinned register's pair (avoiding 16-bit pointer starvation in loops
-            // while keeping straight-line ABI params like `D` pinned without extra moves).
+            // overlaps the pinned register's pair.
             let subset_safe = (rv_only == 0 && new_cls == b_class[ru] && new_clob == b_clob[ru])
                 || (ru_only == 0 && new_cls == b_class[rv] && new_clob == b_clob[rv]);
             let fixed_pair_safe = matches!(new_cls, RegClass::Fixed8(_) | RegClass::Fixed16(_))
@@ -235,6 +506,9 @@ pub(super) fn color_graph(
         b_clob[keep] = new_clob;
         b_has_unsp[keep] |= b_has_unsp[drop];
         b_all_unsp[keep] &= b_all_unsp[drop];
+        b_ind_base[keep] |= b_ind_base[drop];
+        b_static_gpr_use[keep] |= b_static_gpr_use[drop];
+        b_vreg_max_depth[keep] = b_vreg_max_depth[keep].max(b_vreg_max_depth[drop]);
         b_adj.merge_roots(keep, drop, merge_buf);
         true
     };
@@ -251,6 +525,9 @@ pub(super) fn color_graph(
             &mut b_adj,
             &mut b_has_unsp,
             &mut b_all_unsp,
+            &mut b_ind_base,
+            &mut b_static_gpr_use,
+            &mut b_vreg_max_depth,
             &mut merge_buf,
         ) {
             coalesced += 1;
@@ -271,24 +548,100 @@ pub(super) fn color_graph(
             &mut b_adj,
             &mut b_has_unsp,
             &mut b_all_unsp,
+            &mut b_ind_base,
+            &mut b_static_gpr_use,
+            &mut b_vreg_max_depth,
             &mut merge_buf,
         ) {
             coalesced += 1;
         }
     }
 
-    // Group active vregs into bundles keyed by dense root index.
+    // Group active vregs into bundles keyed by dense root index and compute conditional-arm
+    // discounted weights + per-vreg spill-member stats in a single O(I) pass.
     let mut used_vreg = vec![false; nv];
-    for &(v, _) in &func.entry_params {
-        used_vreg[v.0 as usize] = true;
-    }
-    for bb in &func.blocks {
-        for inst in &bb.insts {
-            inst.for_each_def(|v| used_vreg[v.0 as usize] = true);
-            inst.for_each_use(|v| used_vreg[v.0 as usize] = true);
+    let mut vreg_eff_weight = vec![0u64; nv];
+    let mut orig_use_count = vec![0u32; nv];
+    let mut orig_def_count = vec![0u32; nv];
+    let mut is_chain_def = vec![false; nv];
+    let mut is_load_mem16_def = vec![false; nv];
+    let mut is_const16_def = vec![false; nv];
+    let mut is_multi_block = vec![false; nv];
+    for bi in 0..func.blocks.len() {
+        for vi in liveness.live_in[bi].iter() {
+            is_multi_block[vi] = true;
         }
-        bb.term.for_each_def(|v| used_vreg[v.0 as usize] = true);
-        bb.term.for_each_use(|v| used_vreg[v.0 as usize] = true);
+        for vi in liveness.live_out[bi].iter() {
+            is_multi_block[vi] = true;
+        }
+    }
+    let entry_w = eff_block_w.first().copied().unwrap_or(1);
+    for &(v, _) in &func.entry_params {
+        let vi = v.0 as usize;
+        used_vreg[vi] = true;
+        orig_def_count[vi] = orig_def_count[vi].saturating_add(1);
+        vreg_eff_weight[vi] = vreg_eff_weight[vi].saturating_add(entry_w);
+    }
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        let w = eff_block_w[bi];
+        for inst in &bb.insts {
+            let chain_inst = matches!(
+                inst,
+                VmirInst::Mov8 { .. }
+                    | VmirInst::Mov16 { .. }
+                    | VmirInst::Inc8 { .. }
+                    | VmirInst::Dec8 { .. }
+                    | VmirInst::Inc16 { .. }
+                    | VmirInst::Dec16 { .. }
+                    | VmirInst::Add16 { .. }
+                    | VmirInst::Alu8 { dst: Some(_), .. }
+                    | VmirInst::Shift8 { .. }
+                    | VmirInst::Set { .. }
+                    | VmirInst::Res { .. }
+                    | VmirInst::Neg { .. }
+                    | VmirInst::Cpl { .. }
+                    | VmirInst::Rlca { .. }
+                    | VmirInst::Rrca { .. }
+                    | VmirInst::Rla { .. }
+                    | VmirInst::Rra { .. }
+            );
+            inst.for_each_def(|v| {
+                let vi = v.0 as usize;
+                used_vreg[vi] = true;
+                orig_def_count[vi] = orig_def_count[vi].saturating_add(1);
+                vreg_eff_weight[vi] = vreg_eff_weight[vi].saturating_add(w);
+                if orig_def_count[vi] == 1 {
+                    is_chain_def[vi] = chain_inst;
+                    is_load_mem16_def[vi] = matches!(inst, VmirInst::LoadMem16 { .. });
+                    is_const16_def[vi] = matches!(inst, VmirInst::Const16 { .. });
+                } else {
+                    is_chain_def[vi] = false;
+                    is_load_mem16_def[vi] = false;
+                    is_const16_def[vi] = false;
+                }
+            });
+            inst.for_each_use(|v| {
+                let vi = v.0 as usize;
+                used_vreg[vi] = true;
+                orig_use_count[vi] = orig_use_count[vi].saturating_add(1);
+                vreg_eff_weight[vi] = vreg_eff_weight[vi].saturating_add(w);
+            });
+        }
+        bb.term.for_each_def(|v| {
+            let vi = v.0 as usize;
+            used_vreg[vi] = true;
+            orig_def_count[vi] = orig_def_count[vi].saturating_add(1);
+            vreg_eff_weight[vi] = vreg_eff_weight[vi].saturating_add(w);
+            is_chain_def[vi] = false;
+            is_load_mem16_def[vi] = false;
+            is_const16_def[vi] = false;
+        });
+        bb.term.for_each_use(|v| {
+            let vi = v.0 as usize;
+            used_vreg[vi] = true;
+            orig_use_count[vi] = orig_use_count[vi].saturating_add(1);
+            vreg_eff_weight[vi] = vreg_eff_weight[vi].saturating_add(w);
+        });
     }
 
     let mut members: Vec<Vec<usize>> = vec![Vec::new(); nv];
@@ -307,25 +660,34 @@ pub(super) fn color_graph(
 
     // Precompute bundle stats for deterministic priority ordering.
     let mut b_weight: Vec<u64> = vec![0; nv];
+    let mut b_max_depth: Vec<u32> = vec![0; nv];
     let mut b_hint: Vec<Option<PhysLoc>> = vec![None; nv];
     let mut b_remat: Vec<bool> = vec![false; nv];
     let mut b_unspillable: Vec<bool> = vec![false; nv];
+    let mut b_single_use_load_mem16: Vec<bool> = vec![false; nv];
+    let mut b_is_const16: Vec<bool> = vec![false; nv];
     let mut b_deg: Vec<usize> = vec![0; nv];
     let mut b_neighbors: Vec<Vec<usize>> = vec![Vec::new(); nv];
 
     for &r in &roots {
         let mut w = 0u64;
+        let mut max_d = 0u32;
         let mut hint = None;
         let mut all_remat = true;
         let mut any_unspillable = false;
         let mut all_unspillable = true;
+        let mut all_const16 = true;
         for &m in &members[r] {
-            w = w.saturating_add(liveness.total_weight(VReg(m as u32)));
+            w = w.saturating_add(vreg_eff_weight[m]);
+            max_d = max_d.max(b_vreg_max_depth[m]);
             if hint.is_none() {
                 hint = func.vregs[m].hint;
             }
             if liveness.is_rematerializable(VReg(m as u32)).is_none() {
                 all_remat = false;
+            }
+            if !is_const16_def[m] {
+                all_const16 = false;
             }
             if func.vregs[m].unspillable {
                 any_unspillable = true;
@@ -344,8 +706,15 @@ pub(super) fn color_graph(
         b_deg[r] = nvec.len();
         b_neighbors[r] = nvec;
         b_weight[r] = w;
+        b_max_depth[r] = max_d;
         b_remat[r] = all_remat && !any_unspillable;
         b_unspillable[r] = all_unspillable;
+        b_is_const16[r] = all_const16 && !members[r].is_empty();
+        b_single_use_load_mem16[r] = members[r].len() == 1
+            && is_load_mem16_def[members[r][0]]
+            && orig_def_count[members[r][0]] == 1
+            && orig_use_count[members[r][0]] == 1
+            && !b_remat[r];
         b_hint[r] = hint;
     }
 
@@ -389,31 +758,78 @@ pub(super) fn color_graph(
     }
 
     // Also detect `Add16` rhs compatibility constraints (`add ix, hl` is illegal on Z80!),
-    // same-GPR-bank operand pairs for multi-GPR non-copy instructions (`LoadInd8`/`StoreInd8`,
-    // `PairSplit`/`PairJoin`), and same-AF-bank operand pairs (`Alu8` lhs/rhs, `PairSplit`/`PairJoin`)
-    // because Z80 cannot read `A` and `A'` in the same instruction.
+    // same-GPR-bank operand pairs for multi-GPR non-copy instructions (`LoadInd*`/`StoreInd*`,
+    // `PairSplit`/`PairJoin`), same-AF-bank operand pairs (`Alu8` lhs/rhs, `PairSplit`/`PairJoin`),
+    // direct 16-bit memory ops (`HL` 16T/3B vs `ED`-prefixed `DE`/`BC` 20T/4B), and per-bundle
+    // index-base / GPR16-copy profiles for the non-pointer `IX`/`IY` veto.
     let mut add16_rels_by_root: Vec<Vec<(usize, usize)>> = vec![Vec::new(); nv];
     let mut same_gpr_nbs: Vec<Vec<usize>> = vec![Vec::new(); nv];
     let mut same_af_nbs: Vec<Vec<usize>> = vec![Vec::new(); nv];
+    let mut hl_mem16_w: Vec<u64> = vec![0; nv];
+    let mut b_is_ind_base: Vec<bool> = vec![false; nv];
+    let mut b_has_direct_gpr_op: Vec<bool> = vec![false; nv];
+    let mut b_has_inplace_idx_arith: Vec<bool> = vec![false; nv];
+    let mut mov16_edges: Vec<Vec<(usize, u64, u32, bool)>> = vec![Vec::new(); nv];
     let push_sym = |adj: &mut [Vec<usize>], a: usize, b: usize| {
         if a != b {
             adj[a].push(b);
             adj[b].push(a);
         }
     };
-    for bb in &func.blocks {
+    for &(v, loc) in &func.entry_params {
+        if !is_idx_loc(loc) && func.vregs[v.0 as usize].width == VRegWidth::W16 {
+            b_has_direct_gpr_op[uf.find(v.0 as usize)] = true;
+        }
+    }
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        let w = eff_block_w[bi];
+        let depth = vcfg.loop_depth[bi];
         for inst in &bb.insts {
             match *inst {
-                VmirInst::Add16 { dst, rhs, .. }
-                | VmirInst::AdcHl { dst, rhs, .. }
-                | VmirInst::SbcHl { dst, rhs, .. } => {
+                VmirInst::Mov16 { dst, src } => {
                     let rd = uf.find(dst.0 as usize);
+                    let rs = uf.find(src.0 as usize);
+                    if rd != rs {
+                        mov16_edges[rd].push((rs, w, depth, true));
+                        mov16_edges[rs].push((rd, w, depth, false));
+                    }
+                }
+                VmirInst::LoadFrame16 { dst, .. } | VmirInst::LoadMem16 { dst, .. } => {
+                    let rd = uf.find(dst.0 as usize);
+                    hl_mem16_w[rd] = hl_mem16_w[rd].saturating_add(w);
+                }
+                VmirInst::StoreFrame16 { src, .. } | VmirInst::StoreMem16 { src, .. } => {
+                    let rs = uf.find(src.0 as usize);
+                    hl_mem16_w[rs] = hl_mem16_w[rs].saturating_add(w);
+                }
+                VmirInst::Add16 { dst, lhs, rhs } => {
+                    let rd = uf.find(dst.0 as usize);
+                    let rl = uf.find(lhs.0 as usize);
                     let rr = uf.find(rhs.0 as usize);
                     add16_rels_by_root[rd].push((rd, rr));
                     if rr != rd {
                         add16_rels_by_root[rr].push((rd, rr));
                     }
                     push_sym(&mut same_gpr_nbs, rd, rr);
+                    if rd == rl {
+                        b_has_inplace_idx_arith[rd] = true;
+                    }
+                    if rr != rl {
+                        b_has_direct_gpr_op[rr] = true;
+                    }
+                }
+                VmirInst::AdcHl { dst, lhs, rhs } | VmirInst::SbcHl { dst, lhs, rhs } => {
+                    let rd = uf.find(dst.0 as usize);
+                    let rl = uf.find(lhs.0 as usize);
+                    let rr = uf.find(rhs.0 as usize);
+                    add16_rels_by_root[rd].push((rd, rr));
+                    if rr != rd {
+                        add16_rels_by_root[rr].push((rd, rr));
+                    }
+                    push_sym(&mut same_gpr_nbs, rd, rr);
+                    b_has_direct_gpr_op[rd] = true;
+                    b_has_direct_gpr_op[rl] = true;
+                    b_has_direct_gpr_op[rr] = true;
                 }
                 VmirInst::Inc8 { dst, src }
                 | VmirInst::Dec8 { dst, src }
@@ -429,34 +845,68 @@ pub(super) fn color_graph(
                     let rd = uf.find(dst.0 as usize);
                     let rs = uf.find(src.0 as usize);
                     push_sym(&mut same_gpr_nbs, rd, rs);
+                    if rd == rs {
+                        b_has_inplace_idx_arith[rd] = true;
+                    }
                 }
-                VmirInst::Alu8 {
-                    lhs,
-                    rhs: VOp8::VReg(r),
+                VmirInst::Alu8 { lhs, rhs, .. } => match rhs {
+                    VOp8::VReg(r) => {
+                        let rl = uf.find(lhs.0 as usize);
+                        let rr = uf.find(r.0 as usize);
+                        push_sym(&mut same_af_nbs, rl, rr);
+                    }
+                    VOp8::Ind { base, .. } => {
+                        b_is_ind_base[uf.find(base.0 as usize)] = true;
+                    }
+                    VOp8::Imm(_) => {}
+                },
+                VmirInst::Bit {
+                    target: VOp8::Ind { base, .. },
                     ..
                 } => {
-                    let rl = uf.find(lhs.0 as usize);
-                    let rr = uf.find(r.0 as usize);
-                    push_sym(&mut same_af_nbs, rl, rr);
+                    b_is_ind_base[uf.find(base.0 as usize)] = true;
                 }
                 VmirInst::LoadInd8 { dst, base, .. } => {
                     let rd = uf.find(dst.0 as usize);
                     let rb = uf.find(base.0 as usize);
+                    b_is_ind_base[rb] = true;
                     push_sym(&mut same_gpr_nbs, rd, rb);
                 }
-                VmirInst::StoreInd8 {
-                    base,
-                    src: VOp8::VReg(s),
-                    ..
-                } => {
+                VmirInst::LoadInd16 { dst, base, disp } => {
+                    let rd = uf.find(dst.0 as usize);
                     let rb = uf.find(base.0 as usize);
-                    let rs = uf.find(s.0 as usize);
-                    push_sym(&mut same_gpr_nbs, rb, rs);
+                    b_is_ind_base[rb] = true;
+                    if disp == 0 {
+                        push_sym(&mut same_gpr_nbs, rd, rb);
+                    }
+                }
+                VmirInst::StoreInd8 { base, src, .. } => {
+                    let rb = uf.find(base.0 as usize);
+                    b_is_ind_base[rb] = true;
+                    match src {
+                        VOp8::VReg(s) => {
+                            let rs = uf.find(s.0 as usize);
+                            push_sym(&mut same_gpr_nbs, rb, rs);
+                        }
+                        VOp8::Ind { base: ib, .. } => {
+                            b_is_ind_base[uf.find(ib.0 as usize)] = true;
+                        }
+                        VOp8::Imm(_) => {}
+                    }
+                }
+                VmirInst::StoreInd16 { base, src, disp } => {
+                    let rb = uf.find(base.0 as usize);
+                    let rs = uf.find(src.0 as usize);
+                    b_is_ind_base[rb] = true;
+                    if disp == 0 {
+                        push_sym(&mut same_gpr_nbs, rb, rs);
+                    }
                 }
                 VmirInst::PairSplit { hi, lo, src } => {
                     let rs = uf.find(src.0 as usize);
                     let rhi = uf.find(hi.0 as usize);
                     let rlo = uf.find(lo.0 as usize);
+                    b_has_direct_gpr_op[rs] = true;
                     push_sym(&mut same_gpr_nbs, rs, rhi);
                     push_sym(&mut same_gpr_nbs, rs, rlo);
                     push_sym(&mut same_gpr_nbs, rhi, rlo);
@@ -466,13 +916,57 @@ pub(super) fn color_graph(
                     let rd = uf.find(dst.0 as usize);
                     let rhi = uf.find(hi.0 as usize);
                     let rlo = uf.find(lo.0 as usize);
+                    b_has_direct_gpr_op[rd] = true;
                     push_sym(&mut same_gpr_nbs, rd, rhi);
                     push_sym(&mut same_gpr_nbs, rd, rlo);
                     push_sym(&mut same_gpr_nbs, rhi, rlo);
                     push_sym(&mut same_af_nbs, rhi, rlo);
                 }
+                VmirInst::Call {
+                    ref args, ref rets, ..
+                }
+                | VmirInst::InlineAsm {
+                    uses: ref args,
+                    defs: ref rets,
+                    ..
+                } => {
+                    for &(v, loc) in args.iter().chain(rets.iter()) {
+                        if !is_idx_loc(loc) && func.vregs[v.0 as usize].width == VRegWidth::W16 {
+                            b_has_direct_gpr_op[uf.find(v.0 as usize)] = true;
+                        }
+                    }
+                }
+                VmirInst::CallInd {
+                    target,
+                    ref helper,
+                    ref args,
+                    ref rets,
+                    ..
+                } => {
+                    if helper.starts_with("__aun_jp_iy") {
+                        b_is_ind_base[uf.find(target.0 as usize)] = true;
+                    } else {
+                        b_has_direct_gpr_op[uf.find(target.0 as usize)] = true;
+                    }
+                    for &(v, loc) in args.iter().chain(rets.iter()) {
+                        if !is_idx_loc(loc) && func.vregs[v.0 as usize].width == VRegWidth::W16 {
+                            b_has_direct_gpr_op[uf.find(v.0 as usize)] = true;
+                        }
+                    }
+                }
                 _ => {}
             }
+        }
+        match &bb.term {
+            VmirTerm::JpInd(v) => b_is_ind_base[uf.find(v.0 as usize)] = true,
+            VmirTerm::Ret { vals, .. } => {
+                for &(v, loc) in vals {
+                    if !is_idx_loc(loc) && func.vregs[v.0 as usize].width == VRegWidth::W16 {
+                        b_has_direct_gpr_op[uf.find(v.0 as usize)] = true;
+                    }
+                }
+            }
+            _ => {}
         }
     }
     for list in &mut add16_rels_by_root {
@@ -488,24 +982,30 @@ pub(super) fn color_graph(
         list.dedup();
     }
 
+    // Reserve tier-first ordering strictly for tight hardware-pinned classes (`Fixed*`, `Acc8`,
+    // `B8`, `Hl16`, `Index16`, tiers 0-1). Broad classes (`Ptr16`/`BcDe16`/`Gpr16`/`Any16`/
+    // `Gpr8`/`Any8`) sort primarily by loop-weighted, sqrt-degree-dampened priority so loop IVs
+    // outrank short-lived intra-block or conditional-arm temps.
+    let eff_tier = |c: RegClass| -> u8 {
+        let t = c.priority_tier();
+        if t <= 1 { t } else { 2 }
+    };
+    let priority_score = |r: usize| -> u64 {
+        let w = b_weight[r].max(1);
+        let adj_w = if b_remat[r] { (w / 4).max(1) } else { w };
+        adj_w.saturating_mul(100) / ((b_deg[r] as u64).isqrt() + 1)
+    };
     roots.sort_by(|&a, &b| {
         let ua = !b_unspillable[a];
         let ub = !b_unspillable[b];
-        let ta = b_class[a].priority_tier();
-        let tb = b_class[b].priority_tier();
-        let sa = {
-            let w = b_weight[a].max(1);
-            let adj_w = if b_remat[a] { (w / 4).max(1) } else { w };
-            adj_w.saturating_mul(100) / (b_deg[a] as u64 + 1)
-        };
-        let sb = {
-            let w = b_weight[b].max(1);
-            let adj_w = if b_remat[b] { (w / 4).max(1) } else { w };
-            adj_w.saturating_mul(100) / (b_deg[b] as u64 + 1)
-        };
+        let ta = eff_tier(b_class[a]);
+        let tb = eff_tier(b_class[b]);
+        let sa = priority_score(a);
+        let sb = priority_score(b);
         ua.cmp(&ub)
             .then_with(|| ta.cmp(&tb))
             .then_with(|| sb.cmp(&sa))
+            .then_with(|| b_class[a].priority_tier().cmp(&b_class[b].priority_tier()))
             .then_with(|| a.cmp(&b))
     });
 
@@ -515,20 +1015,243 @@ pub(super) fn color_graph(
         None
     };
 
+    // Shared cost-based candidate veto used identically in both coloring and spill-victim search:
+    // 1. `A'` cross-bank bounce veto (no direct `A <-> A'` move on Z80).
+    // 2. `IX`/`IY` theft veto for non-pointer `Any16` scalars (`push; pop` = 50T/iter >
+    //    32T/iter RAM spill, and evicts real `Index16` struct pointers).
+    // 3. 16-bit shadow (`BC'`/`DE'`/`HL'`) cross-bank bounce veto (`push; exx; pop` = 29T vs RAM
+    //    16T, plus avoiding parking single-use `LoadMem16` or depth-0 `Const16` in `Alt`).
+    let cand_vetoed = |r: usize,
+                       cand: PhysLoc,
+                       root_color: &[Option<PhysLoc>],
+                       bank_plan: Option<&BankPlan>|
+     -> bool {
+        if cand == PhysLoc::Reg8(PhysReg8::AAlt)
+            && !matches!(b_class[r], RegClass::Acc8 | RegClass::Fixed8(_))
+            && copy_aff[r].iter().any(|&(n, w)| {
+                w >= 10
+                    && root_color[n].is_some_and(|l| {
+                        matches!(
+                            l,
+                            PhysLoc::Reg8(
+                                PhysReg8::A
+                                    | PhysReg8::B
+                                    | PhysReg8::C
+                                    | PhysReg8::D
+                                    | PhysReg8::E
+                                    | PhysReg8::H
+                                    | PhysReg8::L
+                            )
+                        )
+                    })
+            })
+        {
+            return true;
+        }
+        if b_unspillable[r] {
+            return false;
+        }
+        if is_idx_loc(cand) && b_class[r] == RegClass::Any16 && !b_is_ind_base[r] {
+            let mut idx_match_w = 0u64;
+            let mut gpr_in_w = 0u64;
+            let mut gpr_out_w = 0u64;
+            let mut has_loop_gpr_copy = false;
+            for &(other, w, depth, is_in) in &mov16_edges[r] {
+                if root_color[other] == Some(cand) {
+                    idx_match_w = idx_match_w.saturating_add(w);
+                    continue;
+                }
+                let other_is_gpr = match root_color[other] {
+                    Some(PhysLoc::Reg16(rr)) => rr.is_gpr_bank(),
+                    None => {
+                        is_gpr16_only_class(b_class[other])
+                            || (matches!(b_class[other], RegClass::Any16 | RegClass::Ptr16)
+                                && !b_is_ind_base[other])
+                    }
+                    _ => false,
+                };
+                if other_is_gpr {
+                    if is_in {
+                        gpr_in_w = gpr_in_w.saturating_add(w);
+                    } else {
+                        gpr_out_w = gpr_out_w.saturating_add(w);
+                    }
+                    if depth > 0 {
+                        has_loop_gpr_copy = true;
+                    }
+                }
+            }
+            let has_gpr_copy = gpr_in_w > 0 || gpr_out_w > 0;
+            let has_gpr_round_trip = gpr_in_w > 0 && gpr_out_w > 0;
+            let only_inplace_idx = b_has_inplace_idx_arith[r]
+                && !b_has_direct_gpr_op[r]
+                && !has_loop_gpr_copy
+                && !has_gpr_round_trip;
+            let needs_callee_save = (cand == PhysLoc::Reg16(PhysReg16::IX) && cfg.save_ix_if_used)
+                || (cand == PhysLoc::Reg16(PhysReg16::IY) && cfg.save_iy_if_used);
+            let has_unclobbered_gpr16 =
+                candidates_for_class(b_class[r], cfg, false)
+                    .iter()
+                    .any(|c| {
+                        matches!(c, PhysLoc::Reg16(rr) if rr.is_gpr_bank())
+                            && !c.mask().intersects(b_clob[r])
+                    });
+            let free_depth0_call_bridge = b_max_depth[r] == 0
+                && !needs_callee_save
+                && !has_unclobbered_gpr16
+                && !b_has_direct_gpr_op[r]
+                && !b_remat[r];
+            let veto = if idx_match_w > 0 && !has_gpr_copy {
+                false
+            } else if b_has_direct_gpr_op[r] {
+                true
+            } else if has_gpr_copy {
+                !only_inplace_idx && !free_depth0_call_bridge
+            } else {
+                false
+            };
+            if veto {
+                return true;
+            }
+        }
+        if matches!(
+            cand,
+            PhysLoc::Reg16(PhysReg16::BCAlt | PhysReg16::DEAlt | PhysReg16::HLAlt)
+        ) && !matches!(b_class[r], RegClass::Fixed16(_))
+        {
+            let is_outer_carried = bank_plan.is_some_and(|p| p.outer_carried_shadow.contains(&r));
+            let mut cross_main_mov16_w = 0u64;
+            let mut has_alt_nb = false;
+            for &(n, w) in &copy_aff[r] {
+                if let Some(nloc) = root_color[n] {
+                    match nloc.gpr_bank() {
+                        Some(RegBank::Main) => {
+                            cross_main_mov16_w = cross_main_mov16_w.saturating_add(w);
+                        }
+                        Some(RegBank::Alt) => {
+                            has_alt_nb = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !has_alt_nb {
+                for &(n, _) in &bank_aff[r] {
+                    if root_color[n].and_then(|l| l.gpr_bank()) == Some(RegBank::Alt) {
+                        has_alt_nb = true;
+                        break;
+                    }
+                }
+            }
+            if !has_alt_nb
+                && let Some(plan) = bank_plan
+                && let Some(taffs) = plan.temporal_gpr_aff.get(&r)
+            {
+                for &(n, _) in taffs {
+                    if root_color[n].and_then(|l| l.gpr_bank()) == Some(RegBank::Alt) {
+                        has_alt_nb = true;
+                        break;
+                    }
+                }
+            }
+            if cross_main_mov16_w > 0
+                && cross_main_mov16_w.saturating_mul(29) > b_weight[r].max(1).saturating_mul(16)
+            {
+                return true;
+            }
+            if !is_outer_carried
+                && b_single_use_load_mem16[r]
+                && (cross_main_mov16_w > 0 || (b_max_depth[r] == 0 && !has_alt_nb))
+            {
+                return true;
+            }
+            if !is_outer_carried
+                && b_is_const16[r]
+                && b_remat[r]
+                && b_max_depth[r] == 0
+                && (cross_main_mov16_w > 0 || !has_alt_nb)
+            {
+                return true;
+            }
+        }
+        if matches!(
+            cand,
+            PhysLoc::Reg8(
+                PhysReg8::BAlt
+                    | PhysReg8::CAlt
+                    | PhysReg8::DAlt
+                    | PhysReg8::EAlt
+                    | PhysReg8::HAlt
+                    | PhysReg8::LAlt
+            )
+        ) && !matches!(b_class[r], RegClass::Fixed8(_))
+        {
+            let mut cross_main_mov8_w = 0u64;
+            for &(n, w) in &copy_aff[r] {
+                if let Some(nloc) = root_color[n]
+                    && matches!(
+                        nloc,
+                        PhysLoc::Reg8(
+                            PhysReg8::B
+                                | PhysReg8::C
+                                | PhysReg8::D
+                                | PhysReg8::E
+                                | PhysReg8::H
+                                | PhysReg8::L
+                        )
+                    )
+                {
+                    cross_main_mov8_w = cross_main_mov8_w.saturating_add(w);
+                }
+            }
+            // Cross-bank 8-bit GPR<->GPR `Mov8` lowers to `push af; ld a, r'; exx; ld r, a; pop af`
+            // (41T, 6B), far worse than static RAM spill (13T, 3B).
+            if cross_main_mov8_w > 0
+                && cross_main_mov8_w.saturating_mul(41) > b_weight[r].max(1).saturating_mul(15)
+            {
+                return true;
+            }
+        }
+        false
+    };
+
     let mut root_color: Vec<Option<PhysLoc>> = vec![None; nv];
+    let mut root_forbidden: Vec<RegMask> = b_clob.clone();
+    let mut ix_used = false;
+    let mut iy_used = false;
     let mut spilled_roots: Vec<usize> = Vec::new();
 
     for &r in &roots {
-        let mut forbidden = b_clob[r];
-        for &n in &b_neighbors[r] {
-            if let Some(nloc) = root_color[n] {
-                forbidden = forbidden.union(nloc.mask());
-            }
-        }
+        let forbidden = root_forbidden[r];
         let prefer_acc = b_hint[r]
             .is_some_and(|h| matches!(h, PhysLoc::Reg8(PhysReg8::A | PhysReg8::AAlt)))
             || b_deg[r] <= 2;
         let cands = candidates_for_class(b_class[r], cfg, prefer_acc);
+
+        // Precompute colors/pairs already forbidden to uncolored non-remat neighbors of `r` so
+        // short-lived `BcDe16`/`Gpr8`/`Any8` temps prefer reusing an already-blocked register or
+        // pair (`DE`) over consuming a clean pair (`BC`).
+        let mut uncolored_blocked_16 = RegMask::NONE;
+        let mut uncolored_blocked_8 = RegMask::NONE;
+        let mut uncolored_has_16 = false;
+        let mut uncolored_has_8 = false;
+        if matches!(
+            b_class[r],
+            RegClass::BcDe16 | RegClass::Gpr8 | RegClass::Any8
+        ) {
+            for &u in &b_neighbors[r] {
+                if root_color[u].is_none() && !b_remat[u] {
+                    let f = root_forbidden[u];
+                    if b_class[u].width() == VRegWidth::W16 {
+                        uncolored_has_16 = true;
+                        uncolored_blocked_16 = uncolored_blocked_16.union(expand_to_pair_mask(f));
+                    } else {
+                        uncolored_has_8 = true;
+                        uncolored_blocked_8 = uncolored_blocked_8.union(f);
+                    }
+                }
+            }
+        }
 
         let mut best: Option<(i64, usize, PhysLoc)> = None;
         for (idx, &cand) in cands.iter().enumerate() {
@@ -547,22 +1270,10 @@ pub(super) fn color_graph(
             if !same_af_bank_ok(cand, &same_af_nbs[r], &root_color) {
                 continue;
             }
-            // Never place a non-Acc8 bundle in `A'` if it has a loop-hot `Mov8` edge to Main `A`:
-            // Z80 has no direct `A <-> A'` move, so bouncing through `push af; ex af, af'; pop af`
-            // plus conditional split-edge trampolines is strictly worse than a RAM spill.
-            if cand == PhysLoc::Reg8(PhysReg8::AAlt)
-                && !matches!(b_class[r], RegClass::Acc8 | RegClass::Fixed8(_))
-                && copy_aff[r]
-                    .iter()
-                    .any(|&(n, w)| w >= 10 && root_color[n] == Some(PhysLoc::Reg8(PhysReg8::A)))
-            {
+            if cand_vetoed(r, cand, &root_color, bank_plan.as_ref()) {
                 continue;
             }
-            let mut score: i64 = if bank_plan.is_some() {
-                10_000 - (idx as i64) * 5
-            } else {
-                1000 - (idx as i64) * 10
-            };
+            let mut score: i64 = 10_000 - (idx as i64) * 5;
             let is_outer_carried = bank_plan
                 .as_ref()
                 .is_some_and(|p| p.outer_carried_shadow.contains(&r))
@@ -576,13 +1287,35 @@ pub(super) fn color_graph(
                     score += 10_000;
                 }
             }
+            // Direct 16-bit memory encoding bonus: `ld hl,(nn)`/`ld (nn),hl` = 16T/3B vs
+            // `ED`-prefixed `DE`/`BC` = 20T/4B.
+            if matches!(cand, PhysLoc::Reg16(PhysReg16::HL | PhysReg16::HLAlt)) && hl_mem16_w[r] > 0
+            {
+                score += (hl_mem16_w[r].min(1000) as i64) * 25;
+            }
+            // Reuse-already-interfering-color tiebreaker for `BcDe16`/`Gpr8`/`Any8`.
+            if cand.gpr_bank() == Some(RegBank::Main) {
+                if uncolored_has_16 && uncolored_blocked_16.intersects(cand.mask()) {
+                    score += 20;
+                } else if uncolored_has_8 && uncolored_blocked_8.intersects(cand.mask()) {
+                    score += 15;
+                }
+            }
+            let mut matches_colored_idx_copy = false;
             for &(n, w) in &copy_aff[r] {
                 if let Some(nloc) = root_color[n] {
                     let wc = w.min(1000) as i64;
-                    if bank_plan.is_some() {
-                        if nloc == cand {
-                            score += wc * 80;
-                        } else {
+                    if nloc == cand {
+                        score += wc * 80;
+                        if is_idx_loc(cand) {
+                            matches_colored_idx_copy = true;
+                        }
+                    } else {
+                        if is_idx_loc(nloc) || is_idx_loc(cand) {
+                            // `push ix/iy; pop rr` = 25T/3-4B vs `ld r, r; ld r, r` = 8T/2B.
+                            score -= wc * 150;
+                        }
+                        if bank_plan.is_some() {
                             let cross_gpr = matches!(
                                 (nloc.gpr_bank(), cand.gpr_bank()),
                                 (Some(RegBank::Main), Some(RegBank::Alt))
@@ -610,15 +1343,13 @@ pub(super) fn color_graph(
                                 score += wc * 20;
                             }
                         }
-                    } else if nloc == cand {
-                        score += wc * 4;
                     }
                 }
             }
             // PairSplit / PairJoin half bonus: matching the exact hi/lo register eliminates a mov!
             for &pidx in &pair_indices_by_root[r] {
                 let (rp, rhi, rlo, w) = pair_rel[pidx];
-                let bonus = (w.min(1000) as i64) * if bank_plan.is_some() { 60 } else { 5 };
+                let bonus = (w.min(1000) as i64) * 60;
                 if r == rp
                     && let PhysLoc::Reg16(pr) = cand
                     && let Some((ph, pl)) = pr.halves()
@@ -650,7 +1381,9 @@ pub(super) fn color_graph(
                 }
             }
             // Bank-cohesive temporal & loop-partitioning scoring (active only when shadow regs
-            // are enabled, keeping `--no-shadow-regs` / `using(shadow)` / SM83 bit-for-bit stable).
+            // are enabled). Uses mismatch-only penalties on `temporal_gpr_aff` / `bank_aff` so
+            // `Any8` temporaries with zero-copy `A` affinity are never pulled into `B`/`C`/`D`/`E`
+            // by Main-GPR temporal bonuses (`A` is bank-agnostic with respect to `exx`).
             if let Some(plan) = bank_plan.as_ref() {
                 let cand_gpr_bank = cand.gpr_bank().filter(|&b| b != RegBank::Shared);
                 let mut has_alt_nb = false;
@@ -662,12 +1395,11 @@ pub(super) fn color_graph(
                             {
                                 let wc = w.min(1000) as i64;
                                 if nb == cb {
-                                    score += wc * 40;
                                     if cb == RegBank::Alt {
                                         has_alt_nb = true;
                                     }
                                 } else {
-                                    score -= wc * 40;
+                                    score -= wc * 80;
                                 }
                             }
                         }
@@ -678,12 +1410,11 @@ pub(super) fn color_graph(
                         {
                             let wc = w.min(1000) as i64;
                             if nb == cb {
-                                score += wc * if cb == RegBank::Alt { 40 } else { 20 };
                                 if cb == RegBank::Alt {
                                     has_alt_nb = true;
                                 }
                             } else {
-                                score -= wc * 20;
+                                score -= wc * if nb == RegBank::Alt { 60 } else { 40 };
                             }
                         }
                     }
@@ -707,21 +1438,20 @@ pub(super) fn color_graph(
                     }
                 }
             }
-            if (cfg.save_ix_if_used && cand == PhysLoc::Reg16(PhysReg16::IX))
-                || (cfg.save_iy_if_used && cand == PhysLoc::Reg16(PhysReg16::IY))
+            // Charge callee-save `push`/`pop` prologue penalty ONLY on the first bundle using
+            // `IX`/`IY` (0 marginal cost once sunk!).
+            if (cfg.save_ix_if_used && !ix_used && cand == PhysLoc::Reg16(PhysReg16::IX))
+                || (cfg.save_iy_if_used && !iy_used && cand == PhysLoc::Reg16(PhysReg16::IY))
             {
-                // Callee-saved `IX`/`IY` pay `push`/`pop` (4B/29T) plus DD/FD-prefix costs on
-                // every access: use them freely for `Index16` (`disp != 0`), but prefer shadow
-                // GPRs (`exx` + `(hl)` = 21T vs `(ix+0)` = 29T) before paying `push ix|iy` for
-                // non-indexed values — while still preferring `IX`/`IY` over spilling to RAM.
                 if b_class[r] == RegClass::Index16 {
                     score -= 40;
                 } else {
                     score -= if bank_plan.is_some() { 1_200 } else { 3_000 };
                 }
             }
-            if bank_plan.is_some()
-                && matches!(cand, PhysLoc::Reg16(PhysReg16::IX | PhysReg16::IY))
+            if !matches_colored_idx_copy
+                && bank_plan.is_some()
+                && is_idx_loc(cand)
                 && b_class[r] != RegClass::Index16
             {
                 // Every non-indexed `(ix+0)`/`(iy+0)` (+12T, +2B) and `inc/dec ix|iy` (+4T, +1B)
@@ -730,7 +1460,8 @@ pub(super) fn color_graph(
             }
             // Prefer HL/DE/BC over IX/IY for low-weight non-indexed pointers so one-shot
             // `disp == 0` pointers do not pay `push hl; pop iy` + DD/FD prefix overhead.
-            if matches!(cand, PhysLoc::Reg16(PhysReg16::IX | PhysReg16::IY))
+            if !matches_colored_idx_copy
+                && is_idx_loc(cand)
                 && b_class[r] != RegClass::Index16
                 && b_weight[r] <= 4
             {
@@ -743,6 +1474,15 @@ pub(super) fn color_graph(
 
         if let Some((_, _, chosen)) = best {
             root_color[r] = Some(chosen);
+            if chosen == PhysLoc::Reg16(PhysReg16::IX) {
+                ix_used = true;
+            } else if chosen == PhysLoc::Reg16(PhysReg16::IY) {
+                iy_used = true;
+            }
+            let cmask = chosen.mask();
+            for &n in &b_neighbors[r] {
+                root_forbidden[n] = root_forbidden[n].union(cmask);
+            }
         } else {
             spilled_roots.push(r);
         }
@@ -767,8 +1507,9 @@ pub(super) fn color_graph(
                 b_weight[r].max(1)
             }
         };
-        let spill_cost =
-            |r: usize| -> u64 { adj_weight(r).saturating_mul(100) / (b_deg[r] as u64 + 1) };
+        let spill_cost = |r: usize| -> u64 {
+            adj_weight(r).saturating_mul(100) / ((b_deg[r] as u64).isqrt() + 1)
+        };
         let node_tier = |n: usize| -> u8 {
             if b_unspillable[n] {
                 3
@@ -810,12 +1551,7 @@ pub(super) fn color_graph(
             let mut best_by_tier: [Option<CandChoice>; 3] = [None, None, None];
 
             for (cand_idx, &cand) in effective_cands.iter().enumerate() {
-                if cand == PhysLoc::Reg8(PhysReg8::AAlt)
-                    && !matches!(b_class[sr], RegClass::Acc8 | RegClass::Fixed8(_))
-                    && copy_aff[sr]
-                        .iter()
-                        .any(|&(n, w)| w >= 10 && root_color[n] == Some(PhysLoc::Reg8(PhysReg8::A)))
-                {
+                if cand_vetoed(sr, cand, &root_color, bank_plan.as_ref()) {
                     continue;
                 }
 
@@ -1040,10 +1776,48 @@ pub(super) fn color_graph(
         victims.sort_unstable();
         let mut spill_vregs = Vec::new();
         for vr in victims {
-            for &m in &members[vr] {
-                if !func.vregs[m].unspillable {
+            let spillable: Vec<usize> = members[vr]
+                .iter()
+                .copied()
+                .filter(|&m| !func.vregs[m].unspillable)
+                .collect();
+            if spillable.is_empty() {
+                continue;
+            }
+            if spillable.len() == 1 {
+                spill_vregs.push(VReg(spillable[0] as u32));
+                continue;
+            }
+            // Do not explode a coalesced bundle into separate frame slots for every member:
+            // spill individually clobber-impossible member(s) if any, otherwise spill ONLY the
+            // primary multi-block / highest-interference member so short-lived single-block 1-use
+            // chain temporaries (`Inc16`/`Dec16`/`Mov16`) coalesce with its reload temporary.
+            let mut clob_dead: Vec<usize> = Vec::new();
+            for &m in &spillable {
+                let any_ok = candidates_for_class(func.vregs[m].class, cfg, false)
+                    .iter()
+                    .any(|c| !c.mask().intersects(graph.clobber_mask[m]));
+                if !any_ok {
+                    clob_dead.push(m);
+                }
+            }
+            if !clob_dead.is_empty() {
+                for m in clob_dead {
                     spill_vregs.push(VReg(m as u32));
                 }
+            } else if let Some(&best_m) = spillable.iter().max_by_key(|&&m| {
+                let short_1use_chain = !is_multi_block[m]
+                    && orig_use_count[m] <= 1
+                    && orig_def_count[m] <= 1
+                    && is_chain_def[m];
+                (
+                    is_multi_block[m],
+                    !short_1use_chain,
+                    graph.adj.slice(m).len(),
+                    Reverse(m),
+                )
+            }) {
+                spill_vregs.push(VReg(best_m as u32));
             }
         }
         spill_vregs.sort_unstable();
@@ -1167,4 +1941,373 @@ fn add16_legality_ok(
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{RegAllocConfig, allocate_vregs};
+    use super::*;
+
+    #[test]
+    fn heterogeneous_briggs_coalesces_index16_add16_despite_gpr_neighbors() {
+        // An `Index16` pointer stepped by `Add16(p, stride)` in a loop interferes with 8-bit
+        // GPRs/Acc8 and `BcDe16` stride. Generalized Briggs must NOT count those disjoint classes
+        // against `Index16`'s `avail = 2`, so `p` and `p_next` coalesce into the same index reg!
+        let mut f = VmirFunction::new(100, "idx_step", "idx_step");
+        let p_phi = f.new_vreg(RegClass::Index16);
+        let p_next = f.new_vreg(RegClass::Ptr16);
+        let stride = f.new_vreg(RegClass::BcDe16);
+        let cnt = f.new_vreg(RegClass::B8);
+        let acc = f.new_vreg(RegClass::Gpr8);
+        let byte0 = f.new_vreg(RegClass::Acc8);
+        let sum0 = f.new_vreg(RegClass::Acc8);
+        let ret = f.new_vreg(RegClass::Fixed8(PhysReg8::A));
+
+        f.blocks = vec![
+            VmirBlock {
+                id: VBlockId(0),
+                label: None,
+                insts: vec![
+                    VmirInst::Const16 {
+                        dst: p_phi,
+                        val: SymExpr::Addr(0x8000),
+                    },
+                    VmirInst::Const16 {
+                        dst: stride,
+                        val: SymExpr::Addr(6),
+                    },
+                    VmirInst::Const8 { dst: cnt, val: 8 },
+                    VmirInst::Const8 { dst: acc, val: 0 },
+                ],
+                term: VmirTerm::Jump(VBlockId(1)),
+            },
+            VmirBlock {
+                id: VBlockId(1),
+                label: None,
+                insts: vec![
+                    VmirInst::LoadInd8 {
+                        dst: byte0,
+                        base: p_phi,
+                        disp: 2,
+                    },
+                    VmirInst::Alu8 {
+                        op: AluOp8::Add,
+                        dst: Some(sum0),
+                        lhs: byte0,
+                        rhs: VOp8::VReg(acc),
+                    },
+                    VmirInst::Mov8 {
+                        dst: acc,
+                        src: sum0,
+                    },
+                    VmirInst::Mov16 {
+                        dst: p_next,
+                        src: p_phi,
+                    },
+                    VmirInst::Add16 {
+                        dst: p_next,
+                        lhs: p_next,
+                        rhs: stride,
+                    },
+                    VmirInst::Mov16 {
+                        dst: p_phi,
+                        src: p_next,
+                    },
+                ],
+                term: VmirTerm::Djnz {
+                    counter_in: cnt,
+                    counter_out: cnt,
+                    target: VBlockId(1),
+                    fallthrough: VBlockId(2),
+                },
+            },
+            VmirBlock {
+                id: VBlockId(2),
+                label: None,
+                insts: vec![VmirInst::Mov8 { dst: ret, src: acc }],
+                term: VmirTerm::Ret {
+                    cond: None,
+                    vals: vec![(ret, PhysLoc::Reg8(PhysReg8::A))],
+                },
+            },
+        ];
+
+        let stats = allocate_vregs(&mut f, &RegAllocConfig::main_only(true, false)).expect("alloc");
+        assert_eq!(stats.spills, 0);
+        assert_eq!(
+            f.allocated[&p_phi], f.allocated[&p_next],
+            "Index16 loop cursor and Add16 step must coalesce into the same index register"
+        );
+        assert!(matches!(
+            f.allocated[&p_phi],
+            PhysLoc::Reg16(PhysReg16::IX | PhysReg16::IY)
+        ));
+    }
+
+    #[test]
+    fn no_shadow_preserves_b_and_prefers_hl_for_direct_mem16() {
+        // Depth-0 leaf using two `Gpr8` temps and a direct `LoadMem16`/`StoreMem16`:
+        // - `Gpr8` temps pack into `E`/`D`, preserving `B` (DJNZ) in `clobber_mask`.
+        // - Direct 16-bit memory bundle prefers `HL` (16T/3B) over `DE` (20T/4B).
+        let mut f = VmirFunction::new(101, "leaf_b_hl", "leaf_b_hl");
+        let t0 = f.new_vreg(RegClass::Gpr8);
+        let t1 = f.new_vreg(RegClass::Gpr8);
+        let mem16 = f.new_vreg(RegClass::Any16);
+        let acc = f.new_vreg(RegClass::Acc8);
+        let sum = f.new_vreg(RegClass::Acc8);
+        f.blocks = vec![VmirBlock {
+            id: VBlockId(0),
+            label: None,
+            insts: vec![
+                VmirInst::LoadMem16 {
+                    dst: mem16,
+                    addr: SymExpr::Addr(0xC010),
+                },
+                VmirInst::StoreMem16 {
+                    addr: SymExpr::Addr(0xC012),
+                    src: mem16,
+                },
+                VmirInst::Const8 { dst: t0, val: 3 },
+                VmirInst::Const8 { dst: t1, val: 5 },
+                VmirInst::Mov8 { dst: acc, src: t0 },
+                VmirInst::Alu8 {
+                    op: AluOp8::Add,
+                    dst: Some(sum),
+                    lhs: acc,
+                    rhs: VOp8::VReg(t1),
+                },
+            ],
+            term: VmirTerm::Ret {
+                cond: None,
+                vals: vec![(sum, PhysLoc::Reg8(PhysReg8::A))],
+            },
+        }];
+
+        let stats = allocate_vregs(&mut f, &RegAllocConfig::main_only(true, false)).expect("alloc");
+        assert_eq!(stats.spills, 0);
+        assert_eq!(
+            f.allocated[&mem16],
+            PhysLoc::Reg16(PhysReg16::HL),
+            "LoadMem16/StoreMem16 bundle must prefer HL over ED-prefixed DE/BC"
+        );
+        assert!(
+            !f.clobber_mask.contains(RegMask::B),
+            "leaf callee with 2 Gpr8 temps must preserve B for callers' DJNZ: {:?}",
+            f.clobber_mask
+        );
+    }
+
+    #[test]
+    fn non_pointer_any16_scalar_never_steals_ix_or_iy_in_loop() {
+        // 4 live 16-bit non-pointer scalars in a loop with GPR16 round-trip copies (`SbcHl`):
+        // exceeds 3 GPR16 pairs (`BC`, `DE`, `HL`), so the excess scalar MUST spill to RAM
+        // rather than stealing `IX`/`IY` (50T/iter `push; pop` > 32T/iter RAM spill).
+        let mut f = VmirFunction::new(102, "no_ix_theft", "no_ix_theft");
+        let s0 = f.new_vreg(RegClass::Any16);
+        let s1 = f.new_vreg(RegClass::Any16);
+        let s2 = f.new_vreg(RegClass::Any16);
+        let s3 = f.new_vreg(RegClass::Any16);
+        let cnt = f.new_vreg(RegClass::B8);
+        let hl0 = f.new_vreg(RegClass::Hl16);
+        let rhs0 = f.new_vreg(RegClass::BcDe16);
+        let hl1 = f.new_vreg(RegClass::Hl16);
+        let rhs1 = f.new_vreg(RegClass::BcDe16);
+        let ret = f.new_vreg(RegClass::Fixed16(PhysReg16::HL));
+
+        f.blocks = vec![
+            VmirBlock {
+                id: VBlockId(0),
+                label: None,
+                insts: vec![
+                    VmirInst::LoadMem16 {
+                        dst: s0,
+                        addr: SymExpr::Addr(0xC000),
+                    },
+                    VmirInst::LoadMem16 {
+                        dst: s1,
+                        addr: SymExpr::Addr(0xC002),
+                    },
+                    VmirInst::LoadMem16 {
+                        dst: s2,
+                        addr: SymExpr::Addr(0xC004),
+                    },
+                    VmirInst::LoadMem16 {
+                        dst: s3,
+                        addr: SymExpr::Addr(0xC006),
+                    },
+                    VmirInst::Const8 { dst: cnt, val: 4 },
+                ],
+                term: VmirTerm::Jump(VBlockId(1)),
+            },
+            VmirBlock {
+                id: VBlockId(1),
+                label: None,
+                insts: vec![
+                    VmirInst::Mov16 { dst: hl0, src: s0 },
+                    VmirInst::Mov16 { dst: rhs0, src: s1 },
+                    VmirInst::ClearCarry,
+                    VmirInst::SbcHl {
+                        dst: hl0,
+                        lhs: hl0,
+                        rhs: rhs0,
+                    },
+                    VmirInst::Mov16 { dst: s0, src: hl0 },
+                    VmirInst::Mov16 { dst: hl1, src: s2 },
+                    VmirInst::Mov16 { dst: rhs1, src: s3 },
+                    VmirInst::ClearCarry,
+                    VmirInst::SbcHl {
+                        dst: hl1,
+                        lhs: hl1,
+                        rhs: rhs1,
+                    },
+                    VmirInst::Mov16 { dst: s2, src: hl1 },
+                ],
+                term: VmirTerm::Djnz {
+                    counter_in: cnt,
+                    counter_out: cnt,
+                    target: VBlockId(1),
+                    fallthrough: VBlockId(2),
+                },
+            },
+            VmirBlock {
+                id: VBlockId(2),
+                label: None,
+                insts: vec![
+                    VmirInst::StoreMem16 {
+                        addr: SymExpr::Addr(0xC008),
+                        src: s1,
+                    },
+                    VmirInst::StoreMem16 {
+                        addr: SymExpr::Addr(0xC00A),
+                        src: s2,
+                    },
+                    VmirInst::StoreMem16 {
+                        addr: SymExpr::Addr(0xC00C),
+                        src: s3,
+                    },
+                    VmirInst::Mov16 { dst: ret, src: s0 },
+                ],
+                term: VmirTerm::Ret {
+                    cond: None,
+                    vals: vec![(ret, PhysLoc::Reg16(PhysReg16::HL))],
+                },
+            },
+        ];
+
+        let cfg = RegAllocConfig {
+            has_index_regs: true,
+            reserved_ix: false,
+            save_ix_if_used: true,
+            reserved_iy: false,
+            save_iy_if_used: true,
+            allowed_shadow_mask: RegMask::NONE,
+        };
+        let stats = allocate_vregs(&mut f, &cfg).expect("alloc");
+        assert!(
+            stats.spills >= 1,
+            "excess non-pointer Any16 must spill to RAM"
+        );
+        assert!(
+            !f.clobber_mask.intersects(RegMask::IX.union(RegMask::IY)) && !f.save_ix && !f.save_iy,
+            "non-pointer Any16 scalars must never steal IX/IY (save_ix={}, save_iy={}, clob={:?})",
+            f.save_ix,
+            f.save_iy,
+            f.clobber_mask
+        );
+    }
+
+    #[test]
+    fn shadow_temporal_gpr_aff_keeps_any8_in_zero_copy_a() {
+        // Under `SHADOW_ALL`, an `Any8` temporary copied from `Acc8` and immediately read by
+        // `Alu8` surrounded by Main-GPR ops must stay in `A` instead of being pulled into `B`/`C`
+        // by `temporal_gpr_aff`.
+        let mut f = VmirFunction::new(103, "keep_in_a", "keep_in_a");
+        let ptr = f.new_vreg(RegClass::Hl16);
+        let cnt = f.new_vreg(RegClass::B8);
+        let acc0 = f.new_vreg(RegClass::Acc8);
+        let tmp = f.new_vreg(RegClass::Any8);
+        let acc1 = f.new_vreg(RegClass::Acc8);
+        let ret = f.new_vreg(RegClass::Fixed8(PhysReg8::A));
+
+        f.blocks = vec![
+            VmirBlock {
+                id: VBlockId(0),
+                label: None,
+                insts: vec![
+                    VmirInst::Const16 {
+                        dst: ptr,
+                        val: SymExpr::Addr(0xC000),
+                    },
+                    VmirInst::Const8 { dst: cnt, val: 4 },
+                ],
+                term: VmirTerm::Jump(VBlockId(1)),
+            },
+            VmirBlock {
+                id: VBlockId(1),
+                label: None,
+                insts: vec![
+                    VmirInst::LoadInd8 {
+                        dst: acc0,
+                        base: ptr,
+                        disp: 0,
+                    },
+                    VmirInst::Mov8 {
+                        dst: tmp,
+                        src: acc0,
+                    },
+                    VmirInst::Inc16 { dst: ptr, src: ptr },
+                    VmirInst::Mov8 {
+                        dst: acc1,
+                        src: tmp,
+                    },
+                    VmirInst::Alu8 {
+                        op: AluOp8::Xor,
+                        dst: Some(acc1),
+                        lhs: acc1,
+                        rhs: VOp8::Imm(0x55),
+                    },
+                    VmirInst::StoreInd8 {
+                        base: ptr,
+                        disp: 0,
+                        src: VOp8::VReg(acc1),
+                    },
+                ],
+                term: VmirTerm::Djnz {
+                    counter_in: cnt,
+                    counter_out: cnt,
+                    target: VBlockId(1),
+                    fallthrough: VBlockId(2),
+                },
+            },
+            VmirBlock {
+                id: VBlockId(2),
+                label: None,
+                insts: vec![VmirInst::Mov8 {
+                    dst: ret,
+                    src: acc1,
+                }],
+                term: VmirTerm::Ret {
+                    cond: None,
+                    vals: vec![(ret, PhysLoc::Reg8(PhysReg8::A))],
+                },
+            },
+        ];
+
+        let cfg = RegAllocConfig {
+            has_index_regs: true,
+            reserved_ix: false,
+            save_ix_if_used: false,
+            reserved_iy: false,
+            save_iy_if_used: false,
+            allowed_shadow_mask: RegMask::SHADOW_ALL,
+        };
+        let stats = allocate_vregs(&mut f, &cfg).expect("alloc");
+        assert_eq!(stats.spills, 0);
+        assert_eq!(
+            f.allocated[&tmp],
+            PhysLoc::Reg8(PhysReg8::A),
+            "Any8 temporary with zero-copy A affinity must stay in A, got {:?}",
+            f.allocated[&tmp]
+        );
+    }
 }
