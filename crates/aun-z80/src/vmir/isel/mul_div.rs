@@ -564,6 +564,127 @@ impl<'a> IselCtx<'a> {
         Some(ValBinding::VReg(out))
     }
 
+    fn find_unmodified_local_slot16(&self, cur_bb: &BasicBlock, vid: ValueId) -> Option<SlotId> {
+        let mut clobbered: HashSet<SlotId> = HashSet::new();
+        for prev in cur_bb.insts[..self.cur_mir_inst_idx].iter().rev().take(64) {
+            match *prev {
+                IrInst::LoadLocal { dst, slot, .. } if dst == vid => {
+                    return (!clobbered.contains(&slot) && !self.slot_frame.contains_key(&slot))
+                        .then_some(slot);
+                }
+                IrInst::StoreLocal { slot, .. } => {
+                    clobbered.insert(slot);
+                }
+                IrInst::StorePtr { .. } => return None,
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Scans ahead in the current MIR block for a matching unsigned 16-bit `Div`/`Rem` partner
+    /// on equivalent `(lhs, rhs)` so both lower to a single `__aun_udivmod16` call (#151, #562).
+    fn find_udivmod16_partner(
+        &self,
+        op: IrBinOp,
+        lhs: ValueId,
+        rhs: ValueId,
+    ) -> Option<(usize, ValueId)> {
+        let partner_op = if op == IrBinOp::Div {
+            IrBinOp::Rem
+        } else {
+            IrBinOp::Div
+        };
+        let cur_bb = self.func.blocks.get(self.cur_mir_bb_idx)?;
+        let mut lhs_slot = self.find_unmodified_local_slot16(cur_bb, lhs);
+        let mut rhs_slot = self.find_unmodified_local_slot16(cur_bb, rhs);
+        let lhs_const = self.const_val(lhs, VRegWidth::W16);
+        let rhs_const = self.const_val(rhs, VRegWidth::W16);
+
+        let mut same_lhs_vals: HashSet<ValueId> = HashSet::new();
+        let mut same_rhs_vals: HashSet<ValueId> = HashSet::new();
+        let mut future_consts: HashMap<ValueId, u16> = HashMap::new();
+        for (rel_j, cand) in cur_bb.insts[self.cur_mir_inst_idx + 1..]
+            .iter()
+            .enumerate()
+            .take(64)
+        {
+            let cand_ii = self.cur_mir_inst_idx + 1 + rel_j;
+            match cand {
+                IrInst::ConstInt {
+                    dst: cd,
+                    ty: cty,
+                    val,
+                } if is_scalar_1_or_2(self.program, cty) == Some(VRegWidth::W16) => {
+                    future_consts.insert(*cd, *val as u16);
+                }
+                IrInst::LoadLocal { dst: ld, slot, .. } => {
+                    if Some(*slot) == lhs_slot {
+                        same_lhs_vals.insert(*ld);
+                    }
+                    if Some(*slot) == rhs_slot {
+                        same_rhs_vals.insert(*ld);
+                    }
+                }
+                IrInst::StoreLocal { slot, .. } => {
+                    if Some(*slot) == lhs_slot {
+                        lhs_slot = None;
+                    }
+                    if Some(*slot) == rhs_slot {
+                        rhs_slot = None;
+                    }
+                }
+                IrInst::StorePtr { .. } => {
+                    lhs_slot = None;
+                    rhs_slot = None;
+                }
+                IrInst::Call { .. }
+                | IrInst::CallIndirect { .. }
+                | IrInst::ExternCall { .. }
+                | IrInst::InlineAsm(_)
+                | IrInst::StateDispatch { .. }
+                | IrInst::StateTransition { .. }
+                | IrInst::CriticalEnter
+                | IrInst::CriticalExit => break,
+                IrInst::BinOp {
+                    dst: pd,
+                    op: pop,
+                    mode: pmode,
+                    ty: pty,
+                    lhs: plhs,
+                    rhs: prhs,
+                    ..
+                } if *pop == partner_op
+                    && *pmode != ArithMode::Saturating
+                    && !self.vals.contains_key(pd)
+                    && !self
+                        .skip_mir_insts
+                        .contains(&(self.cur_mir_bb_idx, cand_ii))
+                    && self.use_counts.get(pd).copied().unwrap_or(0) > 0
+                    && is_scalar_1_or_2(self.program, pty) == Some(VRegWidth::W16)
+                    && !is_signed_int(pty)
+                    && !matches!(pty, IrType::Fixed { frac_bits, .. } if *frac_bits > 0)
+                    && (*plhs == lhs
+                        || same_lhs_vals.contains(plhs)
+                        || lhs_const.is_some_and(|c| {
+                            self.const_val(*plhs, VRegWidth::W16) == Some(c)
+                                || future_consts.get(plhs).copied() == Some(c)
+                        }))
+                    && (*prhs == rhs
+                        || same_rhs_vals.contains(prhs)
+                        || rhs_const.is_some_and(|c| {
+                            self.const_val(*prhs, VRegWidth::W16) == Some(c)
+                                || future_consts.get(prhs).copied() == Some(c)
+                        })) =>
+                {
+                    return Some((cand_ii, *pd));
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
     pub(super) fn lower_divrem(
         &mut self,
         a: BinArgs,
@@ -605,6 +726,31 @@ impl<'a> IselCtx<'a> {
             {
                 return self.lower_signed_pow2_divrem(a, cr, insts);
             }
+        }
+        if a.w == VRegWidth::W16
+            && !a.signed
+            && let Some((partner_ii, partner_dst)) = self.find_udivmod16_partner(a.op, a.lhs, a.rhs)
+        {
+            let (vl, vr) = (
+                self.materialize_vreg(a.lhs, insts)?,
+                self.materialize_vreg(a.rhs, insts)?,
+            );
+            let q = self.vmir.new_vreg(RegClass::Any16);
+            let r = self.vmir.new_vreg(RegClass::Any16);
+            // `__aun_udivmod16`: HL = lhs, DE = rhs -> BC = quotient, HL = remainder.
+            insts.push(VmirInst::Call {
+                target: "__aun_udivmod16".to_string(),
+                args: vec![(vl, R_HL), (vr, R_DE)],
+                rets: vec![(q, R_BC), (r, R_HL)],
+                clobbers: RegMask::MAIN_CALLER_SAVED,
+                caller_save: RegMask::NONE,
+            });
+            let (my_v, partner_v) = if a.op == IrBinOp::Div { (q, r) } else { (r, q) };
+            self.val_width.insert(partner_dst, VRegWidth::W16);
+            self.vals.insert(partner_dst, ValBinding::VReg(partner_v));
+            self.skip_mir_insts
+                .insert((self.cur_mir_bb_idx, partner_ii));
+            return Some(ValBinding::VReg(my_v));
         }
         let (vl, vr) = (
             self.materialize_vreg(a.lhs, insts)?,
@@ -748,50 +894,71 @@ impl<'a> IselCtx<'a> {
                 }
             }
             VRegWidth::W16 => {
-                let (vl, vr) = (
-                    self.materialize_vreg(lhs, insts)?,
-                    self.materialize_vreg(rhs, insts)?,
-                );
-                let hl = self.emit_mov16(RegClass::Hl16, vl, insts);
-                let rv = if vl == vr {
-                    hl
-                } else {
-                    self.emit_mov16(RegClass::BcDe16, vr, insts)
-                };
-                if !signed {
-                    if op == IrBinOp::Add {
-                        Self::emit_add16_inplace(hl, rv, insts);
-                    } else {
-                        insts.push(VmirInst::ClearCarry);
-                        insts.push(VmirInst::SbcHl {
-                            dst: hl,
-                            lhs: hl,
-                            rhs: rv,
-                        });
-                    }
-                    let [sat_bb, done_bb] = self.alloc_vbids();
-                    self.emit_cond_split(insts, Cond::NC, done_bb, sat_bb, sat_bb);
-                    Self::emit_set_const(hl, w, if op == IrBinOp::Add { 0xFFFF } else { 0 }, insts);
+                // Fast `u16 -| 1` (#721): `ld a, h; or l; jr z, done; dec hl` (6B, 14/18T,
+                // preserves `DE`, and enables `sink_sat16_store_above_zero_join` -> `ret z`).
+                if !signed && op == IrBinOp::Sub && self.const_val(rhs, w) == Some(1) {
+                    let vl = self.materialize_vreg(lhs, insts)?;
+                    let out = self.vmir.new_vreg_with_hint(RegClass::Gpr16, R_HL);
+                    insts.push(VmirInst::Mov16 { dst: out, src: vl });
+                    let (hi, lo) = self.emit_pair_split(out, insts);
+                    let a0 = self.emit_mov8(RegClass::Acc8, hi, insts);
+                    let _ = self.emit_alu8(AluOp8::Or, a0, VOp8::VReg(lo), insts);
+                    let [dec_bb, done_bb] = self.alloc_vbids();
+                    self.emit_cond_split(insts, Cond::Z, done_bb, dec_bb, dec_bb);
+                    insts.push(VmirInst::Dec16 { dst: out, src: out });
                     self.split_cur_block(insts, VmirTerm::Jump(done_bb), done_bb);
+                    self.emit_mov16(RegClass::Any16, out, insts)
                 } else {
-                    // Signed 16-bit add MUST use `adc hl, rr` (Z80 `add hl, rr` does NOT set P/V).
-                    insts.push(VmirInst::ClearCarry);
-                    insts.push(if op == IrBinOp::Add {
-                        VmirInst::AdcHl {
-                            dst: hl,
-                            lhs: hl,
-                            rhs: rv,
-                        }
+                    let (vl, vr) = (
+                        self.materialize_vreg(lhs, insts)?,
+                        self.materialize_vreg(rhs, insts)?,
+                    );
+                    let hl = self.emit_mov16(RegClass::Hl16, vl, insts);
+                    let rv = if vl == vr {
+                        hl
                     } else {
-                        VmirInst::SbcHl {
-                            dst: hl,
-                            lhs: hl,
-                            rhs: rv,
+                        self.emit_mov16(RegClass::BcDe16, vr, insts)
+                    };
+                    if !signed {
+                        if op == IrBinOp::Add {
+                            Self::emit_add16_inplace(hl, rv, insts);
+                        } else {
+                            insts.push(VmirInst::ClearCarry);
+                            insts.push(VmirInst::SbcHl {
+                                dst: hl,
+                                lhs: hl,
+                                rhs: rv,
+                            });
                         }
-                    });
-                    self.emit_signed_ovf_clamp(hl, w, insts);
+                        let [sat_bb, done_bb] = self.alloc_vbids();
+                        self.emit_cond_split(insts, Cond::NC, done_bb, sat_bb, sat_bb);
+                        Self::emit_set_const(
+                            hl,
+                            w,
+                            if op == IrBinOp::Add { 0xFFFF } else { 0 },
+                            insts,
+                        );
+                        self.split_cur_block(insts, VmirTerm::Jump(done_bb), done_bb);
+                    } else {
+                        // Signed 16-bit add MUST use `adc hl, rr` (Z80 `add hl, rr` does NOT set P/V).
+                        insts.push(VmirInst::ClearCarry);
+                        insts.push(if op == IrBinOp::Add {
+                            VmirInst::AdcHl {
+                                dst: hl,
+                                lhs: hl,
+                                rhs: rv,
+                            }
+                        } else {
+                            VmirInst::SbcHl {
+                                dst: hl,
+                                lhs: hl,
+                                rhs: rv,
+                            }
+                        });
+                        self.emit_signed_ovf_clamp(hl, w, insts);
+                    }
+                    self.emit_mov16(RegClass::Any16, hl, insts)
                 }
-                self.emit_mov16(RegClass::Any16, hl, insts)
             }
         };
         Some(ValBinding::VReg(out))
@@ -1303,5 +1470,52 @@ mod tests {
                 && !sat_asm.contains("bit 7"),
             "signed saturating add should use compact PO/M/inc hl clamp:\n{sat_asm}"
         );
+    }
+
+    #[test]
+    fn issue721_u16_sat_dec_one_and_issue151_562_udivmod16_fusion() {
+        let sat1_asm = lower_vmir_fn(
+            "static mut T: u16 = 0u16;\npub fn tick() -> u16 { T = T -| 1u16; T }",
+            "tick",
+            true,
+        );
+        assert!(
+            sat1_asm.contains("ret z")
+                && sat1_asm.contains("dec hl")
+                && !sat1_asm.contains("sbc hl,")
+                && !sat1_asm.contains("jr z,"),
+            "issue #721 u16 -| 1 should skip store on zero path and fold to ret z:\n{sat1_asm}"
+        );
+
+        let divrem_src = r#"
+static mut OUT_Q: u16 = 0u16;
+static mut OUT_R: u16 = 0u16;
+
+pub fn divrem_const(s: u16) {
+    let q: u16 = s / 60u16;
+    let r: u16 = s % 60u16;
+    OUT_Q = q;
+    OUT_R = r;
+}
+
+pub fn divrem_dyn(a: u16, b: u16) -> u16 {
+    let r: u16 = a % b;
+    let q: u16 = a / b;
+    OUT_R = r;
+    q
+}
+"#;
+        for name in ["divrem_const", "divrem_dyn"] {
+            let asm = lower_vmir_fn(divrem_src, name, false);
+            assert_eq!(
+                asm.matches("call __aun_udivmod16").count(),
+                1,
+                "issue #151/#562 {name}: expected single fused __aun_udivmod16 call:\n{asm}"
+            );
+            assert!(
+                !asm.contains("__aun_udiv16") && !asm.contains("__aun_urem16"),
+                "issue #151/#562 {name}: unexpected unfused udiv16/urem16:\n{asm}"
+            );
+        }
     }
 }

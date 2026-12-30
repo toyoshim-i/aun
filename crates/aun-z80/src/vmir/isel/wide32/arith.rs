@@ -553,6 +553,17 @@ impl<'a> IselCtx<'a> {
             let out_lo = apply_word(self, lo, c as u16, insts);
             let out_hi = apply_word(self, hi, (c >> 16) as u16, insts);
             self.vals.insert(dst, ValBinding::Pair32(out_lo, out_hi));
+            if op == IrBinOp::BitAnd {
+                if c <= 0xFF {
+                    self.u8_bounded32.insert(dst);
+                }
+                if c <= 0xFFFF {
+                    self.u16_bounded32.insert(dst);
+                }
+                if c <= 0x7FFF {
+                    self.i16_bounded32.insert(dst);
+                }
+            }
             return Some(());
         }
 
@@ -1140,60 +1151,17 @@ impl<'a> IselCtx<'a> {
                 return Some(());
             }
             if (1..=255).contains(&k) {
-                let partner_dst = self.find_udivrem32_8_partner(op, lhs, rhs, k);
-                let (l_lo, l_hi) = self.materialize_pair32(lhs, insts)?;
-                let div_c = self.vmir.new_vreg(RegClass::Any8);
-                insts.push(VmirInst::Const8 {
-                    dst: div_c,
-                    val: k as u8,
-                });
-                let quot_lo = self.vmir.new_vreg(RegClass::Any16);
-                let quot_hi = self.vmir.new_vreg(RegClass::Any16);
-                let rem_a = self.vmir.new_vreg(RegClass::Any8);
-                let rets = if partner_dst.is_some() {
-                    vec![(quot_hi, R_HL), (quot_lo, R_DE), (rem_a, R_A)]
-                } else if op == IrBinOp::Div {
-                    vec![(quot_hi, R_HL), (quot_lo, R_DE)]
-                } else {
-                    vec![(rem_a, R_A)]
-                };
-                insts.push(VmirInst::Call {
-                    target: "__aun_udivrem32_8".to_string(),
-                    args: vec![(l_hi, R_HL), (l_lo, R_DE), (div_c, R_C)],
-                    rets,
-                    clobbers: RegMask::A
-                        .union(RegMask::B)
-                        .union(RegMask::DE)
-                        .union(RegMask::HL),
-                    caller_save: RegMask::NONE,
-                });
-                let bind_rem = |this: &mut Self, rem_dst: ValueId, insts: &mut Vec<VmirInst>| {
-                    if this.is_only_cast_to_8(rem_dst) {
-                        this.vals.insert(rem_dst, ValBinding::VReg(rem_a));
-                    } else {
-                        let (r_lo, r_hi) = this.emit_ext8_to_32(rem_a, false, insts);
-                        this.vals.insert(rem_dst, ValBinding::Pair32(r_lo, r_hi));
-                        this.u8_bounded32.insert(rem_dst);
-                        this.u16_bounded32.insert(rem_dst);
-                        this.i16_bounded32.insert(rem_dst);
-                    }
-                };
-                if let Some(pd) = partner_dst {
-                    let (div_dst, rem_dst) = if op == IrBinOp::Div {
-                        (dst, pd)
-                    } else {
-                        (pd, dst)
-                    };
-                    self.vals
-                        .insert(div_dst, ValBinding::Pair32(quot_lo, quot_hi));
-                    bind_rem(self, rem_dst, insts);
-                } else if op == IrBinOp::Div {
-                    self.vals.insert(dst, ValBinding::Pair32(quot_lo, quot_hi));
-                } else {
-                    bind_rem(self, dst, insts);
-                }
-                return Some(());
+                return self.emit_udivrem32_8(dst, op, lhs, rhs, Some(k as u8), insts);
             }
+        }
+        // Dynamic unsigned `u32 / u8` or `u32 % u8` when `rhs` is proven `u8`-bounded
+        // (e.g. `d as u32` or `u32 & 0xFF`) -> register-only `__aun_udivrem32_8`.
+        if matches!(op, IrBinOp::Div | IrBinOp::Rem)
+            && !signed
+            && self.w32_const_u32(rhs).is_none()
+            && self.is_u8_bounded_32(rhs)
+        {
+            return self.emit_udivrem32_8(dst, op, lhs, rhs, None, insts);
         }
 
         // General 32-bit helper call: push rhs_hi, push rhs_lo, pass lhs in HLDE, pop 2 words.
@@ -1229,12 +1197,101 @@ impl<'a> IselCtx<'a> {
         Some(())
     }
 
+    fn emit_udivrem32_8(
+        &mut self,
+        dst: ValueId,
+        op: IrBinOp,
+        lhs: ValueId,
+        rhs: ValueId,
+        const_k: Option<u8>,
+        insts: &mut Vec<VmirInst>,
+    ) -> Option<()> {
+        let partner_dst = self.find_udivrem32_8_partner(op, lhs, rhs, const_k.map(u32::from));
+        let (l_lo, l_hi) = self.materialize_pair32(lhs, insts)?;
+        let div_c = if let Some(k) = const_k {
+            let r = self.vmir.new_vreg(RegClass::Any8);
+            insts.push(VmirInst::Const8 { dst: r, val: k });
+            r
+        } else if let Some(&ValBinding::VReg(v8)) = self.vals.get(&rhs)
+            && self.vmir.vregs[v8.0 as usize].width == VRegWidth::W8
+        {
+            v8
+        } else {
+            let (r_lo, _) = self.materialize_pair32(rhs, insts)?;
+            self.emit_pair_split(r_lo, insts).1
+        };
+        let quot_lo = self.vmir.new_vreg(RegClass::Any16);
+        let quot_hi = self.vmir.new_vreg(RegClass::Any16);
+        let rem_a = self.vmir.new_vreg(RegClass::Any8);
+        let rets = if partner_dst.is_some() {
+            vec![(quot_hi, R_HL), (quot_lo, R_DE), (rem_a, R_A)]
+        } else if op == IrBinOp::Div {
+            vec![(quot_hi, R_HL), (quot_lo, R_DE)]
+        } else {
+            vec![(rem_a, R_A)]
+        };
+        insts.push(VmirInst::Call {
+            target: "__aun_udivrem32_8".to_string(),
+            args: vec![(l_hi, R_HL), (l_lo, R_DE), (div_c, R_C)],
+            rets,
+            clobbers: RegMask::A
+                .union(RegMask::B)
+                .union(RegMask::DE)
+                .union(RegMask::HL),
+            caller_save: RegMask::NONE,
+        });
+        let bind_rem = |this: &mut Self, rem_dst: ValueId, insts: &mut Vec<VmirInst>| {
+            if this.is_only_cast_to_8(rem_dst) {
+                this.vals.insert(rem_dst, ValBinding::VReg(rem_a));
+            } else {
+                let (r_lo, r_hi) = this.emit_ext8_to_32(rem_a, false, insts);
+                this.vals.insert(rem_dst, ValBinding::Pair32(r_lo, r_hi));
+                this.u8_bounded32.insert(rem_dst);
+                this.u16_bounded32.insert(rem_dst);
+                this.i16_bounded32.insert(rem_dst);
+            }
+        };
+        if let Some(pd) = partner_dst {
+            let (div_dst, rem_dst) = if op == IrBinOp::Div {
+                (dst, pd)
+            } else {
+                (pd, dst)
+            };
+            self.vals
+                .insert(div_dst, ValBinding::Pair32(quot_lo, quot_hi));
+            bind_rem(self, rem_dst, insts);
+        } else if op == IrBinOp::Div {
+            self.vals.insert(dst, ValBinding::Pair32(quot_lo, quot_hi));
+        } else {
+            bind_rem(self, dst, insts);
+        }
+        Some(())
+    }
+
+    fn find_unmodified_local_slot32(&self, cur_bb: &BasicBlock, vid: ValueId) -> Option<SlotId> {
+        let mut clobbered: HashSet<SlotId> = HashSet::new();
+        for prev in cur_bb.insts[..self.cur_mir_inst_idx].iter().rev().take(64) {
+            match *prev {
+                IrInst::LoadLocal { dst, slot, .. } if dst == vid => {
+                    return (!clobbered.contains(&slot) && !self.slot_frame.contains_key(&slot))
+                        .then_some(slot);
+                }
+                IrInst::StoreLocal { slot, .. } => {
+                    clobbered.insert(slot);
+                }
+                IrInst::StorePtr { .. } => return None,
+                _ => {}
+            }
+        }
+        None
+    }
+
     fn find_udivrem32_8_partner(
         &self,
         op: IrBinOp,
         lhs: ValueId,
         rhs: ValueId,
-        k: u32,
+        const_k: Option<u32>,
     ) -> Option<ValueId> {
         let partner_op = if op == IrBinOp::Div {
             IrBinOp::Rem
@@ -1242,44 +1299,13 @@ impl<'a> IselCtx<'a> {
             IrBinOp::Div
         };
         let cur_bb = self.func.blocks.get(self.cur_mir_bb_idx)?;
-        // Also recognize a non-CSE'd `LoadLocal` of the exact same non-escaped local slot as `lhs`
-        // when no intervening store mutates it before the partner op.
-        let mut lhs_slot: Option<SlotId> = None;
-        for prev in cur_bb.insts[..self.cur_mir_inst_idx].iter().rev().take(64) {
-            match *prev {
-                IrInst::LoadLocal { dst, slot, .. } if dst == lhs => {
-                    if !self.slot_frame.contains_key(&slot) {
-                        lhs_slot = Some(slot);
-                    }
-                    break;
-                }
-                IrInst::StoreLocal { slot, .. } if Some(slot) == lhs_slot => {
-                    lhs_slot = None;
-                    break;
-                }
-                _ => {}
-            }
-        }
-        if let Some(s) = lhs_slot {
-            let mut seen_def = false;
-            for prev in &cur_bb.insts[..self.cur_mir_inst_idx] {
-                if prev.dst() == Some(lhs) {
-                    seen_def = true;
-                    continue;
-                }
-                if seen_def
-                    && matches!(
-                        prev,
-                        IrInst::StoreLocal { slot, .. } if *slot == s
-                    )
-                {
-                    lhs_slot = None;
-                    break;
-                }
-            }
-        }
+        // Also recognize non-CSE'd `LoadLocal`s of unmodified non-escaped local slots for `lhs`
+        // and `rhs` when no intervening store mutates them before the partner op.
+        let mut lhs_slot = self.find_unmodified_local_slot32(cur_bb, lhs);
+        let mut rhs_slot = self.find_unmodified_local_slot32(cur_bb, rhs);
 
         let mut same_lhs_vals: HashSet<ValueId> = HashSet::new();
+        let mut same_rhs_vals: HashSet<ValueId> = HashSet::new();
         let mut future_consts: HashMap<ValueId, u32> = HashMap::new();
         for cand in cur_bb.insts[self.cur_mir_inst_idx + 1..].iter().take(64) {
             match cand {
@@ -1290,14 +1316,25 @@ impl<'a> IselCtx<'a> {
                 } if is_scalar_32(self.program, cty) => {
                     future_consts.insert(*cd, *val as u32);
                 }
-                IrInst::LoadLocal { dst: ld, slot, .. } if Some(*slot) == lhs_slot => {
-                    same_lhs_vals.insert(*ld);
+                IrInst::LoadLocal { dst: ld, slot, .. } => {
+                    if Some(*slot) == lhs_slot {
+                        same_lhs_vals.insert(*ld);
+                    }
+                    if Some(*slot) == rhs_slot {
+                        same_rhs_vals.insert(*ld);
+                    }
                 }
-                IrInst::StoreLocal { slot, .. } if Some(*slot) == lhs_slot => {
-                    lhs_slot = None;
+                IrInst::StoreLocal { slot, .. } => {
+                    if Some(*slot) == lhs_slot {
+                        lhs_slot = None;
+                    }
+                    if Some(*slot) == rhs_slot {
+                        rhs_slot = None;
+                    }
                 }
                 IrInst::StorePtr { .. } => {
                     lhs_slot = None;
+                    rhs_slot = None;
                 }
                 IrInst::BinOp {
                     dst: pd,
@@ -1316,8 +1353,11 @@ impl<'a> IselCtx<'a> {
                     && !matches!(pty, IrType::Fixed { frac_bits, .. } if *frac_bits > 0)
                     && (*plhs == lhs || same_lhs_vals.contains(plhs))
                     && (*prhs == rhs
-                        || self.w32_const_u32(*prhs) == Some(k)
-                        || future_consts.get(prhs).copied() == Some(k)) =>
+                        || same_rhs_vals.contains(prhs)
+                        || const_k.is_some_and(|k| {
+                            self.w32_const_u32(*prhs) == Some(k)
+                                || future_consts.get(prhs).copied() == Some(k)
+                        })) =>
                 {
                     return Some(*pd);
                 }
@@ -1385,7 +1425,35 @@ impl<'a> IselCtx<'a> {
     }
 
     fn is_u8_bounded_32(&self, vid: ValueId) -> bool {
-        self.u8_bounded32.contains(&vid) || self.w32_const_u32(vid).is_some_and(|c| c <= 0xFF)
+        if self.u8_bounded32.contains(&vid) || self.w32_const_u32(vid).is_some_and(|c| c <= 0xFF) {
+            return true;
+        }
+        let check_bb = |bb: &BasicBlock, limit: usize| -> Option<bool> {
+            for inst in bb.insts[..limit].iter().rev().take(64) {
+                if let IrInst::LoadLocal { dst, slot, .. } = inst
+                    && *dst == vid
+                {
+                    return Some(
+                        self.func
+                            .local_range(*slot)
+                            .is_some_and(|(lo, hi)| lo >= 0 && hi <= 255),
+                    );
+                }
+            }
+            None
+        };
+        if let Some(cur_bb) = self.func.blocks.get(self.cur_mir_bb_idx)
+            && let Some(res) = check_bb(cur_bb, self.cur_mir_inst_idx)
+        {
+            return res;
+        }
+        if self.cur_mir_bb_idx != 0
+            && let Some(bb0) = self.func.blocks.first()
+            && let Some(res) = check_bb(bb0, bb0.insts.len())
+        {
+            return res;
+        }
+        false
     }
 
     fn emit_mul_u16_u8_to_32(
@@ -2092,6 +2160,72 @@ pub fn copy_u32_ptr(dst: &mut u32, src: &u32) {
                 crate::vmir::opt::optimize_vmir_pre_alloc(&mut v, false);
                 shadow_bank::allocate_and_switch(&mut v, &cfg).expect("alloc idx");
                 crate::vmir::verify::verify_vmir(&v, true).expect("verify idx");
+            }
+        }
+    }
+
+    #[test]
+    fn dynamic_u8_bounded32_divisor_fuses_to_single_udivrem32_8() {
+        let src = r#"
+pub fn dyn_divrem(x: u32, d: u8) -> u32 {
+    let dv: u32 = d as u32;
+    let q: u32 = x / dv;
+    let r: u32 = x % dv;
+    q +% r
+}
+pub fn masked_div(x: u32, m: u32) -> u32 {
+    x / (m & 0xFFu32)
+}
+"#;
+        let ir = aun_front::compile_str(0, src).expect("front");
+        let opts = crate::CompileOptions::release();
+        let prep_opts = aun_ir::pipeline::PrepareOptions::from_checks(
+            false, false, false, false, false, false, false,
+        );
+        let prep = aun_ir::pipeline::prepare(&ir, aun_ir::TargetArch::Z80, &prep_opts);
+        let prog = prep.as_program();
+        let analysis = crate::analysis::ProgramAnalysis::analyze_with_options(prog, &opts);
+        for (fi, func) in prog.functions.iter().enumerate() {
+            let v0 = lower_mir_to_vmir(
+                prog,
+                func,
+                &analysis.fns[fi],
+                &analysis.fns,
+                &analysis.fn_clobbers,
+                false,
+                false,
+            )
+            .expect("vmir");
+            let calls: Vec<&str> = v0
+                .blocks
+                .iter()
+                .flat_map(|b| b.insts.iter())
+                .filter_map(|i| match i {
+                    VmirInst::Call { target, .. } => Some(target.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                calls,
+                vec!["__aun_udivrem32_8"],
+                "{}: expected single __aun_udivrem32_8 call without __aun_udiv32/__aun_urem32, got {calls:?}",
+                func.name
+            );
+            for cfg in [
+                crate::vmir::regalloc::RegAllocConfig::main_only(true, false),
+                crate::vmir::regalloc::RegAllocConfig {
+                    has_index_regs: true,
+                    reserved_ix: false,
+                    save_ix_if_used: false,
+                    reserved_iy: false,
+                    save_iy_if_used: false,
+                    allowed_shadow_mask: RegMask::SHADOW_ALL,
+                },
+            ] {
+                let mut v = v0.clone();
+                crate::vmir::opt::optimize_vmir_pre_alloc(&mut v, false);
+                shadow_bank::allocate_and_switch(&mut v, &cfg).expect("alloc+switch");
+                crate::vmir::verify::verify_vmir(&v, true).expect("verify");
             }
         }
     }

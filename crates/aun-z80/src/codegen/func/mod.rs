@@ -1,6 +1,6 @@
-mod bit_rmw;
+pub(crate) mod bit_rmw;
 mod body;
-mod clamp;
+pub(crate) mod clamp;
 mod prepass;
 use crate::vmir::isel::rot1;
 

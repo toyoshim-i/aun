@@ -1813,6 +1813,201 @@ impl<'a> IselCtx<'a> {
             }
         }
     }
+
+    /// Lowers a 16-bit -> `u8 in lo..=hi` saturating clamp plan via the compact `H == 0`
+    /// fast path + 8-bit `cp` (#609), avoiding `__aun_cmp_s16` calls.
+    pub(super) fn lower_clamp16_plan(
+        &mut self,
+        plan: &crate::codegen::func::clamp::Clamp16Plan,
+        insts: &mut Vec<VmirInst>,
+    ) -> Option<VmirTerm> {
+        use crate::codegen::func::clamp::Clamp16Sink;
+
+        let out_a = self.vmir.new_vreg(RegClass::Acc8);
+        if plan.lo == plan.hi {
+            insts.push(VmirInst::Const8 {
+                dst: out_a,
+                val: plan.lo,
+            });
+        } else if let Some(k) = self.ctl_const_u16_val(plan.val) {
+            let clamped = if plan.signed {
+                (k as i16).clamp(i16::from(plan.lo), i16::from(plan.hi)) as u8
+            } else {
+                k.clamp(u16::from(plan.lo), u16::from(plan.hi)) as u8
+            };
+            insts.push(VmirInst::Const8 {
+                dst: out_a,
+                val: clamped,
+            });
+        } else {
+            let vx = self.materialize_vreg(plan.val, insts)?;
+            let (hi, lo_b) = self.ctl_split_pair16(vx, insts);
+            let a_hi = self.ctl_mov8_acc(hi, insts);
+            insts.push(VmirInst::Alu8 {
+                op: AluOp8::Or,
+                dst: None,
+                lhs: a_hi,
+                rhs: VOp8::VReg(a_hi),
+            });
+            let [in_byte_bb, hi_bb, done_bb] = self.alloc_vbids();
+            if plan.signed {
+                let [out_bb, lo_bb] = self.alloc_vbids();
+                self.split_cur_block(
+                    insts,
+                    VmirTerm::CondJump {
+                        cond: Cond::NZ,
+                        then_bb: out_bb,
+                        else_bb: in_byte_bb,
+                    },
+                    in_byte_bb,
+                );
+                insts.push(VmirInst::Mov8 {
+                    dst: out_a,
+                    src: lo_b,
+                });
+                if plan.lo > 0 {
+                    self.ctl_cp_acc(out_a, VOp8::Imm(plan.lo), insts);
+                    let next_bb = if plan.hi < 255 {
+                        self.alloc_vbid()
+                    } else {
+                        done_bb
+                    };
+                    self.split_cur_block(
+                        insts,
+                        VmirTerm::CondJump {
+                            cond: Cond::C,
+                            then_bb: lo_bb,
+                            else_bb: next_bb,
+                        },
+                        if plan.hi < 255 { next_bb } else { out_bb },
+                    );
+                }
+                if plan.hi < 255 {
+                    self.ctl_cp_acc(out_a, VOp8::Imm(plan.hi + 1), insts);
+                    self.split_cur_block(
+                        insts,
+                        VmirTerm::CondJump {
+                            cond: Cond::C,
+                            then_bb: done_bb,
+                            else_bb: hi_bb,
+                        },
+                        out_bb,
+                    );
+                } else if plan.lo == 0 {
+                    self.split_cur_block(insts, VmirTerm::Jump(done_bb), out_bb);
+                }
+                // `hi != 0`: bit 7 of `a_hi` selects negative (`lo`) vs `>= 256` (`hi`).
+                let rot = self.vmir.new_vreg(RegClass::Acc8);
+                insts.push(VmirInst::Rlca {
+                    dst: rot,
+                    src: a_hi,
+                });
+                self.split_cur_block(
+                    insts,
+                    VmirTerm::CondJump {
+                        cond: Cond::C,
+                        then_bb: lo_bb,
+                        else_bb: hi_bb,
+                    },
+                    hi_bb,
+                );
+                insts.push(VmirInst::Const8 {
+                    dst: out_a,
+                    val: plan.hi,
+                });
+                self.split_cur_block(insts, VmirTerm::Jump(done_bb), lo_bb);
+                insts.push(VmirInst::Const8 {
+                    dst: out_a,
+                    val: plan.lo,
+                });
+                self.split_cur_block(insts, VmirTerm::Jump(done_bb), done_bb);
+            } else {
+                // Unsigned `u16 -> u8 in lo..=hi`: `hi != 0` always clamps to `hi`.
+                self.split_cur_block(
+                    insts,
+                    VmirTerm::CondJump {
+                        cond: Cond::NZ,
+                        then_bb: hi_bb,
+                        else_bb: in_byte_bb,
+                    },
+                    in_byte_bb,
+                );
+                insts.push(VmirInst::Mov8 {
+                    dst: out_a,
+                    src: lo_b,
+                });
+                if plan.lo > 0 {
+                    let lo_bb = self.alloc_vbid();
+                    let next_bb = if plan.hi < 255 {
+                        self.alloc_vbid()
+                    } else {
+                        done_bb
+                    };
+                    self.ctl_cp_acc(out_a, VOp8::Imm(plan.lo), insts);
+                    self.split_cur_block(
+                        insts,
+                        VmirTerm::CondJump {
+                            cond: Cond::C,
+                            then_bb: lo_bb,
+                            else_bb: next_bb,
+                        },
+                        lo_bb,
+                    );
+                    insts.push(VmirInst::Const8 {
+                        dst: out_a,
+                        val: plan.lo,
+                    });
+                    self.split_cur_block(
+                        insts,
+                        VmirTerm::Jump(done_bb),
+                        if plan.hi < 255 { next_bb } else { hi_bb },
+                    );
+                }
+                if plan.hi < 255 {
+                    self.ctl_cp_acc(out_a, VOp8::Imm(plan.hi + 1), insts);
+                    self.split_cur_block(
+                        insts,
+                        VmirTerm::CondJump {
+                            cond: Cond::C,
+                            then_bb: done_bb,
+                            else_bb: hi_bb,
+                        },
+                        hi_bb,
+                    );
+                } else if plan.lo == 0 {
+                    self.split_cur_block(insts, VmirTerm::Jump(done_bb), hi_bb);
+                }
+                insts.push(VmirInst::Const8 {
+                    dst: out_a,
+                    val: plan.hi,
+                });
+                self.split_cur_block(insts, VmirTerm::Jump(done_bb), done_bb);
+            }
+        }
+
+        match plan.sink {
+            Clamp16Sink::Return => Some(VmirTerm::Ret {
+                cond: None,
+                vals: vec![(out_a, PhysLoc::Reg8(PhysReg8::A))],
+            }),
+            Clamp16Sink::StoreLocal { slot, join_bb } => {
+                if let Some(&fsid) = self.slot_frame.get(&slot) {
+                    insts.push(VmirInst::StoreFrame8 {
+                        slot: fsid,
+                        offset: 0,
+                        src: out_a,
+                    });
+                } else {
+                    let sv = *self.slot_vreg.get(&slot)?;
+                    insts.push(VmirInst::Mov8 {
+                        dst: sv,
+                        src: out_a,
+                    });
+                }
+                Some(VmirTerm::Jump(self.bb_map[&join_bb]))
+            }
+        }
+    }
 }
 
 pub(super) struct FusedBranchCmp {
@@ -2131,6 +2326,145 @@ mod tests {
                 "expected bit 7 for >= 0x8000:\n{thb}"
             );
             assert!(!thb.contains("sbc hl,"), "unexpected sbc hl:\n{thb}");
+        }
+    }
+
+    #[test]
+    fn issue609_clamp16_uses_h_zero_fast_path_and_issue885_2d_unroll_hoists_iy() {
+        let clamp_src = r#"
+static mut G_OUT: u8 = 0u8;
+pub fn clamp_i16_mid(v: i16) -> u8 { v as| u8 in 20..=224 }
+pub fn clamp_i16_full(v: i16) -> u8 { v as| u8 in 0..=255 }
+pub fn clamp_i16_lo(v: i16) -> u8 { v as| u8 in 10..=255 }
+pub fn clamp_u16_mid(v: u16) -> u8 { v as| u8 in 10..=200 }
+pub fn clamp_u16_hi(v: u16) -> u8 { v as| u8 in 0..=200 }
+pub fn clamp_store(v: i16) -> u8 {
+    let x: u8 = (v >> 6i16) as| u8 in 24..=248;
+    G_OUT = x;
+    x +% 1u8
+}
+"#;
+        for shadow in [false, true] {
+            for name in [
+                "clamp_i16_mid",
+                "clamp_i16_full",
+                "clamp_i16_lo",
+                "clamp_u16_mid",
+                "clamp_u16_hi",
+                "clamp_store",
+            ] {
+                let asm = compile_fn_vmir_text(clamp_src, name, shadow);
+                assert!(
+                    asm.contains("or a") && !asm.contains("__aun_cmp_s16"),
+                    "issue #609 {name} (shadow={shadow}) must use H==0 fast path:\n{asm}"
+                );
+            }
+        }
+
+        let unroll_src = r#"
+#[hot]
+pub fn copy_plain(d_in: u16, s_in: u16, w: u8, h: u8, stride: u16) {
+    if w == 0u8 || h == 0u8 { return; }
+    let mut d = d_in;
+    let mut s = s_in;
+    let ss: u16 = w as u16;
+    unsafe {
+        for _row in 0u8..h {
+            for x in 0u8..w {
+                mem_write_u8(d +% (x as u16), mem_read_u8(s +% (x as u16)));
+            }
+            d = d +% stride;
+            s = s +% ss;
+        }
+    }
+}
+#[hot]
+pub fn copy_unroll(d_in: u16, s_in: u16, w: u8, h: u8, stride: u16) {
+    if w == 0u8 || h == 0u8 { return; }
+    let mut d = d_in;
+    let mut s = s_in;
+    let ss: u16 = w as u16;
+    unsafe {
+        #[unroll(100%)]
+        for _row in 0u8..h {
+            for x in 0u8..w {
+                mem_write_u8(d +% (x as u16), mem_read_u8(s +% (x as u16)));
+            }
+            d = d +% stride;
+            s = s +% ss;
+        }
+    }
+}
+"#;
+        let mut ir = aun_front::compile_str(0, unroll_src).expect("front #885");
+        ir.opt_goal = OptGoal::Size;
+        let mut prep = aun_ir::pipeline::PrepareOptions::from_checks(
+            true, false, false, false, false, false, false,
+        );
+        prep.internalize_whole_program_pub_fns = false;
+        let mut prepared = aun_ir::pipeline::prepare_with_cost_model_and_hook(
+            &ir,
+            aun_ir::TargetArch::Z80,
+            &prep,
+            &crate::cost_model::Z80CostModel,
+            |p| crate::loop_opt::optimize_z80_specific_mir(p, true),
+        );
+        crate::loop_opt::lower_volatile_copies(prepared.as_program_mut());
+        let prog = prepared.as_program();
+        let analysis = crate::analysis::ProgramAnalysis::analyze_with_options(
+            prog,
+            &crate::CompileOptions::release(),
+        );
+        let lower_one = |name: &str, shadow: bool| -> String {
+            let fi = prog.functions.iter().position(|f| f.name == name).unwrap();
+            let cfg = if shadow {
+                crate::vmir::regalloc::RegAllocConfig {
+                    has_index_regs: true,
+                    reserved_ix: false,
+                    save_ix_if_used: false,
+                    reserved_iy: false,
+                    save_iy_if_used: true,
+                    allowed_shadow_mask: RegMask::SHADOW_ALL,
+                }
+            } else {
+                crate::vmir::regalloc::RegAllocConfig::main_only(true, false)
+            };
+            let (compiled, _, _) = compile_mir_fn_via_vmir(
+                prog,
+                &prog.functions[fi],
+                &analysis.fns[fi],
+                &analysis.fns,
+                &analysis.fn_clobbers,
+                &cfg,
+                false,
+                false,
+            )
+            .expect("compile")
+            .expect("vmir");
+            crate::vmir::verify::verify_vmir(&compiled.vmir, true).expect("verify");
+            let frame_addrs: HashMap<FrameSlotId, SymExpr> = compiled
+                .slot_offsets
+                .iter()
+                .map(|(&s, &o)| (s, SymExpr::SymOffset("__aun_ram".into(), o as i16)))
+                .collect();
+            let mut em = LirEmission::new();
+            crate::vmir::lower::lower_vmir_to_lir(&compiled.vmir, &frame_addrs, &mut em)
+                .expect("lower");
+            em.into_text()
+        };
+        for shadow in [false, true] {
+            let plain = lower_one("copy_plain", shadow);
+            assert!(
+                plain.contains("ldir") && !plain.contains("__aun_ldi8_"),
+                "issue #885 copy_plain must keep ldir (shadow={shadow}):\n{plain}"
+            );
+            let unroll = lower_one("copy_unroll", shadow);
+            assert!(
+                unroll.contains("__aun_ldi8_2d_")
+                    && unroll.contains("jp (iy)")
+                    && !unroll.contains("ldir"),
+                "issue #885 copy_unroll must hoist IY and emit 8x ldi slide (shadow={shadow}):\n{unroll}"
+            );
         }
     }
 }

@@ -14,23 +14,23 @@ use aun_ir::*;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone)]
-pub(super) enum Clamp16Sink {
+pub(crate) enum Clamp16Sink {
     Return,
     StoreLocal { slot: SlotId, join_bb: BlockId },
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct Clamp16Plan {
-    pub(super) head_bb: BlockId,
+pub(crate) struct Clamp16Plan {
+    pub(crate) head_bb: BlockId,
     /// Instruction indices in `head_bb` to skip (the folded comparison and its dead const).
-    pub(super) skip_head_insts: HashSet<usize>,
+    pub(crate) skip_head_insts: HashSet<usize>,
     /// Blocks completely absorbed by this fused clamp (not emitted separately).
-    pub(super) skip_blocks: HashSet<BlockId>,
-    pub(super) val: ValueId,
-    pub(super) signed: bool,
-    pub(super) lo: u8,
-    pub(super) hi: u8,
-    pub(super) sink: Clamp16Sink,
+    pub(crate) skip_blocks: HashSet<BlockId>,
+    pub(crate) val: ValueId,
+    pub(crate) signed: bool,
+    pub(crate) lo: u8,
+    pub(crate) hi: u8,
+    pub(crate) sink: Clamp16Sink,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -394,7 +394,7 @@ fn sinks_match(a: &Clamp16Sink, b: &Clamp16Sink) -> bool {
 }
 
 /// Detects 16-bit -> `u8 in lo..=hi` saturating clamp CFGs across `func`.
-pub(super) fn detect_clamp16_to_u8(
+pub(crate) fn detect_clamp16_to_u8(
     program: &IrProgram,
     func: &IrFunction,
     fa: &FnAnalysis,

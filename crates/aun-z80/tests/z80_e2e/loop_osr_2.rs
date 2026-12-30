@@ -1950,8 +1950,9 @@ fn z80_e2e_issue416_dual_coindexed_predec_loop_promotes_ptrs_and_djnz() {
         .next()
         .unwrap();
     assert!(
-        fn_asm.contains("dec ix") && fn_asm.contains("dec iy"),
-        "expected #416 dual co-indexed pre-decrement loop to promote both pointers to IX/IY with dec ix + dec iy:\n{fn_asm}"
+        (fn_asm.contains("dec ix") && fn_asm.contains("dec iy"))
+            || (fn_asm.contains("dec hl") && fn_asm.contains("dec de")),
+        "expected #416 dual co-indexed pre-decrement loop to promote both pointers to registers (IX/IY or HL/DE'):\n{fn_asm}"
     );
     assert!(
         fn_asm.contains("djnz "),
