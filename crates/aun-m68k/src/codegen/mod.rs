@@ -1968,7 +1968,11 @@ impl<'a> Codegen<'a> {
             let max_v = sw.cases.iter().map(|&(v, _)| v as u8).max().unwrap();
             let span = (max_v as usize - min_v as usize) + 1;
             if sw.cases.len() >= 4 && sw.cases.len() * 2 >= span {
-                let mut tbl_targets = vec![sw.default_bb; span];
+                // One default entry (2 bytes, 4 if widened) costs no more than a
+                // subtract and branch or a compare and branch at a byte boundary.
+                let min_v = if min_v == 1 { 0 } else { min_v };
+                let max_v = if max_v == 254 { 255 } else { max_v };
+                let mut tbl_targets = vec![sw.default_bb; usize::from(max_v - min_v) + 1];
                 for &(v, tgt) in &sw.cases {
                     tbl_targets[(v as u8 - min_v) as usize] = tgt;
                 }
@@ -1990,7 +1994,10 @@ impl<'a> Codegen<'a> {
                     } else {
                         let _ = writeln!(self.asm, "    subi.w #${:04X}, d0", u16::from(min_v));
                     }
-                    let _ = writeln!(self.asm, "    bcs {default_lbl}");
+                    // With an upper bound, unsigned BHI also catches underflow.
+                    if max_v == 255 {
+                        let _ = writeln!(self.asm, "    bcs {default_lbl}");
+                    }
                 }
                 if max_v < 255 {
                     let max_off = u16::from(max_v - min_v);

@@ -756,7 +756,7 @@ fn m68k_e2e_issue986_dense_u8_match_151_arm_jump_table_in_relocated_x68k() {
     let mut active_count = 0usize;
     for op in 0u16..=255u16 {
         // Select 151 active opcodes across 0x00..=0xFE (151 * 2 = 302 >= 255).
-        let is_active = op < 255 && (op % 5 != 3) && active_count < 151;
+        let is_active = op == 254 || (op % 5 != 3 && active_count < 150);
         if is_active {
             active_count += 1;
             let delta = (op * 7 + 3) & 0xFF;
@@ -872,13 +872,16 @@ fn m68k_e2e_issue986_dense_u8_match_151_arm_jump_table_in_relocated_x68k() {
         let dec151_asm = &out.asm_listing[dec151_start..decoff_start];
         let decoff_asm = &out.asm_listing[decoff_start..main_start];
         assert!(
-            dec151_asm.contains("move.w (a0, d0.w), d0") && dec151_asm.contains("__swtbl_"),
+            dec151_asm.contains("move.w (a0, d0.w), d0")
+                && dec151_asm.contains("__swtbl_")
+                && !dec151_asm.contains("bhi "),
             "expected O(1) jump table in decode_151 (release={release})"
         );
         assert!(
             decoff_asm.contains("move.w (a0, d0.w), d0")
                 && decoff_asm.contains("subi.w #$0020, d0")
-                && decoff_asm.contains("cmpi.w #$000A, d0"),
+                && decoff_asm.contains("cmpi.w #$000A, d0")
+                && !decoff_asm.contains("bcs "),
             "expected biased O(1) jump table in decode_offset (release={release})"
         );
 
