@@ -12,6 +12,7 @@
 mod bank_plan;
 mod color;
 mod normalize;
+mod promote;
 mod spill;
 
 use super::liveness::{InterferenceGraph, VmirCfg, VmirLiveness};
@@ -171,6 +172,7 @@ pub fn allocate_vregs(
             trim_unused_call_caller_saves(func, &vcfg, &liveness, &coloring);
             func.allocated = coloring;
             stats.eliminated_moves = eliminate_redundant_moves(func);
+            promote::promote_private_spills(func);
             stats.shadow_assigned = func
                 .allocated
                 .values()
