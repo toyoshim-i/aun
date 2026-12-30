@@ -254,12 +254,35 @@ fn opt_chunk(chunk: &str) -> String {
         }
     }
     drop_unread_frame_stores(&mut lines);
+    merge_masks(&mut lines);
     fold_post_increments(&mut lines);
     let mut res = lines.join("\n");
     if chunk.ends_with('\n') {
         res.push('\n');
     }
     res
+}
+
+/// Merges a mask with the zero-extension that follows it:
+/// `andi.w #A, dN; andi.l #$FFFF, dN` -> `andi.l #A, dN`.
+fn merge_masks(lines: &mut Vec<String>) {
+    lines.dedup_by(|next, prev| {
+        let Some((sz, a, reg)) = parse_two_op_sized(prev.trim(), "andi") else {
+            return false;
+        };
+        let Some(("l", b, to)) = parse_two_op_sized(next.trim(), "andi") else {
+            return false;
+        };
+        let (Some(a), Some(b)) = (parse_imm_hex(a), parse_imm_hex(b)) else {
+            return false;
+        };
+        let covered = size_bytes(sz) == 4 || b >> (8 * size_bytes(sz)) == 0;
+        if !is_dreg(reg) || to != reg || !covered {
+            return false;
+        }
+        *prev = format!("    andi.l #${:08X}, {reg}", a & b);
+        true
+    });
 }
 
 /// Merges `addq.l #size, aN` into the preceding access through `(aN)` as `(aN)+`, if only
@@ -698,6 +721,10 @@ fn parse_move_a5_to_reg(trimmed: &str) -> Option<(&'static str, &str, &str)> {
     None
 }
 
+fn parse_imm_hex(s: &str) -> Option<u32> {
+    u32::from_str_radix(s.strip_prefix("#$")?, 16).ok()
+}
+
 fn parse_imm_i8(s: &str) -> Option<i8> {
     let rest = s.strip_prefix('#')?;
     let v: u32 = if let Some(hex) = rest.strip_prefix('$') {
@@ -1077,6 +1104,31 @@ __fn_peephole_opts:
             got.contains("bra __fn_callee") && !got.contains("bsr __fn_callee"),
             "expected tail-call bra __fn_callee:\n{got}"
         );
+    }
+
+    #[test]
+    fn merges_a_mask_with_the_following_zero_extension() {
+        let opt = |a: &str, b: &str| super::optimize_asm(&format!("__fn_f:\n    {a}\n    {b}\n"));
+        for (a, b, want) in [
+            ("andi.w #$0FFF, d0", "andi.l #$0000FFFF, d0", "$00000FFF"),
+            ("andi.b #$0F, d0", "andi.l #$000000FF, d0", "$0000000F"),
+            (
+                "andi.l #$00FF00FF, d0",
+                "andi.l #$0000FFFF, d0",
+                "$000000FF",
+            ),
+        ] {
+            let got = opt(a, b);
+            assert!(got.contains(&format!("andi.l #{want}, d0")), "{got}");
+            assert_eq!(got.matches("andi").count(), 1, "{got}");
+        }
+        for (a, b) in [
+            // The byte mask leaves bits 8..15 for the second one to keep.
+            ("andi.b #$0F, d0", "andi.l #$0000FFFF, d0"),
+            ("andi.w #$0FFF, d1", "andi.l #$0000FFFF, d0"),
+        ] {
+            assert_eq!(opt(a, b).matches("andi").count(), 2);
+        }
     }
 
     #[test]
