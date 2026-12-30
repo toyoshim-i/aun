@@ -52,20 +52,7 @@ pub(crate) fn print_diagnostics(err: CompileError, fmt: MessageFormat) {
 
 #[cfg(test)]
 pub(crate) fn compile_file(path: &str) -> Result<(String, IrProgram), ExitCode> {
-    compile_file_with_fmt(path, MessageFormat::Human)
-}
-
-pub(crate) fn compile_file_with_fmt(
-    path: &str,
-    fmt: MessageFormat,
-) -> Result<(String, IrProgram), ExitCode> {
-    match aun_front::compile_file_with_map(Path::new(path)) {
-        Ok(res) => Ok(res),
-        Err(err) => {
-            print_diagnostics(err, fmt);
-            Err(ExitCode::FAILURE)
-        }
-    }
+    compile_files(&[path.to_string()])
 }
 
 #[cfg(test)]

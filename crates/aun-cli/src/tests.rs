@@ -110,6 +110,35 @@ ram_base = 0xD000
 }
 
 #[test]
+fn cli_inspect_loads_multi_file_projects_and_manifests() {
+    let tmp = env::temp_dir().join(format!("aun_cli_inspect_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    fs::write(
+        tmp.join("helper.aun"),
+        "pub fn extra(x: u8) -> u8 { x +% 1u8 }",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("main.aun"),
+        "pub fn entry(x: u8) -> u8 { helper::extra(x) }",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("aun.toml"),
+        "entry = \"main.aun\"\nsources = [\"helper.aun\"]\n",
+    )
+    .unwrap();
+    let arg = |name: &str| tmp.join(name).to_string_lossy().into_owned();
+    // The importing file comes first, so keeping only one input would fail.
+    let files = [arg("main.aun"), arg("helper.aun")];
+    assert_eq!(cmd_inspect(&files), ExitCode::SUCCESS);
+    assert_eq!(cmd_inspect(&[arg("aun.toml")]), ExitCode::SUCCESS);
+    assert_ne!(cmd_inspect(&[]), ExitCode::SUCCESS);
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn cli_build_overlay_asm_and_full_manifest_json() {
     let tmp = env::temp_dir().join(format!("aun_cli_ovl_manifest_{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);

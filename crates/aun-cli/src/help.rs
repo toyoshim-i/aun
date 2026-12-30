@@ -7,7 +7,7 @@ pub fn usage_text() -> String {
            aun build [options] <file.aun|file.s|aun.toml> ...   Compile and link a program\n  \
            aun cache [status|clean] [--cache-dir <dir>]         Inspect or clear the disk cache\n  \
            aun test [options] <file.aun|aun.toml> ...           Run #[test] functions in the interpreter\n  \
-           aun inspect [options] <file.aun>                     Inspect lowered IR, symbols, or T-states\n  \
+           aun inspect [options] <file.aun|aun.toml> ...        Inspect lowered IR, symbols, or T-states\n  \
            aun guide [topic] [--agent|--terminal|--json]        List or read built-in guides\n  \
            aun explain [code] [--agent|--terminal|--json]       List or explain diagnostic rules (E001..E009)\n  \
            aun help [command]                                   Show general or per-command help\n  \
@@ -20,7 +20,7 @@ pub fn usage_text() -> String {
            --opt <size|speed>          Optimization goal override\n  \
            --jobs, -j <N|auto>         Worker threads for parallel compilation\n  \
            --timings                   Print per-phase compilation timings\n  \
-           --memory-report[=full]      Print per-state ROM/RAM overlay memory breakdown\n  \
+           --memory-report[=full]      Print ROM/RAM memory breakdown (z80, mcs51)\n  \
            --no-cache                  Bypass the disk cache\n\n\
          Run `aun <command> --help` or `aun help <command>` for all options of a subcommand.",
         env!("CARGO_PKG_VERSION")
@@ -52,7 +52,7 @@ pub fn command_help(cmd: &str) -> Option<&'static str> {
                --no-shadow-regs                 Default Z80 allocation to main bank only (allow_regs / using(shadow) still override)\n  \
                --sram-section <name>            Override ARM SRAM code section name\n  \
                --context                        Emit LLM/debug context summary alongside build outputs\n  \
-               --memory-report                  Print per-state ROM/RAM overlay breakdown (works even on E006)\n  \
+               --memory-report                  Print ROM/RAM breakdown for z80 and mcs51 (works even on E006)\n  \
                --memory-report=full             Include every symbol in the memory report\n  \
                --timings                        Print per-phase compilation timing breakdown\n  \
                -j, --jobs <N|auto>              Parallel worker count (default: auto)\n  \
@@ -82,8 +82,8 @@ pub fn command_help(cmd: &str) -> Option<&'static str> {
                -h, --help                       Show this help message",
         ),
         "inspect" => Some(
-            "Usage: aun inspect [options] <file.aun>\n\n\
-             Inspect lowered IR, symbol layout, or Z80 T-state estimates for a source file.\n\n\
+            "Usage: aun inspect [options] <file.aun|aun.toml> ...\n\n\
+             Inspect lowered IR, symbol layout, or Z80 T-state estimates for a project.\n\n\
              Options:\n  \
                --release                        Run release optimization passes before inspecting\n  \
                --opt <size|speed>               Set optimization goal override\n  \

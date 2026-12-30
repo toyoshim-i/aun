@@ -1,13 +1,14 @@
 use crate::cmd::backend_for;
-use crate::config::parse_opt_goal_str;
-use crate::diag::{MessageFormat, compile_file_with_fmt, parse_message_format};
+use crate::cmd::build::{parse_project_inputs, resolve_entry_fn};
+use crate::config::{apply_opt_config, parse_opt_goal_str};
+use crate::diag::{MessageFormat, compile_files_with_fmt, parse_message_format};
 use crate::docs;
 use aun_ir::backend::InspectOptions;
 use std::process::ExitCode;
 
 pub(crate) fn cmd_inspect(args: &[String]) -> ExitCode {
     let mut tstates_fn: Option<String> = None;
-    let mut source_path: Option<String> = None;
+    let mut inputs: Vec<String> = Vec::new();
     let mut release = false;
     let mut cli_opt_goal: Option<aun_ir::OptGoal> = None;
     let mut msg_format = MessageFormat::Human;
@@ -84,22 +85,40 @@ pub(crate) fn cmd_inspect(args: &[String]) -> ExitCode {
                 return ExitCode::FAILURE;
             }
             file => {
-                source_path = Some(file.to_string());
+                inputs.push(file.to_string());
                 i += 1;
             }
         }
     }
 
-    let Some(path) = source_path else {
-        eprintln!("error: `aun inspect` requires a `.aun` source file");
+    if inputs.is_empty() {
+        eprintln!("error: `aun inspect` requires a `.aun` source file or `aun.toml`");
+        return ExitCode::FAILURE;
+    }
+    // Same source, manifest, and `[opt]` handling as `aun build`.
+    let project = match parse_project_inputs(&inputs) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let Ok((_, mut program)) = compile_files_with_fmt(&project.source_paths, msg_format) else {
         return ExitCode::FAILURE;
     };
-
-    let Ok((_, mut program)) = compile_file_with_fmt(&path, msg_format) else {
+    match apply_opt_config(&mut program, &project.opt_cfg, cli_opt_goal) {
+        Ok(Some(warn)) => eprintln!("{warn}"),
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+    if let Some(entry_name) = &project.entry_fn
+        && let Err(e) = resolve_entry_fn(&mut program, entry_name)
+    {
+        eprintln!("error: {e}");
         return ExitCode::FAILURE;
-    };
-    if let Some(g) = cli_opt_goal {
-        program.opt_goal = g;
     }
 
     let target_arch = match program.target.as_ref().map(|t| t.resolved_arch()) {
@@ -114,7 +133,7 @@ pub(crate) fn cmd_inspect(args: &[String]) -> ExitCode {
     let backend = backend_for(target_arch);
     let inspect_opts = InspectOptions {
         release,
-        source_path: path,
+        source_path: inputs.join(", "),
         tstates_fn,
     };
     match backend.inspect(&program, &inspect_opts) {

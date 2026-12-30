@@ -28,6 +28,23 @@ struct BuildArgs {
     opts: BuildOptions,
 }
 
+/// Sources and front-end settings of a project given as `.aun` files and/or `aun.toml`.
+pub(crate) struct ProjectInputs {
+    pub(crate) source_paths: Vec<String>,
+    pub(crate) opt_cfg: OptTomlConfig,
+    pub(crate) entry_fn: Option<String>,
+}
+
+/// Loads positional project inputs exactly as `aun build` does.
+pub(crate) fn parse_project_inputs(files: &[String]) -> Result<ProjectInputs, String> {
+    let parsed = parse_build_args(files)?;
+    Ok(ProjectInputs {
+        source_paths: parsed.source_paths,
+        opt_cfg: parsed.toml_opt_cfg,
+        entry_fn: parsed.entry_fn,
+    })
+}
+
 fn next_flag_val<'a>(args: &'a [String], i: &mut usize, desc: &str) -> Result<&'a str, String> {
     let val = args
         .get(*i + 1)
@@ -378,7 +395,7 @@ fn parse_build_args(args: &[String]) -> Result<BuildArgs, String> {
     }
 
     if source_paths.is_empty() {
-        return Err("`aun build` requires at least one `.aun` source file".to_string());
+        return Err("at least one `.aun` source file is required".to_string());
     }
 
     let mut checks = CheckOptions::for_release(release);
@@ -430,7 +447,10 @@ fn parse_build_args(args: &[String]) -> Result<BuildArgs, String> {
     })
 }
 
-fn resolve_entry_fn(program: &mut aun_ir::IrProgram, entry_name: &str) -> Result<(), String> {
+pub(crate) fn resolve_entry_fn(
+    program: &mut aun_ir::IrProgram,
+    entry_name: &str,
+) -> Result<(), String> {
     let target_fn = program
         .functions
         .iter()
