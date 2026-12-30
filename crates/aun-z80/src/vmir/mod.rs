@@ -1062,6 +1062,8 @@ pub struct VmirFunction {
     pub name: String,
     pub sym: String,
     pub blocks: Vec<VmirBlock>,
+    /// Preferred successor IDs survive condition inversion and block reordering.
+    pub hot_successors: HashMap<VBlockId, VBlockId>,
     pub vregs: Vec<VRegInfo>,
     pub frame_slots: Vec<FrameSlotInfo>,
     pub entry_params: Vec<(VReg, PhysLoc)>,
@@ -1094,6 +1096,7 @@ impl VmirFunction {
             name: name.into(),
             sym: sym.into(),
             blocks: Vec::new(),
+            hot_successors: HashMap::new(),
             vregs: Vec::new(),
             frame_slots: Vec::new(),
             entry_params: Vec::new(),

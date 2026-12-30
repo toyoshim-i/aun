@@ -1,10 +1,10 @@
 pub(crate) mod bit_rmw;
 mod body;
-pub(crate) mod clamp;
+mod clamp;
 mod prepass;
 use crate::vmir::isel::rot1;
 
-pub(crate) use prepass::detect_countdown_latch;
+use crate::regalloc::countdown::detect_countdown_latch;
 use prepass::*;
 
 use super::{BitPackAction, EmitCtx, EmitGlobalEnv, RuntimeNeeds, U8PackTerm, fmt_uchiguri_mem};

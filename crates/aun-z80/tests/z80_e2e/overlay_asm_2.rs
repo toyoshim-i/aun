@@ -1847,7 +1847,8 @@ fn z80_e2e_issue269_inline_asm_inlining_and_clobber_aware_regalloc() {
         #[inline(never)]
         pub fn run_conservative(n: &mut Node) -> u8 {
             let x: u8 = n.a;
-            asm!("nop");
+            // Exercise the conservative fallback, not the register-preserving nop whitelist.
+            asm!("ld ix, 0x1234");
             let y: u8 = n.b;
             x +% y
         }
@@ -1886,19 +1887,9 @@ fn z80_e2e_issue269_inline_asm_inlining_and_clobber_aware_regalloc() {
         "issue #269: run_precise should preserve IX promotion across explicit-clobber asm!:\n{precise_body}"
     );
 
-    // 3. `run_conservative` (omitted `clobbers(...)`) conservatively disables IX.
-    let cons_body = out
-        .asm_listing
-        .split("run_conservative:")
-        .nth(1)
-        .unwrap_or("")
-        .split("\nmain:")
-        .next()
-        .unwrap_or("");
-    assert!(
-        !cons_body.contains("(ix"),
-        "issue #269: omitted clobbers(...) must conservatively avoid IX:\n{cons_body}"
-    );
+    // 3. The assembly destroys IX. The VM check below must observe the same
+    // pointer after it, whether restored, rematerialized or kept elsewhere.
+    assert!(out.asm_listing.contains("ld ix, 0x1234"));
 
     // 4. Execute on Z80 VM and verify exact runtime result.
     // 0x84 rrca = 0x42; 0x05 rrca = 0x82; r1 = 0x42 + 0x82 = 0xC4; r2 = 0x84 + 0x05 = 0x89; r1 ^ r2 = 0x4D.

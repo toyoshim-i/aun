@@ -1,7 +1,8 @@
 use super::super::runtime::emit_port_write_op;
 use super::super::{EmitCtx, HlBase, fmt_uchiguri_mem};
-use super::clamp::{detect_abs_diff_u8, detect_clamp16_to_u8};
+use super::clamp::detect_abs_diff_u8;
 use super::prepass::*;
+use crate::analysis::clamp::{Clamp16Sink, detect_clamp16_to_u8};
 use crate::lir::builder as b;
 use crate::lir::{Reg8, Reg16};
 use crate::regalloc::{RegLoc, RegMask};
@@ -145,7 +146,7 @@ impl<'a> EmitCtx<'a> {
             {
                 return false;
             }
-            if let super::clamp::Clamp16Sink::StoreLocal { join_bb, .. } = plan.sink
+            if let Clamp16Sink::StoreLocal { join_bb, .. } = plan.sink
                 && scan_block_to_loop.get(&join_bb).copied() != head_loop
             {
                 return false;
@@ -174,7 +175,7 @@ impl<'a> EmitCtx<'a> {
             {
                 return false;
             }
-            if let super::clamp::Clamp16Sink::StoreLocal { join_bb, .. } = plan.sink
+            if let Clamp16Sink::StoreLocal { join_bb, .. } = plan.sink
                 && scan_block_to_loop.get(&join_bb).copied() != head_loop
             {
                 return false;

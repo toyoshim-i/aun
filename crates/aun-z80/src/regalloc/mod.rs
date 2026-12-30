@@ -2,6 +2,7 @@
 //! register clobber analysis (IPRA).
 
 mod clobbers;
+pub(crate) mod countdown;
 mod mask;
 pub use clobbers::{compute_fn_clobbers, compute_fn_clobbers_with_overrides};
 pub use mask::{
@@ -1571,7 +1572,7 @@ pub fn allocate_fn_regs_full(
         .blocks
         .iter()
         .filter_map(|bb| {
-            crate::codegen::func::detect_countdown_latch(program, func, bb, &const_ints)
+            countdown::detect_countdown_latch(program, func, bb, &const_ints)
                 .map(|(_, slot, _, _)| slot)
         })
         .collect();

@@ -97,7 +97,20 @@ pub(super) fn compute_vmir_emit_order(func: &VmirFunction, vcfg: &VmirCfg) -> Ve
             VmirTerm::CondJump {
                 then_bb, else_bb, ..
             } => match (next_avail(else_bb), next_avail(then_bb)) {
-                (Some(e), Some(t)) => Some(pick_pair(e, t)),
+                (Some(e), Some(t)) => {
+                    // For size, preserve conditional returns and fallthrough into joins.
+                    let hot = func.hot_successors.get(&func.blocks[bi].id);
+                    if !func.size_mode
+                        && vcfg.loop_depth[e] == vcfg.loop_depth[t]
+                        && !is_trap[e]
+                        && !is_trap[t]
+                        && hot.is_some_and(|&id| id == then_bb || id == else_bb)
+                    {
+                        Some(if hot == Some(&then_bb) { t } else { e })
+                    } else {
+                        Some(pick_pair(e, t))
+                    }
+                }
                 (a, b) => a.or(b),
             },
             VmirTerm::Djnz {

@@ -13,8 +13,9 @@ pub(crate) mod bcd;
 mod binop;
 pub(crate) use binop::shrink_truthy_only_slots;
 pub(crate) mod func;
+mod inline_asm;
 mod inst;
-pub(crate) use inst::expand_asm_template_for_program;
+pub(crate) use inline_asm::expand_asm_template_for_program;
 mod par_emit;
 pub(crate) mod runtime;
 pub(crate) use runtime::{bitcount_helper_info, count_size_bitcount_mask, owned_smc_table_states};
@@ -2144,7 +2145,7 @@ pub(crate) fn format_naked_asm_body_text(
     out.push('\n');
     out.push_str(&sym);
     out.push_str(":\n");
-    let expanded = inst::expand_asm_template_for_program(program, &sym, 0, &body.template);
+    let expanded = expand_asm_template_for_program(program, &sym, 0, &body.template);
     if expanded.contains('\n') {
         for line in expanded.lines() {
             let t = line.trim();
@@ -2382,7 +2383,7 @@ fn emit_naked_asm_body(
     asm.emit_item(crate::lir::LirItem::Blank).unwrap();
     asm.emit_item(crate::lir::LirItem::Label(sym.clone()))
         .unwrap();
-    let expanded = inst::expand_asm_template_for_program(program, &sym, 0, &body.template);
+    let expanded = expand_asm_template_for_program(program, &sym, 0, &body.template);
     asm.emit_region(crate::lir::LirRegion::AsmBegin).unwrap();
     if expanded.contains('\n') {
         for line in expanded.lines() {

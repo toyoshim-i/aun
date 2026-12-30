@@ -1818,10 +1818,10 @@ impl<'a> IselCtx<'a> {
     /// fast path + 8-bit `cp` (#609), avoiding `__aun_cmp_s16` calls.
     pub(super) fn lower_clamp16_plan(
         &mut self,
-        plan: &crate::codegen::func::clamp::Clamp16Plan,
+        plan: &crate::analysis::clamp::Clamp16Plan,
         insts: &mut Vec<VmirInst>,
     ) -> Option<VmirTerm> {
-        use crate::codegen::func::clamp::Clamp16Sink;
+        use crate::analysis::clamp::Clamp16Sink;
 
         let out_a = self.vmir.new_vreg(RegClass::Acc8);
         if plan.lo == plan.hi {

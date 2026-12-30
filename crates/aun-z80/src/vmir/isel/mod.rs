@@ -1801,7 +1801,7 @@ impl<'a> IselCtx<'a> {
         let mut clamp_forbidden: HashSet<BlockId> = HashSet::new();
         clamp_forbidden.extend(bcl_by_hdr.keys().copied());
         clamp_forbidden.extend(bcl_skip_steps.iter().copied());
-        let clamp16_plans = crate::codegen::func::clamp::detect_clamp16_to_u8(
+        let clamp16_plans = crate::analysis::clamp::detect_clamp16_to_u8(
             self.program,
             self.func,
             self.fa,
@@ -2037,6 +2037,19 @@ impl<'a> IselCtx<'a> {
                 term,
             };
             let tail_id = tail_blk.id;
+            if let Terminator::Branch {
+                then_bb, else_bb, ..
+            } = bb.term
+                && let Some(hint) = self.func.branch_hints.get(&bb.id)
+            {
+                let hot = match hint {
+                    aun_ir::BranchHint::Likely => then_bb,
+                    aun_ir::BranchHint::Unlikely => else_bb,
+                };
+                if let Some(&target) = self.bb_map.get(&hot) {
+                    self.vmir.hot_successors.insert(tail_id, target);
+                }
+            }
             if let Some(first) = self.cur_first_block.take() {
                 lowered[bi] = Some(first);
                 self.extra_blocks.push(tail_blk);

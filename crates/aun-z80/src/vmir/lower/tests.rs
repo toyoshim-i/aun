@@ -1481,3 +1481,39 @@ fn bit_rmw_ind_lowers_to_hl_and_indexed_set_res() {
     assert!(text.contains("res 2, (ix + 3)"), "{text}");
     assert!(text.contains("set 7, (iy - 1)"), "{text}");
 }
+
+#[test]
+fn branch_hints_keep_hot_joins_contiguous_without_losing_size_fallthrough() {
+    let mut f = VmirFunction::new(0, "layout", "layout");
+    let branch = |a, b| VmirTerm::CondJump {
+        cond: Cond::NZ,
+        then_bb: VBlockId(a),
+        else_bb: VBlockId(b),
+    };
+    let ret = || VmirTerm::Ret {
+        cond: None,
+        vals: vec![],
+    };
+    f.blocks = [
+        branch(1, 2),
+        ret(),
+        branch(3, 4),
+        VmirTerm::Jump(VBlockId(4)),
+        ret(),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(id, term)| VmirBlock {
+        id: VBlockId(id as u32),
+        label: None,
+        insts: vec![],
+        term,
+    })
+    .collect();
+    f.hot_successors.insert(VBlockId(2), VBlockId(4));
+    let cfg = VmirCfg::build(&f);
+    assert_eq!(&compute_vmir_emit_order(&f, &cfg)[..3], &[0, 2, 4]);
+    f.hot_successors.insert(VBlockId(0), VBlockId(1));
+    f.size_mode = true;
+    assert_eq!(&compute_vmir_emit_order(&f, &cfg)[..4], &[0, 2, 3, 4]);
+}
