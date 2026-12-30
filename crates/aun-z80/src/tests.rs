@@ -308,7 +308,7 @@ fn e2e_phase2_state_machine_smc_and_pool_to_z80() {
                 Playing -> Title;
             }
             on Title {
-                fn tick(&mut self) { goto Playing { frames: 0u16 }; }
+                fn tick(&mut self) { transit Playing { frames: 0u16 }; }
             }
             on Playing {
                 fn tick(&mut self) { self.frames = self.frames +% 1u16; }
@@ -328,7 +328,7 @@ fn e2e_phase2_state_machine_smc_and_pool_to_z80() {
             on InShooter {
                 fn on_enter(&mut self) { self.x = 1.0q8_8; }
                 fn step(&mut self) {
-                    goto InPlay { vx: 2.0q8_8 };
+                    transit InPlay { vx: 2.0q8_8 };
                 }
             }
             on InPlay {
@@ -348,7 +348,7 @@ fn e2e_phase2_state_machine_smc_and_pool_to_z80() {
 
             let h: Handle<Ball> = BALLS.alloc(Ball::new());
             let b: &mut Ball = BALLS.get_mut(h);
-            b.goto(InShooter { power: 8u8 });
+            b.transit(InShooter { power: 8u8 });
             b.step();
             b.step();
             BALLS.free(h);
@@ -439,7 +439,7 @@ fn e2e_phase3_pc88_target_banks_isr_and_overlays() {
         fn main() {
             let mut app: App = App::new();
             app.update();
-            app.goto(Stage1 { lives: 3u8 });
+            app.transit(Stage1 { lives: 3u8 });
             app.update();
             with bank(VramAlu) {
                 gfx_clear_alu(0u8);
@@ -1694,12 +1694,12 @@ fn issue53_overlay_blobs_run_lir_passes_without_symbol_collisions_and_track_stac
                     OUT_VAL = (OUT_VAL *% 3u16) +% 7u16 +% (mode as u16);
                 }}
                 if mode == 1u8 {{
-                    m.goto(Parent::ChildA {{}});
+                    m.transit(Parent::ChildA {{}});
                 }} else {{
-                    m.goto(Parent::ChildB {{}});
+                    m.transit(Parent::ChildB {{}});
                 }}
                 let r: u16 = m.compute(x);
-                m.goto(Idle {{}});
+                m.transit(Idle {{}});
                 r
             }}
         "#,
@@ -1936,7 +1936,7 @@ fn issue54_ram_stack_bounds_overlay_alignment_and_auto_ram_base() {
         }
         pub fn main() -> u8 {
             let mut m: M = M::new();
-            m.goto(Parent::Child {});
+            m.transit(Parent::Child {});
             m.c_step(5u8)
         }
     "#;

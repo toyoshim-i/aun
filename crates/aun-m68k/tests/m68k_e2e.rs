@@ -1292,10 +1292,10 @@ fn m68k_e2e_scc_shift_fast_paths_dbra_and_hsm_jump_table() {
                 S2 -> S3;
                 S3 -> S0;
             }
-            on S0 { fn step(&mut self, x: u16) { ACC = ACC +% x; goto S1; } }
-            on S1 { fn step(&mut self, x: u16) { ACC = ACC +% (x *% 2u16); goto S2; } }
-            on S2 { fn step(&mut self, x: u16) { ACC = ACC +% (x *% 3u16); goto S3; } }
-            on S3 { fn step(&mut self, x: u16) { ACC = ACC +% (x *% 4u16); goto S0; } }
+            on S0 { fn step(&mut self, x: u16) { ACC = ACC +% x; transit S1; } }
+            on S1 { fn step(&mut self, x: u16) { ACC = ACC +% (x *% 2u16); transit S2; } }
+            on S2 { fn step(&mut self, x: u16) { ACC = ACC +% (x *% 3u16); transit S3; } }
+            on S3 { fn step(&mut self, x: u16) { ACC = ACC +% (x *% 4u16); transit S0; } }
         }
 
         static mut STAGE: Stage = Stage::new();

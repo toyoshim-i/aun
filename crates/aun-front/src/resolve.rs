@@ -842,7 +842,7 @@ impl Resolver {
                 let mut sub = locals.to_vec();
                 self.rewrite_block(mod_id, blk, &mut sub);
             }
-            ExprKind::Goto { fields, .. } => {
+            ExprKind::Transit { fields, .. } => {
                 for (_, val) in fields {
                     self.rewrite_expr(mod_id, val, locals);
                 }

@@ -1964,12 +1964,12 @@ static mut G: Game = Game::Boot;
 
 pub fn main() -> u8 {
     S4_PIN.cnt = 0u8;
-    G.goto(Stage4);
+    G.transit(Stage4);
     let r4: u8 = G.run(1u8);
     // Stage4: a: idx=1 -> lut[1]=4, cnt=1 -> 5; b: idx=2 -> lut[2]=6, cnt=2 -> 8;
     // ramp: bias=10 + lut[0](2) + lut[1](4) = 16 -> r4 = 5 + 8 + 16 = 29
     S5_PIN.cnt = 0u8;
-    G.goto(Stage5);
+    G.transit(Stage5);
     let r5: u8 = G.run(2u8);
     // Stage5: a: idx=2 -> lut[2]=5, cnt=1 -> 6; b: idx=3 -> lut[3]=7, cnt=2 -> 9;
     // ramp: bias=20 + lut[0](1) + lut[1](3) + lut[2](5) = 29 -> r5 = 6 + 9 + 29 = 44

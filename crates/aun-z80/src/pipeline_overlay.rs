@@ -1789,6 +1789,8 @@ target TestZ80 : z80 {
 
 fn noop_swap(_ops: &const [LoadOp]) {}
 
+static mut RET: u8 = 0u8;
+
 machine Game {
     #[swap_boundary]
     state Title { cursor: u8 };
@@ -1821,10 +1823,10 @@ machine Game {
     }
 
     on Title {
-        fn tick(&mut self, x: u8) -> u8 {
+        fn tick(&mut self, x: u8) {
             let v: u8 = self.cursor +% x +% 1u8;
-            goto Play { score: v as u16, hp: 1u8 };
-            v
+            RET = v;
+            transit Play { score: v as u16, hp: 1u8 };
         }
     }
 
@@ -1835,7 +1837,7 @@ machine Game {
     }
 
     on Play::Stage1 {
-        fn tick(&mut self, x: u8) -> u8 {
+        fn tick(&mut self, x: u8) {
             let mut acc: u8 = x +% self.hp;
             let mut i: u8 = 0u8;
             while i < 4u8 {
@@ -1843,13 +1845,13 @@ machine Game {
                 i = i +% 1u8;
             }
             self.add_score(acc as u16);
-            goto Play::Stage2 { wave: acc };
-            acc
+            RET = acc;
+            transit Play::Stage2 { wave: acc };
         }
     }
 
     on Play::Stage2 {
-        fn tick(&mut self, x: u8) -> u8 {
+        fn tick(&mut self, x: u8) {
             let mut acc: u8 = x ^ self.wave;
             let mut i: u8 = 0u8;
             while i < 4u8 {
@@ -1857,36 +1859,41 @@ machine Game {
                 i = i +% 1u8;
             }
             self.add_score(acc as u16);
-            goto Play::Stage3 { bonus: acc };
-            acc
+            RET = acc;
+            transit Play::Stage3 { bonus: acc };
         }
     }
 
     on Play::Stage3 {
-        fn tick(&mut self, x: u8) -> u8 {
+        fn tick(&mut self, x: u8) {
             let v: u8 = (x +% self.bonus +% 11u8) ^ 0x5Au8;
             self.add_score(v as u16);
-            goto GameOver { code: v };
-            v
+            RET = v;
+            transit GameOver { code: v };
         }
     }
 
     on GameOver {
-        fn tick(&mut self, x: u8) -> u8 {
+        fn tick(&mut self, x: u8) {
             let v: u8 = (self.code ^ x) ^ 0xFFu8;
-            goto Title { cursor: v };
-            v
+            RET = v;
+            transit Title { cursor: v };
         }
     }
 }
 
+fn tick(g: &mut Game, x: u8) -> u8 {
+    g.tick(x);
+    RET
+}
+
 pub fn main() -> u8 {
     let mut g: Game = Game::new();
-    let a: u8 = g.tick(1u8);
-    let b: u8 = g.tick(a);
-    let c: u8 = g.tick(b);
-    let d: u8 = g.tick(c);
-    g.tick(d)
+    let a: u8 = tick(&mut g, 1u8);
+    let b: u8 = tick(&mut g, a);
+    let c: u8 = tick(&mut g, b);
+    let d: u8 = tick(&mut g, c);
+    tick(&mut g, d)
 }
 "#;
         let program = aun_front::compile_str(0, src).expect("front compile should succeed");
@@ -1942,6 +1949,7 @@ target pc88sr : z80 {
 }
 
 static mut LAST_OPS: u8 = 0u8;
+static mut RET: u8 = 0u8;
 
 fn my_swap(ops: &const [LoadOp]) {
     LAST_OPS = ops.len() as u8;
@@ -1960,10 +1968,10 @@ machine Game {
     }
 
     on StateA {
-        fn step(&mut self, x: u8) -> u8 {
+        fn step(&mut self, x: u8) {
             let v: u8 = x +% self.a;
-            goto StateB { b: v };
-            v
+            RET = v;
+            transit StateB { b: v };
         }
         fn render(&mut self, x: u8) -> u8 {
             x ^ self.a
@@ -1973,10 +1981,10 @@ machine Game {
         }
     }
     on StateB {
-        fn step(&mut self, x: u8) -> u8 {
+        fn step(&mut self, x: u8) {
             let v: u8 = x +% self.b;
-            goto StateA { a: v };
-            v
+            RET = v;
+            transit StateA { a: v };
         }
         fn render(&mut self, x: u8) -> u8 {
             x ^ self.b
@@ -1987,11 +1995,16 @@ machine Game {
     }
 }
 
+fn step(g: &mut Game, x: u8) -> u8 {
+    g.step(x);
+    RET
+}
+
 pub fn main() -> u8 {
     let mut g: Game = Game::new();
-    let v1: u8 = g.step(1u8) +% g.render(2u8) +% g.aux(3u8);
-    let v2: u8 = g.step(v1) +% g.render(v1) +% g.aux(v1);
-    g.step(v2)
+    let v1: u8 = step(&mut g, 1u8) +% g.render(2u8) +% g.aux(3u8);
+    let v2: u8 = step(&mut g, v1) +% g.render(v1) +% g.aux(v1);
+    step(&mut g, v2)
 }
 "#;
         let program = aun_front::compile_str(0, src).expect("front compile should succeed");
@@ -2038,37 +2051,38 @@ machine Game {{
     }}
 
     on Title {{
-        fn tick(&mut self, x: u8) -> u8 {{
+        fn tick(&mut self, x: u8) {{
             self.cursor = self.cursor +% x +% 1;
             if self.cursor > 5 {{
-                goto Stage1 {{ hp: 10 }};
+                transit Stage1 {{ hp: 10 }};
             }}
-            self.cursor
         }}
+        fn value(&self) -> u8 {{ self.cursor }}
     }}
 
     on Stage1 {{
-        fn tick(&mut self, x: u8) -> u8 {{
+        fn tick(&mut self, x: u8) {{
             self.hp = self.hp +% x +% 3;
             if self.hp > 20 {{
-                goto Stage2 {{ boss: 99 }};
+                transit Stage2 {{ boss: 99 }};
             }}
-            self.hp
         }}
+        fn value(&self) -> u8 {{ self.hp }}
     }}
 
     on Stage2 {{
-        fn tick(&mut self, x: u8) -> u8 {{
+        fn tick(&mut self, x: u8) {{
             self.boss = self.boss +% x +% {stage2_add};
-            self.boss
         }}
+        fn value(&self) -> u8 {{ self.boss }}
     }}
 }}
 
 pub fn main() -> u8 {{
     let mut g: Game = Game::new();
-    let a: u8 = g.tick(2);
-    g.tick(a)
+    g.tick(2);
+    g.tick(g.value());
+    g.value()
 }}
 "#
             )

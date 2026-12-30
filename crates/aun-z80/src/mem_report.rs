@@ -841,7 +841,7 @@ mod tests {
             pub fn main() -> u16 {
                 let mut g: Game = Game::new();
                 let a: u16 = g.tick();
-                g.goto(Stage1 { hp: 1u8 });
+                g.transit(Stage1 { hp: 1u8 });
                 a +% g.tick()
             }
         "#;
@@ -1009,9 +1009,9 @@ mod tests {
             static mut G: Game = Game::Title;
             pub fn main() {
                 G.step();
-                G.goto(StageA);
+                G.transit(StageA);
                 G.step();
-                G.goto(StageB);
+                G.transit(StageB);
                 G.step();
             }
         "#;
@@ -1154,7 +1154,7 @@ mod tests {
 
             pub fn main() -> u8 {
                 let mut g: Game = Game::new();
-                g.goto(Stage5B { hp: 1u8 });
+                g.transit(Stage5B { hp: 1u8 });
                 g.tick()
             }
         "#;
@@ -1256,7 +1256,7 @@ mod tests {
 
             pub fn main() -> u8 {
                 let mut g: Game = Game::new();
-                g.goto(Stage1 { hp: 1u8 });
+                g.transit(Stage1 { hp: 1u8 });
                 g.tick()
             }
         "#;

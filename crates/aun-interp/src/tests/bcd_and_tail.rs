@@ -366,7 +366,7 @@ mod bcd_fast_boundary_tests {
             };
             initial A;
             transitions { A -> B; B -> A; }
-            on A { fn go(&mut self) { goto B; } }
+            on A { fn go(&mut self) { transit B; } }
             on B {
                 fn check(&mut self) -> u8 {
                     let ok: u8 = if S.mode == Mode::Normal && S.hp == 7u8 && S.flags.active && S.flags.vol == 4u8 && S.buf[15u8] == 0u8 { 1u8 } else { 0u8 };
@@ -374,7 +374,7 @@ mod bcd_fast_boundary_tests {
                     S.buf[15u8] = 88u8;
                     ok
                 }
-                fn back(&mut self) { goto A; }
+                fn back(&mut self) { transit A; }
             }
         }
 
@@ -441,23 +441,21 @@ mod bcd_fast_boundary_tests {
                 Play::System -> Play::Stage2;
                 Play::Stage2 -> Play::Stage3;
             }
-            on Boot { fn enter_play(&mut self) { goto Play::System; } }
+            on Boot { fn enter_play(&mut self) { transit Play::System; } }
             on Play::System {
-                fn touch(&mut self) { S1_PACK[19999u16] = 11u8; goto Play::Stage2; }
+                fn touch(&mut self) { S1_PACK[19999u16] = 11u8; transit Play::Stage2; }
             }
             on Play::Stage2 {
-                fn touch2(&mut self) -> u8 {
-                    let z: u8 = S2_PACK[19999u16];
-                    S2_PACK[19999u16] = 22u8;
-                    goto Play::Stage3;
-                    z
+                fn touch2(&mut self) {
+                    S2_PACK[19999u16] = S2_PACK[19999u16] +% 22u8;
+                    transit Play::Stage3;
                 }
             }
         }
 
         fn go() {
             match G {
-                Boot(s) => s.goto(Play::System {}),
+                Boot(s) => s.transit(Play::System {}),
                 Play::System(_) => {},
                 Play::Stage2(_) => {},
                 Play::Stage3(_) => {},

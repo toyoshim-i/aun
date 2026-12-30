@@ -646,7 +646,7 @@ pub enum ExprKind {
     Unsafe {
         body: Block,
     },
-    Goto {
+    Transit {
         state_name: String,
         fields: Vec<(String, Expr)>,
     },

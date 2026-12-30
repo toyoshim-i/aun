@@ -120,13 +120,14 @@ machine Demo {
     }
 
     on Boot {
-        fn step(&mut self) -> u16 {
-            goto Running { scroll_x: 0u16, frame: 0u8, note: 0u8 };
+        fn step(&mut self) {
+            transit Running { scroll_x: 0u16, frame: 0u8, note: 0u8 };
         }
+        fn scroll(&self) -> u16 { 0u16 }
     }
 
     on Running {
-        fn step(&mut self) -> u16 {
+        fn step(&mut self) {
             self.scroll_x = self.scroll_x +% 1u16;
             // Write Plane A HScroll at VRAM $FC00
             VDP_CTRL32 = 0x7C000003u32;
@@ -141,15 +142,16 @@ machine Demo {
                 self.note = (self.note +% 1u8) & 7u8;
             }
             self.frame = self.frame +% 1u8;
-            self.scroll_x
         }
+        fn scroll(&self) -> u16 { self.scroll_x }
     }
 }
 
 static mut DEMO: Demo = Demo::Boot;
 
 pub fn tick_frame() -> u16 {
-    DEMO.step()
+    DEMO.step();
+    DEMO.scroll()
 }
 
 pub fn main() {

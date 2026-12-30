@@ -163,17 +163,18 @@ machine Game {
     }
 
     on Boot {
-        fn tick(&mut self, _pad: u8) -> u8 {
-            goto Attract { px: 80u8, py: 112u8, vx: 1i8, vy: 1i8 };
+        fn tick(&mut self, _pad: u8) {
+            transit Attract { px: 80u8, py: 112u8, vx: 1i8, vy: 1i8 };
         }
+        fn hero_x(&self) -> u8 { 0u8 }
     }
 
     on Attract {
-        fn tick(&mut self, pad: u8) -> u8 {
+        fn tick(&mut self, pad: u8) {
             if pad != 0u8 {
                 let cx: u8 = self.px;
                 let cy: u8 = self.py;
-                goto Play { px: cx, py: cy };
+                transit Play { px: cx, py: cy };
             }
             let mut nx: u8 = (self.px as i16 +% (self.vx as i16)) as u8;
             let mut ny: u8 = (self.py as i16 +% (self.vy as i16)) as u8;
@@ -189,12 +190,12 @@ machine Game {
             self.py = ny;
             check_star_collect(nx, ny);
             write_sprites(nx, ny);
-            nx
         }
+        fn hero_x(&self) -> u8 { self.px }
     }
 
     on Play {
-        fn tick(&mut self, pad: u8) -> u8 {
+        fn tick(&mut self, pad: u8) {
             let mut nx: u8 = self.px;
             let mut ny: u8 = self.py;
             // Controller bits: Up=0x08, Down=0x04, Left=0x02, Right=0x01
@@ -214,8 +215,8 @@ machine Game {
             self.py = ny;
             check_star_collect(nx, ny);
             write_sprites(nx, ny);
-            nx
         }
+        fn hero_x(&self) -> u8 { self.px }
     }
 }
 
@@ -353,7 +354,8 @@ fn on_vblank() {
 }
 
 pub fn step_frame(pad: u8) -> u8 {
-    GAME.tick(pad)
+    GAME.tick(pad);
+    GAME.hero_x()
 }
 
 pub fn main() {

@@ -54,6 +54,8 @@ mod issue659_665;
 #[path = "../support/lir_effects.rs"]
 mod lir_effects;
 mod shadow_regs;
+mod state_exit;
+mod swap_boundary;
 mod vmir_complete;
 mod vmir_coverage;
 mod volatile_copy;

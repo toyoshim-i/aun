@@ -141,13 +141,14 @@ machine Demo {
     }
 
     on Boot {
-        fn step(&mut self) -> u8 {
-            goto Running { frame: 0u8, note: 0u8, scroll_x: 0u8 };
+        fn step(&mut self) {
+            transit Running { frame: 0u8, note: 0u8, scroll_x: 0u8 };
         }
+        fn scroll(&self) -> u8 { 0u8 }
     }
 
     on Running {
-        fn step(&mut self) -> u8 {
+        fn step(&mut self) {
             self.scroll_x = self.scroll_x +% 1u8;
             vdc_write(0x07u8, self.scroll_x, 0x00u8); // Smooth horizontal BG scroll
 
@@ -162,15 +163,16 @@ machine Demo {
                 self.note = (self.note +% 1u8) & 7u8;
             }
             self.frame = self.frame +% 1u8;
-            self.scroll_x
         }
+        fn scroll(&self) -> u8 { self.scroll_x }
     }
 }
 
 static mut DEMO: Demo = Demo::Boot;
 
 pub fn tick_frame() -> u8 {
-    DEMO.step()
+    DEMO.step();
+    DEMO.scroll()
 }
 
 pub fn main() {

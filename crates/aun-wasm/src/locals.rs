@@ -640,9 +640,15 @@ impl FnLocals {
                 {
                     continue;
                 }
+                // A dispatch reads its operands once for the tag and once per candidate state.
+                let reads = if matches!(inst, IrInst::StateDispatch { .. }) {
+                    2
+                } else {
+                    1
+                };
                 inst.for_each_use(|v| {
                     if let Some(rv) = resolve_addr_use(v) {
-                        *total_uses.entry(rv).or_default() += 1;
+                        *total_uses.entry(rv).or_default() += reads;
                         if def_bb.get(&rv).copied() != Some(bb.id) {
                             cross_block_vals.insert(rv);
                         }

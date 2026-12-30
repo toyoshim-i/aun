@@ -386,8 +386,8 @@ static mut M: Mode;
 #[inline(never)]
 fn toggle_mode() {
     match M {
-        Idle(s) => s.goto(Active {}),
-        Active(s) => s.goto(Idle {}),
+        Idle(s) => s.transit(Active {}),
+        Active(s) => s.transit(Idle {}),
     }
 }
 
@@ -534,6 +534,7 @@ target pc88 : z80 {
 
 fn app_swap(_ops: &const [LoadOp]) {}
 static mut RES_ACC: u8 = 0u8;
+static mut RET: u8 = 0u8;
 
 #[dispatch(patchable)]
 machine Game {
@@ -550,9 +551,9 @@ machine Game {
     }
 
     on Boot {
-        fn tick(&mut self) -> u8 {
-            goto Play::System;
-            0u8
+        fn tick(&mut self) {
+            RET = 0u8;
+            transit Play::System;
         }
     }
     on Play::System {
@@ -560,8 +561,8 @@ machine Game {
         fn sys_stage_end(&mut self, val: u8) -> u8 {
             val +% 7u8
         }
-        fn tick(&mut self) -> u8 {
-            self.sys_stage_end(1u8)
+        fn tick(&mut self) {
+            RET = self.sys_stage_end(1u8);
         }
     }
     on Play {
@@ -585,7 +586,7 @@ machine Game {
 static mut G: Game = Game::new();
 
 pub fn main() -> u8 {
-    let _ = G.tick();
+    G.tick();
     match G {
         Play(p) => p.resident_dispatch(4u8, 10u8),
         _ => 0u8,

@@ -358,7 +358,7 @@ fn collect_expr_refs(e: &Expr, out: &mut HashSet<String>) {
         | ExprKind::WithBank { body: b, .. }
         | ExprKind::Critical { body: b }
         | ExprKind::Unsafe { body: b } => collect_block_refs(b, out),
-        ExprKind::Goto { fields, .. } => {
+        ExprKind::Transit { fields, .. } => {
             for (_, v) in fields {
                 collect_expr_refs(v, out);
             }

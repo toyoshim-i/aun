@@ -54,7 +54,7 @@ machine Ball {
         }
         fn step(&mut self, inp: &InputState) {
             if inp.plunger == 0u8 && self.power > 0u8 {
-                goto InPlay {
+                transit InPlay {
                     vx: 0.0q8_8,
                     vy: -2.5q8_8,
                     skill_timer: 120u16,
@@ -95,7 +95,7 @@ fn on_vrtc() {
 fn main() {
     let h: Handle<Ball> = BALLS.alloc(Ball::new());
     let b: &mut Ball = BALLS.get_mut(h);
-    b.goto(InShooter { power: 10u8 });
+    b.transit(InShooter { power: 10u8 });
     let inp: InputState = InputState { plunger: 0u8 };
     b.step(&inp);
     b.step(&inp);
@@ -115,7 +115,7 @@ fn pinball_launch_and_gravity() {
     let b: &mut Ball = BALLS.get_mut(h);
     assert!(is_state!(b, Ball::Inactive));
 
-    b.goto(InShooter { power: 10u8 });
+    b.transit(InShooter { power: 10u8 });
     assert!(is_state!(b, Ball::InShooter));
     assert!(b.y.int() == 180i16);
 

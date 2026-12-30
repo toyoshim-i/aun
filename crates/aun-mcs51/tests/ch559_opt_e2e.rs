@@ -507,6 +507,7 @@ fn ch559_e2e_issue237_machine_dispatch_const_fold_singleton_and_inline_switch() 
 
         machine BleTransport {
             ticks: u8,
+            last: u8,
             state Disconnected;
             state Detected;
             state SendHci;
@@ -527,36 +528,36 @@ fn ch559_e2e_issue237_machine_dispatch_const_fold_singleton_and_inline_switch() 
             }
 
             on Disconnected {
-                fn step_idle(&mut self) -> u8 {
+                fn step_idle(&mut self) {
                     self.ticks = self.ticks +% 1u8;
-                    self.goto(Detected {});
-                    1u8
+                    self.last = 1u8;
+                    self.transit(Detected {});
                 }
             }
             on Detected {
-                fn step_idle(&mut self) -> u8 {
+                fn step_idle(&mut self) {
                     self.ticks = self.ticks +% 2u8;
-                    self.goto(PollEvent {});
-                    2u8
+                    self.last = 2u8;
+                    self.transit(PollEvent {});
                 }
             }
             on SendHci {
-                fn step_idle(&mut self) -> u8 { 3u8 }
+                fn step_idle(&mut self) { self.last = 3u8; }
             }
             on SendAcl {
-                fn step_idle(&mut self) -> u8 { 4u8 }
+                fn step_idle(&mut self) { self.last = 4u8; }
             }
             on PollEvent {
-                fn step_idle(&mut self) -> u8 {
+                fn step_idle(&mut self) {
                     self.ticks = self.ticks +% 4u8;
-                    self.goto(PollAcl {});
-                    5u8
+                    self.last = 5u8;
+                    self.transit(PollAcl {});
                 }
             }
             on PollAcl {
-                fn step_idle(&mut self) -> u8 {
+                fn step_idle(&mut self) {
                     self.ticks = self.ticks +% 8u8;
-                    6u8
+                    self.last = 6u8;
                 }
             }
         }
@@ -570,7 +571,8 @@ fn ch559_e2e_issue237_machine_dispatch_const_fold_singleton_and_inline_switch() 
         #[export("poll_once")]
         pub fn poll_once() -> u8 {
             let c: u8 = if BLE_TX.can_stage() { 0x80u8 } else { 0u8 };
-            c | BLE_TX.step_idle()
+            BLE_TX.step_idle();
+            c | BLE_TX.last
         }
 
         pub fn main() {

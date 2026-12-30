@@ -450,11 +450,11 @@ fn on_swap(_ops: &const [LoadOp]) {}
 
 pub fn main() {
     match G_GAME {
-        Boot(s) => s.goto(Stage1 {}),
+        Boot(s) => s.transit(Stage1 {}),
         _ => {}
     }
     match G_GAME {
-        Stage1(s) => s.goto(Stage2 {}),
+        Stage1(s) => s.transit(Stage2 {}),
         _ => {}
     }
     G_GAME.tick();
@@ -538,7 +538,7 @@ fn on_swap(_ops: &const [LoadOp]) {}
 
 pub fn main() {
     match G {
-        Boot(s) => s.goto(B {}),
+        Boot(s) => s.transit(B {}),
         _ => {}
     }
     match G {
@@ -1724,6 +1724,8 @@ target pc88sr : z80 {
 
 fn app_swap(_ops: &const [LoadOp]) {}
 
+static mut RET: u8 = 0u8;
+
 #[dispatch(patchable)]
 machine App {
     initial OpEd;
@@ -1744,9 +1746,9 @@ machine App {
     }
 
     on OpEd {
-        fn tick(&mut self) -> u8 {
-            goto Play::Stage1;
-            1u8
+        fn tick(&mut self) {
+            RET = 1u8;
+            transit Play::Stage1;
         }
     }
     on Play {
@@ -1754,15 +1756,15 @@ machine App {
         fn helper(&mut self, x: u8) -> u8 { x +% 2u8 }
     }
     on Play::Stage1 {
-        fn tick(&mut self) -> u8 {
+        fn tick(&mut self) {
             let v = self.helper(3u8);
-            goto Play::Stage2;
-            v
+            RET = v;
+            transit Play::Stage2;
         }
     }
     on Play::Stage2 {
-        fn tick(&mut self) -> u8 {
-            self.helper(4u8)
+        fn tick(&mut self) {
+            RET = self.helper(4u8);
         }
     }
 }
@@ -1770,7 +1772,8 @@ machine App {
 static mut G_APP: App = App::new();
 
 pub fn main() -> u8 {
-    G_APP.tick()
+    G_APP.tick();
+    RET
 }
 "#;
     let prog = aun_front::compile_str(0, src).expect("front #830");

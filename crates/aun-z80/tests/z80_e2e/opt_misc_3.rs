@@ -2325,7 +2325,7 @@ pub fn main() -> u8 {
     G_ARR[2] = 0xEF03;
     G_ARR[3] = 0xEF04;
     G_TICK = 0x2A;
-    G_GAME.goto(Stage3);
+    G_GAME.transit(Stage3);
     // Keep an address-taken local array + live scalars in `main()` across `physics_step_frame()`
     // so `main()` allocates an Uchiguri RAM frame; `s3_bits` must NOT overlap or clobber it!
     let frame_start_tick: u8 = G_TICK;

@@ -1579,7 +1579,7 @@ fn z80_e2e_issue69_multi_space_swap_boundary_bidirectional_and_bank_safe() {
     //  - Bank-switching functions (`requires bank(VramAlu)`) MUST stay pinned in `MainRam`.
     //  - Pure functions and bank-safe `const` tables spill automatically into `Stage3High`.
     //  - Bidirectional calls (`MainRam` -> `Stage3High` -> `MainRam`) link cleanly without E005.
-    //  - `on_swap` receives both co-resident `LoadOp` entries on a single `goto(Stage3)`.
+    //  - `on_swap` receives both co-resident `LoadOp` entries on a single `transit(Stage3)`.
     let src = r#"
         target pc88_multi : z80 {
             space MainRam : flat @ 0x0100..0x035F;
@@ -1719,7 +1719,7 @@ fn z80_e2e_issue69_multi_space_swap_boundary_bidirectional_and_bank_safe() {
 
         pub fn main() -> u16 {
             G_GAME = Game::new();
-            G_GAME.goto(Stage3 { bonus: 10u8 });
+            G_GAME.transit(Stage3 { bonus: 10u8 });
             let r1: u16 = G_GAME.step(4u8); // STAGE3_LUT[4]=5 -> acc=5, blitted=5+7=12, +bonus 10 = 27
             let r2: u16 = G_GAME.step(9u8); // STAGE3_LUT[9]=10 -> acc=10, blitted=10+7=17, +bonus 10 = 37
             r1 +% r2 +% ((SWAP_COUNT as u16) *% 100u16) +% ((BANK_TOUCHED as u16) *% 1000u16)
@@ -1977,7 +1977,7 @@ fn z80_e2e_issue70_multi_space_bin_packer_probes_secondary_and_best_fit() {
 
         pub fn main() -> u8 {
             G_APP = App::new();
-            G_APP.goto(Work);
+            G_APP.transit(Work);
             G_APP.step(4u8)
         }
     "#;

@@ -85,6 +85,14 @@ impl<'a> Codegen<'a> {
         self.layout.val_segs.get(&(fid, v)).copied()
     }
 
+    /// Loads the address of the state tag of the machine whose pointer is stored at `p` into `bx`.
+    fn emit_load_tag_ptr(&mut self, p: u16, tag_offset: u16) {
+        let _ = writeln!(self.asm, "    mov bx, [0x{p:04X}]");
+        if tag_offset != 0 {
+            let _ = writeln!(self.asm, "    add bx, 0x{tag_offset:04X}");
+        }
+    }
+
     /// Emits a 5-byte near conditional jump (`J!cc skip; JMP target`) so branches work across
     /// the entire 64 KiB Tiny-model segment on authentic 8086/8088 (whose `Jcc` is rel8-only).
     fn emit_jcc_near(&mut self, inv_cc: &str, target: &str) {
@@ -925,14 +933,15 @@ impl<'a> Codegen<'a> {
                 }
             }
             IrInst::StateTag {
-                dst, machine_addr, ..
+                dst,
+                machine_addr,
+                machine_id,
             } => {
                 let p = self.val_addr(fid, *machine_addr);
                 let d = self.val_addr(fid, *dst);
-                let _ = writeln!(
-                    self.asm,
-                    "    mov bx, [0x{p:04X}]\n    mov al, [bx]\n    mov [0x{d:04X}], al"
-                );
+                let tag_offset = self.program.machines[*machine_id as usize].tag_offset;
+                self.emit_load_tag_ptr(p, tag_offset);
+                let _ = writeln!(self.asm, "    mov al, [bx]\n    mov [0x{d:04X}], al");
             }
             // Hooks and payload stores were expanded by `aun_ir::transition`.
             IrInst::StateTransition {
@@ -941,13 +950,10 @@ impl<'a> Codegen<'a> {
                 to_state,
                 ..
             } => {
-                let _ = machine_id;
                 let p = self.val_addr(fid, *machine_addr);
-                let _ = writeln!(
-                    self.asm,
-                    "    mov bx, [0x{p:04X}]\n    mov byte [bx], 0x{:02X}",
-                    *to_state
-                );
+                let tag_offset = self.program.machines[*machine_id as usize].tag_offset;
+                self.emit_load_tag_ptr(p, tag_offset);
+                let _ = writeln!(self.asm, "    mov byte [bx], 0x{:02X}", *to_state);
             }
             IrInst::StateDispatch {
                 dst,
@@ -962,11 +968,8 @@ impl<'a> Codegen<'a> {
                 for st in &m.states {
                     if let Some(&callee_id) = st.methods.get(method) {
                         let next_lbl = self.fresh_lbl("sdisp_next");
-                        let _ = writeln!(
-                            self.asm,
-                            "    mov bx, [0x{p:04X}]\n    mov al, [bx]\n    cmp al, 0x{:02X}",
-                            st.id
-                        );
+                        self.emit_load_tag_ptr(p, m.tag_offset);
+                        let _ = writeln!(self.asm, "    mov al, [bx]\n    cmp al, 0x{:02X}", st.id);
                         self.emit_jcc_near("je", &next_lbl);
                         let callee = &self.program.functions[callee_id as usize];
                         let self_dst = self.slot_addr(callee_id, 0);

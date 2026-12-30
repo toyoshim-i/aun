@@ -200,7 +200,7 @@ with bank(VramAlu) {
     //   1. di (because VramAlu requires di, unless already statically di)
     //   2. switch(VramAlu)
     gfx_fill_rect_alu(0, 16, 40, 80);
-    // On scope exit (including early return / goto):
+    // On scope exit (including early return / transit):
     //   3. restore previous bank
     //   4. ei (only if this scope disabled interrupts)
 }
@@ -273,7 +273,7 @@ machine App {
    - State-scoped `static mut` buffers (`state S { #[space(Bank)] static mut BUF: ...; }`) obey the same sibling-sharing tree layout inside their target RAM space/bank and are accessible only inside `S` and its descendants.
 3. **LCA Differential Transition Sequence (generated in resident memory)**:
    1. Evaluate and stage transition payload fields into dedicated Uchiguri staging RAM outside any overlay window.
-   2. When a `goto` occurs at tail position inside an overlay method, tail-jump (`jp __aun_tr_*`) out of the overlay so the return PC on the hardware stack always stays in intact Resident/Ancestor code.
+   2. Return from every active handler of the states that are left, so no return address points into code that is replaced. A `transit` that ends only its own handler tail-jumps (`jp __aun_tr_*`) out of the overlay, so the return PC on the hardware stack always stays in intact Resident/Ancestor code.
    3. Run bottom-up `on_exit()` hooks from the active leaf up to `LCA(from, to)`.
    4. Invoke `target.on_swap(ops)` once with the contiguous `&const [LoadOp]` suffix slice covering `(LCA(from, to) .. to]` (skipping shared ancestors such as `InGame` during `Stage1 -> Stage2`).
    5. Copy staged payload fields via `ldir`, write the new leaf tag, patch `#[dispatch(patchable)]` dispatch stubs if enabled, and run top-down `on_enter()` hooks along `(LCA(from, to) .. to]`.

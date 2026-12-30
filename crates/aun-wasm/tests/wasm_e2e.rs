@@ -75,7 +75,7 @@ fn wasm32_e2e_context_multi_instance_and_state_machine() {
             }
             on Idle {
                 fn note_on(&mut self, v: i32) {
-                    goto Playing { level: v };
+                    transit Playing { level: v };
                 }
                 fn step(&mut self) -> i32 { 0i32 }
             }

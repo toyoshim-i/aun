@@ -14,7 +14,7 @@ machine Scanner {
     on Gap {
         fn feed(&mut self, ch: u8) {
             if ch >= b'0' && ch <= b'9' {
-                goto Number {
+                transit Number {
                     value: (ch - b'0') as u16
                 };
             }
@@ -27,7 +27,7 @@ machine Scanner {
             }
             else {
                 self.sum = self.sum +% self.value;
-                goto Gap;
+                transit Gap;
             }
         }
     }

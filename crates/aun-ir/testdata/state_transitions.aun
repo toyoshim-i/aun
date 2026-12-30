@@ -31,18 +31,18 @@ machine Game {
     }
 
     fn quit(&mut self) {
-        self.goto(Title);
+        self.transit(Title);
     }
 
     fn walk(&mut self, hp: u8) {
-        self.goto(Play::Walk { hp: hp, step: Tri { a: 7u8, b: 0x1234u16, c: 9u8 } });
+        self.transit(Play::Walk { hp: hp, step: Tri { a: 7u8, b: 0x1234u16, c: 9u8 } });
     }
 
     on Title {
         fn on_enter(&mut self) { note(1u16); }
         fn on_exit(&mut self) { note(2u16); }
         fn tick(&mut self) {
-            goto Play::Swim { hp: 40u8, air: 8u8 };
+            transit Play::Swim { hp: 40u8, air: 8u8 };
         }
     }
 
@@ -78,7 +78,7 @@ machine Game {
         }
         fn tick(&mut self) {
             self.hp = self.hp +% 1u8;
-            goto Play::Swim { air: self.step.c };
+            transit Play::Swim { air: self.step.c };
         }
     }
 
@@ -92,7 +92,7 @@ machine Game {
             note(self.air as u16);
         }
         fn tick(&mut self) {
-            goto Play::Walk {
+            transit Play::Walk {
                 step: Tri { a: self.air, b: 0x0102u16, c: 3u8 },
             };
         }

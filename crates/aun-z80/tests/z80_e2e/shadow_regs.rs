@@ -1387,12 +1387,12 @@ fn aun_vmir_state_dispatch_canonical_param_slots_on_z80_vm() {
 
         pub fn main() -> u16 {
             G_MODE = Mode::new();
-            G_MODE.goto(Alpha { bias: 2u8 });
+            G_MODE.transit(Alpha { bias: 2u8 });
             let r0: u16 = G_MODE.apply(5u8, 0x1000u16);
             if LAST_TAG != 5u8 || LAST_VAL != 0x1000u16 || r0 != 0x101Cu16 {
                 return 1u16;
             }
-            G_MODE.goto(Beta { bias: 3u8 });
+            G_MODE.transit(Beta { bias: 3u8 });
             let r1: u16 = G_MODE.apply(6u8, 0x2000u16);
             if LAST_TAG != 6u8 || LAST_VAL != 0x2000u16 || r1 != 0x202Du16 {
                 return 2u16;

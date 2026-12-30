@@ -380,8 +380,8 @@ fn issue77_machine_match_narrows_payload_and_static_transitions() {
     let valid = r#"
             fn step(m: &mut M) {
                 match m {
-                    Idle(s) => { let x: u8 = s.x; goto Active { y: x }; }
-                    M::Active(s) => s.goto(Idle { x: s.y }),
+                    Idle(s) => { let x: u8 = s.x; transit Active { y: x }; }
+                    M::Active(s) => s.transit(Idle { x: s.y }),
                 }
             }
         "#;
@@ -391,8 +391,8 @@ fn issue77_machine_match_narrows_payload_and_static_transitions() {
         "fn bad(m: &mut M) { match m { Idle(s) => { let x = s.y; }, _ => {} } }",
         "fn bad(m: &M) { match m { Idle(s) => { s.x = 1u8; }, _ => {} } }",
         "fn bad(mut m: &M) { match *m { Idle(s) => { s.x = 1u8; }, _ => {} } }",
-        "fn bad(m: &M) { match m { Idle(s) => goto Active { y: 1u8 }, _ => {} } }",
-        "fn bad(m: &mut M) { match m { Idle(s) => goto Idle { x: 1u8 }, _ => {} } }",
+        "fn bad(m: &M) { match m { Idle(s) => transit Active { y: 1u8 }, _ => {} } }",
+        "fn bad(m: &mut M) { match m { Idle(s) => transit Idle { x: 1u8 }, _ => {} } }",
         "fn bad(m: &mut M) { match m { Idle(s) => {}, Active(s) => {} } let x = s.x; }",
         "fn bad(m: &mut M) { match m { Idle(s) => {} } }",
     ] {
@@ -466,10 +466,10 @@ fn methods_on_returned_references_keep_mutability() {
     let prefix = "machine M { state A { x: u8 }; state B { y: u8 }; initial A; transitions { A -> B; } } static mut P: Pool<M, 2>;";
     crate::compile_str(
         0,
-        &format!("{prefix} fn ok(h: Handle<M>) {{ P.get_mut(h).goto(B {{ y: 1u8 }}); }}"),
+        &format!("{prefix} fn ok(h: Handle<M>) {{ P.get_mut(h).transit(B {{ y: 1u8 }}); }}"),
     )
     .expect("method call on a returned mutable reference");
-    let bad = format!("{prefix} fn bad(h: Handle<M>) {{ P.get(h).goto(B {{ y: 1u8 }}); }}");
+    let bad = format!("{prefix} fn bad(h: Handle<M>) {{ P.get(h).transit(B {{ y: 1u8 }}); }}");
     assert!(
         crate::compile_str(0, &bad).is_err(),
         "accepted a transition through `get`"
@@ -759,13 +759,13 @@ fn issue104_child_machine_exit_hooks_synthesize_and_verify() {
         }
         pub fn main() {
             let mut p: Parent = Parent::new();
-            p.goto(Busy {
+            p.transit(Busy {
                 w: Wrap {
                     child: WithExitChild::new(),
                     pair: [WithExitChild::new(), WithExitChild::new()],
                 },
             });
-            p.goto(Quiet { c: NoExitChild::new() });
+            p.transit(Quiet { c: NoExitChild::new() });
         }
     "#;
     let mut prog = crate::compile_str(0, src).expect("front");
@@ -815,8 +815,8 @@ fn issue104_child_machine_exit_hooks_synthesize_and_verify() {
         }
         pub fn main() {
             let mut p: Parent = Parent::new();
-            p.goto(Busy { ch: Child::new() });
-            p.goto(Idle);
+            p.transit(Busy { ch: Child::new() });
+            p.transit(Idle);
         }
     "#;
     let err = crate::compile_str(0, spsc_violation).unwrap_err();
@@ -1900,7 +1900,7 @@ fn issue243_multi_state_or_pattern_and_wildcard_on_blocks() {
             let mut m: BleTransport = BleTransport::new();
             let a = if m.can_stage() { 100u8 } else { 0u8 };
             let b = m.tag_val();
-            m.goto(PollEvent {});
+            m.transit(PollEvent {});
             let c = if m.can_stage() { 20u8 } else { 0u8 };
             let d = m.tag_val();
             a +% b +% c +% d
@@ -2070,7 +2070,7 @@ fn asm_interp_resolves_state_scoped_statics() {
             on Title { fn step(&mut self) {} }
         }
         static mut G_APP: App = App::Title;
-        pub fn main() { loop { G_APP.step(); G_APP.goto(Stage1); } }
+        pub fn main() { loop { G_APP.step(); G_APP.transit(Stage1); } }
     "#;
     let prog = crate::compile_str(0, src).expect("state-scoped asm! interpolation should resolve");
     let naked = prog
@@ -2150,7 +2150,7 @@ fn issue541_impl_machine_on_blocks_across_modules_and_overlays() {
                         self.ticks +% self.bonus()
                     }
                     fn advance(&mut self) {
-                        goto Play::Stage2;
+                        transit Play::Stage2;
                     }
                 }
             }
@@ -2186,7 +2186,7 @@ fn issue541_impl_machine_on_blocks_across_modules_and_overlays() {
                 }
                 on Play::Stage2 {
                     fn step(&mut self) -> u8 { self.score +% self.stage_id }
-                    fn advance(&mut self) { goto Title; }
+                    fn advance(&mut self) { transit Title; }
                     #[naked]
                     fn fast_add(x: u16 in HL) -> u16 in HL {
                         asm!("dec hl", "ret")
@@ -2205,7 +2205,7 @@ fn issue541_impl_machine_on_blocks_across_modules_and_overlays() {
                     fn draw(&mut self) -> u8 { self.score }
                 }
                 on Title {
-                    fn advance(&mut self) { goto Play::Stage1 { stage_id: 1u8, ticks: 0u8 }; }
+                    fn advance(&mut self) { transit Play::Stage1 { stage_id: 1u8, ticks: 0u8 }; }
                 }
             }
         }
@@ -2308,8 +2308,8 @@ fn issue541_impl_machine_diagnostics() {
         "unexpected errors: {errs:?}"
     );
 
-    // 4. Forbidden static `goto` inside external `impl Machine { on <State> { ... } }`.
-    let bad_goto = r#"
+    // 4. Forbidden static `transit` inside external `impl Machine { on <State> { ... } }`.
+    let bad_transit = r#"
         machine M {
             state A;
             state B;
@@ -2317,10 +2317,10 @@ fn issue541_impl_machine_diagnostics() {
             initial A;
         }
         impl M {
-            on A { fn step(&mut self) { goto B; } }
+            on A { fn step(&mut self) { transit B; } }
         }
     "#;
-    let errs = crate::compile_str(0, bad_goto).expect_err("forbidden goto in external impl");
+    let errs = crate::compile_str(0, bad_transit).expect_err("forbidden transit in external impl");
     assert!(
         errs.iter().any(|d| d.message.contains("transition")),
         "unexpected errors: {errs:?}"
@@ -2388,7 +2388,7 @@ fn issue542_asm_machine_method_dispatch_interp_and_diagnostics() {
         pub fn main() -> u16 {
             caller_mod::call_render();
             let a: u16 = caller_mod::call_step();
-            G.goto(B);
+            G.transit(B);
             a +% caller_mod::call_step()
         }
     "#;

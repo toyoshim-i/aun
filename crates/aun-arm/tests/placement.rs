@@ -83,11 +83,11 @@ machine Fw {
 
 pub fn main() {
     let mut fw: Fw = Fw::new();
-    fw.goto(Synth { k: 0u32 });
+    fw.transit(Synth { k: 0u32 });
     fw.step();
-    fw.goto(Game { k: 0u32 });
+    fw.transit(Game { k: 0u32 });
     fw.step();
-    fw.goto(Synth { k: 3u32 });
+    fw.transit(Synth { k: 3u32 });
     fw.step();
 }
 "#;
@@ -200,7 +200,7 @@ machine Fw {
 pub fn main() {
     MODE = Fw::new();
     for i in 0u32..4u32 {
-        if (i & 1u32) != 0u32 { MODE.goto(Game); } else { MODE.goto(Synth); }
+        if (i & 1u32) != 0u32 { MODE.transit(Game); } else { MODE.transit(Synth); }
         MODE.step(i);
     }
 }
@@ -440,12 +440,12 @@ machine Fw {{
 }}
 
 // Started by the boot ROM of the other core.
-pub fn other_core() {{ FW.goto(Game); FW.step(); }}
+pub fn other_core() {{ FW.transit(Game); FW.step(); }}
 
 pub fn main() {{
     ENTRY = addr_of(other_core) | 1u32;
     FW = Fw::new();
-    FW.goto(Synth);
+    FW.transit(Synth);
     FW.step();
 }}
 "#

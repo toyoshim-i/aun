@@ -319,25 +319,24 @@ mod tests {
                 on Off {
                     fn on_enter(&mut self) {}
                     fn on_exit(&mut self) {}
-                    fn tick(&mut self) -> u8 {
-                        goto On;
-                        0u8
+                    fn tick(&mut self) {
+                        transit On;
                     }
                 }
                 on On {
                     fn on_enter(&mut self) {}
                     fn on_exit(&mut self) {}
-                    fn tick(&mut self) -> u8 { 1u8 }
+                    fn tick(&mut self) {}
                 }
                 initial Off;
             }
             #[inline(never)]
-            fn drive(m: &mut Lamp) -> u8 {
-                m.tick()
+            fn drive(m: &mut Lamp) {
+                m.tick();
             }
-            pub fn main() -> u8 {
+            pub fn main() {
                 let mut m = Lamp::new();
-                drive(&mut m)
+                drive(&mut m);
             }
         "#;
         let prog = aun_front::compile_str(0, src).expect("front");

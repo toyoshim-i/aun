@@ -20,9 +20,10 @@ static mut OUT: u32 @ 0x20040200;
 pub fn main() { OUT = run_transitions() as u32; }
 "#;
 const PROGRAM: &str = include_str!("../../aun-ir/testdata/state_transitions.aun");
+const STATE_EXIT: &str = include_str!("../../aun-ir/testdata/state_exit.aun");
 
-fn check(program: &str) {
-    let src = format!("{TARGET}{program}");
+fn check(program: &str, entry: &str, expected: u32) {
+    let src = format!("{}{program}", TARGET.replace("run_transitions", entry));
     let prog = aun_front::compile_str(0, &src).expect("front-end compile");
     for release in [false, true] {
         let opts = if release {
@@ -34,13 +35,13 @@ fn check(program: &str) {
         let mut vm = ThumbVm::new();
         vm.load_flash(&out.resident_bin);
         assert!(matches!(vm.run(400_000), StopReason::HaltLoop(_)));
-        assert_eq!(vm.read32(0x2004_0200), 3230, "release={release}");
+        assert_eq!(vm.read32(0x2004_0200), expected, "release={release}");
     }
 }
 
 #[test]
 fn hierarchical_transitions_run_hooks_and_copy_payloads() {
-    check(PROGRAM);
+    check(PROGRAM, "run_transitions", 3230);
 }
 
 #[test]
@@ -54,7 +55,22 @@ fn overlaid_transitions_run_hooks_and_copy_payloads() {
             "    state Play {",
             "    #[swap_boundary(SramCode)]\n    state Play {",
         );
-    check(&overlaid);
+    check(&overlaid, "run_transitions", 3230);
+}
+
+#[test]
+fn transitions_end_the_handlers_of_the_states_they_leave() {
+    check(STATE_EXIT, "run_state_exit", 24228);
+    let overlaid = STATE_EXIT
+        .replace(
+            "    state Title;",
+            "    #[swap_boundary(SramCode)]\n    state Title;",
+        )
+        .replace(
+            "    state Play {",
+            "    #[swap_boundary(SramCode)]\n    state Play {",
+        );
+    check(&overlaid, "run_state_exit", 24228);
 }
 
 #[test]

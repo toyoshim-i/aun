@@ -280,7 +280,7 @@ fn rp2350_e2e_fixed_point_sram_assert_bss_zero_and_state_hooks() {
             }
             on Idle {
                 fn start(&mut self) {
-                    goto Active;
+                    transit Active;
                 }
                 fn on_exit(&mut self) {
                     HOOK_LOG = HOOK_LOG +% 10u32;

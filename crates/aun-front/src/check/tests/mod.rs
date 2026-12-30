@@ -1,5 +1,6 @@
 mod part2;
 mod part3;
+mod transit;
 
 use super::*;
 use crate::parser::Parser;
@@ -119,7 +120,7 @@ fn reject_forbidden_static_transition_and_strict_dynamic_goto() {
                 }
                 on InShooter {
                     fn step(&mut self) {
-                        goto MagnetHeld;
+                        transit MagnetHeld;
                     }
                 }
             }
@@ -140,7 +141,7 @@ fn reject_forbidden_static_transition_and_strict_dynamic_goto() {
             }
             fn f() {
                 let mut d: Door = Door::new();
-                d.goto(Open);
+                d.transit(Open);
             }
         "#;
     let file2 = Parser::parse_str(0, bad_strict).unwrap();
@@ -1207,7 +1208,7 @@ fn nested_hsm_tree_state_buffers_and_boundary_checks() {
 
                 on Title {
                     fn update(&mut self) {
-                        goto InGame::Stage1 { lives: 3u8, wave: 1u8 };
+                        transit InGame::Stage1 { lives: 3u8, wave: 1u8 };
                     }
                 }
 
@@ -1222,14 +1223,14 @@ fn nested_hsm_tree_state_buffers_and_boundary_checks() {
                         physics_step(self.lives);
                         ITEM_BUF[0] = self.wave;
                         STAGE_BUF[0] = self.lives;
-                        goto InGame::Stage2 { boss_hp: 99u8 };
+                        transit InGame::Stage2 { boss_hp: 99u8 };
                     }
                 }
 
                 on InGame::Stage2 {
                     fn update(&mut self) {
                         STAGE_BUF[0] = self.boss_hp;
-                        goto Title { cursor: 0u8 };
+                        transit Title { cursor: 0u8 };
                     }
                 }
             }
@@ -1617,7 +1618,7 @@ fn critical_owned_by_and_spsc_queue_checks() {
             r#"
                 machine Timer { state Idle { c: u8 }; initial Idle; }
                 #[owned_by(Vrtc)] static mut M: Timer;
-                fn main() { M.goto(Idle { c: 1u8 }); }
+                fn main() { M.transit(Idle { c: 1u8 }); }
                 "#,
             "#[owned_by(Vrtc)]",
         ),

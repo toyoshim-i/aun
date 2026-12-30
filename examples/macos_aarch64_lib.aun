@@ -21,39 +21,35 @@ machine SynthVoice {
 
     on Off {
         fn note_on(&mut self, atk: q8_8) {
-            goto Attack { rate: atk };
+            transit Attack { rate: atk };
         }
         fn note_off(&mut self, _rel: q8_8) {}
-        fn step(&mut self) -> q8_8 {
-            0.0q8_8
-        }
+        fn step(&mut self) {}
     }
     on Attack {
         fn note_on(&mut self, _atk: q8_8) {}
         fn note_off(&mut self, rel: q8_8) {
-            goto Release { rate: rel };
+            transit Release { rate: rel };
         }
-        fn step(&mut self) -> q8_8 {
+        fn step(&mut self) {
             let next: q8_8 = self.level + self.rate;
             if next > 1.0q8_8 {
                 self.level = 1.0q8_8;
             } else {
                 self.level = next;
             }
-            self.level
         }
     }
     on Release {
         fn note_on(&mut self, _atk: q8_8) {}
         fn note_off(&mut self, _rel: q8_8) {}
-        fn step(&mut self) -> q8_8 {
+        fn step(&mut self) {
             let next: q8_8 = self.level - self.rate;
             if next <= 0.0q8_8 {
                 self.level = 0.0q8_8;
-                goto Off;
+                transit Off;
             }
             self.level = next;
-            self.level
         }
     }
 }
@@ -69,7 +65,8 @@ pub fn synth_note_off(release_rate_q8_8: i16) {
 }
 
 pub fn synth_render_step() -> i16 {
-    VOICE.step().raw()
+    VOICE.step();
+    VOICE.level.raw()
 }
 
 #[test]

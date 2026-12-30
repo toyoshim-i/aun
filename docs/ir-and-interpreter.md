@@ -71,7 +71,7 @@ Every check carries a `CheckKind` (`Bounds`, `Transition`, `Overflow`, `Bank`, `
 - `Branch { cond, then_bb, else_bb }`
 - `Switch { val, cases, default_bb }`
 - `Return(Option<ValueId>)`
-- `Unreachable` (after `Panic` or diverging `goto`)
+- `Unreachable` (after `Panic`)
 
 ---
 
@@ -109,7 +109,7 @@ Passes execute in a deterministic order:
 #[test]
 fn ball_launches_from_shooter() {
     let mut ball = Ball::new();
-    ball.goto(InShooter { power: 10 });
+    ball.transit(InShooter { power: 10 });
     let inp = InputState { plunger: 0 };
     ball.step(&inp);
     assert!(matches!(ball, Ball::InPlay(_)));
@@ -119,7 +119,7 @@ fn ball_launches_from_shooter() {
 #[should_panic(InvalidTransition)]
 fn reject_illegal_ball_transition() {
     let mut ball = Ball::new(); // starts in Inactive
-    ball.goto(MagnetHeld { hold_timer: 10 }); // must trap
+    ball.transit(MagnetHeld { hold_timer: 10 }); // must trap
 }
 ```
 

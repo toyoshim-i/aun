@@ -7,7 +7,7 @@
 //! Supports `step == 1` (for any `u32` bound, `trips = bound`) and `step == 2` when `bound` is
 //! statically known to be even (e.g. `limit & !1` produced by `unroll_hot_runtime_loops_2x`,
 //! `trips = bound >> 1`). On `pi32v2` this eliminates both the loop-bound reload and the
-//! separate increment, lowering the latch directly to 1-instruction `if (--rN != 0) goto L`.
+//! separate increment, lowering the latch directly to 1-instruction `if (--rN != 0) transit L`.
 
 use super::*;
 use crate::cfg::Cfg;

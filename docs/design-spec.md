@@ -27,7 +27,7 @@ category: guide
 | **AD-8** | First MVP Goal | **Rewrite part of `bbb88`'s `physics` / `stage1`** and benchmark code size and T-states on QUASI88 against the SDCC and hand-written ASM versions |
 | **AD-9** | Existing ASM Interop | Built-in Z80 assembler includes an **SDASZ80 (`.s`) compatible parser**, allowing existing assembly files (e.g., `hal_pc88.s`, `mdxnt`) to be assembled and linked directly |
 | **AD-10** | Overflow & Saturation Operators | Separated by operator: standard (`+`, `-`, `*`) traps in Debug and wraps in Release; `+|`, `-|`, `*|` saturate; `+%`, `-%`, `*%` explicitly wrap without trapping |
-| **AD-11** | State `goto` Control Flow | `goto TargetState { ... }` is a **diverging expression (`!`)**: immediately runs `on_exit` -> state update -> `on_enter` and exits the current handler |
+| **AD-11** | State `transit` Control Flow | `transit TargetState { ... }` ends **all active handlers of the states that are left** (a state-level non-local exit), then runs `on_exit` -> state update -> `on_enter`. Handlers of a surviving ancestor and code outside the machine continue. Code after it in a handler that ends, and passing a value out of a left state, are compile-time errors |
 | **AD-12** | `Pool<T, N>` Handle Layout | `Handle<T>` is **always 1 byte (`u8`)** (`N <= 255`) in both Debug and Release; Debug uses a separate side table for UAF/bounds checks, eliminated (0 bytes) in Release |
 
 ### Detailed Specifications
@@ -112,8 +112,8 @@ machine Ball {
         fn step(&mut self, inp: &InputState) {
             if inp.plunger == 0 && self.power > 0 {
                 // [Static transition] Verified at compile time against `InShooter -> InPlay` (0 runtime cost).
-                // For example, writing `goto MagnetHeld { ... }` is a compile-time error.
-                goto InPlay {
+                // For example, writing `transit MagnetHeld { ... }` is a compile-time error.
+                transit InPlay {
                     vx: 0.0,
                     vy: -(self.power as q8_8),
                     skill_timer: 120,
@@ -134,9 +134,9 @@ machine Ball {
 
 1. **Static transitions (100% compile-time verified, zero overhead)**
    - Inside an `on StateA { ... }` block or a `match ball { StateA(s) => ... }` arm, the current state is statically known to be `StateA` at the type level.
-   - Any `goto StateB { ... }` in this context is checked against the transition table at compile time; disallowed transitions are **compile-time errors**.
+   - Any `transit StateB { ... }` in this context is checked against the transition table at compile time; disallowed transitions are **compile-time errors**.
 2. **Dynamic transitions (checked in Debug builds, 0 bytes in Release builds)**
-   - When calling `ball.goto(StateB { ... })` from an external event or generic function where the current state is not statically known:
+   - When calling `ball.transit(StateB { ... })` from an external event or generic function where the current state is not statically known:
      - **Debug builds**: Dynamically checks whether `(cur, StateB)` is permitted by the transition bitmask, invoking the panic handler (`PanicCode::InvalidTransition`) on violation.
      - **Release builds**: Eliminates the check completely, emitting only the fastest `on_exit` -> state pointer update -> `on_enter` sequence.
    - Adding `#[strict_transitions]` to a module or `machine` forbids dynamic transitions altogether, requiring every transition to occur in a statically narrowed (`on` / `match`) context.

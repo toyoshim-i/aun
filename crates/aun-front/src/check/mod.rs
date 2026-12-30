@@ -514,6 +514,13 @@ impl Checker {
             .any(|d| d.severity == crate::diag::Severity::Error);
         if !has_errors {
             erase::erase_enums(&mut checker.program);
+            if let Err(errors) = aun_ir::state_exit::end_left_states(&mut checker.program) {
+                for e in errors {
+                    let span = checker.program.sites[usize::from(e.site_id)];
+                    checker.error(e.message, span);
+                }
+                return (None, checker.semantic, checker.diagnostics);
+            }
             (Some(checker.program), checker.semantic, checker.diagnostics)
         } else {
             (None, checker.semantic, checker.diagnostics)
@@ -597,7 +604,7 @@ struct FnLowerer<'a> {
     pub(super) dynamic_bank_vars: HashMap<String, (String, Vec<String>, SlotId, bool)>,
     /// Active dynamic bank selections per `bank_group` (#826).
     pub(super) active_dynamic_banks: HashMap<String, DynBankState>,
-    /// Active `with bank(...)` and `critical { ... }` scopes for LIFO unwinding on early return/break/continue/goto.
+    /// Active `with bank(...)` and `critical { ... }` scopes for LIFO unwinding on early return/break/continue/transit.
     pub(super) scope_unwind_stack: Vec<ScopeUnwindEntry>,
     /// Whether interrupts are statically known to be disabled (`di`).
     pub(super) irq_disabled: bool,
@@ -615,6 +622,8 @@ struct FnLowerer<'a> {
     pub(super) val_ranges: HashMap<ValueId, IntRange>,
     /// Branch-narrowed integer ranges for local slots inside `if` branches.
     pub(super) narrowed_locals: HashMap<SlotId, IntRange>,
+    /// The `transit` expressions that end the function being lowered.
+    pub(super) ending_transits: Vec<Span>,
     /// Expected target range from enclosing `let`/assign/`return`/call for `as| _`, `as% _`, `as! _`.
     pub(super) expected_range: Option<IntRange>,
     /// Nesting depth of `unsafe { ... }` blocks (or `1` inside an `unsafe fn`).
@@ -757,6 +766,7 @@ impl<'a> FnLowerer<'a> {
             local_elem_ranges,
             val_ranges: HashMap::new(),
             narrowed_locals: HashMap::new(),
+            ending_transits: Vec::new(),
             expected_range: None,
             unsafe_depth: 0,
             fixed_rounding_trunc: false,

@@ -221,21 +221,22 @@ fn ch559_e2e_machine_pool_nonzero_init_and_mixed_slices() {
                 Boot -> Active;
             }
             on Boot {
-                fn step(&mut self, inc: u8) -> u8 {
+                fn step(&mut self, inc: u8) {
                     if inc == 0u8 {
-                        return 0u8;
+                        return;
                     }
-                    goto Active { count: inc +% G_SEED };
+                    transit Active { count: inc +% G_SEED };
                 }
+                fn total(&self) -> u8 { 0u8 }
             }
             on Active {
                 fn on_enter(&mut self) {
                     G_LOG[0] = G_LOG[0] +% 10u8;
                 }
-                fn step(&mut self, inc: u8) -> u8 {
+                fn step(&mut self, inc: u8) {
                     self.count = self.count +% inc;
-                    self.count
                 }
+                fn total(&self) -> u8 { self.count }
             }
         }
 
@@ -259,9 +260,11 @@ fn ch559_e2e_machine_pool_nonzero_init_and_mixed_slices() {
             OUT_R[1] = G_LOG[0]; // 5
 
             // Machine transitions + on_enter hook + method dispatch
-            let r0: u8 = G_APP.step(0u8);       // stays in Boot, returns 0
-            let _t: u8 = G_APP.step(2u8);       // Boot -> Active(42), on_enter sets G_LOG[0] = 15
-            let r1: u8 = G_APP.step(8u8);       // Active count = 50
+            G_APP.step(0u8);                    // stays in Boot
+            let r0: u8 = G_APP.total();         // 0
+            G_APP.step(2u8);                    // Boot -> Active(42), on_enter sets G_LOG[0] = 15
+            G_APP.step(8u8);                    // Active count = 50
+            let r1: u8 = G_APP.total();
             OUT_R[2] = r0;
             OUT_R[3] = r1;
             OUT_R[4] = G_LOG[0]; // 15
@@ -520,7 +523,7 @@ fn ch559_e2e_issue104_child_machine_on_exit_and_pool_free() {
             }
             on InGame::Stage1 {
                 fn on_exit(&mut self) { log(92u8); }
-                fn next(&mut self) { goto InGame::Stage2; }
+                fn next(&mut self) { transit InGame::Stage2; }
             }
             on InGame::Stage2 {
                 fn on_exit(&mut self) { log(93u8); }
@@ -534,7 +537,7 @@ fn ch559_e2e_issue104_child_machine_on_exit_and_pool_free() {
             OUT_LEN = 0u8;
             let mut p: Parent = Parent::new();
             p.shared_c = mk_child(9u8);
-            p.goto(Busy {
+            p.transit(Busy {
                 first: mk_child(1u8),
                 wrap: Wrap {
                     c: mk_child(2u8),
@@ -542,20 +545,20 @@ fn ch559_e2e_issue104_child_machine_on_exit_and_pool_free() {
                 },
             });
             // Busy -> Idle: 21, 22, 23, 24, 90
-            p.goto(Idle);
+            p.transit(Idle);
             // HSM LCA: Stage1 -> Stage2 (26, 92), then Stage2 -> Idle (93, 25, 91)
-            p.goto(InGame::Stage1 {
+            p.transit(InGame::Stage1 {
                 hud: mk_child(5u8),
                 boss: mk_child(6u8),
             });
             p.next();
-            p.goto(Idle);
+            p.transit(Idle);
 
             // Pool<Parent, 2>: Busy exits (28, 21, 22, 23, 90) BEFORE shared_c (27)
             let mut pm: Parent = Parent::new();
             pm.shared_c = mk_child(7u8);
             let h = P_PARENT.alloc_or_panic(pm);
-            P_PARENT.get_mut(h).goto(Busy {
+            P_PARENT.get_mut(h).transit(Busy {
                 first: mk_child(8u8),
                 wrap: Wrap {
                     c: mk_child(1u8),

@@ -196,7 +196,7 @@ fn cli_build_overlay_asm_and_full_manifest_json() {
 
             pub fn main() -> u8 {
                 let mut app: App = App::new();
-                app.goto(InGame::Stage1 { wave: 4u8 });
+                app.transit(InGame::Stage1 { wave: 4u8 });
                 app.run()
             }
         "#,
@@ -877,7 +877,7 @@ on Stage2 {
 static mut G: Game = Game::new();
 
 pub fn main() -> u8 {
-G.goto(Stage2 {});
+G.transit(Stage2 {});
 G.bump()
 }
 "#,

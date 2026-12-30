@@ -50,17 +50,15 @@ machine BossAi {
     }
 
     on Idle {
-        fn tick(&mut self) -> u8 {
-            let next: u8 = self.ticks +% 5u8;
-            goto Attack { dmg: next };
-            next
+        fn tick(&mut self) {
+            transit Attack { dmg: self.ticks +% 5u8 };
         }
+        fn damage(&self) -> u8 { 0u8 }
     }
 
     on Attack {
-        fn tick(&mut self) -> u8 {
-            self.dmg
-        }
+        fn tick(&mut self) {}
+        fn damage(&self) -> u8 { self.dmg }
     }
 }
 
@@ -116,11 +114,12 @@ machine App {
 
         fn update(&mut self) {
             let mut boss: BossAi = BossAi::new();
-            let dmg: u8 = boss.tick();
+            boss.tick();
+            let dmg: u8 = boss.damage();
             let bonus: u8 = ext_ingame_bonus();
             self.add_score((dmg as u16) +% (bonus as u16));
             // Transitioning Stage1 -> Stage2 emits only [LoadOp(Stage2)]
-            goto InGame::Stage2 { wave: 2u8 };
+            transit InGame::Stage2 { wave: 2u8 };
         }
     }
 
@@ -137,10 +136,10 @@ machine App {
 
 pub fn main() -> u8 {
     let mut app: App = App::new();
-    app.goto(InGame::Stage1 { score: 10u16, hp: 3u8 });
+    app.transit(InGame::Stage1 { score: 10u16, hp: 3u8 });
     app.update();
     app.update();
-    app.goto(Title { cursor: 0u8 });
+    app.transit(Title { cursor: 0u8 });
     SWAP_OPS_TOTAL
 }
 
@@ -149,7 +148,7 @@ fn hsm_overlay_lifecycle_preserves_parent_state() {
     let mut app: App = App::new();
     assert!(is_state!(app, App::Title));
 
-    app.goto(InGame::Stage1 { score: 10u16, hp: 3u8 });
+    app.transit(InGame::Stage1 { score: 10u16, hp: 3u8 });
     assert!(is_state!(app, App::InGame));
     assert!(is_state!(app, App::InGame::Stage1));
 
@@ -158,6 +157,6 @@ fn hsm_overlay_lifecycle_preserves_parent_state() {
     // Inherited parent field `score` survives sibling transition Stage1 -> Stage2
     app.add_score(5u16);
 
-    app.goto(Title { cursor: 0u8 });
+    app.transit(Title { cursor: 0u8 });
     assert!(is_state!(app, App::Title));
 }

@@ -19,7 +19,7 @@ This document specifies the lexical structure, grammar, type system, borrow rule
 
 ### 1.2 Identifiers and Keywords
 - Identifiers match `[A-Za-z_][A-Za-z0-9_]*`.
-- Reserved keywords (`di` and `volatile` are contextual identifiers rather than reserved keywords):
+- Reserved keywords (`di` and `volatile` are contextual identifiers rather than reserved keywords; `goto` is reserved but unused):
   ```text
   as       asm      bank     bank_group  bool     break    const
   continue default  else     enum        extern   false    fn
@@ -27,8 +27,8 @@ This document specifies the lexical structure, grammar, type system, borrow rule
   let      loop     machine  match       mod      mut      on
   overlay_slot      pub      requires    return   self     Self
   space    stack    state    static      struct   switch   target
-  transitions       true     type        unsafe   use      while
-  with
+  transit  transitions       true     type        unsafe   use
+  while    with
   ```
 
 ### 1.3 Literals
@@ -49,7 +49,7 @@ This document specifies the lexical structure, grammar, type system, borrow rule
 | `u32` / `i32` | 4 B | Little-endian 32-bit | Software / paired ops |
 | `bool` | 1 B | `0` (`false`) or `1` (`true`) | |
 | `()` | 0 B | Unit type | Zero-sized |
-| `!` | 0 B | Never type (diverging) | Produced by `return`, `break`, `continue`, `goto`, panic |
+| `!` | 0 B | Never type (diverging) | Produced by `return`, `break`, `continue`, `transit`, panic |
 
 **Strict width rule**: No implicit integer promotion or narrowing. Binary operators require both operands to have the exact same type. Explicit casts use `expr as Type`.
 
@@ -241,7 +241,7 @@ Aun achieves static memory safety with **zero lifetime annotations** by restrict
    - Disjoint struct fields (`&mut s.a` and `&mut s.b`) may be borrowed simultaneously.
 3. **No dangling references**:
    - Because references cannot escape their lexical scope and all storage is statically allocated (or scoped to a `state` whose handler holds `&mut self`), a reference can never outlive its referent.
-   - Performing `goto` inside a state handler immediately terminates the handler (Section 5.3), ensuring no local reference to old state fields can be used after a transition.
+   - Performing `transit` inside a state handler terminates every handler of the states that are left (Section 5.3), ensuring no local reference to old state fields can be used after a transition.
 4. **Mutable slices (`&mut [T]` / `&[T]`)**:
    - Follow the exact same second-class rules as `&mut T` / `&T`.
 
@@ -289,7 +289,7 @@ static mut BALLS: Pool<Ball, 16>;
 
 ### 5.1 Declaration Syntax
 ```aun
-#[strict_transitions] // optional: forbid dynamic .goto()
+#[strict_transitions] // optional: forbid dynamic .transit()
 machine Ball {
     // Shared fields (live across all states)
     x: q10_6,
@@ -314,7 +314,7 @@ machine Ball {
 
     // Shared methods (current state is unknown unless narrowed via `match`)
     fn reset(&mut self) {
-        self.goto(Inactive); // Dynamic transition (checked in Debug unless strict)
+        self.transit(Inactive); // Dynamic transition (checked in Debug unless strict)
     }
 
     // State-specific handler blocks (current state is statically known)
@@ -323,7 +323,7 @@ machine Ball {
         fn on_exit(&mut self)  { }
         fn step(&mut self, inp: &InputState) {
             if inp.plunger == 0 && self.power > 0 {
-                goto InPlay {
+                transit InPlay {
                     vx: 0.0,
                     vy: -(self.power as q8_8),
                     skill_timer: 120,
@@ -339,7 +339,7 @@ machine Ball {
 - **Multi-state and wildcard handler sharing**:
   - `on StateA | StateB { ... }` shares source syntax across the listed states (only shared machine fields and transitions permitted from every listed state are accessible inside the block). At parse time the compiler duplicates the handler per listed state, placing each copy in its respective `#[swap_boundary]` overlay rather than hoisting it to their LCA. Note that calling a dispatched method (`m.method()`) incurs SMC dispatch-stub overhead (`3 B` Resident + `2 B` per state) unless devirtualized, whereas calling an unannotated helper or `impl Struct` method directly incurs `0 B` stub overhead.
   - `on _ { ... }` defines a fallback handler block for any state that does not provide a more specific `on <State>` handler for a dispatched method.
-- **Splitting handlers across modules (`impl Machine`)**: `on <State> { ... }` blocks (including `on StateA | StateB` and `on _`) and shared `fn` methods may also be written outside the `machine` body in one or more `impl Machine { ... }` blocks in the same or other modules (`use game::Game; impl Game { on Play::Stage1 { ... } }` or `impl game::Game { ... }`). Multiple `on <State>` blocks for the same state merge cleanly across the `machine` body and `impl` blocks; defining the same method (or `on_enter`/`on_exit`) twice for the same state is a compile-time error. Methods in external `impl Machine { on <State> { ... } }` blocks inherit identical state narrowing, state-scoped `static mut` visibility, static `goto` checking, and automatic `#[swap_boundary]` overlay placement.
+- **Splitting handlers across modules (`impl Machine`)**: `on <State> { ... }` blocks (including `on StateA | StateB` and `on _`) and shared `fn` methods may also be written outside the `machine` body in one or more `impl Machine { ... }` blocks in the same or other modules (`use game::Game; impl Game { on Play::Stage1 { ... } }` or `impl game::Game { ... }`). Multiple `on <State>` blocks for the same state merge cleanly across the `machine` body and `impl` blocks; defining the same method (or `on_enter`/`on_exit`) twice for the same state is a compile-time error. Methods in external `impl Machine { on <State> { ... } }` blocks inherit identical state narrowing, state-scoped `static mut` visibility, static `transit` checking, and automatic `#[swap_boundary]` overlay placement.
 - **State-scoped items (`state S { ... }` / `impl Machine::State { ... }`)**: Keep `on <State> { ... }` strictly for dispatched methods and `on_enter`/`on_exit` lifecycle hooks. State-scoped private helper functions (`fn` / `#[naked] fn`, without `self`), ROM `const` tables, and `extern "asm" { ... }` blocks may be declared directly inside `state S { ... }` (symmetric with `state S { static mut ...; }`) or in a separate `impl Machine::State { ... }` block (for multi-file state modules). State-scoped items:
   - Do **not** enter the machine's dispatch/SMC table; state-private `fn` helpers cannot be `pub` or take `self` (use `#[export]` / `#[export("...")]` when a state-owned `.s` file needs to call a state helper by linker symbol).
   - Automatically receive `owner_state = Some((Machine, State))`, placing them in `State`'s `#[swap_boundary]` overlay.
@@ -349,23 +349,33 @@ machine Ball {
 - Special lifecycle hooks:
   - `fn on_enter(&mut self)`: runs after the state tag and state-local fields are initialized.
   - `fn on_exit(&mut self)`: runs before the state tag changes and while old state-local fields are still valid.
-  - Neither `on_enter` nor `on_exit` may trigger another `goto` directly (prevents re-entrant transition loops; compile-time error).
+  - Neither `on_enter` nor `on_exit` may trigger another `transit` directly (prevents re-entrant transition loops; compile-time error).
 
-### 5.3 `goto` Control Flow Semantics
-- `goto TargetState { field: expr, ... }` is a **diverging expression of type `!` (never)**.
+### 5.3 `transit` Control Flow Semantics
+- `transit TargetState { field: expr, ... }` changes the state of a machine and **ends all processing of the states that are left**: every active handler of a left state ends, not only the one that contains the `transit`. Handlers of an ancestor state that stays active, and code outside the machine, continue.
 - Evaluation order:
   1. Evaluate all initializer expressions for `TargetState` (while `self`'s old state fields are still readable; constructing any `Child::new()` value here runs its `on_enter` as part of initializing that child).
-  2. Call `on_exit` bottom-up from the current leaf to `LCA`. Inside each exited state, child `machine` fields (including those nested in `struct` or fixed array `[M; N]` fields, traversed in declaration and `0..len` index order) run their `on_exit` hooks innermost-out before the enclosing state's own `on_exit`.
-  3. Write `TargetState` fields into the overlaid state memory and update the state tag/dispatch pointer.
-  4. Call `on_enter` of the newly entered target states top-down (`LCA .. TargetState`). Child `machine` fields do not run `on_enter` again here (`Child::new()` handles child initialization in step 1).
-  5. Immediately return from the enclosing `on <State>` handler (or `match` transition helper).
-- **State-Union Overlap Safety**: Because step 1 materializes every initializer expression (e.g., `goto InPlay { vx: f(self.power) }`) into temporary SSA slots *before* `on_exit` or step 3 runs, reading fields of the outgoing state while initializing overlaid fields of `TargetState` never aliases or overwrites live data. *(Note: Z80 payload writeback for `>2`-byte fields is tracked in issue `#20`.)*
-- Because `goto` has type `!`, it can be used directly as a branch of `if` or `match`, and code following `goto` in the same block is unreachable (compile-time warning/error).
+  2. End the handlers of the states that are left, as if each of them returned: their bank and `critical` scopes are restored.
+  3. Call `on_exit` bottom-up from the current leaf to `LCA`. Inside each exited state, child `machine` fields (including those nested in `struct` or fixed array `[M; N]` fields, traversed in declaration and `0..len` index order) run their `on_exit` hooks innermost-out before the enclosing state's own `on_exit`.
+  4. Replace the code of `#[swap_boundary]` states, write `TargetState` fields into the overlaid state memory, and update the state tag/dispatch pointer.
+  5. Call `on_enter` of the newly entered target states top-down (`LCA .. TargetState`). Child `machine` fields do not run `on_enter` again here (`Child::new()` handles child initialization in step 1).
+  6. Continue in the first caller that does not end.
+- **State-Union Overlap Safety**: Because step 1 materializes every initializer expression (e.g., `transit InPlay { vx: f(self.power) }`) into temporary SSA slots *before* `on_exit` or step 4 runs, reading fields of the outgoing state while initializing overlaid fields of `TargetState` never aliases or overwrites live data. *(Note: Z80 payload writeback for `>2`-byte fields is tracked in issue `#20`.)*
+- **What ends**: with `state P { state X; state Y; }`, `P::X -> P::Y` ends the handlers of `P::X`, and a handler `on P` that called them goes on. `P::X -> A` ends the handlers of `P` as well. A self-transition ends the handlers of that state. A shared `fn` in the machine body belongs to no state and ends only when it runs for a handler that ends.
+- **`m.transit(...)` follows the same rule.** It ends the callers that are handlers of the states `m` leaves. If there are none, as in `main` or an event dispatcher, execution continues with the next statement.
+- In a handler that ends, `transit` has type `!`. It can be a branch of `if` or `match`, and **code after it is a compile-time error**. This includes code after an `if`/`else` or `match` whose branches all transit.
+- **Values**: `transit` may be used in a function with a return value, because the callers that would receive the value end too. If a caller that goes on uses the value, the `transit` is a **compile-time error**: there is no value to pass out of a state that has ended. Store the result in a field that outlives the state, or return it from a separate method.
+- The compiler decides at compile time which callers end. These cases are errors:
+  - It cannot tell whether the transition ends a caller, for example when handlers of one `Pool` element change the state of another.
+  - A function would end on some calls but not on others, unless nothing follows the transition in it.
+  - The transition would end a lifecycle hook, a recursive function, or a function that code outside the program may call and that still has work to do.
+  - The transition would leave a `with bank` scope whose bank is selected at run time.
+- `goto`, the former name of `transit`, stays reserved and reports an error.
 - **Self-transitions** (`StateA -> StateA` when explicitly listed in `transitions`): runs `on_exit` -> re-initializes fields -> runs `on_enter`.
 
 ### 5.4 Static vs. Dynamic Transitions
-- **Static transition**: `goto StateB { ... }` inside `on StateA { ... }` or `match m { StateA(s) => ... }`. Checked against `transitions` at compile time (0 runtime overhead).
-- **Dynamic transition**: `m.goto(StateB { ... })` when `m`'s current state is not statically narrowed.
+- **Static transition**: `transit StateB { ... }` inside `on StateA { ... }` or `match m { StateA(s) => ... }`. Checked against `transitions` at compile time (0 runtime overhead).
+- **Dynamic transition**: `m.transit(StateB { ... })` when `m`'s current state is not statically narrowed.
   - Debug: checks `TRANSITION_MASK[cur_state] & (1 << target_state) != 0`; traps with `PanicCode::InvalidTransition` on failure.
   - Release: check eliminated (0 bytes).
   - Forbidden at compile time when `#[strict_transitions]` is applied to the `machine` or enclosing module.
@@ -385,7 +395,7 @@ machine Ball {
 - `if cond { ... } else if cond2 { ... } else { ... }` (usable as statement or expression).
 - `match expr { Pattern => expr, ... }` — exhaustive pattern matching over integers, `bool`, `enum`, and `machine` states. The scrutinee is evaluated once; patterns are single constant values, enum variants, `_`, or machine states such as `StateA(s)`. Arms must have compatible result types; duplicate/unreachable arms and missing cases are errors. Integer matches normally need `_` unless every value is covered. An explicit cast can construct an undeclared enum value; an exhaustive enum match traps with `InvalidEnum` (panic code 9) if it encounters such a value, including in release builds. An explicit `_` arm can handle undeclared values instead.
 - Enum typing alone does not establish a valid discriminant. The common IR optimizer removes the fallback only when finite-value analysis proves it unreachable (for example, selections between declared variants or an explicit value guard). It can also use the initializer and all proven writes of an unescaped private scalar global (single-byte globals remain provable when ISRs exist, while multi-byte globals do not). Volatile, fixed-address, exported, escaping or opaquely written globals are not assumed valid, and inline or linked external assembly invalidates only globals whose symbols it references (or all private globals if it references `__aun_ram`). Proof limits conservatively retain the trap.
-- In a machine arm, `StateA(s)` binds a scoped reference with the scrutinee's mutability, exposing that state's payload and ancestor fields. Parent-state patterns cover their leaf states. `goto StateB { ... }` and `s.goto(StateB { ... })` are statically checked transitions, including under `#[strict_transitions]`, and return immediately from the enclosing unit-returning helper. A wildcard arm does not narrow the state.
+- In a machine arm, `StateA(s)` binds a scoped reference with the scrutinee's mutability, exposing that state's payload and ancestor fields. Parent-state patterns cover their leaf states. `transit StateB { ... }` and `s.transit(StateB { ... })` are statically checked transitions, including under `#[strict_transitions]`, and return immediately from the enclosing unit-returning helper. A wildcard arm does not narrow the state.
 - Loops: `loop { ... }`, `while cond { ... }`, `for i in 0..N { ... }` (half-open `..` and inclusive `..=`), supporting `break` and `continue`.
 - No exceptions, no closures with captured environments, no dynamic dispatch (`dyn Trait`).
 
@@ -529,7 +539,7 @@ Argument expressions with side effects still run.
 | `#[override(key)]` | Free function | Implements the named hook across modules. See [optional driver logging](idiomatic-aun.md#optional-driver-logging-with-weak) |
 | `#[layout(soa)]` | `Pool` / `static` array | Lays out each struct field of `Pool<Struct, N>` or `[Struct; N]` as a separate contiguous array (combine with `#[align(N)]` for page-aligned indexing; see 4.3) |
 | `#[align(N)]` | `static` / `const` / `struct` / field | Forces address or field-offset alignment to power-of-two `N` |
-| `#[strict_transitions]` | `mod` / `machine` | Forbids dynamic `.goto()`; requires statically narrowed transitions |
+| `#[strict_transitions]` | `mod` / `machine` | Forbids dynamic `.transit()`; requires statically narrowed transitions |
 | `#[dispatch(patchable)]` | `machine` | Permits RAM-resident patchable jump-table dispatch (`JP xxxx` on Z80; rejected on Harvard ROM targets such as MCS-51) |
 | `#[naked]` | `fn` / `state` method | Emits a raw assembly body with declared register ABI (`p: T in REG`, `-> R in REG`, `clobbers(...)`), usable as `pub fn`, state-scoped helper, typed fn pointer target, and direct `#[dispatch(patchable)]` state method |
 | `#[inline]` / `#[inline(always\|never)]` | `fn` | Overrides automatic inlining heuristic (`always` forces inlining up to budget; `never` keeps out-of-line) |

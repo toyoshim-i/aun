@@ -15,10 +15,10 @@ static mut OUT: u16 @ 0x8000;
 fn main() { OUT = run_transitions(); }
 "#;
 const PROGRAM: &str = include_str!("../../aun-ir/testdata/state_transitions.aun");
+const STATE_EXIT: &str = include_str!("../../aun-ir/testdata/state_exit.aun");
 
-#[test]
-fn hierarchical_transitions_run_hooks_and_copy_payloads() {
-    let src = format!("{TARGET}{PROGRAM}");
+fn check(program: &str, entry: &str, expected: u16) {
+    let src = format!("{}{program}", TARGET.replace("run_transitions", entry));
     let prog = aun_front::compile_str(0, &src).expect("front-end compile");
     for release in [false, true] {
         let mut opts = if release {
@@ -30,6 +30,16 @@ fn hierarchical_transitions_run_hooks_and_copy_payloads() {
         let out = compile_i8086(&prog, opts).expect("compile_i8086");
         let mut vm = I8086Vm::new_dos_com(out.dos_com.as_ref().unwrap());
         vm.run(400_000).expect("run");
-        assert_eq!(vm.read16(0x1000, 0x8000), 3230, "release={release}");
+        assert_eq!(vm.read16(0x1000, 0x8000), expected, "release={release}");
     }
+}
+
+#[test]
+fn hierarchical_transitions_run_hooks_and_copy_payloads() {
+    check(PROGRAM, "run_transitions", 3230);
+}
+
+#[test]
+fn transitions_end_the_handlers_of_the_states_they_leave() {
+    check(STATE_EXIT, "run_state_exit", 24228);
 }

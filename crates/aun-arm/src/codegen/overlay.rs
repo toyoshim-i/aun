@@ -5,7 +5,7 @@ impl Codegen<'_> {
         for (idx, image) in self.layout.overlays.images.iter().enumerate() {
             let n = &image.name;
             // This header doubles as a cache tag. The reset code clears it
-            // so the first dispatch also works without an explicit goto.
+            // so the first dispatch also works without an explicit transition.
             writeln!(
                 self.asm,
                 ".sram_overlay {} {n}\n    .word {n}_lma",

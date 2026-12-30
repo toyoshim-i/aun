@@ -230,30 +230,26 @@ machine Env {
     on Idle {
         fn trigger(&mut self) {
             self.level = 0i16;
-            goto Attack;
+            transit Attack;
         }
-        fn tick(&mut self) -> i16 { 0i16 }
+        fn tick(&mut self) {}
     }
     on Attack {
         fn trigger(&mut self) {}
-        fn tick(&mut self) -> i16 {
+        fn tick(&mut self) {
             self.level = self.level + 100i16;
-            let v: i16 = self.level;
-            if v >= 200i16 {
-                goto Decay;
+            if self.level >= 200i16 {
+                transit Decay;
             }
-            v
         }
     }
     on Decay {
         fn trigger(&mut self) {}
-        fn tick(&mut self) -> i16 {
+        fn tick(&mut self) {
             self.level = self.level - 50i16;
-            let v: i16 = self.level;
-            if v <= 0i16 {
-                goto Idle;
+            if self.level <= 0i16 {
+                transit Idle;
             }
-            v
         }
     }
 }
@@ -265,7 +261,8 @@ pub fn trigger() {
 }
 
 pub fn step_env() -> i16 {
-    ENV.tick()
+    ENV.tick();
+    ENV.level
 }
 "#;
 
@@ -276,9 +273,9 @@ pub fn step_env() -> i16 {
     assert_eq!(vm.call("step_env", &[]) as i16, 0);
     vm.call("trigger", &[]);
     assert_eq!(vm.call("step_env", &[]) as i16, 100);
-    // On reaching 200, `goto Decay;` exits the Attack handler (returns default 0) with level=200.
-    assert_eq!(vm.call("step_env", &[]) as i16, 0);
-    // Subsequent ticks run in Decay: 200 -> 150 -> 100 -> 50 -> 0 (goto Idle).
+    // On reaching 200, `transit Decay;` ends the Attack handler with level=200.
+    assert_eq!(vm.call("step_env", &[]) as i16, 200);
+    // Subsequent ticks run in Decay: 200 -> 150 -> 100 -> 50 -> 0 (transit Idle).
     assert_eq!(vm.call("step_env", &[]) as i16, 150);
     assert_eq!(vm.call("step_env", &[]) as i16, 100);
     assert_eq!(vm.call("step_env", &[]) as i16, 50);

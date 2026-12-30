@@ -158,20 +158,20 @@ fn rp2a03_e2e_ppu_oam_mmio_nmi_and_state_machine() {
             }
 
             on Title {
-                fn step(&mut self) -> u8 {
+                fn step(&mut self) {
                     self.ticks = self.ticks +% 1u8;
                     if self.ticks >= 2u8 {
-                        goto Play { score: 42u8 };
+                        transit Play { score: 42u8 };
                     }
-                    self.ticks
                 }
+                fn shown(&self) -> u8 { self.ticks }
             }
 
             on Play {
-                fn step(&mut self) -> u8 {
+                fn step(&mut self) {
                     self.score = self.score +% 1u8;
-                    self.score
                 }
+                fn shown(&self) -> u8 { self.score }
             }
         }
 
@@ -187,9 +187,10 @@ fn rp2a03_e2e_ppu_oam_mmio_nmi_and_state_machine() {
             OAM_BUF[0] = 0x55u8;
             OAM_BUF[1] = 0xAAu8;
             PPUCTRL = 0x80u8;
-            let _a: u8 = GAME.step();
-            let _b: u8 = GAME.step();
-            RESULT = GAME.step(); // Play.score -> 43
+            GAME.step();
+            GAME.step();
+            GAME.step(); // Play.score -> 43
+            RESULT = GAME.shown();
         }
     "#;
     let (out, mut vm) = compile_and_run_nes(src, true);

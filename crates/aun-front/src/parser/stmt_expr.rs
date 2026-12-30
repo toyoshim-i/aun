@@ -1,5 +1,8 @@
 use super::*;
 
+const GOTO_RENAMED: &str =
+    "`goto` has been renamed: use `transit` to change the state of a machine";
+
 enum BlockItem {
     Stmt(Box<Stmt>),
     Tail(Box<Expr>),
@@ -810,7 +813,11 @@ impl Parser {
                     span: Span::new(tok.span.file_id, tok.span.start, end),
                 })
             }
-            TokenKind::Goto => {
+            TokenKind::Transit | TokenKind::Goto => {
+                if self.check(&TokenKind::Goto) {
+                    self.diagnostics
+                        .push(Diagnostic::error(GOTO_RENAMED, tok.span));
+                }
                 self.bump();
                 let (state_name, sspan) = self.parse_state_path()?;
                 let mut fields = Vec::new();
@@ -828,7 +835,7 @@ impl Parser {
                     end = self.expect(&TokenKind::RBrace, "expected `}`")?.span.end;
                 }
                 Some(Expr {
-                    kind: ExprKind::Goto { state_name, fields },
+                    kind: ExprKind::Transit { state_name, fields },
                     span: Span::new(tok.span.file_id, tok.span.start, end),
                 })
             }
@@ -1243,15 +1250,20 @@ impl Parser {
                 }
                 TokenKind::Dot => {
                     self.bump();
-                    let (field, fspan) = if self.check(&TokenKind::Goto) {
-                        let t = self.bump();
-                        ("goto".to_string(), t.span)
-                    } else if self.check(&TokenKind::Space) {
-                        let t = self.bump();
-                        ("space".to_string(), t.span)
-                    } else {
-                        self.expect_ident("expected field or method name")?
-                    };
+                    let (field, fspan) =
+                        if self.check(&TokenKind::Transit) || self.check(&TokenKind::Goto) {
+                            if self.check(&TokenKind::Goto) {
+                                let span = self.peek().span;
+                                self.diagnostics.push(Diagnostic::error(GOTO_RENAMED, span));
+                            }
+                            let t = self.bump();
+                            ("transit".to_string(), t.span)
+                        } else if self.check(&TokenKind::Space) {
+                            let t = self.bump();
+                            ("space".to_string(), t.span)
+                        } else {
+                            self.expect_ident("expected field or method name")?
+                        };
                     if self.eat(&TokenKind::LParen) {
                         let args = self.parse_call_args()?;
                         let end = self.expect(&TokenKind::RParen, "expected `)`")?.span;

@@ -101,7 +101,7 @@
       "patterns": [
         {
           "name": "keyword.control.aun",
-          "match": "\\b(?:if|else|match|while|for|loop|break|continue|return|goto|switch|in|with|on)\\b"
+          "match": "\\b(?:if|else|match|while|for|loop|break|continue|return|transit|switch|in|with|on)\\b"
         },
         {
           "name": "keyword.declaration.aun",

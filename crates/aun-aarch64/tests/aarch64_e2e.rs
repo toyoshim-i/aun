@@ -23,7 +23,7 @@ const MODULE_SRC: &str = r#"
 
         on Idle {
             fn start(&mut self, spd: u32) {
-                goto Running { speed: spd };
+                transit Running { speed: spd };
             }
             fn tick(&mut self) -> u32 {
                 0u32

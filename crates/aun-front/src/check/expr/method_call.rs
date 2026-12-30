@@ -24,8 +24,8 @@ impl<'a> FnLowerer<'a> {
                         expr.span,
                     );
                 }
-                if method == "goto" && self.match_view_for_expr(receiver).is_some() {
-                    return self.lower_match_goto(receiver, args, expr.span);
+                if method == "transit" && self.match_view_for_expr(receiver).is_some() {
+                    return self.lower_match_transit(receiver, args, expr.span);
                 }
                 // Check receiver type (handle machine & pool methods by address!)
                 // A reference-valued receiver such as `pool.get_mut(h)` already is the address
@@ -146,25 +146,25 @@ impl<'a> FnLowerer<'a> {
                                 return Some((dst.unwrap_or(0), ret_ty));
                             }
                             let mdef = self.checker.program.machines[mid as usize].clone();
-                            // Dynamic transition: `ball.goto(StateB { ... })` or `ball.goto(StateB)`
-                            if method == "goto" {
+                            // Dynamic transition: `ball.transit(StateB { ... })` or `ball.transit(StateB)`
+                            if method == "transit" {
                                 if !rmut {
                                     self.checker.error(
-                                        "cannot call `.goto()` on immutable machine",
+                                        "cannot call `.transit()` on immutable machine",
                                         expr.span,
                                     );
                                     return None;
                                 }
                                 if mdef.strict_transitions {
                                     self.checker.error(
-                                        format!("dynamic `.goto()` is forbidden on `#[strict_transitions]` machine `{}`", mdef.name),
+                                        format!("dynamic `.transit()` is forbidden on `#[strict_transitions]` machine `{}`", mdef.name),
                                         expr.span,
                                     );
                                     return None;
                                 }
                                 if args.len() != 1 {
                                     self.checker.error(
-                                        "`.goto()` expects 1 target state argument",
+                                        "`.transit()` expects 1 target state argument",
                                         expr.span,
                                     );
                                     return None;
@@ -177,7 +177,7 @@ impl<'a> FnLowerer<'a> {
                                     }
                                     _ => {
                                         self.checker.error(
-                                            "expected state initializer in `.goto(...)`",
+                                            "expected state initializer in `.transit(...)`",
                                             args[0].span,
                                         );
                                         return None;
@@ -207,6 +207,16 @@ impl<'a> FnLowerer<'a> {
                                     args[0].span,
                                 )?;
                                 let site_id = self.checker.program.intern_site(expr.span);
+                                // `self.transit(...)` in a handler of a state that is left.
+                                let ends_handler = matches!(&receiver.kind, ExprKind::Ident(n) if n == "self")
+                                    && self.machine_ctx.is_some_and(|(_, sid, _)| {
+                                        sid.is_some_and(|s| {
+                                            s == to_leaf || !mdef.is_ancestor(s, to_leaf)
+                                        })
+                                    });
+                                if ends_handler {
+                                    self.unwind_bank_scopes(0);
+                                }
                                 self.emit(IrInst::StateTransition {
                                     machine_addr: raddr,
                                     machine_id: mid,
@@ -215,6 +225,10 @@ impl<'a> FnLowerer<'a> {
                                     field_vals,
                                     site_id,
                                 });
+                                if ends_handler {
+                                    self.emit_transit_return(expr.span);
+                                    return Some((0, IrType::Never));
+                                }
                                 return Some((0, IrType::Unit));
                             }
                             // Shared machine method `Machine::method`

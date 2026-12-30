@@ -93,7 +93,7 @@ pub(super) fn expr_has_fn_call(expr: &Expr) -> bool {
         | ExprKind::WithBank { body: b, .. }
         | ExprKind::Critical { body: b }
         | ExprKind::Unsafe { body: b } => block_has_fn_call(b),
-        ExprKind::Goto { fields, .. } => fields.iter().any(|(_, e)| expr_has_fn_call(e)),
+        ExprKind::Transit { fields, .. } => fields.iter().any(|(_, e)| expr_has_fn_call(e)),
         _ => false,
     }
 }
@@ -120,4 +120,51 @@ pub(super) fn block_unconditionally_returns_without_calls(block: &Block) -> bool
         return false;
     }
     block.stmts.iter().any(|s| matches!(s, Stmt::Return(..)))
+}
+
+/// Whether every path through `stmt` runs one of the transitions in `ending`.
+pub(super) fn always_transits(stmt: &Stmt, ending: &[Span]) -> bool {
+    fn block(b: &Block, ending: &[Span]) -> bool {
+        b.stmts.last().is_some_and(|s| always_transits(s, ending))
+            || b.tail.as_deref().is_some_and(|e| expr(e, ending))
+    }
+    fn expr(e: &Expr, ending: &[Span]) -> bool {
+        match &e.kind {
+            ExprKind::Transit { .. } | ExprKind::MethodCall { .. } => ending.contains(&e.span),
+            ExprKind::Match { arms, .. } => {
+                !arms.is_empty() && arms.iter().all(|(_, b)| expr(b, ending))
+            }
+            ExprKind::If {
+                then_block,
+                else_branch,
+                ..
+            } => {
+                block(then_block, ending) && else_branch.as_deref().is_some_and(|e| expr(e, ending))
+            }
+            ExprKind::Block(b)
+            | ExprKind::WithBank { body: b, .. }
+            | ExprKind::Critical { body: b }
+            | ExprKind::Unsafe { body: b } => block(b, ending),
+            _ => false,
+        }
+    }
+    !ending.is_empty() && matches!(stmt, Stmt::Expr(e) if expr(e, ending))
+}
+
+pub(super) fn stmt_span(stmt: &Stmt) -> Span {
+    match stmt {
+        Stmt::Expr(e) => e.span,
+        Stmt::Return(_, span)
+        | Stmt::Break(span)
+        | Stmt::Continue(span)
+        | Stmt::Let { span, .. }
+        | Stmt::Assign { span, .. }
+        | Stmt::While { span, .. }
+        | Stmt::Loop { span, .. }
+        | Stmt::For { span, .. }
+        | Stmt::ForBcd { span, .. }
+        | Stmt::ForPool { span, .. }
+        | Stmt::ForIterable { span, .. }
+        | Stmt::ForBank { span, .. } => *span,
+    }
 }

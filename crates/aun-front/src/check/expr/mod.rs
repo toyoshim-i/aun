@@ -1063,7 +1063,7 @@ impl<'a> FnLowerer<'a> {
             | ExprKind::WithBank { .. }
             | ExprKind::Critical { .. }
             | ExprKind::Unsafe { .. }
-            | ExprKind::Goto { .. }
+            | ExprKind::Transit { .. }
             | ExprKind::IsState { .. }
             | ExprKind::Assert { .. }
             | ExprKind::InlineAsm { .. } => self.lower_control_expr(expr, expected),

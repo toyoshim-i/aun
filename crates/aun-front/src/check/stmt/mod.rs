@@ -1,4 +1,5 @@
 mod bitfield;
+mod condition;
 mod for_bank;
 mod helpers;
 mod iterable;
@@ -105,6 +106,23 @@ impl<'a> FnLowerer<'a> {
     pub(super) fn emit_return(&mut self, val: Option<ValueId>) {
         self.emit_rdepth_exit();
         self.set_term(Terminator::Return(val));
+    }
+
+    /// Leaves a handler after a transition. Nobody uses its value, which is checked for the
+    /// whole program by `aun_ir::state_exit`.
+    pub(super) fn emit_transit_return(&mut self, transit: Span) {
+        self.ending_transits.push(transit);
+        let ty = self.logical_ret_ty();
+        if ty == IrType::Unit || !ty.is_scalar() {
+            return self.emit_return(None);
+        }
+        let dst = self.fresh_val();
+        self.emit(if ty == IrType::Bool {
+            IrInst::ConstBool { dst, val: false }
+        } else {
+            IrInst::ConstInt { dst, ty, val: 0 }
+        });
+        self.emit_return(Some(dst));
     }
 
     fn emit_load_sret_ptr(&mut self, sret_slot: SlotId, agg_ty: &IrType) -> ValueId {
@@ -391,6 +409,18 @@ impl<'a> FnLowerer<'a> {
             }
             self.prune_dead_active_borrows(&block.stmts[i..], block.tail.as_deref());
             self.lower_stmt(stmt);
+            if helpers::always_transits(stmt, &self.ending_transits)
+                && let Some(span) = block
+                    .stmts
+                    .get(i + 1)
+                    .map(helpers::stmt_span)
+                    .or(block.tail.as_ref().map(|e| e.span))
+            {
+                self.checker.error(
+                    "unreachable code after `transit`, which ends this handler",
+                    span,
+                );
+            }
         }
         let res = if !self.is_terminated() {
             self.prune_dead_active_borrows(&[], block.tail.as_deref());
@@ -2282,184 +2312,6 @@ impl<'a> FnLowerer<'a> {
                 self.checker
                     .error("expression is not an addressable place", expr.span);
                 None
-            }
-        }
-    }
-
-    /// Lowers a boolean condition directly into control-flow jumps (`then_bb` / `else_bb`),
-    /// eliminating `__logic_tmp` materialization for short-circuit `&&`, `||`, and `!`.
-    pub(super) fn lower_cond(
-        &mut self,
-        expr: &Expr,
-        then_bb: BlockId,
-        else_bb: BlockId,
-        err_msg: &str,
-        err_span: Span,
-    ) {
-        self.lower_cond_with_hint(expr, then_bb, else_bb, err_msg, err_span, None);
-    }
-
-    fn lower_cond_with_hint(
-        &mut self,
-        expr: &Expr,
-        then_bb: BlockId,
-        else_bb: BlockId,
-        err_msg: &str,
-        err_span: Span,
-        hint: Option<BranchHint>,
-    ) {
-        match &expr.kind {
-            ExprKind::Call { callee, args } if matches!(&callee.kind, ExprKind::Ident(n) if n == "likely" || n == "unlikely") =>
-            {
-                let name = match &callee.kind {
-                    ExprKind::Ident(n) => n.as_str(),
-                    _ => unreachable!(),
-                };
-                if args.len() != 1 {
-                    self.checker.error(
-                        format!("`{name}()` expects exactly 1 `bool` argument"),
-                        expr.span,
-                    );
-                    return;
-                }
-                let h = if name == "likely" {
-                    BranchHint::Likely
-                } else {
-                    BranchHint::Unlikely
-                };
-                self.lower_cond_with_hint(&args[0], then_bb, else_bb, err_msg, err_span, Some(h));
-            }
-            ExprKind::Binary {
-                op: BinOp::And,
-                lhs,
-                rhs,
-                ..
-            } => {
-                let rhs_bb = self.new_block();
-                self.lower_cond_with_hint(
-                    lhs,
-                    rhs_bb,
-                    else_bb,
-                    "logical operator requires `bool`",
-                    lhs.span,
-                    hint,
-                );
-                self.cur_bb = rhs_bb;
-                self.lower_cond_with_hint(
-                    rhs,
-                    then_bb,
-                    else_bb,
-                    "logical operator requires `bool`",
-                    rhs.span,
-                    hint,
-                );
-            }
-            ExprKind::Binary {
-                op: BinOp::Or,
-                lhs,
-                rhs,
-                ..
-            } => {
-                let rhs_bb = self.new_block();
-                let lhs_hint = match hint {
-                    Some(BranchHint::Unlikely) => Some(BranchHint::Unlikely),
-                    _ => None,
-                };
-                self.lower_cond_with_hint(
-                    lhs,
-                    then_bb,
-                    rhs_bb,
-                    "logical operator requires `bool`",
-                    lhs.span,
-                    lhs_hint,
-                );
-                self.cur_bb = rhs_bb;
-                self.lower_cond_with_hint(
-                    rhs,
-                    then_bb,
-                    else_bb,
-                    "logical operator requires `bool`",
-                    rhs.span,
-                    hint,
-                );
-            }
-            ExprKind::Unary {
-                op: UnaryOp::Not,
-                expr: inner,
-            } => {
-                self.lower_cond_with_hint(
-                    inner,
-                    else_bb,
-                    then_bb,
-                    err_msg,
-                    err_span,
-                    hint.map(BranchHint::inverted),
-                );
-            }
-            ExprKind::Binary {
-                op: op @ (BinOp::Eq | BinOp::Ne),
-                mode,
-                lhs,
-                rhs,
-            } if !matches!(&lhs.kind, ExprKind::Path(p) if p.as_slice() == ["Handle", "NONE"]) => {
-                if let Some(left) = self.lower_expr(lhs, None) {
-                    if let IrType::Array { elem, len } = left.1.clone() {
-                        self.lower_array_eq_cond_from_lhs(
-                            left.0,
-                            (&elem, len),
-                            rhs,
-                            *op == BinOp::Ne,
-                            (then_bb, else_bb),
-                            expr.span,
-                        );
-                    } else if let IrType::Struct(sid) = left.1
-                        && self.checker.bit_structs.contains_key(&sid)
-                    {
-                        let lvol = self.expr_is_volatile_place(lhs);
-                        self.lower_bits_eq_cond_from_lhs(
-                            left.0,
-                            lvol,
-                            sid,
-                            rhs,
-                            *op == BinOp::Ne,
-                            (then_bb, else_bb),
-                            hint,
-                            expr.span,
-                        );
-                    } else if let Some(right) = self.lower_expr(rhs, Some(&left.1))
-                        && let Some((cval, cty)) =
-                            self.finish_binary_expr(left, right, *op, *mode, expr.span)
-                    {
-                        if cty != IrType::Bool {
-                            self.checker.error(err_msg, err_span);
-                        }
-                        if let Some(h) = hint {
-                            let cur = self.cur_bb;
-                            self.func_mut().branch_hints.insert(cur, h);
-                        }
-                        self.set_term(Terminator::Branch {
-                            cond: cval,
-                            then_bb,
-                            else_bb,
-                        });
-                    }
-                }
-            }
-            _ => {
-                if let Some((cval, cty)) = self.lower_expr(expr, Some(&IrType::Bool)) {
-                    if cty != IrType::Bool {
-                        self.checker.error(err_msg, err_span);
-                    }
-                    if let Some(h) = hint {
-                        let cur = self.cur_bb;
-                        self.func_mut().branch_hints.insert(cur, h);
-                    }
-                    self.set_term(Terminator::Branch {
-                        cond: cval,
-                        then_bb,
-                        else_bb,
-                    });
-                }
             }
         }
     }

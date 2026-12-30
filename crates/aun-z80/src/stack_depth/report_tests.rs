@@ -299,11 +299,11 @@ fn issue234_patchable_dispatch_auto_binds_stubs_without_manual_contract() {
         pub fn main() -> u8 {
             let mut m: Multi = Multi::new();
             let a = m.step(1u8);
-            m.goto(B {});
+            m.transit(B {});
             let b = m.aux(a);
             let mut s: Single = Single::new();
             let c = s.tick(b);
-            s.goto(Y {});
+            s.transit(Y {});
             s.tick(c)
         }
     "#;

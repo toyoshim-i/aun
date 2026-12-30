@@ -59,6 +59,8 @@ flowchart LR
 ### Unified Staged Preparation (`crates/aun-ir/src/pipeline.rs`)
 All 11 backends invoke `aun_ir::pipeline::prepare_with_cost_model_and_hook` with a target `ArchProfile` and `TargetCostModel`, producing a `PreparedIr` (`program`, `arch`, `clusters: ClusterPlan`):
 
+*Before the pipeline*, the front end runs **State Exit (`state_exit.rs`)** on the lowered program. It decides for every transition which callers are handlers of a left state. A transition that ends only its own handler stays in place. Otherwise it is recorded (payload, object, and a pending byte in private globals), each ending caller returns after its scopes are restored, and the first caller that goes on performs it. Programs without such transitions are unchanged. Undecidable cases and values that would leave an ended state are reported here.
+
 0. **State-Transition Expansion (`transition.rs`)**: Expands each `StateTransition` into the documented order of `on_exit` calls below the LCA, tag write, payload copies, `#[zero_on_enter]` resets, and `on_enter` calls, dispatching on the tag when the source state is unknown. Backends lower only the remaining payload-free `StateTransition` (overlay image load and tag write). Z80 keeps its own lowering (`has_native_transitions`).
 1. **Per-Function Parallel MIR Optimization (`opt/mod.rs`)**: Runs SSA (`mem2reg`), SCCP, GVN, VRP, LICM, OSR, copy coalescing, CFG simplification, and DCE in parallel across all functions.
 2. **Inlining & Specialization (`inline/`, `specialize.rs`, `tabulate.rs`)**:

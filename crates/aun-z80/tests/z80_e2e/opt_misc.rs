@@ -1024,8 +1024,8 @@ fn z80_e2e_issue77_match_dispatch_values_and_narrowed_transitions() {
         fn next() -> Scene { COUNT = COUNT +% 1u8; SC }
         fn step(a: &mut Actor) {
             match a {
-                Idle(s) => goto Active { y: s.x +% 1u8 },
-                Active(s) => s.goto(Idle { x: s.y +% 1u8 }),
+                Idle(s) => transit Active { y: s.x +% 1u8 },
+                Active(s) => s.transit(Idle { x: s.y +% 1u8 }),
             }
         }
         pub fn main() -> u16 {

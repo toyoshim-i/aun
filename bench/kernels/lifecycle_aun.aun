@@ -55,7 +55,7 @@ machine Job {
         }
         fn tick(&mut self) {
             if self.ttl == 0u8 {
-                goto Idle;
+                transit Idle;
             }
             self.ttl = self.ttl -% 1u8;
         }
@@ -68,7 +68,7 @@ static mut HANDLES: [Handle<Job>; 4];
 fn open_channel(id: u8, tag: u8) -> Channel {
     let mut c: Channel = Channel::new();
     c.id = id;
-    c.goto(Open { tag: tag });
+    c.transit(Open { tag: tag });
     c
 }
 
@@ -84,7 +84,7 @@ pub fn bench() -> u16 {
         j.audit = Audit::new();
         j.audit.id = i +% s;
         let h: Handle<Job> = JOBS.alloc_or_panic(j);
-        JOBS.get_mut(h).goto(Active {
+        JOBS.get_mut(h).transit(Active {
             ch: open_channel(i, i +% s),
             ttl: (i & 1u8) +% 1u8,
         });

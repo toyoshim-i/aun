@@ -37,7 +37,7 @@ machine Ball {
         fn on_enter(&mut self) { self.power = 0u8; }
         fn step(&mut self, fire: bool) {
             if fire {
-                goto InPlay { vx: 0.0q8_8, vy: -2.0q8_8, timer: 120u16 };
+                transit InPlay { vx: 0.0q8_8, vy: -2.0q8_8, timer: 120u16 };
             }
         }
     }
@@ -53,11 +53,12 @@ Choose between **hierarchical nesting (`state Parent { state Child ... }`)** and
   - **Model cross-transition carry-over and mutually exclusive scratch data with parent/sibling state-scoped `static mut` buffers** rather than manually overlaying structs onto a resident `[u8; N]` scratch array with `unsafe`. Placing a carry-over record in a shared parent state (e.g. `state Stage5 { #[space(WorkRam)] static mut CARRY: FusionCarry; state Stage5A { ... } state Stage5B { ... } }`) keeps it alive across `Stage5A -> Stage5B` while *Uchiguri* automatically overlays it with sibling states' buffers in the same RAM space with zero `unsafe`.
 - **Use separate `machine` fields** when behaviors run **concurrently and independently** (for example `player_move: MoveMachine` alongside `weapon: WeaponMachine` inside an `InGame` state).
 
-### Static `goto` vs. Dynamic `.goto()` and `#[strict_transitions]`
+### Static `transit` vs. Dynamic `.transit()` and `#[strict_transitions]`
 
-- **Prefer `goto NextState { ... };` inside `on <State>`** or inside narrowed `match m { ... }` arms whenever the outgoing state is known at compile time. The transition is verified statically against `transitions { ... }` with zero runtime validation cost.
-- Use `m.goto(...)` (such as from an external controller or `main`) when callers legitimately cannot know which leaf state `m` is currently in.
-- Add `#[strict_transitions]` on `machine` or `mod` when you want the compiler to forbid dynamic `m.goto(...)` altogether.
+- **Prefer `transit NextState { ... };` inside `on <State>`** or inside narrowed `match m { ... }` arms whenever the outgoing state is known at compile time. The transition is verified statically against `transitions { ... }` with zero runtime validation cost.
+- Use `m.transit(...)` (such as from an external controller or `main`) when callers legitimately cannot know which leaf state `m` is currently in.
+- **A transition ends every handler of the states it leaves**, also when a helper performs it. Write it last, and keep work that must follow in a handler of the surviving parent state or in the caller outside the machine. Put results that outlive the state in a shared field of the machine or parent instead of returning them from the method that transits.
+- Add `#[strict_transitions]` on `machine` or `mod` when you want the compiler to forbid dynamic `m.transit(...)` altogether.
 
 ---
 

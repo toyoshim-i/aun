@@ -19,7 +19,7 @@ This file is the single source of truth for architectural judgment, language-spe
 **Never change the `aun` language specification unilaterally.** Always present the proposed change, rationale, trade-offs, and alternatives to the user and obtain explicit approval before editing compiler code or docs whenever a change affects:
 
 - Surface syntax, grammar, keywords, or operator precedence.
-- Type system rules, integer/pointer semantics, borrow checking, bank/DI static safety rules, or HSM (`machine` / `state` / `goto`) semantics.
+- Type system rules, integer/pointer semantics, borrow checking, bank/DI static safety rules, or HSM (`machine` / `state` / `transit`) semantics.
 - Attributes (`#[...]`), `target` / `bank_group` / `interrupt_controller` / `on_swap` DSL syntax or semantics, or built-in intrinsics.
 - Calling convention / ABI / FFI (`extern "asm"`, `asm!`, `#[export_name]`, generated C headers) contracts.
 - Diagnostic error-code contracts (`docs/rules/*.md`) or user-facing CLI flags / manifest formats.

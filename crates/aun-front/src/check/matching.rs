@@ -40,7 +40,7 @@ impl FnLowerer<'_> {
         }
     }
 
-    pub(super) fn lower_match_goto(
+    pub(super) fn lower_match_transit(
         &mut self,
         receiver: &Expr,
         args: &[Expr],
@@ -48,7 +48,7 @@ impl FnLowerer<'_> {
     ) -> Option<(ValueId, IrType)> {
         if args.len() != 1 {
             self.checker
-                .error("`.goto()` expects 1 target state argument", span);
+                .error("`.transit()` expects 1 target state argument", span);
             return None;
         }
         let (state_name, fields) = match &args[0].kind {
@@ -57,7 +57,7 @@ impl FnLowerer<'_> {
             ExprKind::StructLit { name, fields, .. } => (name.clone(), fields.clone()),
             _ => {
                 self.checker
-                    .error("expected state initializer in `.goto(...)`", span);
+                    .error("expected state initializer in `.transit(...)`", span);
                 return None;
             }
         };
@@ -65,7 +65,7 @@ impl FnLowerer<'_> {
         self.match_ctx = self.match_view_for_expr(receiver);
         let result = self.lower_expr(
             &Expr {
-                kind: ExprKind::Goto { state_name, fields },
+                kind: ExprKind::Transit { state_name, fields },
                 span,
             },
             None,

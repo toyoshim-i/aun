@@ -407,6 +407,7 @@ fn conformance_structs_large_returns_diamond_calls_and_bcd_all_targets() {
 fn conformance_state_machine_and_loops_all_targets() {
     let body = r#"
         machine Counter {
+            last: u16,
             state Idle;
             state Running { acc: u16, step: u8 }
 
@@ -416,27 +417,32 @@ fn conformance_state_machine_and_loops_all_targets() {
             }
 
             on Idle {
-                fn tick(&mut self, inc: u8) -> u16 {
-                    goto Running { acc: inc as u16, step: 1u8 };
-                    0u16
+                fn tick(&mut self, inc: u8) {
+                    self.last = 0u16;
+                    transit Running { acc: inc as u16, step: 1u8 };
                 }
             }
 
             on Running {
-                fn tick(&mut self, inc: u8) -> u16 {
+                fn tick(&mut self, inc: u8) {
                     let next: u16 = self.acc +% (inc as u16);
                     self.acc = next;
+                    self.last = next;
                     self.step = self.step +% 1u8;
                     if self.step >= 4u8 {
-                        goto Idle;
+                        transit Idle;
                     }
-                    next
                 }
             }
         }
 
         static mut FSM: Counter = Counter::Idle;
         static mut OUT: u16 = 0u16;
+
+        fn tick(inc: u8) -> u16 {
+            FSM.tick(inc);
+            FSM.last
+        }
 
         fn sum_to(n: u8) -> u16 {
             let mut acc: u16 = 0u16;
@@ -449,19 +455,19 @@ fn conformance_state_machine_and_loops_all_targets() {
         }
 
         pub fn main() {
-            let _a: u16 = FSM.tick(10u8);
-            let b: u16 = FSM.tick(20u8);
+            let _a: u16 = tick(10u8);
+            let b: u16 = tick(20u8);
             OUT = b +% sum_to(10u8);
         }
 
         #[test]
         fn oracle_fsm_and_loops() {
             assert!(sum_to(10u8) == 55u16);
-            let r0: u16 = FSM.tick(10u8);
+            let r0: u16 = tick(10u8);
             assert!(r0 == 0u16);
-            let r1: u16 = FSM.tick(20u8);
+            let r1: u16 = tick(20u8);
             assert!(r1 == 30u16);
-            let r2: u16 = FSM.tick(5u8);
+            let r2: u16 = tick(5u8);
             assert!(r2 == 35u16);
         }
     "#;

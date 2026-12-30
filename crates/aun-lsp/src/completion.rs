@@ -48,7 +48,7 @@ pub fn complete(
         return CompletionResponse::Array(items);
     }
 
-    // 4. State transition context: `goto <prefix>` or inside `transitions` after `->`
+    // 4. State transition context: `transit <prefix>` or inside `transitions` after `->`
     if let Some(state_prefix) = extract_state_transition_prefix(prefix_src) {
         let items = state_completions(files, file_id, byte_offset, state_prefix);
         if !items.is_empty() {
@@ -228,9 +228,9 @@ fn extract_colon_context(prefix_src: &str) -> Option<(&str, &str)> {
 fn extract_state_transition_prefix(prefix_src: &str) -> Option<&str> {
     let state_prefix = trailing_ident(prefix_src);
     let before = prefix_src[..prefix_src.len() - state_prefix.len()].trim_end();
-    if before.ends_with("goto")
+    if before.ends_with("transit")
         && before
-            .strip_suffix("goto")
+            .strip_suffix("transit")
             .is_none_or(|b| b.is_empty() || !is_ident_char(*b.as_bytes().last().unwrap()))
     {
         return Some(state_prefix);
@@ -1306,7 +1306,7 @@ const KEYWORDS: &[&str] = &[
     "false",
     "fn",
     "for",
-    "goto",
+    "transit",
     "if",
     "impl",
     "in",

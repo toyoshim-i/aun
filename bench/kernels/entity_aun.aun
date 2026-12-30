@@ -22,7 +22,7 @@ machine Actor {
                 let vx0: q8_8 = (wind as q8_8) *% 0.25q8_8;
                 let vy0: q8_8 = -((self.power as q8_8) *% 0.50q8_8);
                 let g: u8 = self.kind & 3u8;
-                goto Active {
+                transit Active {
                     vx: vx0, vy: vy0, gravity_idx: g, ttl: 4u8,
                 };
             }
@@ -31,7 +31,7 @@ machine Actor {
     on Active {
         fn step(&mut self, wind: i8) {
             if self.ttl == 0u8 {
-                goto Idle;
+                transit Idle;
             }
             let g_tbl: &const [q8_8] = &GRAVITY_TABLE;
             self.vy = self.vy +| g_tbl[self.gravity_idx as u16];
@@ -69,7 +69,7 @@ fn entity_pool_spawn(slot: u8, px: u8, py: u8, power: u8) -> u8 {
         let a: &mut Actor = ACTORS.get_mut(h);
         a.x = (px as i16) as q10_6;
         a.y = (py as i16) as q10_6;
-        a.goto(Launching {
+        a.transit(Launching {
             power: power, kind: slot
         }
         );

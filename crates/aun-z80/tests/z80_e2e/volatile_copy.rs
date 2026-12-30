@@ -2185,14 +2185,14 @@ fn z80_e2e_issue778_per_boundary_ram_and_local_frame_packing() {
                     } else {
                         OUT_SYS2 = acc;
                     }
-                    goto Play::Stage1;
+                    transit Play::Stage1;
                 }
             }
 
             on Play::Stage1 {
                 fn tick(&mut self, seed: u8) {
                     OUT_ST1 = self.bump_play(seed);
-                    goto Play::System;
+                    transit Play::System;
                 }
             }
 

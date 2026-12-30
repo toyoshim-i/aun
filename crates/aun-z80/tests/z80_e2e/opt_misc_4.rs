@@ -302,12 +302,12 @@ fn z80_e2e_issue765_prunes_unreachable_patchable_hsm_methods() {
             on S1 {{
                 fn tick(&mut self) -> u8 {{ 10u8 }}
                 fn debug_draw(&mut self) -> u8 {{ 91u8 }}
-                fn flip(&mut self) {{ goto S2; }}
+                fn flip(&mut self) {{ transit S2; }}
             }}
             on S2 {{
                 fn tick(&mut self) -> u8 {{ 20u8 }}
                 fn debug_draw(&mut self) -> u8 {{ 92u8 }}
-                fn flip(&mut self) {{ goto S1; }}
+                fn flip(&mut self) {{ transit S1; }}
             }}
             initial S1;
         }}
@@ -1965,7 +1965,7 @@ fn step_ball(b: &mut Ball, bi: u8) {
 
 pub fn main() {
     G_GAME = Game::new();
-    G_GAME.goto(Stage1 {});
+    G_GAME.transit(Stage1 {});
     for i in 0u8..3u8 {
         G_BALLS[i].x = 64i16;
         G_BALLS[i].y = 128i16;

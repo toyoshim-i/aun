@@ -59,7 +59,7 @@ fn issue543_non_naked_register_abi_and_asm_machine_method_dispatch() {
         pub fn main() -> u16 {
             let y: u8 = free_fixed(2u8);
             G.on_nudge(1i8);
-            G.goto(B);
+            G.transit(B);
             caller() +% (y as u16) +% (G.wide(5u32) as u16)
         }
     "#;

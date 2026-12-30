@@ -98,9 +98,9 @@ copy_blob_stub::
         pub fn main(sel: u8) -> u8 {{
             G_APP = App::new();
             if sel == 0u8 {{
-                G_APP.goto(S1);
+                G_APP.transit(S1);
             }} else {{
-                G_APP.goto(S2);
+                G_APP.transit(S2);
             }}
             G_APP.step(4u8) +% G_APP.aux(5u8)
         }}

@@ -1148,7 +1148,7 @@ fn z80_e2e_issue47_aggregate_by_value_returns() {
             if m0.drv != 0u8 || m0.flags != 1u8 || m0.lba != 0x2000u16 || m0.count != 3u16 {
                 return 0xEE0Au16;
             }
-            ldr.goto(Ready { bias: 0x0040u16 });
+            ldr.transit(Ready { bias: 0x0040u16 });
             let m1: DiskOp = ldr.next_op(0x2000u16);
             if m1.drv != 1u8 || m1.flags != 3u8 || m1.lba != 0x2040u16 || m1.count != 5u16 {
                 return 0xEE0Bu16;
@@ -1605,9 +1605,9 @@ fn z80_e2e_issue102_pool_free_runs_on_exit() {
             for i in 0u8..4u8 { P.alloc_or_panic(M::new()); }
             let mut n: u8 = 0u8;
             for h in P.iter_handles() {
-                if n == 1u8 { P.get_mut(h).goto(Busy::Working { y: 1u8, z: 2u8 }); }
-                if n == 2u8 { P.get_mut(h).goto(Busy::Waiting { y: 1u8, w: 4u8 }); }
-                if n == 3u8 { P.get_mut(h).goto(Quiet { q: 5u8 }); }
+                if n == 1u8 { P.get_mut(h).transit(Busy::Working { y: 1u8, z: 2u8 }); }
+                if n == 2u8 { P.get_mut(h).transit(Busy::Waiting { y: 1u8, w: 4u8 }); }
+                if n == 3u8 { P.get_mut(h).transit(Quiet { q: 5u8 }); }
                 n = n +% 1u8;
             }
         }
@@ -1965,7 +1965,7 @@ fn z80_e2e_issue594_same_overlay_private_reg_param2_extra_and_ix_in_reg() {
         static mut GAME: Game = Game::Idle;
 
         pub fn run(seed: u8) -> u8 {
-            GAME.goto(StageA);
+            GAME.transit(StageA);
             GAME.tick(seed)
         }
     "#;

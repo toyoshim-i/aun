@@ -984,7 +984,7 @@ impl Monomorphizer {
                 let mut locals_copy = local_tys.clone();
                 self.rewrite_block(b, type_subst, const_subst, &mut locals_copy);
             }
-            ExprKind::Goto { fields, .. } => {
+            ExprKind::Transit { fields, .. } => {
                 for (_, e) in fields {
                     self.rewrite_expr(e, type_subst, const_subst, local_tys);
                 }

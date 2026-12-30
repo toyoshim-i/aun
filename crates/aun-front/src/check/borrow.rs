@@ -287,7 +287,7 @@ impl<'a> FnLowerer<'a> {
 
     fn expr_derives_from_param(&self, expr: &Expr, expected_root: &str) -> bool {
         match &expr.kind {
-            ExprKind::Goto { .. } => true,
+            ExprKind::Transit { .. } => true,
             ExprKind::If {
                 then_block,
                 else_branch,
@@ -480,7 +480,9 @@ fn expr_mentions_ident(expr: &Expr, name: &str) -> bool {
         | ExprKind::WithBank { body: b, .. }
         | ExprKind::Critical { body: b }
         | ExprKind::Unsafe { body: b } => block_mentions_ident(b, name),
-        ExprKind::Goto { fields, .. } => fields.iter().any(|(_, e)| expr_mentions_ident(e, name)),
+        ExprKind::Transit { fields, .. } => {
+            fields.iter().any(|(_, e)| expr_mentions_ident(e, name))
+        }
         _ => false,
     }
 }

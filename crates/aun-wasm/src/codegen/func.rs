@@ -57,7 +57,7 @@ fn emit_return_term(
             emit_val_read(ctx, fb, f, locs, v, ret_sz, is_signed_ty(&f.ret_ty));
         }
     } else if !matches!(f.ret_ty, IrType::Unit) && ret_sz <= 4 {
-        // Diverging `Return(None)` (e.g. `goto` in a value-returning state method):
+        // Diverging `Return(None)` (e.g. `transit` in a value-returning state method):
         // WebAssembly requires a value of the declared result type on the stack.
         fb.i32_const(0);
     }

@@ -402,7 +402,7 @@ fn z80_e2e_issue104_child_machine_on_exit_and_pool_free() {
             }
             on InGame::Stage1 {
                 fn on_exit(&mut self) { log(902u16); }
-                fn next(&mut self) { goto InGame::Stage2; }
+                fn next(&mut self) { transit InGame::Stage2; }
             }
             on InGame::Stage2 {
                 fn on_exit(&mut self) { log(903u16); }
@@ -415,7 +415,7 @@ fn z80_e2e_issue104_child_machine_on_exit_and_pool_free() {
         pub fn main() {
             let mut p: Parent = Parent::new();
             p.shared_c = mk_child(9u8);
-            p.goto(Busy {
+            p.transit(Busy {
                 first: mk_child(1u8),
                 wrap: Wrapper {
                     mid: mk_child(2u8),
@@ -424,22 +424,22 @@ fn z80_e2e_issue104_child_machine_on_exit_and_pool_free() {
             });
             LEN = 0u8;
             // Transition Busy -> Idle: first(21), mid(22), arr[0](23), arr[1](24), Busy(900)
-            p.goto(Idle);
+            p.transit(Idle);
             // HSM LCA preservation: Stage1 -> Stage2 exits boss(26), Stage1(902) only
-            p.goto(InGame::Stage1 {
+            p.transit(InGame::Stage1 {
                 hud: mk_child(5u8),
                 boss: mk_child(6u8),
             });
             // Skip constructor logs by recording only from here:
             p.next();
             // Stage2 -> Idle exits Stage2(903), hud(25), InGame(901)
-            p.goto(Idle);
+            p.transit(Idle);
 
             // Pool<Parent, 2> free: exits Busy children + Busy(900) BEFORE shared_c(27)
             let mut pm: Parent = Parent::new();
             pm.shared_c = mk_child(7u8);
             let h = P_PARENT.alloc_or_panic(pm);
-            P_PARENT.get_mut(h).goto(Busy {
+            P_PARENT.get_mut(h).transit(Busy {
                 first: mk_child(8u8),
                 wrap: Wrapper {
                     mid: mk_child(1u8),
@@ -551,9 +551,9 @@ fn z80_e2e_issue104_swap_boundary_child_machine_on_exit() {
         pub fn main() {
             let mut app: App = App::new();
             let mut s: Sub = Sub::new();
-            s.goto(Active { tag: 7u8 });
-            app.goto(Screen { sub: s });
-            app.goto(Home);
+            s.transit(Active { tag: 7u8 });
+            app.transit(Screen { sub: s });
+            app.transit(Home);
         }
     "#;
     let hal_res_s = r#"
@@ -608,7 +608,7 @@ hal_copy_blob:
     let trace: Vec<u16> = (0..len)
         .map(|i| read16(addr("TRACE") + (i as u16) * 2))
         .collect();
-    // 200: s.goto(Active { tag: 7 }) self-exits initial Active(tag=0)
+    // 200: s.transit(Active { tag: 7 }) self-exits initial Active(tag=0)
     // 100: App::Screen::on_enter
     // 207: Sub::Active::on_exit (tag=7) inside Screen before overlay swap
     // 900: App::Screen::on_exit
@@ -967,7 +967,7 @@ fn z80_e2e_phase3_struct_defaults_update_and_compact_reset() {
             };
             initial A;
             transitions { A -> B; B -> A; }
-            on A { fn enter_b(&mut self) { goto B; } }
+            on A { fn enter_b(&mut self) { transit B; } }
             on B {
                 fn read_and_dirty(&mut self) -> u8 {
                     let sum: u8 = (S.mode as u8) +% S.hp +% S.buf[39u8];
@@ -975,7 +975,7 @@ fn z80_e2e_phase3_struct_defaults_update_and_compact_reset() {
                     S.buf[39u8] = 77u8;
                     sum
                 }
-                fn leave_b(&mut self) { goto A; }
+                fn leave_b(&mut self) { transit A; }
             }
         }
 
@@ -1279,10 +1279,10 @@ fn z80_e2e_issue165_exhaustive_machine_match_elides_invalid_enum_panic() {
         #[inline(never)]
         fn go_system() {
             match G {
-                Boot(s) => s.goto(Play::System {}),
+                Boot(s) => s.transit(Play::System {}),
                 Play::System(_) => {}
-                Play::Stage1(s) => s.goto(Play::System {}),
-                Play::Stage2(s) => s.goto(Play::System {}),
+                Play::Stage1(s) => s.transit(Play::System {}),
+                Play::Stage2(s) => s.transit(Play::System {}),
             }
         }
 
@@ -1832,7 +1832,7 @@ fn z80_e2e_issue183_smc_singleton_methods_drop_self_and_use_reg_args() {
                 fn add2(&mut self, x: u8, y: u8) {
                     self.acc = self.acc +% x +% y;
                 }
-                fn flip(&mut self) { goto B; }
+                fn flip(&mut self) { transit B; }
             }
             on B {
                 fn nudge(&mut self, dir: u8) { HITS = HITS -% dir; }
@@ -1840,7 +1840,7 @@ fn z80_e2e_issue183_smc_singleton_methods_drop_self_and_use_reg_args() {
                 fn add2(&mut self, x: u8, y: u8) {
                     self.acc = self.acc -% x +% y;
                 }
-                fn flip(&mut self) { goto A; }
+                fn flip(&mut self) { transit A; }
             }
             initial A;
         }

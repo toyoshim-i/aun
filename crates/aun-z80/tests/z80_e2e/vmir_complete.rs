@@ -369,7 +369,7 @@ machine Mode {
         }
         fn step(&mut self, delta: u8) {
             LAST_OUT = 100u16;
-            goto Active { accum: delta as u16 };
+            transit Active { accum: delta as u16 };
         }
     }
 

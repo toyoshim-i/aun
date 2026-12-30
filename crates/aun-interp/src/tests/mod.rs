@@ -85,7 +85,7 @@ fn e2e_phase2_state_machine_and_pool() {
                 }
                 fn step(&mut self, inp: &Input) {
                     if inp.plunger == 0u8 && self.power > 0u8 {
-                        goto InPlay {
+                        transit InPlay {
                             vx: 2.5q8_8,
                             timer: 120u16,
                         };
@@ -110,7 +110,7 @@ fn e2e_phase2_state_machine_and_pool() {
             let b: &mut Ball = BALLS.get_mut(h);
             assert!(is_state!(b, Ball::Inactive));
 
-            b.goto(InShooter { power: 5u8 });
+            b.transit(InShooter { power: 5u8 });
             assert!(is_state!(b, Ball::InShooter));
             assert!(b.x.int() == 1i16);
 
@@ -128,7 +128,7 @@ fn e2e_phase2_state_machine_and_pool() {
         #[should_panic(InvalidTransition)]
         fn test_dynamic_illegal_transition_traps() {
             let mut b: Ball = Ball::new();
-            b.goto(MagnetHeld { hold: 10u8 });
+            b.transit(MagnetHeld { hold: 10u8 });
         }
 
         #[test]
@@ -722,7 +722,7 @@ fn nested_hsm_lca_hooks_and_inherited_fields_interp() {
                 fn on_enter(&mut self) { io_out(0x10u8, 1u8); }
                 fn on_exit(&mut self)  { io_out(0x11u8, 1u8); }
                 fn step(&mut self) {
-                    goto InGame::Stage1 { lives: 3u8, wave: 7u8 };
+                    transit InGame::Stage1 { lives: 3u8, wave: 7u8 };
                 }
             }
 
@@ -740,7 +740,7 @@ fn nested_hsm_lca_hooks_and_inherited_fields_interp() {
                 fn on_exit(&mut self)  { io_out(0x23u8, self.wave); }
                 fn step(&mut self) {
                     self.lives = self.lives -| 1u8;
-                    goto InGame::Stage2 { boss_hp: 50u8 };
+                    transit InGame::Stage2 { boss_hp: 50u8 };
                 }
             }
 
@@ -749,7 +749,7 @@ fn nested_hsm_lca_hooks_and_inherited_fields_interp() {
                 fn on_exit(&mut self)  { io_out(0x25u8, self.boss_hp); }
                 fn step(&mut self) {
                     self.score = self.score +% (self.boss_hp as u16);
-                    goto Title { cursor: 0u8 };
+                    transit Title { cursor: 0u8 };
                 }
             }
         }
@@ -1166,7 +1166,7 @@ fn aggregate_by_value_returns_work_for_structs_arrays_and_machines() {
             assert!(m0.drv == 0u8 && m0.flags == 1u8 && m0.lba == 0x2000u16 && m0.count == 3u16);
             let sn: S3 = ldr.snap();
             assert!(sn.a == 1u8 && sn.b == 0x0102u16);
-            ldr.goto(Ready { bias: 0x0040u16 });
+            ldr.transit(Ready { bias: 0x0040u16 });
             let m1: DiskOp = ldr.next_op(0x2000u16);
             assert!(m1.drv == 1u8 && m1.flags == 3u8 && m1.lba == 0x2040u16 && m1.count == 5u16);
         }
@@ -1235,12 +1235,12 @@ fn issue56_zero_on_enter_zeroes_state_buffer_before_on_enter() {
         #[test]
         fn test_zero_on_enter() {
             let mut g: Game = Game::new();
-            g.goto(S2 {});
+            g.transit(S2 {});
             assert!(OBSERVED_BEFORE_INIT == 0u16);
             assert!(g.read_sum() == 1055u16);
-            g.goto(S1 { dummy: 1u8 });
+            g.transit(S1 { dummy: 1u8 });
             OBSERVED_BEFORE_INIT = 0x9999u16;
-            g.goto(S2 {});
+            g.transit(S2 {});
             assert!(OBSERVED_BEFORE_INIT == 0u16);
             assert!(g.read_sum() == 1055u16);
         }
@@ -1268,8 +1268,8 @@ mod match_regression_tests {
         }
         fn step(m: &mut M) {
             match m {
-                Idle(s) => goto Active { y: s.x +% 1u8 },
-                Active(s) => s.goto(Idle { x: s.y +% 1u8 }),
+                Idle(s) => transit Active { y: s.x +% 1u8 },
+                Active(s) => s.transit(Idle { x: s.y +% 1u8 }),
             }
         }
         #[test] fn values() {
@@ -1487,9 +1487,9 @@ mod pool_free_hook_tests {
             for i in 0u8..4u8 { P.alloc_or_panic(M::new()); }
             let mut n: u8 = 0u8;
             for h in P.iter_handles() {
-                if n == 1u8 { P.get_mut(h).goto(Busy::Working { y: 1u8, z: 2u8 }); }
-                if n == 2u8 { P.get_mut(h).goto(Busy::Waiting { y: 1u8, w: 4u8 }); }
-                if n == 3u8 { P.get_mut(h).goto(Quiet { q: 5u8 }); }
+                if n == 1u8 { P.get_mut(h).transit(Busy::Working { y: 1u8, z: 2u8 }); }
+                if n == 2u8 { P.get_mut(h).transit(Busy::Waiting { y: 1u8, w: 4u8 }); }
+                if n == 3u8 { P.get_mut(h).transit(Quiet { q: 5u8 }); }
                 n = n +% 1u8;
             }
         }
@@ -1585,7 +1585,7 @@ mod pool_free_hook_tests {
             c.id = id;
             c.shared_gc = GrandChild::new();
             c.shared_gc.id = id;
-            c.shared_gc.goto(Run { v: gv });
+            c.shared_gc.transit(Run { v: gv });
             c
         }
 
@@ -1624,7 +1624,7 @@ mod pool_free_hook_tests {
             }
             on InGame::Stage1 {
                 fn on_exit(&mut self) { log(902u16); }
-                fn next(&mut self) { goto InGame::Stage2; }
+                fn next(&mut self) { transit InGame::Stage2; }
             }
             on InGame::Stage2 {
                 fn on_enter(&mut self) { log(802u16); }
@@ -1648,8 +1648,8 @@ mod pool_free_hook_tests {
             //   wrap.arr[0] (23, 233)
             //   wrap.arr[1] (24, 244)
             //   Parent::Busy::on_exit (900)
-            // Does NOT re-run child on_enter and does NOT exit p.shared_c on goto!
-            p.goto(Busy {
+            // Does NOT re-run child on_enter and does NOT exit p.shared_c on transit!
+            p.transit(Busy {
                 first: mk_child(1u8, 1u8),
                 wrap: Wrapper {
                     mid: mk_child(2u8, 2u8),
@@ -1661,7 +1661,7 @@ mod pool_free_hook_tests {
             assert!(LEN == 15u8);
             reset_log();
 
-            p.goto(Idle);
+            p.transit(Idle);
             // Order:
             // c1(21,211), c2(22,222), c3(23,233), c4(24,244), Parent::Busy(900)
             assert!(LEN == 9u8);
@@ -1676,7 +1676,7 @@ mod pool_free_hook_tests {
             assert!(TRACE[8] == 900u16);
 
             // Test HSM LCA preservation: InGame::Stage1 -> InGame::Stage2 keeps InGame.hud alive!
-            p.goto(InGame::Stage1 {
+            p.transit(InGame::Stage1 {
                 hud: mk_child(5u8, 5u8),
                 boss: mk_child(6u8, 6u8),
             });
@@ -1689,7 +1689,7 @@ mod pool_free_hook_tests {
             assert!(TRACE[3] == 802u16); // Stage2 on_enter
 
             reset_log();
-            p.goto(Idle);
+            p.transit(Idle);
             assert!(LEN == 4u8);
             assert!(TRACE[0] == 903u16); // Stage2 on_exit
             assert!(TRACE[1] == 25u16);  // InGame.hud A on_exit
@@ -1703,7 +1703,7 @@ mod pool_free_hook_tests {
             let mut pm: Parent = Parent::new();
             pm.shared_c = mk_child(7u8, 7u8);
             let h = P_PARENT.alloc_or_panic(pm);
-            P_PARENT.get_mut(h).goto(Busy {
+            P_PARENT.get_mut(h).transit(Busy {
                 first: mk_child(1u8, 1u8),
                 wrap: Wrapper {
                     mid: mk_child(2u8, 2u8),
@@ -2094,6 +2094,20 @@ fn hierarchical_transitions_match_the_program_shared_by_the_backends() {
     let src = format!(
         "target t : z80 {{ space Main @ 0x8000..0xEFFF; }}\n{}\n#[test] fn t() {{ assert!(run_transitions() == 3230u16); }}",
         include_str!("../../../aun-ir/testdata/state_transitions.aun")
+    );
+    let prog = aun_front::compile_str(0, &src).expect("front-end compile");
+    let results = Interpreter::new().run_tests(&prog);
+    assert!(
+        matches!(results[..], [(_, TestOutcome::Passed)]),
+        "{results:?}"
+    );
+}
+
+#[test]
+fn transitions_end_the_handlers_of_the_states_they_leave() {
+    let src = format!(
+        "target t : z80 {{ space Main @ 0x8000..0xEFFF; }}\n{}\n#[test] fn t() {{ assert!(run_state_exit() == 24228u16); }}",
+        include_str!("../../../aun-ir/testdata/state_exit.aun")
     );
     let prog = aun_front::compile_str(0, &src).expect("front-end compile");
     let results = Interpreter::new().run_tests(&prog);

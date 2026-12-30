@@ -21,10 +21,10 @@ pub fn main() {
 }
 "#;
 const PROGRAM: &str = include_str!("../../aun-ir/testdata/state_transitions.aun");
+const STATE_EXIT: &str = include_str!("../../aun-ir/testdata/state_exit.aun");
 
-#[test]
-fn hierarchical_transitions_run_hooks_and_copy_payloads() {
-    let src = format!("{TARGET}{PROGRAM}");
+fn check(program: &str, entry: &str, expected: u16) {
+    let src = format!("{}{program}", TARGET.replace("run_transitions", entry));
     let prog = aun_front::compile_str(0, &src).expect("front-end compile");
     for release in [false, true] {
         let opts = if release {
@@ -38,8 +38,18 @@ fn hierarchical_transitions_run_hooks_and_copy_payloads() {
         assert!(matches!(vm.run(400_000), StopReason::HaltLoop(_)));
         assert_eq!(
             u16::from_le_bytes([vm.xram[0x100], vm.xram[0x101]]),
-            3230,
+            expected,
             "release={release}"
         );
     }
+}
+
+#[test]
+fn hierarchical_transitions_run_hooks_and_copy_payloads() {
+    check(PROGRAM, "run_transitions", 3230);
+}
+
+#[test]
+fn transitions_end_the_handlers_of_the_states_they_leave() {
+    check(STATE_EXIT, "run_state_exit", 24228);
 }

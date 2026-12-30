@@ -54,7 +54,7 @@ fn z80_e2e_issue65_smc_overlay_tables_no_vtbl_and_clean_prologue() {
                 fn draw(&mut self) -> u8 { 12u8 }
                 fn hit(&mut self) -> u8 { 13u8 }
                 fn bonus(&mut self) {
-                    goto Stage2 { wave: 7u8 };
+                    transit Stage2 { wave: 7u8 };
                 }
             }
 
@@ -64,7 +64,7 @@ fn z80_e2e_issue65_smc_overlay_tables_no_vtbl_and_clean_prologue() {
                 fn draw(&mut self) -> u8 { 22u8 }
                 fn hit(&mut self) -> u8 { 23u8 }
                 fn bonus(&mut self) {
-                    goto Title { cursor: 9u8 };
+                    transit Title { cursor: 9u8 };
                 }
             }
         }
@@ -77,7 +77,7 @@ fn z80_e2e_issue65_smc_overlay_tables_no_vtbl_and_clean_prologue() {
                 +% (g.hit() as u16);
             g.bonus();
             // Dynamic transition Title -> Stage1
-            g.goto(Stage1 { hp: 5u8 });
+            g.transit(Stage1 { hp: 5u8 });
             sum = sum +% (g.init() as u16) +% (g.tick() as u16) +% (g.draw() as u16)
                 +% (g.hit() as u16);
             // Static transition Stage1 -> Stage2 (tail-exiting Stage1 overlay)
@@ -598,15 +598,15 @@ fn z80_e2e_issue68_state_dispatch_canonical_param_slots_no_clobber() {
             let r0: u16 = dispatch_hit(1u8, 0xEC00u16);
             if LAST_TIDX == 1u8 && LAST_PTR == 0xEC00u16 && r0 == 0xEC01u16 { ok = ok +% 1u16; }
             // Stage1
-            G_GAME.goto(Stage1 { hp: 3u8 });
+            G_GAME.transit(Stage1 { hp: 3u8 });
             let r1: u16 = dispatch_hit(2u8, 0xEC00u16);
             if LAST_TIDX == 2u8 && LAST_PTR == 0xEC00u16 && r1 == 0xEC05u16 { ok = ok +% 1u16; }
             // Stage2 (exact scenario from #68 where Stage3's b_addr high byte 0xEC clobbered Stage2's tidx!)
-            G_GAME.goto(Stage2 { wave: 4u8 });
+            G_GAME.transit(Stage2 { wave: 4u8 });
             let r2: u16 = dispatch_hit(3u8, 0xEC00u16);
             if LAST_TIDX == 3u8 && LAST_PTR == 0xEC00u16 && r2 == 0xEC08u16 { ok = ok +% 1u16; }
             // Stage3
-            G_GAME.goto(Stage3 { boss: 5u8 });
+            G_GAME.transit(Stage3 { boss: 5u8 });
             let r3: u16 = dispatch_hit(4u8, 0xEC00u16);
             if LAST_TIDX == 4u8 && LAST_PTR == 0xEC00u16 && r3 == 0xEC09u16 { ok = ok +% 1u16; }
             ok
@@ -884,7 +884,7 @@ fn z80_e2e_issue75_overlay_ptr_in_ix_abi() {
         }
 
         pub fn run_step(bi: u16) -> i16 {
-            G.goto(Stage1);
+            G.transit(Stage1);
             G.step_ball(bi)
         }
     "#;
@@ -974,7 +974,7 @@ fn z80_e2e_issue152_secondary_overlay_origin_excludes_sibling_state_buffers() {
         static mut G: Game;
 
         pub fn main_entry() -> u8 {
-            G.goto(Play::Stage5A);
+            G.transit(Play::Stage5A);
             G.tick()
         }
     "#;
@@ -1373,7 +1373,7 @@ fn z80_e2e_issue177_phase_c_naked_state_method_direct_dispatch() {
             G_BALL.vx = 4u8;
             // Stage1: x = 10 + 4 = 14 (0x0E)
             let r1: u8 = G_GAME.step_ball_fast(&mut G_BALL);
-            G_GAME.goto(Stage2);
+            G_GAME.transit(Stage2);
             // Stage2: x = 14 + 2*4 = 22 (0x16)
             let r2: u8 = G_GAME.step_ball_fast(&mut G_BALL);
             ((r1 as u16) << 8u16) | (r2 as u16)
@@ -1635,13 +1635,13 @@ fn z80_e2e_issue179_probe_blob_emits_overlay_pub_fn_aliases() {
                 Play::Stage1 -> Play::Stage5A;
             }
             on Boot {
-                fn go(&mut self) { goto Play::Stage1; }
-                fn go5a(&mut self) { goto Play::Stage5A; }
+                fn go(&mut self) { transit Play::Stage1; }
+                fn go5a(&mut self) { transit Play::Stage5A; }
                 fn tick(&mut self) {}
             }
             on Play::Stage1 {
                 fn go(&mut self) {}
-                fn go5a(&mut self) { goto Play::Stage5A; }
+                fn go5a(&mut self) { transit Play::Stage5A; }
                 fn tick(&mut self) { unsafe { _s1_step(); } }
             }
             on Play::Stage5A {
@@ -1734,10 +1734,10 @@ fn z80_e2e_issue193_smc_dispatch_binds_directly_to_tail_called_extern_asm() {
             G_STAGE = Stage::new();
             let a: u8 = G_STAGE.step(10u8); // S1: 10 + 1 = 11
             if a != 11u8 { return 1u8; }
-            G_STAGE.goto(S2);
+            G_STAGE.transit(S2);
             let b: u8 = G_STAGE.step(10u8); // S2: 10 + 5 = 15
             if b != 15u8 { return 2u8; }
-            G_STAGE.goto(S1);
+            G_STAGE.transit(S1);
             let c: u8 = G_STAGE.step(20u8); // S1: 20 + 1 = 21
             if c != 21u8 { return 3u8; }
             0u8

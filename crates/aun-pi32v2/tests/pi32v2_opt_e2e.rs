@@ -304,7 +304,7 @@ pub fn fdn(seed: i32, g: i32) -> i32 {
             && let Some((_, target)) = t.split_once("goto ")
         {
             // A conditional backward branch is a loop latch; cold blocks placed after the
-            // straight-line body return with an unconditional `goto`.
+            // straight-line body return with an unconditional `transit`.
             assert!(
                 !seen_labels.contains(&target.trim()),
                 "issue #523: expected a fully unrolled FDN loop (no back-edge):\n{body}"

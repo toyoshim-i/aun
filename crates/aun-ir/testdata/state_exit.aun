@@ -1,0 +1,129 @@
+// Shared by the end-to-end tests of the backends, which add the target and `main`.
+// Transitions reached through other functions end every handler of the states they leave.
+// `run_state_exit` returns 24228, the hash of the steps in the documented order.
+struct Seed { a: u8, b: u16, c: u8 }
+
+static mut TRACE: u16;
+
+fn trace(code: u16) {
+    TRACE = TRACE *% 31u16 +% code;
+}
+
+machine Game {
+    total: u16,
+    state Title;
+    state Play {
+        hp: u8,
+
+        state Walk { seed: Seed };
+        state Swim { air: u8, depth: u16 };
+        initial Walk;
+    }
+
+    initial Title;
+    transitions {
+        Title -> Play::Walk;
+        Play::Walk -> Play::Swim | Title | Play::Walk;
+        Play::Swim -> Play::Walk | Title;
+    }
+
+    // Called from handlers and from outside, so it ends its caller only sometimes.
+    fn quit(&mut self) {
+        trace(1u16);
+        self.transit(Title);
+    }
+
+    fn quit_deep(&mut self, n: u8) {
+        if n > 3u8 {
+            self.quit();
+        }
+    }
+
+    on Title {
+        fn on_enter(&mut self) { trace(2u16); }
+        fn on_exit(&mut self) { trace(3u16); }
+        fn step(&mut self) { transit Play::Walk { hp: 9u8, seed: Seed { a: 5u8, b: 0x1234u16, c: 6u8 } }; }
+        fn run(&mut self) { trace(4u16); }
+        fn dive(&mut self, _air: u8) -> u8 { 0u8 }
+    }
+
+    on Play {
+        fn on_exit(&mut self) { trace(5u16); trace(self.hp as u16); }
+        // Transitions between the states below do not end this loop.
+        fn run(&mut self) {
+            for i in 0u8..4u8 {
+                self.step();
+                trace(100u16 +% (i as u16));
+                self.hp = self.hp +% 1u8;
+            }
+            self.quit_deep(self.hp);
+            trace(9999u16);
+        }
+    }
+
+    on Play::Walk {
+        fn on_enter(&mut self) {
+            trace(6u16);
+            trace(self.seed.b +% ((self.seed.a as u16) << 8u16) +% (self.seed.c as u16));
+        }
+        fn on_exit(&mut self) { trace(7u16); }
+        // The value is only used by a handler that ends as well.
+        fn dive(&mut self, air: u8) -> u8 {
+            if air > 0u8 {
+                critical { self.sink(air); }
+                trace(9998u16);
+            }
+            self.seed.a
+        }
+        fn sink(&mut self, air: u8) {
+            trace(8u16);
+            transit Play::Swim { air: air +% 1u8, depth: 0x0102u16 };
+        }
+        fn step(&mut self) {
+            let left: u8 = self.dive(self.seed.a);
+            self.seed.b = 0xFFFFu16;
+            self.seed.a = left +% 77u8;
+            trace(9997u16);
+        }
+    }
+
+    on Play::Swim {
+        fn on_enter(&mut self) { trace(9u16); trace(self.air as u16); trace(self.depth); }
+        fn on_exit(&mut self) { trace(10u16); trace(self.air as u16); }
+        fn dive(&mut self, _air: u8) -> u8 { self.air }
+        fn sink(&mut self, _air: u8) {}
+        fn step(&mut self) {
+            self.air = self.air -% 1u8;
+            self.surface();
+            // Reached while the air lasts.
+            self.depth = self.depth +% 1u16;
+            trace(self.depth);
+        }
+        fn surface(&mut self) {
+            if self.air == 4u8 {
+                self.transit(Play::Walk { hp: self.hp, seed: Seed { a: self.air, b: self.depth, c: 3u8 } });
+            }
+        }
+    }
+}
+
+static mut GAME: Game;
+
+#[export]
+pub fn run_state_exit() -> u16 {
+    TRACE = 0u16;
+    GAME = Game::new();
+    GAME.total = 21u16;
+    GAME.step();
+    GAME.run();
+    trace(GAME.total);
+    if is_state!(GAME, Game::Title) {
+        trace(11u16);
+    }
+    // Nothing of the machine is active here, so the statements after a transition run.
+    GAME.step();
+    GAME.quit();
+    trace(12u16);
+    GAME.run();
+    TRACE
+}

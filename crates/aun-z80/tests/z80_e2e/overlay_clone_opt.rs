@@ -150,9 +150,9 @@ static mut G: Game = Game::Boot;
 pub fn main() -> u8 {
     LINE_BUF[0] = 7u8;
     LINE_BUF2[0] = 9u8;
-    G.goto(StageA);
+    G.transit(StageA);
     let a: u8 = G.run(12u8);
-    G.goto(StageB);
+    G.transit(StageB);
     let b: u8 = G.run(12u8);
     a +% b
 }
@@ -304,9 +304,9 @@ static mut G: Game = Game::Boot;
 
 pub fn main() -> u8 {
     SRC_ROW[0] = 3u8;
-    G.goto(StageA);
+    G.transit(StageA);
     let a: u8 = G.run(0x55u8);
-    G.goto(StageB);
+    G.transit(StageB);
     let b: u8 = G.run(0xAAu8);
     a +% b
 }

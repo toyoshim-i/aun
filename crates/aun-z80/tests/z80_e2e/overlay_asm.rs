@@ -414,7 +414,7 @@ fn z80_e2e_state_transition_writes_u32_and_array_payloads() {
             }
             on A {
                 fn advance(&mut self) {
-                    goto B {
+                    transit B {
                         score: self.seed +% 100000u32,
                         tag: [0x11u8, 0x22u8, 0x33u8],
                     };
@@ -434,7 +434,7 @@ fn z80_e2e_state_transition_writes_u32_and_array_payloads() {
 
         pub fn run_transition(seed_init: u32) -> u32 {
             let mut tr: Tracker = Tracker::new();
-            tr.goto(A { seed: seed_init });
+            tr.transit(A { seed: seed_init });
             tr.advance();
             tr.report();
             OUT_SCORE
@@ -631,14 +631,14 @@ fn z80_e2e_hsm_auto_uchiguri_overlays_and_loadop_swap() {
                 Attack -> Idle;
             }
             on Idle {
-                fn tick(&mut self) -> u8 {
-                    let next: u8 = self.ticks +% 5u8;
-                    goto Attack { dmg: next };
-                    next
+                fn tick(&mut self) {
+                    transit Attack { dmg: self.ticks +% 5u8 };
                 }
+                fn damage(&self) -> u8 { 0u8 }
             }
             on Attack {
-                fn tick(&mut self) -> u8 {
+                fn tick(&mut self) {}
+                fn damage(&self) -> u8 {
                     self.dmg
                 }
             }
@@ -698,11 +698,12 @@ fn z80_e2e_hsm_auto_uchiguri_overlays_and_loadop_swap() {
                 }
                 fn update(&mut self) {
                     let mut boss: BossAi = BossAi::new();
-                    let b: u8 = boss.tick();
+                    boss.tick();
+                    let b: u8 = boss.damage();
                     let bonus: u8 = ext_ingame_bonus();
                     self.add_shared((b as u16) +% (bonus as u16));
                     log_step(210u16 +% (INGAME_BUF[0] as u16) +% (S1_BUF[0] as u16));
-                    goto InGame::Stage2 { wave: 7u8 };
+                    transit InGame::Stage2 { wave: 7u8 };
                 }
             }
 
@@ -722,12 +723,12 @@ fn z80_e2e_hsm_auto_uchiguri_overlays_and_loadop_swap() {
         pub fn main() -> u16 {
             let mut app: App = App::new();
             // 1. Title -> InGame::Stage1 (loads [InGame, Stage1])
-            app.goto(InGame::Stage1 { score: 20u16, hp: 3u8 });
+            app.transit(InGame::Stage1 { score: 20u16, hp: 3u8 });
             // 2. Stage1::update calls BossAi + ext_ingame_bonus, then tail-jumps to Stage2!
             app.update();
             // 3. Now in Stage2: run Stage2::update, then return to Title!
             app.update();
-            app.goto(Title { cursor: 1u8 });
+            app.transit(Title { cursor: 1u8 });
             TRACE_LEN as u16
         }
     "#;
@@ -1493,12 +1494,12 @@ fn z80_e2e_issue53_overlay_lir_outliner_jumptable_and_ext_asm() {
             SUM = 0u16;
             LAST = res_dispatch(3u8) as u16;
             let mut m: Runner = Runner::new();
-            m.goto(Active::Sub1 {});
+            m.transit(Active::Sub1 {});
             let r1: u16 = m.eval(2u8);
             let r2: u16 = m.eval(4u8);
-            m.goto(Active::Sub2 {});
+            m.transit(Active::Sub2 {});
             let r3: u16 = m.eval(5u8);
-            m.goto(Ready {});
+            m.transit(Ready {});
             LAST +% r1 +% r2 +% r3
         }
     "#;
@@ -1690,15 +1691,15 @@ fn z80_e2e_issue56_state_buffers_high_space_zero_on_enter_and_asm_layout() {
         static mut GAME: Game = Game::new();
 
         pub fn main() -> u16 {
-            GAME.goto(Stage2 {});
+            GAME.transit(Stage2 {});
             let obs0: u16 = OBS_BEFORE_ENTER;
             let sum1: u16 = GAME.touch_and_sum();
 
-            GAME.goto(Stage1 { dummy: 1u8 });
+            GAME.transit(Stage1 { dummy: 1u8 });
             GAME.dirty_high_ram();
 
             OBS_BEFORE_ENTER = 0x7777u16;
-            GAME.goto(Stage2 {});
+            GAME.transit(Stage2 {});
             let obs1: u16 = OBS_BEFORE_ENTER;
             let sum2: u16 = GAME.touch_and_sum();
 
@@ -1889,7 +1890,7 @@ fn z80_e2e_issue482_and_483_naked_overlay_const_and_state_static_interp() {
             let mut i: u8 = 0u8;
             loop {
                 i = G_APP.step(i);
-                G_APP.goto(Stage1);
+                G_APP.transit(Stage1);
             }
         }
     "#;
@@ -1999,9 +2000,9 @@ fn z80_e2e_issue541_external_impl_machine_on_blocks_overlays_and_execution() {
 
         pub fn main() -> u16 {
             let r0: u16 = G.step();
-            G.goto(Play::Stage1);
+            G.transit(Play::Stage1);
             let r1: u16 = G.step();
-            G.goto(Play::Stage2);
+            G.transit(Play::Stage2);
             let r2: u16 = G.step();
             r0 +% r1 +% r2
         }
@@ -2156,7 +2157,7 @@ fn z80_e2e_issue542_asm_machine_method_dispatch_executes_and_retains_slot() {
         pub fn main() -> u16 {
             asm_caller::call_bump();
             let a: u16 = asm_caller::call_step();
-            G.goto(B);
+            G.transit(B);
             asm_caller::call_bump();
             let b: u16 = asm_caller::call_step();
             a +% b +% (ACC as u16)
@@ -2192,7 +2193,7 @@ fn z80_e2e_issue542_asm_machine_method_dispatch_executes_and_retains_slot() {
 
     // Execute on Z80 emulator:
     // State A: bump (+10), step(3) = 4.
-    // goto(B) patches dispatch stubs.
+    // transit(B) patches dispatch stubs.
     // State B: bump (+20 -> ACC=30), step(3) = 2.
     // Total: 4 + 2 + 30 = 36.
     let mut cpu = Z80::new();
@@ -2289,7 +2290,7 @@ fn z80_e2e_issue543_non_naked_register_abi_machine_method_from_asm() {
             asm_touch();
 
             // Transition A -> B: patches M_disp_on_nudge, M_disp_calc, M_disp_touch.
-            G.goto(B);
+            G.transit(B);
 
             // State B: G.on_nudge(2) -> +2, asm_nudge(-1) -> +10 => NUDGE_ACC = 12.
             // calc(20, 4) = 16, touch: CELL = 3 + 5 = 8.
@@ -2399,15 +2400,15 @@ fn go_app_mode(m: AppMode) {
     match m {
         AppMode::Oped => {
             ACC = ACC +% 1u8;
-            match G_GAME { Oped => {} AnimTest => { G_GAME.goto(Oped); } Play => { G_GAME.goto(Oped); } }
+            match G_GAME { Oped => {} AnimTest => { G_GAME.transit(Oped); } Play => { G_GAME.transit(Oped); } }
         }
         AppMode::AnimTest => {
             ACC = ACC +% 2u8;
-            match G_GAME { Oped => { G_GAME.goto(AnimTest); } AnimTest => {} Play => { G_GAME.goto(AnimTest); } }
+            match G_GAME { Oped => { G_GAME.transit(AnimTest); } AnimTest => {} Play => { G_GAME.transit(AnimTest); } }
         }
         AppMode::Play => {
             ACC = ACC +% 4u8;
-            match G_GAME { Oped => { G_GAME.goto(Play); } AnimTest => { G_GAME.goto(Play); } Play => {} }
+            match G_GAME { Oped => { G_GAME.transit(Play); } AnimTest => { G_GAME.transit(Play); } Play => {} }
         }
     }
 }

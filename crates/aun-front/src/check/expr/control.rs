@@ -536,7 +536,7 @@ impl<'a> FnLowerer<'a> {
                 self.unsafe_depth -= 1;
                 res.or(Some((0, IrType::Unit)))
             }
-            ExprKind::Goto { state_name, fields } => {
+            ExprKind::Transit { state_name, fields } => {
                 let context = self
                     .match_ctx
                     .map(|(mid, sid, _, _)| {
@@ -549,14 +549,14 @@ impl<'a> FnLowerer<'a> {
                     .or(self.machine_ctx);
                 let Some((mid, Some(cur_sid), is_hook)) = context else {
                     self.checker.error(
-                        "`goto` requires an `on <State>` handler or narrowed machine match arm",
+                        "`transit` requires an `on <State>` handler or narrowed machine match arm",
                         expr.span,
                     );
                     return None;
                 };
                 if is_hook {
                     self.checker.error(
-                        "`goto` is not permitted directly inside `on_enter` or `on_exit`",
+                        "`transit` is not permitted directly inside `on_enter` or `on_exit`",
                         expr.span,
                     );
                     return None;
@@ -609,7 +609,7 @@ impl<'a> FnLowerer<'a> {
                     self.lower_state_payload(&mdef, &entered, state_name, fields, expr.span)?;
                 if self.match_ctx.is_some() && self.logical_ret_ty() != IrType::Unit {
                     self.checker.error(
-                        "static `goto` in match requires a unit-returning function",
+                        "static `transit` in match requires a unit-returning function",
                         expr.span,
                     );
                     return None;
@@ -629,7 +629,7 @@ impl<'a> FnLowerer<'a> {
                 };
                 if !matches!(self_var.ty, IrType::Ref { mutable: true, .. }) {
                     self.checker
-                        .error("`goto` requires `&mut self` receiver", expr.span);
+                        .error("`transit` requires `&mut self` receiver", expr.span);
                     return None;
                 }
                 let self_ptr = self.fresh_val();
@@ -639,8 +639,14 @@ impl<'a> FnLowerer<'a> {
                     ty: self_var.ty,
                 });
                 let site_id = self.checker.program.intern_site(expr.span);
-                self.unwind_bank_scopes(0);
-                // Known source state when `cur_sid` is a leaf; `None` if `goto` lives in an `on ParentState` method.
+                // A handler of an ancestor of the target stays active and continues.
+                let ends_handler = self.match_ctx.is_some()
+                    || cur_sid == to_leaf
+                    || !mdef.is_ancestor(cur_sid, to_leaf);
+                if ends_handler {
+                    self.unwind_bank_scopes(0);
+                }
+                // Known source state when `cur_sid` is a leaf; `None` if `transit` lives in an `on ParentState` method.
                 let known_from = mdef.states[cur_sid as usize].is_leaf.then_some(cur_sid);
                 self.emit(IrInst::StateTransition {
                     machine_addr: self_ptr,
@@ -650,8 +656,11 @@ impl<'a> FnLowerer<'a> {
                     field_vals,
                     site_id,
                 });
-                // AD-11: `goto` is a diverging expression (`!`) — immediately exit handler!
-                self.emit_return(None);
+                // AD-11: `transit` is a diverging expression (`!`) — immediately exit handler!
+                if !ends_handler {
+                    return Some((0, IrType::Unit));
+                }
+                self.emit_transit_return(expr.span);
                 Some((0, IrType::Never))
             }
             ExprKind::IsState {
