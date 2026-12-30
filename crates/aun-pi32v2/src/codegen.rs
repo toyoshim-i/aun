@@ -1876,85 +1876,22 @@ impl<'a> CodegenPi32v2<'a> {
                 self.emit_load_mem(0, 1, tag_off, 1, false, 2);
                 self.emit_store_val(0, fid, *dst, 1);
             }
+            // Hooks and payload stores were expanded by `aun_ir::transition`.
             IrInst::StateTransition {
-                machine_id,
                 machine_addr,
+                machine_id,
                 to_state,
-                field_vals,
                 ..
             } => {
-                let m = &self.program.machines[*machine_id as usize];
-                let tag_off = u32::from(m.tag_offset);
-                let payload_off = u32::from(m.payload_offset);
+                let tag_off = u32::from(self.program.machines[*machine_id as usize].tag_offset);
                 let p = self.val_off(fid, *machine_addr);
-
                 // Ensure machine_addr is flushed to its Uchiguri slot if register-allocated.
                 if let Some(&reg) = self.cur_val_regs.get(machine_addr) {
                     self.emit_store_state(reg, p, 4);
                 }
-
-                let exit_hooks: Vec<(u8, u32)> = m
-                    .states
-                    .iter()
-                    .filter_map(|st| st.on_exit.map(|fn_id| (st.id, fn_id)))
-                    .collect();
-                if !exit_hooks.is_empty() {
-                    let exit_done = self.fresh_lbl("st_exit_done");
-                    for (st_id, exit_fn) in exit_hooks {
-                        let next_lbl = self.fresh_lbl("st_exit_next");
-                        self.emit_load_state(1, p, 4, false);
-                        self.emit_load_mem(0, 1, tag_off, 1, false, 2);
-                        self.emit_mov_u32(2, u32::from(st_id));
-                        let _ = writeln!(self.asm, "\tif (r0 != r2) goto {next_lbl}");
-                        self.emit_load_state(0, p, 4, false);
-                        let lbl = internal_fn_label(self.program, exit_fn);
-                        let callee_space = self
-                            .layout
-                            .fn_code_space
-                            .get(exit_fn as usize)
-                            .copied()
-                            .unwrap_or(CodeSpace::Xip);
-                        self.emit_call_in_space(&lbl, callee_space);
-                        let _ = writeln!(self.asm, "\tgoto {exit_done}\n{next_lbl}:");
-                    }
-                    let _ = writeln!(self.asm, "{exit_done}:");
-                }
-
                 self.emit_load_state(1, p, 4, false);
                 self.emit_mov_u32(0, u32::from(*to_state));
                 self.emit_store_mem(0, 1, tag_off, 1, 2);
-
-                for &(off, fv, ref fty) in field_vals {
-                    let fsz = type_size(self.program, fty);
-                    let total_off = payload_off + u32::from(off);
-                    self.emit_load_state(1, p, 4, false);
-                    if matches!(fsz, 1 | 2 | 4) {
-                        self.emit_load_val(0, fid, fv, fsz, false);
-                        self.emit_store_mem(0, 1, total_off, fsz, 2);
-                    } else {
-                        let fva = self.val_off(fid, fv);
-                        for i in 0..u32::from(fsz) {
-                            self.emit_load_state(0, fva + i, 1, false);
-                            self.emit_store_mem(0, 1, total_off + i, 1, 2);
-                        }
-                    }
-                }
-
-                if let Some(enter_fn) = self.program.machines[*machine_id as usize]
-                    .states
-                    .get(*to_state as usize)
-                    .and_then(|st| st.on_enter)
-                {
-                    self.emit_load_state(0, p, 4, false);
-                    let lbl = internal_fn_label(self.program, enter_fn);
-                    let callee_space = self
-                        .layout
-                        .fn_code_space
-                        .get(enter_fn as usize)
-                        .copied()
-                        .unwrap_or(CodeSpace::Xip);
-                    self.emit_call_in_space(&lbl, callee_space);
-                }
             }
             IrInst::StateDispatch {
                 dst,

@@ -86,7 +86,7 @@ All three planned bring-up phases are implemented in `aun-mcs51`:
 
 ### Typed MCS-51 LIR, Peepholes & CH559 Hardware Features
 - **LIR & Peephole Pass**: Tracks `A`/`DPTR`/`R0..R7` across instructions to eliminate redundant `mov dptr` and store-then-reload sequences, removes dead stores, and relaxes `ljmp`/`lcall` to `sjmp`/`ajmp`/`acall`.
-- **`CompileOptions::release` & CH559 acceleration**: Release builds enable full MIR optimization (`OptConfig::mcs51()`), LIR peepholes, and CH559 `XBUS_AUX` dual-`DPTR` auto-increment (`0xA5` `MOVX @DPTR1++, A`) for `__aun_memcpy_xx`.
+- **`CompileOptions::release` & CH559 acceleration**: Release builds enable full MIR optimization (`OptConfig::mcs51()`), LIR peepholes, and CH559 `XBUS_AUX` dual-`DPTR` copies (`0xA5` `MOVX @DPTR1++, A`) for `__aun_memcpy_xx`.
 
 ### Verification on `sim559`
 - End-to-end tests in `crates/aun-mcs51/tests/ch559_e2e.rs` and `crates/aun-mcs51/tests/ch559_opt_e2e.rs` compile Aun programs to Intel HEX (`.ihx`) and verify execution on [`sim559`](https://github.com/toyoshim-i/sim559), covering Timer0/Bank1 ISRs, GPIO/SFR/Sbit peripherals, `XRAM`, `Machine` dispatch, `Pool`, `Queue`, `Mixed` slices, and MIR/LIR optimizations.

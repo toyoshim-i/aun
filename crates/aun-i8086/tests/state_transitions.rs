@@ -1,0 +1,35 @@
+//! Hooks, payloads, and state statics of machine transitions, with the program all backends share.
+
+mod support;
+
+use aun_i8086::{CompileOptions, compile_i8086};
+use support::i8086_vm::I8086Vm;
+
+const TARGET: &str = r#"
+target dos : i8086 {
+    space Code @ 0x0100..0x7FFF;
+    space Ram  @ 0x8000..0xEFFF;
+    stack Main @ 0xF000..0xFFFE;
+}
+static mut OUT: u16 @ 0x8000;
+fn main() { OUT = run_transitions(); }
+"#;
+const PROGRAM: &str = include_str!("../../aun-ir/testdata/state_transitions.aun");
+
+#[test]
+fn hierarchical_transitions_run_hooks_and_copy_payloads() {
+    let src = format!("{TARGET}{PROGRAM}");
+    let prog = aun_front::compile_str(0, &src).expect("front-end compile");
+    for release in [false, true] {
+        let mut opts = if release {
+            CompileOptions::release()
+        } else {
+            CompileOptions::debug()
+        };
+        opts.emit_dos_com = true;
+        let out = compile_i8086(&prog, opts).expect("compile_i8086");
+        let mut vm = I8086Vm::new_dos_com(out.dos_com.as_ref().unwrap());
+        vm.run(400_000).expect("run");
+        assert_eq!(vm.read16(0x1000, 0x8000), 3230, "release={release}");
+    }
+}

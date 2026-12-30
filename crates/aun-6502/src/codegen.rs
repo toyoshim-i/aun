@@ -1436,11 +1436,11 @@ impl<'a> Codegen<'a> {
                 let _ = writeln!(self.asm, "    lda (${:02X}),y", ZP_PTR0);
                 let _ = writeln!(self.asm, "    sta {}", self.addr_fmt(d));
             }
+            // Hooks and payload stores were expanded by `aun_ir::transition`.
             IrInst::StateTransition {
                 machine_addr,
                 machine_id,
                 to_state,
-                field_vals,
                 ..
             } => {
                 let mdef = &self.program.machines[*machine_id as usize];
@@ -1456,17 +1456,6 @@ impl<'a> Codegen<'a> {
                     "    iny\n    lda #$00\n    sta (${:02X}),y",
                     ZP_PTR0
                 );
-                // Store payload fields starting at mdef.payload_offset + rel_offset.
-                for (rel_off, fval, fty) in field_vals {
-                    let fsz = type_size(self.program, fty);
-                    let fv_addr = self.val_addr(fid, *fval);
-                    let payload_off = mdef.payload_offset + *rel_off;
-                    for i in 0..fsz {
-                        let _ = writeln!(self.asm, "    ldy #${:02X}", (payload_off + i) as u8);
-                        let _ = writeln!(self.asm, "    lda {}", self.addr_fmt(fv_addr + i));
-                        let _ = writeln!(self.asm, "    sta (${:02X}),y", ZP_PTR0);
-                    }
-                }
             }
             IrInst::StateDispatch {
                 dst,

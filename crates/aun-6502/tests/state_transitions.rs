@@ -1,0 +1,42 @@
+//! Hooks, payloads, and state statics of machine transitions, with the program all backends share.
+
+#[path = "support/mos6502_vm.rs"]
+mod mos6502_vm;
+
+use aun_6502::{CompileOptions, compile_mos6502};
+use mos6502_vm::{Mos6502Vm, StopReason};
+
+const TARGET: &str = r#"
+target famicom : mos6502(rp2a03) {
+    space ZeroPage @ 0x0000..0x00FF;
+    stack HwStack  @ 0x0100..0x01FF;
+    space Ram      @ 0x0300..0x07FF;
+    space PrgRom   @ 0x8000..0xFFFF;
+}
+static mut OUT: u16 @ 0x0400;
+pub fn main() { OUT = run_transitions(); }
+"#;
+const PROGRAM: &str = include_str!("../../aun-ir/testdata/state_transitions.aun");
+
+#[test]
+fn hierarchical_transitions_run_hooks_and_copy_payloads() {
+    let src = format!("{TARGET}{PROGRAM}");
+    let prog = aun_front::compile_str(0, &src).expect("front-end compile");
+    for release in [false, true] {
+        let mut opts = if release {
+            CompileOptions::release()
+        } else {
+            CompileOptions::debug()
+        };
+        opts.nes_header = Some(aun_link::NesHeaderConfig::nrom_32k(0));
+        let out = compile_mos6502(&prog, opts).expect("compile_mos6502");
+        let mut vm = Mos6502Vm::new(out.variant);
+        vm.load_nes(out.nes_rom.as_ref().unwrap()).expect("load");
+        assert!(matches!(vm.run(400_000), StopReason::HaltLoop(_)));
+        assert_eq!(
+            u16::from_le_bytes([vm.ram[0x400], vm.ram[0x401]]),
+            3230,
+            "release={release}"
+        );
+    }
+}

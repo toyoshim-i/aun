@@ -1150,12 +1150,11 @@ impl<'a> Codegen<'a> {
                 self.emit_add_r2r3_const(mdef.tag_offset);
                 self.emit_load_from_ptr(sp, tl, dloc, 1, false);
             }
+            // Hooks and the payload were expanded in MIR; only the tag is left.
             IrInst::StateTransition {
                 machine_addr,
                 machine_id,
-                from_state,
                 to_state,
-                field_vals,
                 ..
             } => {
                 let mdef = &self.program.machines[*machine_id as usize];
@@ -1163,113 +1162,9 @@ impl<'a> Codegen<'a> {
                 let sp = self.val_ptr_space(fid, *machine_addr);
                 let tl = self.layout.val_ptr_tags.get(&(fid, *machine_addr)).copied();
                 let aloc = self.val_loc(fid, *machine_addr);
-
-                // 1. Evaluate transition payload args first, copy into temporary machine buffer region?
-                // Even simpler: copy `field_vals` AFTER saving/reading `from_state` and calling `on_exit`,
-                // wait: payload fields belong to the NEW state, so hold in `R2..` or temp? Since `field_vals`
-                // are already evaluated as `ValueId`s in `val_locs`, calling `on_exit` (different Uchiguri
-                // frame when sibling? Wait: caller & `on_exit` are ancestor/callee, so their Uchiguri frames
-                // NEVER overlap!! That means `val_locs` of caller's `field_vals` are 100% preserved across `lcall on_exit`!!).
-
-                // 2. Call `on_exit` hooks (bottom-up up to LCA)
-                if let Some(from) = from_state {
-                    let lca = mdef.lca(*from, target_leaf);
-                    let mut ancs = mdef.ancestors(*from);
-                    ancs.reverse();
-                    for anc in ancs {
-                        if lca.is_some_and(|l| anc == l || !mdef.is_ancestor(l, anc)) {
-                            continue;
-                        }
-                        if let Some(ex) = mdef.states[anc as usize].on_exit {
-                            let ploc = self.slot_loc(ex, 0);
-                            self.emit_copy_region(ploc, aloc, 2);
-                            self.copy_slot_ptr_tag(ex, 0, sp, tl);
-                            writeln!(self.asm, "    lcall {}", fn_label(self.program, ex)).unwrap();
-                        }
-                    }
-                } else {
-                    // Runtime tag dispatch for `on_exit` (leaf state IDs, bottom-up strictly below LCA)
-                    let leaf_chains: Vec<(u8, Vec<u32>)> = mdef
-                        .states
-                        .iter()
-                        .filter(|st| st.is_leaf)
-                        .filter_map(|st| {
-                            let lca = mdef.lca(st.id, target_leaf);
-                            let mut ancs = mdef.ancestors(st.id);
-                            ancs.reverse();
-                            let hooks: Vec<u32> = ancs
-                                .into_iter()
-                                .filter(|&anc| {
-                                    lca.is_none_or(|l| anc != l && mdef.is_ancestor(l, anc))
-                                })
-                                .filter_map(|anc| mdef.states[anc as usize].on_exit)
-                                .collect();
-                            (!hooks.is_empty()).then_some((st.id, hooks))
-                        })
-                        .collect();
-                    if !leaf_chains.is_empty() {
-                        let ex_done = self.fresh_lbl("ex_done");
-                        for (leaf_id, hooks) in leaf_chains {
-                            let skip = self.fresh_lbl("ex_skip");
-                            self.emit_load_region_u16(aloc, R2, R3);
-                            self.emit_add_r2r3_const(mdef.tag_offset);
-                            self.emit_read_u8_from_ptr_to_a(sp, tl);
-                            writeln!(self.asm, "    cjne a, #0x{leaf_id:02X}, {skip}").unwrap();
-                            for ex in hooks {
-                                let ploc = self.slot_loc(ex, 0);
-                                self.emit_copy_region(ploc, aloc, 2);
-                                self.copy_slot_ptr_tag(ex, 0, sp, tl);
-                                writeln!(self.asm, "    lcall {}", fn_label(self.program, ex))
-                                    .unwrap();
-                            }
-                            writeln!(self.asm, "    ljmp {ex_done}").unwrap();
-                            writeln!(self.asm, "{skip}:").unwrap();
-                        }
-                        writeln!(self.asm, "{ex_done}:").unwrap();
-                    }
-                }
-
-                // 3. Write new tag (`target_leaf`) & payload fields
                 self.emit_load_region_u16(aloc, R2, R3);
                 self.emit_add_r2r3_const(mdef.tag_offset);
-                // Store 2-byte tag (leaf_id, 0) via R4/R5 or scratch byte
                 self.emit_store_const_to_ptr_u16(sp, tl, target_leaf as u16);
-
-                for &(rel_off, fv, ref fty) in field_vals {
-                    let fsz = self.program.type_size(fty);
-                    let fvloc = self.val_loc(fid, fv);
-                    if fty.is_scalar() {
-                        self.emit_load_region_u16(aloc, R2, R3);
-                        self.emit_add_r2r3_const(mdef.payload_offset + rel_off);
-                        self.emit_store_to_ptr(sp, tl, fvloc, fsz);
-                    } else if fsz > 0 {
-                        let ssp = self.val_ptr_space(fid, fv);
-                        let stl = self.layout.val_ptr_tags.get(&(fid, fv)).copied();
-                        self.emit_load_region_u16(aloc, R2, R3);
-                        self.emit_add_r2r3_const(mdef.payload_offset + rel_off);
-                        writeln!(self.asm, "    mov a, r2").unwrap();
-                        writeln!(self.asm, "    mov r4, a").unwrap();
-                        writeln!(self.asm, "    mov a, r3").unwrap();
-                        writeln!(self.asm, "    mov r5, a").unwrap();
-                        self.emit_load_region_u16(fvloc, R2, R3);
-                        self.emit_copy_ptr_bytes(ssp, stl, sp, tl, fsz);
-                    }
-                }
-
-                // 4. Call `on_enter` hooks (top-down from LCA)
-                let ancs = mdef.ancestors(target_leaf);
-                for anc in ancs {
-                    let below = from_state.is_none_or(|from| {
-                        let lca = mdef.lca(from, target_leaf);
-                        lca.is_none_or(|l| anc != l && mdef.is_ancestor(l, anc))
-                    });
-                    if below && let Some(en) = mdef.states[anc as usize].on_enter {
-                        let ploc = self.slot_loc(en, 0);
-                        self.emit_copy_region(ploc, aloc, 2);
-                        self.copy_slot_ptr_tag(en, 0, sp, tl);
-                        writeln!(self.asm, "    lcall {}", fn_label(self.program, en)).unwrap();
-                    }
-                }
             }
             IrInst::StateDispatch {
                 dst,

@@ -52,6 +52,17 @@ impl Codegen<'_> {
         Ok(())
     }
 
+    /// Loads the image holding `func` if it is an `on_exit` hook. Transitions call it from
+    /// functions that may be resident, after another machine instance replaced the image.
+    pub(super) fn ensure_exit_hook_image(&mut self, space: CodeSpace, func: u32) {
+        let owner = self.program.functions[func as usize].owner_state;
+        if let Some((mid, state)) = owner
+            && self.program.machines[mid as usize].states[state as usize].on_exit == Some(func)
+        {
+            self.ensure_image(space, mid, state, false);
+        }
+    }
+
     pub(super) fn ensure_image(&mut self, space: CodeSpace, mid: u32, state: u8, notify: bool) {
         let Some(boundary) = self.program.machines[mid as usize].enclosing_boundary(state) else {
             return;

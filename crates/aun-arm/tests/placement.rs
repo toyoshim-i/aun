@@ -68,7 +68,7 @@ machine Fw {
     #[swap_boundary(SramCode)]
     state Game { k: u32 };
     transitions {
-        Synth -> Game;
+        Synth -> Synth | Game;
         Game -> Synth;
     }
     on Synth {

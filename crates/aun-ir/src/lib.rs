@@ -47,6 +47,7 @@ pub mod ssa;
 pub mod switch_detect;
 pub mod tabulate;
 pub mod timings;
+pub mod transition;
 pub mod verify;
 pub mod vrp;
 

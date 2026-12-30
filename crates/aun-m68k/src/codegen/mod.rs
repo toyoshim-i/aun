@@ -2266,9 +2266,8 @@ impl<'a> Codegen<'a> {
                 machine_id,
                 machine_addr,
                 to_state,
-                field_vals,
                 ..
-            } => self.emit_state_transition(fid, *machine_id, *machine_addr, *to_state, field_vals),
+            } => self.emit_state_transition(fid, *machine_id, *machine_addr, *to_state),
             IrInst::StateDispatch {
                 dst,
                 machine_id,

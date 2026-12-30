@@ -1,0 +1,36 @@
+//! Hooks, payloads, and state statics of machine transitions, with the program all backends share.
+
+mod support;
+
+use aun_m68k::{CompileOptions, compile_m68k};
+use support::m68k_vm::{M68kVm, StopReason};
+
+const TARGET: &str = r#"
+target md : m68k {
+    space Rom @ 0x000000..0x03FFFF;
+    space Ram @ 0xFF0000..0xFFF7FF;
+    stack Ssp @ 0xFFF800..0xFFFFFE;
+}
+static mut OUT: u16 @ 0xFF0500;
+pub fn main() { OUT = run_transitions(); }
+"#;
+const PROGRAM: &str = include_str!("../../aun-ir/testdata/state_transitions.aun");
+
+#[test]
+fn hierarchical_transitions_run_hooks_and_copy_payloads() {
+    let src = format!("{TARGET}{PROGRAM}");
+    let prog = aun_front::compile_str(0, &src).expect("front-end compile");
+    for release in [false, true] {
+        let mut opts = if release {
+            CompileOptions::release()
+        } else {
+            CompileOptions::debug()
+        };
+        opts.md_header = Some(aun_link::MdHeaderConfig::new("AUN M68K E2E"));
+        let out = compile_m68k(&prog, opts).expect("compile_m68k");
+        let mut vm = M68kVm::new();
+        vm.load_rom(out.md_rom.as_ref().unwrap()).expect("load");
+        assert!(matches!(vm.run(400_000), StopReason::HaltLoop(_)));
+        assert_eq!(vm.read16(0xFF0500), 3230, "release={release}");
+    }
+}

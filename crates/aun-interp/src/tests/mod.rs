@@ -2088,3 +2088,17 @@ fn issue773_inclusive_range_ending_at_type_max_terminates() {
         );
     }
 }
+
+#[test]
+fn hierarchical_transitions_match_the_program_shared_by_the_backends() {
+    let src = format!(
+        "target t : z80 {{ space Main @ 0x8000..0xEFFF; }}\n{}\n#[test] fn t() {{ assert!(run_transitions() == 3230u16); }}",
+        include_str!("../../../aun-ir/testdata/state_transitions.aun")
+    );
+    let prog = aun_front::compile_str(0, &src).expect("front-end compile");
+    let results = Interpreter::new().run_tests(&prog);
+    assert!(
+        matches!(results[..], [(_, TestOutcome::Passed)]),
+        "{results:?}"
+    );
+}

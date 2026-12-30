@@ -786,6 +786,20 @@ impl<'a> Codegen<'a> {
                     let _ = writeln!(self.asm, "    mov ax, ds\n    mov es, ax");
                 }
             }
+            IrInst::MemSet { dst_addr, val, len } => {
+                if *len == 0 {
+                    return Ok(());
+                }
+                let d_ptr = self.val_addr(fid, *dst_addr);
+                let seg = self
+                    .val_seg(fid, *dst_addr)
+                    .map_or("ds".to_string(), |s| format!("0x{s:04X}"));
+                let v = self.val_addr(fid, *val);
+                let _ = writeln!(
+                    self.asm,
+                    "    mov di, [0x{d_ptr:04X}]\n    mov ax, {seg}\n    mov es, ax\n    mov al, [0x{v:04X}]\n    mov cx, 0x{len:04X}\n    rep stosb"
+                );
+            }
             IrInst::MemFill {
                 dst_addr,
                 elem_size,
@@ -920,29 +934,20 @@ impl<'a> Codegen<'a> {
                     "    mov bx, [0x{p:04X}]\n    mov al, [bx]\n    mov [0x{d:04X}], al"
                 );
             }
+            // Hooks and payload stores were expanded by `aun_ir::transition`.
             IrInst::StateTransition {
-                machine_id,
                 machine_addr,
+                machine_id,
                 to_state,
-                field_vals,
                 ..
             } => {
-                let payload_off = self.program.machines[*machine_id as usize].payload_offset;
+                let _ = machine_id;
                 let p = self.val_addr(fid, *machine_addr);
                 let _ = writeln!(
                     self.asm,
                     "    mov bx, [0x{p:04X}]\n    mov byte [bx], 0x{:02X}",
                     *to_state
                 );
-                for &(off, fv, ref fty) in field_vals {
-                    let fsz = type_size(self.program, fty);
-                    let fva = self.val_addr(fid, fv);
-                    let total_off = payload_off + off;
-                    let _ = writeln!(
-                        self.asm,
-                        "    mov di, [0x{p:04X}]\n    add di, 0x{total_off:04X}\n    mov si, 0x{fva:04X}\n    mov cx, 0x{fsz:04X}\n    mov ax, ds\n    mov es, ax\n    rep movsb"
-                    );
-                }
             }
             IrInst::StateDispatch {
                 dst,

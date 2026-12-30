@@ -107,84 +107,6 @@ impl<'a> Codegen<'a> {
         }
     }
 
-    /// Copies `len` bytes from pointer `R2:R3` (`src_sp`/`src_tl`) to `R4:R5` (`dst_sp`/`dst_tl`).
-    pub(super) fn emit_copy_ptr_bytes(
-        &mut self,
-        src_sp: PtrSpace,
-        src_tl: Option<SlotRegion>,
-        dst_sp: PtrSpace,
-        dst_tl: Option<SlotRegion>,
-        len: u16,
-    ) {
-        if len == 0 {
-            return;
-        }
-        match (src_sp, dst_sp) {
-            (PtrSpace::Code, PtrSpace::XData) => {
-                writeln!(self.asm, "    mov r6, #0x{:02X}", (len & 0xFF) as u8).unwrap();
-                writeln!(self.asm, "    mov r7, #0x{:02X}", (len >> 8) as u8).unwrap();
-                self.used_helpers.insert("__aun_memcpy_cx");
-                writeln!(self.asm, "    lcall __aun_memcpy_cx").unwrap();
-            }
-            (PtrSpace::XData, PtrSpace::XData) => {
-                writeln!(self.asm, "    mov r6, #0x{:02X}", (len & 0xFF) as u8).unwrap();
-                writeln!(self.asm, "    mov r7, #0x{:02X}", (len >> 8) as u8).unwrap();
-                self.used_helpers.insert("__aun_memcpy_xx");
-                writeln!(self.asm, "    lcall __aun_memcpy_xx").unwrap();
-            }
-            _ => {
-                // Keep R4:R5 = src and R6:R7 = dst while R2:R3 acts as scratch for byte ops.
-                writeln!(self.asm, "    mov a, r4").unwrap();
-                writeln!(self.asm, "    mov r6, a").unwrap();
-                writeln!(self.asm, "    mov a, r5").unwrap();
-                writeln!(self.asm, "    mov r7, a").unwrap();
-                writeln!(self.asm, "    mov a, r2").unwrap();
-                writeln!(self.asm, "    mov r4, a").unwrap();
-                writeln!(self.asm, "    mov a, r3").unwrap();
-                writeln!(self.asm, "    mov r5, a").unwrap();
-                let mut rem = len;
-                while rem > 0 {
-                    let chunk = rem.min(255);
-                    rem -= chunk;
-                    let lp = self.fresh_lbl("cp_lp");
-                    let inc_s = self.fresh_lbl("cp_is");
-                    let inc_d = self.fresh_lbl("cp_id");
-                    let step = self.fresh_lbl("cp_st");
-                    let done = self.fresh_lbl("cp_dn");
-                    writeln!(self.asm, "    mov r1, #0x{:02X}", chunk as u8).unwrap();
-                    writeln!(self.asm, "{lp}:").unwrap();
-                    writeln!(self.asm, "    mov a, r4").unwrap();
-                    writeln!(self.asm, "    mov r2, a").unwrap();
-                    writeln!(self.asm, "    mov a, r5").unwrap();
-                    writeln!(self.asm, "    mov r3, a").unwrap();
-                    self.emit_read_u8_from_ptr_to_a(src_sp, src_tl);
-                    writeln!(self.asm, "    push acc").unwrap();
-                    writeln!(self.asm, "    mov a, r6").unwrap();
-                    writeln!(self.asm, "    mov r2, a").unwrap();
-                    writeln!(self.asm, "    mov a, r7").unwrap();
-                    writeln!(self.asm, "    mov r3, a").unwrap();
-                    writeln!(self.asm, "    pop acc").unwrap();
-                    self.emit_write_a_to_ptr(dst_sp, dst_tl);
-                    writeln!(self.asm, "    inc r4").unwrap();
-                    writeln!(self.asm, "    mov a, r4").unwrap();
-                    writeln!(self.asm, "    jnz {inc_s}").unwrap();
-                    writeln!(self.asm, "    inc r5").unwrap();
-                    writeln!(self.asm, "{inc_s}:").unwrap();
-                    writeln!(self.asm, "    inc r6").unwrap();
-                    writeln!(self.asm, "    mov a, r6").unwrap();
-                    writeln!(self.asm, "    jnz {inc_d}").unwrap();
-                    writeln!(self.asm, "    inc r7").unwrap();
-                    writeln!(self.asm, "{inc_d}:").unwrap();
-                    writeln!(self.asm, "    djnz r1, {step}").unwrap();
-                    writeln!(self.asm, "    sjmp {done}").unwrap();
-                    writeln!(self.asm, "{step}:").unwrap();
-                    writeln!(self.asm, "    ljmp {lp}").unwrap();
-                    writeln!(self.asm, "{done}:").unwrap();
-                }
-            }
-        }
-    }
-
     pub(super) fn emit_store_const_to_ptr_u16(
         &mut self,
         sp: PtrSpace,
@@ -1093,7 +1015,6 @@ impl<'a> Codegen<'a> {
                  anl XBUS_AUX, #0xFE\n\
                  mov dpl, r2\n\
                  mov dph, r3\n\
-                 orl XBUS_AUX, #0x10\n\
                  __aun_mcx_lp:\n\
                  clr a\n\
                  movc a, @a+dptr\n\
@@ -1113,8 +1034,9 @@ impl<'a> Codegen<'a> {
             .unwrap();
         }
         if self.used_helpers.contains("__aun_memcpy_xx") {
-            // CH559 XBUS_AUX dual-DPTR auto-increment fast copy (DPTR0 = src, DPTR1 = dst).
-            // Saves and restores XBUS_AUX (0xA2) so bDPS / bDPTR_AUTO_INC never leak.
+            // CH559 XBUS_AUX dual-DPTR fast copy (DPTR0 = src, DPTR1 = dst). `movx @dptr1++, a`
+            // increments DPTR1 by itself, so bDPTR_AUTO_INC stays clear and DPTR0 is stepped
+            // explicitly. Saves and restores XBUS_AUX (0xA2) so DPS never leaks.
             writeln!(
                 self.asm,
                 "\n__aun_memcpy_xx:\n\
@@ -1128,7 +1050,6 @@ impl<'a> Codegen<'a> {
                  anl XBUS_AUX, #0xFE\n\
                  mov dpl, r2\n\
                  mov dph, r3\n\
-                 orl XBUS_AUX, #0x10\n\
                  __aun_mxx_lp:\n\
                  movx a, @dptr\n\
                  inc dptr\n\

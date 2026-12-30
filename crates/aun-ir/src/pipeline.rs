@@ -82,6 +82,9 @@ pub struct TargetOptProfile {
     /// `true` if the backend natively lowers `ArithMode::Saturating` ops in codegen.
     /// When `false`, [`prepare`] runs `saturating::lower_saturating_ops` before MIR opt.
     pub has_native_saturating: bool,
+    /// `true` if the backend lowers `StateTransition` with its hooks, payload, and state statics.
+    /// When `false`, [`prepare`] expands all but the tag write (and overlay loads) in MIR.
+    pub has_native_transitions: bool,
     /// When `!has_hw_bcd`, lower portable BCD before `optimize_program_with_config` (preserves
     /// MCS-51's existing inlining/XData folding behavior). Otherwise lowers after MIR opt + cleanup.
     pub lower_bcd_before_opt: bool,
@@ -130,6 +133,7 @@ impl TargetArch {
                 loop_opt: LoopOptPolicy::full_8bit(),
                 has_hw_bcd: true,
                 has_native_saturating: true,
+                has_native_transitions: true,
                 lower_bcd_before_opt: false,
                 split_slice_params: true,
                 uses_uchiguri_static_frames: true,
@@ -152,6 +156,7 @@ impl TargetArch {
                 loop_opt: LoopOptPolicy::mcs51(),
                 has_hw_bcd: false,
                 has_native_saturating: true,
+                has_native_transitions: false,
                 lower_bcd_before_opt: false,
                 split_slice_params: false,
                 uses_uchiguri_static_frames: true,
@@ -174,6 +179,7 @@ impl TargetArch {
                 },
                 has_hw_bcd: false,
                 has_native_saturating: false,
+                has_native_transitions: false,
                 lower_bcd_before_opt: false,
                 split_slice_params: false,
                 uses_uchiguri_static_frames: true,
@@ -192,6 +198,7 @@ impl TargetArch {
                 loop_opt: LoopOptPolicy::accumulator_8bit(),
                 has_hw_bcd: false,
                 has_native_saturating: false,
+                has_native_transitions: false,
                 lower_bcd_before_opt: false,
                 split_slice_params: false,
                 uses_uchiguri_static_frames: true,
@@ -210,6 +217,7 @@ impl TargetArch {
                 loop_opt: LoopOptPolicy::accumulator_8bit(),
                 has_hw_bcd: false,
                 has_native_saturating: false,
+                has_native_transitions: false,
                 lower_bcd_before_opt: false,
                 split_slice_params: false,
                 uses_uchiguri_static_frames: true,
@@ -228,6 +236,7 @@ impl TargetArch {
                 loop_opt: LoopOptPolicy::wide_16_32bit(true),
                 has_hw_bcd: false,
                 has_native_saturating: false,
+                has_native_transitions: false,
                 lower_bcd_before_opt: false,
                 split_slice_params: false,
                 uses_uchiguri_static_frames: true,
@@ -250,6 +259,7 @@ impl TargetArch {
                 loop_opt: LoopOptPolicy::wide_16_32bit(false),
                 has_hw_bcd: false,
                 has_native_saturating: false,
+                has_native_transitions: false,
                 lower_bcd_before_opt: false,
                 split_slice_params: false,
                 uses_uchiguri_static_frames: true,
@@ -268,6 +278,7 @@ impl TargetArch {
                 loop_opt: LoopOptPolicy::wide_16_32bit(true),
                 has_hw_bcd: false,
                 has_native_saturating: false,
+                has_native_transitions: false,
                 lower_bcd_before_opt: false,
                 split_slice_params: false,
                 uses_uchiguri_static_frames: true,
@@ -289,6 +300,7 @@ impl TargetArch {
                 loop_opt: LoopOptPolicy::wide_16_32bit(false),
                 has_hw_bcd: false,
                 has_native_saturating: false,
+                has_native_transitions: false,
                 lower_bcd_before_opt: false,
                 split_slice_params: false,
                 uses_uchiguri_static_frames: true,
@@ -308,6 +320,7 @@ impl TargetArch {
                 loop_opt: LoopOptPolicy::pi32v2(),
                 has_hw_bcd: false,
                 has_native_saturating: false,
+                has_native_transitions: false,
                 lower_bcd_before_opt: false,
                 split_slice_params: false,
                 uses_uchiguri_static_frames: true,
@@ -330,6 +343,7 @@ impl TargetArch {
                 loop_opt: LoopOptPolicy::wide_16_32bit(false),
                 has_hw_bcd: false,
                 has_native_saturating: false,
+                has_native_transitions: false,
                 lower_bcd_before_opt: false,
                 split_slice_params: false,
                 uses_uchiguri_static_frames: true,
@@ -517,6 +531,10 @@ where
             reserved_regs: Vec::new(),
             allow_regs: Vec::new(),
         });
+    }
+
+    if !profile.has_native_transitions {
+        crate::transition::lower_state_transitions(&mut prog, opts.check_transitions);
     }
 
     // Before inlining, which would copy an inner `CriticalExit` into the outer section.

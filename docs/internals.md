@@ -59,6 +59,7 @@ flowchart LR
 ### Unified Staged Preparation (`crates/aun-ir/src/pipeline.rs`)
 All 11 backends invoke `aun_ir::pipeline::prepare_with_cost_model_and_hook` with a target `ArchProfile` and `TargetCostModel`, producing a `PreparedIr` (`program`, `arch`, `clusters: ClusterPlan`):
 
+0. **State-Transition Expansion (`transition.rs`)**: Expands each `StateTransition` into the documented order of `on_exit` calls below the LCA, tag write, payload copies, `#[zero_on_enter]` resets, and `on_enter` calls, dispatching on the tag when the source state is unknown. Backends lower only the remaining payload-free `StateTransition` (overlay image load and tag write). Z80 keeps its own lowering (`has_native_transitions`).
 1. **Per-Function Parallel MIR Optimization (`opt/mod.rs`)**: Runs SSA (`mem2reg`), SCCP, GVN, VRP, LICM, OSR, copy coalescing, CFG simplification, and DCE in parallel across all functions.
 2. **Inlining & Specialization (`inline/`, `specialize.rs`, `tabulate.rs`)**:
    - **Stage A — Cluster-Local Parallel Inlining** (`inline/cluster_inline.rs`): When `--cluster-opt` is active (`auto` for `>= 2` clusters and `>= 32` functions, or `on`), partitions the program via `cluster::partition_program` and runs intra-cluster inlining + per-caller cleanup in parallel across disjoint clusters, cloning only each cluster's member functions and allocating proportional local duplication budgets. Results merge in canonical cluster-ID order.

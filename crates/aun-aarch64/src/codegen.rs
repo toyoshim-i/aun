@@ -2100,95 +2100,19 @@ impl<'a> Codegen<'a> {
                 let _ = writeln!(self.asm, "    ldrb w0, [x1, #{tag_off}]");
                 self.emit_store_val(0, fid, *dst, 1);
             }
+            // Hooks and payload stores were expanded by `aun_ir::transition`.
             IrInst::StateTransition {
-                machine_id,
                 machine_addr,
+                machine_id,
                 to_state,
-                field_vals,
                 ..
             } => {
-                self.flush_regs_to_ram(fid);
-                let m = &self.program.machines[*machine_id as usize];
-                let tag_off = m.tag_offset;
-                let payload_off = m.payload_offset;
+                let tag_off = self.program.machines[*machine_id as usize].tag_offset;
                 let p = self.val_off(fid, *machine_addr);
-
-                let exit_hooks: Vec<(u8, u32)> = m
-                    .states
-                    .iter()
-                    .filter_map(|st| st.on_exit.map(|fn_id| (st.id, fn_id)))
-                    .collect();
-                if !exit_hooks.is_empty() {
-                    let exit_done = self.fresh_lbl("st_exit_done");
-                    for (st_id, exit_fn) in exit_hooks {
-                        let next_lbl = self.fresh_lbl("st_exit_next");
-                        self.emit_load_state(1, p, 8, false);
-                        let _ = writeln!(self.asm, "    ldrb w0, [x1, #{tag_off}]");
-                        let _ = writeln!(self.asm, "    cmp w0, #{st_id}");
-                        let _ = writeln!(self.asm, "    b.ne {next_lbl}");
-                        if self.reg_param_count(exit_fn) >= 1 {
-                            self.emit_load_state(0, p, 8, false);
-                        } else {
-                            let self_dst = self.slot_off(exit_fn, 0);
-                            self.emit_copy_state(self_dst, p, 8);
-                        }
-                        let lbl = internal_fn_label(self.program, exit_fn);
-                        let _ = writeln!(self.asm, "    bl {lbl}");
-                        let _ = writeln!(self.asm, "    b {exit_done}\n{next_lbl}:");
-                    }
-                    let _ = writeln!(self.asm, "{exit_done}:");
-                }
-
+                self.flush_regs_to_ram(fid);
                 self.emit_load_state(1, p, 8, false);
                 self.emit_mov_u32("w0", u32::from(*to_state));
                 let _ = writeln!(self.asm, "    strb w0, [x1, #{tag_off}]");
-                for &(off, fv, ref fty) in field_vals {
-                    let fsz = type_size(self.program, fty);
-                    let fva = self.val_off(fid, fv);
-                    let total_off = u32::from(payload_off + off);
-                    self.emit_load_state(1, p, 8, false);
-                    if total_off != 0 {
-                        if total_off <= 4095 {
-                            let _ = writeln!(self.asm, "    add x1, x1, #{total_off}");
-                        } else {
-                            self.emit_mov_u64("x2", u64::from(total_off));
-                            let _ = writeln!(self.asm, "    add x1, x1, x2");
-                        }
-                    }
-                    if matches!(fsz, 1 | 2 | 4 | 8) {
-                        self.emit_load_state(0, fva, fsz, false);
-                        let (mn, reg) = match fsz {
-                            1 => ("strb", "w0"),
-                            2 => ("strh", "w0"),
-                            4 => ("str", "w0"),
-                            _ => ("str", "x0"),
-                        };
-                        let _ = writeln!(self.asm, "    {mn} {reg}, [x1, #0]");
-                    } else {
-                        for i in 0..u32::from(fsz) {
-                            self.emit_load_state(0, fva + i, 1, false);
-                            let _ = writeln!(self.asm, "    strb w0, [x1, #0]");
-                            if i + 1 < u32::from(fsz) {
-                                let _ = writeln!(self.asm, "    add x1, x1, #1");
-                            }
-                        }
-                    }
-                }
-
-                if let Some(enter_fn) = self.program.machines[*machine_id as usize]
-                    .states
-                    .get(*to_state as usize)
-                    .and_then(|st| st.on_enter)
-                {
-                    if self.reg_param_count(enter_fn) >= 1 {
-                        self.emit_load_state(0, p, 8, false);
-                    } else {
-                        let self_dst = self.slot_off(enter_fn, 0);
-                        self.emit_copy_state(self_dst, p, 8);
-                    }
-                    let lbl = internal_fn_label(self.program, enter_fn);
-                    let _ = writeln!(self.asm, "    bl {lbl}");
-                }
             }
             IrInst::StateDispatch {
                 dst,

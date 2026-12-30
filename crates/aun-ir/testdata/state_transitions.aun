@@ -1,0 +1,115 @@
+// Shared by the end-to-end tests of the backends, which add the target and `main`.
+// `run_transitions` returns 3230, the hash of the hooks in the documented order.
+struct Tri { a: u8, b: u16, c: u8 }
+struct Seeded { lives: u8 = 3u8, speed: u16 = 5u16 }
+
+static mut LOG: u16;
+
+fn note(code: u16) {
+    LOG = LOG *% 31u16 +% code;
+}
+
+machine Game {
+    state Title;
+    state Play {
+        hp: u8,
+        #[zero_on_enter]
+        static mut SCRATCH: [u8; 6];
+        #[zero_on_enter]
+        static mut SEEDED: Seeded;
+
+        state Walk { step: Tri };
+        state Swim { air: u8 };
+        initial Walk;
+    }
+
+    initial Title;
+    transitions {
+        Title -> Play::Walk | Play::Swim;
+        Play::Walk -> Play::Swim | Title;
+        Play::Swim -> Play::Walk | Title;
+    }
+
+    fn quit(&mut self) {
+        self.goto(Title);
+    }
+
+    fn walk(&mut self, hp: u8) {
+        self.goto(Play::Walk { hp: hp, step: Tri { a: 7u8, b: 0x1234u16, c: 9u8 } });
+    }
+
+    on Title {
+        fn on_enter(&mut self) { note(1u16); }
+        fn on_exit(&mut self) { note(2u16); }
+        fn tick(&mut self) {
+            goto Play::Swim { hp: 40u8, air: 8u8 };
+        }
+    }
+
+    on Play {
+        fn on_enter(&mut self) {
+            note(3u16);
+            note(SCRATCH[0] as u16);
+            note(SCRATCH[5] as u16);
+            note(SEEDED.lives as u16);
+            note(SEEDED.speed);
+            note(self.hp as u16);
+            SCRATCH[0] = 11u8;
+            SCRATCH[5] = 12u8;
+            SEEDED.lives = 1u8;
+            SEEDED.speed = 900u16;
+        }
+        fn on_exit(&mut self) {
+            note(4u16);
+            note(self.hp as u16);
+        }
+    }
+
+    on Play::Walk {
+        fn on_enter(&mut self) {
+            note(5u16);
+            note(self.step.a as u16);
+            note(self.step.b);
+            note(self.step.c as u16);
+        }
+        fn on_exit(&mut self) {
+            note(6u16);
+            note(self.step.b);
+        }
+        fn tick(&mut self) {
+            self.hp = self.hp +% 1u8;
+            goto Play::Swim { air: self.step.c };
+        }
+    }
+
+    on Play::Swim {
+        fn on_enter(&mut self) {
+            note(7u16);
+            note(self.air as u16);
+        }
+        fn on_exit(&mut self) {
+            note(8u16);
+            note(self.air as u16);
+        }
+        fn tick(&mut self) {
+            goto Play::Walk {
+                step: Tri { a: self.air, b: 0x0102u16, c: 3u8 },
+            };
+        }
+    }
+}
+
+static mut GAME: Game;
+
+#[export]
+pub fn run_transitions() -> u16 {
+    LOG = 0u16;
+    GAME.walk(20u8);
+    GAME.tick();
+    GAME.tick();
+    GAME.quit();
+    GAME.tick();
+    GAME.walk(50u8);
+    GAME.quit();
+    LOG
+}

@@ -359,41 +359,27 @@ impl Codegen<'_> {
         let _ = writeln!(self.asm, "    move.b (a0), {d_ea}");
     }
 
+    /// Stores the new state tag. Hooks and payload stores were expanded by
+    /// `aun_ir::transition`.
     pub(super) fn emit_state_transition(
         &mut self,
         fid: u32,
         machine_id: u32,
         machine_addr: ValueId,
         to_state: u8,
-        field_vals: &[(u16, ValueId, IrType)],
     ) {
-        let m = &self.program.machines[machine_id as usize];
-        let tag_off = m.tag_offset as u32;
-        let payload_off = m.payload_offset;
+        let tag_off = self.program.machines[machine_id as usize].tag_offset;
         let p_ea = self.val_ea(fid, machine_addr);
         let _ = writeln!(self.asm, "    movea.l {p_ea}, a0");
-        if tag_off != 0 {
-            let _ = writeln!(self.asm, "    adda.l #${tag_off:08X}, a0");
-        }
-        let _ = writeln!(self.asm, "    move.b #${to_state:02X}, (a0)");
-        for &(off, fv, ref fty) in field_vals {
-            let fsz = type_size(self.program, fty);
-            let total_off = (payload_off + off) as u32;
+        if tag_off == 0 {
+            let _ = writeln!(self.asm, "    move.b #${to_state:02X}, (a0)");
+        } else if tag_off <= 0x7FFF {
+            let _ = writeln!(self.asm, "    move.b #${to_state:02X}, {tag_off}(a0)");
+        } else {
             let _ = writeln!(
                 self.asm,
-                "    movea.l {p_ea}, a0\n    adda.l #${total_off:08X}, a0"
+                "    adda.l #${tag_off:08X}, a0\n    move.b #${to_state:02X}, (a0)"
             );
-            if fsz == 1 {
-                let fva_ea = self.val_ea(fid, fv);
-                let _ = writeln!(self.asm, "    move.b {fva_ea}, (a0)");
-            } else {
-                // Byte-by-byte copy avoids 68000 Address Error traps when payload_off+off is odd.
-                let fva_ea = self.fmt_bss_ea(self.val_addr(fid, fv));
-                let _ = writeln!(self.asm, "    lea {fva_ea}, a1");
-                for _ in 0..fsz {
-                    let _ = writeln!(self.asm, "    move.b (a1)+, (a0)+");
-                }
-            }
         }
     }
 

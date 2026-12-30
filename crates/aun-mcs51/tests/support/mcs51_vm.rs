@@ -91,7 +91,7 @@ impl Mcs51Vm {
     }
 
     fn dptr_auto_inc(&self) -> bool {
-        (self.read_sfr(SFR_XBUS_AUX) & 0x10) != 0
+        (self.read_sfr(SFR_XBUS_AUX) & 0x04) != 0
     }
 
     pub fn read_dptr(&self) -> u16 {

@@ -1,0 +1,42 @@
+//! Hooks, payloads, and state statics of machine transitions, with the program all backends share.
+
+#[path = "support/wdc65816_vm.rs"]
+mod wdc65816_vm;
+
+use aun_65816::{CompileOptions, compile_wdc65816};
+use wdc65816_vm::{StopReason, Wdc65816Vm};
+
+const TARGET: &str = r#"
+target sfc : wdc65816(5a22) {
+    space DirectPage @ 0x0000..0x00FF;
+    space WRam       @ 0x0200..0x1DFF;
+    stack HwStack    @ 0x1E00..0x1FFF;
+    space LoRom      @ 0x8000..0xFFFF;
+}
+static mut OUT: u16 @ 0x0400;
+pub fn main() { OUT = run_transitions(); }
+"#;
+const PROGRAM: &str = include_str!("../../aun-ir/testdata/state_transitions.aun");
+
+#[test]
+fn hierarchical_transitions_run_hooks_and_copy_payloads() {
+    let src = format!("{TARGET}{PROGRAM}");
+    let prog = aun_front::compile_str(0, &src).expect("front-end compile");
+    for release in [false, true] {
+        let mut opts = if release {
+            CompileOptions::release()
+        } else {
+            CompileOptions::debug()
+        };
+        opts.sfc_header = Some(aun_link::SfcHeaderConfig::lorom_32k("AUN SNES E2E"));
+        let out = compile_wdc65816(&prog, opts).expect("compile_wdc65816");
+        let mut vm = Wdc65816Vm::new(out.variant);
+        vm.load_sfc(out.sfc_rom.as_ref().unwrap()).expect("load");
+        assert!(matches!(vm.run(400_000), StopReason::HaltLoop(_)));
+        assert_eq!(
+            u16::from_le_bytes([vm.wram[0x400], vm.wram[0x401]]),
+            3230,
+            "release={release}"
+        );
+    }
+}

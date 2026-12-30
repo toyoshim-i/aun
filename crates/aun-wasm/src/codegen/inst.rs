@@ -546,81 +546,27 @@ pub(super) fn emit_inst(
                 }
             }
         }
+        // Hooks and payload stores were expanded by `aun_ir::transition`.
+        IrInst::StateTag {
+            dst,
+            machine_addr,
+            machine_id,
+        } => {
+            let mdef = &program.machines[*machine_id as usize];
+            emit_val_read(ctx, fb, f, locs, *machine_addr, 4, false);
+            fb.i32_load8_u(mdef.tag_offset as u32);
+            emit_val_write(ctx, fb, f, locs, *dst, 1);
+        }
         IrInst::StateTransition {
             machine_id,
             machine_addr,
             to_state,
-            field_vals,
             ..
         } => {
             let mdef = &program.machines[*machine_id as usize];
-            // Invoke `on_exit` hook for the current state (if any state defines one).
-            let exit_hooks: Vec<(u8, u32)> = mdef
-                .states
-                .iter()
-                .filter_map(|st| st.on_exit.map(|fn_id| (st.id, fn_id)))
-                .collect();
-            if !exit_hooks.is_empty() {
-                emit_val_read(ctx, fb, f, locs, *machine_addr, 4, false);
-                fb.i32_load8_u(mdef.tag_offset as u32);
-                fb.local_set(locs.tmp3);
-                fb.block_void();
-                for (st_id, exit_fn) in exit_hooks {
-                    fb.local_get(locs.tmp3);
-                    fb.i32_const(i32::from(st_id));
-                    fb.i32_eq();
-                    fb.if_void();
-                    if let Some(cl) = locs.ctx_local {
-                        fb.local_get(cl);
-                    }
-                    emit_val_read(ctx, fb, f, locs, *machine_addr, 4, false);
-                    let wasm_idx = ctx.fn_func_idx[&exit_fn];
-                    let sym_idx = ctx.func_sym_idx.get(&wasm_idx).copied();
-                    fb.call(wasm_idx, sym_idx);
-                    fb.br(1);
-                    fb.end();
-                }
-                fb.end();
-            }
-
-            // Write new state tag and payload fields.
             emit_val_read(ctx, fb, f, locs, *machine_addr, 4, false);
             fb.i32_const(i32::from(*to_state));
             fb.i32_store8(mdef.tag_offset as u32);
-            for &(off, fv, ref fty) in field_vals {
-                let fsz = type_size(program, fty);
-                let total_off = (mdef.payload_offset + off) as u32;
-                if is_scalar_i32_ty(program, fty) {
-                    emit_val_read(ctx, fb, f, locs, *machine_addr, 4, false);
-                    emit_val_read(ctx, fb, f, locs, fv, fsz, false);
-                    emit_store_scalar(fb, fsz, total_off);
-                } else if fsz > 0 {
-                    emit_val_read(ctx, fb, f, locs, *machine_addr, 4, false);
-                    if total_off != 0 {
-                        fb.i32_const(total_off as i32);
-                        fb.i32_add();
-                    }
-                    fb.local_set(locs.tmp0);
-                    emit_val_addr(ctx, fb, f, locs, fv);
-                    fb.local_set(locs.tmp1);
-                    emit_copy_bytes_locals(fb, locs.tmp0, locs.tmp1, locs.tmp2, fsz as u32);
-                }
-            }
-
-            // Invoke `on_enter` hook for the target state (if defined).
-            if let Some(enter_fn) = mdef
-                .states
-                .get(*to_state as usize)
-                .and_then(|st| st.on_enter)
-            {
-                if let Some(cl) = locs.ctx_local {
-                    fb.local_get(cl);
-                }
-                emit_val_read(ctx, fb, f, locs, *machine_addr, 4, false);
-                let wasm_idx = ctx.fn_func_idx[&enter_fn];
-                let sym_idx = ctx.func_sym_idx.get(&wasm_idx).copied();
-                fb.call(wasm_idx, sym_idx);
-            }
         }
         IrInst::StateDispatch {
             dst,
