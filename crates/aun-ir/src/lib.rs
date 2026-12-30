@@ -15,6 +15,7 @@ pub mod cluster_osr;
 pub mod codegen_util;
 pub mod const_div;
 pub mod cost_model;
+mod critical_context;
 mod cubic;
 pub mod disk_cache;
 pub mod finite;

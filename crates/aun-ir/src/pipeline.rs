@@ -519,6 +519,9 @@ where
         });
     }
 
+    // Before inlining, which would copy an inner `CriticalExit` into the outer section.
+    crate::critical_context::elide_nested_critical_sections(&mut prog);
+
     crate::bcd::retain_checks(&mut prog, |k| match k {
         CheckKind::Overflow => opts.check_overflow,
         CheckKind::Bounds => opts.check_bounds,
