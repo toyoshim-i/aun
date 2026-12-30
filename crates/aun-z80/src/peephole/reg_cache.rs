@@ -33,6 +33,8 @@ struct RegCache {
     hl_addrs: HashSet<MemAddr>,
     de_addrs: HashSet<MemAddr>,
     a_addrs: HashSet<MemAddr>,
+    ix_addrs: HashSet<MemAddr>,
+    iy_addrs: HashSet<MemAddr>,
     hl_ix_disp: Option<i8>,
     de_ix_disp: Option<i8>,
     bc_ix_disp: Option<i8>,
@@ -81,6 +83,10 @@ impl RegCache {
                 .retain(|&a| in_private_ranges(a, uchiguri_base, priv_ranges));
             self.a_addrs
                 .retain(|&a| in_private_ranges(a, uchiguri_base, priv_ranges));
+            self.ix_addrs
+                .retain(|&a| in_private_ranges(a, uchiguri_base, priv_ranges));
+            self.iy_addrs
+                .retain(|&a| in_private_ranges(a, uchiguri_base, priv_ranges));
             if let Some((base, _)) = self.hl_base_off
                 && !in_private_ranges(base, uchiguri_base, priv_ranges)
             {
@@ -90,6 +96,8 @@ impl RegCache {
             self.hl_addrs.clear();
             self.de_addrs.clear();
             self.a_addrs.clear();
+            self.ix_addrs.clear();
+            self.iy_addrs.clear();
             self.hl_base_off = None;
         }
     }
@@ -202,6 +210,8 @@ impl RegCache {
         self.hl_addrs.retain(|x| other.hl_addrs.contains(x));
         self.de_addrs.retain(|x| other.de_addrs.contains(x));
         self.a_addrs.retain(|x| other.a_addrs.contains(x));
+        self.ix_addrs.retain(|x| other.ix_addrs.contains(x));
+        self.iy_addrs.retain(|x| other.iy_addrs.contains(x));
         keep_eq(&mut self.hl_ix_disp, &other.hl_ix_disp);
         keep_eq(&mut self.de_ix_disp, &other.de_ix_disp);
         keep_eq(&mut self.bc_ix_disp, &other.bc_ix_disp);
@@ -240,6 +250,8 @@ impl RegCache {
         self.hl_addrs.retain(|&x| !overlaps(x, 2));
         self.de_addrs.retain(|&x| !overlaps(x, 2));
         self.a_addrs.retain(|&x| !overlaps(x, 1));
+        self.ix_addrs.retain(|&x| !overlaps(x, 2));
+        self.iy_addrs.retain(|&x| !overlaps(x, 2));
         self.ix_disp_in_mem.retain(|_, &mut x| !overlaps(x, 2));
         if let Some((base, _)) = self.hl_base_off
             && overlaps(base, 2)
@@ -266,6 +278,8 @@ impl RegCache {
         self.hl_addrs.retain(|&x| !in_sb(x, 2));
         self.de_addrs.retain(|&x| !in_sb(x, 2));
         self.a_addrs.retain(|&x| !in_sb(x, 1));
+        self.ix_addrs.retain(|&x| !in_sb(x, 2));
+        self.iy_addrs.retain(|&x| !in_sb(x, 2));
         self.ix_disp_in_mem.retain(|_, &mut x| !in_sb(x, 2));
         if let Some((base, _)) = self.hl_base_off
             && in_sb(base, 2)
@@ -1176,6 +1190,8 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
                             "hl" => cache.hl_addrs.contains(&addr),
                             "de" => cache.de_addrs.contains(&addr),
                             "a" => cache.a_addrs.contains(&addr),
+                            "ix" => cache.ix_addrs.contains(&addr),
+                            "iy" => cache.iy_addrs.contains(&addr),
                             _ => false,
                         };
                         if already_loaded {
@@ -1344,9 +1360,13 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
                             }
                             "ix" => {
                                 cache.clear_ix_caches();
+                                cache.ix_addrs.clear();
+                                cache.ix_addrs.insert(addr);
                             }
                             "iy" => {
                                 cache.clear_iy_caches();
+                                cache.iy_addrs.clear();
+                                cache.iy_addrs.insert(addr);
                             }
                             _ => {}
                         }
@@ -1388,6 +1408,8 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
                             "hl" => cache.hl_addrs.contains(&addr),
                             "de" => cache.de_addrs.contains(&addr),
                             "a" => cache.a_addrs.contains(&addr),
+                            "ix" => cache.ix_addrs.contains(&addr),
+                            "iy" => cache.iy_addrs.contains(&addr),
                             _ => false,
                         };
                         if private && unchanged {
@@ -1423,6 +1445,12 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
                             }
                             "a" => {
                                 cache.a_addrs.insert(addr);
+                            }
+                            "ix" => {
+                                cache.ix_addrs.insert(addr);
+                            }
+                            "iy" => {
+                                cache.iy_addrs.insert(addr);
                             }
                             _ => {}
                         }
@@ -1877,9 +1905,11 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
                         }
                         "ix" => {
                             cache.clear_ix_caches();
+                            cache.ix_addrs.clear();
                         }
                         "iy" => {
                             cache.clear_iy_caches();
+                            cache.iy_addrs.clear();
                         }
                         _ => {}
                     }
@@ -2027,9 +2057,11 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
                     } else if ops.first().is_some_and(|o| o.eq_ignore_ascii_case("ix")) {
                         cache.a_zero_flags = false;
                         cache.clear_ix_caches();
+                        cache.ix_addrs.clear();
                     } else if ops.first().is_some_and(|o| o.eq_ignore_ascii_case("iy")) {
                         cache.a_zero_flags = false;
                         cache.clear_iy_caches();
+                        cache.iy_addrs.clear();
                     } else {
                         let is_or_a =
                             mnemonic == "or" && ops.len() == 1 && ops[0].eq_ignore_ascii_case("a");
@@ -2139,6 +2171,7 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
                         }
                         "iy" => {
                             cache.clear_iy_caches();
+                            cache.iy_addrs.clear();
                         }
                         "b" => {
                             cache.bc_ix_disp = None;
@@ -2158,6 +2191,7 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
                         }
                         "ix" => {
                             cache.clear_ix_caches();
+                            cache.ix_addrs.clear();
                         }
                         _ => {}
                     }
@@ -2280,5 +2314,34 @@ nudge_bb42:
             .collect::<Vec<_>>()
             .join("\n");
         assert!(!text_no_bc.contains("ld b, h"), "{text_no_bc}");
+    }
+
+    #[test]
+    fn caches_ix_and_iy_mem_addrs_for_redundant_reloads() {
+        let asm = "\
+__aun_ram = 0xC000
+f:
+    ld (__aun_ram + 44), ix
+    ld ix, (__aun_ram + 44)
+    ld (__aun_ram + 46), ix
+    ld ix, (__aun_ram + 44)
+    ld (ix + 0), l
+    ld ix, (__aun_ram + 46)
+    ld iy, (__aun_ram + 48)
+    ld iy, (__aun_ram + 48)
+    ret";
+        let lines =
+            LirLine::parse_legacy_lines(&asm.lines().map(ToString::to_string).collect::<Vec<_>>());
+        let priv_ranges = HashMap::from([("f".to_string(), vec![(0xC000u16, 0xC040u16)])]);
+        let (out, changed) = eliminate_redundant_reg_reloads(&lines, &priv_ranges, &HashMap::new());
+        assert!(changed);
+        let text = out
+            .iter()
+            .map(LirLine::render_zilog)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!text.contains("ld ix, (__aun_ram + 44)"), "{text}");
+        assert!(!text.contains("ld ix, (__aun_ram + 46)"), "{text}");
+        assert_eq!(text.matches("ld iy, (__aun_ram + 48)").count(), 1, "{text}");
     }
 }

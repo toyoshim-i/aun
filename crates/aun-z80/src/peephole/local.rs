@@ -1269,6 +1269,36 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
 
                 // Look ahead to the next non-comment line for 2-instruction patterns
                 if let Some(ni) = next_non_comment(&kinds, i + 1) {
+                    // Rule 1f: delete dead 16-bit `inc/dec rr` and non-volatile `ld rr, (addr)`
+                    // (`rr` in `BC|DE|HL|IX|IY`, never `SP`) immediately before an unconditional
+                    // full overwrite (`pop rr`, `ld rr, imm`, `ld rr, (addr)`). Never match before
+                    // `call` since `is_dead_at` does not model callee argument registers.
+                    if !lines[i + 1..ni].iter().any(|l| l.is_barrier())
+                        && let Some(r) = match &lines[i].item {
+                            LirItem::Inst(
+                                LirInst::Inc16(r)
+                                | LirInst::Dec16(r)
+                                | LirInst::Ld16Mem { dst: r, .. },
+                            ) => Some(*r),
+                            _ => None,
+                        }
+                        && matches!(r, Reg16::BC | Reg16::DE | Reg16::HL | Reg16::IX | Reg16::IY)
+                        && matches!(
+                            &lines[ni].item,
+                            LirItem::Inst(
+                                LirInst::Pop(dst)
+                                    | LirInst::Ld16Imm { dst, .. }
+                                    | LirInst::Ld16Mem { dst, .. }
+                            ) if *dst == r
+                        )
+                    {
+                        for line in &lines[i + 1..ni] {
+                            out.push(line.clone());
+                        }
+                        changed = true;
+                        i = ni;
+                        continue;
+                    }
                     // Rule 1d: dead consecutive `ld dst1, src1; ld dst2, src2` where `dst2`
                     // completely overwrites `dst1` without `src2` reading any byte of `dst1`.
                     if mnemonic == "ld"
@@ -1706,6 +1736,36 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                         continue;
                     }
 
+                    // Rule 4c3b: `ex de, hl; ld (addr), de` -> `ld (addr), hl` (-2B/-8T) when
+                    // `DE` and `HL` are both dead after the store.
+                    if matches!(lines[i].item, LirItem::Inst(LirInst::ExDeHl))
+                        && !lines[i + 1..ni].iter().any(|l| l.is_barrier())
+                        && let LirItem::Inst(LirInst::St16Mem {
+                            addr,
+                            src: Reg16::DE,
+                        }) = &lines[ni].item
+                        && liveness::is_dead_at(
+                            lines,
+                            &kinds,
+                            lines.len(),
+                            &local_label_pos,
+                            ni + 1,
+                            crate::lir::RegSet::r16(Reg16::DE) | crate::lir::RegSet::r16(Reg16::HL),
+                            crate::lir::FlagSet::NONE,
+                        )
+                    {
+                        for line in &lines[i + 1..ni] {
+                            out.push(line.clone());
+                        }
+                        out.push(LirLine::from(LirInst::St16Mem {
+                            addr: addr.clone(),
+                            src: Reg16::HL,
+                        }));
+                        changed = true;
+                        i = ni + 1;
+                        continue;
+                    }
+
                     // Rule 4c4: `ex de, hl; ld h, d; ld l, e` -> `ld d, h; ld e, l` (and symmetric
                     // `ex de, hl; ld d, h; ld e, l` -> `ld h, d; ld l, e`, in either byte order):
                     // unconditionally equivalent (-1 B, -4 T).
@@ -1753,52 +1813,113 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                         continue;
                     }
 
-                    // Rule 4e (#799): `push hl; ld l/h, src0; ld h/l, src1; ex de, hl; pop hl`
-                    // -> `ld e/d, src0; ld d/e, src1` (-3 B, -25 T) when neither source reads H/L/D/E.
-                    if let LirItem::Inst(LirInst::Push(Reg16::HL)) = &lines[i].item
-                        && let Some(ni2) = next_non_comment(&kinds, ni + 1)
-                        && let Some(ni3) = next_non_comment(&kinds, ni2 + 1)
-                        && let Some(ni4) = next_non_comment(&kinds, ni3 + 1)
-                        && matches!(lines[ni3].item, LirItem::Inst(LirInst::ExDeHl))
-                        && matches!(lines[ni4].item, LirItem::Inst(LirInst::Pop(Reg16::HL)))
-                        && let (
-                            LirItem::Inst(LirInst::Ld8 {
-                                dst: d0 @ (Reg8::L | Reg8::H),
-                                src: s0,
+                    // Rule 4e (#799):
+                    // (a) `push hl; ld hl, (addr)|imm; ex de, hl; [and a|or a]; pop hl`
+                    //     -> `ld de, (addr)|imm; [and a|or a]` (-2..-3 B, -21..-25 T).
+                    // (b) `push hl; ld l/h, src0; ld h/l, src1; ex de, hl; [and a|or a]; pop hl`
+                    //     -> `ld e/d, src0; ld d/e, src1; [and a|or a]` (-3 B, -25 T).
+                    if let LirItem::Inst(LirInst::Push(Reg16::HL)) = &lines[i].item {
+                        let is_clear_carry = |idx: usize| {
+                            matches!(
+                                lines[idx].item,
+                                LirItem::Inst(LirInst::Alu8 {
+                                    op: crate::lir::AluOp8::And | crate::lir::AluOp8::Or,
+                                    src: crate::lir::Op8::Reg(Reg8::A),
+                                })
+                            )
+                        };
+                        let match_opt_cc_pop = |after_ex: usize| -> Option<(Option<usize>, usize)> {
+                            let p0 = next_non_comment(&kinds, after_ex)?;
+                            if matches!(lines[p0].item, LirItem::Inst(LirInst::Pop(Reg16::HL))) {
+                                Some((None, p0))
+                            } else if is_clear_carry(p0)
+                                && let Some(p1) = next_non_comment(&kinds, p0 + 1)
+                                && matches!(lines[p1].item, LirItem::Inst(LirInst::Pop(Reg16::HL)))
+                            {
+                                Some((Some(p0), p1))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(de_load) = match &lines[ni].item {
+                            LirItem::Inst(LirInst::Ld16Mem {
+                                dst: Reg16::HL,
+                                addr,
+                            }) => Some(LirInst::Ld16Mem {
+                                dst: Reg16::DE,
+                                addr: addr.clone(),
                             }),
-                            LirItem::Inst(LirInst::Ld8 {
-                                dst: d1 @ (Reg8::L | Reg8::H),
-                                src: s1,
+                            LirItem::Inst(LirInst::Ld16Imm {
+                                dst: Reg16::HL,
+                                val,
+                            }) => Some(LirInst::Ld16Imm {
+                                dst: Reg16::DE,
+                                val: val.clone(),
                             }),
-                        ) = (&lines[ni].item, &lines[ni2].item)
-                        && d0 != d1
-                        && matches!(
-                            s0,
-                            crate::lir::Op8::Indexed { .. } | crate::lir::Op8::Imm(_)
-                        )
-                        && matches!(
-                            s1,
-                            crate::lir::Op8::Indexed { .. } | crate::lir::Op8::Imm(_)
-                        )
-                    {
-                        let map_dst = |r: Reg8| if r == Reg8::L { Reg8::E } else { Reg8::D };
-                        for line in &lines[i + 1..ni] {
-                            out.push(line.clone());
+                            _ => None,
+                        } && let Some(ni2) = next_non_comment(&kinds, ni + 1)
+                            && matches!(lines[ni2].item, LirItem::Inst(LirInst::ExDeHl))
+                            && let Some((cc_idx, pop_idx)) = match_opt_cc_pop(ni2 + 1)
+                            && !lines[i + 1..pop_idx].iter().any(|l| l.is_barrier())
+                        {
+                            for line in &lines[i + 1..ni] {
+                                out.push(line.clone());
+                            }
+                            out.push(LirLine::from(de_load));
+                            if let Some(ci) = cc_idx {
+                                out.push(lines[ci].clone());
+                            }
+                            changed = true;
+                            i = pop_idx + 1;
+                            continue;
                         }
-                        out.push(LirLine::from(LirInst::Ld8 {
-                            dst: map_dst(*d0),
-                            src: *s0,
-                        }));
-                        for line in &lines[ni + 1..ni2] {
-                            out.push(line.clone());
+                        if let Some(ni2) = next_non_comment(&kinds, ni + 1)
+                            && let Some(ni3) = next_non_comment(&kinds, ni2 + 1)
+                            && matches!(lines[ni3].item, LirItem::Inst(LirInst::ExDeHl))
+                            && let Some((cc_idx, pop_idx)) = match_opt_cc_pop(ni3 + 1)
+                            && !lines[i + 1..pop_idx].iter().any(|l| l.is_barrier())
+                            && let (
+                                LirItem::Inst(LirInst::Ld8 {
+                                    dst: d0 @ (Reg8::L | Reg8::H),
+                                    src: s0,
+                                }),
+                                LirItem::Inst(LirInst::Ld8 {
+                                    dst: d1 @ (Reg8::L | Reg8::H),
+                                    src: s1,
+                                }),
+                            ) = (&lines[ni].item, &lines[ni2].item)
+                            && d0 != d1
+                            && matches!(
+                                s0,
+                                crate::lir::Op8::Indexed { .. } | crate::lir::Op8::Imm(_)
+                            )
+                            && matches!(
+                                s1,
+                                crate::lir::Op8::Indexed { .. } | crate::lir::Op8::Imm(_)
+                            )
+                        {
+                            let map_dst = |r: Reg8| if r == Reg8::L { Reg8::E } else { Reg8::D };
+                            for line in &lines[i + 1..ni] {
+                                out.push(line.clone());
+                            }
+                            out.push(LirLine::from(LirInst::Ld8 {
+                                dst: map_dst(*d0),
+                                src: *s0,
+                            }));
+                            for line in &lines[ni + 1..ni2] {
+                                out.push(line.clone());
+                            }
+                            out.push(LirLine::from(LirInst::Ld8 {
+                                dst: map_dst(*d1),
+                                src: *s1,
+                            }));
+                            if let Some(ci) = cc_idx {
+                                out.push(lines[ci].clone());
+                            }
+                            changed = true;
+                            i = pop_idx + 1;
+                            continue;
                         }
-                        out.push(LirLine::from(LirInst::Ld8 {
-                            dst: map_dst(*d1),
-                            src: *s1,
-                        }));
-                        changed = true;
-                        i = ni4 + 1;
-                        continue;
                     }
 
                     // Rule 4d: `ld h, b; ld l, c; inc/dec hl; ld b, h; ld c, l` -> `inc/dec bc` (5B/22T -> 1B/6T!)
@@ -2306,6 +2427,50 @@ mod t2c_local_tests {
         assert!(
             !ch_z && kept.contains("ld a, 1"),
             "must keep ld a, 1 when Z is read:\n{kept}"
+        );
+    }
+
+    #[test]
+    fn folds_rule4e_mem_with_clear_carry_and_deletes_dead_inc16_ld16mem() {
+        let (r4e, ch4e) = run(
+            "f:\n    push hl\n    ld hl, (__aun_ram + 51)\n    ex de, hl\n    and a\n    pop hl\n    sbc hl, de\n    ret ; @live=h,l",
+        );
+        assert!(
+            ch4e && r4e.contains("ld de, (__aun_ram + 51)\n    and a\n    sbc hl, de")
+                && !r4e.contains("push hl"),
+            "{r4e}"
+        );
+
+        let (dead_inc, ch_inc) =
+            run("f:\n    inc hl\n    ld hl, 0x1234\n    dec ix\n    pop ix\n    ret ; @live=h,l");
+        assert!(
+            ch_inc && !dead_inc.contains("inc hl") && !dead_inc.contains("dec ix"),
+            "{dead_inc}"
+        );
+
+        let (dead_ld, ch_ld) = run(
+            "f:\n    ld hl, (__aun_ram + 9)\n    ld hl, 0x1234\n    ld de, (__aun_ram + 13)\n    pop de\n    call bar\n    ret ; @live=h,l",
+        );
+        assert!(
+            ch_ld
+                && !dead_ld.contains("ld hl, (__aun_ram + 9)")
+                && !dead_ld.contains("ld de, (__aun_ram + 13)")
+                && dead_ld.contains("ld hl, 0x1234")
+                && dead_ld.contains("pop de"),
+            "{dead_ld}"
+        );
+
+        let (kept_arg, _) = run("f:\n    ld hl, (__aun_ram + 9)\n    call bar\n    ret ; @live=");
+        assert!(
+            kept_arg.contains("ld hl, (__aun_ram + 9)"),
+            "must preserve ld hl, (addr) before call:\n{kept_arg}"
+        );
+
+        let (ex_st, ch_ex) =
+            run("f:\n    ex de, hl\n    ld (__aun_ram + 27), de\n    ret ; @live=");
+        assert!(
+            ch_ex && ex_st.contains("ld (__aun_ram + 27), hl") && !ex_st.contains("ex de, hl"),
+            "{ex_st}"
         );
     }
 }

@@ -26,6 +26,37 @@ fn parse_r8_cache(s: &str) -> Option<Reg8> {
     }
 }
 
+/// Matches a single-bit set/clear operation on `A`, returning
+/// `(Set|Res opcode, bit_index, modifies_flags)`.
+fn match_a_bit_rmw(line: &LirLine, kind: &RuleKind) -> Option<(b::Opcode, u8, bool)> {
+    match &line.item {
+        LirItem::Inst(LirInst::Set {
+            bit,
+            target: Op8::Reg(Reg8::A),
+        }) => Some((b::Opcode::Set, *bit, false)),
+        LirItem::Inst(LirInst::Res {
+            bit,
+            target: Op8::Reg(Reg8::A),
+        }) => Some((b::Opcode::Res, *bit, false)),
+        _ => {
+            let RuleKind::Inst { mnemonic, ops, .. } = kind else {
+                return None;
+            };
+            if ops.len() != 1 {
+                return None;
+            }
+            let imm = ops[0].immediate().and_then(|v| u8::try_from(v).ok())?;
+            if mnemonic == "or" && imm.count_ones() == 1 {
+                Some((b::Opcode::Set, imm.trailing_zeros() as u8, true))
+            } else if mnemonic == "and" && (!imm).count_ones() == 1 {
+                Some((b::Opcode::Res, (!imm).trailing_zeros() as u8, true))
+            } else {
+                None
+            }
+        }
+    }
+}
+
 fn hl_written_by_inst(inst: &LirInst) -> bool {
     let eff = inst.effects();
     !eff.preserves_gpr_axis()
@@ -90,18 +121,9 @@ fn has_nearby_addr_reuse(
                     addr: m_addr,
                 }) if m_addr == addr => {
                     // Only reuse `HL` proactively when followed by a single-bit RMW store to `addr`
-                    // (`ld a, (addr); or/and imm; ld (addr), a`), saving 6 B + 18 T.
+                    // (`ld a, (addr); or/and imm | set/res k, a; ld (addr), a`), saving 6 B + 18 T.
                     if let Some(ni) = next_non_comment(kinds, pos + 1)
-                        && let RuleKind::Inst {
-                            mnemonic: m2,
-                            ops: ops2,
-                            ..
-                        } = &kinds[ni]
-                        && (m2 == "and" || m2 == "or")
-                        && ops2.len() == 1
-                        && let Some(imm) = ops2[0].immediate().and_then(|v| u8::try_from(v).ok())
-                        && ((m2 == "or" && imm.count_ones() == 1)
-                            || (m2 == "and" && (!imm).count_ones() == 1))
+                        && match_a_bit_rmw(&lines[ni], &kinds[ni]).is_some()
                         && let Some(n2) = next_non_comment(kinds, ni + 1)
                         && let LirItem::Inst(LirInst::StMem8 {
                             addr: st_addr,
@@ -318,9 +340,6 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     ops: ops2,
                     ..
                 } = &kinds[ni]
-                && (m2 == "or" || m2 == "and")
-                && ops2.len() == 1
-                && let Some(imm) = ops2[0].immediate().and_then(|v| u8::try_from(v).ok())
                 && let Some(n2) = next_non_comment(&kinds, ni + 1)
                 && let RuleKind::Inst {
                     mnemonic: m3,
@@ -329,232 +348,256 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                 } = &kinds[n2]
                 && !lines[i + 1..n2].iter().any(|l| l.is_barrier())
             {
-                let is_indirect_mem = ops[1].trim().eq_ignore_ascii_case("(hl)")
-                    || ix_displacement(&ops[1]).is_some()
-                    || iy_displacement(&ops[1]).is_some();
-                let bit_rmw = if m2 == "or" && imm.count_ones() == 1 {
-                    Some((b::Opcode::Set, imm.trailing_zeros() as u16))
-                } else if m2 == "and" && (!imm).count_ones() == 1 {
-                    Some((b::Opcode::Res, (!imm).trailing_zeros() as u16))
+                let bit_rmw = match_a_bit_rmw(&lines[ni], &kinds[ni]);
+                let and_test_bit = if m2 == "and"
+                    && ops2.len() == 1
+                    && let Some(imm) = ops2[0].immediate().and_then(|v| u8::try_from(v).ok())
+                    && imm.count_ones() == 1
+                {
+                    Some(imm.trailing_zeros() as u8)
                 } else {
                     None
                 };
-                let is_z_branch = (m3 == "jp" || m3 == "jr")
-                    && ops3.len() == 2
-                    && (ops3[0].eq_ignore_ascii_case("z") || ops3[0].eq_ignore_ascii_case("nz"));
-                let is_z_ret = m3 == "ret"
-                    && ops3.len() == 1
-                    && (ops3[0].eq_ignore_ascii_case("z") || ops3[0].eq_ignore_ascii_case("nz"));
-                let fn_end = fn_end_for(i);
-                let flags_dead_after_z = |pos: usize| {
-                    flags_dead_after_cfg(lines, &kinds, &label_pos, pos)
-                        || super::index_copy::is_dead_at(
-                            lines,
-                            &kinds,
-                            fn_end,
-                            &label_pos_ref,
-                            pos,
-                            RegSet::NONE,
-                            FlagSet::ALL,
-                        )
-                };
-                let a_dead_at = |pos: usize| {
-                    reg_a_dead_after(lines, &kinds, &label_pos, pos)
-                        || reg8_dead_after(lines, 0, lines.len(), pos, 'a')
-                        || super::index_copy::is_dead_at(
-                            lines,
-                            &kinds,
-                            fn_end,
-                            &label_pos_ref,
-                            pos,
-                            RegSet::r8(Reg8::A),
-                            FlagSet::NONE,
-                        )
-                };
-
-                if is_indirect_mem {
-                    let mem_op = &ops[1];
-                    // 3f-a: `ld a, mem; or/and imm; ld mem, a` -> `set/res k, mem`
-                    if m3 == "ld"
+                if bit_rmw.is_some() || and_test_bit.is_some() {
+                    let is_indirect_mem = ops[1].trim().eq_ignore_ascii_case("(hl)")
+                        || ix_displacement(&ops[1]).is_some()
+                        || iy_displacement(&ops[1]).is_some();
+                    let is_z_branch = (m3 == "jp" || m3 == "jr")
                         && ops3.len() == 2
-                        && ops3[1].eq_ignore_ascii_case("a")
-                        && ops3[0].trim().eq_ignore_ascii_case(mem_op.trim())
-                        && let Some((opcode, bit)) = bit_rmw
-                        && (((reg_a_dead_after(lines, &kinds, &label_pos, n2 + 1)
-                            || reg8_dead_after(lines, 0, lines.len(), n2 + 1, 'a'))
-                            && flags_dead_after_cfg(lines, &kinds, &label_pos, n2 + 1))
+                        && (ops3[0].eq_ignore_ascii_case("z")
+                            || ops3[0].eq_ignore_ascii_case("nz"));
+                    let is_z_ret = m3 == "ret"
+                        && ops3.len() == 1
+                        && (ops3[0].eq_ignore_ascii_case("z")
+                            || ops3[0].eq_ignore_ascii_case("nz"));
+                    let fn_end = fn_end_for(i);
+                    let flags_dead_after_z = |pos: usize| {
+                        flags_dead_after_cfg(lines, &kinds, &label_pos, pos)
                             || super::index_copy::is_dead_at(
                                 lines,
                                 &kinds,
                                 fn_end,
                                 &label_pos_ref,
-                                n2 + 1,
+                                pos,
+                                RegSet::NONE,
+                                FlagSet::ALL,
+                            )
+                    };
+                    let a_dead_at = |pos: usize| {
+                        reg_a_dead_after(lines, &kinds, &label_pos, pos)
+                            || reg8_dead_after(lines, 0, lines.len(), pos, 'a')
+                            || super::index_copy::is_dead_at(
+                                lines,
+                                &kinds,
+                                fn_end,
+                                &label_pos_ref,
+                                pos,
                                 RegSet::r8(Reg8::A),
-                                FlagSet::ALL,
-                            ))
-                    {
-                        out.push(LirLine::from(b::build(
-                            opcode,
-                            vec![b::imm(bit), b::arg(mem_op)],
-                        )));
-                        changed = true;
-                        prev_was_uncond_term = false;
-                        i = n2 + 1;
-                        continue;
-                    }
-                    // 3f-b: `ld a, mem; and (1<<k); jp/jr/ret z|nz` -> `bit k, mem; jp/jr/ret z|nz`
-                    if m2 == "and"
-                        && imm.count_ones() == 1
-                        && (is_z_branch || is_z_ret)
-                        && a_dead_at(n2)
-                        && flags_dead_after_z(n2 + 1)
-                        && (is_z_ret
-                            || label_pos
-                                .get(ops3[1].trim())
-                                .is_some_and(|&tidx| flags_dead_after_z(tidx + 1)))
-                    {
-                        let bit = imm.trailing_zeros() as u16;
-                        out.push(LirLine::from(b::build(
-                            b::Opcode::Bit,
-                            vec![b::imm(bit), b::arg(mem_op)],
-                        )));
-                        out.push(lines[n2].clone());
-                        if is_z_branch {
-                            record_fwd_edge(ops3[1].trim(), &hl_const, &mut label_hl_in);
-                        }
-                        changed = true;
-                        prev_was_uncond_term = false;
-                        i = n2 + 1;
-                        continue;
-                    }
-                } else if let LirItem::Inst(LirInst::LdMem8 { dst: Reg8::A, addr }) = &lines[i].item
-                {
-                    let hl_matches = hl_const.as_ref() == Some(addr);
-                    // 3f-fixed-rmw (#204, #962): `ld a, (addr); or/and imm; ld (addr), a`
-                    // -> `[ld hl, addr]; set/res k, (hl)`
-                    if let Some((opcode, bit)) = bit_rmw
-                        && let LirItem::Inst(LirInst::StMem8 {
-                            addr: st_addr,
-                            src: Reg8::A,
-                        }) = &lines[n2].item
-                        && addr == st_addr
-                    {
-                        let need_regs = if hl_matches {
-                            RegSet::r8(Reg8::A)
-                        } else {
-                            RegSet::r8(Reg8::A) | RegSet::r16(Reg16::HL)
-                        };
-                        let ok = ((reg_a_dead_after(lines, &kinds, &label_pos, n2 + 1)
-                            || reg8_dead_after(lines, 0, lines.len(), n2 + 1, 'a'))
-                            && (hl_matches
-                                || reg_pair_dead_after(lines, 0, lines.len(), n2 + 1, 'h', 'l'))
-                            && flags_dead_after_cfg(lines, &kinds, &label_pos, n2 + 1))
-                            || super::index_copy::is_dead_at(
-                                lines,
-                                &kinds,
-                                fn_end,
-                                &label_pos_ref,
-                                n2 + 1,
-                                need_regs,
-                                FlagSet::ALL,
-                            );
-                        if ok {
-                            if !hl_matches {
-                                out.push(LirLine::from(LirInst::Ld16Imm {
-                                    dst: Reg16::HL,
-                                    val: addr.clone(),
-                                }));
-                                hl_const = Some(addr.clone());
-                            }
-                            let bit_inst = if matches!(opcode, b::Opcode::Set) {
-                                LirInst::Set {
-                                    bit: bit as u8,
-                                    target: Op8::HlInd,
-                                }
-                            } else {
-                                LirInst::Res {
-                                    bit: bit as u8,
-                                    target: Op8::HlInd,
-                                }
-                            };
-                            out.push(LirLine::from(bit_inst));
-                            changed = true;
-                            prev_was_uncond_term = false;
-                            i = n2 + 1;
-                            continue;
-                        }
-                    }
-
-                    // 3f-fixed-test (#962): `ld a, (addr); and (1<<k); jp/jr/ret z|nz`
-                    // -> `bit k, (hl); jp/jr/ret z|nz` when `hl_const == Some(addr)`, or
-                    // `ld hl, addr; bit k, (hl); ...` when HL is dead and a nearby op reuses `addr`.
-                    if m2 == "and"
-                        && imm.count_ones() == 1
-                        && (is_z_branch || is_z_ret)
-                        && a_dead_at(n2)
-                        && flags_dead_after_z(n2 + 1)
-                        && (is_z_ret
-                            || label_pos
-                                .get(ops3[1].trim())
-                                .is_some_and(|&tidx| flags_dead_after_z(tidx + 1)))
-                    {
-                        let branch_tgt = is_z_branch.then(|| ops3[1].trim());
-                        let hl_dead_both = !hl_matches
-                            && super::index_copy::is_dead_at(
-                                lines,
-                                &kinds,
-                                fn_end,
-                                &label_pos_ref,
-                                n2 + 1,
-                                RegSet::r16(Reg16::HL),
                                 FlagSet::NONE,
                             )
-                            && (is_z_ret
-                                || label_pos.get(ops3[1].trim()).is_some_and(|&tidx| {
-                                    super::index_copy::is_dead_at(
-                                        lines,
-                                        &kinds,
-                                        fn_end,
-                                        &label_pos_ref,
-                                        tidx + 1,
-                                        RegSet::r16(Reg16::HL),
-                                        FlagSet::NONE,
-                                    )
-                                }));
-                        let should_emit = hl_matches
-                            || (hl_dead_both
-                                && has_nearby_addr_reuse(
+                    };
+
+                    if is_indirect_mem {
+                        let mem_op = &ops[1];
+                        // 3f-a: `ld a, mem; (or/and imm | set/res k, a); ld mem, a` -> `set/res k, mem`
+                        if m3 == "ld"
+                            && ops3.len() == 2
+                            && ops3[1].eq_ignore_ascii_case("a")
+                            && ops3[0].trim().eq_ignore_ascii_case(mem_op.trim())
+                            && let Some((opcode, bit, clobbers_flags)) = bit_rmw
+                            && (((reg_a_dead_after(lines, &kinds, &label_pos, n2 + 1)
+                                || reg8_dead_after(lines, 0, lines.len(), n2 + 1, 'a'))
+                                && (!clobbers_flags
+                                    || flags_dead_after_cfg(lines, &kinds, &label_pos, n2 + 1)))
+                                || super::index_copy::is_dead_at(
                                     lines,
                                     &kinds,
-                                    &label_pos,
-                                    &fn_starts,
-                                    &non_fwd_jump_labels,
-                                    &fwd_jump_count,
-                                    n2 + 1,
-                                    branch_tgt,
                                     fn_end,
-                                    addr,
-                                ));
-                        if should_emit {
-                            if !hl_matches {
-                                out.push(LirLine::from(LirInst::Ld16Imm {
-                                    dst: Reg16::HL,
-                                    val: addr.clone(),
-                                }));
-                                hl_const = Some(addr.clone());
-                            }
-                            out.push(LirLine::from(LirInst::Bit {
-                                bit: imm.trailing_zeros() as u8,
-                                target: Op8::HlInd,
-                            }));
+                                    &label_pos_ref,
+                                    n2 + 1,
+                                    RegSet::r8(Reg8::A),
+                                    if clobbers_flags {
+                                        FlagSet::ALL
+                                    } else {
+                                        FlagSet::NONE
+                                    },
+                                ))
+                        {
+                            out.push(LirLine::from(b::build(
+                                opcode,
+                                vec![b::imm(u16::from(bit)), b::arg(mem_op)],
+                            )));
+                            changed = true;
+                            prev_was_uncond_term = false;
+                            i = n2 + 1;
+                            continue;
+                        }
+                        // 3f-b: `ld a, mem; and (1<<k); jp/jr/ret z|nz` -> `bit k, mem; jp/jr/ret z|nz`
+                        if let Some(bit) = and_test_bit
+                            && (is_z_branch || is_z_ret)
+                            && a_dead_at(n2)
+                            && flags_dead_after_z(n2 + 1)
+                            && (is_z_ret
+                                || label_pos
+                                    .get(ops3[1].trim())
+                                    .is_some_and(|&tidx| flags_dead_after_z(tidx + 1)))
+                        {
+                            out.push(LirLine::from(b::build(
+                                b::Opcode::Bit,
+                                vec![b::imm(u16::from(bit)), b::arg(mem_op)],
+                            )));
                             out.push(lines[n2].clone());
-                            if let Some(tgt) = branch_tgt {
-                                record_fwd_edge(tgt, &hl_const, &mut label_hl_in);
+                            if is_z_branch {
+                                record_fwd_edge(ops3[1].trim(), &hl_const, &mut label_hl_in);
                             }
                             changed = true;
                             prev_was_uncond_term = false;
                             i = n2 + 1;
                             continue;
+                        }
+                    } else if let LirItem::Inst(LirInst::LdMem8 { dst: Reg8::A, addr }) =
+                        &lines[i].item
+                    {
+                        let hl_matches = hl_const.as_ref() == Some(addr);
+                        // 3f-fixed-rmw (#204, #962):
+                        // `ld a, (addr); (or/and imm | set/res k, a); ld (addr), a`
+                        // -> `[ld hl, addr]; set/res k, (hl)`
+                        if let Some((opcode, bit, clobbers_flags)) = bit_rmw
+                            && let LirItem::Inst(LirInst::StMem8 {
+                                addr: st_addr,
+                                src: Reg8::A,
+                            }) = &lines[n2].item
+                            && addr == st_addr
+                        {
+                            let need_regs = if hl_matches {
+                                RegSet::r8(Reg8::A)
+                            } else {
+                                RegSet::r8(Reg8::A) | RegSet::r16(Reg16::HL)
+                            };
+                            let need_flags = if clobbers_flags {
+                                FlagSet::ALL
+                            } else {
+                                FlagSet::NONE
+                            };
+                            let ok = ((reg_a_dead_after(lines, &kinds, &label_pos, n2 + 1)
+                                || reg8_dead_after(lines, 0, lines.len(), n2 + 1, 'a'))
+                                && (hl_matches
+                                    || reg_pair_dead_after(
+                                        lines,
+                                        0,
+                                        lines.len(),
+                                        n2 + 1,
+                                        'h',
+                                        'l',
+                                    ))
+                                && (!clobbers_flags
+                                    || flags_dead_after_cfg(lines, &kinds, &label_pos, n2 + 1)))
+                                || super::index_copy::is_dead_at(
+                                    lines,
+                                    &kinds,
+                                    fn_end,
+                                    &label_pos_ref,
+                                    n2 + 1,
+                                    need_regs,
+                                    need_flags,
+                                );
+                            if ok {
+                                if !hl_matches {
+                                    out.push(LirLine::from(LirInst::Ld16Imm {
+                                        dst: Reg16::HL,
+                                        val: addr.clone(),
+                                    }));
+                                    hl_const = Some(addr.clone());
+                                }
+                                let bit_inst = if matches!(opcode, b::Opcode::Set) {
+                                    LirInst::Set {
+                                        bit,
+                                        target: Op8::HlInd,
+                                    }
+                                } else {
+                                    LirInst::Res {
+                                        bit,
+                                        target: Op8::HlInd,
+                                    }
+                                };
+                                out.push(LirLine::from(bit_inst));
+                                changed = true;
+                                prev_was_uncond_term = false;
+                                i = n2 + 1;
+                                continue;
+                            }
+                        }
+
+                        // 3f-fixed-test (#962): `ld a, (addr); and (1<<k); jp/jr/ret z|nz`
+                        // -> `bit k, (hl); jp/jr/ret z|nz` when `hl_const == Some(addr)`, or
+                        // `ld hl, addr; bit k, (hl); ...` when HL is dead and a nearby op reuses `addr`.
+                        if let Some(bit) = and_test_bit
+                            && (is_z_branch || is_z_ret)
+                            && a_dead_at(n2)
+                            && flags_dead_after_z(n2 + 1)
+                            && (is_z_ret
+                                || label_pos
+                                    .get(ops3[1].trim())
+                                    .is_some_and(|&tidx| flags_dead_after_z(tidx + 1)))
+                        {
+                            let branch_tgt = is_z_branch.then(|| ops3[1].trim());
+                            let hl_dead_both = !hl_matches
+                                && super::index_copy::is_dead_at(
+                                    lines,
+                                    &kinds,
+                                    fn_end,
+                                    &label_pos_ref,
+                                    n2 + 1,
+                                    RegSet::r16(Reg16::HL),
+                                    FlagSet::NONE,
+                                )
+                                && (is_z_ret
+                                    || label_pos.get(ops3[1].trim()).is_some_and(|&tidx| {
+                                        super::index_copy::is_dead_at(
+                                            lines,
+                                            &kinds,
+                                            fn_end,
+                                            &label_pos_ref,
+                                            tidx + 1,
+                                            RegSet::r16(Reg16::HL),
+                                            FlagSet::NONE,
+                                        )
+                                    }));
+                            let should_emit = hl_matches
+                                || (hl_dead_both
+                                    && has_nearby_addr_reuse(
+                                        lines,
+                                        &kinds,
+                                        &label_pos,
+                                        &fn_starts,
+                                        &non_fwd_jump_labels,
+                                        &fwd_jump_count,
+                                        n2 + 1,
+                                        branch_tgt,
+                                        fn_end,
+                                        addr,
+                                    ));
+                            if should_emit {
+                                if !hl_matches {
+                                    out.push(LirLine::from(LirInst::Ld16Imm {
+                                        dst: Reg16::HL,
+                                        val: addr.clone(),
+                                    }));
+                                    hl_const = Some(addr.clone());
+                                }
+                                out.push(LirLine::from(LirInst::Bit {
+                                    bit,
+                                    target: Op8::HlInd,
+                                }));
+                                out.push(lines[n2].clone());
+                                if let Some(tgt) = branch_tgt {
+                                    record_fwd_edge(tgt, &hl_const, &mut label_hl_in);
+                                }
+                                changed = true;
+                                prev_was_uncond_term = false;
+                                i = n2 + 1;
+                                continue;
+                            }
                         }
                     }
                 }
@@ -1029,4 +1072,57 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
     }
 
     (out, changed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(src: &str) -> (String, bool) {
+        let ls = LirLine::parse_legacy_lines(&src.lines().map(str::to_string).collect::<Vec<_>>());
+        let (out, ch) = run_pass(&ls);
+        (
+            out.iter()
+                .map(LirLine::render_zilog)
+                .collect::<Vec<_>>()
+                .join("\n"),
+            ch,
+        )
+    }
+
+    #[test]
+    fn folds_set_res_rmw_on_hl_ix_and_fixed_addr_even_when_flags_live() {
+        // `set 0, a` preserves flags -> folds even with `jr z` immediately after!
+        let (hl_out, hl_ch) = run(
+            "f:\n    ld hl, 0xEC09\n    ld a, (hl)\n    set 0, a\n    ld (hl), a\n    jr z, f_bb1\nf_bb1:\n    ret ; @live=",
+        );
+        assert!(
+            hl_ch && hl_out.contains("set 0, (hl)") && !hl_out.contains("ld a, (hl)"),
+            "{hl_out}"
+        );
+
+        let (ix_out, ix_ch) = run(
+            "f:\n    ld a, (ix + 4)\n    res 3, a\n    ld (ix + 4), a\n    jr nz, f_bb1\nf_bb1:\n    ret ; @live=",
+        );
+        assert!(
+            ix_ch && ix_out.contains("res 3, (ix + 4)") && !ix_out.contains("res 3, a"),
+            "{ix_out}"
+        );
+
+        let (addr_out, addr_ch) = run(
+            "f:\n    ld a, (0xEC09)\n    set 2, a\n    ld (0xEC09), a\n    jr z, f_bb1\nf_bb1:\n    ret ; @live=",
+        );
+        assert!(
+            addr_ch
+                && addr_out.contains("ld hl, 0xEC09")
+                && addr_out.contains("set 2, (hl)")
+                && !addr_out.contains("ld a, (0xEC09)"),
+            "{addr_out}"
+        );
+
+        // Must NOT fold when A is live afterward.
+        let (live_out, live_ch) =
+            run("f:\n    ld a, (hl)\n    set 0, a\n    ld (hl), a\n    ret ; @live=a");
+        assert!(!live_ch && live_out.contains("set 0, a"), "{live_out}");
+    }
 }

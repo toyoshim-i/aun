@@ -563,18 +563,48 @@ fn is_dead_at_impl<L: LirLineView + ?Sized, M: LabelLookup + ?Sized>(
                             return false;
                         }
                         // `xor a` / `sub a` unconditionally zero `A` without depending on its input value.
-                        let eff_reads = if matches!(mnemonic.as_str(), "xor" | "sub")
+                        // `and a` / `or a` immediately before `sbc/adc hl, rr` is Z80's ClearCarry idiom:
+                        // `A` is unchanged (`A & A == A`, `A | A == A`) and `SbcHl`/`AdcHl` reads only `C`
+                        // (unconditionally 0) and overwrites all flags without reading `A`.
+                        let clear_carry_hl = matches!(mnemonic.as_str(), "and" | "or")
                             && ops.len() == 1
                             && ops[0].eq_ignore_ascii_case("a")
+                            && {
+                                let mut nxt = cur + 1;
+                                while nxt < end
+                                    && matches!(&kinds[nxt], RuleKind::EmptyOrComment)
+                                    && lines.line_at(nxt).is_none_or(|l| {
+                                        l.annotations.region != Some(LirRegion::AsmBegin)
+                                    })
+                                {
+                                    nxt += 1;
+                                }
+                                nxt < end
+                                    && matches!(
+                                        lines.line_at(nxt).map(|l| &l.item),
+                                        Some(LirItem::Inst(
+                                            LirInst::SbcHl { .. } | LirInst::AdcHl { .. }
+                                        ))
+                                    )
+                            };
+                        let eff_reads = if clear_carry_hl
+                            || (matches!(mnemonic.as_str(), "xor" | "sub")
+                                && ops.len() == 1
+                                && ops[0].eq_ignore_ascii_case("a"))
                         {
                             eff.reads.without(RegSet::r8(Reg8::A))
                         } else {
                             eff.reads
                         };
+                        let eff_writes = if clear_carry_hl {
+                            eff.writes.without(RegSet::r8(Reg8::A))
+                        } else {
+                            eff.writes
+                        };
                         if eff_reads.intersects(rem_regs) || eff.flags_read.intersects(rem_flags) {
                             return false;
                         }
-                        rem_regs = rem_regs.without(eff.writes);
+                        rem_regs = rem_regs.without(eff_writes);
                         rem_flags = rem_flags.without(eff.flags_written);
                         if rem_regs == RegSet::NONE && rem_flags == FlagSet::NONE {
                             break;
@@ -1212,5 +1242,44 @@ impl OptBufLiveness {
             false,
             summary.copied(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn query_a_dead(src: &str, start_line: usize) -> bool {
+        let ls = LirLine::parse_legacy_lines(&src.lines().map(str::to_string).collect::<Vec<_>>());
+        let kinds: Vec<RuleKind> = ls.iter().map(super::super::rule_view).collect();
+        let lp = build_label_pos(&kinds, 0, ls.len());
+        is_dead_at(
+            &ls,
+            &kinds,
+            ls.len(),
+            &lp,
+            start_line,
+            RegSet::r8(Reg8::A),
+            FlagSet::NONE,
+        )
+    }
+
+    #[test]
+    fn clear_carry_before_sbc_adc_hl_is_transparent_to_a() {
+        // A is overwritten after `and a; sbc hl, de` -> A is dead before `and a`.
+        let dead_and = "f:\n    and a\n    sbc hl, de\n    ld a, 0\n    ret ; @live=a";
+        assert!(query_a_dead(dead_and, 1));
+
+        // Same for `or a; adc hl, bc` with a comment in between.
+        let dead_or = "f:\n    or a\n    ; clear carry\n    adc hl, bc\n    ret ; @live=h,l";
+        assert!(query_a_dead(dead_or, 1));
+
+        // A is LIVE after `and a; sbc hl, de` -> must NOT treat `and a` as killing A!
+        let live_after = "f:\n    and a\n    sbc hl, de\n    ret ; @live=a";
+        assert!(!query_a_dead(live_after, 1));
+
+        // `and a` NOT followed by `sbc/adc hl, rr` still reads A for Z flag.
+        let reads_z = "f:\n    and a\n    jr z, f_bb1\n    ld a, 0\nf_bb1:\n    ret ; @live=h,l";
+        assert!(!query_a_dead(reads_z, 1));
     }
 }

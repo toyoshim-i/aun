@@ -159,14 +159,92 @@ fn count_label_refs_lir(lines: &[Option<LirLine>]) -> HashMap<String, usize> {
     refs
 }
 
+fn ld16_at(slot: &Option<LirLine>, dst: Reg16) -> Option<Ld16Src> {
+    slot.as_ref().and_then(|l| ld16_src(l, dst))
+}
+
+fn st16_mem(slot: &Option<LirLine>, src: Reg16) -> Option<&SymExpr> {
+    match slot.as_ref().map(|l| &l.item) {
+        Some(LirItem::Inst(LirInst::St16Mem { addr, src: s })) if *s == src => Some(addr),
+        _ => None,
+    }
+}
+
+fn is_ex_de_hl(slot: &Option<LirLine>) -> bool {
+    matches!(
+        slot.as_ref().map(|l| &l.item),
+        Some(LirItem::Inst(LirInst::ExDeHl))
+    )
+}
+
 fn is_or_a(line: &LirLine) -> bool {
     matches!(
         line.item,
         LirItem::Inst(LirInst::Alu8 {
-            op: AluOp8::Or,
-            src: Op8::Reg(Reg8::A),
+            op: AluOp8::Or | AluOp8::And,
+            src: Op8::Reg(Reg8::A)
         })
     )
+}
+
+fn single_pred_branch_starts(
+    out: &[Option<LirLine>],
+    preds: &HashMap<String, usize>,
+    label_idx: &HashMap<&str, usize>,
+    br_idx: usize,
+    tgt: &str,
+) -> [Option<usize>; 2] {
+    let taken = (preds.get(tgt).copied().unwrap_or(0) == 1)
+        .then(|| label_idx.get(tgt).copied().filter(|&k| out[k].is_some()))
+        .flatten()
+        .and_then(|ti| next_real_idx_lir(out, ti + 1));
+    let fall = next_real_idx_lir(out, br_idx + 1).and_then(|fi| {
+        match out[fi].as_ref().and_then(label_name_lir) {
+            Some(lbl) if preds.get(lbl).copied().unwrap_or(0) == 1 => {
+                next_real_idx_lir(out, fi + 1)
+            }
+            None => Some(fi),
+            _ => None,
+        }
+    });
+    [taken, fall]
+}
+
+fn match_u32_hi_sub(
+    out: &[Option<LirLine>],
+    start: usize,
+    ahi: &Ld16Src,
+    bhi: &Ld16Src,
+) -> Option<(SymExpr, usize, bool)> {
+    let b5 = next_real_idx_lir(out, start)?;
+    let b6 = next_real_idx_lir(out, b5 + 1)?;
+    let b7 = next_real_idx_lir(out, b6 + 1)?;
+    let (h5, d5) = (ld16_at(&out[b5], Reg16::HL), ld16_at(&out[b5], Reg16::DE));
+    let (h6, d6) = (ld16_at(&out[b6], Reg16::HL), ld16_at(&out[b6], Reg16::DE));
+    let b_sbc = if ((h5.as_ref() == Some(ahi) && d6.as_ref() == Some(bhi))
+        || (d5.as_ref() == Some(bhi) && h6.as_ref() == Some(ahi)))
+        && out[b7].as_ref().is_some_and(is_sbc_hl_de)
+    {
+        b7
+    } else if h5.as_ref() == Some(bhi)
+        && is_ex_de_hl(&out[b6])
+        && ld16_at(&out[b7], Reg16::HL).as_ref() == Some(ahi)
+    {
+        next_real_idx_lir(out, b7 + 1).filter(|&s| out[s].as_ref().is_some_and(is_sbc_hl_de))?
+    } else {
+        return None;
+    };
+    let s0 = next_real_idx_lir(out, b_sbc + 1)?;
+    if let Some(addr) = st16_mem(&out[s0], Reg16::HL) {
+        return Some((addr.clone(), s0, false));
+    }
+    if is_ex_de_hl(&out[s0])
+        && let Some(s1) = next_real_idx_lir(out, s0 + 1)
+        && let Some(addr) = st16_mem(&out[s1], Reg16::DE)
+    {
+        return Some((addr.clone(), s1, true));
+    }
+    None
 }
 
 fn is_xor_a(line: &LirLine) -> bool {
@@ -174,7 +252,7 @@ fn is_xor_a(line: &LirLine) -> bool {
         line.item,
         LirItem::Inst(LirInst::Alu8 {
             op: AluOp8::Xor,
-            src: Op8::Reg(Reg8::A),
+            src: Op8::Reg(Reg8::A)
         })
     )
 }
@@ -188,7 +266,7 @@ fn is_add_hl_de(line: &LirLine) -> bool {
         line.item,
         LirItem::Inst(LirInst::Add16 {
             dst: Reg16::HL,
-            src: Reg16::DE,
+            src: Reg16::DE
         })
     )
 }
@@ -198,7 +276,7 @@ fn is_add_hl_hl(line: &LirLine) -> bool {
         line.item,
         LirItem::Inst(LirInst::Add16 {
             dst: Reg16::HL,
-            src: Reg16::HL,
+            src: Reg16::HL
         })
     )
 }
@@ -412,21 +490,11 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
             && matches!(cc, Cond::C | Cond::NC)
         {
             let tgt_s = tgt.to_string();
-            let mut candidates: Vec<usize> = Vec::new();
-            if label_preds.get(&tgt_s).copied().unwrap_or(0) == 1
-                && let Some(ti) = find_lbl(&out, &tgt_s)
+            for b0 in single_pred_branch_starts(&out, &label_preds, &label_idx, i_br, &tgt_s)
+                .into_iter()
+                .flatten()
             {
-                candidates.push(ti);
-            }
-            if let Some(fi) = next_real_idx_lir(&out, i_br + 1)
-                && let Some(flbl) = out[fi].as_ref().and_then(label_name_lir)
-                && label_preds.get(flbl).copied().unwrap_or(0) == 1
-            {
-                candidates.push(fi);
-            }
-            for lbl_idx in candidates {
-                if let Some(b0) = next_real_idx_lir(&out, lbl_idx + 1)
-                    && out[b0].as_ref().and_then(|l| ld16_src(l, Reg16::HL)) == Some(m1.clone())
+                if out[b0].as_ref().and_then(|l| ld16_src(l, Reg16::HL)) == Some(m1.clone())
                     && let Some(b1) = next_real_idx_lir(&out, b0 + 1)
                 {
                     let (b_ora, b_sbc) = if out[b1].as_ref().and_then(|l| ld16_src(l, Reg16::DE))
@@ -493,59 +561,40 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
             }
             let lo_reg = if bc_dead { Reg16::BC } else { Reg16::DE };
             let tgt_s = tgt.to_string();
-            let mut candidates: Vec<usize> = Vec::new();
-            if label_preds2.get(&tgt_s).copied().unwrap_or(0) == 1
-                && let Some(ti) = find_lbl(&out, &tgt_s)
-            {
-                candidates.push(ti);
-            }
-            if let Some(fi) = next_real_idx_lir(&out, i7 + 1)
-                && let Some(flbl) = out[fi].as_ref().and_then(label_name_lir)
-                && label_preds2.get(flbl).copied().unwrap_or(0) == 1
-            {
-                candidates.push(fi);
-            }
             let mut fused_here = false;
-            for lbl_idx in candidates {
-                if let Some(b0) = next_real_idx_lir(&out, lbl_idx + 1)
-                    && out[b0].as_ref().and_then(|l| ld16_src(l, Reg16::HL)) == Some(alo.clone())
+            for b0 in single_pred_branch_starts(&out, &label_preds2, &label_idx, i7, &tgt_s)
+                .into_iter()
+                .flatten()
+            {
+                if ld16_at(&out[b0], Reg16::HL).as_ref() == Some(&alo)
                     && let Some(b1) = next_real_idx_lir(&out, b0 + 1)
-                    && out[b1].as_ref().and_then(|l| ld16_src(l, Reg16::DE)) == Some(blo.clone())
+                    && ld16_at(&out[b1], Reg16::DE).as_ref() == Some(&blo)
                     && let Some(b2) = next_real_idx_lir(&out, b1 + 1)
                     && out[b2].as_ref().is_some_and(is_or_a)
                     && let Some(b3) = next_real_idx_lir(&out, b2 + 1)
                     && out[b3].as_ref().is_some_and(is_sbc_hl_de)
                     && let Some(b4) = next_real_idx_lir(&out, b3 + 1)
-                    && let Some(LirItem::Inst(LirInst::St16Mem {
-                        addr: dst_lo,
-                        src: Reg16::HL,
-                    })) = out[b4].as_ref().map(|l| &l.item)
+                    && let Some(dst_lo) = st16_mem(&out[b4], Reg16::HL)
                     && !matches!(&ahi, Ld16Src::Mem(a) if a == dst_lo)
                     && !matches!(&bhi, Ld16Src::Mem(a) if a == dst_lo)
-                    && let Some(b5) = next_real_idx_lir(&out, b4 + 1)
-                    && out[b5].as_ref().and_then(|l| ld16_src(l, Reg16::HL)) == Some(ahi.clone())
-                    && let Some(b6) = next_real_idx_lir(&out, b5 + 1)
-                    && out[b6].as_ref().and_then(|l| ld16_src(l, Reg16::DE)) == Some(bhi.clone())
-                    && let Some(b7) = next_real_idx_lir(&out, b6 + 1)
-                    && out[b7].as_ref().is_some_and(is_sbc_hl_de)
-                    && let Some(b8) = next_real_idx_lir(&out, b7 + 1)
-                    && let Some(LirItem::Inst(LirInst::St16Mem {
-                        addr: dst_hi,
-                        src: Reg16::HL,
-                    })) = out[b8].as_ref().map(|l| &l.item)
+                    && let Some((dst_hi, b_end, swapped)) =
+                        match_u32_hi_sub(&out, b4 + 1, &ahi, &bhi)
+                    && (!swapped || is_hl_dead_lir(&mut live, &out, b_end + 1))
+                    && ((bc_dead && !swapped)
+                        || (is_reg8_dead_lir(&mut live, &out, b_end + 1, Reg8::D, true)
+                            && is_reg8_dead_lir(&mut live, &out, b_end + 1, Reg8::E, true)))
                 {
                     let dst_lo_owned = dst_lo.clone();
-                    let dst_hi_owned = dst_hi.clone();
                     out[b0] = Some(LirLine::from(LirInst::St16Mem {
                         addr: dst_lo_owned,
                         src: lo_reg,
                     }));
                     out[b1] = Some(LirLine::from(LirInst::St16Mem {
-                        addr: dst_hi_owned,
+                        addr: dst_hi,
                         src: Reg16::HL,
                     }));
                     live.refresh_indices(&out, &[b0, b1]);
-                    live.clear_range(&mut out, b2..b8 + 1);
+                    live.clear_range(&mut out, b2..b_end + 1);
                     fused_here = true;
                     changed = true;
                 }
@@ -978,13 +1027,10 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
                 }))
             )
             && let Some(i2) = next_real_idx_lir(&out, i1 + 1)
-            && let Some(LirItem::Inst(LirInst::St16Mem {
-                addr: m1,
-                src: Reg16::HL,
-            })) = out[i2].as_ref().map(|l| &l.item)
+            && let Some(m1) = st16_mem(&out[i2], Reg16::HL)
             && is_aun_ram_sym(m1)
             && let Some(i3) = next_real_idx_lir(&out, i2 + 1)
-            && let Some(m2) = out[i3].as_ref().and_then(|l| ld16_src(l, Reg16::HL))
+            && let Some(m2) = ld16_at(&out[i3], Reg16::HL)
             && !matches!(&m2, Ld16Src::Mem(a) if a == m1)
             && let Some(i4) = next_real_idx_lir(&out, i3 + 1)
             && let Some(LirItem::Inst(LirInst::Ld16Mem {
@@ -1017,10 +1063,7 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
                 }))
             )
             && let Some(i2) = next_real_idx_lir(&out, i1 + 1)
-            && matches!(
-                out[i2].as_ref().map(|l| &l.item),
-                Some(LirItem::Inst(LirInst::ExDeHl))
-            )
+            && is_ex_de_hl(&out[i2])
             && let Some(i3) = next_real_idx_lir(&out, i2 + 1)
             && let Some(LirItem::Inst(LirInst::Ld16Imm {
                 dst: Reg16::HL,
@@ -1030,10 +1073,7 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
             && let Some(i4) = next_real_idx_lir(&out, i3 + 1)
             && out[i4].as_ref().is_some_and(is_add_hl_de)
             && let Some(i5) = next_real_idx_lir(&out, i4 + 1)
-            && matches!(
-                out[i5].as_ref().map(|l| &l.item),
-                Some(LirItem::Inst(LirInst::ExDeHl))
-            )
+            && is_ex_de_hl(&out[i5])
         {
             let hi = (base_u16 >> 8) as u8;
             out[i] = Some(LirLine::from(LirInst::Ld8 {
@@ -1090,12 +1130,8 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
                         dst: Reg8::E,
                         src: Op8::Reg(Reg8::A),
                     }))
-                ) && next_real_idx_lir(&out, i3 + 1).is_some_and(|i4| {
-                    out[i4]
-                        .as_ref()
-                        .and_then(|l| ld16_src(l, Reg16::HL))
-                        .is_some()
-                })
+                ) && next_real_idx_lir(&out, i3 + 1)
+                    .is_some_and(|i4| ld16_at(&out[i4], Reg16::HL).is_some())
             });
             if dead_via_lh || dead_via_de_hl {
                 live.set_slot(&mut out, i, None);
@@ -1111,10 +1147,7 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
         }) = &cur.item
             && is_aun_ram_sym(m_pos)
             && let Some(i1) = next_real_idx_lir(&out, i + 1)
-            && let Some(LirItem::Inst(LirInst::St16Mem {
-                addr: m_src,
-                src: Reg16::DE,
-            })) = out[i1].as_ref().map(|l| &l.item)
+            && let Some(m_src) = st16_mem(&out[i1], Reg16::DE)
             && is_aun_ram_sym(m_src)
             && let Some(i2) = next_real_idx_lir(&out, i1 + 1)
             && matches!(
@@ -1133,10 +1166,7 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
                 }))
             )
             && let Some(i4) = next_real_idx_lir(&out, i3 + 1)
-            && let Some(LirItem::Inst(LirInst::St16Mem {
-                addr: m_len,
-                src: Reg16::HL,
-            })) = out[i4].as_ref().map(|l| &l.item)
+            && let Some(m_len) = st16_mem(&out[i4], Reg16::HL)
             && is_aun_ram_sym(m_len)
             && let Some(i5) = next_real_idx_lir(&out, i4 + 1)
             && matches!(
@@ -1521,10 +1551,7 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
                 Some(LirItem::Inst(LirInst::Ret(Some(Cond::Z))))
             )
             && let Some(i4) = next_real_idx_lir(&out, i3 + 1)
-            && let Some(LirItem::Inst(LirInst::St16Mem {
-                addr: m_src,
-                src: Reg16::DE,
-            })) = out[i4].as_ref().map(|l| &l.item)
+            && let Some(m_src) = st16_mem(&out[i4], Reg16::DE)
             && is_aun_ram_sym(m_src)
             && let Some(i5) = next_real_idx_lir(&out, i4 + 1)
             && matches!(
@@ -1563,10 +1590,7 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
                         }))
                     )
                     && let Some(i8) = next_real_idx_lir(&out, i7 + 1)
-                    && matches!(
-                        out[i8].as_ref().map(|l| &l.item),
-                        Some(LirItem::Inst(LirInst::ExDeHl))
-                    )
+                    && is_ex_de_hl(&out[i8])
                     && let Some(i9) = next_real_idx_lir(&out, i8 + 1)
                     && let Some(LirItem::Inst(LirInst::Ld16Imm {
                         dst: Reg16::HL,
@@ -1575,10 +1599,7 @@ pub(super) fn optimize_z80_size_peepholes_ext(lines: &LineBuffer) -> (LineBuffer
                     && let Some(i10) = next_real_idx_lir(&out, i9 + 1)
                     && out[i10].as_ref().is_some_and(is_add_hl_de)
                     && let Some(i11) = next_real_idx_lir(&out, i10 + 1)
-                    && matches!(
-                        out[i11].as_ref().map(|l| &l.item),
-                        Some(LirItem::Inst(LirInst::ExDeHl))
-                    )
+                    && is_ex_de_hl(&out[i11])
                 {
                     Some((None, Some(base_sym.clone()), i11))
                 } else {

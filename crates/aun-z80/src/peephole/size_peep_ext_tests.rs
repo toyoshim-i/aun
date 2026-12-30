@@ -506,3 +506,52 @@ _hud_poll_controls_bb9:
         "issue #428: expected all 6 bit tests lowered to `bit N, e`:\n{opt428}"
     );
 }
+
+#[test]
+fn issue413_fuses_u32_cmp_sub_with_and_a_and_direct_fallthrough() {
+    let asm = "\
+cur_hud:
+    ld b, 0x09
+cur_hud_bb1:
+    ld c, 0x00
+cur_hud_bb4:
+    ld hl, (__aun_ram + 25)
+    ld de, (__aun_ram + 33)
+    and a
+    sbc hl, de
+    ld hl, (__aun_ram + 27)
+    ld de, (__aun_ram + 35)
+    sbc hl, de
+    jr c, cur_hud_bb6
+    ld hl, (__aun_ram + 25)
+    ld de, (__aun_ram + 33)
+    and a
+    sbc hl, de
+    ld (__aun_ram + 25), hl
+    ld hl, (__aun_ram + 35)
+    ex de, hl
+    ld hl, (__aun_ram + 27)
+    sbc hl, de
+    ex de, hl
+    ld (__aun_ram + 27), de
+    inc c
+    jr cur_hud_bb4
+cur_hud_bb6:
+    ld a, c
+    ld (0x9000), a
+    ld de, 0x0004
+    add iy, de
+    djnz cur_hud_bb1
+    ret ; @live=
+";
+    let opt = optimize_asm(asm);
+    assert_eq!(
+        opt.matches("sbc hl, de").count(),
+        2,
+        "expected u32 compare-and-subtract with `and a` and direct fallthrough fused:\n{opt}"
+    );
+    assert!(
+        opt.contains("ld (__aun_ram + 25), de") && opt.contains("ld (__aun_ram + 27), hl"),
+        "expected fused stores via push hl / pop de:\n{opt}"
+    );
+}
