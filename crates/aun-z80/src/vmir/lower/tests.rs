@@ -851,3 +851,121 @@ fn isel_non_escaping_addr_local_const16_store_ind_and_lazy_mem_param() {
         compiled.vmir.blocks[0].insts
     );
 }
+
+#[test]
+fn phys_liveness_omits_dead_dec_hl_and_emit_order_inlines_if_body() {
+    // 1. After `eliminate_redundant_moves` deletes a same-register `Mov16`, an orphaned `v_alias`
+    //    allocated to `HL` used in `bb1` must NOT poison `LoadInd16` in `bb0` into emitting a
+    //    dead `dec hl` when `bb0` overwrites `HL` immediately afterwards.
+    let mut f = VmirFunction::new(201, "phys_live", "phys_live");
+    let ptr = f.new_vreg(RegClass::Hl16);
+    let val = f.new_vreg(RegClass::Gpr16);
+    let dead_alias = f.new_vreg(RegClass::Hl16); // simulates deleted same-reg Mov16 dst
+    let next_hl = f.new_vreg(RegClass::Hl16);
+    let acc0 = f.new_vreg(RegClass::Acc8);
+    let shift_lo = f.new_vreg(RegClass::Gpr8);
+    f.allocated.insert(ptr, PhysLoc::Reg16(PhysReg16::HL));
+    f.allocated.insert(val, PhysLoc::Reg16(PhysReg16::DE));
+    f.allocated
+        .insert(dead_alias, PhysLoc::Reg16(PhysReg16::HL));
+    f.allocated.insert(next_hl, PhysLoc::Reg16(PhysReg16::HL));
+    f.allocated.insert(acc0, PhysLoc::Reg8(PhysReg8::A));
+    f.allocated.insert(shift_lo, PhysLoc::Reg8(PhysReg8::C));
+    f.blocks = vec![
+        VmirBlock {
+            id: VBlockId(0),
+            label: None,
+            insts: vec![
+                VmirInst::Const16 {
+                    dst: ptr,
+                    val: SymExpr::Addr(0xC000),
+                },
+                VmirInst::LoadInd16 {
+                    dst: val,
+                    base: ptr,
+                    disp: 0,
+                },
+                // Overwrites HL immediately; also verifies `Const8(A, 0)` -> `xor a` across Add16; Rla; Sla.
+                VmirInst::Const16 {
+                    dst: next_hl,
+                    val: SymExpr::Addr(0xC010),
+                },
+                VmirInst::Const8 { dst: acc0, val: 0 },
+                VmirInst::Add16 {
+                    dst: next_hl,
+                    lhs: next_hl,
+                    rhs: next_hl,
+                },
+                VmirInst::Rla {
+                    dst: acc0,
+                    src: acc0,
+                },
+                VmirInst::Shift8 {
+                    op: ShiftOp::Sla,
+                    dst: shift_lo,
+                    src: shift_lo,
+                },
+            ],
+            term: VmirTerm::Jump(VBlockId(1)),
+        },
+        VmirBlock {
+            id: VBlockId(1),
+            label: None,
+            insts: vec![],
+            term: VmirTerm::Ret {
+                cond: None,
+                vals: vec![(dead_alias, PhysLoc::Reg16(PhysReg16::HL))],
+            },
+        },
+    ];
+    let mut asm = LirEmission::new();
+    lower_vmir_to_lir(&f, &HashMap::new(), &mut asm).expect("lower");
+    let text = asm.into_text();
+    assert!(
+        !text.contains("dec hl"),
+        "dead HL across LoadInd16 must not emit dec hl even with orphaned same-reg alias:\n{text}"
+    );
+    assert!(
+        text.contains("xor a"),
+        "Const8(A, 0) before Add16; Rla; Sla must lower to xor a:\n{text}"
+    );
+
+    // 2. Single-arm `if (cond) { body } merge`: `compute_vmir_emit_order` must place `body`
+    //    (forward in-degree 1 -> 0 after entry) before `merge` (in-degree 2 -> 1).
+    let mut g = VmirFunction::new(202, "if_order", "if_order");
+    let a = g.new_vreg(RegClass::Acc8);
+    g.blocks = vec![
+        VmirBlock {
+            id: VBlockId(0),
+            label: None,
+            insts: vec![],
+            term: VmirTerm::CondJump {
+                cond: Cond::NZ,
+                then_bb: VBlockId(1),
+                else_bb: VBlockId(2),
+            },
+        },
+        VmirBlock {
+            id: VBlockId(1),
+            label: None,
+            insts: vec![VmirInst::Const8 { dst: a, val: 1 }],
+            term: VmirTerm::Jump(VBlockId(2)),
+        },
+        VmirBlock {
+            id: VBlockId(2),
+            label: None,
+            insts: vec![],
+            term: VmirTerm::Ret {
+                cond: None,
+                vals: vec![],
+            },
+        },
+    ];
+    let vcfg = VmirCfg::build(&g);
+    let order = compute_vmir_emit_order(&g, &vcfg);
+    assert_eq!(
+        order,
+        vec![0, 1, 2],
+        "single-arm if body must precede merge"
+    );
+}

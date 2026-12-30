@@ -475,3 +475,139 @@ fn gpr8_avoids_stealing_sole_surviving_pair_of_uncolored_bcde16() {
     assert_eq!(f.allocated[&de], PhysLoc::Reg16(PhysReg16::DE));
     assert_eq!(f.allocated[&nb_lo], PhysLoc::Reg8(PhysReg8::C));
 }
+
+#[test]
+fn gpr8_avoids_hl_for_ptr16_and_aligns_pair_halves() {
+    // 1. Loop-carried 8-bit counter interfering with `DE` and `Ptr16` must choose `C`/`B`
+    //    rather than stealing `H`/`L` and pushing the `Ptr16` store into `IX`.
+    let mut f = VmirFunction::new(106, "hl_protect", "hl_protect");
+    let iv = f.new_vreg(RegClass::Gpr8);
+    let base = f.new_vreg(RegClass::BcDe16);
+    let ptr = f.new_vreg(RegClass::Ptr16);
+    let val = f.new_vreg(RegClass::Acc8);
+    let ret = f.new_vreg(RegClass::Fixed8(PhysReg8::A));
+    f.blocks = vec![
+        VmirBlock {
+            id: VBlockId(0),
+            label: None,
+            insts: vec![
+                VmirInst::Const8 { dst: iv, val: 0 },
+                VmirInst::Const16 {
+                    dst: base,
+                    val: SymExpr::Addr(0xC000),
+                },
+            ],
+            term: VmirTerm::Jump(VBlockId(1)),
+        },
+        VmirBlock {
+            id: VBlockId(1),
+            label: None,
+            insts: vec![
+                VmirInst::Const16 {
+                    dst: ptr,
+                    val: SymExpr::Addr(0xC010),
+                },
+                VmirInst::Add16 {
+                    dst: ptr,
+                    lhs: ptr,
+                    rhs: base,
+                },
+                VmirInst::Mov8 { dst: val, src: iv },
+                VmirInst::StoreInd8 {
+                    base: ptr,
+                    disp: 0,
+                    src: VOp8::VReg(val),
+                },
+                VmirInst::Inc8 { dst: iv, src: iv },
+                VmirInst::Alu8 {
+                    op: AluOp8::Cp,
+                    dst: None,
+                    lhs: val,
+                    rhs: VOp8::Imm(4),
+                },
+            ],
+            term: VmirTerm::CondJump {
+                cond: Cond::C,
+                then_bb: VBlockId(1),
+                else_bb: VBlockId(2),
+            },
+        },
+        VmirBlock {
+            id: VBlockId(2),
+            label: None,
+            insts: vec![VmirInst::Mov8 { dst: ret, src: iv }],
+            term: VmirTerm::Ret {
+                cond: None,
+                vals: vec![(ret, PhysLoc::Reg8(PhysReg8::A))],
+            },
+        },
+    ];
+    let cfg = RegAllocConfig {
+        has_index_regs: true,
+        reserved_ix: false,
+        save_ix_if_used: true,
+        reserved_iy: false,
+        save_iy_if_used: true,
+        allowed_shadow_mask: RegMask::NONE,
+    };
+    let stats = allocate_vregs(&mut f, &cfg).expect("alloc");
+    assert_eq!(stats.spills, 0);
+    assert_eq!(
+        f.allocated[&ptr],
+        PhysLoc::Reg16(PhysReg16::HL),
+        "Ptr16 must stay in HL, got {:?} (iv={:?}, base={:?})",
+        f.allocated[&ptr],
+        f.allocated[&iv],
+        f.allocated[&base]
+    );
+
+    // 2. PairSplit -> Shift8 -> PairJoin must align `hi`/`lo` to a legal `(hi, lo)` pair
+    //    (e.g. `(D, E)`), never reversed `(E, D)` which forbids `DE` and touches `BC`.
+    let mut g = VmirFunction::new(107, "pair_align", "pair_align");
+    let x_in = g.new_vreg(RegClass::Any16);
+    let hi = g.new_vreg(RegClass::Gpr8);
+    let lo = g.new_vreg(RegClass::Gpr8);
+    let out = g.new_vreg(RegClass::Gpr16);
+    g.entry_params = vec![(x_in, PhysLoc::Reg16(PhysReg16::DE))];
+    g.blocks = vec![VmirBlock {
+        id: VBlockId(0),
+        label: None,
+        insts: vec![
+            VmirInst::PairSplit { hi, lo, src: x_in },
+            VmirInst::Shift8 {
+                op: ShiftOp::Sra,
+                dst: hi,
+                src: hi,
+            },
+            VmirInst::Shift8 {
+                op: ShiftOp::Rr,
+                dst: lo,
+                src: lo,
+            },
+            VmirInst::Shift8 {
+                op: ShiftOp::Sra,
+                dst: hi,
+                src: hi,
+            },
+            VmirInst::Shift8 {
+                op: ShiftOp::Rr,
+                dst: lo,
+                src: lo,
+            },
+            VmirInst::PairJoin { dst: out, hi, lo },
+            VmirInst::StoreMem16 {
+                addr: SymExpr::Addr(0xC000),
+                src: out,
+            },
+        ],
+        term: VmirTerm::Ret {
+            cond: None,
+            vals: vec![],
+        },
+    }];
+    let stats2 = allocate_vregs(&mut g, &cfg).expect("alloc pair_align");
+    assert_eq!(stats2.spills, 0);
+    assert_eq!(g.allocated[&hi], PhysLoc::Reg8(PhysReg8::D));
+    assert_eq!(g.allocated[&lo], PhysLoc::Reg8(PhysReg8::E));
+    assert_eq!(g.allocated[&out], PhysLoc::Reg16(PhysReg16::DE));
+}

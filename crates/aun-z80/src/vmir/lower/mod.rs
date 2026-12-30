@@ -1,11 +1,16 @@
 //! Lowers an allocated, bank-switched [`VmirFunction`] + resolved *Uchiguri* frame addresses
 //! into pure typed [`LirEmission`].
 
-use super::liveness::{VmirCfg, VmirLiveness};
+mod analysis;
+
+use self::analysis::{
+    compute_block_entry_banks, compute_block_live_across_masks, compute_phys_reg_liveness,
+    compute_vmir_emit_order, flags_dead_after,
+};
+use super::liveness::VmirCfg;
 use super::*;
 use crate::lir::{LirEmission, LirInst, LirItem, LirRegion, Op8};
-use std::cmp::Reverse;
-use std::collections::{BTreeSet, BinaryHeap, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap};
 
 fn sym_with_offset(base: &SymExpr, delta: i16) -> SymExpr {
     if delta == 0 {
@@ -303,95 +308,6 @@ pub(crate) fn emit_vmir_compiled_fn_with_ctx(
     )
 }
 
-/// Orders reachable blocks in loop-depth-aware greedy fallthrough order (entry block `0` always
-/// first) so hot natural loop bodies stay contiguous with their headers/latches, `jr`/`djnz`
-/// branches stay in 8-bit range, and cold exits/traps sink out of line ($O((V + E) \log V)$).
-fn compute_vmir_emit_order(func: &VmirFunction, vcfg: &VmirCfg) -> Vec<usize> {
-    let nb = func.blocks.len();
-    if nb <= 1 {
-        return (0..nb).collect();
-    }
-    let mut rpo_pos = vec![usize::MAX; nb];
-    for (pos, &bi) in vcfg.rpo.iter().enumerate() {
-        rpo_pos[bi] = pos;
-    }
-    let is_trap: Vec<bool> = func
-        .blocks
-        .iter()
-        .map(|bb| matches!(bb.term, VmirTerm::Unreachable))
-        .collect();
-    let is_ret: Vec<bool> = func
-        .blocks
-        .iter()
-        .map(|bb| matches!(bb.term, VmirTerm::Ret { .. } | VmirTerm::Reti))
-        .collect();
-
-    let mut placed = vec![false; nb];
-    let mut order = Vec::with_capacity(vcfg.rpo.len());
-    // Ready queue of unplaced reachable blocks with >= 1 placed predecessor:
-    // priority = (!is_trap, loop_depth, !is_ret, Reverse(rpo_pos)).
-    let mut ready: BinaryHeap<(bool, u32, bool, Reverse<usize>, usize)> = BinaryHeap::new();
-    let mut cur = Some(0usize);
-    while let Some(bi) = cur {
-        placed[bi] = true;
-        order.push(bi);
-        for &si in &vcfg.succs[bi] {
-            if rpo_pos[si] != usize::MAX && !placed[si] {
-                ready.push((
-                    !is_trap[si],
-                    vcfg.loop_depth[si],
-                    !is_ret[si],
-                    Reverse(rpo_pos[si]),
-                    si,
-                ));
-            }
-        }
-        let next_avail = |id: VBlockId| -> Option<usize> {
-            vcfg.block_idx
-                .get(&id)
-                .copied()
-                .filter(|&ni| rpo_pos[ni] != usize::MAX && !placed[ni])
-        };
-        let pick_pair = |first: usize, second: usize| -> usize {
-            let key = |i: usize| (vcfg.loop_depth[i], !is_trap[i], !is_ret[i]);
-            if key(second) > key(first) {
-                second
-            } else {
-                first
-            }
-        };
-        let local_next = match func.blocks[bi].term {
-            VmirTerm::Jump(t) => next_avail(t),
-            VmirTerm::CondJump {
-                then_bb, else_bb, ..
-            } => match (next_avail(else_bb), next_avail(then_bb)) {
-                (Some(e), Some(t)) => Some(pick_pair(e, t)),
-                (a, b) => a.or(b),
-            },
-            VmirTerm::Djnz {
-                fallthrough,
-                target,
-                ..
-            } => match (next_avail(fallthrough), next_avail(target)) {
-                (Some(f), Some(t)) => Some(pick_pair(f, t)),
-                (a, b) => a.or(b),
-            },
-            VmirTerm::Ret { .. } | VmirTerm::Reti | VmirTerm::JpInd(_) | VmirTerm::Unreachable => {
-                None
-            }
-        };
-        cur = local_next.or_else(|| {
-            while let Some((_, _, _, _, cand)) = ready.pop() {
-                if !placed[cand] {
-                    return Some(cand);
-                }
-            }
-            None
-        });
-    }
-    order
-}
-
 /// Computes exact `@live=` annotation for `VmirTerm::Ret`: all allocated return value registers
 /// plus any main 8-bit registers preserved by WPO-IPRA (`!func.clobber_mask.contains(bit)`).
 fn vmir_ret_live_annot(func: &VmirFunction, vals: &[(VReg, PhysLoc)]) -> Option<Vec<Reg8>> {
@@ -418,138 +334,6 @@ fn vmir_ret_live_annot(func: &VmirFunction, vals: &[(VReg, PhysLoc)]) -> Option<
     regs.sort_unstable_by_key(|r| r.as_str());
     regs.dedup();
     Some(regs)
-}
-
-/// Returns `true` when CPU flags are provably dead immediately after `bb.insts[ii]` (bounded
-/// $O(1)$ local scan, allowing `Const8(A, 0)` to lower to 1-byte/4T `xor a` instead of `ld a, 0`).
-fn flags_dead_after(func: &VmirFunction, vcfg: &VmirCfg, bi: usize, ii: usize) -> bool {
-    const MAX_SCAN: usize = 32;
-    fn scan_block(
-        func: &VmirFunction,
-        vcfg: &VmirCfg,
-        bi: usize,
-        start_ii: usize,
-        allow_jump_follow: bool,
-        budget: &mut usize,
-    ) -> bool {
-        let bb = &func.blocks[bi];
-        for inst in &bb.insts[start_ii..] {
-            if *budget == 0 {
-                return false;
-            }
-            *budget -= 1;
-            match inst {
-                // Instructions that kill all condition flags (S, Z, H, P/V, N, C) without reading flags.
-                VmirInst::Alu8 {
-                    op:
-                        AluOp8::Add | AluOp8::Sub | AluOp8::And | AluOp8::Or | AluOp8::Xor | AluOp8::Cp,
-                    ..
-                }
-                | VmirInst::Neg { .. }
-                | VmirInst::Shift8 {
-                    op: ShiftOp::Sla | ShiftOp::Sra | ShiftOp::Srl | ShiftOp::Rlc | ShiftOp::Rrc,
-                    ..
-                }
-                | VmirInst::ClearCarry
-                | VmirInst::PopAf(_)
-                | VmirInst::Call { .. }
-                | VmirInst::CallInd { .. } => return true,
-                // Flag-transparent instructions (neither read nor write any CPU flag).
-                VmirInst::Mov8 { .. }
-                | VmirInst::Mov16 { .. }
-                | VmirInst::Const8 { .. }
-                | VmirInst::Const16 { .. }
-                | VmirInst::FrameAddr { .. }
-                | VmirInst::LoadFrame8 { .. }
-                | VmirInst::StoreFrame8 { .. }
-                | VmirInst::LoadFrame16 { .. }
-                | VmirInst::StoreFrame16 { .. }
-                | VmirInst::LoadMem8 { .. }
-                | VmirInst::StoreMem8 { .. }
-                | VmirInst::LoadMem16 { .. }
-                | VmirInst::StoreMem16 { .. }
-                | VmirInst::LoadInd8 { .. }
-                | VmirInst::StoreInd8 { .. }
-                | VmirInst::LoadInd16 { .. }
-                | VmirInst::StoreInd16 { .. }
-                | VmirInst::Inc16 { .. }
-                | VmirInst::Dec16 { .. }
-                | VmirInst::Set { .. }
-                | VmirInst::Res { .. }
-                | VmirInst::PairSplit { .. }
-                | VmirInst::PairJoin { .. }
-                | VmirInst::Push16(_)
-                | VmirInst::PushByte8(_)
-                | VmirInst::Pop16(_)
-                | VmirInst::Exx
-                | VmirInst::ExDeHl
-                | VmirInst::Di
-                | VmirInst::Ei
-                | VmirInst::Nop
-                | VmirInst::PortIn { .. }
-                | VmirInst::PortOut { .. }
-                | VmirInst::PortOutReg { .. } => continue,
-                // Flag readers, partial-flag writers, AF-bank switches, or barriers: stay conservative.
-                _ => return false,
-            }
-        }
-        match bb.term {
-            VmirTerm::Ret { cond: None, .. }
-            | VmirTerm::Reti
-            | VmirTerm::JpInd(_)
-            | VmirTerm::Unreachable => true,
-            VmirTerm::Jump(target) if allow_jump_follow => vcfg
-                .block_idx
-                .get(&target)
-                .copied()
-                .is_some_and(|ti| scan_block(func, vcfg, ti, 0, false, budget)),
-            _ => false,
-        }
-    }
-    let mut budget = MAX_SCAN;
-    scan_block(func, vcfg, bi, ii + 1, true, &mut budget)
-}
-
-fn compute_block_entry_banks(func: &VmirFunction, vcfg: &VmirCfg) -> Vec<(RegBank, RegBank)> {
-    let nb = func.blocks.len();
-    let mut entry = vec![(RegBank::Main, RegBank::Main); nb];
-    if !func.bank_switched || nb == 0 {
-        return entry;
-    }
-    let mut seen = vec![false; nb];
-    let mut wl = VecDeque::new();
-    seen[0] = true;
-    wl.push_back(0usize);
-    while let Some(bi) = wl.pop_front() {
-        let (mut af, mut gpr) = entry[bi];
-        for inst in &func.blocks[bi].insts {
-            match inst {
-                VmirInst::ExAf => {
-                    af = if af == RegBank::Main {
-                        RegBank::Alt
-                    } else {
-                        RegBank::Main
-                    };
-                }
-                VmirInst::Exx => {
-                    gpr = if gpr == RegBank::Main {
-                        RegBank::Alt
-                    } else {
-                        RegBank::Main
-                    };
-                }
-                _ => {}
-            }
-        }
-        for &si in &vcfg.succs[bi] {
-            if !seen[si] {
-                seen[si] = true;
-                entry[si] = (af, gpr);
-                wl.push_back(si);
-            }
-        }
-    }
-    entry
 }
 
 struct InstLowerCtx {
@@ -1059,7 +843,11 @@ fn lower_vmir_to_lir_full(
             _ => false,
         })
     });
-    let liveness = has_hl_ind16.then(|| VmirLiveness::compute(func, &vcfg));
+    let phys_live_out: Vec<RegMask> = if has_hl_ind16 {
+        compute_phys_reg_liveness(func, &vcfg)
+    } else {
+        Vec::new()
+    };
     let entry_banks = if has_hl_ind16 {
         compute_block_entry_banks(func, &vcfg)
     } else {
@@ -1088,42 +876,8 @@ fn lower_vmir_to_lir_full(
                 ),
                 _ => false,
             });
-        let live_across_masks: Vec<RegMask> = if bb_has_hl_ind16 && let Some(ref liv) = liveness {
-            let mut masks = vec![RegMask::NONE; bb.insts.len()];
-            let mut live = liv.live_out[bi].clone();
-            bb.term.for_each_def(|v| {
-                live.remove(v.0 as usize);
-            });
-            bb.term.for_each_use(|v| {
-                live.insert(v.0 as usize);
-            });
-            for (ii, inst) in bb.insts.iter().enumerate().rev() {
-                if matches!(
-                    inst,
-                    VmirInst::LoadInd16 { .. } | VmirInst::StoreInd16 { .. }
-                ) {
-                    let skip_def = match *inst {
-                        VmirInst::LoadInd16 { dst, .. } => Some(dst.0 as usize),
-                        _ => None,
-                    };
-                    let mut m = RegMask::NONE;
-                    for vi in live.iter() {
-                        if skip_def != Some(vi)
-                            && let Some(&loc) = func.allocated.get(&VReg(vi as u32))
-                        {
-                            m = m.union(loc.mask());
-                        }
-                    }
-                    masks[ii] = m;
-                }
-                inst.for_each_def(|v| {
-                    live.remove(v.0 as usize);
-                });
-                inst.for_each_use(|v| {
-                    live.insert(v.0 as usize);
-                });
-            }
-            masks
+        let live_across_masks: Vec<RegMask> = if bb_has_hl_ind16 {
+            compute_block_live_across_masks(func, bi, phys_live_out[bi])
         } else {
             Vec::new()
         };
@@ -1258,7 +1012,9 @@ fn lower_vmir_to_lir_full(
                 let r = reg16_of(func, *v)?.base_lir();
                 asm.emit_instruction(LirInst::JpInd(r)).unwrap();
             }
-            VmirTerm::Unreachable => {}
+            VmirTerm::Unreachable => {
+                asm.emit_instruction(LirInst::Halt).unwrap();
+            }
         }
     }
 
@@ -1771,7 +1527,7 @@ fn lower_inst(
         VmirInst::PopAf(_) => asm.emit_instruction(LirInst::Pop(Reg16::AF)).unwrap(),
         VmirInst::ClearCarry => asm
             .emit_instruction(LirInst::Alu8 {
-                op: AluOp8::And,
+                op: AluOp8::Or,
                 src: Op8::Reg(Reg8::A),
             })
             .unwrap(),
@@ -2426,5 +2182,4 @@ fn caller_may_hold_iy_across_call_to(
 }
 
 #[cfg(test)]
-#[path = "lower_tests.rs"]
 mod tests;

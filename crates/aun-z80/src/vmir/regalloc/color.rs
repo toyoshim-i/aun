@@ -8,6 +8,25 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::{HashMap, VecDeque};
 
 #[inline]
+fn pair_half_role_and_partner(r: PhysReg8) -> Option<(bool, PhysReg8)> {
+    match r {
+        PhysReg8::B => Some((true, PhysReg8::C)),
+        PhysReg8::C => Some((false, PhysReg8::B)),
+        PhysReg8::D => Some((true, PhysReg8::E)),
+        PhysReg8::E => Some((false, PhysReg8::D)),
+        PhysReg8::H => Some((true, PhysReg8::L)),
+        PhysReg8::L => Some((false, PhysReg8::H)),
+        PhysReg8::BAlt => Some((true, PhysReg8::CAlt)),
+        PhysReg8::CAlt => Some((false, PhysReg8::BAlt)),
+        PhysReg8::DAlt => Some((true, PhysReg8::EAlt)),
+        PhysReg8::EAlt => Some((false, PhysReg8::DAlt)),
+        PhysReg8::HAlt => Some((true, PhysReg8::LAlt)),
+        PhysReg8::LAlt => Some((false, PhysReg8::HAlt)),
+        _ => None,
+    }
+}
+
+#[inline]
 fn is_gpr16_only_class(c: RegClass) -> bool {
     matches!(
         c,
@@ -661,6 +680,7 @@ pub(super) fn color_graph(
     // Precompute bundle stats for deterministic priority ordering.
     let mut b_weight: Vec<u64> = vec![0; nv];
     let mut b_max_depth: Vec<u32> = vec![0; nv];
+    let mut b_is_multi_block: Vec<bool> = vec![false; nv];
     let mut b_hint: Vec<Option<PhysLoc>> = vec![None; nv];
     let mut b_remat: Vec<bool> = vec![false; nv];
     let mut b_unspillable: Vec<bool> = vec![false; nv];
@@ -672,6 +692,7 @@ pub(super) fn color_graph(
     for &r in &roots {
         let mut w = 0u64;
         let mut max_d = 0u32;
+        let mut any_multi_block = false;
         let mut hint = None;
         let mut all_remat = true;
         let mut any_unspillable = false;
@@ -680,6 +701,7 @@ pub(super) fn color_graph(
         for &m in &members[r] {
             w = w.saturating_add(vreg_eff_weight[m]);
             max_d = max_d.max(b_vreg_max_depth[m]);
+            any_multi_block |= is_multi_block[m];
             if hint.is_none() {
                 hint = func.vregs[m].hint;
             }
@@ -707,6 +729,7 @@ pub(super) fn color_graph(
         b_neighbors[r] = nvec;
         b_weight[r] = w;
         b_max_depth[r] = max_d;
+        b_is_multi_block[r] = any_multi_block;
         b_remat[r] = all_remat && !any_unspillable;
         b_unspillable[r] = all_unspillable;
         b_is_const16[r] = all_const16 && !members[r].is_empty();
@@ -993,7 +1016,8 @@ pub(super) fn color_graph(
     let priority_score = |r: usize| -> u64 {
         let w = b_weight[r].max(1);
         let adj_w = if b_remat[r] { (w / 4).max(1) } else { w };
-        adj_w.saturating_mul(100) / ((b_deg[r] as u64).isqrt() + 1)
+        let depth_boost = 1u64 << b_max_depth[r].min(4);
+        adj_w.saturating_mul(100).saturating_mul(depth_boost) / ((b_deg[r] as u64).isqrt() + 1)
     };
     roots.sort_by(|&a, &b| {
         let ua = !b_unspillable[a];
@@ -1244,6 +1268,7 @@ pub(super) fn color_graph(
         let mut uncolored_blocked_16 = RegMask::NONE;
         let mut uncolored_blocked_8 = RegMask::NONE;
         let mut fatal_for_uncolored_16 = RegMask::NONE;
+        let mut uncolored_hl_pressure_w = 0u64;
         let mut uncolored_has_16 = false;
         let mut uncolored_has_8 = false;
         if matches!(
@@ -1256,7 +1281,16 @@ pub(super) fn color_graph(
                     if b_class[u].width() == VRegWidth::W16 {
                         uncolored_has_16 = true;
                         uncolored_blocked_16 = uncolored_blocked_16.union(expand_to_pair_mask(f));
-                        if matches!(b_class[u], RegClass::BcDe16 | RegClass::Gpr16) {
+                        if b_class[r].width() == VRegWidth::W8
+                            && (matches!(b_class[u], RegClass::Hl16 | RegClass::Ptr16)
+                                || hl_mem16_w[u] > 0)
+                        {
+                            uncolored_hl_pressure_w =
+                                uncolored_hl_pressure_w.saturating_add(b_weight[u].max(1));
+                        }
+                        if matches!(b_class[u], RegClass::BcDe16 | RegClass::Gpr16)
+                            && b_max_depth[u] >= b_max_depth[r]
+                        {
                             let mut sole: Option<RegMask> = None;
                             let mut count = 0u8;
                             for &uc in candidates_for_class(b_class[u], cfg, false).iter() {
@@ -1310,6 +1344,14 @@ pub(super) fn color_graph(
                 // just to win a copy-affinity move.
                 score -= 200_000;
             }
+            // Protect `HL` when 8-bit bundles interfere with uncolored `Hl16`/`Ptr16`/direct-mem16
+            // neighbors so loop-carried 8-bit scalars prefer free `C`/`B` over stealing `H`/`L`
+            // and forcing array/pointer ops into `IX`/`IY`.
+            if uncolored_hl_pressure_w > 0
+                && matches!(cand, PhysLoc::Reg8(PhysReg8::H | PhysReg8::L))
+            {
+                score -= (uncolored_hl_pressure_w.min(1000) as i64) * 40;
+            }
             let is_outer_carried = bank_plan
                 .as_ref()
                 .is_some_and(|p| p.outer_carried_shadow.contains(&r))
@@ -1324,10 +1366,29 @@ pub(super) fn color_graph(
                 }
             }
             // Direct 16-bit memory encoding bonus: `ld hl,(nn)`/`ld (nn),hl` = 16T/3B vs
-            // `ED`-prefixed `DE`/`BC` = 20T/4B.
-            if matches!(cand, PhysLoc::Reg16(PhysReg16::HL | PhysReg16::HLAlt)) && hl_mem16_w[r] > 0
+            // `ED`-prefixed `DE`/`BC` = 20T/4B. Skip when feeding a `BcDe16` copy consumer so
+            // spill reloads do not steal `HL` from an adjacent `Add16`/`SbcHl` operand.
+            if matches!(cand, PhysLoc::Reg16(PhysReg16::HL | PhysReg16::HLAlt))
+                && hl_mem16_w[r] > 0
+                && !copy_aff[r]
+                    .iter()
+                    .any(|&(n, _)| b_class[n] == RegClass::BcDe16)
             {
                 score += (hl_mem16_w[r].min(1000) as i64) * 25;
+            }
+            // Keep single-block transient `Ptr16` pointers in `HL` rather than stealing `IX`/`IY`
+            // from an uncolored loop-carried multi-block pointer neighbor.
+            if is_idx_loc(cand)
+                && b_class[r] == RegClass::Ptr16
+                && !b_is_multi_block[r]
+                && b_neighbors[r].iter().any(|&u| {
+                    root_color[u].is_none()
+                        && b_is_multi_block[u]
+                        && b_is_ind_base[u]
+                        && matches!(b_class[u], RegClass::Index16 | RegClass::Ptr16)
+                })
+            {
+                score -= 50_000;
             }
             // Reuse-already-interfering-color tiebreaker for `BcDe16`/`Gpr8`/`Any8`.
             if cand.gpr_bank() == Some(RegBank::Main) {
@@ -1414,6 +1475,43 @@ pub(super) fn color_graph(
                     } else if cand == PhysLoc::Reg8(ph) {
                         score -= bonus;
                     }
+                } else if root_color[rp].is_none()
+                    && rhi != rlo
+                    && let PhysLoc::Reg8(cr) = cand
+                    && let Some((is_hi, _)) = pair_half_role_and_partner(cr)
+                {
+                    // When `rp` is not colored yet, align `rhi` to a high half (`B`/`D`/`H`) and
+                    // `rlo` to the matching low half (`C`/`E`/`L`) so `pair_legality_ok` never
+                    // rejects the natural 16-bit pair due to reversed `(E, D)` assignment.
+                    if r == rhi {
+                        if let Some(PhysLoc::Reg8(sib)) = root_color[rlo]
+                            && let Some((sib_hi, partner)) = pair_half_role_and_partner(sib)
+                        {
+                            if !sib_hi && cr == partner {
+                                score += bonus;
+                            } else if !is_hi {
+                                score -= bonus / 2;
+                            }
+                        } else if is_hi {
+                            score += bonus / 4;
+                        } else {
+                            score -= bonus / 4;
+                        }
+                    } else if r == rlo {
+                        if let Some(PhysLoc::Reg8(sib)) = root_color[rhi]
+                            && let Some((sib_hi, partner)) = pair_half_role_and_partner(sib)
+                        {
+                            if sib_hi && cr == partner {
+                                score += bonus;
+                            } else if is_hi {
+                                score -= bonus / 2;
+                            }
+                        } else if !is_hi {
+                            score += bonus / 4;
+                        } else {
+                            score -= bonus / 4;
+                        }
+                    }
                 }
             }
             // Bank-cohesive temporal & loop-partitioning scoring (active only when shadow regs
@@ -1485,13 +1583,10 @@ pub(super) fn color_graph(
                     score -= if bank_plan.is_some() { 1_200 } else { 3_000 };
                 }
             }
-            if !matches_colored_idx_copy
-                && bank_plan.is_some()
-                && is_idx_loc(cand)
-                && b_class[r] != RegClass::Index16
-            {
+            if !matches_colored_idx_copy && is_idx_loc(cand) && b_class[r] != RegClass::Index16 {
                 // Every non-indexed `(ix+0)`/`(iy+0)` (+12T, +2B) and `inc/dec ix|iy` (+4T, +1B)
-                // pays DD/FD prefix overhead relative to main/shadow GPR pairs (`(hl)/(de)/(bc)`).
+                // pays DD/FD prefix overhead relative to GPR pairs (`(hl)/(de)/(bc)`), in both
+                // shadow-enabled and `--no-shadow-regs` modes.
                 score -= (b_weight[r].min(1000) as i64) * 80;
             }
             // Prefer HL/DE/BC over IX/IY for low-weight non-indexed pointers so one-shot
@@ -1544,7 +1639,11 @@ pub(super) fn color_graph(
             }
         };
         let spill_cost = |r: usize| -> u64 {
-            adj_weight(r).saturating_mul(100) / ((b_deg[r] as u64).isqrt() + 1)
+            let depth_boost = 1u64 << b_max_depth[r].min(4);
+            adj_weight(r)
+                .saturating_mul(100)
+                .saturating_mul(depth_boost)
+                / ((b_deg[r] as u64).isqrt() + 1)
         };
         let node_tier = |n: usize| -> u8 {
             if b_unspillable[n] {

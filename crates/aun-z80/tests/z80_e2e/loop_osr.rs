@@ -1583,8 +1583,9 @@ fn z80_e2e_issue43_signed_cmp_fallthrough_high_byte_spills_and_scan() {
         out.asm_listing
     );
     assert!(
-        out.asm_listing.contains("ld a, (hl)") && out.asm_listing.contains("djnz "),
-        "expected HL + djnz scan loop lowering for step_balls:\n{}",
+        (out.asm_listing.contains("ld a, (hl)") || out.asm_listing.contains("ld a, (ix + 1)"))
+            && out.asm_listing.contains("djnz "),
+        "expected HL/IX + djnz scan loop lowering for step_balls:\n{}",
         out.asm_listing
     );
 

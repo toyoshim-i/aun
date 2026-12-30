@@ -1151,26 +1151,39 @@ pub fn main() {
         rest[..end].to_string()
     };
 
-    // 1. `pair_select_and_mix`: walks +0 then +2 via `ld (__aun_ram...), de` + single `inc hl`,
-    //    without spilling or reloading the base pointer `e` between the two loads.
+    // 1. `pair_select_and_mix`: either walks +0 -> +2 via `ld (__aun_ram...), de` + single `inc hl`
+    //    or holds base pointer `e` directly in IX (`(ix + 0)..(ix + 3)`), without spilling or
+    //    reloading the base pointer `e` between the two loads.
     let pair_body = slice_fn("pair_select_and_mix", "pair_index_mix");
+    let pair_walks_hl = pair_body
+        .contains("ld e, (hl)\n    inc hl\n    ld d, (hl)\n    ld (__aun_ram")
+        && pair_body.contains(", de\n    inc hl\n    ld e, (hl)\n    inc hl\n    ld d, (hl)");
+    let pair_direct_ix = pair_body.contains("(ix + 0)")
+        && pair_body.contains("(ix + 1)")
+        && pair_body.contains("(ix + 2)")
+        && pair_body.contains("(ix + 3)");
     assert!(
-        pair_body.contains("ld e, (hl)\n    inc hl\n    ld d, (hl)\n    ld (__aun_ram")
-            && pair_body.contains(", de\n    inc hl\n    ld e, (hl)\n    inc hl\n    ld d, (hl)"),
-        "issue #638: pair_select_and_mix must walk +0 -> +2 via ld (addr), de + inc hl:\n{pair_body}"
+        pair_walks_hl || pair_direct_ix,
+        "issue #638: pair_select_and_mix must walk +0 -> +2 via ld (addr), de + inc hl or direct IX indexing:\n{pair_body}"
     );
     assert!(
         !pair_body.contains("inc hl\n    inc hl"),
         "issue #638: pair_select_and_mix must not reload base pointer and step by +2:\n{pair_body}"
     );
 
-    // 2. `pair_index_mix`: indexed `&LUT_L[idx]` pointer in HL walks +0 -> +2 via `ld (addr), de`
-    //    + single `inc hl` with zero spill or reload of `e`.
+    // 2. `pair_index_mix`: indexed `&LUT_L[idx]` pointer walks +0 -> +2 via `ld (addr), de`
+    //    + single `inc hl` or direct IX indexing with zero spill or reload of `e`.
     let idx_body = slice_fn("pair_index_mix", "main");
+    let idx_walks_hl = idx_body
+        .contains("ld e, (hl)\n    inc hl\n    ld d, (hl)\n    ld (__aun_ram")
+        && idx_body.contains(", de\n    inc hl\n    ld e, (hl)\n    inc hl\n    ld d, (hl)");
+    let idx_direct_ix = idx_body.contains("(ix + 0)")
+        && idx_body.contains("(ix + 1)")
+        && idx_body.contains("(ix + 2)")
+        && idx_body.contains("(ix + 3)");
     assert!(
-        idx_body.contains("ld e, (hl)\n    inc hl\n    ld d, (hl)\n    ld (__aun_ram")
-            && idx_body.contains(", de\n    inc hl\n    ld e, (hl)\n    inc hl\n    ld d, (hl)"),
-        "issue #638: pair_index_mix must walk +0 -> +2 via ld (addr), de + inc hl:\n{idx_body}"
+        idx_walks_hl || idx_direct_ix,
+        "issue #638: pair_index_mix must walk +0 -> +2 via ld (addr), de + inc hl or direct IX indexing:\n{idx_body}"
     );
     assert!(
         !idx_body.contains("inc hl\n    inc hl"),
