@@ -276,12 +276,23 @@ fn collect_value_types(program: &IrProgram, func: &IrFunction) -> HashMap<ValueI
         for inst in &bb.insts {
             match inst {
                 IrInst::ConstInt { dst, ty, .. }
-                | IrInst::BinOp { dst, ty, .. }
                 | IrInst::UnOp { dst, ty, .. }
                 | IrInst::LoadLocal { dst, ty, .. }
                 | IrInst::LoadPtr { dst, ty, .. }
                 | IrInst::Phi { dst, ty, .. } => {
                     tys.insert(*dst, ty.clone());
+                }
+                IrInst::BinOp { dst, op, ty, .. } => {
+                    let out_ty = match op {
+                        IrBinOp::Eq
+                        | IrBinOp::Ne
+                        | IrBinOp::Lt
+                        | IrBinOp::Le
+                        | IrBinOp::Gt
+                        | IrBinOp::Ge => IrType::Bool,
+                        _ => ty.clone(),
+                    };
+                    tys.insert(*dst, out_ty);
                 }
                 IrInst::ConstBool { dst, .. } => {
                     tys.insert(*dst, IrType::Bool);
