@@ -1216,8 +1216,10 @@ pub fn assemble_m68k(
     const MAX_RELAX_PASSES: usize = 64;
     let mut reloc_syms: HashSet<String> = HashSet::new();
     for st in &stmts {
-        if let Stmt::Label(name) = st {
-            reloc_syms.insert(name.clone());
+        if let Stmt::Label(name) = st
+            && !reloc_syms.insert(name.clone())
+        {
+            return Err(format!("duplicate m68k label `{name}`"));
         }
     }
 
@@ -1437,6 +1439,14 @@ pub fn assemble_m68k(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn duplicate_labels_fail_before_relaxation() {
+        assert!(
+            assemble_m68k("lp: nop\nlp: rts", 0, 65535, None)
+                .unwrap_err()
+                .contains("duplicate m68k label")
+        );
+    }
     use super::*;
 
     #[test]

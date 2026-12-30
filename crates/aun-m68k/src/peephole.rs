@@ -248,9 +248,28 @@ fn opt_chunk(chunk: &str) -> String {
     res
 }
 
+fn split_operands(s: &str) -> Option<(&str, &str)> {
+    let mut depth = 0usize;
+    let mut sep = None;
+    for (i, c) in s.bytes().enumerate() {
+        match c {
+            b'(' => depth += 1,
+            b')' => depth = depth.checked_sub(1)?,
+            b',' if depth == 0 => {
+                if sep.replace(i).is_some() {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    let i = sep?;
+    (depth == 0).then(|| (&s[..i], &s[i + 1..]))
+}
+
 fn parse_two_op<'a>(trimmed: &'a str, prefix: &str) -> Option<(&'a str, &'a str)> {
     let rest = trimmed.strip_prefix(prefix)?;
-    let (lhs, rhs) = rest.split_once(',')?;
+    let (lhs, rhs) = split_operands(rest)?;
     Some((lhs.trim(), rhs.trim()))
 }
 
@@ -354,7 +373,7 @@ fn parse_two_op_sized<'a>(
     let rest = trimmed.strip_prefix(base)?;
     for (pref, sz) in [(".b ", "b"), (".w ", "w"), (".l ", "l")] {
         if let Some(ops) = rest.strip_prefix(pref)
-            && let Some((lhs, rhs)) = ops.split_once(',')
+            && let Some((lhs, rhs)) = split_operands(ops)
         {
             return Some((sz, lhs.trim(), rhs.trim()));
         }
@@ -517,6 +536,15 @@ fn is_nz_only_consumer(next1: &str, next2: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::optimize_asm;
+    #[test]
+    fn indexed_operands_keep_internal_commas() {
+        assert_eq!(
+            super::parse_two_op("move.l 0(a3, d2.l), 4(a1,d0.w)", "move.l "),
+            Some(("0(a3, d2.l)", "4(a1,d0.w)"))
+        );
+        assert!(!optimize_asm("    move.b 0(a3, d2.l), d5\n    tst.b d5\n").contains("tst.b"));
+        assert!(optimize_asm("    moveq #0, d2\n    move.l 0(a3, d2.l), d2\n").contains("moveq"));
+    }
 
     #[test]
     fn folds_local_m68k_peephole_patterns_safely() {

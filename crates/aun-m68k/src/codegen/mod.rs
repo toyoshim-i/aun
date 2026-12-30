@@ -2,6 +2,7 @@
 //! and linking via `aun-m68k::asm` + `aun-link`.
 
 mod arith;
+mod inline_labels;
 mod mem;
 mod regalloc;
 mod runtime;
@@ -2335,7 +2336,8 @@ fn prepare_m68k_mir(program: &IrProgram, opts: &CompileOptions) -> aun_ir::pipel
 }
 
 pub fn compile(program: &IrProgram, opts: CompileOptions) -> Result<M68kOutput, String> {
-    let prog = prepare_m68k_mir(program, &opts);
+    let mut prog = prepare_m68k_mir(program, &opts);
+    inline_labels::scope_copies(prog.as_program_mut());
     let layout = compute_layout(&prog, opts.code_origin, opts.x68k_exec)?;
     let even_params = mem::compute_program_even_params(&prog, &layout);
     let mut cg = Codegen::new(&prog, &layout, &even_params, &opts);
