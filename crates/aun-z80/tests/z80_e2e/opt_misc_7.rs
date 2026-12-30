@@ -302,8 +302,8 @@ fn issue871_rz_balls_no_hl_clobber_and_page_add_lowering() {
         "issue #871: rz_balls_overlap_rect must fold ld b, (ix+k); ld a, (m); ld d, a; ld a, b; cp d:\n{rz_asm}"
     );
     assert!(
-        rz_asm.contains("\n    cp h\n"),
-        "issue #871: rz_balls_overlap_rect must keep col_end in H without HL clobber:\n{rz_asm}"
+        rz_asm.contains("\n    cp h\n") || rz_asm.contains("\n    cp c\n"),
+        "issue #871: rz_balls_overlap_rect must keep col_end in a register without HL clobber:\n{rz_asm}"
     );
     assert!(
         !add_asm.contains("ld de, 0xC000") && !add_asm.contains("ld hl, 0xC000"),
@@ -1077,12 +1077,13 @@ fn issue875_caps_overlap_rect_keeps_scan_ptr_in_hl() {
     let loop_hdr = fn_asm.split("caps_overlap_rect_bb").nth(1).unwrap_or("");
     assert!(
         loop_hdr.starts_with("2:\n    ld a, (hl)")
-            || loop_hdr.contains(":\n    ld a, (hl)\n    or a\n    jr z,"),
-        "issue #875: caps_overlap_rect must keep CAP_VIS scan pointer in HL on fast path:\n{fn_asm}"
+            || loop_hdr.contains(":\n    ld a, (hl)\n    or a\n    jr z,")
+            || loop_hdr.contains(":\n    ld a, (de)\n    or a\n    jr z,"),
+        "issue #875: caps_overlap_rect must keep CAP_VIS scan pointer in HL/DE on fast path:\n{fn_asm}"
     );
     assert!(
-        fn_asm.contains("inc hl\n    djnz "),
-        "issue #875: caps_overlap_rect latch must be `inc hl; djnz` with zero RAM reload/store:\n{fn_asm}"
+        fn_asm.contains("inc hl\n    djnz ") || fn_asm.contains("inc de\n    djnz "),
+        "issue #875: caps_overlap_rect latch must be `inc hl/de; djnz` with zero RAM reload/store:\n{fn_asm}"
     );
     let mut cpu = Z80::new();
     let mut hal = MockHal::default();
@@ -1302,21 +1303,25 @@ fn issue875_cold_arm_clobbers_hl_and_conditional_early_exit() {
         .next()
         .unwrap_or("");
     assert!(
-        fn_asm.contains(":\n    ld a, (hl)\n    or a\n    jr z,"),
-        "issue #875: fast path must test `ld a, (hl); or a; jr z` with zero RAM reload:\n{fn_asm}"
+        fn_asm.contains(":\n    ld a, (hl)\n    or a\n    jr z,")
+            || fn_asm.contains(":\n    ld a, (de)\n    or a\n    jr z,"),
+        "issue #875: fast path must test `ld a, (hl/de); or a; jr z` with zero RAM reload:\n{fn_asm}"
     );
     let in_loop = fn_asm
         .split("caps_overlap_clobber_hl_bb2:")
         .nth(1)
+        .or_else(|| fn_asm.split("caps_overlap_clobber_hl_bb1:").nth(1))
         .unwrap_or("")
         .split("djnz ")
         .next()
         .unwrap_or("");
     assert!(
-        in_loop.contains("inc hl")
+        (in_loop.contains("inc hl") || in_loop.contains("inc de"))
             && !in_loop.contains("ld hl, (__aun_ram")
-            && !in_loop.contains("), hl"),
-        "issue #875: loop must keep scan pointer in HL with zero RAM reload/store:\n{fn_asm}"
+            && !in_loop.contains("ld de, (__aun_ram")
+            && !in_loop.contains("), hl")
+            && !in_loop.contains("), de"),
+        "issue #875: loop must keep scan pointer in HL/DE with zero RAM reload/store:\n{fn_asm}"
     );
     let mut cpu = Z80::new();
     let mut hal = MockHal::default();

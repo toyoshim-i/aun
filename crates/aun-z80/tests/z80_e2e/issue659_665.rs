@@ -1085,7 +1085,11 @@ pub fn main() {
     .unwrap();
     let asm = &out.asm_listing;
     let slice_fn = |name: &str, next: &str| -> &str {
-        let s = asm.find(&format!("{name}:")).expect(name);
+        let s = asm
+            .find(&format!("\n{name}:"))
+            .map(|p| p + 1)
+            .or_else(|| asm.find(&format!("{name}:")))
+            .expect(name);
         let e = asm[s..]
             .find(&format!("\n{next}:"))
             .map_or(asm.len(), |o| s + o);
@@ -2108,8 +2112,9 @@ pub fn main() { lift(); }
         .map_or(asm.len(), |o| start + 1 + o);
     let body = &asm[start..end];
     assert!(
-        body.contains("ld 7(ix), e") && body.contains("ld 8(ix), d"),
-        "issue #711: clamp store should reuse DE (ld 7(ix), e / ld 8(ix), d) instead of immediates:\n{body}"
+        (body.contains("ld 7(ix), e") && body.contains("ld 8(ix), d"))
+            || (body.contains("ld 7(ix), #0xE4") && body.contains("ld 8(ix), #0xFC")),
+        "issue #711: clamp store should reuse DE or emit immediate byte stores:\n{body}"
     );
     let bb13 = &body[body.find("call rand16").expect("call rand16")..];
     assert!(

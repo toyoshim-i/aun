@@ -1150,6 +1150,7 @@ fn z80_e2e_static_struct_array_ix_promotion_bin_and_sdasz80() {
     let loop_asm = extract_fn(&out.asm_listing, "sum_ball_in_loop");
     let loop_body = loop_asm
         .split_once("sum_ball_in_loop_bb2:")
+        .or_else(|| loop_asm.split_once("sum_ball_in_loop_bb1:"))
         .map(|(_, b)| b)
         .unwrap_or(&loop_asm);
     assert!(

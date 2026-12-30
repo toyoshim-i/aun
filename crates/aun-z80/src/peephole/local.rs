@@ -77,6 +77,11 @@ pub(super) fn match_redundant_ex_de_hl(lines: &[LirLine], i: usize, limit: usize
 pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let label_pos = build_label_positions(&kinds);
+    let local_label_pos: HashMap<&str, usize> = label_pos
+        .iter()
+        .filter(|(k, _)| is_bb_label(k) || k.contains("_tail") || k.contains("_cmp_"))
+        .map(|(k, &v)| (k.as_str(), v))
+        .collect();
     let mut label_refs: HashMap<String, usize> = HashMap::new();
     for kind in &kinds {
         if let RuleKind::Inst { mnemonic, ops, .. } = kind
@@ -265,6 +270,80 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                         a_is_zero = next_a_is_zero;
                         changed = true;
                         i = ni + 1;
+                        continue;
+                    }
+                }
+
+                // Rule 2c: delete dead `ld a, imm` before `sbc a, a` (which computes `-C`
+                // independent of `A`'s input value), allowing intervening non-A-reading straight-
+                // line ops and `and a`/`or a` whose non-C flags are not read before `sbc a, a`.
+                if let LirItem::Inst(LirInst::Ld8 {
+                    dst: Reg8::A,
+                    src: crate::lir::Op8::Imm(_),
+                }) = &lines[i].item
+                {
+                    let a_reg = crate::lir::RegSet::r8(Reg8::A);
+                    let non_c_flags = crate::lir::FlagSet::ALL.without(crate::lir::FlagSet::C);
+                    let mut k = i + 1;
+                    let mut steps = 0usize;
+                    let mut saw_a_flag_op = false;
+                    let mut dead_before_sbc = false;
+                    while k < lines.len() && steps < 8 {
+                        if lines[k].is_barrier() {
+                            break;
+                        }
+                        match &kinds[k] {
+                            RuleKind::EmptyOrComment => {
+                                k += 1;
+                                continue;
+                            }
+                            RuleKind::Label(_) | RuleKind::Directive => break,
+                            RuleKind::Inst { inst, .. } => {
+                                steps += 1;
+                                if matches!(
+                                    inst,
+                                    LirInst::Alu8 {
+                                        op: crate::lir::AluOp8::Sbc,
+                                        src: crate::lir::Op8::Reg(Reg8::A),
+                                    }
+                                ) {
+                                    dead_before_sbc = true;
+                                    break;
+                                }
+                                let eff = inst.effects();
+                                if eff.is_reg_opaque()
+                                    || eff.flow != crate::lir::ControlFlow::Next
+                                    || eff.bank_switch == crate::lir::BankSwitch::Af
+                                {
+                                    break;
+                                }
+                                if saw_a_flag_op && eff.flags_read.intersects(non_c_flags) {
+                                    break;
+                                }
+                                if matches!(
+                                    inst,
+                                    LirInst::Alu8 {
+                                        op: crate::lir::AluOp8::And | crate::lir::AluOp8::Or,
+                                        src: crate::lir::Op8::Reg(Reg8::A),
+                                    }
+                                ) {
+                                    saw_a_flag_op = true;
+                                    k += 1;
+                                    continue;
+                                }
+                                if eff.reads.intersects(a_reg) || eff.writes.contains(a_reg) {
+                                    break;
+                                }
+                                if eff.flags_written.contains(non_c_flags) {
+                                    saw_a_flag_op = false;
+                                }
+                                k += 1;
+                            }
+                        }
+                    }
+                    if dead_before_sbc {
+                        changed = true;
+                        i += 1;
                         continue;
                     }
                 }
@@ -1587,6 +1666,93 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                         continue;
                     }
 
+                    // Rule 4c3: `ld de, (addr)|imm; ex de, hl` -> `ld hl, (addr)|imm` when `DE`
+                    // is dead after `ex de, hl` (-2B/-8T for mem, -1B/-4T for imm).
+                    if matches!(lines[ni].item, LirItem::Inst(LirInst::ExDeHl))
+                        && !lines[i + 1..ni].iter().any(|l| l.is_barrier())
+                        && let Some(repl_inst) = match &lines[i].item {
+                            LirItem::Inst(LirInst::Ld16Mem {
+                                dst: Reg16::DE,
+                                addr,
+                            }) => Some(LirInst::Ld16Mem {
+                                dst: Reg16::HL,
+                                addr: addr.clone(),
+                            }),
+                            LirItem::Inst(LirInst::Ld16Imm {
+                                dst: Reg16::DE,
+                                val,
+                            }) => Some(LirInst::Ld16Imm {
+                                dst: Reg16::HL,
+                                val: val.clone(),
+                            }),
+                            _ => None,
+                        }
+                        && liveness::is_dead_at(
+                            lines,
+                            &kinds,
+                            lines.len(),
+                            &local_label_pos,
+                            ni + 1,
+                            crate::lir::RegSet::r16(Reg16::DE),
+                            crate::lir::FlagSet::NONE,
+                        )
+                    {
+                        out.push(LirLine::from(repl_inst));
+                        for line in &lines[i + 1..ni] {
+                            out.push(line.clone());
+                        }
+                        changed = true;
+                        i = ni + 1;
+                        continue;
+                    }
+
+                    // Rule 4c4: `ex de, hl; ld h, d; ld l, e` -> `ld d, h; ld e, l` (and symmetric
+                    // `ex de, hl; ld d, h; ld e, l` -> `ld h, d; ld l, e`, in either byte order):
+                    // unconditionally equivalent (-1 B, -4 T).
+                    if matches!(lines[i].item, LirItem::Inst(LirInst::ExDeHl))
+                        && let Some(ni2) = next_non_comment(&kinds, ni + 1)
+                        && !lines[i + 1..ni2].iter().any(|l| l.is_barrier())
+                        && let (
+                            LirItem::Inst(LirInst::Ld8 {
+                                dst: d0,
+                                src: crate::lir::Op8::Reg(s0),
+                            }),
+                            LirItem::Inst(LirInst::Ld8 {
+                                dst: d1,
+                                src: crate::lir::Op8::Reg(s1),
+                            }),
+                        ) = (&lines[ni].item, &lines[ni2].item)
+                        && let Some((nd0, ns0, nd1, ns1)) = match ((*d0, *s0), (*d1, *s1)) {
+                            ((Reg8::H, Reg8::D), (Reg8::L, Reg8::E))
+                            | ((Reg8::L, Reg8::E), (Reg8::H, Reg8::D)) => {
+                                Some((Reg8::D, Reg8::H, Reg8::E, Reg8::L))
+                            }
+                            ((Reg8::D, Reg8::H), (Reg8::E, Reg8::L))
+                            | ((Reg8::E, Reg8::L), (Reg8::D, Reg8::H)) => {
+                                Some((Reg8::H, Reg8::D, Reg8::L, Reg8::E))
+                            }
+                            _ => None,
+                        }
+                    {
+                        for line in &lines[i + 1..ni] {
+                            out.push(line.clone());
+                        }
+                        out.push(LirLine::from(LirInst::Ld8 {
+                            dst: nd0,
+                            src: crate::lir::Op8::Reg(ns0),
+                        }));
+                        for line in &lines[ni + 1..ni2] {
+                            out.push(line.clone());
+                        }
+                        out.push(LirLine::from(LirInst::Ld8 {
+                            dst: nd1,
+                            src: crate::lir::Op8::Reg(ns1),
+                        }));
+                        changed = true;
+                        i = ni2 + 1;
+                        continue;
+                    }
+
                     // Rule 4e (#799): `push hl; ld l/h, src0; ld h/l, src1; ex de, hl; pop hl`
                     // -> `ld e/d, src0; ld d/e, src1` (-3 B, -25 T) when neither source reads H/L/D/E.
                     if let LirItem::Inst(LirInst::Push(Reg16::HL)) = &lines[i].item
@@ -2087,5 +2253,59 @@ fn is_a_and_flags_preserving_inst(kind: &RuleKind) -> bool {
                 && !src.eq_ignore_ascii_case("r")
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod t2c_local_tests {
+    use super::*;
+
+    fn run(src: &str) -> (String, bool) {
+        let ls = LirLine::parse_legacy_lines(&src.lines().map(str::to_string).collect::<Vec<_>>());
+        let (out, ch) = run_pass(&ls);
+        (
+            out.iter()
+                .map(LirLine::render_zilog)
+                .collect::<Vec<_>>()
+                .join("\n"),
+            ch,
+        )
+    }
+
+    #[test]
+    fn folds_ld_de_mem_ex_de_hl_when_de_dead() {
+        let (got, ch) = run("f:\n    ld de, (__aun_ram + 4)\n    ex de, hl\n    ret ; @live=h,l");
+        assert!(
+            ch && got.contains("ld hl, (__aun_ram + 4)") && !got.contains("ex de, hl"),
+            "{got}"
+        );
+        let (_, ch_live) =
+            run("f:\n    ld de, (__aun_ram + 4)\n    ex de, hl\n    ret ; @live=d,e,h,l");
+        assert!(!ch_live, "must preserve ex de, hl when DE is live");
+    }
+
+    #[test]
+    fn folds_ex_de_hl_pair_copy_back() {
+        let (got, ch) = run("f:\n    ex de, hl\n    ld h, d\n    ld l, e\n    ret");
+        assert!(
+            ch && got.contains("ld d, h\n    ld e, l") && !got.contains("ex de, hl"),
+            "{got}"
+        );
+    }
+
+    #[test]
+    fn deletes_dead_ld_a_imm_before_sbc_a_a() {
+        let (got, ch) =
+            run("f:\n    ld a, 1\n    and a\n    sbc hl, de\n    sbc a, a\n    and 1\n    ret");
+        assert!(
+            ch && !got.contains("ld a, 1") && got.contains("sbc a, a"),
+            "{got}"
+        );
+        let (kept, ch_z) =
+            run("f:\n    ld a, 1\n    or a\n    jr z, f_bb1\n    sbc a, a\nf_bb1:\n    ret");
+        assert!(
+            !ch_z && kept.contains("ld a, 1"),
+            "must keep ld a, 1 when Z is read:\n{kept}"
+        );
     }
 }

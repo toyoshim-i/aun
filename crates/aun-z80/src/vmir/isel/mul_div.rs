@@ -138,7 +138,7 @@ impl<'a> IselCtx<'a> {
         .min_by_key(|(d, neg)| score(d, *neg))
         .unwrap();
         let de = self.emit_mov16(RegClass::BcDe16, vl, insts);
-        let mut hl = self.emit_mov16(RegClass::Hl16, de, insts);
+        let mut hl = self.emit_mov16(RegClass::Hl16, vl, insts);
         for &d in digits[..digits.len() - 1].iter().rev() {
             hl = self.emit_add16_hl(hl, hl, insts);
             if d > 0 {
@@ -175,6 +175,91 @@ impl<'a> IselCtx<'a> {
         self.split_cur_block(insts, VmirTerm::Jump(sk_bb), sk_bb);
         self.emit_djnz_split(insts, cnt_b, lp_bb, done_bb);
         hl
+    }
+
+    fn emit_mul16_djnz16(
+        &mut self,
+        wide_v: VReg,
+        narrow_v: VReg,
+        insts: &mut Vec<VmirInst>,
+    ) -> VReg {
+        let (raw_hi, raw_lo) = self.emit_pair_split(narrow_v, insts);
+        let de = self.emit_mov16(RegClass::BcDe16, wide_v, insts);
+        // Pin `nb_hi` to Main `A` so `lp_bb` always enters in Main `AF` bank across `Sla; Rla`.
+        let nb_hi = self.emit_mov8(RegClass::Fixed8(PhysReg8::A), raw_hi, insts);
+        let nb_lo = self.emit_mov8(RegClass::Gpr8, raw_lo, insts);
+        let hl = self.emit_const16(RegClass::Hl16, 0, insts);
+        let cnt_b = self.emit_const8(RegClass::B8, 16, insts);
+        let [lp_bb, add_bb, sk_bb, done_bb] = self.alloc_vbids();
+        self.split_cur_block(insts, VmirTerm::Jump(lp_bb), lp_bb);
+        Self::emit_add16_inplace(hl, hl, insts);
+        insts.push(VmirInst::Shift8 {
+            op: ShiftOp::Sla,
+            dst: nb_lo,
+            src: nb_lo,
+        });
+        insts.push(VmirInst::Rla {
+            dst: nb_hi,
+            src: nb_hi,
+        });
+        self.emit_cond_split(insts, Cond::NC, sk_bb, add_bb, add_bb);
+        Self::emit_add16_inplace(hl, de, insts);
+        self.split_cur_block(insts, VmirTerm::Jump(sk_bb), sk_bb);
+        self.emit_djnz_split(insts, cnt_b, lp_bb, done_bb);
+        self.emit_mov16(RegClass::Any16, hl, insts)
+    }
+
+    fn should_inline_mul16(&self) -> bool {
+        let hot_speed = self.program.fn_opt_goal(self.func.id) == OptGoal::Speed
+            && (self.func.is_hot || self.fa.is_loop_hot || self.func.cycle_budget.is_some());
+        if hot_speed || self.func.cycle_budget.is_some() {
+            return true;
+        }
+        // Single-site mul16 (even under OptGoal::Size): inline 11-16B loop beats 3B call + 13-19B
+        // runtime helper in both size and speed.
+        let mut sites = 0usize;
+        for (fi, f) in self.program.functions.iter().enumerate() {
+            let size_goal =
+                self.program.fn_opt_goal(f.id) == OptGoal::Size && f.cycle_budget.is_none();
+            let f_hot_speed = !size_goal
+                && (f.is_hot
+                    || f.cycle_budget.is_some()
+                    || self.all_fns.get(fi).is_some_and(|fa| fa.is_loop_hot));
+            if f.is_test || f.blocks.is_empty() || f_hot_speed {
+                continue;
+            }
+            let consts: HashSet<ValueId> = f
+                .blocks
+                .iter()
+                .flat_map(|b| b.insts.iter())
+                .filter_map(|inst| match inst {
+                    IrInst::ConstInt { dst, .. } => Some(*dst),
+                    _ => None,
+                })
+                .collect();
+            for b in &f.blocks {
+                for inst in &b.insts {
+                    if let IrInst::BinOp {
+                        op: IrBinOp::Mul,
+                        mode,
+                        ty: IrType::Int(IntType::U16 | IntType::I16),
+                        lhs,
+                        rhs,
+                        ..
+                    } = inst
+                        && *mode != ArithMode::Saturating
+                        && !consts.contains(lhs)
+                        && !consts.contains(rhs)
+                    {
+                        sites += 1;
+                        if sites >= 2 {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
     }
 
     pub(super) fn lower_mul16(
@@ -248,9 +333,7 @@ impl<'a> IselCtx<'a> {
             }
         } else if narrow_bits <= 0x00FF {
             let (_, narrow_lo) = self.emit_pair_split(narrow_v, insts);
-            let hot_speed = self.program.fn_opt_goal(self.func.id) == OptGoal::Speed
-                && (self.func.is_hot || self.fa.is_loop_hot || self.func.cycle_budget.is_some());
-            if hot_speed {
+            if self.should_inline_mul16() {
                 self.emit_mul16_djnz_loop(wide_v, narrow_lo, 8, insts)
             } else {
                 let c = RegMask::A.union(RegMask::B).union(RegMask::HL);
@@ -271,15 +354,20 @@ impl<'a> IselCtx<'a> {
             let lo = self.rt1("__aun_mul8", &[(wl, R_A), (nl, R_E)], R_A, c, insts);
             let lo = self.emit_mov8(RegClass::Gpr8, lo, insts);
             self.emit_pair_join(lo, lo, insts)
+        } else if self.should_inline_mul16() {
+            self.emit_mul16_djnz16(wide_v, narrow_v, insts)
         } else {
             let c = RegMask::A.union(RegMask::BC).union(RegMask::HL);
-            self.rt1(
-                "__aun_mul16",
-                &[(wide_v, R_DE), (narrow_v, R_HL)],
-                R_HL,
-                c,
-                insts,
-            )
+            // Multiplication is commutative: avoid a 5-byte `DE <-> HL` swap when the operands'
+            // hints already align with `(HL, DE)` (e.g. ABI params `(a: u16 in HL, b: u16 in DE)`).
+            let swap_abi = self.vmir.vregs[wide_v.0 as usize].hint == Some(R_HL)
+                || self.vmir.vregs[narrow_v.0 as usize].hint == Some(R_DE);
+            let args = if swap_abi {
+                [(narrow_v, R_DE), (wide_v, R_HL)]
+            } else {
+                [(wide_v, R_DE), (narrow_v, R_HL)]
+            };
+            self.rt1("__aun_mul16", &args, R_HL, c, insts)
         };
         Some(ValBinding::VReg(out))
     }
@@ -508,30 +596,35 @@ impl<'a> IselCtx<'a> {
         Some(ValBinding::VReg(out))
     }
 
-    /// Emits bank-safe signed overflow clamping immediately after a P/V-setting instruction:
-    /// tests bit 7 of the wrapped result in `ovf_bb` (never relying on `S` across an edge) so
-    /// wrapped negative (bit 7 == 1, NZ) clamps to `MAX` and wrapped non-negative clamps to `MIN`.
+    /// Emits compact signed overflow clamping immediately after a P/V+S-setting instruction:
+    /// `jp po, done; ld res, MAX; jp m, done; inc res` (`ld hl/a, imm` preserves `S`, and `ovf_bb`
+    /// has a single `CondJump` predecessor so `shadow_bank` preserves its `AF` bank across the edge).
+    /// Wrapped negative (`S=1`, `M`) => positive overflow => keep `MAX`; wrapped non-negative
+    /// (`S=0`, `P`) => negative overflow => `inc MAX` => `MIN` (`0x80` / `0x8000`).
     pub(super) fn emit_signed_ovf_clamp(
         &mut self,
         res_vreg: VReg,
         w: VRegWidth,
         insts: &mut Vec<VmirInst>,
     ) {
-        let [ovf_bb, pos_bb, neg_bb, done_bb] = self.alloc_vbids();
+        let [ovf_bb, neg_bb, done_bb] = self.alloc_vbids();
         self.emit_cond_split(insts, Cond::PO, done_bb, ovf_bb, ovf_bb);
-        let sign_byte = match w {
-            VRegWidth::W8 => res_vreg,
-            VRegWidth::W16 => self.emit_pair_split(res_vreg, insts).0,
-        };
-        Self::emit_bit(7, sign_byte, insts);
-        self.emit_cond_split(insts, Cond::NZ, pos_bb, neg_bb, pos_bb);
-        let (max_v, min_v) = match w {
-            VRegWidth::W8 => (0x7F, 0x80),
-            VRegWidth::W16 => (0x7FFF, 0x8000),
+        let max_v = match w {
+            VRegWidth::W8 => 0x7F,
+            VRegWidth::W16 => 0x7FFF,
         };
         Self::emit_set_const(res_vreg, w, max_v, insts);
-        self.split_cur_block(insts, VmirTerm::Jump(done_bb), neg_bb);
-        Self::emit_set_const(res_vreg, w, min_v, insts);
+        self.emit_cond_split(insts, Cond::M, done_bb, neg_bb, neg_bb);
+        insts.push(match w {
+            VRegWidth::W8 => VmirInst::Inc8 {
+                dst: res_vreg,
+                src: res_vreg,
+            },
+            VRegWidth::W16 => VmirInst::Inc16 {
+                dst: res_vreg,
+                src: res_vreg,
+            },
+        });
         self.split_cur_block(insts, VmirTerm::Jump(done_bb), done_bb);
     }
 
@@ -1039,5 +1132,123 @@ impl<'a> IselCtx<'a> {
             insts.push(VmirInst::Pop16(pop));
         }
         Some(ValBinding::VReg(out))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lower_vmir_fn(src: &str, fn_name: &str, size_mode: bool) -> String {
+        let mut ir = aun_front::compile_str(0, src).expect("front");
+        ir.opt_goal = if size_mode {
+            aun_ir::OptGoal::Size
+        } else {
+            aun_ir::OptGoal::Speed
+        };
+        let prep_opts = aun_ir::pipeline::PrepareOptions::from_checks(
+            true, false, false, false, false, false, false,
+        );
+        let prep = aun_ir::pipeline::prepare(&ir, aun_ir::TargetArch::Z80, &prep_opts);
+        let prog = prep.as_program();
+        let analysis = crate::analysis::ProgramAnalysis::analyze_with_options(
+            prog,
+            &crate::CompileOptions::release(),
+        );
+        let (fi, func) = prog
+            .functions
+            .iter()
+            .enumerate()
+            .find(|(_, f)| f.name == fn_name)
+            .expect("fn");
+        let v_orig = lower_mir_to_vmir(
+            prog,
+            func,
+            &analysis.fns[fi],
+            &analysis.fns,
+            &analysis.fn_clobbers,
+            false,
+            false,
+        )
+        .expect("vmir");
+        let mut out_asm = String::new();
+        for (is_main, cfg) in [
+            (
+                true,
+                crate::vmir::regalloc::RegAllocConfig::main_only(true, false),
+            ),
+            (
+                false,
+                crate::vmir::regalloc::RegAllocConfig {
+                    has_index_regs: true,
+                    reserved_ix: false,
+                    save_ix_if_used: false,
+                    reserved_iy: false,
+                    save_iy_if_used: false,
+                    allowed_shadow_mask: RegMask::SHADOW_ALL,
+                },
+            ),
+        ] {
+            let mut v = v_orig.clone();
+            crate::vmir::opt::optimize_vmir_pre_alloc(&mut v, size_mode);
+            shadow_bank::allocate_and_switch(&mut v, &cfg).expect("alloc+switch");
+            crate::vmir::verify::verify_vmir(&v, true).expect("verify");
+            if is_main {
+                let (slot_offs, _) = liveness::pack_live_frame_slots(&v);
+                let frame_addrs: HashMap<FrameSlotId, SymExpr> = slot_offs
+                    .into_iter()
+                    .map(|(sid, off)| (sid, SymExpr::SymOffset("__aun_ram".into(), off as i16)))
+                    .collect();
+                let mut em = crate::lir::LirEmission::new();
+                crate::vmir::lower::lower_vmir_to_lir(&v, &frame_addrs, &mut em).expect("lower");
+                out_asm = crate::peephole::optimize_asm(&em.into_text());
+            }
+        }
+        out_asm
+    }
+
+    #[test]
+    fn mul16_inlines_single_site_and_speed_keeps_helper_multi_site_size_and_compact_sat_clamp() {
+        // Single-site mul16 inlines 16-iter djnz loop even under Size goal (no __aun_mul16 call).
+        let single_asm = lower_vmir_fn("pub fn m1(a: u16, b: u16) -> u16 { a *% b }", "m1", true);
+        assert!(
+            !single_asm.contains("call __aun_mul16")
+                && single_asm.contains("rla")
+                && single_asm.contains("djnz"),
+            "single-site VMIR mul16 should inline rla+djnz loop:\n{single_asm}"
+        );
+
+        // Multi-site mul16 under Size goal shares `__aun_mul16`.
+        let multi_asm = lower_vmir_fn(
+            "#[inline(never)] pub fn m1(a: u16, b: u16) -> u16 { a *% b }\n\
+             #[inline(never)] pub fn m2(a: u16, b: u16) -> u16 { (a +% 1u16) *% b }",
+            "m1",
+            true,
+        );
+        assert!(
+            multi_asm.contains("__aun_mul16"),
+            "multi-site Size VMIR mul16 should share __aun_mul16:\n{multi_asm}"
+        );
+
+        // Constant mul16 coalesces hl with vl (no `ex de, hl; ld h, d; ld l, e`).
+        let cmul_asm = lower_vmir_fn("pub fn m3(a: u16) -> u16 { a *% 3u16 }", "m3", false);
+        assert!(
+            !cmul_asm.contains("ex de, hl"),
+            "emit_mul16_const should coalesce hl with vl:\n{cmul_asm}"
+        );
+
+        // Compact signed saturating add clamp uses `jp/ret po` + `0x7FFF` + `jp/ret m` + `inc hl`.
+        let sat_asm = lower_vmir_fn(
+            "pub fn sadd(a: i16, b: i16) -> i16 { a +| b }",
+            "sadd",
+            false,
+        );
+        assert!(
+            (sat_asm.contains("ret po") || sat_asm.contains("jp po"))
+                && (sat_asm.contains("ret m") || sat_asm.contains("jp m"))
+                && sat_asm.contains("inc hl")
+                && !sat_asm.contains("bit 7"),
+            "signed saturating add should use compact PO/M/inc hl clamp:\n{sat_asm}"
+        );
     }
 }

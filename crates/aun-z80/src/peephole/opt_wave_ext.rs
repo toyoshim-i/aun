@@ -869,35 +869,37 @@ pub(super) fn fold_mem_inc_dec_to_hl(lines: &[LirLine]) -> (LineBuffer, bool) {
                 continue;
             }
 
-            // Form 1b (#987): `ld a, (ix|iy+d); inc/dec a; ld (ix|iy+d), a` -> `inc/dec (ix|iy+d)`
-            // (7B/42T -> 3B/23T when A is dead, or 6B/42T with trailing `ld a, (ix|iy+d)` if A is live).
+            // Form 1b (#987): `ld r, (ix|iy+d); inc/dec r; ld (ix|iy+d), r` -> `inc/dec (ix|iy+d)`
+            // for any 8-bit GPR `r` (7B/42T -> 3B/23T when `r` is dead, or 6B/42T with trailing
+            // `ld r, (ix|iy+d)` if `r` is live).
             if let Some(LirInst::Ld8 {
-                dst: Reg8::A,
+                dst: reg,
                 src: Op8::Indexed(idx_reg, disp),
             }) = inst_of(&lines[i])
                 && let Some(i1) = next_clean_inst(lines, &kinds, i + 1, fn_e)
                 && let Some(is_inc) = match inst_of(&lines[i1]) {
-                    Some(LirInst::Inc8(Op8::Reg(Reg8::A))) => Some(true),
-                    Some(LirInst::Dec8(Op8::Reg(Reg8::A))) => Some(false),
+                    Some(LirInst::Inc8(Op8::Reg(r))) if r == reg => Some(true),
+                    Some(LirInst::Dec8(Op8::Reg(r))) if r == reg => Some(false),
                     _ => None,
                 }
                 && let Some(i2) = next_clean_inst(lines, &kinds, i1 + 1, fn_e)
                 && let Some(LirInst::LdInd8 {
                     reg: st_reg,
                     disp: st_disp,
-                    src: Op8::Reg(Reg8::A),
+                    src: Op8::Reg(st_r),
                 }) = inst_of(&lines[i2])
                 && *st_reg == *idx_reg
                 && *st_disp == *disp
+                && st_r == reg
             {
                 let op8 = Op8::Indexed(*idx_reg, *disp);
-                let a_dead = is_dead_at(
+                let r_dead = is_dead_at(
                     lines,
                     &kinds,
                     fn_e,
                     &label_pos,
                     i2 + 1,
-                    RegSet::r8(Reg8::A),
+                    RegSet::r8(*reg),
                     FlagSet::NONE,
                 );
                 out.push(LirLine::from(if is_inc {
@@ -905,9 +907,9 @@ pub(super) fn fold_mem_inc_dec_to_hl(lines: &[LirLine]) -> (LineBuffer, bool) {
                 } else {
                     LirInst::Dec8(op8)
                 }));
-                if !a_dead {
+                if !r_dead {
                     out.push(LirLine::from(LirInst::Ld8 {
-                        dst: Reg8::A,
+                        dst: *reg,
                         src: op8,
                     }));
                 }
@@ -1602,6 +1604,20 @@ live_hl_ind:
         assert!(
             changed_lhi && got_lhi.contains("inc (hl)\n    ret"),
             "issue #640: Form 1 preserves HL and must still fold when HL is live:\n{got_lhi}"
+        );
+
+        // 5. Form 1b generalized to arbitrary GPR8 (`c`, `e`, etc.) on `(ix|iy+d)`:
+        let gpr_ix = "\
+gpr_ix:
+    ld c, (ix + 2)
+    inc c
+    ld (ix + 2), c
+    ret ; @live=-
+";
+        let (got_ix, ch_ix) = run_fold(gpr_ix);
+        assert!(
+            ch_ix && got_ix.contains("inc (ix + 2)\n    ret") && !got_ix.contains("ld c,"),
+            "Form 1b must fold dead GPR8 indexed inc/dec:\n{got_ix}"
         );
     }
 }

@@ -1776,7 +1776,8 @@ fn z80_e2e_issue551_ix_store_forward_bit_extract_and_dense_jump_table() {
         .join("\n");
     assert!(
         ((hit_asm.contains("srl a") && hit_asm.contains("rla"))
-            || (hit_asm.contains("srl c") && hit_asm.contains("and 0x01")))
+            || ((hit_asm.contains("srl c") || hit_asm.contains("srl e"))
+                && hit_asm.contains("and 0x01")))
             && !hit_asm.contains("__aun_ram"),
         "expected compact register bit extraction with zero RAM spills in on_target_hit:\n{hit_asm}"
     );

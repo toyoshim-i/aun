@@ -487,6 +487,32 @@ impl<'a> IselCtx<'a> {
         volatile: bool,
         insts: &mut Vec<VmirInst>,
     ) -> (VReg, VReg) {
+        if self.can_use_index
+            && matches!(
+                self.vmir.vregs[base.0 as usize].class,
+                RegClass::Index16 | RegClass::Fixed16(PhysReg16::IX | PhysReg16::IY)
+            )
+        {
+            let lo = self.vmir.new_vreg(RegClass::Gpr16);
+            let hi = self.vmir.new_vreg(RegClass::Gpr16);
+            if volatile {
+                insts.push(VmirInst::VolatileBegin);
+            }
+            insts.push(VmirInst::LoadInd16 {
+                dst: lo,
+                base,
+                disp: 0,
+            });
+            insts.push(VmirInst::LoadInd16 {
+                dst: hi,
+                base,
+                disp: 2,
+            });
+            if volatile {
+                insts.push(VmirInst::VolatileEnd);
+            }
+            return (lo, hi);
+        }
         let p0 = self.w32_mov16(RegClass::Ptr16, base, insts);
         let b0 = self.vmir.new_vreg(RegClass::Gpr8);
         let p1 = self.vmir.new_vreg(RegClass::Ptr16);
@@ -646,6 +672,30 @@ impl<'a> IselCtx<'a> {
         volatile: bool,
         insts: &mut Vec<VmirInst>,
     ) {
+        if self.can_use_index
+            && matches!(
+                self.vmir.vregs[base.0 as usize].class,
+                RegClass::Index16 | RegClass::Fixed16(PhysReg16::IX | PhysReg16::IY)
+            )
+        {
+            if volatile {
+                insts.push(VmirInst::VolatileBegin);
+            }
+            insts.push(VmirInst::StoreInd16 {
+                base,
+                disp: 0,
+                src: lo,
+            });
+            insts.push(VmirInst::StoreInd16 {
+                base,
+                disp: 2,
+                src: hi,
+            });
+            if volatile {
+                insts.push(VmirInst::VolatileEnd);
+            }
+            return;
+        }
         let (b1, b0) = self.emit_pair_split(lo, insts);
         let (b3, b2) = self.emit_pair_split(hi, insts);
         let p0 = self.w32_mov16(RegClass::Ptr16, base, insts);

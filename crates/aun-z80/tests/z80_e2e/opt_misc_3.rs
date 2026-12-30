@@ -2087,7 +2087,8 @@ pub fn main() -> u8 {
     let fn_asm = &fn_rest[..fn_end];
     let join_pos = fn_asm
         .find("s5a_sync_ant_side_bb12:")
-        .expect("s5a_sync_ant_side_bb12 join label");
+        .or_else(|| fn_asm.find("s5a_sync_ant_side_bb3:"))
+        .unwrap_or_else(|| panic!("missing s5a_sync_ant_side join label:\n{fn_asm}"));
     let select_region = &fn_asm[..join_pos];
     let or_a_count =
         select_region.matches("\tor a\n").count() + select_region.matches("        or a\n").count();

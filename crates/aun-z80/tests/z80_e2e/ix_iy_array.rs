@@ -749,7 +749,7 @@ fn z80_e2e_issue41_slice_copy_loop_no_dead_len_and_reg_osr() {
         loop_body.contains("or a")
             && loop_body.contains("ld (de), a")
             && loop_body.contains("inc hl")
-            && loop_body.contains("inc e"),
+            && (loop_body.contains("inc e") || loop_body.contains("inc de")),
         "expected tight walking-pointer loop in put_str:\n{loop_body}"
     );
     assert!(

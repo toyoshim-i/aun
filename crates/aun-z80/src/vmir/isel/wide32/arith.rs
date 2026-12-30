@@ -267,6 +267,26 @@ impl<'a> IselCtx<'a> {
         }
     }
 
+    fn materialize_lo16_defer_hi16(
+        &mut self,
+        vid: ValueId,
+        lo_cls: RegClass,
+        insts: &mut Vec<VmirInst>,
+    ) -> Option<(VReg, Result<VReg, u16>)> {
+        match self.vals.get(&vid)?.clone() {
+            ValBinding::Pair32(lo, hi) => Some((self.w32_mov16(lo_cls, lo, insts), Ok(hi))),
+            ValBinding::Const32(c) => {
+                let lo = self.w32_const16(lo_cls, c as u16, insts);
+                Some((lo, Err((c >> 16) as u16)))
+            }
+            ValBinding::ConstSlice(ptr, len) => {
+                let raw_lo = self.materialize_const_slice_ptr(ptr, insts);
+                Some((self.w32_mov16(lo_cls, raw_lo, insts), Err(len)))
+            }
+            _ => None,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn lower_add_sub_32(
         &mut self,
@@ -278,19 +298,87 @@ impl<'a> IselCtx<'a> {
         rhs: ValueId,
         insts: &mut Vec<VmirInst>,
     ) -> Option<()> {
-        let (l_lo, l_hi) = self.materialize_pair32(lhs, insts)?;
-        let (r_lo, r_hi) = self.materialize_pair32(rhs, insts)?;
+        if self.w32_const_u32(rhs) == Some(0) {
+            let b = self.vals.get(&lhs)?.clone();
+            self.vals.insert(dst, b);
+            return Some(());
+        }
+        if op == IrBinOp::Add && self.w32_const_u32(lhs) == Some(0) {
+            let b = self.vals.get(&rhs)?.clone();
+            self.vals.insert(dst, b);
+            return Some(());
+        }
 
-        // Prepare all operands BEFORE the carry-producing low-word op so only carry-preserving
-        // 16-bit moves/spills appear between the low-word op and high-word `AdcHl`/`SbcHl`.
-        let hl_lo = self.w32_mov16(RegClass::Hl16, l_lo, insts);
-        let de_lo = if op == IrBinOp::Add && l_lo == r_lo {
-            hl_lo
+        // Non-saturating fast path when one addend (or subtrahend) has zero high 16 bits
+        // (`<= 0xFFFF`): `add hl, de; jr nc, skip; inc hi` (or `or a; sbc hl, de; jr nc, skip; dec hi`).
+        if mode != ArithMode::Saturating {
+            let rhs_zero_hi = self.is_u16_bounded_32(rhs);
+            let lhs_zero_hi = op == IrBinOp::Add && !rhs_zero_hi && self.is_u16_bounded_32(lhs);
+            if rhs_zero_hi || lhs_zero_hi {
+                let (full_id, narrow_id) = if lhs_zero_hi { (rhs, lhs) } else { (lhs, rhs) };
+                let (hl_lo, l_hi_def) =
+                    self.materialize_lo16_defer_hi16(full_id, RegClass::Hl16, insts)?;
+                let de_lo = if let Some(c) = self.w32_const_u32(narrow_id) {
+                    self.w32_const16(RegClass::BcDe16, c as u16, insts)
+                } else {
+                    let (n_lo, _) = self.materialize_pair32(narrow_id, insts)?;
+                    self.w32_mov16(RegClass::BcDe16, n_lo, insts)
+                };
+                let out_hi = match l_hi_def {
+                    Ok(v) => self.w32_mov16(RegClass::Any16, v, insts),
+                    Err(c) => self.w32_const16(RegClass::Any16, c, insts),
+                };
+                if op == IrBinOp::Add {
+                    insts.push(VmirInst::Add16 {
+                        dst: hl_lo,
+                        lhs: hl_lo,
+                        rhs: de_lo,
+                    });
+                } else {
+                    insts.push(VmirInst::ClearCarry);
+                    insts.push(VmirInst::SbcHl {
+                        dst: hl_lo,
+                        lhs: hl_lo,
+                        rhs: de_lo,
+                    });
+                }
+                let (carry_bb, done_bb) = (self.alloc_vbid(), self.alloc_vbid());
+                self.split_cur_block(
+                    insts,
+                    VmirTerm::CondJump {
+                        cond: Cond::NC,
+                        then_bb: done_bb,
+                        else_bb: carry_bb,
+                    },
+                    carry_bb,
+                );
+                insts.push(if op == IrBinOp::Add {
+                    VmirInst::Inc16 {
+                        dst: out_hi,
+                        src: out_hi,
+                    }
+                } else {
+                    VmirInst::Dec16 {
+                        dst: out_hi,
+                        src: out_hi,
+                    }
+                });
+                self.split_cur_block(insts, VmirTerm::Jump(done_bb), done_bb);
+                let out_lo = self.w32_mov16(RegClass::Any16, hl_lo, insts);
+                self.vals.insert(dst, ValBinding::Pair32(out_lo, out_hi));
+                return Some(());
+            }
+        }
+
+        // Defer high-word `Hl16`/`BcDe16` moves and constant materialization until AFTER the
+        // low-word `Add16`/`SbcHl`: Z80 16-bit loads/moves/pushes/pops and `exx` all preserve `C`,
+        // avoiding unnecessary 4-pair live pressure (`IX` spills) across the low-word op.
+        let (hl_lo, l_hi_def) = self.materialize_lo16_defer_hi16(lhs, RegClass::Hl16, insts)?;
+        let (de_lo, r_hi_def) = if op == IrBinOp::Add && lhs == rhs {
+            (hl_lo, l_hi_def)
         } else {
-            self.w32_mov16(RegClass::BcDe16, r_lo, insts)
+            self.materialize_lo16_defer_hi16(rhs, RegClass::BcDe16, insts)?
         };
-        let l_hi_saved = self.w32_mov16(RegClass::Any16, l_hi, insts);
-        let de_hi = self.w32_mov16(RegClass::BcDe16, r_hi, insts);
 
         if op == IrBinOp::Add {
             insts.push(VmirInst::Add16 {
@@ -307,7 +395,18 @@ impl<'a> IselCtx<'a> {
             });
         }
         let out_lo = self.w32_mov16(RegClass::Any16, hl_lo, insts);
-        let hl_hi = self.w32_mov16(RegClass::Hl16, l_hi_saved, insts);
+        let hl_hi = match l_hi_def {
+            Ok(v) => self.w32_mov16(RegClass::Hl16, v, insts),
+            Err(c) => self.w32_const16(RegClass::Hl16, c, insts),
+        };
+        let de_hi = if op == IrBinOp::Add && l_hi_def == r_hi_def {
+            hl_hi
+        } else {
+            match r_hi_def {
+                Ok(v) => self.w32_mov16(RegClass::BcDe16, v, insts),
+                Err(c) => self.w32_const16(RegClass::BcDe16, c, insts),
+            }
+        };
         insts.push(if op == IrBinOp::Add {
             VmirInst::AdcHl {
                 dst: hl_hi,
@@ -1364,11 +1463,10 @@ impl<'a> IselCtx<'a> {
             });
             (r, None)
         } else {
+            // Keep flag-clobbering `bias_hi16` before low-word `SbcHl`, but defer moving `b_hi`
+            // into `BcDe16` until after low-word `SbcHl` (16-bit moves/loads preserve `C`).
             let (b_lo, b_hi) = self.materialize_biased_pair32(b_id, signed, insts)?;
-            (
-                self.w32_mov16(RegClass::BcDe16, b_lo, insts),
-                Some(self.w32_mov16(RegClass::BcDe16, b_hi, insts)),
-            )
+            (self.w32_mov16(RegClass::BcDe16, b_lo, insts), Some(b_hi))
         };
         let dummy_acc = if need_zero_acc {
             let d = self.vmir.new_vreg(RegClass::Acc8);
@@ -1402,7 +1500,7 @@ impl<'a> IselCtx<'a> {
             });
             r
         } else {
-            b_hi_opt.unwrap()
+            self.w32_mov16(RegClass::BcDe16, b_hi_opt.unwrap(), insts)
         };
         let diff_hi = self.vmir.new_vreg(RegClass::Hl16);
         insts.push(VmirInst::SbcHl {
@@ -1444,11 +1542,15 @@ impl<'a> IselCtx<'a> {
                 .emit_ordered_cmp32_carry(a_id, b_id, signed, true, insts)?
                 .unwrap();
             let mask = self.emit_alu8_acc(AluOp8::Sbc, dummy, VOp8::VReg(dummy), insts);
-            let bit = self.emit_alu8_acc(AluOp8::And, mask, VOp8::Imm(1), insts);
             let res_a = if want_lt {
-                bit
+                self.emit_alu8_acc(AluOp8::And, mask, VOp8::Imm(1), insts)
             } else {
-                self.emit_alu8_acc(AluOp8::Xor, bit, VOp8::Imm(1), insts)
+                let inc = self.vmir.new_vreg(RegClass::Acc8);
+                insts.push(VmirInst::Inc8 {
+                    dst: inc,
+                    src: mask,
+                });
+                inc
             };
             let out = self.emit_mov8_to(res_a, RegClass::Any8, insts);
             self.vals.insert(dst, ValBinding::VReg(out));
@@ -1539,5 +1641,79 @@ impl<'a> IselCtx<'a> {
             });
         }
         first_term
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add32_u16_fast_path_and_deferred_hi_cmp32_verify_in_main_and_shadow() {
+        let src = r#"
+static mut SCORE: u32 = 0u32;
+pub fn add_pts(pts: u16) -> u32 {
+    SCORE = SCORE +% (pts as u32);
+    SCORE
+}
+pub fn cmp_u32(a: u32, b: u32) -> bool { a < b }
+"#;
+        let ir = aun_front::compile_str(0, src).expect("front");
+        let opts = crate::CompileOptions::release();
+        let prep_opts = aun_ir::pipeline::PrepareOptions::from_checks(
+            true, false, false, false, false, false, false,
+        );
+        let prep = aun_ir::pipeline::prepare(&ir, aun_ir::TargetArch::Z80, &prep_opts);
+        let prog = prep.as_program();
+        let analysis = crate::analysis::ProgramAnalysis::analyze_with_options(prog, &opts);
+        for (fi, func) in prog.functions.iter().enumerate() {
+            let v0 = lower_mir_to_vmir(
+                prog,
+                func,
+                &analysis.fns[fi],
+                &analysis.fns,
+                &analysis.fn_clobbers,
+                false,
+                false,
+            )
+            .expect("vmir");
+            for (is_main, cfg) in [
+                (
+                    true,
+                    crate::vmir::regalloc::RegAllocConfig::main_only(true, false),
+                ),
+                (
+                    false,
+                    crate::vmir::regalloc::RegAllocConfig {
+                        has_index_regs: true,
+                        reserved_ix: false,
+                        save_ix_if_used: false,
+                        reserved_iy: false,
+                        save_iy_if_used: false,
+                        allowed_shadow_mask: RegMask::SHADOW_ALL,
+                    },
+                ),
+            ] {
+                let mut v = v0.clone();
+                crate::vmir::opt::optimize_vmir_pre_alloc(&mut v, false);
+                shadow_bank::allocate_and_switch(&mut v, &cfg).expect("alloc+switch");
+                crate::vmir::verify::verify_vmir(&v, true).expect("verify");
+                if is_main && func.name == "add_pts" {
+                    let (slot_offs, _) = liveness::pack_live_frame_slots(&v);
+                    let frame_addrs: HashMap<FrameSlotId, SymExpr> = slot_offs
+                        .into_iter()
+                        .map(|(sid, off)| (sid, SymExpr::SymOffset("__aun_ram".into(), off as i16)))
+                        .collect();
+                    let mut em = crate::lir::LirEmission::new();
+                    crate::vmir::lower::lower_vmir_to_lir(&v, &frame_addrs, &mut em)
+                        .expect("lower");
+                    let add_fn = crate::peephole::optimize_asm(&em.into_text());
+                    assert!(
+                        !add_fn.contains("adc hl") && add_fn.contains("add hl,"),
+                        "add_pts (u32 + u16) should use add hl, de; jr nc; inc hi:\n{add_fn}"
+                    );
+                }
+            }
+        }
     }
 }

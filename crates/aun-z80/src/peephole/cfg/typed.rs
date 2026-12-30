@@ -803,10 +803,252 @@ pub(super) fn deduplicate_identical_tail_regions(lines: &[LirLine]) -> (Vec<LirL
     (out, changed)
 }
 
+/// Computes per-line natural-loop membership across `lines` via intra-function CFG
+/// Cooper-Harvey-Kennedy dominator analysis ($O(N)$), ignoring `AsmBegin..AsmEnd` regions.
+fn compute_in_natural_loop(lines: &[LirLine]) -> Vec<bool> {
+    let n = lines.len();
+    let mut in_loop = vec![false; n];
+    if n == 0 {
+        return in_loop;
+    }
+    let in_asm = compute_in_asm(lines);
+    let mut fn_spans: Vec<(usize, usize)> = Vec::new();
+    let mut cur_s = 0usize;
+    let mut cur_fn: Option<&str> = None;
+    for (idx, line) in lines.iter().enumerate() {
+        if in_asm[idx] {
+            continue;
+        }
+        let is_split = if line.is_legacy_directive()
+            || matches!(
+                line.item,
+                LirItem::Org(_)
+                    | LirItem::Bndry(_)
+                    | LirItem::Equ(..)
+                    | LirItem::DataBytes(_)
+                    | LirItem::DataWords(_)
+            ) {
+            true
+        } else if let LirItem::Label(lbl) = &line.item {
+            cur_fn.is_none() || !crate::peephole::is_intra_fn_label(lbl, cur_fn)
+        } else {
+            false
+        };
+        if is_split {
+            if idx > cur_s {
+                fn_spans.push((cur_s, idx));
+            }
+            cur_s = idx;
+            cur_fn = match &line.item {
+                LirItem::Label(lbl) => Some(lbl.as_str()),
+                _ => None,
+            };
+        }
+    }
+    if cur_s < n {
+        fn_spans.push((cur_s, n));
+    }
+
+    for (fs, fe) in fn_spans {
+        if fe - fs < 2 {
+            continue;
+        }
+        let mut bb_starts: Vec<usize> = Vec::new();
+        let mut lbl_to_bb: HashMap<&str, usize> = HashMap::new();
+        let mut prev_term = true;
+        for (k, line) in lines[fs..fe].iter().enumerate() {
+            let idx = fs + k;
+            let is_lbl = !in_asm[idx] && matches!(line.item, LirItem::Label(_));
+            if prev_term || is_lbl {
+                bb_starts.push(idx);
+            }
+            if let LirItem::Label(l) = &line.item
+                && !in_asm[idx]
+            {
+                lbl_to_bb.insert(l.as_str(), bb_starts.len() - 1);
+            }
+            prev_term = !in_asm[idx]
+                && matches!(
+                    &line.item,
+                    LirItem::Inst(
+                        LirInst::Jp { .. }
+                            | LirInst::Jr { .. }
+                            | LirInst::Djnz(_)
+                            | LirInst::Ret(None)
+                            | LirInst::Reti
+                            | LirInst::Retn
+                            | LirInst::Halt
+                            | LirInst::JpInd(_)
+                    )
+                );
+        }
+        let nb = bb_starts.len();
+        if nb == 0 {
+            continue;
+        }
+        let mut succs = vec![Vec::<usize>::new(); nb];
+        let mut preds = vec![Vec::<usize>::new(); nb];
+        let mut has_branch = false;
+        let mut add_edge = |u: usize, v: usize| {
+            if !succs[u].contains(&v) {
+                succs[u].push(v);
+                preds[v].push(u);
+            }
+        };
+        for b in 0..nb {
+            let bs = bb_starts[b];
+            let be = bb_starts.get(b + 1).copied().unwrap_or(fe);
+            let mut falls = true;
+            for idx in bs..be {
+                if in_asm[idx] {
+                    continue;
+                }
+                match &lines[idx].item {
+                    LirItem::Inst(LirInst::Jp { cond, target } | LirInst::Jr { cond, target }) => {
+                        if let Some(&t) = lbl_to_bb.get(target.as_str()) {
+                            add_edge(b, t);
+                            has_branch = true;
+                        }
+                        if cond.is_none() {
+                            falls = false;
+                        }
+                    }
+                    LirItem::Inst(LirInst::Djnz(target)) => {
+                        if let Some(&t) = lbl_to_bb.get(target.as_str()) {
+                            add_edge(b, t);
+                            has_branch = true;
+                        }
+                    }
+                    LirItem::Inst(
+                        LirInst::Ret(None)
+                        | LirInst::Reti
+                        | LirInst::Retn
+                        | LirInst::Halt
+                        | LirInst::JpInd(_),
+                    ) => {
+                        falls = false;
+                    }
+                    _ => {}
+                }
+            }
+            if falls && b + 1 < nb {
+                add_edge(b, b + 1);
+            }
+        }
+        if !has_branch {
+            continue;
+        }
+        let mut vis = vec![false; nb];
+        let mut post = Vec::with_capacity(nb);
+        let mut stk = vec![(0usize, 0usize)];
+        vis[0] = true;
+        while let Some((u, si)) = stk.pop() {
+            if si < succs[u].len() {
+                stk.push((u, si + 1));
+                let v = succs[u][si];
+                if !vis[v] {
+                    vis[v] = true;
+                    stk.push((v, 0));
+                }
+            } else {
+                post.push(u);
+            }
+        }
+        post.reverse();
+        let mut rpo_num = vec![usize::MAX; nb];
+        for (p, &b) in post.iter().enumerate() {
+            rpo_num[b] = p;
+        }
+        let mut idom: Vec<Option<usize>> = vec![None; nb];
+        idom[0] = Some(0);
+        let intersect = |mut b1: usize, mut b2: usize, idom: &[Option<usize>]| {
+            while b1 != b2 {
+                while rpo_num[b1] > rpo_num[b2] {
+                    b1 = idom[b1].unwrap();
+                }
+                while rpo_num[b2] > rpo_num[b1] {
+                    b2 = idom[b2].unwrap();
+                }
+            }
+            b1
+        };
+        for _ in 0..32 {
+            let mut ch = false;
+            for &b in post.iter().skip(1) {
+                let mut nd = None;
+                for &p in &preds[b] {
+                    if idom[p].is_some() {
+                        nd = Some(match nd {
+                            None => p,
+                            Some(cur) => intersect(p, cur, &idom),
+                        });
+                    }
+                }
+                if nd.is_some() && idom[b] != nd {
+                    idom[b] = nd;
+                    ch = true;
+                }
+            }
+            if !ch {
+                break;
+            }
+        }
+        let dominates = |h: usize, mut u: usize| -> bool {
+            if idom[h].is_none() || idom[u].is_none() {
+                return false;
+            }
+            loop {
+                if u == h {
+                    return true;
+                }
+                let p = idom[u].unwrap();
+                if p == u {
+                    return false;
+                }
+                u = p;
+            }
+        };
+        let mut bb_in_loop = vec![false; nb];
+        for &u in &post {
+            for &h in &succs[u] {
+                if dominates(h, u) {
+                    let mut lp_vis = vec![false; nb];
+                    lp_vis[h] = true;
+                    bb_in_loop[h] = true;
+                    let mut wl = std::collections::VecDeque::new();
+                    if !lp_vis[u] {
+                        lp_vis[u] = true;
+                        bb_in_loop[u] = true;
+                        wl.push_back(u);
+                    }
+                    while let Some(cur) = wl.pop_front() {
+                        for &p in &preds[cur] {
+                            if idom[p].is_some() && !lp_vis[p] {
+                                lp_vis[p] = true;
+                                bb_in_loop[p] = true;
+                                wl.push_back(p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for b in 0..nb {
+            if bb_in_loop[b] {
+                let bs = bb_starts[b];
+                let be = bb_starts.get(b + 1).copied().unwrap_or(fe);
+                in_loop[bs..be].fill(true);
+            }
+        }
+    }
+    in_loop
+}
+
 pub(super) fn merge_ret_tails(lines: &[LirLine]) -> (Vec<LirLine>, bool) {
     let mut current = lines.to_vec();
     let mut changed = false;
     for _ in 0..64 {
+        let in_loop = compute_in_natural_loop(&current);
         let mut tails: Vec<(String, Vec<usize>)> = Vec::new();
         let mut labels = HashSet::new();
         let mut prefix: Option<String> = None;
@@ -859,11 +1101,21 @@ pub(super) fn merge_ret_tails(lines: &[LirLine]) -> (Vec<LirLine>, bool) {
                         _ => break,
                     }
                 }
-                if n >= 2
-                    && bytes >= 5
-                    && best.is_none_or(|(_, _, old_bytes, old_n)| (bytes, n) > (old_bytes, old_n))
-                {
-                    best = Some((a, b, bytes, n));
+                if n < 2 || bytes < 5 {
+                    continue;
+                }
+                // Loop-hotness guard (matching `outliner/tail_layout.rs`): never rewrite a
+                // suffix inside a natural loop into `jp <tail>` (+10T/iter). A hot copy may
+                // still serve as the keeper when the paired victim is outside any loop.
+                let a_hot = ia[ia.len() - n..].iter().any(|&idx| in_loop[idx]);
+                let b_hot = ib[ib.len() - n..].iter().any(|&idx| in_loop[idx]);
+                let (victim, keeper) = match (a_hot, b_hot) {
+                    (true, true) => continue,
+                    (true, false) => (b, a),
+                    (false, _) => (a, b),
+                };
+                if best.is_none_or(|(_, _, old_bytes, old_n)| (bytes, n) > (old_bytes, old_n)) {
+                    best = Some((victim, keeper, bytes, n));
                 }
             }
         }
@@ -2123,6 +2375,34 @@ pub fn dispatch(mode: u8, off: u16, mask: u8, dx: u8, dy: u8, sy: u16) {
         assert_eq!(
             cond_tail_jps, 3,
             "issue #953: expected all 3 sibling tail-call pairs folded into conditional tail jp:\n{disp}"
+        );
+    }
+
+    #[test]
+    fn merge_ret_tails_skips_rewriting_suffix_inside_natural_loop() {
+        let loop_src = "\
+f:
+    ld b, 8
+f_bb1:
+    or a
+    jr z, f_bb3
+f_bb2:
+    ld a, 1
+    ld (__aun_ram + 10), a
+    ld (__aun_ram + 11), a
+    jr f_bb4
+f_bb3:
+    ld a, 2
+    ld (__aun_ram + 10), a
+    ld (__aun_ram + 11), a
+    jr f_bb4
+f_bb4:
+    djnz f_bb1
+    ret";
+        let (_, changed) = merge_ret_tails(&lines(loop_src));
+        assert!(
+            !changed,
+            "merge_ret_tails must not split/add jp inside a natural loop"
         );
     }
 }
