@@ -2026,58 +2026,79 @@ pub(super) fn reduce_loop_index_addrs_impl(
                                     })
                             };
                         if !iv_other_use && let Some(clone_opt) = pre_limit_inst {
-                            let mut lim_pre = match clone_opt {
-                                None => limit_v,
-                                Some(IrInst::ConstInt { val, ty, .. }) => {
-                                    let v = alloc_val();
-                                    func.blocks[pre_idx].insts.push(IrInst::ConstInt {
-                                        dst: v,
-                                        val,
-                                        ty,
-                                    });
-                                    v
-                                }
-                                Some(IrInst::LoadLocal { slot, ty, .. }) => {
-                                    let v = alloc_val();
-                                    func.blocks[pre_idx].insts.push(IrInst::LoadLocal {
-                                        dst: v,
-                                        slot,
-                                        ty,
-                                    });
-                                    v
-                                }
-                                _ => unreachable!(),
-                            };
-                            if iv_ty != u16t {
-                                let wide = alloc_val();
-                                func.blocks[pre_idx].insts.push(IrInst::Cast {
-                                    dst: wide,
-                                    val: lim_pre,
-                                    from_ty: iv_ty,
-                                    to_ty: u16t.clone(),
-                                });
-                                lim_pre = wide;
-                            }
-                            let scaled_lim = if g.elem_size == 1 {
-                                lim_pre
-                            } else {
-                                let stride = alloc_val();
-                                let prod = alloc_val();
+                            // The unsigned loop bound is known before cloning. Scale it
+                            // at pointer width, exactly like the wrapping MIR below.
+                            let scaled_lim = if let Some(&limit) = consts.get(&limit_v)
+                                && let IrType::Int(width) = &iv_ty
+                                && matches!(width, IntType::U8 | IntType::U16 | IntType::U32)
+                            {
+                                let limit = limit & ((1i64 << width.bit_width()) - 1);
+                                let offset = limit.wrapping_mul(i64::from(g.elem_size));
+                                let scaled = alloc_val();
                                 func.blocks[pre_idx].insts.push(IrInst::ConstInt {
-                                    dst: stride,
+                                    dst: scaled,
                                     ty: u16t.clone(),
-                                    val: i64::from(g.elem_size),
+                                    val: if pointer_bytes == 4 {
+                                        offset & 0xffff_ffff
+                                    } else {
+                                        offset & 0xffff
+                                    },
                                 });
-                                func.blocks[pre_idx].insts.push(IrInst::BinOp {
-                                    dst: prod,
-                                    op: IrBinOp::Mul,
-                                    mode: ArithMode::Wrapping,
-                                    ty: u16t.clone(),
-                                    lhs: lim_pre,
-                                    rhs: stride,
-                                    site_id: 0,
-                                });
-                                prod
+                                scaled
+                            } else {
+                                let mut lim_pre = match clone_opt {
+                                    None => limit_v,
+                                    Some(IrInst::ConstInt { val, ty, .. }) => {
+                                        let v = alloc_val();
+                                        func.blocks[pre_idx].insts.push(IrInst::ConstInt {
+                                            dst: v,
+                                            val,
+                                            ty,
+                                        });
+                                        v
+                                    }
+                                    Some(IrInst::LoadLocal { slot, ty, .. }) => {
+                                        let v = alloc_val();
+                                        func.blocks[pre_idx].insts.push(IrInst::LoadLocal {
+                                            dst: v,
+                                            slot,
+                                            ty,
+                                        });
+                                        v
+                                    }
+                                    _ => unreachable!(),
+                                };
+                                if iv_ty != u16t {
+                                    let wide = alloc_val();
+                                    func.blocks[pre_idx].insts.push(IrInst::Cast {
+                                        dst: wide,
+                                        val: lim_pre,
+                                        from_ty: iv_ty,
+                                        to_ty: u16t.clone(),
+                                    });
+                                    lim_pre = wide;
+                                }
+                                if g.elem_size == 1 {
+                                    lim_pre
+                                } else {
+                                    let stride = alloc_val();
+                                    let prod = alloc_val();
+                                    func.blocks[pre_idx].insts.push(IrInst::ConstInt {
+                                        dst: stride,
+                                        ty: u16t.clone(),
+                                        val: i64::from(g.elem_size),
+                                    });
+                                    func.blocks[pre_idx].insts.push(IrInst::BinOp {
+                                        dst: prod,
+                                        op: IrBinOp::Mul,
+                                        mode: ArithMode::Wrapping,
+                                        ty: u16t.clone(),
+                                        lhs: lim_pre,
+                                        rhs: stride,
+                                        site_id: 0,
+                                    });
+                                    prod
+                                }
                             };
                             // The pointer starts at `base + init * elem_size + min_disp`, so
                             // the end bound carries the same shared displacement.

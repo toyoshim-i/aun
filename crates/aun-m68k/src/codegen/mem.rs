@@ -82,168 +82,176 @@ pub(super) fn compute_even_ptrs_for_fn(
         }
     }
 
-    let mut even_ptrs: HashSet<ValueId> = HashSet::new();
-    let mut even_slices: HashSet<ValueId> = HashSet::new();
-    for _ in 0..8 {
-        let mut changed = false;
-        for bb in &f.blocks {
-            for inst in &bb.insts {
-                match inst {
-                    IrInst::ConstInt { dst, val, .. } => {
-                        if (*val & 1) == 0 && even_ptrs.insert(*dst) {
-                            changed = true;
-                        }
-                    }
-                    IrInst::Cast {
-                        dst,
-                        val,
-                        to_ty: IrType::Ref { .. } | IrType::VolatileRef { .. },
-                        ..
-                    } => {
-                        if even_ptrs.contains(val) && even_ptrs.insert(*dst) {
-                            changed = true;
-                        }
-                    }
-                    IrInst::AddrLocal { dst, slot } => {
-                        if (layout.slot_addrs[fid as usize][*slot as usize] & 1) == 0
-                            && even_ptrs.insert(*dst)
-                        {
-                            changed = true;
-                        }
-                    }
-                    IrInst::AddrGlobal { dst, global } => {
-                        let is_even = match layout.global_locs[&(*global as usize)] {
-                            GlobalLoc::Ram(a) => (a & 1) == 0,
-                            GlobalLoc::Data(off) | GlobalLoc::Bss(off) => (off & 1) == 0,
-                            GlobalLoc::Rom(_) => true,
-                        };
-                        if is_even && even_ptrs.insert(*dst) {
-                            changed = true;
-                        }
-                    }
-                    IrInst::FieldAddr {
-                        dst,
-                        base,
-                        byte_offset,
-                    } => {
-                        if even_ptrs.contains(base)
-                            && (*byte_offset & 1) == 0
-                            && even_ptrs.insert(*dst)
-                        {
-                            changed = true;
-                        }
-                    }
-                    IrInst::IndexAddr {
-                        dst,
-                        base,
-                        index,
-                        elem_size,
-                        ..
-                    } => {
-                        let stride_even = (*elem_size & 1) == 0
-                            || fn_consts.get(index).is_some_and(|&(c, _)| (c & 1) == 0);
-                        if even_ptrs.contains(base) && stride_even && even_ptrs.insert(*dst) {
-                            changed = true;
-                        }
-                    }
-                    IrInst::PoolElemAddr {
-                        dst,
-                        pool_addr,
-                        elem_size,
-                        ..
-                    } => {
-                        if even_ptrs.contains(pool_addr)
-                            && (*elem_size & 1) == 0
-                            && even_ptrs.insert(*dst)
-                        {
-                            changed = true;
-                        }
-                    }
-                    IrInst::MakeSlice { dst, ptr, .. } => {
-                        if even_ptrs.contains(ptr) && even_slices.insert(*dst) {
-                            changed = true;
-                        }
-                    }
-                    IrInst::SlicePtr { dst, slice, .. } => {
-                        if even_slices.contains(slice) && even_ptrs.insert(*dst) {
-                            changed = true;
-                        }
-                    }
-                    IrInst::Phi { dst, incoming, .. } => {
-                        if !incoming.is_empty()
-                            && incoming.iter().all(|&(_, v)| even_ptrs.contains(&v))
-                            && even_ptrs.insert(*dst)
-                        {
-                            changed = true;
-                        }
-                        if !incoming.is_empty()
-                            && incoming.iter().all(|&(_, v)| even_slices.contains(&v))
-                            && even_slices.insert(*dst)
-                        {
-                            changed = true;
-                        }
-                    }
-                    IrInst::Select {
-                        dst,
-                        true_val,
-                        false_val,
-                        ..
-                    } => {
-                        if even_ptrs.contains(true_val)
-                            && even_ptrs.contains(false_val)
-                            && even_ptrs.insert(*dst)
-                        {
-                            changed = true;
-                        }
-                        if even_slices.contains(true_val)
-                            && even_slices.contains(false_val)
-                            && even_slices.insert(*dst)
-                        {
-                            changed = true;
-                        }
-                    }
-                    IrInst::LoadLocal { dst, slot, .. } => {
-                        if !escaped_slots.contains(slot) {
-                            let stores = slot_stores.get(slot);
-                            if (*slot as usize) < f.param_count {
-                                if even_params.ptr_params.contains(&(fid, *slot))
-                                    && stores.is_none_or(|vals| {
-                                        vals.iter().all(|v| even_ptrs.contains(v))
-                                    })
-                                    && even_ptrs.insert(*dst)
-                                {
-                                    changed = true;
-                                }
-                                if even_params.slice_params.contains(&(fid, *slot))
-                                    && stores.is_none_or(|vals| {
-                                        vals.iter().all(|v| even_slices.contains(v))
-                                    })
-                                    && even_slices.insert(*dst)
-                                {
-                                    changed = true;
-                                }
-                            } else if let Some(vals) = stores
-                                && !vals.is_empty()
-                            {
-                                if vals.iter().all(|v| even_ptrs.contains(v))
-                                    && even_ptrs.insert(*dst)
-                                {
-                                    changed = true;
-                                }
-                                if vals.iter().all(|v| even_slices.contains(v))
-                                    && even_slices.insert(*dst)
-                                {
-                                    changed = true;
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
+    // Each rule proves an even address iff all dependencies are even. Start
+    // optimistically and propagate unknown/odd inputs to their users. This
+    // handles cyclic pointer IVs without assuming a particular loop shape.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    enum Fact {
+        Value(ValueId),
+        Slice(ValueId),
+        Slot(SlotId),
+        SliceSlot(SlotId),
+    }
+    use Fact::*;
+    let mut candidates = HashSet::new();
+    let mut users: HashMap<Fact, Vec<Fact>> = HashMap::new();
+    let mut rule = |result: Fact, deps: &[Fact]| {
+        candidates.insert(result);
+        for &dep in deps {
+            users.entry(dep).or_default().push(result);
+        }
+    };
+    for local in &f.locals {
+        let slot = local.id;
+        if escaped_slots.contains(&slot) {
+            continue;
+        }
+        let stores = slot_stores
+            .get(&slot)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let param = (slot as usize) < f.param_count;
+        if !param && stores.is_empty() {
+            continue;
+        }
+        if !param || even_params.ptr_params.contains(&(fid, slot)) {
+            rule(
+                Slot(slot),
+                &stores.iter().copied().map(Value).collect::<Vec<_>>(),
+            );
+        }
+        if !param || even_params.slice_params.contains(&(fid, slot)) {
+            rule(
+                SliceSlot(slot),
+                &stores.iter().copied().map(Slice).collect::<Vec<_>>(),
+            );
+        }
+    }
+    for inst in f.blocks.iter().flat_map(|bb| &bb.insts) {
+        let Some(dst) = inst.dst() else { continue };
+        let v = Value(dst);
+        match inst {
+            IrInst::ConstInt { val, .. } if val & 1 == 0 => rule(v, &[]),
+            IrInst::AddrLocal { slot, .. }
+                if layout.slot_addrs[fid as usize][*slot as usize] & 1 == 0 =>
+            {
+                rule(v, &[])
+            }
+            IrInst::AddrGlobal { global, .. } => {
+                let even = match layout.global_locs[&(*global as usize)] {
+                    GlobalLoc::Ram(a) => a & 1 == 0,
+                    GlobalLoc::Data(off) | GlobalLoc::Bss(off) => off & 1 == 0,
+                    GlobalLoc::Rom(_) => true,
+                };
+                if even {
+                    rule(v, &[]);
                 }
             }
+            IrInst::Cast {
+                val,
+                from_ty,
+                to_ty,
+                ..
+            } => {
+                let preserves_bit = |ty: &IrType| {
+                    matches!(
+                        ty,
+                        IrType::Int(_) | IrType::Ref { .. } | IrType::VolatileRef { .. }
+                    )
+                };
+                if preserves_bit(from_ty) && preserves_bit(to_ty) {
+                    rule(v, &[Value(*val)]);
+                }
+            }
+            IrInst::BinOp {
+                op: aun_ir::IrBinOp::Add | aun_ir::IrBinOp::Sub,
+                mode: aun_ir::ArithMode::Wrapping,
+                ty: IrType::Int(_),
+                lhs,
+                rhs,
+                ..
+            } => rule(v, &[Value(*lhs), Value(*rhs)]),
+            IrInst::BinOp {
+                op: aun_ir::IrBinOp::Mul,
+                mode: aun_ir::ArithMode::Wrapping,
+                ty: IrType::Int(_),
+                lhs,
+                rhs,
+                ..
+            } if [lhs, rhs]
+                .iter()
+                .any(|k| fn_consts.get(*k).is_some_and(|(c, _)| c & 1 == 0)) =>
+            {
+                rule(v, &[])
+            }
+            IrInst::FieldAddr {
+                base, byte_offset, ..
+            } if byte_offset & 1 == 0 => rule(v, &[Value(*base)]),
+            IrInst::IndexAddr {
+                base,
+                index,
+                elem_size,
+                ..
+            } => {
+                if elem_size & 1 == 0 || fn_consts.get(index).is_some_and(|(c, _)| c & 1 == 0) {
+                    rule(v, &[Value(*base)]);
+                } else {
+                    rule(v, &[Value(*base), Value(*index)]);
+                }
+            }
+            IrInst::PoolElemAddr {
+                pool_addr,
+                elem_size,
+                ..
+            } if elem_size & 1 == 0 => rule(v, &[Value(*pool_addr)]),
+            IrInst::MakeSlice { ptr, .. } => rule(Slice(dst), &[Value(*ptr)]),
+            IrInst::SlicePtr { slice, .. } => rule(v, &[Slice(*slice)]),
+            IrInst::Phi { incoming, .. } if !incoming.is_empty() => {
+                for &(_, src) in incoming {
+                    rule(v, &[Value(src)]);
+                    rule(Slice(dst), &[Slice(src)]);
+                }
+            }
+            IrInst::Select {
+                true_val,
+                false_val,
+                ..
+            } => {
+                rule(v, &[Value(*true_val), Value(*false_val)]);
+                rule(Slice(dst), &[Slice(*true_val), Slice(*false_val)]);
+            }
+            IrInst::LoadLocal { slot, .. } => {
+                rule(v, &[Slot(*slot)]);
+                rule(Slice(dst), &[SliceSlot(*slot)]);
+            }
+            _ => {}
         }
-        if !changed {
-            break;
+    }
+    // Each fact is removed and queued at most once, including cycles.
+    let mut work: Vec<_> = users
+        .keys()
+        .filter(|k| !candidates.contains(*k))
+        .copied()
+        .collect();
+    for _ in 0..users.len() {
+        let Some(key) = work.pop() else { break };
+        for &user in &users[&key] {
+            if candidates.remove(&user) && users.contains_key(&user) {
+                work.push(user);
+            }
+        }
+    }
+    let mut even_ptrs = HashSet::new();
+    let mut even_slices = HashSet::new();
+    for fact in candidates {
+        match fact {
+            Value(v) => {
+                even_ptrs.insert(v);
+            }
+            Slice(v) => {
+                even_slices.insert(v);
+            }
+            _ => {}
         }
     }
     (even_ptrs, even_slices)

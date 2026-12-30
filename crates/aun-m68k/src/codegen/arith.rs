@@ -1893,6 +1893,27 @@ impl Codegen<'_> {
                     self.emit_load_val_reg("d0", fid, lhs, sz, signed);
                     self.emit_load_val_reg("d1", fid, rhs, sz, signed);
                     self.emit_fixed_mul32(frac_bits, signed, op == IrBinOp::MulFixedTrunc);
+                } else if sz == 4
+                    && let Some(&(c, _)) = self.fn_consts.get(&rhs)
+                    && let factor = c as u32
+                    && (factor.is_power_of_two()
+                        || (factor.count_ones() == 2
+                            && factor.trailing_zeros() <= 8
+                            && (factor >> factor.trailing_zeros()).ilog2() <= 8))
+                {
+                    // For (2^k + 1) * 2^j, each immediate shift fits the
+                    // 68000's 1..=8 encoding. At most four two-byte ops
+                    // replace loading the multiplier and an absolute JSR.
+                    self.emit_load_val_reg("d0", fid, lhs, sz, signed);
+                    let j = factor.trailing_zeros();
+                    let k = (factor >> j).ilog2();
+                    if k != 0 {
+                        let _ = writeln!(
+                            self.asm,
+                            "    move.l d0, d1\n    lsl.l #{k}, d0\n    add.l d1, d0"
+                        );
+                    }
+                    self.emit_shift_reg_l("d0", "lsl", j as u8);
                 } else if sz == 4 {
                     self.emit_load_val_reg("d0", fid, lhs, sz, signed);
                     self.emit_load_val_reg("d1", fid, rhs, sz, signed);

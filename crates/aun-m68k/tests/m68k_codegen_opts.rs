@@ -1586,3 +1586,92 @@ fn reuse_dead_scalar_parameter_in_independent_arm() {
         .unwrap();
     assert_eq!(vm.run(100_000), StopReason::DosExit(0), "{body}");
 }
+
+#[test]
+fn pointer_induction_keeps_even_base_and_rejects_odd_base() {
+    let src = r#"
+ target x68000 : m68k { space Ram @ 0x000000..0x1FFFFF; stack UserStack @ 0x000000..0x003FFF; }
+ pub struct Words { data: [u32; 6], }
+ pub struct Packed { tag:u8, words: Words, }
+ static mut EVEN: Words = Words { data:[0u32;6] };
+ static mut ODD: Packed = Packed { tag:1u8, words: Words { data:[0u32;6] } };
+ #[inline(never)]
+ pub fn fill_even(d:&mut Words) {
+    let mut w:u16=0u16;
+    while w < 6u16 { d.data[w]=0xFFFFFFFFu32; w=w +% 1u16; }
+ }
+ #[inline(never)]
+ pub fn fill_odd(d:&mut Words) {
+    let mut w:u16=0u16;
+    while w < 6u16 { d.data[w]=0x12345678u32; w=w +% 1u16; }
+ }
+ pub fn main()->u16{
+    fill_even(&mut EVEN);
+    fill_odd(&mut ODD.words);
+    if EVEN.data[5]!=0xFFFFFFFFu32 || ODD.words.data[5]!=0x12345678u32 || ODD.tag!=1u8 { return 1u16; }
+    0u16
+ }
+ "#;
+    let prog = aun_front::compile_str(0, src).unwrap();
+    let mut opts = CompileOptions::release();
+    opts.x68k_exec = true;
+    opts.code_origin = 0;
+    let out = compile_m68k(&prog, opts).unwrap();
+    for (name, odd) in [("fill_even", false), ("fill_odd", true)] {
+        let body = out
+            .asm_listing
+            .split(&format!("__fn_{name}:"))
+            .nth(1)
+            .unwrap()
+            .split(".align 2")
+            .next()
+            .unwrap();
+        assert_eq!(body.contains("move.b (a1)+, (a0)+"), odd, "{body}");
+        assert!(!body.contains("jsr __aun_mul32"), "{body}");
+    }
+    let mut vm = M68kVm::new();
+    vm.load_x68k_x(out.x68k_x.as_ref().unwrap(), 0x10000)
+        .unwrap();
+    assert_eq!(
+        vm.run(100_000),
+        StopReason::DosExit(0),
+        "{}",
+        out.asm_listing
+    );
+}
+
+#[test]
+fn constant_long_mul_uses_short_shifts_with_wrapping_results() {
+    let src = r#"
+        target x68000 : m68k {
+            space Ram @ 0x000000..0x1FFFFF;
+            stack UserStack @ 0x000000..0x003FFF;
+        }
+        #[inline(never)]
+        pub fn scaled(x: u32) -> u32 { (x *% 24u32) ^ (x *% 10u32) ^ (x *% 4u32) }
+        pub fn main() -> u16 {
+            if scaled(0x80000001u32) != 22u32 { return 1u16; }
+            if scaled(0xFFFFFFFFu32) != 0xFFFFFFE2u32 { return 2u16; }
+            0u16
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).unwrap();
+    let mut opts = CompileOptions::release();
+    opts.x68k_exec = true;
+    opts.code_origin = 0;
+    let out = compile_m68k(&prog, opts).unwrap();
+    assert!(
+        !out.asm_listing.contains("jsr __aun_mul32"),
+        "{}",
+        out.asm_listing
+    );
+    let mut vm = M68kVm::new();
+    vm.load_x68k_x(out.x68k_x.as_ref().unwrap(), 0x10000)
+        .unwrap();
+    assert_eq!(
+        vm.run(100_000),
+        StopReason::DosExit(0),
+        "{}",
+        out.asm_listing
+    );
+}
