@@ -48,7 +48,8 @@ While `aun-z80` targets a flat 64 KB Von Neumann address space (optionally with 
 ### 2.2 Call-Graph *Uchiguri* Coloring & Startup Initialization
 - Call trees are partitioned into the main execution tree and separate ISR trees (sharing without `#[reentrant]` is rejected).
 - Functions in an acyclic call tree reuse IRAM/XData offsets across non-concurrent sibling subtrees via `IrqTree::compute_call_graph_frames`.
-- When a call tree's `Data` frame demand approaches the `IStack` headroom floor, non-scalar and 4-byte locals are preferentially demoted to `XData` before spilling hot 1–2 byte scalar locals, and locals annotated with `#[space(XData)]` are placed directly in `XData` from the start. Any remaining overflow spills cleanly into `XData` (with `RelRegion::Data(u16)` preventing `u8` offset wrap-around when frames exceed 255 bytes).
+- `LoadLocal` results are read directly from their slot when `aun_ir::regalloc::stable_local_loads` proves that no store to that slot reaches a use. Slot coloring extends the slot's lifetime to those uses.
+- When a call tree's `Data` frame demand approaches the `IStack` headroom floor, non-scalar and 4-byte locals are preferentially demoted to `XData` before spilling hot 1–2 byte scalar locals, and locals annotated with `#[space(XData)]` are placed directly in `XData` from the start. If the tree still does not fit, `layout/spill.rs` moves the frame bytes with the lowest loop-weighted access count per byte saved. Any remaining overflow spills cleanly into `XData` (with `RelRegion::Data(u16)` preventing `u8` offset wrap-around when frames exceed 255 bytes).
 - Startup (`__aun_start` at `code_origin.max(0x0080)` after the interrupt vector table `0x0000..=0x007F`) sets `SP`, copies `data_inits` and `xdata_inits`, calls `main`, and halts in `__aun_halt: sjmp __aun_halt`.
 
 ---
@@ -65,6 +66,7 @@ While `aun-z80` targets a flat 64 KB Von Neumann address space (optionally with 
 
 - `crates/aun-mcs51/src/asm.rs` implements a built-in 2-pass MCS-51 assembler supporting standard 8051 mnemonics, symbolic labels, `lo(...)` / `hi(...)` byte selectors, `.org` / `.db` / `.equ` directives, named CH559 SFR/Bit registers (`ACC`, `B`, `PSW`, `SP`, `DPL`, `DPH`, `EA`, `TR0`, `ET0`, etc.), linking through `aun-link` to emit **ELF32 (`.elf`)**, raw flat `.bin`, and **Intel HEX (`.ihx`)** outputs.
 - CLI commands `aun build` and `aun inspect` dispatch automatically to `aun-mcs51` when the file declares `target <name> : mcs51` or `target <name> : mcs51(ch559)` (deprecated top-level aliases `ch559` and `8051` are rejected with a migration diagnostic).
+- `aun build --memory-report[=full]` prints region usage, `XData` gaps, globals, per-call-tree frames, and function code sizes. It also works when RAM or ROM budgets are exceeded.
 - End-to-end tests run on both the built-in lightweight 8051/CH559 VM (`crates/aun-mcs51/tests/support/mcs51_vm.rs`, loading `.elf` directly) and the cycle-accurate WCH CH559 simulator ([`sim559`](https://github.com/toyoshim-i/sim559)), asserting real hardware Timer0 IRQs, GPIO port latches, `XRAM`, `Machine`, `Pool`, and `Mixed` slice behavior.
 
 ---

@@ -35,7 +35,17 @@ impl TargetBackend for Mcs51Backend {
         if let Some(addr) = opts.code_origin {
             mcs_opts.code_origin = addr;
         }
+        mcs_opts.allow_budget_overflow = opts.memory_report || opts.memory_report_full;
         let out = compile_mcs51(program, mcs_opts)?;
+        let report = (opts.memory_report || opts.memory_report_full)
+            .then(|| out.memory_report.format(opts.memory_report_full));
+        if !out.memory_report.budget_errors.is_empty() {
+            return Ok(BuildArtifacts {
+                report,
+                budget_errors: out.memory_report.budget_errors,
+                ..Default::default()
+            });
+        }
         let stem = &opts.stem;
         let sym_txt = format_plain_sym_table(
             out.symbols.iter().map(|(k, &v)| (k.as_str(), u32::from(v))),
@@ -65,6 +75,7 @@ impl TargetBackend for Mcs51Backend {
                 out.idata_stack_bytes,
                 out.sp_init,
             ),
+            report,
             ..Default::default()
         })
     }

@@ -1,7 +1,10 @@
 //! MCS-51 / WCH CH559 memory layout, pointer-space inference, and *Uchiguri* frame allocator.
 
+mod coloring;
+mod spill;
 mod xdata;
 use aun_ir::*;
+use coloring::{color_data_locals, color_ssa_values};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -44,6 +47,20 @@ pub enum SlotRegion {
     Data(u8),
     IData(u8),
     XData(u16),
+}
+
+impl SlotRegion {
+    /// Whether `len` bytes here share any byte with `other_len` bytes at `other`.
+    pub(crate) fn overlaps(self, len: u16, other: Self, other_len: u16) -> bool {
+        let (a, b) = match (self, other) {
+            (Self::Data(a), Self::Data(b)) | (Self::IData(a), Self::IData(b)) => {
+                (u16::from(a), u16::from(b))
+            }
+            (Self::XData(a), Self::XData(b)) => (a, b),
+            _ => return false,
+        };
+        a < b + other_len && b < a + len
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -140,6 +157,8 @@ pub struct Mcs51Layout {
     pub slot_ptr_tags: HashMap<(u32, SlotId), SlotRegion>,
     /// `(func_id, val_id) -> SlotRegion`
     pub val_locs: HashMap<(u32, ValueId), SlotRegion>,
+    /// Values read directly from the slot they were loaded from.
+    pub load_aliases: HashSet<(u32, ValueId)>,
     /// `(func_id, val_id) -> optional 1B PtrSpace tag when Mixed`
     pub val_ptr_tags: HashMap<(u32, ValueId), SlotRegion>,
     /// `(func_id, val_id) -> static PtrSpace` (exact unless `Mixed`)
@@ -150,6 +169,15 @@ pub struct Mcs51Layout {
     pub reentrant_frames: HashMap<u32, ReentrantFrame>,
     /// Call-graph reachable functions per root (`None` = main, `Some(id)` = ISR)
     pub fn_callees: Vec<Vec<usize>>,
+    /// Call trees that may preempt each other: main (`None`) or an ISR priority, with members.
+    pub trees: Vec<(Option<u8>, Vec<usize>)>,
+    /// Last byte of direct Data RAM.
+    pub data_limit: u16,
+    pub idata_range: (u16, u16),
+    /// Last byte of the default XData space.
+    pub xdata_limit: u16,
+    /// Exceeded budgets, only filled when overflow is allowed.
+    pub budget_errors: Vec<String>,
 }
 
 impl Mcs51Layout {
@@ -542,407 +570,6 @@ fn infer_ptr_spaces(
     (val_sp, slot_sp)
 }
 
-/// Intra-function CFG liveness coloring for non-escaped, non-parameter `Data`-eligible
-/// `LocalSlot`s (`locals[param_count..]`).
-///
-/// Parameters (`0..param_count`) keep distinct non-overlapping offsets `0..param_end`
-/// because callers copy arguments directly into `slot_loc(callee, 0..param_count)`.
-/// Non-parameter scalar locals that are never simultaneously live reuse the same IRAM
-/// byte offsets, dramatically shrinking per-function `Data` frames (e.g. AES / USB / BLE).
-fn color_data_locals(
-    program: &IrProgram,
-    func: &IrFunction,
-    escaped: &[bool],
-    demote_non_scalars: bool,
-) -> (HashMap<SlotId, (bool, u16)>, u16, u16) {
-    let n_locals = func.locals.len();
-    let n_blocks = func.blocks.len();
-    let mut result: HashMap<SlotId, (bool, u16)> = HashMap::new();
-    let mut d_off = 0u16;
-    let mut x_off = 0u16;
-
-    // Collect any local whose address is taken via `AddrLocal` (even if `escaped_locals()`
-    // treats direct LoadPtr/StorePtr as non-escaping): such locals are accessed indirectly
-    // and must keep dedicated non-overlapping offsets.
-    let mut addr_taken: HashSet<SlotId> = HashSet::new();
-    for bb in &func.blocks {
-        for inst in &bb.insts {
-            if let IrInst::AddrLocal { slot, .. } = inst {
-                addr_taken.insert(*slot);
-            }
-        }
-    }
-
-    // 1. Place parameters, addr-taken Data locals, and XData locals first.
-    let mut colorable_locals: Vec<(usize, SlotId, u16)> = Vec::new();
-    for (si, sl) in func.locals.iter().enumerate() {
-        let sz = program.type_size(&sl.ty).max(1);
-        let esc = escaped.get(si).copied().unwrap_or(false);
-        let explicit_xdata = sl.space.as_deref().is_some_and(|sp_name| {
-            program.target.as_ref().is_some_and(|t| {
-                t.spaces
-                    .iter()
-                    .any(|sd| sd.name == sp_name && sd.kind == IrAddrSpace::XData)
-            })
-        });
-        let demoted = demote_non_scalars
-            && (matches!(sl.ty, IrType::Array { .. } | IrType::Struct(_))
-                || (sz >= 4 && si >= func.param_count));
-        let is_data_eligible = !explicit_xdata
-            && !demoted
-            && !esc
-            && sz <= 4
-            && !matches!(
-                sl.ty,
-                IrType::Machine(_) | IrType::Pool { .. } | IrType::Queue { .. }
-            );
-        if !is_data_eligible {
-            result.insert(sl.id, (false, x_off));
-            x_off += sz;
-        } else if si < func.param_count || addr_taken.contains(&sl.id) {
-            result.insert(sl.id, (true, d_off));
-            d_off += sz;
-        } else {
-            colorable_locals.push((si, sl.id, sz));
-        }
-    }
-
-    if colorable_locals.is_empty() || n_blocks == 0 {
-        for (_, sid, sz) in colorable_locals {
-            result.insert(sid, (true, d_off));
-            d_off += sz;
-        }
-        return (result, d_off, x_off);
-    }
-
-    let slot_to_idx: HashMap<SlotId, usize> = func
-        .locals
-        .iter()
-        .enumerate()
-        .map(|(i, sl)| (sl.id, i))
-        .collect();
-    let colorable_set: HashSet<usize> = colorable_locals.iter().map(|&(si, _, _)| si).collect();
-
-    // 2. CFG backward liveness on `LoadLocal` / `StoreLocal` for colorable locals.
-    let cfg = aun_ir::cfg::Cfg::build(func);
-    let bid_to_idx: HashMap<BlockId, usize> = func
-        .blocks
-        .iter()
-        .enumerate()
-        .map(|(i, b)| (b.id, i))
-        .collect();
-    let mut use_sets: Vec<HashSet<usize>> = vec![HashSet::new(); n_blocks];
-    let mut def_sets: Vec<HashSet<usize>> = vec![HashSet::new(); n_blocks];
-    let mut referenced: HashSet<usize> = HashSet::new();
-
-    for (bi, bb) in func.blocks.iter().enumerate() {
-        for inst in &bb.insts {
-            match inst {
-                IrInst::LoadLocal { slot, .. } => {
-                    if let Some(&si) = slot_to_idx.get(slot)
-                        && colorable_set.contains(&si)
-                    {
-                        referenced.insert(si);
-                        if !def_sets[bi].contains(&si) {
-                            use_sets[bi].insert(si);
-                        }
-                    }
-                }
-                IrInst::StoreLocal { slot, .. } => {
-                    if let Some(&si) = slot_to_idx.get(slot)
-                        && colorable_set.contains(&si)
-                    {
-                        referenced.insert(si);
-                        def_sets[bi].insert(si);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    let mut live_in: Vec<HashSet<usize>> = vec![HashSet::new(); n_blocks];
-    let mut live_out: Vec<HashSet<usize>> = vec![HashSet::new(); n_blocks];
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for bi in (0..n_blocks).rev() {
-            let mut new_out = HashSet::new();
-            for &succ_bid in cfg.succs(func.blocks[bi].id) {
-                if let Some(&succ_idx) = bid_to_idx.get(&succ_bid) {
-                    new_out.extend(live_in[succ_idx].iter().copied());
-                }
-            }
-            let mut new_in = use_sets[bi].clone();
-            for &s in &new_out {
-                if !def_sets[bi].contains(&s) {
-                    new_in.insert(s);
-                }
-            }
-            if new_out != live_out[bi] || new_in != live_in[bi] {
-                live_out[bi] = new_out;
-                live_in[bi] = new_in;
-                changed = true;
-            }
-        }
-    }
-
-    let mut adj: Vec<HashSet<usize>> = vec![HashSet::new(); n_locals];
-    for (bi, bb) in func.blocks.iter().enumerate() {
-        let mut live = live_out[bi].clone();
-        for inst in bb.insts.iter().rev() {
-            match inst {
-                IrInst::StoreLocal { slot, .. } => {
-                    if let Some(&si) = slot_to_idx.get(slot)
-                        && colorable_set.contains(&si)
-                    {
-                        for &other in &live {
-                            if other != si {
-                                adj[si].insert(other);
-                                adj[other].insert(si);
-                            }
-                        }
-                        live.remove(&si);
-                    }
-                }
-                IrInst::LoadLocal { slot, .. } => {
-                    if let Some(&si) = slot_to_idx.get(slot)
-                        && colorable_set.contains(&si)
-                    {
-                        for &other in &live {
-                            if other != si {
-                                adj[si].insert(other);
-                                adj[other].insert(si);
-                            }
-                        }
-                        live.insert(si);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    // 3. Greedy byte-offset packing for referenced colorable locals; dead locals get offset 0.
-    let mut sizes = vec![0u16; n_locals];
-    let mut active: Vec<(usize, SlotId, u16)> = Vec::new();
-    for (si, sid, sz) in colorable_locals {
-        sizes[si] = sz;
-        if referenced.contains(&si) {
-            active.push((si, sid, sz));
-        } else {
-            result.insert(sid, (true, 0));
-        }
-    }
-    active.sort_by(|a, b| {
-        b.2.cmp(&a.2)
-            .then_with(|| adj[b.0].len().cmp(&adj[a.0].len()))
-            .then_with(|| a.0.cmp(&b.0))
-    });
-    let mut assigned: HashMap<usize, u16> = HashMap::new();
-    let mut max_end = 0u16;
-    for (si, sid, sz) in active {
-        let mut blocked: Vec<(u16, u16)> = Vec::new();
-        for &nbr in &adj[si] {
-            if let Some(&n_off) = assigned.get(&nbr) {
-                blocked.push((n_off, n_off + sizes[nbr]));
-            }
-        }
-        blocked.sort_unstable();
-        let mut off = 0u16;
-        for (bs, be) in blocked {
-            if off + sz <= bs {
-                break;
-            }
-            if off < be {
-                off = be;
-            }
-        }
-        assigned.insert(si, off);
-        max_end = max_end.max(off + sz);
-        result.insert(sid, (true, d_off + off));
-    }
-
-    (result, d_off + max_end, x_off)
-}
-
-/// Intra-function SSA liveness interval coloring for `ValueId` slots.
-///
-/// Computes exact CFG backward liveness (`live_in`/`live_out`) and interference
-/// between `ValueId`s, then packs non-interfering `Data` (`<= 4B`) and `XData`
-/// (`> 4B`) temporaries into minimal byte offsets so normal functions fit in
-/// 128 B IRAM (`Data`) instead of spilling their frames to `XData`.
-fn color_ssa_values(
-    func: &IrFunction,
-    vsizes: &[u16],
-    d_base_off: u16,
-    x_base_off: u16,
-) -> (HashMap<ValueId, (bool, u16)>, u16, u16) {
-    let n_vals = vsizes.len();
-    let n_blocks = func.blocks.len();
-    if n_vals == 0 || n_blocks == 0 {
-        return (HashMap::new(), d_base_off, x_base_off);
-    }
-
-    let cfg = aun_ir::cfg::Cfg::build(func);
-    let bid_to_idx: HashMap<BlockId, usize> = func
-        .blocks
-        .iter()
-        .enumerate()
-        .map(|(i, b)| (b.id, i))
-        .collect();
-    let mut use_sets: Vec<HashSet<usize>> = vec![HashSet::new(); n_blocks];
-    let mut def_sets: Vec<HashSet<usize>> = vec![HashSet::new(); n_blocks];
-
-    for (bi, bb) in func.blocks.iter().enumerate() {
-        for inst in &bb.insts {
-            inst.for_each_use(|u| {
-                let ui = u as usize;
-                if ui < n_vals && !def_sets[bi].contains(&ui) {
-                    use_sets[bi].insert(ui);
-                }
-            });
-            if let Some(d) = inst.dst() {
-                let di = d as usize;
-                if di < n_vals {
-                    def_sets[bi].insert(di);
-                }
-            }
-        }
-        match bb.term {
-            Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
-                let vi = v as usize;
-                if vi < n_vals && !def_sets[bi].contains(&vi) {
-                    use_sets[bi].insert(vi);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let mut live_in: Vec<HashSet<usize>> = vec![HashSet::new(); n_blocks];
-    let mut live_out: Vec<HashSet<usize>> = vec![HashSet::new(); n_blocks];
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for bi in (0..n_blocks).rev() {
-            let mut new_out = HashSet::new();
-            for &succ_bid in cfg.succs(func.blocks[bi].id) {
-                if let Some(&succ_idx) = bid_to_idx.get(&succ_bid) {
-                    new_out.extend(live_in[succ_idx].iter().copied());
-                }
-            }
-            let mut new_in = use_sets[bi].clone();
-            for &v in &new_out {
-                if !def_sets[bi].contains(&v) {
-                    new_in.insert(v);
-                }
-            }
-            if new_out != live_out[bi] || new_in != live_in[bi] {
-                live_out[bi] = new_out;
-                live_in[bi] = new_in;
-                changed = true;
-            }
-        }
-    }
-
-    let mut adj: Vec<HashSet<usize>> = vec![HashSet::new(); n_vals];
-    for (bi, bb) in func.blocks.iter().enumerate() {
-        let mut live = live_out[bi].clone();
-        match bb.term {
-            Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
-                let vi = v as usize;
-                if vi < n_vals {
-                    live.insert(vi);
-                }
-            }
-            _ => {}
-        }
-        for inst in bb.insts.iter().rev() {
-            // Mark `dst` as interfering with all operands of `inst` too so multi-byte
-            // byte-by-byte ops never suffer partial overlap between dst and src.
-            inst.for_each_use(|u| {
-                let ui = u as usize;
-                if ui < n_vals {
-                    live.insert(ui);
-                }
-            });
-            if let Some(d) = inst.dst() {
-                let di = d as usize;
-                if di < n_vals {
-                    for &other in &live {
-                        if other != di {
-                            adj[di].insert(other);
-                            adj[other].insert(di);
-                        }
-                    }
-                    live.remove(&di);
-                }
-            }
-        }
-    }
-
-    let pack_space = |candidates: &mut Vec<usize>, base_off: u16| -> (Vec<(usize, u16)>, u16) {
-        candidates.sort_by(|&a, &b| {
-            vsizes[b]
-                .cmp(&vsizes[a])
-                .then_with(|| adj[b].len().cmp(&adj[a].len()))
-                .then_with(|| a.cmp(&b))
-        });
-        let mut assigned: HashMap<usize, u16> = HashMap::new();
-        let mut max_end = 0u16;
-        let mut out = Vec::with_capacity(candidates.len());
-        for &v in candidates.iter() {
-            let sz = vsizes[v];
-            let mut blocked: Vec<(u16, u16)> = Vec::new();
-            for &nbr in &adj[v] {
-                if let Some(&n_off) = assigned.get(&nbr) {
-                    blocked.push((n_off, n_off + vsizes[nbr]));
-                }
-            }
-            blocked.sort_unstable();
-            let mut off = 0u16;
-            for (bs, be) in blocked {
-                if off + sz <= bs {
-                    break;
-                }
-                if off < be {
-                    off = be;
-                }
-            }
-            assigned.insert(v, off);
-            max_end = max_end.max(off + sz);
-            out.push((v, base_off + off));
-        }
-        (out, base_off + max_end)
-    };
-
-    let mut data_vals = Vec::new();
-    let mut xdata_vals = Vec::new();
-    for (vi, &vsz) in vsizes.iter().enumerate() {
-        if vsz == 0 {
-            continue;
-        }
-        if vsz <= 4 {
-            data_vals.push(vi);
-        } else {
-            xdata_vals.push(vi);
-        }
-    }
-
-    let (d_assigned, d_end) = pack_space(&mut data_vals, d_base_off);
-    let (x_assigned, x_end) = pack_space(&mut xdata_vals, x_base_off);
-
-    let mut result = HashMap::with_capacity(d_assigned.len() + x_assigned.len());
-    for (v, off) in d_assigned {
-        result.insert(v as ValueId, (true, off));
-    }
-    for (v, off) in x_assigned {
-        result.insert(v as ValueId, (false, off));
-    }
-    (result, d_end, x_end)
-}
-
 /// Collects `LoadLocal { dst, slot, ty }` values whose uses are all `IrInst::Call`
 /// arguments and whose source `slot` is guaranteed unmodified between the load and
 /// its call use(s), so `Call` can copy directly from `slot` into callee parameter
@@ -1155,6 +782,13 @@ pub fn val_byte_sizes(program: &IrProgram, func: &IrFunction) -> Vec<u16> {
     sizes
 }
 
+/// Copies `map` in key order for allocation passes that must be deterministic.
+fn sorted_entries<K: Ord + Copy, V: Copy>(map: &HashMap<K, V>) -> Vec<(K, V)> {
+    let mut entries: Vec<(K, V)> = map.iter().map(|(&k, &v)| (k, v)).collect();
+    entries.sort_unstable_by_key(|e| e.0);
+    entries
+}
+
 struct IrqTree<'a> {
     nodes: Vec<usize>,
     callees: &'a [Vec<usize>],
@@ -1218,7 +852,10 @@ impl<'a> IrqTree<'a> {
 pub fn compute_layout(
     program: &aun_ir::pipeline::PreparedIr,
     code_origin: u16,
+    allow_overflow: bool,
 ) -> Result<Mcs51Layout, String> {
+    // With `allow_overflow`, over-budget regions are laid out anyway and reported here.
+    let mut budget_errors: Vec<String> = Vec::new();
     let mut data_range = (0x08u16, 0x7Fu16);
     let mut idata_range = (0x80u16, 0xFFu16);
     let mut xdata_range = (0x0000u16, 0x17FFu16);
@@ -1261,6 +898,11 @@ pub fn compute_layout(
                 _ => {}
             }
         }
+    }
+
+    let xdata_limit = xdata_range.1;
+    if allow_overflow {
+        xdata_range.1 = u16::MAX;
     }
 
     // Reserve register bank 0 (0x00..=0x07) plus any bank used by `#[interrupt(..., using(N))]`.
@@ -1371,7 +1013,7 @@ pub fn compute_layout(
                 }
                 PtrSpace::XData => {
                     xdata_used_intervals.push((u32::from(fa), u32::from(fa) + u32::from(size)));
-                    if !g.volatile && fa >= xdata_range.0 && fa <= xdata_range.1 {
+                    if !g.volatile && fa >= xdata_range.0 && fa <= xdata_limit {
                         xdata_ram_intervals.push((fa, fa.saturating_add(size)));
                     }
                     if !g.volatile {
@@ -1481,15 +1123,17 @@ pub fn compute_layout(
             }
         } else {
             if req_space == Some(IrAddrSpace::Data) {
-                return Err(format!(
-                    "MCS-51 Data RAM overflow for `{}` ({size} B)",
-                    g.name
-                ));
+                let err = format!("MCS-51 Data RAM overflow for `{}` ({size} B)", g.name);
+                if !allow_overflow {
+                    return Err(err);
+                }
+                budget_errors.push(err);
             }
             let target_range = g
                 .space
                 .as_deref()
                 .and_then(|n| named_xdata_ranges.get(n).copied())
+                .filter(|r| *r != (xdata_range.0, xdata_limit))
                 .unwrap_or(xdata_range);
             let addr = alloc_xdata(&mut xdata_used_intervals, target_range, size, g.align)?;
             if target_range == xdata_range {
@@ -1620,6 +1264,9 @@ pub fn compute_layout(
     let mut fn_val_rel: Vec<HashMap<ValueId, (RelRegion, u16)>> =
         vec![HashMap::new(); program.functions.len()];
 
+    let mut fn_aliases: Vec<HashMap<ValueId, SlotId>> =
+        vec![HashMap::new(); program.functions.len()];
+    let mut load_aliases: HashSet<(u32, ValueId)> = HashSet::new();
     let mut fn_vsizes: Vec<Vec<u16>> = vec![Vec::new(); program.functions.len()];
     for f in &program.functions {
         if f.is_test || f.blocks.is_empty() {
@@ -1627,7 +1274,20 @@ pub fn compute_layout(
         }
         let fid = f.id as usize;
         let escaped = f.escaped_locals();
-        let (local_colored, d_off, x_off) = color_data_locals(program, f, &escaped, false);
+        let direct_call_loads = collect_direct_call_load_locals(program, f);
+        // `#[reentrant]` frames are saved around calls, so their values keep separate slots.
+        let mut aliases = if f.is_reentrant {
+            HashMap::new()
+        } else {
+            aun_ir::regalloc::stable_local_loads(f, |_, slot, ty| {
+                f.local_slot(slot)
+                    .is_some_and(|l| program.type_size(&l.ty) == program.type_size(ty))
+            })
+        };
+        load_aliases.extend(aliases.keys().map(|&v| (f.id, v)));
+        aliases.extend(&direct_call_loads);
+        let (local_colored, d_off, x_off) =
+            color_data_locals(program, f, &escaped, false, &aliases);
         for sl in &f.locals {
             let sz = program.type_size(&sl.ty).max(1);
             if let Some(&(is_data, off)) = local_colored.get(&sl.id) {
@@ -1645,8 +1305,7 @@ pub fn compute_layout(
             }
         }
         let mut vsizes = val_byte_sizes(program, f);
-        let direct_call_loads = collect_direct_call_load_locals(program, f);
-        for &v in direct_call_loads.keys() {
+        for &v in aliases.keys() {
             if (v as usize) < vsizes.len() {
                 vsizes[v as usize] = 0;
             }
@@ -1679,6 +1338,7 @@ pub fn compute_layout(
         }
         let (colored, next_d, next_x) = color_ssa_values(f, &vsizes, d_off, x_off);
         fn_vsizes[fid] = vsizes;
+        fn_aliases[fid] = aliases;
         for (vid, (is_data, off)) in colored {
             let vsz = fn_vsizes[fid][vid as usize];
             fn_val_rel[fid].insert(
@@ -1836,7 +1496,8 @@ pub fn compute_layout(
                     continue;
                 }
                 let escaped = f.escaped_locals();
-                let (local_colored, d_off, x_off) = color_data_locals(program, f, &escaped, true);
+                let (local_colored, d_off, x_off) =
+                    color_data_locals(program, f, &escaped, true, &fn_aliases[fid]);
                 fn_slot_rel[fid].clear();
                 for sl in &f.locals {
                     let sz = program.type_size(&sl.ty).max(1);
@@ -1879,6 +1540,76 @@ pub fn compute_layout(
                 .map(|(&fid, &s)| s + uchiguri_data_sizes[fid])
                 .max()
                 .unwrap_or(0);
+        }
+
+        // Remaining overflow: move the least used frame bytes along each over-budget call chain.
+        if d_total > data_avail + idata_avail {
+            let mut items: Vec<Vec<spill::Item>> = vec![Vec::new(); program.functions.len()];
+            for &fid in topo {
+                if uchiguri_data_sizes[fid] == 0 {
+                    continue;
+                }
+                let (slot_w, val_w) =
+                    spill::access_weights(&program.functions[fid], &fn_aliases[fid]);
+                let item = |rel: RelRegion, size: u16, weight: Option<&u64>| match rel {
+                    RelRegion::Data(off) if size > 0 => Some(spill::Item {
+                        off,
+                        size,
+                        weight: weight.copied().unwrap_or(0),
+                    }),
+                    _ => None,
+                };
+                items[fid].extend(
+                    fn_slot_rel[fid]
+                        .iter()
+                        .filter_map(|(id, &(rel, sz))| item(rel, sz, slot_w.get(id))),
+                );
+                items[fid].extend(
+                    fn_val_rel[fid]
+                        .iter()
+                        .filter_map(|(id, &(rel, sz))| item(rel, sz, val_w.get(id))),
+                );
+            }
+            if let Some(keep) = spill::plan(
+                &uchiguri_data_sizes,
+                &items,
+                &fn_callees,
+                data_avail + idata_avail,
+                |sizes| tree.compute_call_graph_frames(reach_set, sizes, program),
+            ) {
+                for &fid in topo {
+                    let limit = keep[fid];
+                    // Moved items keep their relative offsets, so colored sharing stays valid.
+                    let Some(base) = items[fid]
+                        .iter()
+                        .filter(|i| i.off + i.size > limit)
+                        .map(|i| i.off)
+                        .min()
+                    else {
+                        continue;
+                    };
+                    let x_off = uchiguri_xdata_sizes[fid];
+                    for (rel, sz) in fn_slot_rel[fid]
+                        .values_mut()
+                        .chain(fn_val_rel[fid].values_mut())
+                    {
+                        if let RelRegion::Data(off) = *rel
+                            && off + *sz > limit
+                        {
+                            *rel = RelRegion::XData(x_off + off - base);
+                        }
+                    }
+                    uchiguri_xdata_sizes[fid] += uchiguri_data_sizes[fid] - base;
+                    uchiguri_data_sizes[fid] = limit;
+                }
+                d_offsets =
+                    tree.compute_call_graph_frames(reach_set, &uchiguri_data_sizes, program);
+                d_total = d_offsets
+                    .iter()
+                    .map(|(&fid, &s)| s + uchiguri_data_sizes[fid])
+                    .max()
+                    .unwrap_or(0);
+            }
         }
 
         let data_in_iram = d_total.min(data_avail);
@@ -1939,13 +1670,19 @@ pub fn compute_layout(
                     RelRegion::XData(r) => SlotRegion::XData(fxb + r),
                 })
             };
-            for (&sid, &(rel, sz)) in &fn_slot_rel[fid] {
+            // Straddling items allocate on demand, so visit them in a stable order.
+            for (sid, (rel, sz)) in sorted_entries(&fn_slot_rel[fid]) {
                 slot_locs.insert((f_id, sid), materialize(rel, sz)?);
             }
-            for (&vid, &(rel, sz)) in &fn_val_rel[fid] {
+            for (vid, (rel, sz)) in sorted_entries(&fn_val_rel[fid]) {
                 val_locs.insert((f_id, vid), materialize(rel, sz)?);
             }
         }
+    }
+
+    for &(fid, v) in &load_aliases {
+        let slot = fn_aliases[fid as usize][&v];
+        val_locs.insert((fid, v), slot_locs[&(fid, slot)]);
     }
 
     let global_spaces: Vec<PtrSpace> = global_allocs.iter().map(|g| g.space).collect();
@@ -1954,7 +1691,7 @@ pub fn compute_layout(
     // Allocate 1B runtime PtrSpace tags for any `Mixed` pointers.
     let mut slot_ptr_tags = HashMap::new();
     let mut val_ptr_tags = HashMap::new();
-    for (&k, &sp) in &slot_ptr_spaces {
+    for (k, sp) in sorted_entries(&slot_ptr_spaces) {
         if sp == PtrSpace::Mixed {
             let loc = if let Some(a) = alloc_data(&mut data_used, data_range, 1, 1) {
                 if data_frame_cursor <= a as u16 {
@@ -1968,7 +1705,7 @@ pub fn compute_layout(
             slot_ptr_tags.insert(k, loc);
         }
     }
-    for (&k, &sp) in &val_ptr_spaces {
+    for (k, sp) in sorted_entries(&val_ptr_spaces) {
         if sp == PtrSpace::Mixed {
             let loc = if let Some(a) = alloc_data(&mut data_used, data_range, 1, 1) {
                 if data_frame_cursor <= a as u16 {
@@ -2014,8 +1751,20 @@ pub fn compute_layout(
 
     let stack_avail = idata_range.1.saturating_sub(sp_init as u16);
     if max_stack_bytes > stack_avail {
-        return Err(format!(
+        let err = format!(
             "MCS-51 IData stack overflow: need {max_stack_bytes} B above SP=0x{sp_init:02X}, only {stack_avail} B free"
+        );
+        if !allow_overflow {
+            return Err(err);
+        }
+        budget_errors.push(err);
+    }
+
+    let xdata_end = u32::from(xdata_limit) + 1;
+    if u32::from(gaps.high) > xdata_end {
+        budget_errors.push(format!(
+            "MCS-51 XData RAM overflow: {} bytes beyond limit 0x{xdata_limit:04X}",
+            u32::from(gaps.high) - xdata_end
         ));
     }
 
@@ -2039,11 +1788,20 @@ pub fn compute_layout(
         slot_locs,
         slot_ptr_tags,
         val_locs,
+        load_aliases,
         val_ptr_tags,
         val_ptr_spaces,
         slot_ptr_spaces,
         reentrant_frames,
         fn_callees,
+        trees: trees
+            .into_iter()
+            .map(|(prio, _, topo)| (prio.map(|p| p as u8), topo))
+            .collect(),
+        data_limit: data_range.1,
+        idata_range,
+        xdata_limit,
+        budget_errors,
     })
 }
 

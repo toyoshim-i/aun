@@ -84,6 +84,31 @@ impl<'a> Codegen<'a> {
         self.layout.slot_locs[&(fid, s)]
     }
 
+    /// Frame bytes that lowering `inst` overwrites: its result or the stored local.
+    pub(super) fn written_region(&self, fid: u32, inst: &IrInst) -> Option<(SlotRegion, u16)> {
+        if let IrInst::StoreLocal { slot, ty, .. } = inst {
+            return Some((self.slot_loc(fid, *slot), self.program.type_size(ty)));
+        }
+        let d = inst.dst()?;
+        if self.layout.load_aliases.contains(&(fid, d)) {
+            return None;
+        }
+        let loc = *self.layout.val_locs.get(&(fid, d))?;
+        Some((loc, self.val_size_or(fid, d, 1)))
+    }
+
+    /// Whether lowering `inst` overwrites any of the `sz` bytes at `reg`.
+    pub(super) fn clobbers_region(
+        &self,
+        fid: u32,
+        inst: &IrInst,
+        reg: SlotRegion,
+        sz: u16,
+    ) -> bool {
+        self.written_region(fid, inst)
+            .is_some_and(|(loc, len)| loc.overlaps(len, reg, sz))
+    }
+
     pub(super) fn val_ptr_space(&self, fid: u32, v: ValueId) -> PtrSpace {
         self.layout
             .val_ptr_spaces
@@ -826,8 +851,8 @@ impl<'a> Codegen<'a> {
             }
         }
 
-        // Start code body past CH559 vector table (0x0000..=0x007F).
-        let body_start = origin.max(0x0080);
+        // Start code body past the entry jump and the CH559 vector table (0x0000..=0x007F).
+        let body_start = origin.saturating_add(3).max(0x0080);
         writeln!(self.asm, ".org 0x{body_start:04X}").unwrap();
 
         // Startup initialization: SP, Data/XData BSS zero-fill, non-zero Data/XData initializers,
@@ -1226,7 +1251,7 @@ fn prepare_mcs51_mir(program: &IrProgram, opts: &CompileOptions) -> aun_ir::pipe
 
 pub fn compile(program: &IrProgram, opts: CompileOptions) -> Result<Mcs51Output, String> {
     let prog = prepare_mcs51_mir(program, &opts);
-    let layout = compute_layout(&prog, opts.code_origin)?;
+    let layout = compute_layout(&prog, opts.code_origin, opts.allow_budget_overflow)?;
     let mut cg = Codegen::new(&prog, &layout, &opts);
     cg.emit_program()?;
     let mut lir_items = crate::lir::parse_lir(&cg.asm);
@@ -1241,7 +1266,18 @@ pub fn compile(program: &IrProgram, opts: CompileOptions) -> Result<Mcs51Output,
     } else {
         cg.asm
     };
-    let assembled = assemble_mcs51(&final_asm, layout.code_end)?;
+    let code_limit = if opts.allow_budget_overflow {
+        u16::MAX
+    } else {
+        layout.code_end
+    };
+    let assembled = assemble_mcs51(&final_asm, code_limit)?;
+    let memory_report = crate::mem_report::MemoryReport::new(
+        &prog,
+        &layout,
+        &assembled.symbols,
+        assembled.bin.len(),
+    );
     Ok(Mcs51Output {
         resident_bin: assembled.bin,
         intel_hex: assembled.intel_hex,
@@ -1254,5 +1290,6 @@ pub fn compile(program: &IrProgram, opts: CompileOptions) -> Result<Mcs51Output,
         sp_init: layout.sp_init,
         fn_cycles,
         fn_wcet_cycles,
+        memory_report,
     })
 }

@@ -442,7 +442,7 @@ impl TargetSpec {
         }
         if (opts.memory_report || opts.memory_report_full) && !self.supports_memory_report {
             return Err(format!(
-                "`--memory-report` is only supported for target `z80` (current target: `{arch_name}`)"
+                "`--memory-report` is only supported for targets `z80` and `mcs51` (current target: `{arch_name}`)"
             ));
         }
         if (opts.memory_report || opts.memory_report_full)
@@ -510,7 +510,7 @@ static SPEC_MCS51: TargetSpec = TargetSpec {
     supports_no_startup: false,
     supports_no_shadow_regs: false,
     supports_stack_contract: false,
-    supports_memory_report: false,
+    supports_memory_report: true,
     supports_context_mode: false,
     supports_sram_section: false,
     supports_inspect_tstates: true,

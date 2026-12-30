@@ -1605,7 +1605,9 @@ fn inst_def_obj(
 }
 
 pub mod intra;
+pub mod load_alias;
 pub use intra::*;
+pub use load_alias::stable_local_loads;
 
 #[cfg(test)]
 mod tests;

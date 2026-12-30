@@ -183,24 +183,9 @@ impl<'a> Codegen<'a> {
             |head_bb, ci0, scrut_val| {
                 let scrut_loc = self.val_loc(fid, scrut_val);
                 let bb0 = &func.blocks[bid_to_idx[&head_bb]];
-                !bb0.insts[ci0 + 1..].iter().any(|inst| {
-                    inst.dst().is_some_and(|d| {
-                        let Some(&dloc) = self.layout.val_locs.get(&(fid, d)) else {
-                            return false;
-                        };
-                        let dsz = self.val_size_or(fid, d, 1);
-                        match (scrut_loc, dloc) {
-                            (SlotRegion::Data(va), SlotRegion::Data(da))
-                            | (SlotRegion::IData(va), SlotRegion::IData(da)) => {
-                                (va as u16) >= (da as u16) && (va as u16) < (da as u16) + dsz
-                            }
-                            (SlotRegion::XData(va), SlotRegion::XData(da)) => {
-                                va >= da && va < da + dsz
-                            }
-                            _ => false,
-                        }
-                    })
-                })
+                !bb0.insts[ci0 + 1..]
+                    .iter()
+                    .any(|inst| self.clobbers_region(fid, inst, scrut_loc, 1))
             },
             |dst| {
                 !(const_mem_needed.contains(&dst) && use_counts.get(&dst).copied().unwrap_or(0) > 1)
@@ -635,7 +620,26 @@ impl<'a> Codegen<'a> {
                                             )
                                         })
                                     });
-                                    if slot_clean && no_late_load {
+                                    // With the store on the taken edge, `djnz` decrements
+                                    // earlier there and also on the exit edge.
+                                    let is_alias = |v: ValueId| {
+                                        self.layout.load_aliases.contains(&(fid, v))
+                                            && self.val_loc(fid, v) == SlotRegion::Data(direct_addr)
+                                    };
+                                    let decrement_visible = store_in_nz.is_some_and(|(ni, _)| {
+                                        func.blocks[bid_to_idx[&nz_bb]].insts[..ni]
+                                            .iter()
+                                            .any(|inst| reads_slot(inst, slot, is_alias))
+                                            || slot_read_before_store(
+                                                func,
+                                                &cfg,
+                                                &bid_to_idx,
+                                                z_bb,
+                                                slot,
+                                                is_alias,
+                                            )
+                                    });
+                                    if slot_clean && no_late_load && !decrement_visible {
                                         if use_counts.get(sub_lhs).copied().unwrap_or(0) == 1 {
                                             skip_insts[li] = true;
                                         }
@@ -676,33 +680,9 @@ impl<'a> Codegen<'a> {
                             let Some(&vloc) = self.layout.val_locs.get(&(fid, v)) else {
                                 return false;
                             };
-                            for (k, &skipped) in skip_insts.iter().enumerate().skip(ci + 1) {
-                                if skipped {
-                                    continue;
-                                }
-                                if let Some(d) = bb.insts[k].dst()
-                                    && let Some(&dloc) = self.layout.val_locs.get(&(fid, d))
-                                {
-                                    let dsz = self.val_size_or(fid, d, 1);
-                                    match (vloc, dloc) {
-                                        (SlotRegion::Data(va), SlotRegion::Data(da))
-                                        | (SlotRegion::IData(va), SlotRegion::IData(da)) => {
-                                            let a0 = va as u16;
-                                            let d0 = da as u16;
-                                            if a0 >= d0 && a0 < d0 + dsz {
-                                                return true;
-                                            }
-                                        }
-                                        (SlotRegion::XData(va), SlotRegion::XData(da)) => {
-                                            if va >= da && va < da + dsz {
-                                                return true;
-                                            }
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            }
-                            false
+                            (ci + 1..bb.insts.len()).any(|k| {
+                                !skip_insts[k] && self.clobbers_region(fid, &bb.insts[k], vloc, 1)
+                            })
                         };
                         if matches!(op, IrBinOp::Eq | IrBinOp::Ne) {
                             let matched_eq = match (const_vals.get(lhs), const_vals.get(rhs)) {
@@ -988,38 +968,9 @@ impl<'a> Codegen<'a> {
                 }
                 let region_range_clobbered =
                     |from_excl: usize, to_excl: usize, reg: SlotRegion, sz: u16| -> bool {
-                        for (k, &skipped) in skip_insts
-                            .iter()
-                            .enumerate()
-                            .take(to_excl)
-                            .skip(from_excl + 1)
-                        {
-                            if skipped {
-                                continue;
-                            }
-                            if let Some(d) = bb.insts[k].dst()
-                                && let Some(&dloc) = self.layout.val_locs.get(&(fid, d))
-                            {
-                                let dsz = self.val_size_or(fid, d, 1);
-                                match (reg, dloc) {
-                                    (SlotRegion::Data(a), SlotRegion::Data(da))
-                                    | (SlotRegion::IData(a), SlotRegion::IData(da)) => {
-                                        let a0 = a as u16;
-                                        let d0 = da as u16;
-                                        if a0 < d0 + dsz && d0 < a0 + sz {
-                                            return true;
-                                        }
-                                    }
-                                    (SlotRegion::XData(a), SlotRegion::XData(da)) => {
-                                        if a < da + dsz && da < a + sz {
-                                            return true;
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                        false
+                        (from_excl + 1..to_excl).any(|k| {
+                            !skip_insts[k] && self.clobbers_region(fid, &bb.insts[k], reg, sz)
+                        })
                     };
                 let resolve_base = |base_v: ValueId| -> Option<(Option<usize>, SlotRegion)> {
                     if let Some(&(sp_idx, breg, _)) = direct_ptr_alias.get(&base_v)
@@ -1401,24 +1352,11 @@ impl<'a> Codegen<'a> {
                     continue;
                 }
                 let last_u = uses[1];
-                if let Some(SlotRegion::Data(ba)) = breg_opt {
-                    let clobbered = ((dj + 1)..last_u).any(|k| {
-                        !skip_insts[k]
-                            && bb.insts[k].dst().is_some_and(|d| {
-                                self.layout.val_locs.get(&(fid, d)).is_some_and(|&dloc| {
-                                    if let SlotRegion::Data(da) = dloc {
-                                        let dsz = self.val_size_or(fid, d, 1);
-                                        (ba as u16) < (da as u16) + dsz
-                                            && (da as u16) < (ba as u16) + 2
-                                    } else {
-                                        false
-                                    }
-                                })
-                            })
-                    });
-                    if clobbered {
-                        continue;
-                    }
+                if let Some(breg) = breg_opt
+                    && ((dj + 1)..last_u)
+                        .any(|k| !skip_insts[k] && self.clobbers_region(fid, &bb.insts[k], breg, 2))
+                {
+                    continue;
                 }
                 skip_insts[dj] = true;
                 for ui in uses {
@@ -2306,4 +2244,49 @@ impl<'a> Codegen<'a> {
         }
         Ok(())
     }
+}
+
+/// Whether some path from `start` reads `slot`, directly or through an aliased value,
+/// before storing it.
+fn slot_read_before_store(
+    func: &IrFunction,
+    cfg: &aun_ir::cfg::Cfg,
+    index: &HashMap<BlockId, usize>,
+    start: BlockId,
+    slot: SlotId,
+    is_alias: impl Fn(ValueId) -> bool + Copy,
+) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    let mut work = vec![start];
+    while let Some(id) = work.pop() {
+        let Some(&bi) = index.get(&id) else { continue };
+        if !seen.insert(id) {
+            continue;
+        }
+        let mut stored = false;
+        for inst in &func.blocks[bi].insts {
+            if reads_slot(inst, slot, is_alias) {
+                return true;
+            }
+            if matches!(inst, IrInst::StoreLocal { slot: s, .. } if *s == slot) {
+                stored = true;
+                break;
+            }
+        }
+        if !stored {
+            let mut read = false;
+            func.blocks[bi].term.for_each_use(|v| read |= is_alias(v));
+            if read {
+                return true;
+            }
+            work.extend(cfg.succs(id));
+        }
+    }
+    false
+}
+
+fn reads_slot(inst: &IrInst, slot: SlotId, is_alias: impl Fn(ValueId) -> bool) -> bool {
+    let mut read = matches!(inst, IrInst::LoadLocal { slot: s, .. } if *s == slot);
+    inst.for_each_use(|v| read |= is_alias(v));
+    read
 }

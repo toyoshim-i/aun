@@ -47,6 +47,8 @@ Unlike manually grepping `.asm` or `.sym`, `--memory-report` uses compiler-inter
 
     The memory report and `manifest.json` list fresh stacks separately. Each `stack_roots` entry gives the function symbol, initial SP and peak bytes used below it. Reserve that space in the loader memory map.
 
+On MCS-51, the report instead lists `Data`, `IData`, stack, and `XData` usage with free gaps, globals by space, the static frames of the main and per-priority ISR call trees, and function code sizes.
+
 ## Step 2: Remove Dead Code and Demo/Unused Data
 
 - Check `warning[W001]` messages: in `--format bin`, Aun automatically eliminates unreferenced functions (including unreferenced `pub fn` not referenced by external `.s`) and unreferenced `const`/`static` globals, reporting the bytes reclaimed.

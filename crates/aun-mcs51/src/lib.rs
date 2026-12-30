@@ -3,6 +3,7 @@ pub mod backend;
 pub mod codegen;
 pub mod layout;
 pub mod lir;
+pub mod mem_report;
 pub mod timing;
 
 pub use backend::Mcs51Backend;
@@ -20,6 +21,9 @@ pub struct CompileOptions {
     pub check_asserts: bool,
     pub check_range: bool,
     pub code_origin: u16,
+    /// Lay out over-budget programs anyway and list the overflows in
+    /// [`mem_report::MemoryReport::budget_errors`].
+    pub allow_budget_overflow: bool,
 }
 
 impl Default for CompileOptions {
@@ -39,6 +43,7 @@ impl CompileOptions {
             check_asserts: true,
             check_range: true,
             code_origin: 0x0000,
+            allow_budget_overflow: false,
         }
     }
 
@@ -52,6 +57,7 @@ impl CompileOptions {
             check_asserts: false,
             check_range: false,
             code_origin: 0x0000,
+            allow_budget_overflow: false,
         }
     }
 }
@@ -71,6 +77,7 @@ pub struct Mcs51Output {
     pub fn_cycles: HashMap<String, u32>,
     /// Per-function 1T E8051 WCET cycle estimate (omitted for unbounded loops / recursion).
     pub fn_wcet_cycles: HashMap<String, u32>,
+    pub memory_report: mem_report::MemoryReport,
 }
 
 pub fn compile_mcs51(program: &IrProgram, opts: CompileOptions) -> Result<Mcs51Output, String> {
