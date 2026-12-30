@@ -77,7 +77,7 @@ fn m68k_e2e_u16_loop_index_preserves_32bit_global_address() {
     let enc_end = out.asm_listing.find("__fn_fill_tail:").unwrap();
     let enc_asm = &out.asm_listing[enc_start..enc_end];
     assert!(
-        enc_asm.contains("addq.l #1,"),
+        enc_asm.contains("addq.l #1,") || enc_asm.contains(")+"),
         "expected 32-bit pointer increment in encode_sector:\n{enc_asm}"
     );
 

@@ -1,5 +1,6 @@
 //! Target-independent MIR loop, memory-coalescing, sinking, and SMC specialization passes (`aun-ir`).
 
+mod address_form;
 mod countdown;
 mod countdown_u16;
 mod countdown_u32;
@@ -66,6 +67,11 @@ pub struct LoopOptPolicy {
     pub u32_countup_to_countdown: bool,
     /// Schedule loads near use and sink join copies into predecessors.
     pub schedule_loads: bool,
+    /// Place a pointer load after local loads and constants for the same binary operation, so
+    /// that a target with memory operands can fold it.
+    pub memory_operands_last: bool,
+    /// Express constant pointer offsets as `FieldAddr`, for targets with displacements.
+    pub constant_offsets_to_fields: bool,
     /// Sink pure expressions into branches.
     pub sink_pure_exprs: bool,
 }
@@ -87,6 +93,8 @@ impl LoopOptPolicy {
             u16_countup_to_countdown: true,
             u32_countup_to_countdown: false,
             schedule_loads: true,
+            memory_operands_last: false,
+            constant_offsets_to_fields: false,
             sink_pure_exprs: false,
         }
     }
@@ -108,6 +116,8 @@ impl LoopOptPolicy {
             u16_countup_to_countdown: false,
             u32_countup_to_countdown: false,
             schedule_loads: false,
+            memory_operands_last: false,
+            constant_offsets_to_fields: false,
             sink_pure_exprs: true,
         }
     }
@@ -128,11 +138,13 @@ impl LoopOptPolicy {
             u16_countup_to_countdown: true,
             u32_countup_to_countdown: false,
             schedule_loads: false,
+            memory_operands_last: false,
+            constant_offsets_to_fields: false,
             sink_pure_exprs: true,
         }
     }
 
-    /// Native 16/32-bit targets (M68k, i8086): avoids counterproductive `u16 -> u8` IV narrowing.
+    /// Native 16/32-bit targets (ARM, i8086): avoids counterproductive `u16 -> u8` IV narrowing.
     pub const fn wide_16_32bit(lower_memset_memcpy: bool) -> Self {
         Self {
             release_only: true,
@@ -148,7 +160,21 @@ impl LoopOptPolicy {
             u16_countup_to_countdown: false,
             u32_countup_to_countdown: false,
             schedule_loads: false,
+            memory_operands_last: false,
+            constant_offsets_to_fields: false,
             sink_pure_exprs: true,
+        }
+    }
+
+    /// M68k: most values live in memory outside the few registers of a function, so loads are
+    /// placed next to their uses.
+    pub const fn m68k() -> Self {
+        Self {
+            schedule_loads: true,
+            memory_operands_last: true,
+            constant_offsets_to_fields: true,
+            sink_pure_exprs: false,
+            ..Self::wide_16_32bit(true)
         }
     }
 
@@ -292,6 +318,12 @@ pub fn optimize_mir_loops_for_fns(
             sink_pure_exprs_into_branches(func);
         }
         sink_branch_cmp_to_end(func);
+        if policy.constant_offsets_to_fields {
+            address_form::constant_offsets_to_fields(func, pointer_bytes);
+        }
+        if policy.memory_operands_last {
+            place_memory_operands_last(func);
+        }
     });
     drop_unused_smc_self(program);
 }

@@ -598,16 +598,24 @@ impl Codegen<'_> {
             }
             let l_sz = self.val_size(fid, lhs);
             let csf = sz_suf(l_sz);
+            let l_areg = self
+                .addr_in_areg(lhs)
+                .filter(|_| l_sz == 4 && !self.fn_consts.contains_key(&rhs));
             let l_reg = if let Some(r) = self.val_reg(lhs)
                 && !r.starts_with('a')
             {
+                r
+            } else if let Some(r) = l_areg {
                 r
             } else {
                 let l_ea = self.val_ea(fid, lhs);
                 let _ = writeln!(self.asm, "    move.{csf} {l_ea}, d0");
                 "d0"
             };
-            if let Some(&(rc, _)) = self.fn_consts.get(&rhs) {
+            if l_areg.is_some() {
+                let r_ea = self.val_ea(fid, rhs);
+                let _ = writeln!(self.asm, "    cmpa.l {r_ea}, {l_reg}");
+            } else if let Some(&(rc, _)) = self.fn_consts.get(&rhs) {
                 let rc_masked = (rc as u32)
                     & match l_sz {
                         1 => 0xFF,
@@ -1687,7 +1695,35 @@ impl Codegen<'_> {
                 .get(&lhs)
                 .is_some_and(|&zb| zb <= (sz * 8) as u8);
 
-        let acc = if l_reg == Some(dst_reg) || r_reg != Some(dst_reg) {
+        let to_areg = dst_reg.starts_with('a');
+        if to_areg && sz == 4 && matches!(op, IrBinOp::Add | IrBinOp::Sub) {
+            if l_reg != Some(dst_reg) && r_reg == Some(dst_reg) {
+                // `lhs - dst_reg`: the difference is not an address.
+                let _ = writeln!(
+                    self.asm,
+                    "    move.l {l_ea}, d0\n    sub.l {dst_reg}, d0\n    movea.l d0, {dst_reg}"
+                );
+                return;
+            }
+            self.emit_load_val_reg(dst_reg, fid, lhs, sz, false);
+            let mn = if op == IrBinOp::Add { "add" } else { "sub" };
+            match self.fn_consts.get(&rhs).map(|&(c, _)| c as u32) {
+                Some(0) => {}
+                Some(c @ 1..=8) => {
+                    let _ = writeln!(self.asm, "    {mn}q.l #{c}, {dst_reg}");
+                }
+                Some(c @ 9..=0x7FFF) => {
+                    let sign = if op == IrBinOp::Add { "" } else { "-" };
+                    let _ = writeln!(self.asm, "    lea {sign}{c}({dst_reg}), {dst_reg}");
+                }
+                _ => {
+                    let _ = writeln!(self.asm, "    {mn}a.l {r_ea}, {dst_reg}");
+                }
+            }
+            return;
+        }
+
+        let acc = if !to_areg && (l_reg == Some(dst_reg) || r_reg != Some(dst_reg)) {
             if l_reg != Some(dst_reg) {
                 if self.fn_consts.contains_key(&lhs) {
                     self.emit_load_val_reg(dst_reg, fid, lhs, sz, false);
@@ -1755,7 +1791,8 @@ impl Codegen<'_> {
         }
 
         if acc != dst_reg {
-            let _ = writeln!(self.asm, "    move.{sf} {acc}, {dst_reg}");
+            let mv = if to_areg { "movea" } else { "move" };
+            let _ = writeln!(self.asm, "    {mv}.{sf} {acc}, {dst_reg}");
         }
     }
 
@@ -1948,6 +1985,8 @@ impl Codegen<'_> {
                             "    move.{sf} {l_ea}, d0\n    moveq #{sh}, d1\n    {mn}.{sf} d1, d0\n    move.{sf} d0, {d_ea}"
                         );
                     }
+                } else if op == IrBinOp::Shl && self.try_emit_bit_mask(fid, lhs, rhs) {
+                    let _ = writeln!(self.asm, "    move.{sf} d0, {d_ea}");
                 } else {
                     let _ = writeln!(self.asm, "    move.{sf} {l_ea}, d0");
                     let r_sz = self.val_size(fid, rhs);

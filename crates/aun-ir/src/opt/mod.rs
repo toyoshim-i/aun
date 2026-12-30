@@ -320,7 +320,8 @@ impl OptConfig {
 
     pub const fn m68k() -> Self {
         Self {
-            rematerialize_local_loads: false,
+            // Frame slots are cheap operands (`d16(a5)`), cheaper than a register kept live.
+            rematerialize_local_loads: true,
             demote_cross_block_ssa: false,
             // M68k MULU (38-70c) / DIVU (76-140c) strongly prefer shifts and OSR.
             reduce_u8_pow2_mul_div: true,
@@ -781,8 +782,7 @@ fn run_cleanup_loop_with_sroa_flag(func: &mut IrFunction, cfg: &OptConfig) -> bo
     let mut any_sroa = false;
     for _ in 0..8 {
         let mut changed = false;
-        let promote_ref_params =
-            cfg.data_layout.pointer_bytes >= 4 && !cfg.rematerialize_local_loads;
+        let promote_ref_params = cfg.data_layout.pointer_bytes >= 4;
         changed |= lower_non_escaping_scalar_addr_locals(func, promote_ref_params);
         let did_sroa = sroa::sroa_local_arrays(func) | sroa::sroa_local_slices(func);
         any_sroa |= did_sroa;

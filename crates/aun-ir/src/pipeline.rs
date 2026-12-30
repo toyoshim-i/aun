@@ -233,7 +233,7 @@ impl TargetArch {
             },
             TargetArch::M68k => TargetOptProfile {
                 opt_config: OptConfig::m68k(),
-                loop_opt: LoopOptPolicy::wide_16_32bit(true),
+                loop_opt: LoopOptPolicy::m68k(),
                 has_hw_bcd: false,
                 has_native_saturating: false,
                 has_native_transitions: false,

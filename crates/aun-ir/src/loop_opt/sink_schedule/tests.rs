@@ -420,3 +420,53 @@ fn type_size_opt_and_schedule_respect_target_data_layout() {
         func.blocks[0].insts
     );
 }
+
+#[test]
+fn memory_operand_moves_past_loads_but_not_past_writes() {
+    let u8t = IrType::Int(IntType::U8);
+    let load_ptr = |dst, addr| IrInst::LoadPtr {
+        dst,
+        addr,
+        ty: u8t.clone(),
+        volatile: false,
+    };
+    let load_local = IrInst::LoadLocal {
+        dst: 2,
+        slot: 0,
+        ty: u8t.clone(),
+    };
+    let store = IrInst::StorePtr {
+        addr: 0,
+        val: 2,
+        ty: u8t.clone(),
+        volatile: false,
+    };
+    let compare = |rhs| IrInst::BinOp {
+        dst: 4,
+        op: IrBinOp::Lt,
+        mode: ArithMode::Wrapping,
+        ty: u8t.clone(),
+        lhs: 2,
+        rhs,
+        site_id: 0,
+    };
+    let order = |insts: Vec<IrInst>| -> Vec<_> {
+        let mut func = IrFunction {
+            blocks: vec![BasicBlock {
+                id: 0,
+                insts,
+                term: Terminator::Return(None),
+            }],
+            ..Default::default()
+        };
+        place_memory_operands_last(&mut func);
+        let insts = &func.blocks[0].insts;
+        insts.iter().filter_map(IrInst::dst).collect()
+    };
+    let locals = || vec![load_ptr(1, 0), load_local.clone()];
+    let with = |tail: Vec<IrInst>| [locals(), tail].concat();
+    assert_eq!(order(with(vec![compare(1)])), [2, 1, 4]);
+    // Not an operand, and a write in between.
+    assert_eq!(order(with(vec![compare(3)])), [1, 2, 4]);
+    assert_eq!(order(with(vec![store, compare(1)])), [1, 2, 4]);
+}

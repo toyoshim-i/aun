@@ -1266,6 +1266,18 @@ impl Codegen<'_> {
                 let d_ea = self.fmt_bss_ea(self.val_addr(fid, dst));
                 let _ = writeln!(self.asm, "    move.{s} {mem_ea}, {d_ea}");
             }
+        } else if sz == 2 && disp < i16::MAX {
+            let hi = Self::fmt_areg_disp(ptr_reg, disp);
+            let lo = Self::fmt_areg_disp(ptr_reg, disp + 1);
+            let r = dst_r.unwrap_or("d0");
+            let _ = writeln!(
+                self.asm,
+                "    move.b {hi}, {r}\n    lsl.w #8, {r}\n    move.b {lo}, {r}"
+            );
+            if dst_r.is_none() {
+                let d_ea = self.fmt_bss_ea(self.val_addr(fid, dst));
+                let _ = writeln!(self.asm, "    move.w {r}, {d_ea}");
+            }
         } else {
             // Fall back to byte-by-byte copy when alignment is not proven even so
             // odd packed struct / machine fields never trigger a 68000 Address Error trap.
@@ -1332,6 +1344,29 @@ impl Codegen<'_> {
             }
             let v_ea = self.val_ea(fid, val);
             let _ = writeln!(self.asm, "    move.{s} {v_ea}, {mem_ea}");
+        } else if sz == 2 && disp < i16::MAX {
+            let hi_ea = Self::fmt_areg_disp(ptr_reg, disp);
+            let lo_ea = Self::fmt_areg_disp(ptr_reg, disp + 1);
+            if let Some(&(c, _)) = self.fn_consts.get(&val) {
+                for (byte, ea) in [((c >> 8) & 0xFF, hi_ea), (c & 0xFF, lo_ea)] {
+                    let _ = match byte {
+                        0 => writeln!(self.asm, "    clr.b {ea}"),
+                        _ => writeln!(self.asm, "    move.b #${byte:02X}, {ea}"),
+                    };
+                }
+            } else if let Some(r) = self.val_reg(val) {
+                let _ = writeln!(
+                    self.asm,
+                    "    move.w {r}, d0\n    move.b d0, {lo_ea}\n    lsr.w #8, d0\n    move.b d0, {hi_ea}"
+                );
+            } else {
+                let slot = self.val_addr(fid, val);
+                let (hi, lo) = (self.fmt_bss_ea(slot), self.fmt_bss_ea(slot + 1));
+                let _ = writeln!(
+                    self.asm,
+                    "    move.b {hi}, {hi_ea}\n    move.b {lo}, {lo_ea}"
+                );
+            }
         } else {
             // Fall back to byte-by-byte copy when alignment is not proven even to avoid
             // 68000 odd-address word/long Address Error traps.

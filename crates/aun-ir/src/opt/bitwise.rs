@@ -1012,7 +1012,50 @@ fn fold_known_zero_masks(func: &mut IrFunction) -> bool {
             }
         }
     }
-    if aliases.is_empty() && zero_consts.is_empty() && masked_eq_rewrites.is_empty() {
+    // `(y != 0) as T` is `y as T` when `y` is known to be 0 or 1, and `(y == 0) as T` is
+    // `(y ^ 1) as T`: no comparison needs to be turned into a value.
+    let mut zero_one_tests: HashMap<ValueId, (IntType, ValueId, bool)> = HashMap::new();
+    for inst in func.blocks.iter().flat_map(|bb| &bb.insts) {
+        if let IrInst::BinOp {
+            dst,
+            op: op @ (IrBinOp::Eq | IrBinOp::Ne),
+            ty: IrType::Int(it),
+            lhs,
+            rhs,
+            ..
+        } = inst
+        {
+            let is_zero_one = |v: &ValueId| val_may1.get(v).is_some_and(|m| m & !1 == 0);
+            let (y, k) = match (const_ints.get(lhs), const_ints.get(rhs)) {
+                (None, Some(&(_, k @ (0 | 1)))) if is_zero_one(lhs) => (*lhs, k),
+                (Some(&(_, k @ (0 | 1))), None) if is_zero_one(rhs) => (*rhs, k),
+                _ => continue,
+            };
+            zero_one_tests.insert(*dst, (*it, y, (*op == IrBinOp::Eq) == (k == 0)));
+        }
+    }
+    let mut zero_one_casts: HashMap<ValueId, (IntType, ValueId, bool)> = HashMap::new();
+    for inst in func.blocks.iter().flat_map(|bb| &bb.insts) {
+        if let IrInst::Cast {
+            dst,
+            val,
+            from_ty: IrType::Bool,
+            to_ty: IrType::Int(to),
+        } = inst
+            && let Some(&(it, y, inverted)) = zero_one_tests.get(val)
+        {
+            if it == *to && !inverted {
+                aliases.insert(*dst, y);
+            } else {
+                zero_one_casts.insert(*dst, (it, y, inverted));
+            }
+        }
+    }
+    if aliases.is_empty()
+        && zero_consts.is_empty()
+        && masked_eq_rewrites.is_empty()
+        && zero_one_casts.is_empty()
+    {
         return false;
     }
 
@@ -1042,6 +1085,42 @@ fn fold_known_zero_masks(func: &mut IrFunction) -> bool {
                         ty: IrType::Int(it),
                         val: 0,
                     });
+                    continue;
+                }
+                if let Some(&(it, y, inverted)) = zero_one_casts.get(&d)
+                    && let IrInst::Cast { to_ty, .. } = &inst
+                {
+                    let from_ty = IrType::Int(it);
+                    let mut val = resolve(y);
+                    if inverted {
+                        let one = next_val;
+                        next_val += 1;
+                        new_insts.push(IrInst::ConstInt {
+                            dst: one,
+                            ty: from_ty.clone(),
+                            val: 1,
+                        });
+                        let flipped = if *to_ty == from_ty { d } else { next_val };
+                        next_val += 1;
+                        new_insts.push(IrInst::BinOp {
+                            dst: flipped,
+                            op: IrBinOp::BitXor,
+                            mode: ArithMode::Wrapping,
+                            ty: from_ty.clone(),
+                            lhs: val,
+                            rhs: one,
+                            site_id: 0,
+                        });
+                        val = flipped;
+                    }
+                    if val != d {
+                        new_insts.push(IrInst::Cast {
+                            dst: d,
+                            val,
+                            from_ty,
+                            to_ty: to_ty.clone(),
+                        });
+                    }
                     continue;
                 }
                 if let Some(&(it, and_dst, x, y, c_val)) = masked_eq_rewrites.get(&d)

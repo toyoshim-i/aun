@@ -12,3 +12,4 @@ aun-link.workspace = true
 
 [dev-dependencies]
 aun-front.workspace = true
+aun-interp.workspace = true

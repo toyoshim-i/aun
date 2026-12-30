@@ -2,9 +2,12 @@
 //! and linking via `aun-m68k::asm` + `aun-link`.
 
 mod arith;
+mod bit_mask;
+mod index_fold;
 mod inline_labels;
 mod jump_table;
 mod mem;
+mod pointer_slots;
 mod regalloc;
 mod runtime;
 mod shrink_wrap;
@@ -120,6 +123,7 @@ pub(super) struct Codegen<'a> {
     pub(super) elided_consts: std::collections::HashSet<ValueId>,
     pub(super) fn_val_signed: std::collections::HashMap<ValueId, bool>,
     pub(super) fn_even_ptrs: std::collections::HashSet<ValueId>,
+    pub(super) fn_bit_numbers: std::collections::HashSet<ValueId>,
     pub(super) fn_val_regs: std::collections::HashMap<ValueId, &'static str>,
     pub(super) fn_remat_addrs: std::collections::HashMap<ValueId, regalloc::RematAddr>,
     pub(super) zext_reg_bits: std::collections::HashMap<ValueId, u8>,
@@ -127,7 +131,7 @@ pub(super) struct Codegen<'a> {
     pub(super) fn_imm_ref_slots: std::collections::HashMap<ValueId, SlotId>,
     pub(super) cur_folded_fields: std::collections::HashMap<ValueId, (ValueId, i16)>,
     pub(super) cur_folded_index_addrs:
-        std::collections::HashMap<ValueId, regalloc::FoldedIndexAddr>,
+        std::collections::HashMap<ValueId, index_fold::FoldedIndexAddr>,
     pub(super) bb_val_regs: std::collections::HashMap<ValueId, &'static str>,
     pub(super) bb_dst_regs: std::collections::HashMap<ValueId, &'static str>,
     pub(super) runtime_needs: RuntimeNeeds,
@@ -166,6 +170,7 @@ impl<'a> Codegen<'a> {
             elided_consts: std::collections::HashSet::new(),
             fn_val_signed: std::collections::HashMap::new(),
             fn_even_ptrs: std::collections::HashSet::new(),
+            fn_bit_numbers: std::collections::HashSet::new(),
             fn_val_regs: std::collections::HashMap::new(),
             fn_remat_addrs: std::collections::HashMap::new(),
             zext_reg_bits: std::collections::HashMap::new(),
@@ -938,6 +943,7 @@ impl<'a> Codegen<'a> {
         // pointers (e.g. `&mut self`) and exclude those slots from `d3..d7` (#993).
         let phi_copies: PhiCopyMap = aun_ir::codegen_util::collect_phi_copies(self.program, f);
         self.fn_consts = mem::collect_m68k_fn_consts(self.program, f);
+        self.fn_bit_numbers = bit_mask::bit_numbers(f, &self.fn_consts);
         self.elided_consts.clear();
         self.fn_val_regs.clear();
         self.fn_remat_addrs.clear();
@@ -1035,7 +1041,7 @@ impl<'a> Codegen<'a> {
                         let is_const = self.fn_consts.contains_key(val);
                         let even_ok = self.fn_even_ptrs.contains(addr)
                             && (is_const || (self.val_addr(fid, *val) & 1) == 0);
-                        if !(sz == 1 || ((sz == 2 || sz == 4) && (*volatile || even_ok))) {
+                        if !(matches!(sz, 1 | 2) || (sz == 4 && (*volatile || even_ok))) {
                             use_summary.must_be_in_ram.insert(*val);
                             const_needs_ram.insert(*val);
                         }
@@ -1485,7 +1491,7 @@ impl<'a> Codegen<'a> {
             } else {
                 bb.insts.len()
             };
-            let (bb_index_cands, idx_absorbed_fields) = regalloc::compute_bb_folded_index_cands(
+            let (bb_index_cands, idx_absorbed_fields) = index_fold::compute_bb_folded_index_cands(
                 self.program,
                 bb,
                 emit_end,
@@ -1566,7 +1572,7 @@ impl<'a> Codegen<'a> {
                 |v| self.layout.val_addrs[&(fid, v)],
                 |v| self.val_size(fid, v),
             );
-            self.cur_folded_index_addrs = regalloc::finalize_bb_folded_index_addrs(
+            self.cur_folded_index_addrs = index_fold::finalize_bb_folded_index_addrs(
                 self.program,
                 bb,
                 &bb_index_cands,
@@ -1590,6 +1596,7 @@ impl<'a> Codegen<'a> {
                     self.cur_folded_fields.entry(fv).or_insert(pair);
                 }
             }
+            let folded_reads = self.folded_operand_reads(bb, cross_bb_vals);
             let div_rem_plan = self.plan_bb_div_rem(
                 fid,
                 bb,
@@ -1665,11 +1672,8 @@ impl<'a> Codegen<'a> {
                             .is_some_and(|r| r.starts_with('a')))
                     && matches!(type_size(self.program, ty), 1 | 2 | 4)
                     && !cross_bb_vals.contains(dst)
+                    && !self.fn_val_regs.contains_key(dst)
                     && !addr_needed_vals.contains(dst)
-                    && !self
-                        .cur_folded_fields
-                        .values()
-                        .any(|&(root, _)| root == *dst)
                     && aun_ir::regalloc::can_alias_load_local_to_fn_reg(
                         bb,
                         ii,
@@ -1679,6 +1683,12 @@ impl<'a> Codegen<'a> {
                         &self.cur_slot_regs,
                         &self.bb_val_regs,
                     )
+                    && folded_reads.get(dst).is_none_or(|&last| {
+                        last != usize::MAX
+                            && !bb.insts[ii + 1..last]
+                                .iter()
+                                .any(|later| self.inst_changes_reg(later, fn_r))
+                    })
                 {
                     self.bb_val_regs.insert(*dst, fn_r);
                     ii += 1;

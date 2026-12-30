@@ -50,6 +50,18 @@ fn opt_chunk(chunk: &str) -> String {
                 continue;
             }
 
+            // 1a. A register tested, or moved to itself, whose condition codes nobody reads.
+            //     Hand-written code may still pass them to a routine or return them.
+            if let Some((_, op)) = parse_tst(trimmed)
+                && is_dreg(op)
+                && ccr_overwriter(&lines[i + 1..])
+                    .is_some_and(|by| !matches!(by, "bsr" | "jsr" | "rts"))
+            {
+                changed = true;
+                i += 1;
+                continue;
+            }
+
             // 1b. Replace `clr.l dN` (6 cyc) with `moveq #0, dN` (4 cyc, identical CCR) (#996).
             if let Some(dst) = trimmed.strip_prefix("clr.l ")
                 && is_dreg(dst.trim())
@@ -242,11 +254,101 @@ fn opt_chunk(chunk: &str) -> String {
         }
     }
     drop_unread_frame_stores(&mut lines);
+    fold_post_increments(&mut lines);
     let mut res = lines.join("\n");
     if chunk.ends_with('\n') {
         res.push('\n');
     }
     res
+}
+
+/// Merges `addq.l #size, aN` into the preceding access through `(aN)` as `(aN)+`, if only
+/// instructions without `aN` stand between them.
+fn fold_post_increments(lines: &mut Vec<String>) {
+    const MAX_DISTANCE: usize = 8;
+    let mut keep = vec![true; lines.len()];
+    for i in 0..lines.len() {
+        let Some((step, reg)) = parse_two_op(lines[i].trim(), "addq.l #") else {
+            continue;
+        };
+        if !is_areg(reg) {
+            continue;
+        }
+        let access = lines[..i]
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(at, _)| keep[*at])
+            .take(MAX_DISTANCE)
+            .find(|(_, line)| line.contains(reg) || !is_plain_step(line.trim()))
+            .map(|(at, _)| at);
+        let Some(at) = access else { continue };
+        let line = &lines[at];
+        let step_size = match step {
+            "1" => ".b ",
+            "2" => ".w ",
+            "4" => ".l ",
+            _ => continue,
+        };
+        let ea = format!("({reg})");
+        if is_plain_step(line.trim())
+            && line.contains(step_size)
+            && line.matches(reg).count() == 1
+            && line
+                .find(&ea)
+                .is_some_and(|p| line[..p].ends_with(' ') && !line[p + ea.len()..].starts_with('+'))
+        {
+            lines[at] = line.replace(&ea, &format!("{ea}+"));
+            keep[i] = false;
+        }
+    }
+    let mut keep = keep.into_iter();
+    lines.retain(|_| keep.next().unwrap());
+}
+
+/// A sized instruction that continues with the next line and names every register it uses.
+fn is_plain_step(t: &str) -> bool {
+    let base = t.split(['.', ' ']).next().unwrap_or("");
+    matches!(
+        base,
+        "move"
+            | "movea"
+            | "moveq"
+            | "add"
+            | "adda"
+            | "addi"
+            | "addq"
+            | "sub"
+            | "suba"
+            | "subi"
+            | "subq"
+            | "and"
+            | "andi"
+            | "or"
+            | "ori"
+            | "eor"
+            | "eori"
+            | "cmp"
+            | "cmpa"
+            | "cmpi"
+            | "tst"
+            | "clr"
+            | "not"
+            | "neg"
+            | "ext"
+            | "swap"
+            | "lsl"
+            | "lsr"
+            | "asr"
+            | "asl"
+            | "mulu"
+            | "muls"
+            | "lea"
+            | "btst"
+            | "bset"
+            | "bclr"
+            | "bchg"
+    )
 }
 
 const FRAME_MARKER: &str = "    ; frame ";
@@ -500,6 +602,12 @@ fn a5_access(t: &str) -> Option<(i32, i32)> {
 
 /// Whether the straight-line code at `rest` sets the condition codes before it reads them.
 fn ccr_overwritten_after(rest: &[String]) -> bool {
+    ccr_overwriter(rest).is_some()
+}
+
+/// The mnemonic that sets the condition codes in the straight-line code at `rest` before
+/// anything reads them. Calls and returns count: no calling convention passes them.
+fn ccr_overwriter(rest: &[String]) -> Option<&str> {
     for line in rest {
         let head = line.split_whitespace().next().unwrap_or("");
         let base = head.split('.').next().unwrap_or("");
@@ -508,12 +616,12 @@ fn ccr_overwritten_after(rest: &[String]) -> bool {
             "move" | "moveq" | "add" | "addi" | "sub" | "subi" | "and" | "andi" | "or" | "ori"
             | "eor" | "eori" | "cmp" | "cmpi" | "cmpa" | "tst" | "clr" | "not" | "neg" | "ext"
             | "swap" | "lsl" | "lsr" | "asl" | "asr" | "mulu" | "muls" | "bsr" | "jsr" | "rts" => {
-                return !line.contains("ccr") && !line.contains("sr");
+                return (!line.contains("ccr") && !line.contains("sr")).then_some(base);
             }
-            _ => return false,
+            _ => return None,
         }
     }
-    false
+    None
 }
 
 fn split_operands(s: &str) -> Option<(&str, &str)> {
@@ -612,6 +720,7 @@ enum CcrTstMatch {
     NzOnly,
 }
 
+/// The size and operand of a `tst`, or of the equivalent move of a data register to itself.
 fn parse_tst(trimmed: &str) -> Option<(&'static str, &str)> {
     for (pref, sz) in [("tst.b ", "b"), ("tst.w ", "w"), ("tst.l ", "l")] {
         if let Some(op) = trimmed.strip_prefix(pref) {
@@ -621,7 +730,10 @@ fn parse_tst(trimmed: &str) -> Option<(&'static str, &str)> {
             }
         }
     }
-    None
+    match parse_two_op_sized(trimmed, "move") {
+        Some((sz, src, dst)) if src == dst && is_dreg(src) => Some((sz, src)),
+        _ => None,
+    }
 }
 
 fn parse_one_op_sized<'a>(trimmed: &'a str, base: &str) -> Option<(&'static str, &'a str)> {
@@ -991,6 +1103,59 @@ __fn_peephole_opts:
         assert!(opt(&format!("    rts\nmain:\n{main}\n{dead}")).contains("d0, -80(a5)"));
         assert!(opt("    move.l d0, -60(a5)\n").contains("-60(a5)"));
         assert!(opt("    move.b d0, -80(a5)\n    bmi __fn_f_bb1\n").contains("-80(a5)"));
+    }
+
+    #[test]
+    fn folds_pointer_steps_into_the_access() {
+        let opt = |body: &str| super::optimize_asm(&format!("__fn_f:\n{body}    rts\n"));
+        for (body, want) in [
+            (
+                "    move.b (a3), d7\n    addq.l #1, a3\n",
+                "    move.b (a3)+, d7\n",
+            ),
+            (
+                "    add.w d0, (a2)\n    lsr.w #1, d0\n    addq.l #2, a2\n",
+                "    add.w d0, (a2)+\n    lsr.w #1, d0\n",
+            ),
+        ] {
+            assert_eq!(opt(body), format!("__fn_f:\n{want}    rts\n"));
+        }
+        for body in [
+            "    move.b (a3), d7\n    addq.l #2, a3\n",
+            "    move.w 2(a3), d7\n    addq.l #2, a3\n",
+            "    move.l (a3), 4(a3)\n    addq.l #4, a3\n",
+            "    move.b (a3), d7\n    move.l a3, d0\n    addq.l #1, a3\n",
+            "    move.b (a3), d7\n__fn_f_bb1:\n    addq.l #1, a3\n",
+            "    move.b (a3), d7\n    bsr g\n    addq.l #1, a3\n",
+        ] {
+            assert!(opt(body).contains(body), "{body}");
+        }
+    }
+
+    #[test]
+    fn drops_register_tests_without_a_reader() {
+        let opt = |body: &str| super::optimize_asm(&format!("__fn_f:\n{body}    rts\n"));
+        for (body, want) in [
+            (
+                "    move.w d0, d0\n    lsl.w #1, d0\n",
+                "    lsl.w #1, d0\n",
+            ),
+            // The preceding store sets the same condition codes.
+            (
+                "    move.l d0, 8(a0)\n    move.l d0, d0\n    bge __fn_f_bb1\n",
+                "    move.l d0, 8(a0)\n    bge __fn_f_bb1\n",
+            ),
+        ] {
+            assert_eq!(opt(body), format!("__fn_f:\n{want}    rts\n"));
+        }
+        for body in [
+            "    lea 10(sp), sp\n    move.l d0, d0\n    beq __fn_f_bb1\n",
+            "    subi.w #$0104, d0\n    move.w d0, d0\n    bhi __fn_f_bb1\n",
+            "    tst.l d0\n    bsr handler\n",
+            "    tst.l d0\n",
+        ] {
+            assert!(opt(body).contains(body), "{body}");
+        }
     }
 
     #[test]

@@ -1984,11 +1984,16 @@ fn m68k_e2e_issue992_elides_redundant_tst_and_preserves_signed_overflow_cmp() {
         !nz_asm.contains("andi.b #$00000080") && nz_asm.contains("bmi "),
         "bit-7 sign test in nz_flags should lower directly to tst.b + bmi (#1001):\n{nz_asm}"
     );
-    let bb0_end = nz_asm.find("__fn_nz_flags_bb1:").unwrap();
-    assert!(
-        !nz_asm[..bb0_end].contains("tst.b"),
-        "redundant tst.b after move.b should be elided in nz_flags_bb0 (#992):\n{nz_asm}"
-    );
+    let lines: Vec<&str> = out.asm_listing.lines().map(str::trim).collect();
+    for pair in lines.windows(2) {
+        let moved = pair[0]
+            .strip_prefix("move.b ")
+            .and_then(|m| m.rsplit_once(", "));
+        assert!(
+            moved.is_none_or(|(_, dst)| pair[1] != format!("tst.b {dst}")),
+            "redundant tst.b after move.b should be elided (#992): {pair:?}"
+        );
+    }
 
     let x = out.x68k_x.as_ref().expect("x68k_x");
     let mut vm = M68kVm::new();

@@ -2339,3 +2339,70 @@ fn issue922_sroa_local_slices_splits_conditional_slice_into_ref_and_const_len() 
         "expected no s__len slot for uniform constant length"
     );
 }
+
+#[test]
+fn zero_one_values_need_no_comparison_to_become_integers() {
+    let u8t = IrType::Int(IntType::U8);
+    let u16t = IrType::Int(IntType::U16);
+    // `((param & mask) op 0) as to_ty`
+    let run = |mask, op, to_ty: &IrType| {
+        let binop = |dst, op, lhs, rhs| IrInst::BinOp {
+            dst,
+            op,
+            mode: ArithMode::Wrapping,
+            ty: IrType::Int(IntType::U8),
+            lhs,
+            rhs,
+            site_id: 0,
+        };
+        let konst = |dst, val| IrInst::ConstInt {
+            dst,
+            ty: IrType::Int(IntType::U8),
+            val,
+        };
+        let mut func = IrFunction {
+            param_count: 1,
+            locals: vec![LocalSlot::new(0, "x".into(), u8t.clone(), false)],
+            ret_ty: to_ty.clone(),
+            blocks: vec![BasicBlock {
+                id: 0,
+                insts: vec![
+                    IrInst::LoadLocal {
+                        dst: 0,
+                        slot: 0,
+                        ty: u8t.clone(),
+                    },
+                    konst(1, mask),
+                    binop(2, IrBinOp::BitAnd, 0, 1),
+                    konst(3, 0),
+                    binop(4, op, 2, 3),
+                    IrInst::Cast {
+                        dst: 5,
+                        val: 4,
+                        from_ty: IrType::Bool,
+                        to_ty: to_ty.clone(),
+                    },
+                ],
+                term: Terminator::Return(Some(5)),
+            }],
+            next_val: 6,
+            ..Default::default()
+        };
+        optimize_function(&mut func);
+        let ops: Vec<_> = func.blocks[0]
+            .insts
+            .iter()
+            .filter_map(|inst| match inst {
+                IrInst::BinOp { op, .. } => Some(*op),
+                _ => None,
+            })
+            .collect();
+        ops
+    };
+    use IrBinOp::{BitAnd, BitXor, Eq, Ne};
+    assert_eq!(run(1, Ne, &u8t), [BitAnd]);
+    assert_eq!(run(1, Ne, &u16t), [BitAnd]);
+    assert_eq!(run(1, Eq, &u8t), [BitAnd, BitXor]);
+    assert_eq!(run(1, Eq, &u16t), [BitAnd, BitXor]);
+    assert_eq!(run(2, Ne, &u8t), [BitAnd, Ne]);
+}

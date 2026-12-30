@@ -933,6 +933,16 @@ impl M68kVm {
                     };
                     continue;
                 }
+                if top4 == 0xB && (opmode == 3 || opmode == 7) {
+                    // CMPA
+                    let sz = if opmode == 7 { 4 } else { 2 };
+                    let mut rhs = self.read_ea(m, r, sz);
+                    if sz == 2 {
+                        rhs = rhs as u16 as i16 as i32 as u32;
+                    }
+                    let _ = self.set_sub_flags(self.a[dn], rhs, 4);
+                    continue;
+                }
                 let sz = 1u8 << (opmode & 3);
                 let ea_is_dst = (opmode & 4) != 0;
                 if top4 == 0xB && !ea_is_dst {

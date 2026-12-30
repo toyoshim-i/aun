@@ -897,6 +897,35 @@ pub fn sink_cold_loads_with_layout(
     any_changed
 }
 
+/// Moves the `LoadPtr` operand of a `BinOp` directly before it, past `LoadLocal`s and constants.
+///
+/// All of them only read, so their order does not matter to the program, but a target with
+/// memory operands can only use the address in place if nothing else is loaded in between.
+pub fn place_memory_operands_last(func: &mut IrFunction) {
+    for bb in &mut func.blocks {
+        // The last `LoadPtr`, while only movable instructions follow it.
+        let mut load: Option<(usize, ValueId)> = None;
+        for i in 0..bb.insts.len() {
+            match &bb.insts[i] {
+                IrInst::LoadPtr {
+                    dst,
+                    volatile: false,
+                    ..
+                } => load = Some((i, *dst)),
+                IrInst::LoadLocal { .. } | IrInst::ConstInt { .. } | IrInst::ConstBool { .. } => {}
+                IrInst::BinOp { lhs, rhs, .. } => {
+                    if let Some((at, dst)) = load.take()
+                        && (*lhs == dst || *rhs == dst)
+                    {
+                        bb.insts[at..i].rotate_left(1);
+                    }
+                }
+                _ => load = None,
+            }
+        }
+    }
+}
+
 /// Schedules independent non-volatile `LoadPtr`s and pure computations closer to their first
 /// use within each basic block, avoiding simultaneous live ranges and immediate `__aun_ram`
 /// spill-then-reload pairs when loading multiple struct fields back-to-back.
