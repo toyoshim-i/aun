@@ -1450,3 +1450,94 @@ fn m68k_e2e_issue1011_cses_divu_rem_and_uses_direct_imm_mem_operands() {
         }
     }
 }
+
+#[test]
+fn asm_input_preserves_callers_register_across_loop() {
+    let src = r#"
+        target x68000 : m68k {
+            space Ram @ 0x000000..0x1FFFFF;
+            stack UserStack @ 0x000000..0x003FFF;
+        }
+        volatile static mut COUNT: u16;
+        #[inline(never)]
+        fn touch(flags: u32) {
+            unsafe { asm!("nop", in("d3") flags, clobbers(d3)); }
+            COUNT = COUNT +% 1u16;
+        }
+        pub fn main() -> u16 {
+            COUNT = 0u16;
+            let mut i: u16 = 0u16;
+            while i < 6u16 {
+                touch(99u32);
+                i = i +% 1u16;
+            }
+            COUNT -% 6u16
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).unwrap();
+    let mut opts = CompileOptions::release();
+    opts.x68k_exec = true;
+    opts.code_origin = 0;
+    let out = compile_m68k(&prog, opts).unwrap();
+    let mut vm = M68kVm::new();
+    vm.load_x68k_x(out.x68k_x.as_ref().unwrap(), 0x10000)
+        .unwrap();
+    vm.d[3] = 0x12345678;
+    assert_eq!(
+        vm.run(100_000),
+        StopReason::DosExit(0),
+        "{}",
+        out.asm_listing
+    );
+    assert_eq!(vm.d[3], 0x12345678, "{}", out.asm_listing);
+}
+
+#[test]
+fn cold_external_call_preserves_implicit_clobbers() {
+    let src = r#"
+        target x68000 : m68k {
+            space Ram @ 0x000000..0x1FFFFF;
+            stack UserStack @ 0x000000..0x003FFF;
+        }
+        extern "asm" {
+            fn external() @ 0x10100 clobbers(d4, a4, a6);
+        }
+        #[inline(never)]
+        pub fn invoke(flag: u16) -> u16 {
+            if flag != 0u16 { unsafe { external(); } }
+            0u16
+        }
+        pub fn main() -> u16 { invoke(1u16) }
+    "#;
+    let prog = aun_front::compile_str(0, src).unwrap();
+    let mut opts = CompileOptions::release();
+    opts.x68k_exec = true;
+    opts.code_origin = 0;
+    let out = compile_m68k(&prog, opts).unwrap();
+    let mut vm = M68kVm::new();
+    vm.load_x68k_x(out.x68k_x.as_ref().unwrap(), 0x10000)
+        .unwrap();
+    // moveq #7,d4 / movea.l d4,a4 / movea.l d4,a6 / moveq #1,d1 / rts
+    for (i, word) in [0x7807, 0x2844, 0x2c44, 0x7201, 0x4e75]
+        .into_iter()
+        .enumerate()
+    {
+        vm.write16(0x10100 + 2 * i as u32, word);
+    }
+    vm.d[4] = 11;
+    vm.a[4] = 12;
+    vm.a[6] = 13;
+    assert_eq!(
+        vm.run(100_000),
+        StopReason::DosExit(0),
+        "{}",
+        out.asm_listing
+    );
+    assert_eq!(vm.d[1], 1);
+    assert_eq!(
+        (vm.d[4], vm.a[4], vm.a[6]),
+        (11, 12, 13),
+        "{}",
+        out.asm_listing
+    );
+}

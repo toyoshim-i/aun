@@ -529,6 +529,7 @@ pub(super) fn stitch_function(
     is_rte_isr: bool,
     a5_init_asm: &str,
     saved_regs: &[&'static str],
+    mut touched_by_reg: HashMap<&'static str, HashSet<usize>>,
     entry_param_asm: &str,
     emitted: &[EmittedBlock],
     mut fresh_lbl: impl FnMut(&str) -> String,
@@ -536,7 +537,6 @@ pub(super) fn stitch_function(
     let plan = if is_rte_isr || saved_regs.is_empty() {
         ShrinkWrapPlan::prologue_only(f.blocks.len(), saved_regs)
     } else {
-        let mut touched_by_reg: HashMap<&'static str, HashSet<usize>> = HashMap::new();
         for &r in saved_regs {
             if asm_mentions_reg(entry_param_asm, r) {
                 touched_by_reg.entry(r).or_default().insert(0);

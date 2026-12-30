@@ -1082,36 +1082,21 @@ impl<'a> Codegen<'a> {
         let mut blocked_regs: std::collections::HashSet<&'static str> =
             std::collections::HashSet::new();
         const ALL_CALLEE_SAVED: [&str; 7] = ["d3", "d4", "d5", "d6", "d7", "a4", "a6"];
-        let block_reg_name =
-            |set: &mut std::collections::HashSet<&'static str>, name: &str| match name
-                .trim()
-                .to_ascii_lowercase()
-                .as_str()
-            {
-                "d3" => {
-                    set.insert("d3");
+        // ABI operands can overwrite a register before the asm template runs.
+        // Keep their block locations even when the emitted call hides the write.
+        let mut abi_touches = std::collections::HashMap::new();
+        for (bi, bb) in f.blocks.iter().enumerate() {
+            let mut record = |name: &str| {
+                if let Some(r) = ALL_CALLEE_SAVED
+                    .into_iter()
+                    .find(|r| r.eq_ignore_ascii_case(name.trim()))
+                {
+                    abi_touches
+                        .entry(r)
+                        .or_insert_with(std::collections::HashSet::new)
+                        .insert(bi);
                 }
-                "d4" => {
-                    set.insert("d4");
-                }
-                "d5" => {
-                    set.insert("d5");
-                }
-                "d6" => {
-                    set.insert("d6");
-                }
-                "d7" => {
-                    set.insert("d7");
-                }
-                "a4" => {
-                    set.insert("a4");
-                }
-                "a6" => {
-                    set.insert("a6");
-                }
-                _ => {}
             };
-        for bb in &f.blocks {
             for inst in &bb.insts {
                 match inst {
                     IrInst::BinOp { op, ty, .. } => {
@@ -1127,21 +1112,21 @@ impl<'a> Codegen<'a> {
                     }
                     IrInst::InlineAsm(asm) => {
                         for (r, _, _) in &asm.inputs {
-                            block_reg_name(&mut blocked_regs, r);
+                            record(r);
                         }
                         for (r, _, _) in &asm.outputs {
-                            block_reg_name(&mut blocked_regs, r);
+                            record(r);
                         }
                         if let Some((r, _, _)) = &asm.dst {
-                            block_reg_name(&mut blocked_regs, r);
+                            record(r);
                         }
                         if let Some(cs) = &asm.clobbers {
                             for r in cs {
-                                block_reg_name(&mut blocked_regs, r);
+                                record(r);
                             }
                         } else {
                             for r in ALL_CALLEE_SAVED {
-                                blocked_regs.insert(r);
+                                record(r);
                             }
                         }
                         let lower_tmpl = asm.template.to_ascii_lowercase();
@@ -1154,18 +1139,18 @@ impl<'a> Codegen<'a> {
                     IrInst::ExternCall { extern_fn, .. } => {
                         let ef = &self.program.externs[*extern_fn as usize];
                         for (_, _, r) in &ef.params {
-                            block_reg_name(&mut blocked_regs, r);
+                            record(r);
                         }
                         if let Some((_, r)) = &ef.ret {
-                            block_reg_name(&mut blocked_regs, r);
+                            record(r);
                         }
                         if let Some(cs) = &ef.clobbers {
                             for r in cs {
-                                block_reg_name(&mut blocked_regs, r);
+                                record(r);
                             }
                         } else {
                             for r in ALL_CALLEE_SAVED {
-                                blocked_regs.insert(r);
+                                record(r);
                             }
                         }
                     }
@@ -1176,26 +1161,26 @@ impl<'a> Codegen<'a> {
                             let sd = &self.program.fn_ptr_sigs[*sid as usize];
                             let mut used_aregs: Vec<String> = Vec::new();
                             for (_, r) in &sd.params {
-                                block_reg_name(&mut blocked_regs, r);
+                                record(r);
                                 if !r.is_empty() {
                                     used_aregs.push(r.to_ascii_lowercase());
                                 }
                             }
                             if let Some((_, r)) = &sd.ret {
-                                block_reg_name(&mut blocked_regs, r);
+                                record(r);
                             }
                             if let Some(call_r) = ["a2", "a3", "a0", "a1", "a4", "a6"]
                                 .into_iter()
                                 .find(|&r| !used_aregs.iter().any(|u| u == r))
                             {
-                                block_reg_name(&mut blocked_regs, call_r);
+                                record(call_r);
                             }
                             for r in cs {
-                                block_reg_name(&mut blocked_regs, r);
+                                record(r);
                             }
                         } else {
                             for r in ALL_CALLEE_SAVED {
-                                blocked_regs.insert(r);
+                                record(r);
                             }
                         }
                     }
@@ -1204,6 +1189,7 @@ impl<'a> Codegen<'a> {
             }
         }
 
+        blocked_regs.extend(abi_touches.keys().copied());
         let field_chains = regalloc::collect_field_chains(f);
         let caller_areg_pool: [&'static str; 2] = ["a3", "a2"];
         let mut areg_pool: Vec<&'static str> = vec!["a6", "a4"];
@@ -1300,6 +1286,11 @@ impl<'a> Codegen<'a> {
         );
 
         if !is_rte_isr {
+            self.cur_saved_regs.extend(
+                ALL_CALLEE_SAVED
+                    .into_iter()
+                    .filter(|r| abi_touches.contains_key(r)),
+            );
             for idx in used_idx {
                 if idx < callee_d_count {
                     self.cur_saved_regs.push(pool[idx as usize]);
@@ -1711,6 +1702,7 @@ impl<'a> Codegen<'a> {
             is_rte_isr,
             &a5_init_asm,
             &saved_regs,
+            abi_touches,
             &entry_param_asm,
             &emitted_blocks,
             |prefix| self.fresh_lbl(prefix),
