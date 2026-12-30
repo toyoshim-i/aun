@@ -172,7 +172,7 @@ pub fn allocate_vregs(
             trim_unused_call_caller_saves(func, &vcfg, &liveness, &coloring);
             func.allocated = coloring;
             stats.eliminated_moves = eliminate_redundant_moves(func);
-            promote::promote_private_spills(func);
+            promote::promote_private_spills(func, cfg.allowed_shadow_mask);
             stats.shadow_assigned = func
                 .allocated
                 .values()
