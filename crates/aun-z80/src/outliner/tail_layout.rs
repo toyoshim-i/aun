@@ -1,8 +1,8 @@
 //! Post-outlining tail call collapsing, cross-jumping tail merging, and fallthrough layout.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
-use crate::lir::{ControlFlow, LirInst, LirItem, LirRegion, StackEffect, SymExpr};
+use crate::lir::{BankSwitch, ControlFlow, LirInst, LirItem, LirRegion, StackEffect, SymExpr};
 
 use super::{analyze_hotness, reanalyze_single_fn_loops, recompute_loop_hot};
 
@@ -348,6 +348,347 @@ fn fn_span_around(item_fn: &[Option<usize>], anchor: usize, fid: usize) -> (usiz
     (start, end)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TailBankAxis {
+    Unreached,
+    Main,
+    Alt,
+    Unknown,
+}
+
+impl TailBankAxis {
+    #[inline]
+    fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Unreached, x) | (x, Self::Unreached) => x,
+            (a, b) if a == b => a,
+            _ => Self::Unknown,
+        }
+    }
+
+    #[inline]
+    fn flip(self) -> Self {
+        match self {
+            Self::Main => Self::Alt,
+            Self::Alt => Self::Main,
+            other => other,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TailBankState {
+    gpr: TailBankAxis,
+    af: TailBankAxis,
+}
+
+impl TailBankState {
+    const UNREACHED: Self = Self {
+        gpr: TailBankAxis::Unreached,
+        af: TailBankAxis::Unreached,
+    };
+    const MAIN: Self = Self {
+        gpr: TailBankAxis::Main,
+        af: TailBankAxis::Main,
+    };
+    const UNKNOWN: Self = Self {
+        gpr: TailBankAxis::Unknown,
+        af: TailBankAxis::Unknown,
+    };
+
+    #[inline]
+    fn join(self, other: Self) -> Self {
+        Self {
+            gpr: self.gpr.join(other.gpr),
+            af: self.af.join(other.af),
+        }
+    }
+
+    /// Returns `Some((main_gpr, main_af))` iff both axes are statically known (`Main` or `Alt`).
+    #[inline]
+    fn known_pair(self) -> Option<(bool, bool)> {
+        let gpr = match self.gpr {
+            TailBankAxis::Main => true,
+            TailBankAxis::Alt => false,
+            TailBankAxis::Unreached | TailBankAxis::Unknown => return None,
+        };
+        let af = match self.af {
+            TailBankAxis::Main => true,
+            TailBankAxis::Alt => false,
+            TailBankAxis::Unreached | TailBankAxis::Unknown => return None,
+        };
+        Some((gpr, af))
+    }
+}
+
+/// Computes forward CFG Z80 shadow-register bank state `(gpr, af)` before each item in $O(N)$
+/// time. Top-level ABI function entries start in `(Main, Main)`, `Exx`/`ExAf` flip their
+/// respective axis, `AsmBegin..AsmEnd` / truly-opaque (`Raw`) instructions / conflicting branch
+/// merges / indirect-jump (`JpInd`) targets mark the affected state `Unknown`, and outliner
+/// helpers (`__aun_out_*`) inherit the join of their callers' bank states.
+fn compute_item_bank_states(items: &[LirItem]) -> Vec<TailBankState> {
+    let mut item_bank = vec![TailBankState::UNREACHED; items.len()];
+    if items.is_empty() {
+        return item_bank;
+    }
+
+    // Collect non-branch symbol references (jump tables in `DataWords`, computed addresses in
+    // `Ld16Imm`) so `JpInd` conservatively poisons address-taken local labels.
+    let mut addr_taken_syms: HashSet<&str> = HashSet::new();
+    fn record_sym<'a>(out: &mut HashSet<&'a str>, e: &'a SymExpr) {
+        if let SymExpr::Sym(s) | SymExpr::SymOffset(s, _) = e {
+            out.insert(s.as_str());
+        }
+    }
+    for it in items {
+        match it {
+            LirItem::DataWords(words) => {
+                for w in words {
+                    record_sym(&mut addr_taken_syms, w);
+                }
+            }
+            LirItem::Inst(LirInst::Ld16Imm { val, .. }) => record_sym(&mut addr_taken_syms, val),
+            _ => {}
+        }
+    }
+
+    // Partition `items` into basic blocks at every label/origin outside `AsmBegin..AsmEnd`,
+    // tracking owning function span id (`block_fn`) and ABI entry seeds.
+    let mut block_starts: Vec<usize> = Vec::new();
+    let mut block_fn: Vec<usize> = Vec::new();
+    let mut label_to_block: HashMap<&str, usize> = HashMap::new();
+    let mut entry_seed_blocks: Vec<usize> = Vec::new();
+    let mut fn_addr_taken_blocks: Vec<Vec<usize>> = vec![Vec::new()];
+    let mut cur_fn_name: Option<&str> = None;
+    let mut cur_fn_id: usize = 0;
+    let mut scan_asm_depth = 0usize;
+
+    for (idx, it) in items.iter().enumerate() {
+        match it {
+            LirItem::Region(LirRegion::AsmBegin) => {
+                if idx == 0 {
+                    block_starts.push(0);
+                    block_fn.push(cur_fn_id);
+                    entry_seed_blocks.push(0);
+                }
+                scan_asm_depth += 1;
+            }
+            LirItem::Region(LirRegion::AsmEnd) => {
+                if idx == 0 {
+                    block_starts.push(0);
+                    block_fn.push(cur_fn_id);
+                    entry_seed_blocks.push(0);
+                }
+                scan_asm_depth = scan_asm_depth.saturating_sub(1);
+            }
+            LirItem::Label(lbl) if scan_asm_depth == 0 => {
+                let is_top_fn =
+                    !lbl.starts_with('.') && !crate::peephole::is_intra_fn_label(lbl, cur_fn_name);
+                if is_top_fn {
+                    cur_fn_name = Some(lbl.as_str());
+                    if !block_starts.is_empty() {
+                        cur_fn_id = fn_addr_taken_blocks.len();
+                        fn_addr_taken_blocks.push(Vec::new());
+                    }
+                }
+                let bid = block_starts.len();
+                block_starts.push(idx);
+                block_fn.push(cur_fn_id);
+                label_to_block.insert(lbl.as_str(), bid);
+                if is_top_fn && !lbl.starts_with("__aun_out_") {
+                    entry_seed_blocks.push(bid);
+                }
+                if addr_taken_syms.contains(lbl.as_str()) {
+                    fn_addr_taken_blocks[cur_fn_id].push(bid);
+                }
+            }
+            LirItem::Org(_) | LirItem::Bndry(_) if scan_asm_depth == 0 => {
+                block_starts.push(idx);
+                block_fn.push(cur_fn_id);
+            }
+            _ => {
+                if idx == 0 {
+                    block_starts.push(0);
+                    block_fn.push(cur_fn_id);
+                    entry_seed_blocks.push(0);
+                }
+            }
+        }
+    }
+
+    let num_blocks = block_starts.len();
+    if num_blocks == 0 {
+        return item_bank;
+    }
+
+    let mut block_in = vec![TailBankState::UNREACHED; num_blocks];
+    let mut in_queue = vec![false; num_blocks];
+    let mut worklist: VecDeque<usize> = VecDeque::new();
+    let mut jp_ind_poisoned = vec![false; fn_addr_taken_blocks.len()];
+
+    let enqueue = |tb: usize,
+                   incoming: TailBankState,
+                   block_in: &mut [TailBankState],
+                   in_queue: &mut [bool],
+                   worklist: &mut VecDeque<usize>| {
+        let merged = block_in[tb].join(incoming);
+        if merged != block_in[tb] {
+            block_in[tb] = merged;
+            if !in_queue[tb] {
+                in_queue[tb] = true;
+                worklist.push_back(tb);
+            }
+        }
+    };
+
+    for bid in entry_seed_blocks {
+        enqueue(
+            bid,
+            TailBankState::MAIN,
+            &mut block_in,
+            &mut in_queue,
+            &mut worklist,
+        );
+    }
+
+    // Each of the 2 bank axes has lattice height 2 (`Unreached < {Main, Alt} < Unknown`), so each
+    // block can strictly ascend at most 4 times. Enforce an explicit `8 * num_blocks` safety cap.
+    let max_steps = num_blocks.saturating_mul(8).max(8);
+    let mut steps = 0usize;
+    while let Some(b) = worklist.pop_front() {
+        in_queue[b] = false;
+        steps += 1;
+        if steps > max_steps {
+            item_bank.fill(TailBankState::UNKNOWN);
+            break;
+        }
+        let blk_start = block_starts[b];
+        let blk_end = block_starts.get(b + 1).copied().unwrap_or(items.len());
+        let mut cur = block_in[b];
+        let mut blk_asm_depth = 0usize;
+        let mut falls_through = true;
+
+        for (idx, item) in items.iter().enumerate().take(blk_end).skip(blk_start) {
+            match item {
+                LirItem::Region(LirRegion::AsmBegin) => {
+                    blk_asm_depth += 1;
+                    cur = TailBankState::UNKNOWN;
+                    item_bank[idx] = TailBankState::UNKNOWN;
+                    continue;
+                }
+                LirItem::Region(LirRegion::AsmEnd) => {
+                    blk_asm_depth = blk_asm_depth.saturating_sub(1);
+                    cur = TailBankState::UNKNOWN;
+                    item_bank[idx] = TailBankState::UNKNOWN;
+                    continue;
+                }
+                _ => {}
+            }
+            if blk_asm_depth > 0 {
+                cur = TailBankState::UNKNOWN;
+                item_bank[idx] = TailBankState::UNKNOWN;
+                if let LirItem::Inst(
+                    LirInst::Jp { target, .. }
+                    | LirInst::Jr { target, .. }
+                    | LirInst::Djnz(target)
+                    | LirInst::Call { target, .. },
+                ) = item
+                    && let Some(&tb) = label_to_block.get(target.as_str())
+                {
+                    enqueue(
+                        tb,
+                        TailBankState::UNKNOWN,
+                        &mut block_in,
+                        &mut in_queue,
+                        &mut worklist,
+                    );
+                }
+                continue;
+            }
+
+            match item {
+                LirItem::Org(_)
+                | LirItem::Bndry(_)
+                | LirItem::DataBytes(_)
+                | LirItem::DataWords(_)
+                | LirItem::Equ(_, _) => {
+                    item_bank[idx] = TailBankState::UNKNOWN;
+                    falls_through = false;
+                    break;
+                }
+                LirItem::Label(_) | LirItem::Blank | LirItem::Comment(_) | LirItem::Region(_) => {
+                    item_bank[idx] = cur;
+                }
+                LirItem::Inst(inst) => {
+                    item_bank[idx] = cur;
+                    let effects = inst.effects();
+                    if effects.is_truly_opaque() {
+                        cur = TailBankState::UNKNOWN;
+                    } else {
+                        match effects.bank_switch {
+                            BankSwitch::None => {}
+                            BankSwitch::Af => cur.af = cur.af.flip(),
+                            BankSwitch::Gpr => cur.gpr = cur.gpr.flip(),
+                        }
+                    }
+                    match inst {
+                        LirInst::Jp { cond, target } | LirInst::Jr { cond, target } => {
+                            if let Some(&tb) = label_to_block.get(target.as_str()) {
+                                enqueue(tb, cur, &mut block_in, &mut in_queue, &mut worklist);
+                            }
+                            if cond.is_none() {
+                                falls_through = false;
+                                break;
+                            }
+                        }
+                        LirInst::Djnz(target) => {
+                            if let Some(&tb) = label_to_block.get(target.as_str()) {
+                                enqueue(tb, cur, &mut block_in, &mut in_queue, &mut worklist);
+                            }
+                        }
+                        LirInst::Call { target, .. } => {
+                            if let Some(&tb) = label_to_block.get(target.as_str()) {
+                                enqueue(tb, cur, &mut block_in, &mut in_queue, &mut worklist);
+                            }
+                            if cur != TailBankState::MAIN && !target.starts_with("__aun_out_") {
+                                cur = TailBankState::UNKNOWN;
+                            }
+                        }
+                        LirInst::JpInd(_) => {
+                            let fi = block_fn[b];
+                            if !jp_ind_poisoned[fi] {
+                                jp_ind_poisoned[fi] = true;
+                                for &tb in &fn_addr_taken_blocks[fi] {
+                                    enqueue(
+                                        tb,
+                                        TailBankState::UNKNOWN,
+                                        &mut block_in,
+                                        &mut in_queue,
+                                        &mut worklist,
+                                    );
+                                }
+                            }
+                            falls_through = false;
+                            break;
+                        }
+                        LirInst::Ret(None) | LirInst::Reti | LirInst::Retn | LirInst::Halt => {
+                            falls_through = false;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        if falls_through && b + 1 < num_blocks {
+            enqueue(b + 1, cur, &mut block_in, &mut in_queue, &mut worklist);
+        }
+    }
+
+    item_bank
+}
+
 /// Cross-jumping over the final LIR: when two runs ending in the same unconditional
 /// terminator share an identical instruction suffix (`>= 2` instructions, `>= 5` bytes),
 /// replaces one copy with `jp <label>` into the other. Unlike the peephole-level
@@ -371,6 +712,7 @@ pub(super) fn merge_shared_tails(
     });
     let mut merged = 0usize;
     let mut hot = analyze_hotness(items);
+    let mut item_bank = compute_item_bank_states(items);
 
     for _ in 0..MAX_ITERS {
         let mut labels: HashSet<&str> = HashSet::new();
@@ -441,6 +783,9 @@ pub(super) fn merge_shared_tails(
             let len = run.insts.len();
             let last = inst_at(run.insts[len - 1]);
             let prev = inst_at(run.insts[len - 2]);
+            if last.effects().is_reg_opaque() || prev.effects().is_reg_opaque() {
+                continue;
+            }
             buckets
                 .entry((run.segment, last, prev))
                 .or_default()
@@ -462,13 +807,29 @@ pub(super) fn merge_shared_tails(
                     let mut bytes = 0usize;
                     while k < ra.len() && k < rb.len() {
                         let ia = inst_at(ra[ra.len() - 1 - k]);
-                        if ia != inst_at(rb[rb.len() - 1 - k]) {
+                        if ia != inst_at(rb[rb.len() - 1 - k]) || ia.effects().is_reg_opaque() {
                             break;
                         }
                         bytes += ia.byte_len();
                         k += 1;
                     }
                     if k < 2 || bytes < MIN_BYTES {
+                        continue;
+                    }
+                    let a_start = ra[ra.len() - k];
+                    let b_start = rb[rb.len() - k];
+                    let Some(a_bank) = item_bank[a_start].known_pair() else {
+                        continue;
+                    };
+                    let Some(b_bank) = item_bank[b_start].known_pair() else {
+                        continue;
+                    };
+                    if a_bank != b_bank {
+                        continue;
+                    }
+                    if item_bank[*ra.last().unwrap()].known_pair().is_none()
+                        || item_bank[*rb.last().unwrap()].known_pair().is_none()
+                    {
                         continue;
                     }
                     let suffix_hot = |r: &[usize]| {
@@ -575,6 +936,7 @@ pub(super) fn merge_shared_tails(
         let mut next: Vec<LirItem> = Vec::with_capacity(items.len() + 1);
         let mut next_in_loop: Vec<bool> = Vec::with_capacity(items.len() + 1);
         let mut next_item_fn: Vec<Option<usize>> = Vec::with_capacity(items.len() + 1);
+        let mut next_item_bank: Vec<TailBankState> = Vec::with_capacity(items.len() + 1);
         let mut next_annots: Option<Vec<crate::superopt::Annot>> = annots
             .as_deref()
             .map(|_| Vec::with_capacity(items.len() + 1));
@@ -589,6 +951,7 @@ pub(super) fn merge_shared_tails(
                 }));
                 next_in_loop.push(false);
                 next_item_fn.push(hot.item_fn[idx]);
+                next_item_bank.push(item_bank[idx]);
                 if let Some(na) = next_annots.as_mut() {
                     na.push(crate::superopt::Annot::default());
                 }
@@ -603,6 +966,7 @@ pub(super) fn merge_shared_tails(
                     next.push(LirItem::Label(target.clone()));
                     next_in_loop.push(hot.in_loop[k_start]);
                     next_item_fn.push(hot.item_fn[k_start]);
+                    next_item_bank.push(item_bank[k_start]);
                     if let Some(na) = next_annots.as_mut() {
                         na.push(crate::superopt::Annot::default());
                     }
@@ -611,6 +975,7 @@ pub(super) fn merge_shared_tails(
             next.push(it.clone());
             next_in_loop.push(hot.in_loop[idx]);
             next_item_fn.push(hot.item_fn[idx]);
+            next_item_bank.push(item_bank[idx]);
             if let (Some(na), Some(a)) = (next_annots.as_mut(), annots.as_deref()) {
                 na.push(a[idx]);
             }
@@ -618,6 +983,7 @@ pub(super) fn merge_shared_tails(
         *items = next;
         hot.in_loop = next_in_loop;
         hot.item_fn = next_item_fn;
+        item_bank = next_item_bank;
         if let (Some(na), Some(a)) = (next_annots, annots.as_deref_mut()) {
             *a = na;
         }

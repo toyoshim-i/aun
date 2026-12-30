@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::lir::{AluOp8, LirInst, LirItem, Op8, Reg8, Reg16, SymExpr};
+use crate::lir::{AluOp8, LirInst, LirItem, LirRegion, Op8, Reg8, Reg16, SymExpr};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum ArgReg {
@@ -139,13 +139,24 @@ fn is_hl_dead_from(
         }
         let item = &items[idx];
         let LirItem::Inst(inst) = item else {
-            if matches!(item, LirItem::DataBytes(_) | LirItem::DataWords(_)) {
+            if matches!(
+                item,
+                LirItem::DataBytes(_)
+                    | LirItem::DataWords(_)
+                    | LirItem::Org(_)
+                    | LirItem::Bndry(_)
+                    | LirItem::Equ(_, _)
+                    | LirItem::Region(LirRegion::AsmBegin | LirRegion::AsmEnd)
+            ) {
                 return false;
             }
-            // Labels and directives/comments are fallthrough no-ops (#347).
+            // Labels and non-asm directives/comments are fallthrough no-ops (#347).
             idx += 1;
             continue;
         };
+        if matches!(inst, LirInst::Exx | LirInst::ExAf) || inst.effects().is_reg_opaque() {
+            return false;
+        }
         steps += 1;
         if steps > 32 {
             return false;
@@ -295,14 +306,21 @@ pub(super) fn outline_inline_arg_calls(
     mut annots: Option<&mut Vec<crate::superopt::Annot>>,
 ) -> usize {
     let hot = super::analyze_hotness(items);
-    let label_pos: HashMap<String, usize> = items
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, it)| match it {
-            LirItem::Label(name) => Some((name.clone(), idx)),
-            _ => None,
-        })
-        .collect();
+    let item_main_bank = super::compute_item_main_bank(items);
+    let mut label_pos: HashMap<String, usize> = HashMap::new();
+    let mut scan_asm_depth = 0usize;
+    for (idx, it) in items.iter().enumerate() {
+        match it {
+            LirItem::Region(LirRegion::AsmBegin) => scan_asm_depth += 1,
+            LirItem::Region(LirRegion::AsmEnd) => {
+                scan_asm_depth = scan_asm_depth.saturating_sub(1);
+            }
+            LirItem::Label(name) if scan_asm_depth == 0 => {
+                label_pos.insert(name.clone(), idx);
+            }
+            _ => {}
+        }
+    }
 
     // Precompute which local callees have dead `HL` on entry.
     let mut hl_dead_callees: HashSet<String> = HashSet::new();
@@ -310,6 +328,7 @@ pub(super) fn outline_inline_arg_calls(
         if !name.starts_with("__aun_")
             && !hot_fns.contains(name)
             && !forbidden_calls.contains(name)
+            && item_main_bank.get(pos).copied().unwrap_or(false)
             && is_hl_dead_at_label(items, pos, &label_pos)
         {
             hl_dead_callees.insert(name.clone());
@@ -321,7 +340,22 @@ pub(super) fn outline_inline_arg_calls(
 
     // Collect candidate constant-argument call sites grouped by `(callee, canonical_sig)`.
     let mut groups: BTreeMap<(String, Vec<ArgReg>), Vec<CallSite>> = BTreeMap::new();
+    let mut asm_depth = 0usize;
     for idx in 0..items.len() {
+        match &items[idx] {
+            LirItem::Region(LirRegion::AsmBegin) => {
+                asm_depth += 1;
+                continue;
+            }
+            LirItem::Region(LirRegion::AsmEnd) => {
+                asm_depth = asm_depth.saturating_sub(1);
+                continue;
+            }
+            _ => {}
+        }
+        if asm_depth > 0 {
+            continue;
+        }
         let LirItem::Inst(LirInst::Call {
             cond: None,
             target: callee,
@@ -330,6 +364,9 @@ pub(super) fn outline_inline_arg_calls(
             continue;
         };
         if !hl_dead_callees.contains(callee) {
+            continue;
+        }
+        if !item_main_bank.get(idx).copied().unwrap_or(false) {
             continue;
         }
         if hot.in_loop.get(idx).copied().unwrap_or(false)
@@ -350,12 +387,17 @@ pub(super) fn outline_inline_arg_calls(
         let mut k = idx;
         while k > 0 && args.len() < 5 {
             k -= 1;
-            if hot.in_loop.get(k).copied().unwrap_or(false) {
+            if hot.in_loop.get(k).copied().unwrap_or(false)
+                || !item_main_bank.get(k).copied().unwrap_or(false)
+            {
                 break;
             }
             let LirItem::Inst(inst) = &items[k] else {
                 break;
             };
+            if matches!(inst, LirInst::Exx | LirInst::ExAf) || inst.effects().is_reg_opaque() {
+                break;
+            }
             let Some((reg, val, sz)) = parse_const_arg_inst(inst) else {
                 break;
             };
