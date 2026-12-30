@@ -1770,3 +1770,52 @@ fn asm_parameter_forwarding_and_big_endian_bit_updates() {
     assert_eq!(vm.run(100000), StopReason::DosExit(0));
     assert_eq!(vm.read32(0xff8000), 10);
 }
+
+#[test]
+fn large_function_uses_wide_jump_table() {
+    let arms: String = (0..8)
+        .map(|i| format!("{i}u8 => {{ T = {}u16; }}\n", i * 7 + 3))
+        .collect();
+    let program = |pad: &str| {
+        format!(
+            r#"
+            target x68000 : m68k {{ space Ram @ 0x000000..0x1FFFFF; }}
+            static mut T: u16 = 0u16;
+            #[inline(never)]
+            fn pick(op: u8) -> u16 {{
+                T = 0u16;
+                match op {{
+                    {arms}
+                    _ => {{ T = 1u16; }}
+                }}
+                {pad}
+                T
+            }}
+            pub fn main() -> u16 {{
+                let mut i: u8 = 0u8;
+                while i < 8u8 {{
+                    if pick(i) != (i as u16) *% 7u16 +% 3u16 {{ return 1u16; }}
+                    i = i +% 1u8;
+                }}
+                pick(9u8) -% 1u16
+            }}
+            "#
+        )
+    };
+    let pad = r#"asm!("bra __pad_end\n .res 40000\n__pad_end:");"#;
+    for (pad, load) in [
+        ("", "move.w (a0, d0.w), d0"),
+        (pad, "movea.l (a0, d0.w), a0"),
+    ] {
+        let prog = aun_front::compile_str(0, &program(pad)).expect("front-end");
+        let mut opts = CompileOptions::release();
+        opts.x68k_exec = true;
+        opts.code_origin = 0;
+        let out = compile_m68k(&prog, opts).expect("compile");
+        assert!(out.asm_listing.contains(load), "missing `{load}`");
+        let mut vm = M68kVm::new();
+        vm.load_x68k_x(out.x68k_x.as_ref().unwrap(), 0x10000)
+            .expect("load");
+        assert_eq!(vm.run(1_000_000), StopReason::DosExit(0));
+    }
+}

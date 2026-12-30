@@ -859,7 +859,7 @@ fn m68k_e2e_issue986_dense_u8_match_151_arm_jump_table_in_relocated_x68k() {
             .unwrap_or_else(|e| panic!("compile #986 (release={release}): {e}"));
 
         // Verify decode_151, decode_offset (and even the dense else-if chain in main)
-        // lowered via O(1) 32-bit jump tables instead of linear compare chains.
+        // lowered via O(1) 16-bit jump tables instead of linear compare chains.
         let dec151_start = out
             .asm_listing
             .find("__fn_decode_151:")
@@ -872,11 +872,11 @@ fn m68k_e2e_issue986_dense_u8_match_151_arm_jump_table_in_relocated_x68k() {
         let dec151_asm = &out.asm_listing[dec151_start..decoff_start];
         let decoff_asm = &out.asm_listing[decoff_start..main_start];
         assert!(
-            dec151_asm.contains("movea.l (a0, d0.w), a0") && dec151_asm.contains("__swtbl_"),
+            dec151_asm.contains("move.w (a0, d0.w), d0") && dec151_asm.contains("__swtbl_"),
             "expected O(1) jump table in decode_151 (release={release})"
         );
         assert!(
-            decoff_asm.contains("movea.l (a0, d0.w), a0")
+            decoff_asm.contains("move.w (a0, d0.w), d0")
                 && decoff_asm.contains("subi.w #$0020, d0")
                 && decoff_asm.contains("cmpi.w #$000A, d0"),
             "expected biased O(1) jump table in decode_offset (release={release})"

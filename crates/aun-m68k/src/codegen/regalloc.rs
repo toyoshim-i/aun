@@ -4,6 +4,7 @@
 //! Reuses shared `aun_ir::cfg::Cfg`, `aun_ir::analysis::{LoopInfo, SsaLiveness}`, and
 //! `aun_ir::regalloc::intra::collect_bb_local_uses`.
 
+use super::PhiCopyMap;
 use crate::layout::type_size;
 use aun_ir::analysis::{LoopInfo, SsaLiveness};
 use aun_ir::cfg::Cfg;
@@ -240,6 +241,68 @@ fn val_crosses_clobber(
         }
     }
     false
+}
+
+/// Address values that may read their base from the data register of an immutable `Ref` slot at
+/// their own uses, i.e. after the last load of that slot, mapped to the register.
+///
+/// Loads whose register does not keep the slot for that long are dropped from
+/// `chains.imm_ref_slots`: another slot is stored to it, or caller-saved `d2` is clobbered.
+pub(super) fn plan_late_slot_reads(
+    program: &IrProgram,
+    f: &IrFunction,
+    chains: &mut FieldChainSummary,
+    slot_regs: &HashMap<SlotId, &'static str>,
+) -> HashMap<ValueId, &'static str> {
+    let in_dreg = |slot: &SlotId| slot_regs.get(slot).copied().filter(|r| r.starts_with('d'));
+    let mut addrs: HashMap<ValueId, Vec<ValueId>> = chains
+        .imm_ref_slots
+        .iter()
+        .filter(|(_, slot)| in_dreg(slot).is_some())
+        .map(|(&v, _)| (v, Vec::new()))
+        .collect();
+    if addrs.is_empty() {
+        return HashMap::new();
+    }
+    let mut root_of: HashMap<ValueId, ValueId> = addrs.keys().map(|&v| (v, v)).collect();
+    let mut written: HashSet<&'static str> = HashSet::new();
+    for inst in f.blocks.iter().flat_map(|b| &b.insts) {
+        match inst {
+            IrInst::StoreLocal { slot, .. } => written.extend(in_dreg(slot)),
+            IrInst::FieldAddr { dst, base, .. } | IrInst::IndexAddr { dst, base, .. } => {
+                let base = chains.transitive.get(dst).map_or(base, |(root, _)| root);
+                if let Some(&root) = root_of.get(base) {
+                    root_of.insert(*dst, root);
+                    addrs.entry(root).or_default().push(*dst);
+                }
+            }
+            _ => {}
+        }
+    }
+    let live = SsaLiveness::compute(&Cfg::build(f), f);
+    let mut reads = HashMap::new();
+    for (root, derived) in addrs {
+        let Some(reg) = in_dreg(&chains.imm_ref_slots[&root]) else {
+            continue;
+        };
+        let lost = written.contains(reg)
+            || (reg == "d2"
+                && val_crosses_clobber(
+                    f,
+                    &live,
+                    root,
+                    &derived,
+                    |i| inst_clobbers_d2(program, i) || inst_forbids_d2_input(program, i),
+                    |i| matches!(i, IrInst::Call { .. } | IrInst::StateDispatch { .. }),
+                ));
+        if lost {
+            chains.imm_ref_slots.remove(&root);
+        } else {
+            reads.insert(root, reg);
+            reads.extend(derived.into_iter().map(|v| (v, reg)));
+        }
+    }
+    reads
 }
 
 /// Returns `true` if `slot` (an unmodified immutable parameter slot) is live across any
@@ -1242,7 +1305,13 @@ pub(super) fn plan_cross_block_dregs(
             let in_loop = has_loop_use.contains(&dst);
             let bbs = use_bbs.get(&dst);
             let is_cross_bb = bbs.is_some_and(|s| s.iter().any(|&ub| ub != bi));
-            if tot_uses < 2 || (!is_cross_bb && !in_loop) {
+            // A single use only pays off when the loop would reload the value from memory.
+            let pays_off = match (is_cross_bb, in_loop) {
+                (true, true) => true,
+                (false, false) => false,
+                _ => tot_uses >= 2,
+            };
+            if !pays_off {
                 continue;
             }
             let mut live_bbs: HashSet<usize> = HashSet::new();
@@ -1694,7 +1763,11 @@ fn can_def_in_areg(program: &IrProgram, even_ptrs: &HashSet<ValueId>, inst: &IrI
 }
 
 /// Returns `true` if `inst` can write its scalar (1/2/4-byte) result directly into `d2`.
-fn can_def_in_d2(program: &IrProgram, even_ptrs: &HashSet<ValueId>, inst: &IrInst) -> bool {
+pub(super) fn can_def_in_d2(
+    program: &IrProgram,
+    even_ptrs: &HashSet<ValueId>,
+    inst: &IrInst,
+) -> bool {
     match inst {
         IrInst::ConstInt { ty, .. } => matches!(type_size(program, ty), 1 | 2 | 4),
         IrInst::ConstBool { .. }
@@ -1723,9 +1796,126 @@ fn can_def_in_d2(program: &IrProgram, even_ptrs: &HashSet<ValueId>, inst: &IrIns
     }
 }
 
-/// Plans intra-block caller-saved register assignments (`a2`/`a3` for pointers, `d2` for scalars)
-/// for block-local SSA temporaries in `bb` in $O(|bb|)$ time, avoiding any caller-saved register
-/// in `busy_caller_regs` currently held by a cross-block value or slot (#1010).
+/// Per-block occupancy of the data registers assigned to cross-block slots and values.
+pub(super) struct BlockDregUsage {
+    /// Blocks that hold or write a cross-block value in caller-saved `d2`.
+    pub(super) caller_d2_bbs: HashSet<usize>,
+    /// Callee-saved `d3..d7` each block may use for its own temporaries (#1022): registers the
+    /// function saves anyway, then unused ones where one more save is cheaper than spilling.
+    pub(super) free_saved: Vec<Vec<&'static str>>,
+}
+
+/// Finds which registers of `d_pool` are free in each block.
+///
+/// A block that writes a register is treated as occupying it throughout, since instruction fusion
+/// can move a write ahead of its MIR store. A saved register is only offered to blocks that lie
+/// between blocks already touching it, so shrink-wrapped fast paths stay free of `movem`.
+/// An unused register is offered inside loops, and everywhere if the entry already needs a
+/// `movem`, which one more register makes no longer.
+pub(super) fn compute_block_dreg_usage(
+    f: &IrFunction,
+    phi_copies: &PhiCopyMap,
+    d_pool: &[&'static str],
+    slot_regs: &HashMap<SlotId, &'static str>,
+    val_dregs: &HashMap<ValueId, &'static str>,
+    saved_regs: &[&'static str],
+    is_rte_isr: bool,
+) -> BlockDregUsage {
+    let n = f.blocks.len();
+    let pool_idx = |r: &str| d_pool.iter().position(|&p| p == r).map(|i| i as u8);
+    let slots = slot_regs
+        .iter()
+        .filter_map(|(&s, r)| Some((s, pool_idx(r)?)))
+        .collect();
+    let vals = val_dregs
+        .iter()
+        .filter_map(|(&v, r)| Some((v, pool_idx(r)?)))
+        .collect();
+    let events = aun_ir::regalloc::compute_bb_cb_live_events(f, phi_copies, &slots, &vals, 0);
+    let busy: Vec<u16> = (0..n)
+        .map(|bi| {
+            let written = events.activate_at[bi].iter().fold(0, |m, &(_, a)| m | a);
+            events.entry_masks[bi] | written
+        })
+        .collect();
+
+    let id_to_idx: HashMap<_, _> = f
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (bi, bb) in f.blocks.iter().enumerate() {
+        bb.term.for_each_succ(|t| {
+            if let Some(&ti) = id_to_idx.get(&t) {
+                succs[bi].push(ti);
+                preds[ti].push(bi);
+            }
+        });
+    }
+    let reach = |edges: &[Vec<usize>], bit: u16| {
+        let mut seen: Vec<bool> = busy.iter().map(|m| m & bit != 0).collect();
+        let mut work: Vec<usize> = (0..n).filter(|&b| seen[b]).collect();
+        while let Some(b) = work.pop() {
+            for &t in &edges[b] {
+                if !std::mem::replace(&mut seen[t], true) {
+                    work.push(t);
+                }
+            }
+        }
+        seen
+    };
+
+    let mut free_saved = vec![Vec::new(); n];
+    let mut caller_d2_bbs = HashSet::new();
+    let mut unused: Vec<&'static str> = Vec::new();
+    for (i, &r) in d_pool.iter().enumerate() {
+        let bit = 1u16 << i;
+        if r == "d2" {
+            caller_d2_bbs.extend((0..n).filter(|&b| busy[b] & bit != 0));
+            continue;
+        }
+        if busy.iter().all(|m| m & bit == 0) {
+            unused.push(r);
+            continue;
+        }
+        if !saved_regs.contains(&r) && !is_rte_isr {
+            continue;
+        }
+        // Saved in the prologue anyway once the entry block touches it.
+        let everywhere = busy[0] & bit != 0;
+        let (down, up) = (reach(&succs, bit), reach(&preds, bit));
+        for bi in 0..n {
+            if busy[bi] & bit == 0 && (everywhere || (down[bi] && up[bi])) {
+                free_saved[bi].push(r);
+            }
+        }
+    }
+    if !unused.is_empty() {
+        let loops = LoopInfo::compute(&Cfg::build(f), f);
+        let callee_bits = d_pool
+            .iter()
+            .enumerate()
+            .filter(|&(_, &r)| r != "d2")
+            .fold(0u16, |m, (i, _)| m | (1 << i));
+        let entry_movem = (busy[0] & callee_bits).count_ones() >= 2;
+        for (bi, free) in free_saved.iter_mut().enumerate() {
+            if is_rte_isr || entry_movem || loops.is_in_loop(bi) {
+                free.extend(&unused);
+            }
+        }
+    }
+    BlockDregUsage {
+        caller_d2_bbs,
+        free_saved,
+    }
+}
+
+/// Plans intra-block register assignments (`a2`/`a3` for pointers, `d2` or a free already-saved
+/// `d3..d7` for scalars) for block-local SSA temporaries in `bb` in $O(|bb|)$ time, avoiding any
+/// caller-saved register in `busy_caller_regs` held by a cross-block value or slot (#1010).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plan_bb_regs(
     program: &IrProgram,
@@ -1741,6 +1931,7 @@ pub(super) fn plan_bb_regs(
     bb_index_cands: &HashMap<ValueId, FoldedIndexAddr>,
     cur_slot_regs: &HashMap<SlotId, &'static str>,
     busy_caller_regs: &[&'static str],
+    free_saved_dregs: &[&'static str],
     even_ptrs: &HashSet<ValueId>,
     val_size: impl Fn(ValueId) -> u16,
 ) -> HashMap<ValueId, &'static str> {
@@ -1796,6 +1987,8 @@ pub(super) fn plan_bb_regs(
     } else {
         0
     };
+
+    let mut saved_free_at = vec![0usize; free_saved_dregs.len()];
 
     for (i, inst) in bb.insts.iter().enumerate().take(emit_end) {
         let Some(dst) = inst.dst() else {
@@ -1862,18 +2055,22 @@ pub(super) fn plan_bb_regs(
             continue;
         }
 
-        // 2. Try caller-saved data register (`d2`) for 1/2/4-byte scalar values.
+        // 2. Try `d2`, then a saved register that is free here, for 1/2/4-byte scalar values.
+        // Only `d2` is lost across calls and the helper sequences.
         if can_def_in_d2(program, even_ptrs, inst)
-            && d2_free_at <= i
-            && d2_clob_prefix[interior_end] == d2_clob_prefix[i + 1]
             && uses
                 .iter()
                 .all(|&u| u >= n || !inst_forbids_d2_input(program, &bb.insts[u]))
         {
             // Also disallow `d2` if a `CallIndirect` with reg bindings is used or if `StorePtr`
             // is odd-aligned (already filtered by `must_be_in_ram`).
-            assigned.insert(dst, "d2");
-            d2_free_at = last_use;
+            if d2_free_at <= i && d2_clob_prefix[interior_end] == d2_clob_prefix[i + 1] {
+                assigned.insert(dst, "d2");
+                d2_free_at = last_use;
+            } else if let Some(k) = saved_free_at.iter().position(|&exp| exp <= i) {
+                assigned.insert(dst, free_saved_dregs[k]);
+                saved_free_at[k] = last_use;
+            }
         }
     }
 

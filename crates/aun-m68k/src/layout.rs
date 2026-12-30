@@ -56,6 +56,18 @@ pub struct LayoutM68k {
     pub ret_buf_addr: u32,
     /// Functions whose address is taken via `IrInst::AddrFn(IrFnTarget::Fn(fid))`.
     pub addr_taken_fns: HashSet<usize>,
+    /// `(address, size)` of each function's static frame.
+    pub fn_frames: Vec<(u32, u32)>,
+}
+
+/// Most bytes of `.data` covered by the `d16(a5)` window at the expense of `.bss`.
+const MAX_A5_DATA: u32 = 0x4000;
+
+impl LayoutM68k {
+    /// Bytes at the end of `.data` that the 64 KiB `d16(a5)` window covers before `.bss`.
+    pub fn a5_data_bytes(&self) -> u32 {
+        (self.data_bytes.len() as u32).min(MAX_A5_DATA)
+    }
 }
 
 pub fn type_size(program: &IrProgram, ty: &IrType) -> u16 {
@@ -162,6 +174,7 @@ pub fn compute_layout(
     let mut rom_inits = HashMap::new();
     let mut ram_inits = Vec::new();
     let mut data_bytes: Vec<u8> = Vec::new();
+    let mut pending_data: Vec<(usize, u32, Vec<u8>)> = Vec::new();
     // Defer main-RAM/`.bss` globals until after Uchiguri function frames and sort them by
     // ascending size so hot frames and small scalar/struct globals stay inside the 64 KiB
     // `d16(a5)` base-relative window even when a program declares >64 KiB framebuffers/arrays.
@@ -188,10 +201,7 @@ pub fn compute_layout(
                 eval_init_bytes_be(program, g)
             };
             if !is_zero_bytes(&init) {
-                let off = align_up(data_bytes.len() as u32, align);
-                data_bytes.resize(off as usize, 0);
-                data_bytes.extend_from_slice(&init);
-                global_locs.insert(idx, GlobalLoc::Data(off));
+                pending_data.push((idx, align, init));
             } else {
                 pending_ram_globals.push((idx, sz, align, None));
             }
@@ -235,6 +245,14 @@ pub fn compute_layout(
             };
             pending_ram_globals.push((idx, sz, align, init_opt));
         }
+    }
+    // `.data` precedes `.bss`: its small objects go last, next to the hot part of `.bss`.
+    pending_data.sort_by_key(|(idx, _, init)| (std::cmp::Reverse(init.len()), *idx));
+    for (idx, align, init) in pending_data {
+        let off = align_up(data_bytes.len() as u32, align);
+        data_bytes.resize(off as usize, 0);
+        data_bytes.extend_from_slice(&init);
+        global_locs.insert(idx, GlobalLoc::Data(off));
     }
     if x68k_exec && (data_bytes.len() & 1) != 0 {
         data_bytes.push(0);
@@ -315,7 +333,10 @@ pub fn compute_layout(
     let mut fn_ram_size: Vec<u32> = Vec::with_capacity(program.functions.len());
 
     for f in &program.functions {
-        let fl = aun_ir::frame_alloc::layout_function_frame(program, f, 2, 2);
+        let loads = aun_ir::regalloc::stable_local_loads(f, |_, slot, ty| {
+            type_size(program, ty) == type_size(program, &f.locals[slot as usize].ty)
+        });
+        let fl = aun_ir::frame_alloc::layout_function_frame_sharing_loads(program, f, 2, 2, &loads);
         fn_ram_size.push(fl.frame_size);
         fn_slot_rel.push(fl.slot_offs);
         fn_val_rel.push(fl.val_offs);
@@ -482,10 +503,12 @@ pub fn compute_layout(
     }
 
     let mut slot_addrs = Vec::with_capacity(program.functions.len());
+    let mut fn_frames = Vec::with_capacity(program.functions.len());
     let mut val_addrs = HashMap::new();
     let mut val_sizes = HashMap::new();
     for idx in 0..program.functions.len() {
         let rb = fn_ram_base[idx].unwrap_or(ram_start);
+        fn_frames.push((rb, fn_ram_size[idx]));
         slot_addrs.push(fn_slot_rel[idx].iter().map(|&rel| rb + rel).collect());
         for &(vid, sz, rel) in &fn_val_rel[idx] {
             val_addrs.insert((idx as u32, vid), rb + rel);
@@ -523,5 +546,6 @@ pub fn compute_layout(
         rte_isrs,
         ret_buf_addr,
         addr_taken_fns,
+        fn_frames,
     })
 }

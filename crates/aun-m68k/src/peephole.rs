@@ -34,7 +34,7 @@ fn opt_chunk(chunk: &str) -> String {
     }
     let mut lines: Vec<String> = chunk.lines().map(ToString::to_string).collect();
     for _pass in 0..3 {
-        let mut changed = false;
+        let mut changed = forward_frame_stores(&mut lines);
         let mut out: Vec<String> = Vec::with_capacity(lines.len());
         let mut i = 0usize;
         while i < lines.len() {
@@ -241,11 +241,279 @@ fn opt_chunk(chunk: &str) -> String {
             break;
         }
     }
+    drop_unread_frame_stores(&mut lines);
     let mut res = lines.join("\n");
     if chunk.ends_with('\n') {
         res.push('\n');
     }
     res
+}
+
+const FRAME_MARKER: &str = "    ; frame ";
+
+/// Comment that starts a function body and tells the peephole which `d16(a5)` range is the
+/// function's own static frame, if any.
+pub(crate) fn frame_marker(range: Option<(i16, i16)>) -> String {
+    range.map_or_else(
+        || format!("{FRAME_MARKER}none"),
+        |(lo, hi)| format!("{FRAME_MARKER}{lo}..={hi}"),
+    )
+}
+
+/// Parses a frame marker into its inclusive displacement range.
+fn parse_frame_marker(line: &str) -> Option<(i32, i32)> {
+    let (lo, hi) = line.strip_prefix(FRAME_MARKER)?.split_once("..=")?;
+    Some((lo.parse().ok()?, hi.parse().ok()?))
+}
+
+/// Instructions after a register store to a frame slot searched for a reload.
+const FORWARD_WINDOW: usize = 8;
+
+/// Lets straight-line readers of an own-frame slot use the register just stored to it.
+fn forward_frame_stores(lines: &mut Vec<String>) -> bool {
+    let mut changed = false;
+    let mut merged = false;
+    let mut frame = None;
+    for i in 0..lines.len() {
+        if lines[i].starts_with(FRAME_MARKER) {
+            frame = parse_frame_marker(&lines[i]);
+            continue;
+        }
+        let Some((lo, hi)) = frame else { continue };
+        let Some((sz, reg, ea)) = parse_move_reg_to_a5(lines[i].trim()) else {
+            continue;
+        };
+        let (disp, len) = (a5_disp(ea), size_bytes(sz));
+        if disp < lo || disp + len - 1 > hi {
+            continue;
+        }
+        let reg = reg.to_string();
+        // Big-endian: the register's low bytes sit at the end of the slot.
+        let reads_low_part = |rsz: &str, rea: &str| {
+            let rlen = size_bytes(rsz);
+            is_a5_ea(rea) && rlen <= len && a5_disp(rea) + rlen == disp + len
+        };
+        let end = (i + 1 + FORWARD_WINDOW).min(lines.len());
+        for j in i + 1..end {
+            let t = lines[j].trim().to_string();
+            if t.starts_with(';') {
+                continue;
+            }
+            // `moveq #0, Dn; move.{b,w} slot, Dn` zero-extends the stored register in place.
+            if let Some(("#0", d)) = parse_two_op(&t, "moveq ")
+                && d == reg
+            {
+                if j + 1 < end
+                    && let Some((rsz, rea, rd)) = parse_move_a5_to_reg(lines[j + 1].trim())
+                    && rd == reg
+                    && rsz != "l"
+                    && reads_low_part(rsz, rea)
+                {
+                    let mask = if rsz == "b" { "FF" } else { "FFFF" };
+                    lines[j] = format!("    andi.l #$0000{mask:0>4}, {reg}");
+                    lines[j + 1].clear();
+                    merged = true;
+                }
+                break;
+            }
+            let Some(step) = parse_step(&t) else { break };
+            if t.contains(&format!("({reg})+")) || t.contains(&format!("-({reg})")) {
+                break;
+            }
+            if let Some(src) = step.src
+                && reads_low_part(step.size, src)
+                && step.takes_register_source(&reg)
+            {
+                let at = t.find(src).expect("operand of the line");
+                lines[j] = format!("    {}{reg}{}", &t[..at], &t[at + src.len()..]);
+                changed = true;
+            }
+            if step.dst == reg {
+                break;
+            }
+            if !is_dreg(step.dst) && !is_areg(step.dst) {
+                // Another slot is fine; any other store may alias this one.
+                let to = a5_disp(step.dst);
+                if !is_a5_ea(step.dst) || (to < disp + len && disp < to + 4) {
+                    break;
+                }
+            }
+        }
+    }
+    if merged {
+        lines.retain(|l| !l.is_empty());
+    }
+    changed || merged
+}
+
+/// A straight-line instruction whose only register or memory result is `dst`, apart from
+/// address-register side effects of its addressing modes.
+struct Step<'a> {
+    mnemonic: &'a str,
+    size: &'a str,
+    /// Source operand, if there are two operands or the only one is just read.
+    src: Option<&'a str>,
+    /// `""` if nothing is written.
+    dst: &'a str,
+}
+
+impl Step<'_> {
+    /// Whether the source operand may be the register `reg` instead of memory.
+    fn takes_register_source(&self, reg: &str) -> bool {
+        match self.mnemonic {
+            "move" => is_dreg(reg) || self.size == "l",
+            "movea" => self.size == "l",
+            "add" | "sub" | "cmp" => is_dreg(self.dst) && (is_dreg(reg) || self.size == "l"),
+            "and" | "or" | "mulu" | "muls" => is_dreg(self.dst) && is_dreg(reg),
+            "adda" | "suba" | "cmpa" => self.size == "l",
+            "tst" => is_dreg(reg),
+            _ => false,
+        }
+    }
+}
+
+fn parse_step(t: &str) -> Option<Step<'_>> {
+    let (head, rest) = t.split_once(' ')?;
+    if rest.contains("pc") || rest.contains("sr") || rest.contains("ccr") || rest.contains("sp") {
+        return None;
+    }
+    let (mnemonic, size) = head.split_once('.').unwrap_or((head, ""));
+    let (src, dst) = match split_operands(rest) {
+        Some((a, b)) => (Some(a.trim()), b.trim()),
+        None => (None, rest.trim()),
+    };
+    let (src, dst) = match (mnemonic, src) {
+        ("cmp" | "cmpi", Some(_)) => (src, if is_dreg(dst) { dst } else { "" }),
+        ("cmpa" | "btst", Some(_)) => (src, ""),
+        ("tst", None) => (Some(dst), ""),
+        (
+            "move" | "movea" | "moveq" | "lea" | "add" | "adda" | "addi" | "addq" | "sub" | "suba"
+            | "subi" | "subq" | "and" | "andi" | "or" | "ori" | "eor" | "eori" | "mulu" | "muls"
+            | "lsl" | "lsr" | "asl" | "asr",
+            Some(_),
+        )
+        | ("ext" | "swap" | "neg" | "not" | "clr", None) => (src, dst),
+        _ => return None,
+    };
+    Some(Step {
+        mnemonic,
+        size,
+        src,
+        dst,
+    })
+}
+
+/// Deletes register and immediate stores to bytes of the own frame that the function never
+/// mentions otherwise. The frame is private: its callers write only parameters into it, and its
+/// callees reach it only through addresses this function forms.
+fn drop_unread_frame_stores(lines: &mut Vec<String>) {
+    // A chunk holds several functions when their labels are exported names such as `main`.
+    let starts: Vec<usize> = (0..lines.len())
+        .filter(|&i| lines[i].starts_with(FRAME_MARKER))
+        .collect();
+    let mut dead = vec![false; lines.len()];
+    for (k, &start) in starts.iter().enumerate() {
+        let end = starts.get(k + 1).copied().unwrap_or(lines.len());
+        mark_unread_frame_stores(&lines[start..end], &mut dead[start..end]);
+    }
+    let mut it = dead.into_iter();
+    lines.retain(|_| !it.next().unwrap());
+}
+
+/// Marks the stores to delete in one function, whose first line is its frame marker.
+fn mark_unread_frame_stores(lines: &[String], dead: &mut [bool]) {
+    let Some((lo, hi)) = parse_frame_marker(&lines[0]) else {
+        return;
+    };
+    let mut read = vec![false; (hi - lo + 1) as usize];
+    let mut stores: Vec<(usize, i32, i32)> = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let t = line.trim();
+        if !t.contains("a5") || t.starts_with(';') {
+            continue;
+        }
+        let store = parse_two_op_sized(t, "move").filter(|&(_, src, ea)| {
+            is_a5_ea(ea) && (is_dreg(src) || is_areg(src) || src.starts_with('#'))
+        });
+        if let Some((sz, src, ea)) = store
+            && !src.contains("a5")
+        {
+            let disp = a5_disp(ea);
+            stores.push((i, disp, size_bytes(sz)));
+            continue;
+        }
+        let Some((disp, len)) = a5_access(t) else {
+            // An address of unknown extent, or the base register itself.
+            return;
+        };
+        let from = (disp - lo).max(0);
+        let to = (disp - lo).saturating_add(len).min(read.len() as i32);
+        for b in from..to {
+            read[b as usize] = true;
+        }
+    }
+    for (i, disp, len) in stores {
+        dead[i] = disp >= lo
+            && disp + len - 1 <= hi
+            && !read[(disp - lo) as usize..(disp - lo + len) as usize].contains(&true)
+            && ccr_overwritten_after(&lines[i + 1..]);
+    }
+}
+
+fn size_bytes(sz: &str) -> i32 {
+    match sz {
+        "b" => 1,
+        "w" => 2,
+        _ => 4,
+    }
+}
+
+fn a5_disp(ea: &str) -> i32 {
+    ea.trim_end_matches("(a5)").parse().unwrap_or(0)
+}
+
+/// The bytes `(displacement, length)` a line may touch through its `a5` operands. An address
+/// formed by `lea` reaches everything from there on. `None` if that cannot be told.
+fn a5_access(t: &str) -> Option<(i32, i32)> {
+    let (mnemonic, rest) = t.split_once(' ')?;
+    let mut ops = match split_operands(rest) {
+        Some((a, b)) => vec![a.trim(), b.trim()],
+        None => vec![rest.trim()],
+    };
+    ops.retain(|op| op.contains("a5"));
+    if ops.is_empty() || !ops.iter().all(|op| is_a5_ea(op)) {
+        return None;
+    }
+    let len = match mnemonic.rsplit_once('.') {
+        _ if matches!(mnemonic, "lea" | "pea") || mnemonic.starts_with("movem") => i32::MAX,
+        Some((_, "b")) => 1,
+        Some((_, "w")) => 2,
+        Some((_, "l")) => 4,
+        // `scc`, `btst` and friends on memory.
+        None => 1,
+        _ => return None,
+    };
+    let lo = ops.iter().map(|op| a5_disp(op)).min()?;
+    let hi = ops.iter().map(|op| a5_disp(op)).max()?;
+    Some((lo, (hi - lo).saturating_add(len)))
+}
+
+/// Whether the straight-line code at `rest` sets the condition codes before it reads them.
+fn ccr_overwritten_after(rest: &[String]) -> bool {
+    for line in rest {
+        let head = line.split_whitespace().next().unwrap_or("");
+        let base = head.split('.').next().unwrap_or("");
+        match base {
+            "lea" | "movea" | "movem" | "pea" | "adda" | "suba" => {}
+            "move" | "moveq" | "add" | "addi" | "sub" | "subi" | "and" | "andi" | "or" | "ori"
+            | "eor" | "eori" | "cmp" | "cmpi" | "cmpa" | "tst" | "clr" | "not" | "neg" | "ext"
+            | "swap" | "lsl" | "lsr" | "asl" | "asr" | "mulu" | "muls" | "bsr" | "jsr" | "rts" => {
+                return !line.contains("ccr") && !line.contains("sr");
+            }
+            _ => return false,
+        }
+    }
+    false
 }
 
 fn split_operands(s: &str) -> Option<(&str, &str)> {
@@ -697,5 +965,65 @@ __fn_peephole_opts:
             got.contains("bra __fn_callee") && !got.contains("bsr __fn_callee"),
             "expected tail-call bra __fn_callee:\n{got}"
         );
+    }
+
+    #[test]
+    fn drops_only_stores_to_own_frame_bytes_nobody_reads() {
+        let marker = super::frame_marker(Some((-100, -61)));
+        let opt = |body: &str| super::optimize_asm(&format!("__fn_f:\n{marker}\n{body}    rts\n"));
+        let dead = "    move.l d0, -80(a5)\n";
+        assert!(!opt(dead).contains("-80(a5)"));
+        // Partly read, through an address, by a wider access, or with `a5` escaping.
+        for read in [
+            "    move.b -77(a5), d1\n",
+            "    lea -90(a5), a0\n",
+            "    addq.w #1, -78(a5)\n",
+            "    movea.l a5, a0\n",
+        ] {
+            assert!(
+                opt(&format!("{read}{dead}")).contains("d0, -80(a5)"),
+                "{read}"
+            );
+        }
+        assert!(!opt(&format!("    move.b -81(a5), d1\n{dead}")).contains("-80(a5)"));
+        // Another function in the same chunk, a callee's parameter, and flags in use.
+        let main = super::frame_marker(None);
+        assert!(opt(&format!("    rts\nmain:\n{main}\n{dead}")).contains("d0, -80(a5)"));
+        assert!(opt("    move.l d0, -60(a5)\n").contains("-60(a5)"));
+        assert!(opt("    move.b d0, -80(a5)\n    bmi __fn_f_bb1\n").contains("-80(a5)"));
+    }
+
+    #[test]
+    fn forwards_registers_to_nearby_frame_slot_readers() {
+        let marker = super::frame_marker(Some((-100, -61)));
+        let opt = |body: &str| super::optimize_asm(&format!("__fn_f:\n{marker}\n{body}    rts\n"));
+        for (body, want) in [
+            // Low part of the stored longword, past an unrelated instruction.
+            (
+                "    move.l d0, -80(a5)\n    moveq #1, d1\n    add.b -77(a5), d1\n",
+                "    moveq #1, d1\n    add.b d0, d1\n",
+            ),
+            (
+                "    move.b d0, -80(a5)\n    moveq #0, d0\n    move.b -80(a5), d0\n",
+                "    andi.l #$000000FF, d0\n",
+            ),
+            (
+                "    move.l a0, -80(a5)\n    move.b d1, d2\n    movea.l -80(a5), a1\n",
+                "    move.b d1, d2\n    movea.l a0, a1\n",
+            ),
+        ] {
+            assert_eq!(opt(body), format!("__fn_f:\n{marker}\n{want}    rts\n"));
+        }
+        for body in [
+            // The register or the slot changes, or the read is not the register's low part.
+            "    move.w d0, -80(a5)\n    addq.w #1, d0\n    move.w -80(a5), d1\n",
+            "    move.w d0, -80(a5)\n    move.b d1, (a0)\n    move.w -80(a5), d1\n",
+            "    move.w d0, -80(a5)\n    moveq #1, d1\n    move.b -80(a5), d1\n",
+            "    move.l a0, -80(a5)\n    move.b (a0)+, d1\n    movea.l -80(a5), a1\n",
+            // Not the function's own frame.
+            "    move.w d0, -10(a5)\n    moveq #1, d2\n    move.w -10(a5), d1\n",
+        ] {
+            assert!(opt(body).contains(body), "{body}");
+        }
     }
 }

@@ -132,6 +132,39 @@ pub fn layout_function_frame_with_byte_priority(
     frame_align: u32,
     byte_first: bool,
 ) -> FunctionFrameLayout {
+    layout_frame(
+        program,
+        func,
+        max_align,
+        frame_align,
+        byte_first,
+        &HashMap::new(),
+    )
+}
+
+/// Like [`layout_function_frame`], but gives each `LoadLocal` result in `load_aliases` the
+/// storage of its slot, whose live range then covers the uses of the result.
+///
+/// `load_aliases` must come from [`crate::regalloc::stable_local_loads`] with loads as wide as
+/// their slot.
+pub fn layout_function_frame_sharing_loads(
+    program: &IrProgram,
+    func: &IrFunction,
+    max_align: u32,
+    frame_align: u32,
+    load_aliases: &HashMap<ValueId, SlotId>,
+) -> FunctionFrameLayout {
+    layout_frame(program, func, max_align, frame_align, false, load_aliases)
+}
+
+fn layout_frame(
+    program: &IrProgram,
+    func: &IrFunction,
+    max_align: u32,
+    frame_align: u32,
+    byte_first: bool,
+    load_aliases: &HashMap<ValueId, SlotId>,
+) -> FunctionFrameLayout {
     let mut escaped_slots: HashSet<SlotId> = HashSet::new();
     for bb in &func.blocks {
         for inst in &bb.insts {
@@ -167,12 +200,21 @@ pub fn layout_function_frame_with_byte_priority(
     // 2. Collect all SSA values defined in `func`.
     let mut val_defs: Vec<(ValueId, u16, usize)> = Vec::new();
     let mut val_to_obj: HashMap<ValueId, usize> = HashMap::new();
+    let mut shared_vals: Vec<(ValueId, u16, SlotId)> = Vec::new();
     for bb in &func.blocks {
         for inst in &bb.insts {
             if let Some((dst, raw_sz)) = program.inst_dst_and_size(inst)
                 && !val_to_obj.contains_key(&dst)
             {
                 let sz = raw_sz.max(1);
+                if let Some(&slot) = load_aliases.get(&dst) {
+                    // Pinned slots have no object: they are never reused.
+                    if let Some(obj) = slot_to_obj[slot as usize] {
+                        val_to_obj.insert(dst, obj);
+                    }
+                    shared_vals.push((dst, sz, slot));
+                    continue;
+                }
                 let obj = obj_sizes.len();
                 val_to_obj.insert(dst, obj);
                 val_defs.push((dst, sz, obj));
@@ -186,8 +228,11 @@ pub fn layout_function_frame_with_byte_priority(
     if num_objs == 0 {
         return FunctionFrameLayout {
             frame_size: align_up(pinned_cur, frame_align),
+            val_offs: shared_vals
+                .into_iter()
+                .map(|(vid, sz, slot)| (vid, sz, slot_offs[slot as usize]))
+                .collect(),
             slot_offs,
-            val_offs: Vec::new(),
         };
     }
 
@@ -227,6 +272,11 @@ pub fn layout_function_frame_with_byte_priority(
     let val_offs: Vec<(ValueId, u16, u32)> = val_defs
         .into_iter()
         .map(|(vid, sz, obj)| (vid, sz, obj_offs[obj].unwrap_or(pinned_cur)))
+        .chain(
+            shared_vals
+                .iter()
+                .map(|&(vid, sz, slot)| (vid, sz, slot_offs[slot as usize])),
+        )
         .collect();
 
     FunctionFrameLayout {
@@ -793,6 +843,51 @@ mod tests {
         assert_eq!(off(0), off(2));
         assert_eq!(off(1), off(3));
         assert_ne!(off(0), off(1));
+    }
+
+    #[test]
+    fn shared_loads_live_in_their_slot_until_the_last_use() {
+        // v0 = load p; v1 = 1; v2 = v0 + v1; return v2
+        let prog = IrProgram::default();
+        let ty = IrType::Int(IntType::U32);
+        let f = make_fn(
+            "load",
+            1,
+            vec![LocalSlot::new(0, "p".into(), ty.clone(), false)],
+            vec![BasicBlock {
+                id: 0,
+                insts: vec![
+                    IrInst::LoadLocal {
+                        dst: 0,
+                        slot: 0,
+                        ty: ty.clone(),
+                    },
+                    IrInst::ConstInt {
+                        dst: 1,
+                        val: 1,
+                        ty: ty.clone(),
+                    },
+                    IrInst::BinOp {
+                        dst: 2,
+                        op: IrBinOp::Add,
+                        mode: ArithMode::Wrapping,
+                        ty,
+                        lhs: 0,
+                        rhs: 1,
+                        site_id: 0,
+                    },
+                ],
+                term: Terminator::Return(Some(2)),
+            }],
+            3,
+        );
+        let loads = crate::regalloc::stable_local_loads(&f, |_, _, _| true);
+        let fl = layout_function_frame_sharing_loads(&prog, &f, 4, 4, &loads);
+        let off = |vid: ValueId| fl.val_offs.iter().find(|v| v.0 == vid).unwrap().2;
+        assert_eq!(off(0), fl.slot_offs[0]);
+        assert_ne!(off(1), off(0));
+        assert_eq!(fl.frame_size, 12);
+        assert_eq!(layout_function_frame(&prog, &f, 4, 4).frame_size, 16);
     }
 
     #[test]

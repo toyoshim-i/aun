@@ -306,6 +306,11 @@ fn expr_is_relocatable(expr: &str, reloc_syms: &HashSet<String>) -> Result<bool,
     }
 }
 
+/// Returns `true` for a constant expression that refers to labels, such as `target - table`.
+fn expr_is_label_diff(expr: &str, reloc_syms: &HashSet<String>) -> bool {
+    term_contains_reloc_sym(expr, reloc_syms) && expr_reloc_delta(expr, reloc_syms) == Ok(0)
+}
+
 fn parse_movem_reg_idx(tok: &str) -> Option<u16> {
     if let Some(d) = parse_dreg(tok) {
         Some(d)
@@ -549,7 +554,8 @@ enum BranchSize {
     Short,
     /// 4-byte PC-relative 16-bit branch (±32 KiB).
     Word,
-    /// 6/8/12-byte 32-bit `JMP`/`JSR` relaxation (emits relocation & warning).
+    /// 6/8/12-byte 32-bit `JMP`/`JSR` relaxation (emits relocation & warning), or a 6-byte
+    /// absolute `LEA`.
     Long,
 }
 
@@ -630,6 +636,23 @@ fn scc_cond(base: &str) -> Option<u16> {
         "SLE" => 0xF,
         _ => return None,
     })
+}
+
+/// Returns the label expression of `lea label(pc), An`, which is relaxed to an absolute address
+/// when it is out of 16-bit range, like a branch.
+fn pc_lea_target<'a>(
+    mnem: &str,
+    ops: &'a [String],
+    reloc_syms: &HashSet<String>,
+) -> Option<&'a str> {
+    if !matches!(mnem, "LEA" | "LEA.L") {
+        return None;
+    }
+    let src = ops.first()?.trim();
+    let at = src.len().checked_sub(4)?;
+    let (expr, base) = (src.get(..at)?.trim(), src.get(at..)?);
+    (base.eq_ignore_ascii_case("(pc)") && expr_is_relocatable(expr, reloc_syms) == Ok(true))
+        .then_some(expr)
 }
 
 fn branch_target_operand<'a>(mnem: &str, ops: &'a [String]) -> Option<&'a str> {
@@ -838,6 +861,10 @@ fn encode_inst(
             w.push(0x7000 | (dn << 9) | (imm as u16));
         }
         "LEA" => {
+            let far = (branch_sz == BranchSize::Long)
+                .then(|| pc_lea_target(mnem, ops, reloc_syms))
+                .flatten();
+            let o0 = far.unwrap_or(o0);
             let src = parse_ea(o0, pc, syms, reloc_syms, pass2)?;
             let an = parse_areg(o1).ok_or_else(|| format!("LEA requires An, got `{o1}`"))?;
             w.push(0x41C0 | (an << 9) | src.bits());
@@ -1270,6 +1297,7 @@ pub fn assemble_m68k(
             if let Stmt::Inst { mnem, ops } = st
                 && !is_fixed_short_branch(mnem)
                 && let Some(target_expr) = branch_target_operand(mnem, ops)
+                    .or_else(|| pc_lea_target(mnem, ops, &reloc_syms))
                 && let Some(target) = eval_expr_opt(target_expr, stmt_pcs[idx], &syms)
             {
                 let disp = target - (stmt_pcs[idx] as i64 + 2);
@@ -1354,9 +1382,13 @@ pub fn assemble_m68k(
                         return Err(format!("relocatable symbol `{it}` invalid in .word"));
                     }
                     let v = eval_expr_opt(it, emitter.pc(), &syms)
-                        .ok_or_else(|| format!("cannot evaluate .word `{it}`"))?
-                        as u16;
-                    emitter.push_u16_be(v);
+                        .ok_or_else(|| format!("cannot evaluate .word `{it}`"))?;
+                    if expr_is_label_diff(it, &reloc_syms) && !(-0x8000..=0xFFFF).contains(&v) {
+                        return Err(format!(
+                            "m68k label difference `{it}` exceeds 16 bits ({v})"
+                        ));
+                    }
+                    emitter.push_u16_be(v as u16);
                 }
             }
             Stmt::Long(items) => {
@@ -1602,6 +1634,45 @@ mod tests {
             "unexpected warning: {}",
             out.warnings[0]
         );
+    }
+
+    #[test]
+    fn relaxes_out_of_range_pc_relative_lea() {
+        let near = "\
+        __aun_start:
+            lea near_tbl(pc), a2
+            rts
+        near_tbl:
+            .word near_tbl - __aun_start
+        ";
+        let out = assemble_m68k(near, 0, 0xFFFF, None).expect("assemble near lea");
+        // lea 4(pc), a2 ; rts ; .word 6
+        assert_eq!(&out.bin, &[0x45, 0xFA, 0x00, 0x04, 0x4E, 0x75, 0x00, 0x06]);
+        assert!(out.relocs.is_empty());
+
+        let far = "\
+        __aun_start:
+            lea far_tbl(pc), a2
+            .res 33000
+        far_tbl:
+            nop
+        ";
+        let out = assemble_m68k(far, 0, 0xFFFF, None).expect("assemble far lea");
+        assert_eq!(&out.bin[0..2], &[0x45, 0xF9]);
+        assert_eq!(
+            u32::from_be_bytes(out.bin[2..6].try_into().unwrap()),
+            out.symbols["far_tbl"]
+        );
+        assert_eq!(out.relocs, vec![2]);
+        assert!(out.warnings.is_empty());
+
+        let diff = "\
+        __aun_start:
+            .res 70000
+        far_tbl:
+            .word far_tbl - __aun_start
+        ";
+        assert!(assemble_m68k(diff, 0, 0xFFFFFF, None).is_err());
     }
 
     #[test]

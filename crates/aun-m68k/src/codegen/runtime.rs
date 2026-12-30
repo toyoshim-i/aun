@@ -433,12 +433,7 @@ impl Codegen<'_> {
                     "    cmpi.w #${max_off:04X}, d0\n    bhi {done_lbl}"
                 );
             }
-            let _ = writeln!(
-                self.asm,
-                "    add.w d0, d0\n    add.w d0, d0\n    lea {tbl_lbl}, a0\n    movea.l (a0, d0.w), a0\n    jmp (a0)\n{done_lbl}:"
-            );
-
-            // Emit deduplicated per-callee dispatch trampolines + 32-bit jump table.
+            // Emit deduplicated per-callee dispatch trampolines + jump table.
             let mut callee_tramps: std::collections::HashMap<u32, String> =
                 std::collections::HashMap::new();
             let mut entry_lbls: Vec<String> = Vec::with_capacity(span);
@@ -461,10 +456,8 @@ impl Codegen<'_> {
                 callee_tramps.insert(callee_id, tramp.clone());
                 entry_lbls.push(tramp);
             }
-            let _ = writeln!(self.fn_jump_tables, "    .align 2\n{tbl_lbl}:");
-            for el in entry_lbls {
-                let _ = writeln!(self.fn_jump_tables, "    .long {el}");
-            }
+            self.emit_jump_table(tbl_lbl, entry_lbls);
+            let _ = writeln!(self.asm, "{done_lbl}:");
             return;
         }
 

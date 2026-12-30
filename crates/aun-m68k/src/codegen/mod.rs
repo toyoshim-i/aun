@@ -3,10 +3,12 @@
 
 mod arith;
 mod inline_labels;
+mod jump_table;
 mod mem;
 mod regalloc;
 mod runtime;
 mod shrink_wrap;
+mod static_addr;
 
 use crate::asm::assemble_m68k;
 use crate::layout::{GlobalLoc, LayoutM68k, compute_layout, type_size};
@@ -111,6 +113,7 @@ pub(super) struct Codegen<'a> {
     pub(super) opts: &'a CompileOptions,
     pub(super) asm: String,
     pub(super) fn_jump_tables: String,
+    fn_tables: Vec<jump_table::JumpTable>,
     pub(super) lbl_counter: u32,
     pub(super) lbl_scope: Option<u32>,
     pub(super) fn_consts: std::collections::HashMap<ValueId, (u64, u16)>,
@@ -156,6 +159,7 @@ impl<'a> Codegen<'a> {
             opts,
             asm: String::new(),
             fn_jump_tables: String::new(),
+            fn_tables: Vec::new(),
             lbl_counter: 0,
             lbl_scope,
             fn_consts: std::collections::HashMap::new(),
@@ -204,28 +208,6 @@ impl<'a> Codegen<'a> {
 
     pub(super) fn slot_addr(&self, fid: u32, slot: SlotId) -> u32 {
         self.layout.slot_addrs[fid as usize][slot as usize]
-    }
-
-    pub(super) fn emit_load_a5_base(&mut self) {
-        if self.layout.x68k_exec {
-            let _ = writeln!(self.asm, "    lea __aun_bss_base+$00008000, a5");
-        } else {
-            let base = self.layout.ram_start.wrapping_add(0x8000);
-            let _ = writeln!(self.asm, "    lea ${base:08X}.L, a5");
-        }
-    }
-
-    pub(super) fn bss_a5_disp(&self, addr: u32) -> Option<i16> {
-        let rel = if self.layout.x68k_exec {
-            addr
-        } else {
-            addr.checked_sub(self.layout.ram_start)?
-        };
-        if rel < 65536 {
-            Some((rel as i32 - 32768) as i16)
-        } else {
-            None
-        }
     }
 
     pub(super) fn fmt_bss_ea(&self, off: u32) -> String {
@@ -466,14 +448,6 @@ impl<'a> Codegen<'a> {
             }
         } else {
             format!("#${off:08X}")
-        }
-    }
-
-    pub(super) fn fmt_data_imm(&self, off: u32) -> String {
-        if off == 0 {
-            "#__aun_data_base".to_string()
-        } else {
-            format!("#__aun_data_base+${off:08X}")
         }
     }
 
@@ -946,7 +920,18 @@ impl<'a> Codegen<'a> {
                 let _ = writeln!(self.asm, "    move.l (sp)+, d0");
             }
         }
+        let fn_start = self.asm.len();
         let _ = writeln!(self.asm, "{lbl}:");
+        let (frame, size) = self.layout.fn_frames[fid as usize];
+        let range = (size > 0)
+            .then(|| {
+                Some((
+                    self.bss_a5_disp(frame)?,
+                    self.bss_a5_disp(frame + size - 1)?,
+                ))
+            })
+            .flatten();
+        let _ = writeln!(self.asm, "{}", crate::peephole::frame_marker(range));
 
         // Prepare function-wide analyses (constants, even pointers, uses, FieldAddr chains)
         // before cross-block register allocation so callee-saved `a6`/`a4` can pin hot base
@@ -1203,7 +1188,7 @@ impl<'a> Codegen<'a> {
             }
         }
         blocked_regs.extend(abi_touches.keys().copied());
-        let field_chains = regalloc::collect_field_chains(f);
+        let mut field_chains = regalloc::collect_field_chains(f);
         let caller_areg_pool: [&'static str; 2] = ["a3", "a2"];
         let mut areg_pool: Vec<&'static str> = vec!["a6", "a4"];
         areg_pool.retain(|r| !blocked_regs.contains(r));
@@ -1258,6 +1243,9 @@ impl<'a> Codegen<'a> {
         for (&sid, &areg) in &areg_plan.slot_aregs {
             self.cur_slot_regs.insert(sid, areg);
         }
+
+        let late_slot_reads =
+            regalloc::plan_late_slot_reads(self.program, f, &mut field_chains, &self.cur_slot_regs);
 
         let is_external_abi = f.export_name.is_some() || f.is_fixed_abi || f.name == "main";
         let mut zext_param_bits: std::collections::HashMap<SlotId, u8> =
@@ -1318,27 +1306,19 @@ impl<'a> Codegen<'a> {
         }
         let caller_areg_live_bbs = areg_plan.caller_areg_live_bbs;
         let mut caller_d2_live_bbs = dreg_plan.caller_d2_live_bbs;
+        let mut dreg_vals = late_slot_reads;
+        dreg_vals.extend(&dreg_plan.val_dregs);
+        let block_dregs = regalloc::compute_block_dreg_usage(
+            f,
+            &phi_copies,
+            &d_pool,
+            &self.cur_slot_regs,
+            &dreg_vals,
+            &self.cur_saved_regs,
+            is_rte_isr,
+        );
         if slot_uses_caller_d2 {
-            // A zero-copy load can outlive the slot itself. Track both, including
-            // phi edge uses. Reserve the entire block if it writes d2, since
-            // instruction fusion can shift a write earlier than its MIR store.
-            let slots = alloc
-                .slot_regs
-                .iter()
-                .filter_map(|(&sid, &idx)| (idx == callee_d_count).then_some((sid, 0)))
-                .collect();
-            let aliases = dreg_plan
-                .val_dregs
-                .iter()
-                .filter_map(|(&v, &r)| (r == "d2").then_some((v, 0)))
-                .collect();
-            let events =
-                aun_ir::regalloc::compute_bb_cb_live_events(f, &phi_copies, &slots, &aliases, 0);
-            for (bi, &mask) in events.entry_masks.iter().enumerate() {
-                if mask != 0 || !events.activate_at[bi].is_empty() {
-                    caller_d2_live_bbs.insert(bi);
-                }
-            }
+            caller_d2_live_bbs.extend(&block_dregs.caller_d2_bbs);
         }
         self.fn_val_regs = areg_plan.val_aregs;
         self.fn_val_regs.extend(dreg_plan.val_dregs);
@@ -1541,13 +1521,23 @@ impl<'a> Codegen<'a> {
                 &bb_index_cands,
                 &self.cur_slot_regs,
                 &busy_caller_regs,
+                &block_dregs.free_saved[bi],
                 &self.fn_even_ptrs,
                 |v| self.val_size(fid, v),
             );
-            // Direct BSS references need no temporary address register.
+            if !is_rte_isr {
+                for r in &block_dregs.free_saved[bi] {
+                    if !self.cur_saved_regs.contains(r)
+                        && self.bb_dst_regs.values().any(|used| used == r)
+                    {
+                        self.cur_saved_regs.push(r);
+                    }
+                }
+            }
+            // Direct references need no temporary address register.
             for inst in &bb.insts {
                 if let IrInst::AddrGlobal { dst, global } = inst
-                    && matches!(self.layout.global_locs[&(*global as usize)],crate::layout::GlobalLoc::Bss(off) if self.bss_a5_disp(off).is_some())
+                    && self.global_a5_disp(*global).is_some()
                     && self.fn_remat_addrs.contains_key(dst)
                     && total_uses.get(dst) == Some(&1)
                 {
@@ -1684,6 +1674,7 @@ impl<'a> Codegen<'a> {
                 }
                 // Direct StoreLocal fusion into a callee-saved slot register when the producer's
                 // sole use is the immediately following StoreLocal.
+                let mut inst_len = 1;
                 if ii + 1 < emit_end
                     && let IrInst::StoreLocal {
                         slot: dst_slot,
@@ -1695,11 +1686,19 @@ impl<'a> Codegen<'a> {
                     && inst.dst() == Some(*st_val)
                     && total_uses.get(st_val).copied().unwrap_or(0) == 1
                     && !cross_bb_vals.contains(st_val)
-                    && self.try_emit_inst_to_reg(fid, inst, dst_reg)?
                 {
-                    self.bb_val_regs.retain(|_, &mut r| r != dst_reg);
-                    ii += 2;
-                    continue;
+                    if self.try_emit_inst_to_reg(fid, inst, dst_reg)? {
+                        self.bb_val_regs.retain(|_, &mut r| r != dst_reg);
+                        ii += 2;
+                        continue;
+                    }
+                    if dst_reg.starts_with('d')
+                        && !addr_needed_vals.contains(st_val)
+                        && regalloc::can_def_in_d2(self.program, &self.fn_even_ptrs, inst)
+                    {
+                        self.bb_dst_regs.insert(*st_val, dst_reg);
+                        inst_len = 2;
+                    }
                 }
                 self.emit_inst(fid, inst)?;
                 if regalloc::inst_clobbers_a_scratch(inst) {
@@ -1715,7 +1714,7 @@ impl<'a> Codegen<'a> {
                     self.bb_val_regs.retain(|_, &mut r| r != dst_r);
                     self.bb_val_regs.insert(dst, dst_r);
                 }
-                ii += 1;
+                ii += inst_len;
             }
             let body_asm = std::mem::take(&mut self.asm);
             let term = if let Some((callee_fid, args)) = tail_call {
@@ -1769,6 +1768,7 @@ impl<'a> Codegen<'a> {
         if !self.fn_jump_tables.is_empty() {
             self.asm.push_str(&self.fn_jump_tables);
             self.fn_jump_tables.clear();
+            self.widen_jump_tables(fn_start);
         }
         Ok(())
     }
@@ -1975,18 +1975,11 @@ impl<'a> Codegen<'a> {
                     let _ = writeln!(self.asm, "    cmpi.w #${max_off:04X}, d0");
                     let _ = writeln!(self.asm, "    bhi {default_lbl}");
                 }
-                let _ = writeln!(self.asm, "    add.w d0, d0");
-                let _ = writeln!(self.asm, "    add.w d0, d0");
-                let _ = writeln!(self.asm, "    lea {tbl_lbl}, a0");
-                let _ = writeln!(self.asm, "    movea.l (a0, d0.w), a0");
-                let _ = writeln!(self.asm, "    jmp (a0)");
-
-                let _ = writeln!(self.fn_jump_tables, "    .align 2");
-                let _ = writeln!(self.fn_jump_tables, "{tbl_lbl}:");
-                for tgt in tbl_targets {
-                    let t_lbl = resolve_target(self, tgt);
-                    let _ = writeln!(self.fn_jump_tables, "    .long {t_lbl}");
-                }
+                let targets = tbl_targets
+                    .into_iter()
+                    .map(|tgt| resolve_target(self, tgt))
+                    .collect();
+                self.emit_jump_table(tbl_lbl, targets);
                 return;
             }
         }
@@ -2132,37 +2125,11 @@ impl<'a> Codegen<'a> {
                 }
             }
             IrInst::AddrLocal { dst, slot } => {
-                if self.dst_reg(*dst).is_none() && self.fn_remat_addrs.contains_key(dst) {
-                    return Ok(());
-                }
-                let off = self.slot_addr(fid, *slot);
-                if let Some(dst_r) = self.dst_reg(*dst) {
-                    if let Some(disp) = self.bss_a5_disp(off) {
-                        if disp == 0 {
-                            let _ = writeln!(self.asm, "    movea.l a5, {dst_r}");
-                        } else {
-                            let _ = writeln!(self.asm, "    lea {disp}(a5), {dst_r}");
-                        }
-                    } else {
-                        let a_imm = self.fmt_bss_imm(off);
-                        let _ = writeln!(self.asm, "    movea.l {a_imm}, {dst_r}");
-                    }
-                } else {
-                    let d_ea = self.fmt_bss_ea(self.val_addr(fid, *dst));
-                    if let Some(disp) = self.bss_a5_disp(off) {
-                        if disp == 0 {
-                            let _ = writeln!(self.asm, "    move.l a5, {d_ea}");
-                        } else {
-                            let _ =
-                                writeln!(self.asm, "    lea {disp}(a5), a0\n    move.l a0, {d_ea}");
-                        }
-                    } else {
-                        let a_imm = self.fmt_bss_imm(off);
-                        let _ = writeln!(self.asm, "    move.l {a_imm}, {d_ea}");
-                    }
-                }
+                self.emit_static_addr(fid, *dst, regalloc::RematAddr::Local(*slot));
             }
-            IrInst::AddrGlobal { dst, global } => self.emit_addr_global(fid, *dst, *global),
+            IrInst::AddrGlobal { dst, global } => {
+                self.emit_static_addr(fid, *dst, regalloc::RematAddr::Global(*global));
+            }
             IrInst::AddrFn { dst, target } => self.emit_addr_fn(fid, *dst, target),
             IrInst::FieldAddr {
                 dst,
