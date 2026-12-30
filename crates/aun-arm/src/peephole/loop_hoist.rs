@@ -702,7 +702,7 @@ pub(crate) fn hoist_loop_r9_loads_lir(insts: &mut Vec<ArmInst>, rotated: bool) {
                 && (dst.mask() & cfg.live_before[h_off]) == 0
                 && insts[h_off..=latch_off]
                     .iter()
-                    .filter(|i| (i.use_def_masks(false).1 & dst.mask()) != 0)
+                    .filter(|i| (i.written_mask() & dst.mask()) != 0)
                     .count()
                     == 1
             {
@@ -755,8 +755,21 @@ pub(crate) fn hoist_loop_r9_loads_lir(insts: &mut Vec<ArmInst>, rotated: bool) {
                     let mut folded = false;
                     if allow_extra {
                         for k in (o + 1)..=(o + 4).min(latch_off) {
-                            if delete[k] || cfg.in_asm[k] || cfg.it_mask[k] {
+                            if delete[k] {
                                 continue;
+                            }
+                            if cfg.in_asm[k] {
+                                break;
+                            }
+                            if cfg.it_mask[k] {
+                                // A predicated read of `rdst` still needs the reload.
+                                if (insts[k].use_def_masks(true).0 & rdst_m) != 0 {
+                                    break;
+                                }
+                                continue;
+                            }
+                            if is_bb_barrier(&insts[k]) && !matches!(insts[k], ArmInst::It { .. }) {
+                                break;
                             }
                             let (cu, cd) = insts[k].use_def_masks(false);
                             if (cu & rdst_m) == 0 {

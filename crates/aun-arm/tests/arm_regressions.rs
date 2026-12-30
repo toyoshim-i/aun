@@ -790,3 +790,84 @@ fn issue939_dense_match_with_calls_in_loop_lowers_to_tbb() {
     // i=7: +10 -> 132
     assert_eq!(vm.read32(0x2004_0200), 132, "#939: dispatch_loop(8) == 132");
 }
+
+/// A register that held a rail constant must not be reused as that constant once a predicated
+/// move has replaced its value.
+#[test]
+fn issue1039_unrolled_clamp_keeps_its_rail_constants() {
+    let src = r#"
+        target repro : arm(cortex_m33) {
+            space XipFlash : code        @ 0x10000000..0x103FFFFF;
+            space SramData : ram         @ 0x20000000..0x2007FFFF;
+            space ScratchX : state_frame @ 0x20080000..0x200807FF;
+            stack Msp                    @ 0x20080800..0x20080FFF;
+        }
+        // Startup clears plain statics, so the inputs arrive through volatile ones.
+        volatile static mut IN: [i32; 32] @ 0x20040000;
+        volatile static mut IN_LEFT: [i32; 32] @ 0x20040100;
+        static mut SRC: [i32; 32];
+        static mut LEFT: [i32; 32];
+        static mut OUT: [i16; 32] @ 0x20040200;
+        static mut MIX_L: [i32; 32] @ 0x20040300;
+        static mut MIX_R: [i32; 32] @ 0x20040400;
+        static mut DC: i32 = 0i32;
+        static mut DC_L: i32 = 0i32;
+        static mut DC_R: i32 = 0i32;
+
+        #[inline(never)]
+        fn block(mono: &mut [i16; 32], mix_l: &mut [i32; 32], mix_r: &mut [i32; 32]) {
+            let mut dc: i32 = DC;
+            let mut dc_l: i32 = DC_L;
+            let mut dc_r: i32 = DC_R;
+            for i in 0u32..16u32 {
+                let ac: i32 = SRC[i] -% (dc >> 9i32);
+                dc = dc +% ac;
+                mono[i] = (if ac > 32767i32 { 32767i32 } else if ac < -32767i32 { -32767i32 } else { ac }) as i16;
+                let sl: i32 = LEFT[i] -% (dc_l >> 9i32);
+                dc_l = dc_l +% sl;
+                mix_l[i] = mix_l[i] +% (sl >> 1i32);
+                let sr: i32 = LEFT[i] -% (dc_r >> 9i32);
+                dc_r = dc_r +% sr;
+                mix_r[i] = mix_r[i] +% (sr >> 1i32);
+            }
+            DC = dc;
+            DC_L = dc_l;
+            DC_R = dc_r;
+        }
+
+        pub fn main() {
+            for i in 0u32..32u32 {
+                SRC[i] = IN[i];
+                LEFT[i] = IN_LEFT[i];
+            }
+            block(&mut OUT, &mut MIX_L, &mut MIX_R);
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #1039");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("arm #1039");
+    let falling = |i: i32| 5000 - 300 * i;
+    let rails = |i: i32| (i * 7919 % 16 - 8) * 9000;
+    for input in [&falling as &dyn Fn(i32) -> i32, &rails] {
+        let mut vm = thumb_vm::ThumbVm::new();
+        vm.load_flash(&out.resident_bin);
+        for i in 0..32 {
+            vm.write32(0x2004_0000 + 4 * i, input(i as i32) as u32);
+            vm.write32(0x2004_0100 + 4 * i, (input(i as i32) / 2) as u32);
+        }
+        assert!(matches!(vm.run(200_000), thumb_vm::StopReason::HaltLoop(_)));
+        let (mut dc, mut dc_l) = (0i32, 0i32);
+        for i in 0..16u32 {
+            let ac = input(i as i32) - (dc >> 9);
+            dc += ac;
+            let sl = input(i as i32) / 2 - (dc_l >> 9);
+            dc_l += sl;
+            assert_eq!(
+                vm.read16(0x2004_0200 + 2 * i) as i16,
+                ac.clamp(-32767, 32767) as i16,
+                "mono[{i}]"
+            );
+            assert_eq!(vm.read32(0x2004_0300 + 4 * i) as i32, sl >> 1, "mix_l[{i}]");
+            assert_eq!(vm.read32(0x2004_0400 + 4 * i) as i32, sl >> 1, "mix_r[{i}]");
+        }
+    }
+}

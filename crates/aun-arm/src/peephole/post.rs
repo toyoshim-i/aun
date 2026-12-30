@@ -616,7 +616,7 @@ pub(crate) fn elide_sxth_fold_shifts_and_cse_lsl_lir(insts: &mut Vec<ArmInst>) {
             }
             ArmInst::Cmp { .. } => {}
             _ => {
-                let (_, def_mask) = insts[i].use_def_masks(false);
+                let def_mask = insts[i].written_mask();
                 for r in 0..13usize {
                     if (def_mask & (1u16 << r)) != 0 {
                         invalidate_reg(&mut sext16, &mut last_lsl, r, false, None);
@@ -692,7 +692,7 @@ pub(crate) fn fold_add_imm_base_zero_mem_lir(insts: &mut Vec<ArmInst>) {
                 ra_used_other = true;
                 break;
             }
-            if (d & rb_m) != 0 {
+            if (insts[j].written_mask() & rb_m) != 0 {
                 break;
             }
             j += 1;
@@ -925,7 +925,7 @@ pub(crate) fn fuse_interleaved_smul_add_lir(insts: &mut Vec<ArmInst>) {
                 break;
             }
             mid_reads |= r;
-            mid_writes |= w;
+            mid_writes |= insts[j].written_mask();
             mid_count += 1;
             if mid_count >= 6 {
                 break;

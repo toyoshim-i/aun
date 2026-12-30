@@ -95,7 +95,7 @@ fn fold_mov_before_adc_sbc_lir(insts: &mut Vec<ArmInst>) {
                     }
                 }
                 let (ku, kd) = inst_k.use_def_masks(false);
-                if ((ku | kd) & ra_m) != 0 || (kd & rb_m) != 0 {
+                if ((ku | kd) & ra_m) != 0 || (inst_k.written_mask() & rb_m) != 0 {
                     break;
                 }
             }
@@ -172,7 +172,7 @@ fn fold_sub_shr_shl_to_uxt_lir(insts: &mut [ArmInst]) {
                 };
                 break;
             }
-            let (_, kd) = inst_k.use_def_masks(false);
+            let kd = inst_k.written_mask();
             if (kd & (rq_m | ru_m)) != 0 {
                 break;
             }
@@ -323,7 +323,9 @@ fn hoist_loop_const_index_bias_lir(insts: &mut Vec<ArmInst>) {
                         break;
                     }
                     let (ku, kd) = inst_k.use_def_masks(false);
-                    if ((ku | kd) & r_tmp.mask()) != 0 || (kd & r_idx.mask()) != 0 {
+                    if ((ku | kd) & r_tmp.mask()) != 0
+                        || (inst_k.written_mask() & r_idx.mask()) != 0
+                    {
                         break;
                     }
                 }
@@ -333,8 +335,7 @@ fn hoist_loop_const_index_bias_lir(insts: &mut Vec<ArmInst>) {
                 if r_base == ArmReg::R9 || r_base == r_tmp || r_base == r_idx || r_dst == r_base {
                     continue;
                 }
-                if ((j + 1)..add_k).any(|m| (insts[m].use_def_masks(false).1 & r_base.mask()) != 0)
-                {
+                if ((j + 1)..add_k).any(|m| (insts[m].written_mask() & r_base.mask()) != 0) {
                     continue;
                 }
                 let Some(byte_off) = imm.checked_shl(u32::from(sh)) else {
@@ -560,7 +561,7 @@ fn eliminate_redundant_mov_imm_lir(insts: &mut Vec<ArmInst>) {
                 continue;
             }
             _ => {
-                let (_, d) = inst.use_def_masks(false);
+                let d = inst.written_mask();
                 for (r, slot) in known_imm.iter_mut().enumerate() {
                     if (d & (1u16 << r)) != 0 {
                         *slot = None;

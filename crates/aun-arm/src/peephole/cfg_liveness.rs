@@ -205,7 +205,7 @@ fn collapse_it_add_with_carry_lir(insts: &mut Vec<ArmInst>) {
             if !is_flag_neutral_inst(&insts[cmp_i]) {
                 break;
             }
-            let (_, d) = insts[cmp_i].use_def_masks(false);
+            let d = insts[cmp_i].written_mask();
             if (d & rsum_mask) != 0 {
                 break;
             }
@@ -599,7 +599,7 @@ fn retarget_clobbering_spill_def_lir(insts: &mut [ArmInst]) {
             }
         }
 
-        let (_, defs) = insts[i].use_def_masks(false);
+        let defs = insts[i].written_mask();
         for (b, slot) in slot_in_reg.iter_mut().enumerate() {
             if (defs & (1u16 << b)) != 0 {
                 *slot = None;
@@ -1096,7 +1096,7 @@ fn optimize_fn_chunk_lir(insts: &mut Vec<ArmInst>) {
                         break;
                     }
                     let (u, d) = insts[idx].use_def_masks(false);
-                    if (u & rt_m) != 0 || (d & (rt_m | rs_m)) != 0 {
+                    if ((u | d) & rt_m) != 0 || (insts[idx].written_mask() & rs_m) != 0 {
                         break;
                     }
                 }
@@ -1335,7 +1335,7 @@ fn optimize_fn_chunk_lir(insts: &mut Vec<ArmInst>) {
                                 let src_m = src_reg.mask();
                                 let src_clobbered = insts[di + 1..li]
                                     .iter()
-                                    .any(|l| (l.use_def_masks(false).1 & src_m) != 0);
+                                    .any(|l| (l.written_mask() & src_m) != 0);
                                 if !src_clobbered {
                                     // Clear via `Blank` so indices stay stable while `ArmFnCfg`
                                     // recomputes exact liveness for subsequent pairs (#635).

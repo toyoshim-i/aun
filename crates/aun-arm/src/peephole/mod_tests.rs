@@ -440,3 +440,26 @@ __sdm_and_svf_0__bb19:\n\
         "issue #345: expected mov forwarding directly into smull/smlal:\n{opt}"
     );
 }
+
+#[test]
+fn issue1039_predicated_write_ends_constant_tracking() {
+    let asm = "\
+// fn f [ret: none]
+f:
+    movw r0, #0x8001
+    movt r0, #0xFFFF
+    cmp r7, r0
+    ite lt
+    movlt r0, r2
+    movge r0, r7
+    str r0, [r5, #0]
+    movw r1, #0x8001
+    movt r1, #0xFFFF
+    str r1, [r5, #4]
+    bx lr
+";
+    let mut insts = crate::lir::parse_stream(asm);
+    super::const_cse::cse_movw_movt_after_cfg(&mut insts);
+    let out = crate::lir::render_stream(&insts, true);
+    assert_eq!(out.matches("movt r1, #0xFFFF").count(), 1, "{out}");
+}

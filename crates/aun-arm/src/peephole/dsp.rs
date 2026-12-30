@@ -979,7 +979,7 @@ pub(crate) fn fuse_cortex_m33_dsp_lir(insts: &mut Vec<ArmInst>) {
                         aborted = true;
                         break;
                     }
-                    if (d & rbase.mask()) != 0 {
+                    if (inst_j.written_mask() & rbase.mask()) != 0 {
                         break;
                     }
                 }
@@ -1340,7 +1340,7 @@ fn strip_redundant_uxt_by_bits_lir(insts: &mut Vec<ArmInst>) {
                 continue;
             }
             _ => {
-                let (_, d) = inst.use_def_masks(false);
+                let d = inst.written_mask();
                 for (r, slot) in max_bits.iter_mut().enumerate() {
                     if (d & (1u16 << r)) != 0 {
                         *slot = 32;
@@ -1442,7 +1442,7 @@ fn elide_ping_pong_and_dead_movs_lir(insts: &mut Vec<ArmInst>) {
                         }
                     }
                     let (u, d) = insts[k].use_def_masks(false);
-                    if ((u | d) & ra.mask()) != 0 || (d & rb.mask()) != 0 {
+                    if ((u | d) & ra.mask()) != 0 || (insts[k].written_mask() & rb.mask()) != 0 {
                         break;
                     }
                 }

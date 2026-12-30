@@ -1157,7 +1157,24 @@ impl ArmInst {
         }
     }
 
-    /// Returns `(uses_mask, defs_mask)` over `r0..=r15` (with `in_it` making defs conservative).
+    /// Returns every register over `r0..=r15` this instruction may overwrite, predicated or not.
+    ///
+    /// Forward value tracking and "is `rX` still intact?" checks must use this mask. The defs of
+    /// [`Self::use_def_masks`] are *kills*: they leave out predicated writes, which keep the old
+    /// value alive on the untaken path but still end what was known about the register.
+    pub(crate) fn written_mask(&self) -> u16 {
+        const ALL_GP_AND_LR: u16 = 0x5FFF;
+        match self {
+            // Register lists may name ranges (`{r0-r3}`), so assume every register.
+            Self::Raw(s) if s.contains('{') => ALL_GP_AND_LR,
+            Self::Raw(s) => raw_mentioned_mask(s),
+            _ => self.unpredicated_use_def_masks().1,
+        }
+    }
+
+    /// Returns `(uses_mask, kills_mask)` over `r0..=r15` for liveness. A predicated instruction
+    /// kills nothing: its destinations count as uses because the old value may survive.
+    /// Use [`Self::written_mask`] to ask whether a register is overwritten.
     pub(crate) fn use_def_masks(&self, in_it: bool) -> (u16, u16) {
         let (u, d) = self.unpredicated_use_def_masks();
         if in_it || self.is_predicated() {

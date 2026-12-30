@@ -207,7 +207,7 @@ pub(crate) fn cse_frame_loads_lir(insts: &mut Vec<ArmInst>) {
             | ArmInst::Mul4 { .. }
             | ArmInst::WideMul { .. }
             | ArmInst::Mem { .. } => {
-                let (_, d) = inst.use_def_masks(false);
+                let d = inst.written_mask();
                 for (r, slot) in cache.iter_mut().enumerate() {
                     if (d & (1u16 << r)) != 0 {
                         *slot = None;

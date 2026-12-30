@@ -299,7 +299,7 @@ fn try_match_trailing_select(
             return None;
         }
         // Check actual register destinations (including inside IT blocks).
-        let (_, defs) = insts[idx].use_def_masks(false);
+        let defs = insts[idx].written_mask();
         if (defs & protected) != 0 {
             return None;
         }

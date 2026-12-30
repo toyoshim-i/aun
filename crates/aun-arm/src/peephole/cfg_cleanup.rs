@@ -190,7 +190,8 @@ pub(crate) fn forward_mov_into_store(insts: &mut Vec<ArmInst>) {
                     folded_at = Some(k);
                     break;
                 }
-                let (ku, kd) = insts[k].use_def_masks(false);
+                let (ku, _) = insts[k].use_def_masks(false);
+                let kd = insts[k].written_mask();
                 if (ku & rt_m) != 0 || (kd & (rt_m | rs_m)) != 0 {
                     break;
                 }
@@ -315,7 +316,8 @@ pub(crate) fn fold_add_imm_zero_mem(insts: &mut Vec<ArmInst>) {
             if cfg.in_asm[k] || cfg.it_mask[k] || is_bb_barrier(&insts[k]) {
                 break;
             }
-            let (ku, kd) = insts[k].use_def_masks(false);
+            let (ku, _) = insts[k].use_def_masks(false);
+            let kd = insts[k].written_mask();
             if (ku & rt_m) != 0 {
                 if let Some((op, rval, base)) = as_zero_offset_mem(&insts[k])
                     && base == rt

@@ -47,7 +47,7 @@ pub(crate) fn cse_movw_movt_after_cfg(insts: &mut Vec<ArmInst>) {
                 known_const = [None; 13];
             } else {
                 // Predicated instructions conditionally write their destinations: invalidate them.
-                let (_, def_mask) = insts[i].use_def_masks(false);
+                let def_mask = insts[i].written_mask();
                 for (r, slot) in known_const.iter_mut().enumerate() {
                     if (def_mask & (1u16 << r)) != 0 {
                         *slot = None;
@@ -185,7 +185,7 @@ pub(crate) fn cse_movw_movt_after_cfg(insts: &mut Vec<ArmInst>) {
             continue;
         }
 
-        let (_, def_mask) = insts[i].use_def_masks(false);
+        let def_mask = insts[i].written_mask();
         for (r, slot) in known_const.iter_mut().enumerate() {
             if (def_mask & (1u16 << r)) != 0 {
                 *slot = None;
@@ -296,7 +296,7 @@ pub(crate) fn hoist_loop_movw_movt(insts: &mut Vec<ArmInst>) {
             {
                 let rm = rd.mask();
                 let other_def = (h_off + 1..=latch)
-                    .any(|k| k != o && k != next_o && (insts[k].use_def_masks(false).1 & rm) != 0);
+                    .any(|k| k != o && k != next_o && (insts[k].written_mask() & rm) != 0);
                 if in_header_bb && (cfg.live_before[h_off] & rm) == 0 && !other_def {
                     prefix.push(insts[o].clone());
                     prefix.push(insts[next_o].clone());

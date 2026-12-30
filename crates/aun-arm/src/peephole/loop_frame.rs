@@ -357,7 +357,7 @@ pub(crate) fn retarget_multi_r9_reload_reg_lir(insts: &mut Vec<ArmInst>) -> bool
                             first_o = Some(o);
                         }
                         last_o = o;
-                        if (d & rc_m) != 0 {
+                        if (inst.written_mask() & rc_m) != 0 {
                             defs += 1;
                         }
                     }
@@ -423,7 +423,7 @@ pub(crate) fn retarget_multi_r9_reload_reg_lir(insts: &mut Vec<ArmInst>) -> bool
             let mut r9_defs: Vec<(usize, u32)> = Vec::new();
             let mut non_r9_def = false;
             for (o, inst) in insts.iter().enumerate().take(latch_off + 1).skip(h_off) {
-                let (_, d) = inst.use_def_masks(false);
+                let d = inst.written_mask();
                 if (d & rd_m) == 0 {
                     continue;
                 }
@@ -534,7 +534,7 @@ pub(crate) fn forward_entry_invariant_reg_frame_spills_lir(insts: &mut Vec<ArmIn
         if matches!(inst, ArmInst::Push(_) | ArmInst::Pop(_)) {
             continue;
         }
-        let (_, d) = inst.use_def_masks(false);
+        let d = inst.written_mask();
         for (ci, &r) in CS_REGS.iter().enumerate() {
             if (d & r.mask()) != 0 {
                 cs_def_count[ci] += 1;
@@ -585,7 +585,7 @@ pub(crate) fn forward_entry_invariant_reg_frame_spills_lir(insts: &mut Vec<ArmIn
             }
             continue;
         }
-        let (_, def_m) = inst.use_def_masks(false);
+        let def_m = inst.written_mask();
         temp_add.retain(|r, _| (def_m & r.mask()) == 0);
         if let ArmInst::Dp {
             op: DpOp::Add,
