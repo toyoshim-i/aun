@@ -1541,3 +1541,48 @@ fn cold_external_call_preserves_implicit_clobbers() {
         out.asm_listing
     );
 }
+
+#[test]
+fn reuse_dead_scalar_parameter_in_independent_arm() {
+    let src = r#"
+        target x68000 : m68k {
+            space Ram @ 0x000000..0x1FFFFF;
+            stack UserStack @ 0x000000..0x003FFF;
+        }
+        static mut N: u16 = 13u16;
+        #[inline(never)]
+        pub fn choose(x: u16) -> u16 {
+            if x > 1000u16 { return x +% N; }
+            if x == 0u16 { return (N +% 3u16) ^ 9u16; }
+            x -% N
+        }
+        pub fn main() -> u16 {
+            if choose(1100u16) != 1113u16 { return 1u16; }
+            if choose(0u16) != 25u16 { return 2u16; }
+            if choose(26u16) != 13u16 { return 3u16; }
+            if choose(256u16) != 243u16 { return 4u16; }
+            0u16
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).unwrap();
+    let mut opts = CompileOptions::release();
+    opts.x68k_exec = true;
+    opts.code_origin = 0;
+    let out = compile_m68k(&prog, opts).unwrap();
+    let body = out
+        .asm_listing
+        .split("__fn_choose:")
+        .nth(1)
+        .unwrap()
+        .split(".align 2")
+        .next()
+        .unwrap();
+    assert!(
+        body.contains("addq.w #3, d2"),
+        "dead parameter should make room for local arithmetic:\n{body}"
+    );
+    let mut vm = M68kVm::new();
+    vm.load_x68k_x(out.x68k_x.as_ref().unwrap(), 0x10000)
+        .unwrap();
+    assert_eq!(vm.run(100_000), StopReason::DosExit(0), "{body}");
+}

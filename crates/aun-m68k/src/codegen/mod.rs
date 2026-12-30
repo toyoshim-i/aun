@@ -1305,7 +1305,29 @@ impl<'a> Codegen<'a> {
             }
         }
         let caller_areg_live_bbs = areg_plan.caller_areg_live_bbs;
-        let caller_d2_live_bbs = dreg_plan.caller_d2_live_bbs;
+        let mut caller_d2_live_bbs = dreg_plan.caller_d2_live_bbs;
+        if slot_uses_caller_d2 {
+            // A zero-copy load can outlive the slot itself. Track both, including
+            // phi edge uses. Reserve the entire block if it writes d2, since
+            // instruction fusion can shift a write earlier than its MIR store.
+            let slots = alloc
+                .slot_regs
+                .iter()
+                .filter_map(|(&sid, &idx)| (idx == callee_d_count).then_some((sid, 0)))
+                .collect();
+            let aliases = dreg_plan
+                .val_dregs
+                .iter()
+                .filter_map(|(&v, &r)| (r == "d2").then_some((v, 0)))
+                .collect();
+            let events =
+                aun_ir::regalloc::compute_bb_cb_live_events(f, &phi_copies, &slots, &aliases, 0);
+            for (bi, &mask) in events.entry_masks.iter().enumerate() {
+                if mask != 0 || !events.activate_at[bi].is_empty() {
+                    caller_d2_live_bbs.insert(bi);
+                }
+            }
+        }
         self.fn_val_regs = areg_plan.val_aregs;
         self.fn_val_regs.extend(dreg_plan.val_dregs);
         self.zero_copy_load_vals = areg_plan.zero_copy_load_vals;
@@ -1402,7 +1424,7 @@ impl<'a> Codegen<'a> {
                     busy_caller_regs.push(ar);
                 }
             }
-            if slot_uses_caller_d2 || caller_d2_live_bbs.contains(&bi) {
+            if caller_d2_live_bbs.contains(&bi) {
                 busy_caller_regs.push("d2");
             }
             let fused_bit = arith::detect_fused_bit_branch(
