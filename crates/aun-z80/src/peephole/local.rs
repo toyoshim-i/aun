@@ -1991,6 +1991,8 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                         } = &kinds[ni]
                         && m1 == "call"
                         && ops1.len() == 1
+                        && !lines[ni].annotations.stack_args
+                        && !super::liveness::is_stack_arg_runtime_helper(ops1[0].as_str())
                         && let Some(ni2) = next_non_comment(&kinds, ni + 1)
                         && let RuleKind::Inst {
                             mnemonic: m2,

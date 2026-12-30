@@ -826,12 +826,32 @@ pub(super) fn keep_multiblock_djnz_cursor_in_hl(
             if addr_taken {
                 continue;
             }
-            let mut all_exits = vec![be + 1];
+            let mut all_exits: Vec<usize> = Vec::new();
+            if be + 1 < end {
+                all_exits.push(be + 1);
+            }
             all_exits.extend_from_slice(&early_exit_targets);
-            if !is_regpair_dead_from(lines, &kinds, &label_pos, end, &all_exits, Reg16::HL) {
+            if !all_exits.is_empty()
+                && !is_regpair_dead_from(lines, &kinds, &label_pos, end, &all_exits, Reg16::HL)
+            {
                 continue;
             }
-            let m_read_after = ((be + 1)..end).any(|k| sym_overlaps_word(&lines[k], &m_sym));
+            let reachable_from_exits =
+                collect_reachable_from(&kinds, &label_pos, start, end, &all_exits);
+            let m_read_after = reachable_from_exits
+                .iter()
+                .enumerate()
+                .any(|(rel, &reach)| {
+                    reach
+                        && (sym_overlaps_word(&lines[start + rel], &m_sym)
+                            || matches!(
+                                &kinds[start + rel],
+                                RuleKind::Inst {
+                                    inst: LirInst::JpInd(_),
+                                    ..
+                                }
+                            ))
+                });
             if m_read_after && !early_exit_targets.is_empty() {
                 continue;
             }
@@ -1635,7 +1655,17 @@ fn hoist_general_loop_hl_cursor(
             let m_read_after = reachable_from_exits
                 .iter()
                 .enumerate()
-                .any(|(rel, &reach)| reach && sym_overlaps_word(&lines[start + rel], &m_sym));
+                .any(|(rel, &reach)| {
+                    reach
+                        && (sym_overlaps_word(&lines[start + rel], &m_sym)
+                            || matches!(
+                                &kinds[start + rel],
+                                RuleKind::Inst {
+                                    inst: LirInst::JpInd(_),
+                                    ..
+                                }
+                            ))
+                });
             if m_read_after && (be_is_uncond || !early_exit_targets.is_empty()) {
                 continue;
             }

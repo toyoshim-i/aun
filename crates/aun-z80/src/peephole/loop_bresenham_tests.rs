@@ -334,3 +334,46 @@ fn issue932_non_escaping_prior_hl_walk_does_not_block_bb29_cursor_hoist() {
         "issue #932: non-escaping prior HL walk must not block bb29 hoist or dead preheader store elimination:\n{asm}"
     );
 }
+
+#[test]
+fn multiblock_djnz_cursor_preserves_exit_store_for_backward_continuation_jump() {
+    let lines = parse_lines(
+        "__aun_ram = 0xC000\n\
+         main:\n\
+             ld hl, 0x0000\n\
+             ld (__aun_ram + 3), hl\n\
+             ld b, 0x04\n\
+             jr main_bb29\n\
+         main_bb15:\n\
+             ld de, (__aun_ram + 3)\n\
+             ld h, d\n\
+             ld l, e\n\
+             ret ; @live=h,l\n\
+         main_bb29:\n\
+             ld de, 0x04D2\n\
+         main_bb14:\n\
+             ld hl, (__aun_ram + 3)\n\
+             add hl, de\n\
+             ld (__aun_ram + 3), hl\n\
+             djnz main_bb14\n\
+             jr main_bb15",
+    );
+    let priv_ranges = HashMap::from([("main".to_string(), vec![(0xC000, 0xC010)])]);
+    let out = keep_multiblock_djnz_cursor_in_hl(&lines, &priv_ranges, false);
+    let asm = format_lines(&out);
+    let after_djnz = asm.split("djnz main_bb14\n").nth(1).unwrap();
+    assert!(
+        !asm.split("main_bb14:\n")
+            .nth(1)
+            .unwrap()
+            .split("djnz main_bb14")
+            .next()
+            .unwrap()
+            .contains("__aun_ram + 3"),
+        "expected loop body to hoist (__aun_ram + 3) into HL:\n{asm}"
+    );
+    assert!(
+        after_djnz.contains("ld (__aun_ram + 3), hl"),
+        "out-of-line djnz loop jumping backward to main_bb15 must keep exit store:\n{asm}"
+    );
+}

@@ -95,6 +95,9 @@ fn match_caller_save_push_pop<L: LirLineView + ?Sized>(
                         sp_depth += 1;
                     }
                     LirInst::Call { target, cond: None } => {
+                        if line.annotations.stack_args || is_stack_arg_runtime_helper(target) {
+                            return None;
+                        }
                         if let Some(uses) = &line.annotations.uses {
                             let use_set = uses
                                 .iter()
@@ -145,6 +148,28 @@ fn dead_mask_to_regset(mask: u8) -> RegSet {
         }
     }
     set
+}
+
+/// Returns `true` for Aun Z80 runtime helpers whose calling convention reads
+/// caller-pushed stack arguments (so `push`/`pop` around the call is NOT a dead save).
+pub(super) fn is_stack_arg_runtime_helper(target: &str) -> bool {
+    (target.starts_with("__aun_bcd_from_")
+        && (target.ends_with("_u32") || target.ends_with("_i32")))
+        || matches!(
+            target,
+            "__aun_mul32"
+                | "__aun_umulsat32"
+                | "__aun_smulsat32"
+                | "__aun_udiv32"
+                | "__aun_urem32"
+                | "__aun_udivrem32"
+                | "__aun_udivmod32"
+                | "__aun_sdiv32"
+                | "__aun_srem32"
+                | "__aun_sdivrem32"
+                | "__aun_sdivmod32"
+                | "__aun_udivrem32_8"
+        )
 }
 
 /// Returns `(reads, clobbers)` for Aun compiler-emitted arithmetic runtime helpers whose exact

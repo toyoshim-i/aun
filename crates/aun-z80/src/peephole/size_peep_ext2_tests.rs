@@ -529,3 +529,40 @@ ret
         "must not forward from clobbered register B"
     );
 }
+
+#[test]
+fn rule5b_preserves_push_bc_stack_arg_for_bcd_and_annotated_calls() {
+    let bcd = "\
+cvi32:
+    ld de, (__aun_ram + 1)
+    ld hl, (__aun_ram + 3)
+    ld bc, __aun_ram
+    push bc
+    call __aun_bcd_from_1_i32
+    pop bc
+    ret
+";
+    let got_bcd = crate::peephole::optimize_asm(bcd);
+    assert!(
+        got_bcd.contains("push bc")
+            && got_bcd.contains("call __aun_bcd_from_1_i32")
+            && got_bcd.contains("pop bc"),
+        "Rule 5b must NOT strip stack argument push/pop around __aun_bcd_from_*_i32:\n{got_bcd}"
+    );
+
+    let stack_arg = "\
+caller:
+    ld bc, 0x1234
+    push bc
+    call custom_stack_callee ; @stack_args
+    pop bc
+    ret
+";
+    let got_sa = crate::peephole::optimize_asm(stack_arg);
+    assert!(
+        got_sa.contains("push bc")
+            && got_sa.contains("call custom_stack_callee")
+            && got_sa.contains("pop bc"),
+        "Rule 5b must NOT strip push/pop around @stack_args call:\n{got_sa}"
+    );
+}

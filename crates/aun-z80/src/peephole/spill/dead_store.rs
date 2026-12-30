@@ -1960,6 +1960,28 @@ fn coalesce_cross_bb_private_slot_copies(
                             worklist.push(s);
                         }
                     }
+                    if path_ok && reached_copy {
+                        // Reject if `copy_bb` can be re-entered after `copy_idx` without
+                        // re-executing `store_bb`: `S1` is loop-invariant over that cycle
+                        // while `S2` may be mutated before the next visit to `load_idx`.
+                        let mut reenter_wl: Vec<usize> = cfg.succs[copy_bb].clone();
+                        let mut reenter_vis: HashSet<usize> = HashSet::new();
+                        while let Some(bid) = reenter_wl.pop() {
+                            if bid == store_bb {
+                                continue;
+                            }
+                            if bid == copy_bb {
+                                path_ok = false;
+                                break;
+                            }
+                            if !reenter_vis.insert(bid) {
+                                continue;
+                            }
+                            for &s in &cfg.succs[bid] {
+                                reenter_wl.push(s);
+                            }
+                        }
+                    }
                 }
             }
             if !path_ok || !reached_copy {
@@ -2370,6 +2392,38 @@ foo_tail9002:
         assert!(
             !got.contains("ld (__aun_ram + 52), de"),
             "spurious high-byte read in foo_bb1/foo_tail9002 must not keep SB store alive:\n{got}"
+        );
+    }
+
+    #[test]
+    fn cross_bb_slot_copy_coalescing_rejects_outer_loop_reentry_into_copy_bb() {
+        let asm = "__aun_ram = 0xC000
+blend_grid:
+    ld (__aun_ram + 192), a
+    ld a, 0x03
+    ld (__aun_ram + 194), a
+blend_grid_bb2:
+    ld a, (__aun_ram + 192)
+    ld (__aun_ram + 203), a
+    or a
+    jr z, blend_grid_bb6
+blend_grid_bb5:
+    ld hl, __aun_ram + 203
+    dec (hl)
+    jr nz, blend_grid_bb5
+blend_grid_bb6:
+    ld hl, __aun_ram + 194
+    dec (hl)
+    jr nz, blend_grid_bb2
+    ret";
+        let ranges = HashMap::from([("blend_grid".to_string(), vec![(0xc0c0, 0xc0cc)])]);
+        let lines = LirLine::parse_legacy_lines(&asm.lines().map(String::from).collect::<Vec<_>>());
+        let (out, changed) =
+            coalesce_cross_bb_private_slot_copies(&lines, &ranges, &HashMap::new());
+        let got = out.join("\n");
+        assert!(
+            !changed && got.contains("ld (__aun_ram + 192), a"),
+            "must NOT coalesce outer-loop-invariant slot +192 into inner-loop-mutated slot +203:\n{got}"
         );
     }
 }

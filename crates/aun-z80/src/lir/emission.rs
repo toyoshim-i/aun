@@ -49,6 +49,9 @@ pub struct LirAnnotations {
     pub clobbers: Option<Vec<Reg8>>,
     pub region: Option<LirRegion>,
     pub barrier: bool,
+    /// Set on `call` instructions that receive pushed stack arguments so
+    /// peepholes never mistake preceding/following `push`/`pop` for dead saves.
+    pub stack_args: bool,
 }
 
 impl LirAnnotations {
@@ -89,6 +92,7 @@ impl LirAnnotations {
             live: regs("@live="),
             clobbers: regs("@clobbers="),
             region,
+            stack_args: comment.contains("@stack_args"),
         }
     }
 }
@@ -439,6 +443,10 @@ impl LirEmission {
 
     pub fn lines(&self) -> &[LirLine] {
         &self.lines
+    }
+
+    pub(crate) fn lines_mut(&mut self) -> &mut [LirLine] {
+        &mut self.lines
     }
 
     pub fn is_empty(&self) -> bool {

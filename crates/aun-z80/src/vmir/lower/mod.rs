@@ -341,6 +341,7 @@ struct InstLowerCtx {
     cur_af: RegBank,
     cur_gpr: RegBank,
     flags_dead: bool,
+    call_has_stack_args: bool,
 }
 
 /// Lowers `func` into `asm` using concrete `frame_addrs` resolved after register allocation.
@@ -886,18 +887,32 @@ fn lower_vmir_to_lir_full(
         } else {
             (RegBank::Main, RegBank::Main)
         };
+        let mut pending_stack_args: usize = 0;
 
         for (ii, inst) in bb.insts.iter().enumerate() {
             let flags_dead = matches!(inst, VmirInst::Const8 { val: 0, .. })
                 && flags_dead_after(func, &vcfg, bi, ii);
+            let call_has_stack_args =
+                matches!(inst, VmirInst::Call { .. } | VmirInst::CallInd { .. })
+                    && pending_stack_args > 0;
             let ictx = InstLowerCtx {
                 live_across: live_across_masks.get(ii).copied().unwrap_or(RegMask::NONE),
                 cur_af,
                 cur_gpr,
                 flags_dead,
+                call_has_stack_args,
             };
             lower_inst(program, func, frame_addrs, inst, ictx, &mut asm_uid, asm)?;
             match inst {
+                VmirInst::Push16(_) | VmirInst::PushByte8(_) => {
+                    pending_stack_args += 1;
+                }
+                VmirInst::Pop16(_) => {
+                    pending_stack_args = pending_stack_args.saturating_sub(1);
+                }
+                VmirInst::Call { .. } | VmirInst::CallInd { .. } => {
+                    pending_stack_args = 0;
+                }
                 VmirInst::ExAf => {
                     cur_af = if cur_af == RegBank::Main {
                         RegBank::Alt
@@ -1486,6 +1501,11 @@ fn lower_inst(
                 target: target.clone(),
             })
             .unwrap();
+            if ictx.call_has_stack_args
+                && let Some(line) = asm.lines_mut().last_mut()
+            {
+                line.annotations.stack_args = true;
+            }
         }
         VmirInst::CallInd { target, helper, .. } => {
             let r = reg16_of(func, *target)?;
@@ -1506,6 +1526,11 @@ fn lower_inst(
                 target: helper.clone(),
             })
             .unwrap();
+            if ictx.call_has_stack_args
+                && let Some(line) = asm.lines_mut().last_mut()
+            {
+                line.annotations.stack_args = true;
+            }
         }
         VmirInst::Push16(v) => {
             let r = reg16_of(func, *v)?.base_lir();

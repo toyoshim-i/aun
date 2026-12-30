@@ -260,7 +260,12 @@ pub(super) fn coalesce_pop_push_pairs(buf: &LineBuffer) -> (LineBuffer, bool) {
                     }
                     match &line.item {
                         LirItem::Comment(_) | LirItem::Blank => continue,
-                        LirItem::Inst(LirInst::Call { cond: None, .. }) => {
+                        LirItem::Inst(LirInst::Call { target, cond: None }) => {
+                            if line.annotations.stack_args
+                                || super::liveness::is_stack_arg_runtime_helper(target)
+                            {
+                                break;
+                            }
                             let Some(uses) = &line.annotations.uses else {
                                 break;
                             };

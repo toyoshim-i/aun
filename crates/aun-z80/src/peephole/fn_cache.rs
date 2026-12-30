@@ -153,7 +153,7 @@ pub(super) fn compute_z80_fn_key(
     remat_info: Option<&RematProgramInfo>,
 ) -> String {
     let mut h = Sha256::new();
-    h.update_str("aun-z80-fn-peep-v2");
+    h.update_str("aun-z80-fn-peep-v3");
     h.update_str(compiler_fingerprint());
     h.update_bool(size_mode);
     if let Some(eq) = uchiguri_equ {
@@ -168,6 +168,7 @@ pub(super) fn compute_z80_fn_key(
     h.update_u32(chunk.len() as u32);
     for line in chunk {
         h.update_bool(line.inline_asm);
+        h.update_bool(line.annotations.stack_args);
         let rendered = line.render_zilog();
         h.update_str(&rendered);
         if let LirItem::Label(lbl) = &line.item {
