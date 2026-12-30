@@ -643,10 +643,7 @@ impl<'a> IselCtx<'a> {
     /// local ranged-type `local_range`, or masking/unsigned-shift in the current MIR block).
     fn index_max_bound(&self, index: ValueId, len: u32) -> Option<u32> {
         let mut bound = len.checked_sub(1);
-        let cur_bi = self
-            .cur_first_block
-            .as_ref()
-            .map_or(self.cur_vbid.0, |b| b.id.0) as usize;
+        let cur_bi = self.cur_mir_bb_idx;
         if let Some(bb) = self.func.blocks.get(cur_bi) {
             let find_def = |vid: ValueId| {
                 bb.insts
@@ -827,13 +824,18 @@ impl<'a> IselCtx<'a> {
             return false;
         }
         let n = self.func.blocks.len();
+        let mir_bb_idx: HashMap<BlockId, usize> = self
+            .func
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(bi, blk)| (blk.id, bi))
+            .collect();
         let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
         for (bi, blk) in self.func.blocks.iter().enumerate() {
             blk.term.for_each_succ(|bid| {
-                if let Some(&vbid) = self.bb_map.get(&bid)
-                    && (vbid.0 as usize) < n
-                {
-                    preds[vbid.0 as usize].push(bi);
+                if let Some(&pos) = mir_bb_idx.get(&bid) {
+                    preds[pos].push(bi);
                 }
             });
         }
@@ -852,12 +854,13 @@ impl<'a> IselCtx<'a> {
         let mut fstack: Vec<usize> = Vec::new();
         let push_succs = |bb_i: usize, stack: &mut Vec<usize>, visited: &mut [bool]| {
             self.func.blocks[bb_i].term.for_each_succ(|bid| {
-                if let Some(&vbid) = self.bb_map.get(&bid) {
-                    let pos = vbid.0 as usize;
-                    if pos < n && pos != start_bb && can_reach_end[pos] && !visited[pos] {
-                        visited[pos] = true;
-                        stack.push(pos);
-                    }
+                if let Some(&pos) = mir_bb_idx.get(&bid)
+                    && pos != start_bb
+                    && can_reach_end[pos]
+                    && !visited[pos]
+                {
+                    visited[pos] = true;
+                    stack.push(pos);
                 }
             });
         };

@@ -225,11 +225,7 @@ struct MatchedBitAnd<T> {
 
 impl<'a> IselCtx<'a> {
     fn ctl_cur_mir_block(&self) -> &'a BasicBlock {
-        let bi = self
-            .cur_first_block
-            .as_ref()
-            .map_or(self.cur_vbid.0, |b| b.id.0) as usize;
-        &self.func.blocks[bi]
+        &self.func.blocks[self.cur_mir_bb_idx]
     }
 
     fn ctl_const_u8_val(&self, vid: ValueId) -> Option<u8> {

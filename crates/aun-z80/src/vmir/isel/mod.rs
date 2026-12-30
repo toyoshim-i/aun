@@ -990,8 +990,12 @@ pub fn lower_mir_to_vmir_with_opts(
     }
 
     let mut bb_map = HashMap::new();
-    for (bi, bb) in func.blocks.iter().enumerate() {
-        bb_map.insert(bb.id, VBlockId(bi as u32));
+    let mut next_vbid = func.blocks.len() as u32;
+    for bb in &func.blocks {
+        // Preserve original MIR `bb.id` in `VBlockId` so emitted `{sym}_bb{id}` labels
+        // match `IrFunction::loop_bounds` for WCET even after MIR block removal/rotation.
+        bb_map.insert(bb.id, VBlockId(bb.id));
+        next_vbid = next_vbid.max(bb.id.saturating_add(1));
     }
 
     // Identify `LoadLocal` values whose transitive uses stay in the same block and finish
@@ -1253,7 +1257,7 @@ pub fn lower_mir_to_vmir_with_opts(
         }
     }
 
-    let next_vbid = func.blocks.len() as u32;
+    let entry_vbid = bb_map[&func.blocks[0].id];
     let mut ctx = IselCtx {
         program,
         func,
@@ -1293,7 +1297,7 @@ pub fn lower_mir_to_vmir_with_opts(
         cur_mir_bb_idx: 0,
         cur_mir_bb_id: func.blocks[0].id,
         cur_mir_inst_idx: 0,
-        cur_vbid: VBlockId(0),
+        cur_vbid: entry_vbid,
         cur_first_block: None,
         extra_blocks: Vec::new(),
         last_port_c: None,

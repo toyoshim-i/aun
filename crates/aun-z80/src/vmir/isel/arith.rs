@@ -37,9 +37,7 @@ impl<'a> IselCtx<'a> {
     }
 
     fn cur_mir_bb_idx(&self) -> usize {
-        self.cur_first_block
-            .as_ref()
-            .map_or(self.cur_vbid.0, |b| b.id.0) as usize
+        self.cur_mir_bb_idx
     }
 
     fn mir_def_inst(&self, vid: ValueId, budget: &Cell<usize>) -> Option<&'a IrInst> {
