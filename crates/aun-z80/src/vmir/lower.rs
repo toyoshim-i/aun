@@ -1,9 +1,11 @@
 //! Lowers an allocated, bank-switched [`VmirFunction`] + resolved *Uchiguri* frame addresses
 //! into pure typed [`LirEmission`].
 
+use super::liveness::{VmirCfg, VmirLiveness};
 use super::*;
 use crate::lir::{LirEmission, LirInst, LirItem, LirRegion, Op8};
-use std::collections::{BTreeSet, HashMap};
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, BinaryHeap, HashMap, VecDeque};
 
 fn sym_with_offset(base: &SymExpr, delta: i16) -> SymExpr {
     if delta == 0 {
@@ -301,62 +303,260 @@ pub(crate) fn emit_vmir_compiled_fn_with_ctx(
     )
 }
 
-/// Orders reachable blocks in greedy fallthrough order (entry block `0` always first) to
-/// minimize redundant unconditional jumps and keep branch/loop continuations adjacent.
-fn compute_vmir_emit_order(func: &VmirFunction) -> Vec<usize> {
+/// Orders reachable blocks in loop-depth-aware greedy fallthrough order (entry block `0` always
+/// first) so hot natural loop bodies stay contiguous with their headers/latches, `jr`/`djnz`
+/// branches stay in 8-bit range, and cold exits/traps sink out of line ($O((V + E) \log V)$).
+fn compute_vmir_emit_order(func: &VmirFunction, vcfg: &VmirCfg) -> Vec<usize> {
     let nb = func.blocks.len();
     if nb <= 1 {
         return (0..nb).collect();
     }
-    let id_to_idx: HashMap<VBlockId, usize> = func
+    let mut rpo_pos = vec![usize::MAX; nb];
+    for (pos, &bi) in vcfg.rpo.iter().enumerate() {
+        rpo_pos[bi] = pos;
+    }
+    let is_trap: Vec<bool> = func
         .blocks
         .iter()
-        .enumerate()
-        .map(|(i, b)| (b.id, i))
+        .map(|bb| matches!(bb.term, VmirTerm::Unreachable))
         .collect();
-    // Compute reachability from entry block 0 so orphaned empty trampolines/rets are dropped.
-    let mut reachable = vec![false; nb];
-    let mut stack = vec![0usize];
-    reachable[0] = true;
-    while let Some(u) = stack.pop() {
-        func.blocks[u].term.for_each_succ(|succ| {
-            if let Some(&v) = id_to_idx.get(&succ)
-                && !reachable[v]
-            {
-                reachable[v] = true;
-                stack.push(v);
-            }
-        });
-    }
+    let is_ret: Vec<bool> = func
+        .blocks
+        .iter()
+        .map(|bb| matches!(bb.term, VmirTerm::Ret { .. } | VmirTerm::Reti))
+        .collect();
 
     let mut placed = vec![false; nb];
-    let mut order = Vec::with_capacity(nb);
+    let mut order = Vec::with_capacity(vcfg.rpo.len());
+    // Ready queue of unplaced reachable blocks with >= 1 placed predecessor:
+    // priority = (!is_trap, loop_depth, !is_ret, Reverse(rpo_pos)).
+    let mut ready: BinaryHeap<(bool, u32, bool, Reverse<usize>, usize)> = BinaryHeap::new();
     let mut cur = Some(0usize);
     while let Some(bi) = cur {
         placed[bi] = true;
         order.push(bi);
-        let preferred = match func.blocks[bi].term {
-            VmirTerm::Jump(t) => [Some(t), None],
+        for &si in &vcfg.succs[bi] {
+            if rpo_pos[si] != usize::MAX && !placed[si] {
+                ready.push((
+                    !is_trap[si],
+                    vcfg.loop_depth[si],
+                    !is_ret[si],
+                    Reverse(rpo_pos[si]),
+                    si,
+                ));
+            }
+        }
+        let next_avail = |id: VBlockId| -> Option<usize> {
+            vcfg.block_idx
+                .get(&id)
+                .copied()
+                .filter(|&ni| rpo_pos[ni] != usize::MAX && !placed[ni])
+        };
+        let pick_pair = |first: usize, second: usize| -> usize {
+            let key = |i: usize| (vcfg.loop_depth[i], !is_trap[i], !is_ret[i]);
+            if key(second) > key(first) {
+                second
+            } else {
+                first
+            }
+        };
+        let local_next = match func.blocks[bi].term {
+            VmirTerm::Jump(t) => next_avail(t),
             VmirTerm::CondJump {
                 then_bb, else_bb, ..
-            } => [Some(else_bb), Some(then_bb)],
+            } => match (next_avail(else_bb), next_avail(then_bb)) {
+                (Some(e), Some(t)) => Some(pick_pair(e, t)),
+                (a, b) => a.or(b),
+            },
             VmirTerm::Djnz {
                 fallthrough,
                 target,
                 ..
-            } => [Some(fallthrough), Some(target)],
+            } => match (next_avail(fallthrough), next_avail(target)) {
+                (Some(f), Some(t)) => Some(pick_pair(f, t)),
+                (a, b) => a.or(b),
+            },
             VmirTerm::Ret { .. } | VmirTerm::Reti | VmirTerm::JpInd(_) | VmirTerm::Unreachable => {
-                [None, None]
+                None
             }
         };
-        cur = preferred
-            .into_iter()
-            .flatten()
-            .filter_map(|id| id_to_idx.get(&id).copied())
-            .find(|&ni| reachable[ni] && !placed[ni])
-            .or_else(|| (0..nb).find(|&ni| reachable[ni] && !placed[ni]));
+        cur = local_next.or_else(|| {
+            while let Some((_, _, _, _, cand)) = ready.pop() {
+                if !placed[cand] {
+                    return Some(cand);
+                }
+            }
+            None
+        });
     }
     order
+}
+
+/// Computes exact `@live=` annotation for `VmirTerm::Ret`: all allocated return value registers
+/// plus any main 8-bit registers preserved by WPO-IPRA (`!func.clobber_mask.contains(bit)`).
+fn vmir_ret_live_annot(func: &VmirFunction, vals: &[(VReg, PhysLoc)]) -> Option<Vec<Reg8>> {
+    let mut regs: Vec<Reg8> = Vec::new();
+    for &(v, loc) in vals {
+        let phys = func.allocated.get(&v).copied().unwrap_or(loc);
+        push_phys_loc_reg8s(phys, &mut regs);
+    }
+    if func.bank_switched || func.clobber_mask != RegMask::NONE {
+        for (bit, r) in [
+            (RegMask::A, Reg8::A),
+            (RegMask::B, Reg8::B),
+            (RegMask::C, Reg8::C),
+            (RegMask::D, Reg8::D),
+            (RegMask::E, Reg8::E),
+            (RegMask::H, Reg8::H),
+            (RegMask::L, Reg8::L),
+        ] {
+            if !func.clobber_mask.contains(bit) {
+                push_reg8_unique(&mut regs, r);
+            }
+        }
+    }
+    regs.sort_unstable_by_key(|r| r.as_str());
+    regs.dedup();
+    Some(regs)
+}
+
+/// Returns `true` when CPU flags are provably dead immediately after `bb.insts[ii]` (bounded
+/// $O(1)$ local scan, allowing `Const8(A, 0)` to lower to 1-byte/4T `xor a` instead of `ld a, 0`).
+fn flags_dead_after(func: &VmirFunction, vcfg: &VmirCfg, bi: usize, ii: usize) -> bool {
+    const MAX_SCAN: usize = 32;
+    fn scan_block(
+        func: &VmirFunction,
+        vcfg: &VmirCfg,
+        bi: usize,
+        start_ii: usize,
+        allow_jump_follow: bool,
+        budget: &mut usize,
+    ) -> bool {
+        let bb = &func.blocks[bi];
+        for inst in &bb.insts[start_ii..] {
+            if *budget == 0 {
+                return false;
+            }
+            *budget -= 1;
+            match inst {
+                // Instructions that kill all condition flags (S, Z, H, P/V, N, C) without reading flags.
+                VmirInst::Alu8 {
+                    op:
+                        AluOp8::Add | AluOp8::Sub | AluOp8::And | AluOp8::Or | AluOp8::Xor | AluOp8::Cp,
+                    ..
+                }
+                | VmirInst::Neg { .. }
+                | VmirInst::Shift8 {
+                    op: ShiftOp::Sla | ShiftOp::Sra | ShiftOp::Srl | ShiftOp::Rlc | ShiftOp::Rrc,
+                    ..
+                }
+                | VmirInst::ClearCarry
+                | VmirInst::PopAf(_)
+                | VmirInst::Call { .. }
+                | VmirInst::CallInd { .. } => return true,
+                // Flag-transparent instructions (neither read nor write any CPU flag).
+                VmirInst::Mov8 { .. }
+                | VmirInst::Mov16 { .. }
+                | VmirInst::Const8 { .. }
+                | VmirInst::Const16 { .. }
+                | VmirInst::FrameAddr { .. }
+                | VmirInst::LoadFrame8 { .. }
+                | VmirInst::StoreFrame8 { .. }
+                | VmirInst::LoadFrame16 { .. }
+                | VmirInst::StoreFrame16 { .. }
+                | VmirInst::LoadMem8 { .. }
+                | VmirInst::StoreMem8 { .. }
+                | VmirInst::LoadMem16 { .. }
+                | VmirInst::StoreMem16 { .. }
+                | VmirInst::LoadInd8 { .. }
+                | VmirInst::StoreInd8 { .. }
+                | VmirInst::LoadInd16 { .. }
+                | VmirInst::StoreInd16 { .. }
+                | VmirInst::Inc16 { .. }
+                | VmirInst::Dec16 { .. }
+                | VmirInst::Set { .. }
+                | VmirInst::Res { .. }
+                | VmirInst::PairSplit { .. }
+                | VmirInst::PairJoin { .. }
+                | VmirInst::Push16(_)
+                | VmirInst::PushByte8(_)
+                | VmirInst::Pop16(_)
+                | VmirInst::Exx
+                | VmirInst::ExDeHl
+                | VmirInst::Di
+                | VmirInst::Ei
+                | VmirInst::Nop
+                | VmirInst::PortIn { .. }
+                | VmirInst::PortOut { .. }
+                | VmirInst::PortOutReg { .. } => continue,
+                // Flag readers, partial-flag writers, AF-bank switches, or barriers: stay conservative.
+                _ => return false,
+            }
+        }
+        match bb.term {
+            VmirTerm::Ret { cond: None, .. }
+            | VmirTerm::Reti
+            | VmirTerm::JpInd(_)
+            | VmirTerm::Unreachable => true,
+            VmirTerm::Jump(target) if allow_jump_follow => vcfg
+                .block_idx
+                .get(&target)
+                .copied()
+                .is_some_and(|ti| scan_block(func, vcfg, ti, 0, false, budget)),
+            _ => false,
+        }
+    }
+    let mut budget = MAX_SCAN;
+    scan_block(func, vcfg, bi, ii + 1, true, &mut budget)
+}
+
+fn compute_block_entry_banks(func: &VmirFunction, vcfg: &VmirCfg) -> Vec<(RegBank, RegBank)> {
+    let nb = func.blocks.len();
+    let mut entry = vec![(RegBank::Main, RegBank::Main); nb];
+    if !func.bank_switched || nb == 0 {
+        return entry;
+    }
+    let mut seen = vec![false; nb];
+    let mut wl = VecDeque::new();
+    seen[0] = true;
+    wl.push_back(0usize);
+    while let Some(bi) = wl.pop_front() {
+        let (mut af, mut gpr) = entry[bi];
+        for inst in &func.blocks[bi].insts {
+            match inst {
+                VmirInst::ExAf => {
+                    af = if af == RegBank::Main {
+                        RegBank::Alt
+                    } else {
+                        RegBank::Main
+                    };
+                }
+                VmirInst::Exx => {
+                    gpr = if gpr == RegBank::Main {
+                        RegBank::Alt
+                    } else {
+                        RegBank::Main
+                    };
+                }
+                _ => {}
+            }
+        }
+        for &si in &vcfg.succs[bi] {
+            if !seen[si] {
+                seen[si] = true;
+                entry[si] = (af, gpr);
+                wl.push_back(si);
+            }
+        }
+    }
+    entry
+}
+
+struct InstLowerCtx {
+    live_across: RegMask,
+    cur_af: RegBank,
+    cur_gpr: RegBank,
+    flags_dead: bool,
 }
 
 /// Lowers `func` into `asm` using concrete `frame_addrs` resolved after register allocation.
@@ -845,9 +1045,26 @@ fn lower_vmir_to_lir_full(
     let mut block_byte_start: HashMap<VBlockId, usize> = HashMap::new();
     let mut asm_uid = 0u32;
 
-    // Order reachable blocks greedily for fallthroughs (entry block 0 always first) so
-    // `CondJump`/`Djnz` fall straight into their continuation or exit without double-jumps.
-    let emit_order = compute_vmir_emit_order(func);
+    // Order reachable blocks with loop-depth awareness (entry block 0 always first) so hot loops
+    // stay contiguous and `CondJump`/`Djnz` fall straight into their continuation without double-jumps.
+    let vcfg = VmirCfg::build(func);
+    let emit_order = compute_vmir_emit_order(func, &vcfg);
+
+    let has_hl_ind16 = func.blocks.iter().any(|bb| {
+        bb.insts.iter().any(|inst| match inst {
+            VmirInst::LoadInd16 { base, .. } | VmirInst::StoreInd16 { base, .. } => matches!(
+                func.allocated.get(base),
+                Some(PhysLoc::Reg16(PhysReg16::HL | PhysReg16::HLAlt))
+            ),
+            _ => false,
+        })
+    });
+    let liveness = has_hl_ind16.then(|| VmirLiveness::compute(func, &vcfg));
+    let entry_banks = if has_hl_ind16 {
+        compute_block_entry_banks(func, &vcfg)
+    } else {
+        Vec::new()
+    };
 
     for (pos, &bi) in emit_order.iter().enumerate() {
         let bb = &func.blocks[bi];
@@ -863,8 +1080,86 @@ fn lower_vmir_to_lir_full(
 
         let next_bb_id = emit_order.get(pos + 1).map(|&nbi| func.blocks[nbi].id);
 
-        for inst in &bb.insts {
-            lower_inst(program, func, frame_addrs, inst, &mut asm_uid, asm)?;
+        let bb_has_hl_ind16 = has_hl_ind16
+            && bb.insts.iter().any(|inst| match inst {
+                VmirInst::LoadInd16 { base, .. } | VmirInst::StoreInd16 { base, .. } => matches!(
+                    func.allocated.get(base),
+                    Some(PhysLoc::Reg16(PhysReg16::HL | PhysReg16::HLAlt))
+                ),
+                _ => false,
+            });
+        let live_across_masks: Vec<RegMask> = if bb_has_hl_ind16 && let Some(ref liv) = liveness {
+            let mut masks = vec![RegMask::NONE; bb.insts.len()];
+            let mut live = liv.live_out[bi].clone();
+            bb.term.for_each_def(|v| {
+                live.remove(v.0 as usize);
+            });
+            bb.term.for_each_use(|v| {
+                live.insert(v.0 as usize);
+            });
+            for (ii, inst) in bb.insts.iter().enumerate().rev() {
+                if matches!(
+                    inst,
+                    VmirInst::LoadInd16 { .. } | VmirInst::StoreInd16 { .. }
+                ) {
+                    let skip_def = match *inst {
+                        VmirInst::LoadInd16 { dst, .. } => Some(dst.0 as usize),
+                        _ => None,
+                    };
+                    let mut m = RegMask::NONE;
+                    for vi in live.iter() {
+                        if skip_def != Some(vi)
+                            && let Some(&loc) = func.allocated.get(&VReg(vi as u32))
+                        {
+                            m = m.union(loc.mask());
+                        }
+                    }
+                    masks[ii] = m;
+                }
+                inst.for_each_def(|v| {
+                    live.remove(v.0 as usize);
+                });
+                inst.for_each_use(|v| {
+                    live.insert(v.0 as usize);
+                });
+            }
+            masks
+        } else {
+            Vec::new()
+        };
+        let (mut cur_af, mut cur_gpr) = if bb_has_hl_ind16 {
+            entry_banks[bi]
+        } else {
+            (RegBank::Main, RegBank::Main)
+        };
+
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            let flags_dead = matches!(inst, VmirInst::Const8 { val: 0, .. })
+                && flags_dead_after(func, &vcfg, bi, ii);
+            let ictx = InstLowerCtx {
+                live_across: live_across_masks.get(ii).copied().unwrap_or(RegMask::NONE),
+                cur_af,
+                cur_gpr,
+                flags_dead,
+            };
+            lower_inst(program, func, frame_addrs, inst, ictx, &mut asm_uid, asm)?;
+            match inst {
+                VmirInst::ExAf => {
+                    cur_af = if cur_af == RegBank::Main {
+                        RegBank::Alt
+                    } else {
+                        RegBank::Main
+                    };
+                }
+                VmirInst::Exx => {
+                    cur_gpr = if cur_gpr == RegBank::Main {
+                        RegBank::Alt
+                    } else {
+                        RegBank::Main
+                    };
+                }
+                _ => {}
+            }
         }
         for line in &asm.lines()[counted_items..] {
             cur_bytes += line.item.byte_len();
@@ -942,14 +1237,15 @@ fn lower_vmir_to_lir_full(
                     .unwrap();
                 }
             }
-            VmirTerm::Ret { cond, .. } => {
+            VmirTerm::Ret { cond, vals } => {
                 if emit_save_iy {
                     asm.emit_instruction(LirInst::Pop(Reg16::IY)).unwrap();
                 }
                 if func.save_ix {
                     asm.emit_instruction(LirInst::Pop(Reg16::IX)).unwrap();
                 }
-                asm.emit_instruction(LirInst::Ret(*cond)).unwrap();
+                asm.emit_annotated(LirInst::Ret(*cond), None, vmir_ret_live_annot(func, vals))
+                    .unwrap();
             }
             VmirTerm::Reti => {
                 if let Some(plan) = ctx.isr_frame {
@@ -974,6 +1270,7 @@ fn lower_inst(
     func: &VmirFunction,
     frame_addrs: &HashMap<FrameSlotId, SymExpr>,
     inst: &VmirInst,
+    ictx: InstLowerCtx,
     asm_uid: &mut u32,
     asm: &mut LirEmission,
 ) -> Result<(), String> {
@@ -994,11 +1291,19 @@ fn lower_inst(
         }
         VmirInst::Const8 { dst, val } => {
             let d = reg8_of(func, *dst)?;
-            asm.emit_instruction(LirInst::Ld8 {
-                dst: d,
-                src: Op8::Imm(*val),
-            })
-            .unwrap();
+            if *val == 0 && d == Reg8::A && ictx.flags_dead {
+                asm.emit_instruction(LirInst::Alu8 {
+                    op: AluOp8::Xor,
+                    src: Op8::Reg(Reg8::A),
+                })
+                .unwrap();
+            } else {
+                asm.emit_instruction(LirInst::Ld8 {
+                    dst: d,
+                    src: Op8::Imm(*val),
+                })
+                .unwrap();
+            }
         }
         VmirInst::Const16 { dst, val } => {
             let d = reg16_of(func, *dst)?.base_lir();
@@ -1125,25 +1430,103 @@ fn lower_inst(
             let Some((dh, dl)) = d.halves() else {
                 return Err(format!("{}: LoadInd16 dst cannot be {d:?}", func.name));
             };
-            let Some(ir) = b.index_reg() else {
+            if let Some(ir) = b.index_reg() {
+                let d_hi = disp
+                    .checked_add(1)
+                    .ok_or_else(|| format!("{}: LoadInd16 disp overflow", func.name))?;
+                asm.emit_instruction(LirInst::Ld8 {
+                    dst: dl.base_lir(),
+                    src: Op8::Indexed(ir, *disp),
+                })
+                .unwrap();
+                asm.emit_instruction(LirInst::Ld8 {
+                    dst: dh.base_lir(),
+                    src: Op8::Indexed(ir, d_hi),
+                })
+                .unwrap();
+            } else if matches!(b, PhysReg16::HL | PhysReg16::HLAlt) && *disp == 0 {
+                if d != b {
+                    asm.emit_instruction(LirInst::Ld8 {
+                        dst: dl.base_lir(),
+                        src: Op8::HlInd,
+                    })
+                    .unwrap();
+                    asm.emit_instruction(LirInst::Inc16(Reg16::HL)).unwrap();
+                    asm.emit_instruction(LirInst::Ld8 {
+                        dst: dh.base_lir(),
+                        src: Op8::HlInd,
+                    })
+                    .unwrap();
+                    if ictx.live_across.intersects(b.mask()) {
+                        asm.emit_instruction(LirInst::Dec16(Reg16::HL)).unwrap();
+                    }
+                } else {
+                    // Self-load `hl = *(hl)`: use dead & clobber-legal `A` (or GPR), else wrap `push af`/`pop af`.
+                    let clob_known = func.bank_switched || func.clobber_mask != RegMask::NONE;
+                    let cur_a = if ictx.cur_af == RegBank::Main {
+                        PhysReg8::A
+                    } else {
+                        PhysReg8::AAlt
+                    };
+                    let gpr_cands = if ictx.cur_gpr == RegBank::Main {
+                        [PhysReg8::C, PhysReg8::B, PhysReg8::E, PhysReg8::D]
+                    } else {
+                        [
+                            PhysReg8::CAlt,
+                            PhysReg8::BAlt,
+                            PhysReg8::EAlt,
+                            PhysReg8::DAlt,
+                        ]
+                    };
+                    let scratch = std::iter::once(cur_a).chain(gpr_cands).find(|r| {
+                        !ictx.live_across.intersects(r.mask())
+                            && (!clob_known || func.clobber_mask.contains(r.mask()))
+                    });
+                    if let Some(tmp) = scratch {
+                        let r = tmp.base_lir();
+                        asm.emit_instruction(LirInst::Ld8 {
+                            dst: r,
+                            src: Op8::HlInd,
+                        })
+                        .unwrap();
+                        asm.emit_instruction(LirInst::Inc16(Reg16::HL)).unwrap();
+                        asm.emit_instruction(LirInst::Ld8 {
+                            dst: Reg8::H,
+                            src: Op8::HlInd,
+                        })
+                        .unwrap();
+                        asm.emit_instruction(LirInst::Ld8 {
+                            dst: Reg8::L,
+                            src: Op8::Reg(r),
+                        })
+                        .unwrap();
+                    } else {
+                        asm.emit_instruction(LirInst::Push(Reg16::AF)).unwrap();
+                        asm.emit_instruction(LirInst::Ld8 {
+                            dst: Reg8::A,
+                            src: Op8::HlInd,
+                        })
+                        .unwrap();
+                        asm.emit_instruction(LirInst::Inc16(Reg16::HL)).unwrap();
+                        asm.emit_instruction(LirInst::Ld8 {
+                            dst: Reg8::H,
+                            src: Op8::HlInd,
+                        })
+                        .unwrap();
+                        asm.emit_instruction(LirInst::Ld8 {
+                            dst: Reg8::L,
+                            src: Op8::Reg(Reg8::A),
+                        })
+                        .unwrap();
+                        asm.emit_instruction(LirInst::Pop(Reg16::AF)).unwrap();
+                    }
+                }
+            } else {
                 return Err(format!(
-                    "{}: LoadInd16 requires IX/IY base, got {b:?}",
+                    "{}: LoadInd16 requires IX/IY (or HL/HL' with disp==0) base, got {b:?} disp={disp}",
                     func.name
                 ));
-            };
-            let d_hi = disp
-                .checked_add(1)
-                .ok_or_else(|| format!("{}: LoadInd16 disp overflow", func.name))?;
-            asm.emit_instruction(LirInst::Ld8 {
-                dst: dl.base_lir(),
-                src: Op8::Indexed(ir, *disp),
-            })
-            .unwrap();
-            asm.emit_instruction(LirInst::Ld8 {
-                dst: dh.base_lir(),
-                src: Op8::Indexed(ir, d_hi),
-            })
-            .unwrap();
+            }
         }
         VmirInst::StoreInd16 { base, disp, src } => {
             let s = reg16_of(func, *src)?;
@@ -1151,27 +1534,41 @@ fn lower_inst(
             let Some((sh, sl)) = s.halves() else {
                 return Err(format!("{}: StoreInd16 src cannot be {s:?}", func.name));
             };
-            let Some(ir) = b.index_reg() else {
+            if let Some(ir) = b.index_reg() {
+                let d_hi = disp
+                    .checked_add(1)
+                    .ok_or_else(|| format!("{}: StoreInd16 disp overflow", func.name))?;
+                asm.emit_instruction(LirInst::LdInd8 {
+                    reg: ir,
+                    disp: *disp,
+                    src: Op8::Reg(sl.base_lir()),
+                })
+                .unwrap();
+                asm.emit_instruction(LirInst::LdInd8 {
+                    reg: ir,
+                    disp: d_hi,
+                    src: Op8::Reg(sh.base_lir()),
+                })
+                .unwrap();
+            } else if matches!(b, PhysReg16::HL | PhysReg16::HLAlt) && *disp == 0 && s != b {
+                asm.emit_instruction(LirInst::StHlInd8 {
+                    src: Op8::Reg(sl.base_lir()),
+                })
+                .unwrap();
+                asm.emit_instruction(LirInst::Inc16(Reg16::HL)).unwrap();
+                asm.emit_instruction(LirInst::StHlInd8 {
+                    src: Op8::Reg(sh.base_lir()),
+                })
+                .unwrap();
+                if ictx.live_across.intersects(b.mask()) {
+                    asm.emit_instruction(LirInst::Dec16(Reg16::HL)).unwrap();
+                }
+            } else {
                 return Err(format!(
-                    "{}: StoreInd16 requires IX/IY base, got {b:?}",
+                    "{}: StoreInd16 requires IX/IY (or HL/HL' with disp==0 and src!=base), got base={b:?} src={s:?} disp={disp}",
                     func.name
                 ));
-            };
-            let d_hi = disp
-                .checked_add(1)
-                .ok_or_else(|| format!("{}: StoreInd16 disp overflow", func.name))?;
-            asm.emit_instruction(LirInst::LdInd8 {
-                reg: ir,
-                disp: *disp,
-                src: Op8::Reg(sl.base_lir()),
-            })
-            .unwrap();
-            asm.emit_instruction(LirInst::LdInd8 {
-                reg: ir,
-                disp: d_hi,
-                src: Op8::Reg(sh.base_lir()),
-            })
-            .unwrap();
+            }
         }
         VmirInst::Alu8 { op, rhs, .. } => {
             let r = op8_of(func, *rhs)?;

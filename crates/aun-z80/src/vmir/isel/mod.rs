@@ -259,6 +259,9 @@ enum ValBinding {
     Const16(u16),
     GlobalAddr(u32, i16),
     FrameAddr(FrameSlotId, i16),
+    /// Non-escaping scalar local slot address (`AddrLocal`) consumed only by non-volatile
+    /// same-type `LoadPtr`/`StorePtr`, lowered via `slot_vreg` without RAM pinning.
+    LocalSlotAddr(SlotId),
     /// Direct function address from `IrInst::AddrFn` (devirtualizes `CallIndirect` or
     /// materializes via `Const16(SymExpr::Sym(fn_sym))`).
     FnAddr(u32),
@@ -326,12 +329,18 @@ struct IselCtx<'a> {
     mem_param_slots32: Vec<(SlotId, FrameSlotId, (VReg, VReg))>,
     /// Next synthetic block ID for multi-block lowerings (e.g. `Switch`, saturating ops, shifts).
     next_vbid: u32,
+    /// Currently lowered MIR block index / ID and instruction index (for lockstep IX & in-place inc).
+    cur_mir_bb_idx: usize,
+    cur_mir_bb_id: BlockId,
+    cur_mir_inst_idx: usize,
     /// Active block ID while lowering a MIR block (changes when `split_cur_block` splits mid-block).
     cur_vbid: VBlockId,
     /// First flushed chunk of the currently lowered MIR block (preserved at `lowered[bi]`).
     cur_first_block: Option<VmirBlock>,
     /// Additional synthetic blocks generated during mid-block or terminator lowering.
     extra_blocks: Vec<VmirBlock>,
+    /// Most recent dynamic port register `C` emitted in the current VMIR block (#936).
+    pub(super) last_port_c: Option<(VBlockId, usize, ValueId, VReg)>,
 }
 
 /// Lowers `func` from MIR to an unallocated [`VmirFunction`], returning `None` if `func` uses
@@ -602,14 +611,14 @@ pub fn lower_mir_to_vmir_with_opts(
         }
     }
 
-    // Count local slot stores and identify address-taken locals.
-    let mut addr_taken: HashSet<SlotId> = HashSet::new();
+    // Collect `AddrLocal` definitions, local slot stores, and SSA value use counts.
+    let mut addr_local_defs: HashMap<ValueId, SlotId> = HashMap::new();
     let mut store_counts: HashMap<SlotId, usize> = HashMap::new();
     let mut use_counts: HashMap<ValueId, usize> = HashMap::new();
     for bb in &func.blocks {
         for inst in &bb.insts {
-            if let IrInst::AddrLocal { slot, .. } = inst {
-                addr_taken.insert(*slot);
+            if let IrInst::AddrLocal { dst, slot } = inst {
+                addr_local_defs.insert(*dst, *slot);
             }
             if let IrInst::StoreLocal { slot, .. } = inst {
                 *store_counts.entry(*slot).or_insert(0) += 1;
@@ -632,6 +641,104 @@ pub fn lower_mir_to_vmir_with_opts(
         }
     }
 
+    // Match legacy `analysis/ix/mod.rs`: only mark a scalar 1-2B local as `addr_taken` if an
+    // `AddrLocal` value has any use other than non-volatile same-type `LoadPtr` (or non-volatile
+    // same-type `StorePtr` for non-param locals, with `val != addr`).
+    let mut addr_taken: HashSet<SlotId> = HashSet::new();
+    let mut addr_store_slots: HashSet<SlotId> = HashSet::new();
+    for &slot in addr_local_defs.values() {
+        let eligible = func
+            .locals
+            .get(slot as usize)
+            .is_some_and(|l| is_scalar_1_or_2(program, &l.ty).is_some());
+        if !eligible {
+            addr_taken.insert(slot);
+        }
+    }
+    if !addr_local_defs.is_empty() {
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                inst.for_each_use(|v| {
+                    let Some(&slot) = addr_local_defs.get(&v) else {
+                        return;
+                    };
+                    if addr_taken.contains(&slot) {
+                        return;
+                    }
+                    let local_ty = &func.locals[slot as usize].ty;
+                    match inst {
+                        IrInst::LoadPtr {
+                            addr,
+                            ty,
+                            volatile: false,
+                            ..
+                        } if *addr == v && ty == local_ty => {}
+                        IrInst::StorePtr {
+                            addr,
+                            val,
+                            ty,
+                            volatile: false,
+                        } if *addr == v
+                            && *val != v
+                            && (slot as usize) >= func.param_count
+                            && ty == local_ty =>
+                        {
+                            *store_counts.entry(slot).or_insert(0) += 1;
+                            addr_store_slots.insert(slot);
+                        }
+                        _ => {
+                            addr_taken.insert(slot);
+                        }
+                    }
+                });
+            }
+            match &bb.term {
+                Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+                    if let Some(&slot) = addr_local_defs.get(v) {
+                        addr_taken.insert(slot);
+                    }
+                }
+                Terminator::Switch(sw) => {
+                    if let Some(&slot) = addr_local_defs.get(&sw.discr) {
+                        addr_taken.insert(slot);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mir_cfg = aun_ir::cfg::Cfg::build(func);
+    let mut in_loop_bb: HashSet<BlockId> = HashSet::new();
+    for lp in mir_cfg.natural_loops() {
+        for &bid in &lp.body {
+            in_loop_bb.insert(bid);
+        }
+    }
+    let mut param_read_in_loop: HashSet<SlotId> = HashSet::new();
+    for bb in &func.blocks {
+        if !in_loop_bb.contains(&bb.id) {
+            continue;
+        }
+        for inst in &bb.insts {
+            match inst {
+                IrInst::LoadLocal { slot, .. } | IrInst::AddrLocal { slot, .. }
+                    if (*slot as usize) < func.param_count =>
+                {
+                    param_read_in_loop.insert(*slot);
+                }
+                IrInst::LoadPtr { addr, .. } => {
+                    if let Some(&slot) = addr_local_defs.get(addr)
+                        && (slot as usize) < func.param_count
+                    {
+                        param_read_in_loop.insert(slot);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     let mut slot_vreg = HashMap::new();
     let mut slot_vreg32 = HashMap::new();
     let mut immutable_slots = HashSet::new();
@@ -642,6 +749,13 @@ pub fn lower_mir_to_vmir_with_opts(
     for (idx, local) in func.locals.iter().enumerate() {
         let escaped = addr_taken.contains(&local.id);
         let is_param = idx < func.param_count;
+        // Immutable memory-passed parameters never read inside loops load lazily from their
+        // pinned `FrameSlotId` at each use site instead of eagerly at `bb0` entry (avoiding
+        // wasted loads before early returns and spill self-copies).
+        let is_lazy_mem_param = is_param
+            && !escaped
+            && store_counts.get(&local.id).copied().unwrap_or(0) == 0
+            && !param_read_in_loop.contains(&local.id);
         if is_param {
             if has_fixed_stack_params {
                 if is_scalar_32(program, &local.ty) {
@@ -651,7 +765,7 @@ pub fn lower_mir_to_vmir_with_opts(
                         local.name.clone(),
                         true,
                     );
-                    if escaped {
+                    if escaped || is_lazy_mem_param {
                         slot_frame.insert(local.id, fsid);
                     } else {
                         let lo = vmir.new_vreg(RegClass::Any16);
@@ -673,7 +787,7 @@ pub fn lower_mir_to_vmir_with_opts(
                     local.name.clone(),
                     true,
                 );
-                if escaped {
+                if escaped || is_lazy_mem_param {
                     slot_frame.insert(local.id, fsid);
                 } else {
                     let v = vmir.new_vreg(match w {
@@ -739,13 +853,15 @@ pub fn lower_mir_to_vmir_with_opts(
                         local.name.clone(),
                         true,
                     );
-                    if escaped {
+                    if escaped || is_lazy_mem_param {
                         slot_frame.insert(local.id, fsid);
                     } else {
                         let lo = vmir.new_vreg(RegClass::Any16);
                         let hi = vmir.new_vreg(RegClass::Any16);
                         slot_vreg32.insert(local.id, (lo, hi));
-                        mem_param_slots32.push((local.id, fsid, (lo, hi)));
+                        if slot_is_read(func, local.id) {
+                            mem_param_slots32.push((local.id, fsid, (lo, hi)));
+                        }
                         if store_counts.get(&local.id).copied().unwrap_or(0) == 0 {
                             immutable_slots.insert(local.id);
                         }
@@ -796,7 +912,7 @@ pub fn lower_mir_to_vmir_with_opts(
                     local.name.clone(),
                     true,
                 );
-                if escaped {
+                if escaped || is_lazy_mem_param {
                     slot_frame.insert(local.id, fsid);
                 } else {
                     let v = vmir.new_vreg(match w {
@@ -805,7 +921,9 @@ pub fn lower_mir_to_vmir_with_opts(
                     });
                     vmir.vregs[v.0 as usize].home_slot = Some(fsid);
                     slot_vreg.insert(local.id, v);
-                    mem_param_slots.push((local.id, fsid, v));
+                    if slot_is_read(func, local.id) {
+                        mem_param_slots.push((local.id, fsid, v));
+                    }
                     if store_counts.get(&local.id).copied().unwrap_or(0) == 0 {
                         immutable_slots.insert(local.id);
                     }
@@ -824,13 +942,16 @@ pub fn lower_mir_to_vmir_with_opts(
             });
             vmir.vregs[v.0 as usize].home_slot = Some(home);
             slot_vreg.insert(local.id, v);
-            // Immutable if stored only once in entry block 0.
+            // Immutable if stored only once in entry block 0 (never via `StorePtr`).
             let stores_in_entry = func.blocks[0]
                 .insts
                 .iter()
                 .filter(|i| matches!(i, IrInst::StoreLocal { slot, .. } if *slot == local.id))
                 .count();
-            if store_counts.get(&local.id).copied().unwrap_or(0) == 1 && stores_in_entry == 1 {
+            if store_counts.get(&local.id).copied().unwrap_or(0) == 1
+                && stores_in_entry == 1
+                && !addr_store_slots.contains(&local.id)
+            {
                 immutable_slots.insert(local.id);
             }
         } else if !escaped && is_scalar_32(program, &local.ty) {
@@ -894,7 +1015,6 @@ pub fn lower_mir_to_vmir_with_opts(
     // Collect SSA values that instruction selection may fold to a compile-time constant
     // (`ValBinding::Const8` / `Const16` / `Const32` / `ConstSlice`) in RPO order so constants
     // defined in dominating blocks are visible when analyzing later blocks.
-    let mir_cfg = aun_ir::cfg::Cfg::build(func);
     let mut const_vals: HashSet<ValueId> = HashSet::new();
     let mut const_slice_len: HashSet<ValueId> = HashSet::new();
     for &bi in mir_cfg.rpo_indices() {
@@ -1073,22 +1193,46 @@ pub fn lower_mir_to_vmir_with_opts(
         }
         let mut slot_stores: HashMap<SlotId, Vec<usize>> = HashMap::new();
         for (ii, inst) in bb.insts.iter().enumerate() {
-            if let IrInst::StoreLocal { slot, .. } = inst {
-                slot_stores.entry(*slot).or_default().push(ii);
+            match inst {
+                IrInst::StoreLocal { slot, .. } => {
+                    slot_stores.entry(*slot).or_default().push(ii);
+                }
+                IrInst::StorePtr { addr, .. } => {
+                    if let Some(&slot) = addr_local_defs.get(addr)
+                        && !addr_taken.contains(&slot)
+                    {
+                        slot_stores.entry(slot).or_default().push(ii);
+                    }
+                }
+                _ => {}
             }
         }
         for (ii, inst) in bb.insts.iter().enumerate() {
-            if let IrInst::LoadLocal { dst, slot, .. } = inst
-                && (slot_vreg.contains_key(slot) || slot_vreg32.contains_key(slot))
-                && !slot_frame.contains_key(slot)
-                && !trans_outside.contains(dst)
+            let load_slot = match inst {
+                IrInst::LoadLocal { dst, slot, .. } => Some((*dst, *slot)),
+                IrInst::LoadPtr {
+                    dst,
+                    addr,
+                    volatile: false,
+                    ..
+                } => addr_local_defs
+                    .get(addr)
+                    .copied()
+                    .filter(|s| !addr_taken.contains(s))
+                    .map(|s| (*dst, s)),
+                _ => None,
+            };
+            if let Some((dst, slot)) = load_slot
+                && (slot_vreg.contains_key(&slot) || slot_vreg32.contains_key(&slot))
+                && !slot_frame.contains_key(&slot)
+                && !trans_outside.contains(&dst)
             {
-                let lu = last_use.get(dst).copied().unwrap_or(ii);
+                let lu = last_use.get(&dst).copied().unwrap_or(ii);
                 let overwritten_before_lu = slot_stores
-                    .get(slot)
+                    .get(&slot)
                     .is_some_and(|st| st.iter().any(|&si| si > ii && si < lu));
                 if !overwritten_before_lu {
-                    direct_load_vals.insert(*dst);
+                    direct_load_vals.insert(dst);
                 }
             }
         }
@@ -1130,9 +1274,13 @@ pub fn lower_mir_to_vmir_with_opts(
         mem_param_slots,
         mem_param_slots32,
         next_vbid,
+        cur_mir_bb_idx: 0,
+        cur_mir_bb_id: func.blocks[0].id,
+        cur_mir_inst_idx: 0,
         cur_vbid: VBlockId(0),
         cur_first_block: None,
         extra_blocks: Vec::new(),
+        last_port_c: None,
     };
 
     ctx.lower_all_blocks()?;
@@ -1199,9 +1347,10 @@ impl<'a> IselCtx<'a> {
                 let off = u16::try_from(disp).ok()?;
                 Some(self.emit_ptr_add_const(base, off, insts))
             }
-            ValBinding::Pair32(_, _) | ValBinding::Const32(_) | ValBinding::ConstSlice(_, _) => {
-                None
-            }
+            ValBinding::LocalSlotAddr(_)
+            | ValBinding::Pair32(_, _)
+            | ValBinding::Const32(_)
+            | ValBinding::ConstSlice(_, _) => None,
         }
     }
 
@@ -1210,16 +1359,15 @@ impl<'a> IselCtx<'a> {
             return base;
         }
         if off <= 3 {
-            let mut cur = base;
-            for _ in 0..off {
-                let next = self.vmir.new_vreg(RegClass::Any16);
-                insts.push(VmirInst::Inc16 {
-                    dst: next,
-                    src: cur,
-                });
-                cur = next;
+            let out = self.vmir.new_vreg(RegClass::Any16);
+            insts.push(VmirInst::Inc16 {
+                dst: out,
+                src: base,
+            });
+            for _ in 1..off {
+                insts.push(VmirInst::Inc16 { dst: out, src: out });
             }
-            cur
+            out
         } else {
             // Emit `Mov16` before `Const16` so `Const16` + `Add16` stay adjacent even when `base`
             // remains live after the offset computation (preventing split `exx` ping-pong).
@@ -1358,6 +1506,65 @@ impl<'a> IselCtx<'a> {
             });
         }
 
+        // Hoist a function-wide `ix_static_elem` base pointer in `bb0` even when this function
+        // does not itself expose a `__ix` fast entry (e.g., overlay/top-level drivers that index
+        // `GLOBAL[param]` multiple times or forward `IX` to `ix_static_fast_calls` callees).
+        let ix_res = self
+            .program
+            .target
+            .as_ref()
+            .is_some_and(|t| t.reserved_regs.iter().any(|r| r.eq_ignore_ascii_case("ix")));
+        if self.ix_entry_vreg.is_none()
+            && self.can_use_index
+            && !ix_res
+            && let Some(ise) = self.fa.ix_static_elem.as_ref()
+            && let Some(hp) = ise.hoist_param
+            && (!self.check_bounds || ise.len == 0)
+        {
+            let idx_v_opt = self.slot_vreg.get(&hp).copied().or_else(|| {
+                let &fsid = self.slot_frame.get(&hp)?;
+                let sz = self.program.type_size(&self.func.locals[hp as usize].ty);
+                match sz {
+                    1 => {
+                        let a = self.vmir.new_vreg(RegClass::Acc8);
+                        entry_prefix.push(VmirInst::LoadFrame8 {
+                            dst: a,
+                            slot: fsid,
+                            offset: 0,
+                        });
+                        Some(a)
+                    }
+                    2 => {
+                        let v = self.vmir.new_vreg(RegClass::Any16);
+                        entry_prefix.push(VmirInst::LoadFrame16 {
+                            dst: v,
+                            slot: fsid,
+                            offset: 0,
+                        });
+                        Some(v)
+                    }
+                    _ => None,
+                }
+            });
+            if let Some(idx_v) = idx_v_opt
+                && let Some(addr) =
+                    self.emit_ix_static_elem_addr_from_vreg(ise, idx_v, &mut entry_prefix)
+            {
+                let cls = if !self.fa.ix_static_fast_calls.is_empty() {
+                    RegClass::Fixed16(PhysReg16::IX)
+                } else {
+                    RegClass::Index16
+                };
+                let ix_v = self.vmir.new_vreg(cls);
+                entry_prefix.push(VmirInst::Mov16 {
+                    dst: ix_v,
+                    src: addr,
+                });
+                self.ix_entry_vreg = Some(ix_v);
+                self.ix_hoisted_index_vals = ise.index_vals.iter().copied().collect();
+            }
+        }
+
         // Visit reachable blocks in RPO order so dominating SSA ValueIds are always lowered
         // before their cross-block uses, while preserving block layout order (`blocks[0]` entry).
         let mir_cfg = aun_ir::cfg::Cfg::build(self.func);
@@ -1383,6 +1590,9 @@ impl<'a> IselCtx<'a> {
                 continue;
             }
             let vbid = self.bb_map[&bb.id];
+            self.cur_mir_bb_idx = bi;
+            self.cur_mir_bb_id = bb.id;
+            self.cur_mir_inst_idx = 0;
             self.cur_vbid = vbid;
             self.cur_first_block = None;
             let mut insts = if bi == 0 {
@@ -1463,6 +1673,7 @@ impl<'a> IselCtx<'a> {
                 if skip_indices.contains(&ii) {
                     continue;
                 }
+                self.cur_mir_inst_idx = ii;
                 self.lower_inst(inst, &mut insts)?;
             }
 

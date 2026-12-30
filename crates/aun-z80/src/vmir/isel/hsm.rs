@@ -199,7 +199,26 @@ impl<'a> IselCtx<'a> {
             }
         }
         let base = self.materialize_vreg_width(addr, VRegWidth::W16, insts)?;
-        Some(ValBinding::VReg(self.emit_ptr_add_const(base, off, insts)))
+        if self.can_use_index && off <= 127 {
+            Some(ValBinding::IndexedPtr(base, off as i8))
+        } else {
+            Some(ValBinding::VReg(self.emit_ptr_add_const(base, off, insts)))
+        }
+    }
+
+    fn indexed_const_store_target(&self, binding: &ValBinding) -> Option<(VReg, i8)> {
+        match *binding {
+            ValBinding::IndexedPtr(base, disp) if disp <= 126 => Some((base, disp)),
+            ValBinding::VReg(base)
+                if matches!(
+                    self.vmir.vregs[base.0 as usize].class,
+                    RegClass::Index16 | RegClass::Fixed16(PhysReg16::IX | PhysReg16::IY)
+                ) =>
+            {
+                Some((base, 0))
+            }
+            _ => None,
+        }
     }
 
     fn materialize_addr_plus_const_hsm(
@@ -404,62 +423,48 @@ impl<'a> IselCtx<'a> {
             0
         };
 
-        // Store RAM-passed arguments into every implementing state's Uchiguri parameter slots
-        // (deduplicated per `(callee.id, param_slot.id)`).
-        let mut written_slots: HashSet<(u32, SlotId)> = HashSet::new();
+        // Store RAM-passed arguments once into the canonical shared Uchiguri parameter slot
+        // (`uchiguri` binds all implementing state handlers for `(machine, method)` to identical
+        // slot addresses for each RAM-passed parameter).
         for (idx, &arg_val) in args.iter().enumerate().skip(ram_start) {
             let slot_idx = if self_dropped { idx } else { idx + 1 };
-            let targets: Vec<(u32, SlotId, &IrType)> = impl_fids
-                .iter()
-                .filter_map(|&fid| {
-                    let callee = program.functions.get(fid as usize)?;
-                    let param_slot = callee.locals.get(slot_idx)?;
-                    if !written_slots.insert((callee.id, param_slot.id)) {
-                        return None;
-                    }
-                    Some((callee.id, param_slot.id, &param_slot.ty))
-                })
-                .collect();
-            if targets.is_empty() {
+            let Some((cid, sid, fty)) = impl_fids.iter().find_map(|&fid| {
+                let callee = program.functions.get(fid as usize)?;
+                let param_slot = callee.locals.get(slot_idx)?;
+                Some((callee.id, param_slot.id, &param_slot.ty))
+            }) else {
                 continue;
-            }
-            let fty = targets[0].2;
+            };
             let psz = program.type_size(fty);
             if psz == 0 {
                 continue;
             }
+            let sym = format!("__aun_vmir_p{cid}_{sid}");
             match psz {
                 1 => {
                     let a = self.materialize_acc8(arg_val, insts)?;
-                    for (cid, sid, _) in targets {
-                        insts.push(VmirInst::StoreMem8 {
-                            addr: SymExpr::Sym(format!("__aun_vmir_p{cid}_{sid}")),
-                            src: a,
-                        });
-                    }
+                    insts.push(VmirInst::StoreMem8 {
+                        addr: SymExpr::Sym(sym),
+                        src: a,
+                    });
                 }
                 2 => {
                     let v = self.materialize_vreg_width(arg_val, VRegWidth::W16, insts)?;
-                    for (cid, sid, _) in targets {
-                        insts.push(VmirInst::StoreMem16 {
-                            addr: SymExpr::Sym(format!("__aun_vmir_p{cid}_{sid}")),
-                            src: v,
-                        });
-                    }
+                    insts.push(VmirInst::StoreMem16 {
+                        addr: SymExpr::Sym(sym),
+                        src: v,
+                    });
                 }
                 4 if is_scalar_32(program, fty) => {
                     let (lo, hi) = self.materialize_pair32(arg_val, insts)?;
-                    for (cid, sid, _) in targets {
-                        let sym = format!("__aun_vmir_p{cid}_{sid}");
-                        insts.push(VmirInst::StoreMem16 {
-                            addr: SymExpr::Sym(sym.clone()),
-                            src: lo,
-                        });
-                        insts.push(VmirInst::StoreMem16 {
-                            addr: SymExpr::SymOffset(sym, 2),
-                            src: hi,
-                        });
-                    }
+                    insts.push(VmirInst::StoreMem16 {
+                        addr: SymExpr::Sym(sym.clone()),
+                        src: lo,
+                    });
+                    insts.push(VmirInst::StoreMem16 {
+                        addr: SymExpr::SymOffset(sym, 2),
+                        src: hi,
+                    });
                 }
                 _ => return None,
             }
@@ -841,12 +846,37 @@ impl<'a> IselCtx<'a> {
             let dst_binding = self.addr_plus_const_binding(machine_addr, total_off, insts)?;
             match fsz {
                 1 => {
-                    let val = self.materialize_vreg_width(vid, VRegWidth::W8, insts)?;
-                    self.emit_store_vreg_to_binding(dst_binding, val, VRegWidth::W8, insts)?;
+                    if let ValBinding::IndexedPtr(base, disp) = dst_binding
+                        && let Some(&ValBinding::Const8(b)) = self.vals.get(&vid)
+                    {
+                        insts.push(VmirInst::StoreInd8 {
+                            base,
+                            disp,
+                            src: VOp8::Imm(b),
+                        });
+                    } else {
+                        let val = self.materialize_vreg_width(vid, VRegWidth::W8, insts)?;
+                        self.emit_store_vreg_to_binding(dst_binding, val, VRegWidth::W8, insts)?;
+                    }
                 }
                 2 => {
-                    let val = self.materialize_vreg_width(vid, VRegWidth::W16, insts)?;
-                    self.emit_store_vreg_to_binding(dst_binding, val, VRegWidth::W16, insts)?;
+                    if let Some(&ValBinding::Const16(k)) = self.vals.get(&vid)
+                        && let Some((base, disp)) = self.indexed_const_store_target(&dst_binding)
+                    {
+                        insts.push(VmirInst::StoreInd8 {
+                            base,
+                            disp,
+                            src: VOp8::Imm(k as u8),
+                        });
+                        insts.push(VmirInst::StoreInd8 {
+                            base,
+                            disp: disp + 1,
+                            src: VOp8::Imm((k >> 8) as u8),
+                        });
+                    } else {
+                        let val = self.materialize_vreg_width(vid, VRegWidth::W16, insts)?;
+                        self.emit_store_vreg_to_binding(dst_binding, val, VRegWidth::W16, insts)?;
+                    }
                 }
                 4 => {
                     let pair = self.materialize_pair32(vid, insts)?;
@@ -858,8 +888,21 @@ impl<'a> IselCtx<'a> {
 
         // 4. Write 2-byte new state tag (`to_state` low byte, `0` high byte).
         let tag_binding = self.addr_plus_const_binding(machine_addr, mdef.tag_offset, insts)?;
-        let tag_val = self.hsm_const16(RegClass::Any16, u16::from(to_state), insts);
-        self.emit_store_vreg_to_binding(tag_binding, tag_val, VRegWidth::W16, insts)?;
+        if let Some((base, disp)) = self.indexed_const_store_target(&tag_binding) {
+            insts.push(VmirInst::StoreInd8 {
+                base,
+                disp,
+                src: VOp8::Imm(to_state),
+            });
+            insts.push(VmirInst::StoreInd8 {
+                base,
+                disp: disp + 1,
+                src: VOp8::Imm(0),
+            });
+        } else {
+            let tag_val = self.hsm_const16(RegClass::Any16, u16::from(to_state), insts);
+            self.emit_store_vreg_to_binding(tag_binding, tag_val, VRegWidth::W16, insts)?;
+        }
 
         // 5. If `#[dispatch(patchable)]`, patch direct `jp` targets in RAM for dispatched methods.
         if mdef.smc {

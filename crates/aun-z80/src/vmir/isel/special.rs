@@ -378,11 +378,11 @@ impl<'a> IselCtx<'a> {
                 push_store_ind8(insts, base, src);
             }
             VRegWidth::W16 => {
-                let (hi, lo) = self.emit_pair_split(val, insts);
-                let ptr = self.sp_mov16(RegClass::Ptr16, base, insts);
-                push_store_ind8(insts, ptr, VOp8::VReg(lo));
-                let ptr1 = self.sp_inc16(RegClass::Ptr16, ptr, insts);
-                push_store_ind8(insts, ptr1, VOp8::VReg(hi));
+                insts.push(VmirInst::StoreInd16 {
+                    base,
+                    disp: 0,
+                    src: val,
+                });
             }
         }
     }
@@ -739,6 +739,239 @@ impl<'a> IselCtx<'a> {
                 || (!self.is_size_mode() && elem_size >= 4))
     }
 
+    pub(super) fn materialize_port_c(
+        &mut self,
+        port: ValueId,
+        insts: &mut Vec<VmirInst>,
+    ) -> Option<VReg> {
+        if let Some((prev_vbid, prev_len, prev_port, prev_c)) = self.last_port_c
+            && prev_vbid == self.cur_vbid
+            && prev_len <= insts.len()
+            && !insts[prev_len..].iter().any(|i| {
+                matches!(
+                    i,
+                    VmirInst::Call { .. }
+                        | VmirInst::CallInd { .. }
+                        | VmirInst::InlineAsm { .. }
+                        | VmirInst::Ldir
+                )
+            })
+            && let Some(delta) = self.port_val_delta(port, prev_port)
+        {
+            return match delta {
+                0 => Some(prev_c),
+                1 => {
+                    let c = self.vmir.new_vreg(RegClass::Fixed8(PhysReg8::C));
+                    insts.push(VmirInst::Inc8 {
+                        dst: c,
+                        src: prev_c,
+                    });
+                    Some(c)
+                }
+                -1 => {
+                    let c = self.vmir.new_vreg(RegClass::Fixed8(PhysReg8::C));
+                    insts.push(VmirInst::Dec8 {
+                        dst: c,
+                        src: prev_c,
+                    });
+                    Some(c)
+                }
+                _ => None,
+            };
+        }
+        let lo = match *self.val_width.get(&port)? {
+            VRegWidth::W8 => self.materialize_vreg(port, insts)?,
+            VRegWidth::W16 => {
+                let p16 = self.materialize_vreg(port, insts)?;
+                self.emit_pair_split(p16, insts).1
+            }
+        };
+        Some(self.emit_mov8_to(lo, RegClass::Fixed8(PhysReg8::C), insts))
+    }
+
+    fn find_mir_val_def(&self, v: ValueId) -> Option<(usize, usize, &IrInst)> {
+        for (bi, b) in self.func.blocks.iter().enumerate() {
+            for (ii, inst) in b.insts.iter().enumerate() {
+                if inst.dst() == Some(v) {
+                    return Some((bi, ii, inst));
+                }
+            }
+        }
+        None
+    }
+
+    fn peel_port_val(&self, mut v: ValueId) -> ValueId {
+        for _ in 0..8 {
+            match self.find_mir_val_def(v) {
+                Some((_, _, IrInst::LoadLocal { slot, .. })) => {
+                    let mut stores = self
+                        .func
+                        .blocks
+                        .iter()
+                        .flat_map(|b| b.insts.iter())
+                        .filter_map(|i| match *i {
+                            IrInst::StoreLocal { slot: s, val, .. } if s == *slot => Some(val),
+                            _ => None,
+                        });
+                    if let (Some(sole), None) = (stores.next(), stores.next()) {
+                        v = sole;
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        v
+    }
+
+    fn port_local_unmodified_between(
+        &self,
+        slot: u32,
+        start_bb: usize,
+        start_idx: usize,
+        end_bb: usize,
+        end_idx: usize,
+    ) -> bool {
+        if start_bb == end_bb {
+            return start_idx < end_idx
+                && !self.func.blocks[start_bb].insts[start_idx + 1..end_idx]
+                    .iter()
+                    .any(|i| matches!(i, IrInst::StoreLocal { slot: s, .. } if *s == slot));
+        }
+        if self.func.blocks[start_bb].insts[start_idx + 1..]
+            .iter()
+            .any(|i| matches!(i, IrInst::StoreLocal { slot: s, .. } if *s == slot))
+            || self.func.blocks[end_bb].insts[..end_idx]
+                .iter()
+                .any(|i| matches!(i, IrInst::StoreLocal { slot: s, .. } if *s == slot))
+        {
+            return false;
+        }
+        let n = self.func.blocks.len();
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (bi, blk) in self.func.blocks.iter().enumerate() {
+            blk.term.for_each_succ(|bid| {
+                if let Some(&vbid) = self.bb_map.get(&bid)
+                    && (vbid.0 as usize) < n
+                {
+                    preds[vbid.0 as usize].push(bi);
+                }
+            });
+        }
+        let mut can_reach_end = vec![false; n];
+        let mut bstack = vec![end_bb];
+        can_reach_end[end_bb] = true;
+        while let Some(b) = bstack.pop() {
+            for &p in &preds[b] {
+                if p != start_bb && !can_reach_end[p] {
+                    can_reach_end[p] = true;
+                    bstack.push(p);
+                }
+            }
+        }
+        let mut visited = vec![false; n];
+        let mut fstack: Vec<usize> = Vec::new();
+        let push_succs = |bb_i: usize, stack: &mut Vec<usize>, visited: &mut [bool]| {
+            self.func.blocks[bb_i].term.for_each_succ(|bid| {
+                if let Some(&vbid) = self.bb_map.get(&bid) {
+                    let pos = vbid.0 as usize;
+                    if pos < n && pos != start_bb && can_reach_end[pos] && !visited[pos] {
+                        visited[pos] = true;
+                        stack.push(pos);
+                    }
+                }
+            });
+        };
+        push_succs(start_bb, &mut fstack, &mut visited);
+        while let Some(b) = fstack.pop() {
+            if b == end_bb {
+                continue;
+            }
+            if self.func.blocks[b]
+                .insts
+                .iter()
+                .any(|i| matches!(i, IrInst::StoreLocal { slot: s, .. } if *s == slot))
+            {
+                return false;
+            }
+            push_succs(b, &mut fstack, &mut visited);
+        }
+        true
+    }
+
+    fn same_port_base(&self, a: ValueId, b: ValueId) -> bool {
+        if a == b {
+            return true;
+        }
+        if let (
+            Some((a_bb, a_idx, IrInst::LoadLocal { slot: sa, .. })),
+            Some((b_bb, b_idx, IrInst::LoadLocal { slot: sb, .. })),
+        ) = (self.find_mir_val_def(a), self.find_mir_val_def(b))
+            && sa == sb
+            && self.port_local_unmodified_between(*sa, a_bb, a_idx, b_bb, b_idx)
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Returns `Some(delta)` in `{-1, 0, +1}` if `target == prev + delta (mod 256)` (#936).
+    fn port_val_delta(&self, target: ValueId, prev: ValueId) -> Option<i8> {
+        let t = self.peel_port_val(target);
+        let p = self.peel_port_val(prev);
+        if self.same_port_base(t, p) {
+            return Some(0);
+        }
+        let check_add_const = |v: ValueId, base: ValueId| -> Option<i8> {
+            let (_, _, def) = self.find_mir_val_def(v)?;
+            let IrInst::BinOp { op, lhs, rhs, .. } = *def else {
+                return None;
+            };
+            let lhs_p = self.peel_port_val(lhs);
+            let rhs_p = self.peel_port_val(rhs);
+            let const_of = |cid: ValueId| -> Option<i64> {
+                match self.vals.get(&cid) {
+                    Some(ValBinding::Const8(b)) => Some(i64::from(*b)),
+                    Some(ValBinding::Const16(w)) => Some(i64::from(*w)),
+                    _ => self.find_mir_val_def(cid).and_then(|(_, _, i)| match *i {
+                        IrInst::ConstInt { val, .. } => Some(val),
+                        _ => None,
+                    }),
+                }
+            };
+            match op {
+                IrBinOp::Add => {
+                    let c = if self.same_port_base(lhs_p, base) {
+                        const_of(rhs)?
+                    } else if self.same_port_base(rhs_p, base) {
+                        const_of(lhs)?
+                    } else {
+                        return None;
+                    };
+                    match (c & 0xFF) as u8 {
+                        1 => Some(1),
+                        0xFF => Some(-1),
+                        _ => None,
+                    }
+                }
+                IrBinOp::Sub if self.same_port_base(lhs_p, base) => {
+                    let c = const_of(rhs)?;
+                    match (c & 0xFF) as u8 {
+                        1 => Some(-1),
+                        0xFF => Some(1),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        };
+        if let Some(d) = check_add_const(t, p) {
+            return Some(d);
+        }
+        check_add_const(p, t).map(|d| -d)
+    }
+
     pub(super) fn emit_scale_index_val(
         &mut self,
         index: ValueId,
@@ -772,6 +1005,57 @@ impl<'a> IselCtx<'a> {
         } else {
             self.emit_scale_index_non_pow2(idx16, elem_size, insts)
         }
+    }
+
+    pub(super) fn emit_ix_static_elem_addr_from_vreg(
+        &mut self,
+        ise: &crate::analysis::IxStaticElem,
+        idx_v: VReg,
+        insts: &mut Vec<VmirInst>,
+    ) -> Option<VReg> {
+        if ise.elem_size == 0 {
+            let dst = self.vmir.new_vreg(RegClass::Ptr16);
+            insts.push(VmirInst::Const16 {
+                dst,
+                val: self.global_sym(ise.global, ise.base_offset as i16),
+            });
+            return Some(dst);
+        }
+        let max_idx = u32::from(ise.len).checked_sub(1);
+        let scaled = if self.use_small_u8_scale(ise.elem_size, max_idx) {
+            let idx8 = match self.vmir.vregs[idx_v.0 as usize].width {
+                VRegWidth::W8 => idx_v,
+                VRegWidth::W16 => self.emit_pair_split(idx_v, insts).1,
+            };
+            let off8 = self.emit_mul_u8_const(idx8, ise.elem_size as u8, insts);
+            let hi = self.sp_const8(RegClass::Gpr8, 0, insts);
+            self.sp_pair_join(hi, off8, insts)
+        } else {
+            let idx16 = match self.vmir.vregs[idx_v.0 as usize].width {
+                VRegWidth::W8 => {
+                    let hi = self.sp_const8(RegClass::Gpr8, 0, insts);
+                    self.sp_pair_join(hi, idx_v, insts)
+                }
+                VRegWidth::W16 => idx_v,
+            };
+            if ise.elem_size == 1 {
+                idx16
+            } else {
+                self.emit_scale_index_non_pow2(idx16, ise.elem_size, insts)?
+            }
+        };
+        let out = self.sp_mov16(RegClass::Ptr16, scaled, insts);
+        let rhs = self.vmir.new_vreg(RegClass::BcDe16);
+        insts.push(VmirInst::Const16 {
+            dst: rhs,
+            val: self.global_sym(ise.global, ise.base_offset as i16),
+        });
+        insts.push(VmirInst::Add16 {
+            dst: out,
+            lhs: out,
+            rhs,
+        });
+        Some(out)
     }
 
     fn try_emit_page_aligned_index(
@@ -2133,11 +2417,12 @@ impl<'a> IselCtx<'a> {
                             VRegWidth::W8,
                         )
                     } else {
-                        let lo = self.sp_load_ind8(RegClass::Gpr8, slot_ptr, insts);
-                        let ptr1 = self.sp_inc16(RegClass::Ptr16, slot_ptr, insts);
-                        let hi = self.sp_load_ind8(RegClass::Gpr8, ptr1, insts);
                         let v16 = self.vmir.new_vreg(RegClass::Gpr16);
-                        insts.push(VmirInst::PairJoin { dst: v16, hi, lo });
+                        insts.push(VmirInst::LoadInd16 {
+                            dst: v16,
+                            base: slot_ptr,
+                            disp: 0,
+                        });
                         (v16, VRegWidth::W16)
                     };
                     let out_b = self.vals.get(&out_addr)?.clone();

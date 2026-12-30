@@ -17,6 +17,7 @@ fn tighten_class(func: &mut VmirFunction, v: VReg, req: RegClass) {
 pub(super) fn enforce_inst_operand_classes(func: &mut VmirFunction, cfg: &RegAllocConfig) {
     let mut updates: Vec<(VReg, RegClass)> = Vec::new();
     let mut port_updates: Vec<(VReg, RegClass)> = Vec::new();
+    let mut store_ind16_srcs: Vec<(VReg, VReg, i8)> = Vec::new();
     for &(v, loc) in &func.entry_params {
         match loc {
             PhysLoc::Reg8(r) => updates.push((v, RegClass::Fixed8(r))),
@@ -105,13 +106,27 @@ pub(super) fn enforce_inst_operand_classes(func: &mut VmirFunction, cfg: &RegAll
                         }
                     }
                 }
-                VmirInst::LoadInd16 { dst, base, .. } => {
+                VmirInst::LoadInd16 { dst, base, disp } => {
                     updates.push((dst, RegClass::Gpr16));
-                    updates.push((base, RegClass::Index16));
+                    updates.push((
+                        base,
+                        if disp != 0 {
+                            RegClass::Index16
+                        } else {
+                            RegClass::Ptr16
+                        },
+                    ));
                 }
-                VmirInst::StoreInd16 { base, src, .. } => {
-                    updates.push((src, RegClass::Gpr16));
-                    updates.push((base, RegClass::Index16));
+                VmirInst::StoreInd16 { base, disp, src } => {
+                    updates.push((
+                        base,
+                        if disp != 0 {
+                            RegClass::Index16
+                        } else {
+                            RegClass::Ptr16
+                        },
+                    ));
+                    store_ind16_srcs.push((base, src, disp));
                 }
                 VmirInst::Add16 { dst, lhs, rhs } => {
                     let dst_cls = if cfg.has_index_regs {
@@ -173,6 +188,22 @@ pub(super) fn enforce_inst_operand_classes(func: &mut VmirFunction, cfg: &RegAll
     for (v, req) in port_updates {
         tighten_class(func, v, req);
     }
+    for (base, src, disp) in store_ind16_srcs {
+        let base_is_index = disp != 0
+            || matches!(
+                func.vregs[base.0 as usize].class,
+                RegClass::Index16 | RegClass::Fixed16(PhysReg16::IX | PhysReg16::IY)
+            );
+        tighten_class(
+            func,
+            src,
+            if base_is_index {
+                RegClass::Gpr16
+            } else {
+                RegClass::BcDe16
+            },
+        );
+    }
 
     // Decouple any operand whose tightened class is still disjoint from an instruction's required
     // class (e.g. a struct pointer used both in `(ix+d)` and in `PairSplit`/`StoreInd16`).
@@ -192,19 +223,48 @@ pub(super) fn enforce_inst_operand_classes(func: &mut VmirFunction, cfg: &RegAll
                 .class
                 .intersect(RegClass::Index16)
                 .is_none(),
-            VmirInst::LoadInd16 { base, .. } => func.vregs[base.0 as usize]
-                .class
-                .intersect(RegClass::Index16)
-                .is_none(),
-            VmirInst::StoreInd16 { base, src, .. } => {
+            VmirInst::LoadInd16 { dst, base, disp } => {
+                let base_req = if disp != 0 {
+                    RegClass::Index16
+                } else {
+                    RegClass::Ptr16
+                };
                 func.vregs[base.0 as usize]
                     .class
-                    .intersect(RegClass::Index16)
+                    .intersect(base_req)
                     .is_none()
-                    || func.vregs[src.0 as usize]
+                    || func.vregs[dst.0 as usize]
                         .class
                         .intersect(RegClass::Gpr16)
                         .is_none()
+            }
+            VmirInst::StoreInd16 { base, disp, src } => {
+                let base_req = if disp != 0 {
+                    RegClass::Index16
+                } else {
+                    RegClass::Ptr16
+                };
+                let base_needs = func.vregs[base.0 as usize]
+                    .class
+                    .intersect(base_req)
+                    .is_none();
+                let base_is_index = disp != 0
+                    || (!base_needs
+                        && matches!(
+                            func.vregs[base.0 as usize].class,
+                            RegClass::Index16 | RegClass::Fixed16(PhysReg16::IX | PhysReg16::IY)
+                        ));
+                let src_req = if base_is_index {
+                    RegClass::Gpr16
+                } else {
+                    RegClass::BcDe16
+                };
+                base_needs
+                    || func.vregs[src.0 as usize]
+                        .class
+                        .intersect(src_req)
+                        .is_none()
+                    || (!base_is_index && src == base)
             }
             VmirInst::PairSplit { src, .. } => func.vregs[src.0 as usize]
                 .class
@@ -268,41 +328,76 @@ pub(super) fn enforce_inst_operand_classes(func: &mut VmirFunction, cfg: &RegAll
                     });
                     *base = tmp;
                 }
-                VmirInst::LoadInd16 { base, .. }
+                VmirInst::LoadInd16 { dst, base, disp } => {
+                    let base_req = if *disp != 0 {
+                        RegClass::Index16
+                    } else {
+                        RegClass::Ptr16
+                    };
                     if func.vregs[base.0 as usize]
                         .class
-                        .intersect(RegClass::Index16)
-                        .is_none() =>
-                {
-                    let orig = *base;
-                    let tmp = func.new_vreg(RegClass::Index16);
-                    new_insts.push(VmirInst::Mov16 {
-                        dst: tmp,
-                        src: orig,
-                    });
-                    *base = tmp;
-                }
-                VmirInst::StoreInd16 { base, src, .. } => {
-                    if func.vregs[base.0 as usize]
-                        .class
-                        .intersect(RegClass::Index16)
+                        .intersect(base_req)
                         .is_none()
                     {
                         let orig = *base;
-                        let tmp = func.new_vreg(RegClass::Index16);
+                        let tmp = func.new_vreg(base_req);
                         new_insts.push(VmirInst::Mov16 {
                             dst: tmp,
                             src: orig,
                         });
                         *base = tmp;
                     }
-                    if func.vregs[src.0 as usize]
+                    if func.vregs[dst.0 as usize]
                         .class
                         .intersect(RegClass::Gpr16)
                         .is_none()
                     {
-                        let orig = *src;
+                        let orig = *dst;
                         let tmp = func.new_vreg(RegClass::Gpr16);
+                        *dst = tmp;
+                        post_inst = Some(VmirInst::Mov16 {
+                            dst: orig,
+                            src: tmp,
+                        });
+                    }
+                }
+                VmirInst::StoreInd16 { base, disp, src } => {
+                    let base_req = if *disp != 0 {
+                        RegClass::Index16
+                    } else {
+                        RegClass::Ptr16
+                    };
+                    if func.vregs[base.0 as usize]
+                        .class
+                        .intersect(base_req)
+                        .is_none()
+                    {
+                        let orig = *base;
+                        let tmp = func.new_vreg(base_req);
+                        new_insts.push(VmirInst::Mov16 {
+                            dst: tmp,
+                            src: orig,
+                        });
+                        *base = tmp;
+                    }
+                    let base_is_index = *disp != 0
+                        || matches!(
+                            func.vregs[base.0 as usize].class,
+                            RegClass::Index16 | RegClass::Fixed16(PhysReg16::IX | PhysReg16::IY)
+                        );
+                    let src_req = if base_is_index {
+                        RegClass::Gpr16
+                    } else {
+                        RegClass::BcDe16
+                    };
+                    if func.vregs[src.0 as usize]
+                        .class
+                        .intersect(src_req)
+                        .is_none()
+                        || (!base_is_index && *src == *base)
+                    {
+                        let orig = *src;
+                        let tmp = func.new_vreg(src_req);
                         new_insts.push(VmirInst::Mov16 {
                             dst: tmp,
                             src: orig,

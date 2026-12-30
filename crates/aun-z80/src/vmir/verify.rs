@@ -428,15 +428,20 @@ fn verify_inst(
                 ));
             }
             if check_allocated {
-                if !matches!(
-                    func.allocated.get(base),
-                    Some(PhysLoc::Reg16(PhysReg16::IX | PhysReg16::IY))
-                ) {
-                    errs.push(format!(
-                        "{}: {ctx}: LoadInd16 requires IX/IY base (no hidden HL mutation), got {:?}",
-                        func.name,
-                        func.allocated.get(base)
-                    ));
+                match func.allocated.get(base) {
+                    Some(PhysLoc::Reg16(PhysReg16::IX | PhysReg16::IY)) => {}
+                    Some(PhysLoc::Reg16(PhysReg16::HL | PhysReg16::HLAlt)) => {
+                        if *disp != 0 {
+                            errs.push(format!(
+                                "{}: {ctx}: LoadInd16 via HL/HL' cannot have non-zero disp {disp}",
+                                func.name
+                            ));
+                        }
+                    }
+                    other => errs.push(format!(
+                        "{}: {ctx}: LoadInd16 requires IX/IY (or HL/HL' with disp==0) base, got {:?}",
+                        func.name, other
+                    )),
                 }
                 if !matches!(func.allocated.get(dst), Some(PhysLoc::Reg16(r)) if r.halves().is_some())
                 {
@@ -458,22 +463,33 @@ fn verify_inst(
                 ));
             }
             if check_allocated {
-                if !matches!(
-                    func.allocated.get(base),
-                    Some(PhysLoc::Reg16(PhysReg16::IX | PhysReg16::IY))
-                ) {
-                    errs.push(format!(
-                        "{}: {ctx}: StoreInd16 requires IX/IY base (no hidden HL mutation), got {:?}",
-                        func.name,
-                        func.allocated.get(base)
-                    ));
+                let b = func.allocated.get(base);
+                let s = func.allocated.get(src);
+                match b {
+                    Some(PhysLoc::Reg16(PhysReg16::IX | PhysReg16::IY)) => {}
+                    Some(PhysLoc::Reg16(PhysReg16::HL | PhysReg16::HLAlt)) => {
+                        if *disp != 0 {
+                            errs.push(format!(
+                                "{}: {ctx}: StoreInd16 via HL/HL' cannot have non-zero disp {disp}",
+                                func.name
+                            ));
+                        }
+                        if s == b {
+                            errs.push(format!(
+                                "{}: {ctx}: StoreInd16 via HL/HL' cannot use same pair {:?} as src",
+                                func.name, s
+                            ));
+                        }
+                    }
+                    other => errs.push(format!(
+                        "{}: {ctx}: StoreInd16 requires IX/IY (or HL/HL' with disp==0) base, got {:?}",
+                        func.name, other
+                    )),
                 }
-                if !matches!(func.allocated.get(src), Some(PhysLoc::Reg16(r)) if r.halves().is_some())
-                {
+                if !matches!(s, Some(PhysLoc::Reg16(r)) if r.halves().is_some()) {
                     errs.push(format!(
                         "{}: {ctx}: StoreInd16 src must be GPR pair with halves, got {:?}",
-                        func.name,
-                        func.allocated.get(src)
+                        func.name, s
                     ));
                 }
             }
