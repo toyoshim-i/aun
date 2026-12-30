@@ -1190,6 +1190,18 @@ impl<'a> Codegen<'a> {
             }
         }
 
+        if !is_rte_isr
+            && f.blocks.len() == 1
+            && matches!(f.blocks[0].insts.last(), Some(IrInst::InlineAsm(_)))
+        {
+            let saved: Vec<_> = ALL_CALLEE_SAVED
+                .into_iter()
+                .filter(|r| abi_touches.contains_key(r))
+                .collect();
+            if self.try_forward_asm(fid, &param_locs, &saved) {
+                return Ok(());
+            }
+        }
         blocked_regs.extend(abi_touches.keys().copied());
         let field_chains = regalloc::collect_field_chains(f);
         let caller_areg_pool: [&'static str; 2] = ["a3", "a2"];

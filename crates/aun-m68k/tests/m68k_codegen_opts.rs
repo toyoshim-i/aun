@@ -1715,3 +1715,58 @@ fn ctz_and_boolean_branch_on_x68000() {
         out.asm_listing
     );
 }
+
+#[test]
+fn asm_parameter_forwarding_and_big_endian_bit_updates() {
+    let src = r#"
+ target x68000 : m68k {
+    space Ram @ 0x000000..0x1FFFFF;
+    stack UserStack @ 0x000000..0x003FFF;
+ }
+ #[inline(never)]
+ fn write_sum(a:u32,b:u32,c:u32,d:u32){
+    unsafe { asm!("add.l d1, d0\nadd.l d2, d0\nadd.l d3, d0\nmove.l d0, $00FF8000",in("d0") a,in("d1") b,in("d2") c,in("d3") d,clobbers(d0)); }
+ }
+ #[inline(never)]
+ fn update(p:&mut u32){ *p=*p | 0x80000000u32; *p=*p ^ 0x100u32; *p=*p & 0xFFFFFFFEu32; }
+ #[inline(never)]
+ fn flip(p:&mut u32){*p=*p ^ 0x100u32;}
+ pub fn main()->u16{
+    write_sum(1u32,2u32,3u32,4u32);
+    let mut x:u32=3u32;
+    update(&mut x);
+    if x!=0x80000102u32{return 1u16;}
+    flip(&mut x);
+    if x!=0x80000002u32{return 2u16;}
+    0u16
+ }
+ "#;
+    let p = aun_front::compile_str(0, src).unwrap();
+    let mut opts = CompileOptions::release();
+    opts.x68k_exec = true;
+    opts.code_origin = 0;
+    let out = compile_m68k(&p, opts).unwrap();
+    let w = out
+        .asm_listing
+        .split("__fn_write_sum:")
+        .nth(1)
+        .unwrap()
+        .split("    rts")
+        .next()
+        .unwrap();
+    assert_eq!(w.matches("(a5)").count(), 1, "{w}");
+    assert!(
+        w.contains("move.l d3, -(sp)") && w.contains("move.l (sp)+, d3"),
+        "{w}"
+    );
+    let a = &out.asm_listing;
+    assert!(
+        a.contains("bset #31,") && a.contains("bchg #0, 2(") && a.contains("bclr #0,"),
+        "{a}"
+    );
+    let mut vm = M68kVm::new();
+    vm.load_x68k_x(out.x68k_x.as_ref().unwrap(), 0x10000)
+        .unwrap();
+    assert_eq!(vm.run(100000), StopReason::DosExit(0));
+    assert_eq!(vm.read32(0xff8000), 10);
+}

@@ -224,6 +224,7 @@ fn specialize_call_contexts_impl(
                 return local_sites;
             }
             let caller_is_speed = program.fn_opt_goal(caller.id) == OptGoal::Speed;
+            let cold = crate::cfg::hinted_cold_blocks(caller);
             let mut consts: HashMap<ValueId, ConstArg> = HashMap::new();
             for bb in &caller.blocks {
                 for inst in &bb.insts {
@@ -249,7 +250,8 @@ fn specialize_call_contexts_impl(
                     let callee_id = *cid as usize;
                     if callee_id >= orig_fn_count
                         || sensitive_by_fn[callee_id].is_empty()
-                        || (!explicit_by_fn[callee_id] && !caller_is_speed)
+                        || (!explicit_by_fn[callee_id]
+                            && (!caller_is_speed || caller.is_cold || cold.contains(&bb.id)))
                     {
                         continue;
                     }
@@ -1547,6 +1549,26 @@ mod tests {
             created_size, 0,
             "size mode must suppress specialization clones"
         );
+    }
+
+    #[test]
+    fn cold_caller_only_specializes_explicit_requests() {
+        let mut prog = IrProgram {
+            functions: vec![make_branching_callee(), make_caller()],
+            opt_goal: OptGoal::Speed,
+            ..Default::default()
+        };
+        prog.functions[1].is_cold = true;
+        assert_eq!(
+            specialize_call_contexts(&mut prog, &OptConfig::default()),
+            0
+        );
+        prog.functions[0].specialize_params = vec![0];
+        assert_eq!(
+            specialize_call_contexts(&mut prog, &OptConfig::default()),
+            2
+        );
+        verify_program(&prog).unwrap();
     }
 
     #[test]

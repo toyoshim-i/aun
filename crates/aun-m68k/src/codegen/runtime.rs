@@ -584,6 +584,78 @@ impl Codegen<'_> {
         }
     }
 
+    /// A straight-through wrapper has no live MIR temporaries across the asm.
+    /// Forward full-width register arguments and read extra parameters directly
+    /// from their incoming slots. Reject permutations requiring parallel moves.
+    pub(super) fn try_forward_asm(
+        &mut self,
+        fid: u32,
+        locs: &[IndirectArgLoc],
+        saved: &[&'static str],
+    ) -> bool {
+        use aun_ir::{IrInst, Terminator};
+        let f = &self.program.functions[fid as usize];
+        let [bb] = f.blocks.as_slice() else {
+            return false;
+        };
+        let [loads @ .., IrInst::InlineAsm(asm)] = bb.insts.as_slice() else {
+            return false;
+        };
+        if loads.is_empty() || loads.len() != asm.inputs.len() || !asm.outputs.is_empty() {
+            return false;
+        }
+        match (&bb.term, &asm.dst) {
+            (Terminator::Return(None), None) => {}
+            (Terminator::Return(Some(v)), Some((reg, dst, ty)))
+                if v == dst
+                    && reg.eq_ignore_ascii_case("d0")
+                    && type_size(self.program, ty) == 4 => {}
+            _ => return false,
+        }
+        let mut params = std::collections::HashMap::new();
+        for inst in loads {
+            let IrInst::LoadLocal { dst, slot, ty } = inst else {
+                return false;
+            };
+            if *slot as usize >= locs.len() || type_size(self.program, ty) != 4 {
+                return false;
+            }
+            params.insert(*dst, *slot);
+        }
+        let mut incoming = Vec::new();
+        let mut used = std::collections::HashSet::new();
+        for (reg, v, ty) in &asm.inputs {
+            let Some(&slot) = params.get(v) else {
+                return false;
+            };
+            let r = reg.to_ascii_lowercase();
+            if type_size(self.program, ty) != 4
+                || !matches!(r.as_bytes(), [b'd', b'0'..=b'7'])
+                || !used.insert(r.clone())
+            {
+                return false;
+            }
+            match locs[slot as usize] {
+                IndirectArgLoc::Reg(src) if src == r => {}
+                IndirectArgLoc::Stack { size: 4, .. } => incoming.push((slot, r)),
+                _ => return false,
+            }
+        }
+        super::shrink_wrap::emit_save_regs(&mut self.asm, saved);
+        let _ = writeln!(self.asm, "{}_bb{}:", fn_label(self.program, fid), bb.id);
+        for (slot, r) in incoming {
+            let ea = self.fmt_bss_ea(self.slot_addr(fid, slot));
+            let _ = writeln!(self.asm, "    move.l {ea}, {r}");
+        }
+        let mut body = asm.clone();
+        body.inputs.clear();
+        body.dst = None;
+        self.emit_inline_asm(fid, &body);
+        super::shrink_wrap::emit_restore_regs(&mut self.asm, saved);
+        let _ = writeln!(self.asm, "    rts");
+        true
+    }
+
     pub(super) fn emit_inline_asm(&mut self, fid: u32, asm: &InlineAsmInst) {
         let InlineAsmInst {
             template,
@@ -645,8 +717,7 @@ impl Codegen<'_> {
                 reg.to_ascii_lowercase()
             };
             let sz = type_size(self.program, ty);
-            let d = self.val_addr(fid, *out_v);
-            self.emit_store_reg(&r, d, sz);
+            self.emit_store_val_from_reg(&r, fid, *out_v, sz);
         }
         if !outputs.is_empty() {
             for (_, addr_v, ty) in outputs {

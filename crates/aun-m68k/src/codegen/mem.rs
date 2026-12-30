@@ -920,6 +920,18 @@ impl Codegen<'_> {
         scratch_a: &'static str,
         scratch_d: &'static str,
     ) -> String {
+        self.ptr_ea_at(fid, addr, scratch_a, scratch_d, 0).0
+    }
+
+    // Returns the original EA and false if the extra byte offset does not fit.
+    fn ptr_ea_at(
+        &mut self,
+        fid: u32,
+        addr: ValueId,
+        scratch_a: &'static str,
+        scratch_d: &'static str,
+        extra: i8,
+    ) -> (String, bool) {
         if let Some(&fia) = self.cur_folded_index_addrs.get(&addr) {
             let base_reg = if let Some(ar) = self.addr_in_areg(fia.base) {
                 ar
@@ -971,10 +983,15 @@ impl Codegen<'_> {
                 (scratch_d, true)
             };
             let suf = if is_long { "l" } else { "w" };
-            return format!("{}({base_reg}, {idx_reg}.{suf})", fia.disp8);
+            let d = fia.disp8.checked_add(extra);
+            return (
+                format!("{}({base_reg}, {idx_reg}.{suf})", d.unwrap_or(fia.disp8)),
+                d.is_some(),
+            );
         }
         let (ptr_reg, disp) = self.resolve_ptr_base_disp_with(fid, addr, scratch_a);
-        Self::fmt_areg_disp(ptr_reg, disp)
+        let d = disp.checked_add(i16::from(extra));
+        (Self::fmt_areg_disp(ptr_reg, d.unwrap_or(disp)), d.is_some())
     }
 
     /// Resolves `addr` to `(base_areg, disp16)` for `LoadPtr`/`StorePtr`, folding any
@@ -1177,16 +1194,24 @@ impl Codegen<'_> {
                     return 0;
                 };
                 if let Some(&(c, _)) = self.fn_consts.get(&other) {
-                    let mem_ea = match target {
-                        RmwTarget::Ptr(a1) => self.resolve_ptr_ea(fid, a1, "a0", "d0"),
-                        RmwTarget::Slot(s1) => self.fmt_bss_ea(self.slot_addr(fid, s1)),
-                    };
                     let mask = match sz {
                         1 => 0xFFu32,
                         2 => 0xFFFFu32,
                         _ => 0xFFFF_FFFFu32,
                     };
                     let c32 = (c as u32) & mask;
+                    let bit_op = super::arith::single_bit_update(*op, c32, sz);
+                    let extra = bit_op.map_or(0, |(_, bit)| sz as u32 - 1 - bit / 8);
+                    let (mem_ea, fits) = match target {
+                        RmwTarget::Ptr(a) => self.ptr_ea_at(fid, a, "a0", "d0", extra as i8),
+                        RmwTarget::Slot(slot) => {
+                            (self.fmt_bss_ea(self.slot_addr(fid, slot) + extra), true)
+                        }
+                    };
+                    if fits && let Some((mn, bit)) = bit_op {
+                        let _ = writeln!(self.asm, "    {mn} #{}, {mem_ea}", bit % 8);
+                        return store_idx - ii + 1;
+                    }
                     match op {
                         aun_ir::IrBinOp::Add if (1..=8).contains(&c32) => {
                             let _ = writeln!(self.asm, "    addq.{sf} #{c32}, {mem_ea}");
@@ -1200,23 +1225,11 @@ impl Codegen<'_> {
                         aun_ir::IrBinOp::Sub => {
                             let _ = writeln!(self.asm, "    subi.{sf} #${c32:08X}, {mem_ea}");
                         }
-                        aun_ir::IrBinOp::BitOr if sz == 1 && c32.is_power_of_two() => {
-                            let bit = c32.trailing_zeros();
-                            let _ = writeln!(self.asm, "    bset #{bit}, {mem_ea}");
-                        }
                         aun_ir::IrBinOp::BitOr => {
                             let _ = writeln!(self.asm, "    ori.{sf} #${c32:08X}, {mem_ea}");
                         }
-                        aun_ir::IrBinOp::BitAnd if sz == 1 && ((!c32) & 0xFF).is_power_of_two() => {
-                            let bit = ((!c32) & 0xFF).trailing_zeros();
-                            let _ = writeln!(self.asm, "    bclr #{bit}, {mem_ea}");
-                        }
                         aun_ir::IrBinOp::BitAnd => {
                             let _ = writeln!(self.asm, "    andi.{sf} #${c32:08X}, {mem_ea}");
-                        }
-                        aun_ir::IrBinOp::BitXor if sz == 1 && c32.is_power_of_two() => {
-                            let bit = c32.trailing_zeros();
-                            let _ = writeln!(self.asm, "    bchg #{bit}, {mem_ea}");
                         }
                         aun_ir::IrBinOp::BitXor => {
                             let _ = writeln!(self.asm, "    eori.{sf} #${c32:08X}, {mem_ea}");

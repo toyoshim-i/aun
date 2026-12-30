@@ -487,6 +487,38 @@ impl Cfg {
     }
 }
 
+/// Blocks that cannot be reached without taking an explicitly unlikely edge.
+/// A shared continuation stays warm if any unhinted or likely path reaches it.
+pub(crate) fn hinted_cold_blocks(f: &IrFunction) -> HashSet<BlockId> {
+    if f.branch_hints.is_empty() || f.blocks.is_empty() {
+        return HashSet::new();
+    }
+    let by_id: HashMap<_, _> = f.blocks.iter().map(|b| (b.id, b)).collect();
+    let mut cold: HashSet<_> = by_id.keys().copied().collect();
+    let mut work = vec![f.blocks[0].id];
+    while let Some(id) = work.pop() {
+        if !cold.remove(&id) {
+            continue;
+        }
+        let term = &by_id[&id].term;
+        if let (
+            Terminator::Branch {
+                then_bb, else_bb, ..
+            },
+            Some(hint),
+        ) = (term, f.branch_hints.get(&id))
+        {
+            work.push(match hint {
+                BranchHint::Likely => *then_bb,
+                BranchHint::Unlikely => *else_bb,
+            });
+        } else {
+            term.for_each_succ(|succ| work.push(succ));
+        }
+    }
+    cold
+}
+
 /// Computes a greedy trace-based basic-block emission order that places the hot
 /// non-exit continuation immediately after each branch so taken branches become
 /// 0-cycle fallthroughs (#327).
@@ -1020,8 +1052,11 @@ mod tests {
         ]);
         // Without hint, side-arm bb1 is deferred after continuation bb2.
         assert_eq!(compute_bb_emit_order(&func), vec![0, 2, 1]);
+        func.branch_hints.insert(0, BranchHint::Unlikely);
+        assert_eq!(hinted_cold_blocks(&func), HashSet::from([1]));
         // With Likely hint on bb0, then_bb (bb1) comes first.
         func.branch_hints.insert(0, BranchHint::Likely);
+        assert!(hinted_cold_blocks(&func).is_empty());
         assert_eq!(compute_bb_emit_order(&func), vec![0, 1, 2]);
     }
 }

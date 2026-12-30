@@ -1754,6 +1754,7 @@ fn inline_functions_with_cost_model_impl(
                 return None;
             }
             let caller_cost = fn_inst_cost_with(caller_fn, cost_model);
+            let cold = crate::cfg::hinted_cold_blocks(caller_fn);
             let mut best: Option<InlineCandidate> = None;
             for (bi, bb) in caller_fn.blocks.iter().enumerate() {
                 let is_hot_site = hot_info.loop_bbs[caller_idx].contains(&bb.id)
@@ -1799,6 +1800,14 @@ fn inline_functions_with_cost_model_impl(
                     let callee_is_leaf = snapshot_is_leaf[callee_idx];
                     let count = call_counts[callee_idx];
                     let hot_count = hot_call_counts[callee_idx];
+                    // Avoid growing a cold path inside a hot caller. Keep tiny
+                    // leaves and explicit requests eligible under the usual budgets.
+                    if cold.contains(&bb.id)
+                        && callee.inline_hint == InlineHint::Auto
+                        && !(callee_is_leaf && callee_cost <= policy.max_tiny_leaf_insts)
+                    {
+                        continue;
+                    }
                     if !should_inline_site(
                         program,
                         caller_fn,

@@ -9,6 +9,36 @@ use aun_ir::{
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
+/// Bit instructions on memory always operate on a single byte, while
+/// register operands use all 32 bits.
+pub(super) fn single_bit_update(op: IrBinOp, c: u32, sz: u16) -> Option<(&'static str, u32)> {
+    let mask = u32::MAX >> (32 - sz * 8);
+    let (mn, bits) = match op {
+        IrBinOp::BitOr => ("bset", c),
+        IrBinOp::BitAnd => ("bclr", !c),
+        IrBinOp::BitXor => ("bchg", c),
+        _ => return None,
+    };
+    let bits = bits & mask;
+    bits.is_power_of_two().then(|| (mn, bits.trailing_zeros()))
+}
+
+fn emit_logic_imm(out: &mut String, op: IrBinOp, c: u32, sz: u16, acc: &str) {
+    if sz == 4
+        && let Some((mn, bit)) = single_bit_update(op, c, sz)
+    {
+        let _ = writeln!(out, "    {mn} #{bit}, {acc}");
+    } else {
+        let mn = match op {
+            IrBinOp::BitOr => "ori",
+            IrBinOp::BitAnd => "andi",
+            IrBinOp::BitXor => "eori",
+            _ => unreachable!(),
+        };
+        let _ = writeln!(out, "    {mn}.{} #${c:08X}, {acc}", sz_suf(sz));
+    }
+}
+
 /// Flips a relational comparison operator when commuting `(lhs, rhs) -> (rhs, lhs)`.
 fn flip_cmp_op(op: IrBinOp) -> IrBinOp {
     match op {
@@ -1162,13 +1192,13 @@ impl Codegen<'_> {
                         let _ = writeln!(self.asm, "    subi.{sf} #${rc32:08X}, {acc}");
                     }
                     IrBinOp::BitAnd => {
-                        let _ = writeln!(self.asm, "    andi.{sf} #${rc32:08X}, {acc}");
+                        emit_logic_imm(&mut self.asm, IrBinOp::BitAnd, rc32, sz, acc);
                     }
                     IrBinOp::BitOr => {
-                        let _ = writeln!(self.asm, "    ori.{sf} #${rc32:08X}, {acc}");
+                        emit_logic_imm(&mut self.asm, IrBinOp::BitOr, rc32, sz, acc);
                     }
                     IrBinOp::BitXor => {
-                        let _ = writeln!(self.asm, "    eori.{sf} #${rc32:08X}, {acc}");
+                        emit_logic_imm(&mut self.asm, IrBinOp::BitXor, rc32, sz, acc);
                     }
                     _ => unreachable!(),
                 }
@@ -1689,7 +1719,7 @@ impl Codegen<'_> {
                     let _ = writeln!(self.asm, "    subi.{sf} #${rc32:08X}, {acc}");
                 }
                 IrBinOp::BitAnd => {
-                    let _ = writeln!(self.asm, "    andi.{sf} #${rc32:08X}, {acc}");
+                    emit_logic_imm(&mut self.asm, IrBinOp::BitAnd, rc32, sz, acc);
                     if preserve_zext_mask
                         && acc == dst_reg
                         && let Some(dv) = dst_val
@@ -1701,10 +1731,10 @@ impl Codegen<'_> {
                     }
                 }
                 IrBinOp::BitOr => {
-                    let _ = writeln!(self.asm, "    ori.{sf} #${rc32:08X}, {acc}");
+                    emit_logic_imm(&mut self.asm, IrBinOp::BitOr, rc32, sz, acc);
                 }
                 IrBinOp::BitXor => {
-                    let _ = writeln!(self.asm, "    eori.{sf} #${rc32:08X}, {acc}");
+                    emit_logic_imm(&mut self.asm, IrBinOp::BitXor, rc32, sz, acc);
                 }
                 _ => unreachable!(),
             }
@@ -1828,10 +1858,10 @@ impl Codegen<'_> {
                             let _ = writeln!(self.asm, "    subi.{sf} #${rc32:08X}, d0");
                         }
                         IrBinOp::BitAnd => {
-                            let _ = writeln!(self.asm, "    andi.{sf} #${rc32:08X}, d0");
+                            emit_logic_imm(&mut self.asm, IrBinOp::BitAnd, rc32, sz, "d0");
                         }
                         _ => {
-                            let _ = writeln!(self.asm, "    ori.{sf} #${rc32:08X}, d0");
+                            emit_logic_imm(&mut self.asm, IrBinOp::BitOr, rc32, sz, "d0");
                         }
                     }
                 } else {
@@ -1848,7 +1878,7 @@ impl Codegen<'_> {
             IrBinOp::BitXor => {
                 let _ = writeln!(self.asm, "    move.{sf} {l_ea}, d0");
                 if let Some(&(rc, _)) = self.fn_consts.get(&rhs) {
-                    let _ = writeln!(self.asm, "    eori.{sf} #${:08X}, d0", rc as u32);
+                    emit_logic_imm(&mut self.asm, IrBinOp::BitXor, rc as u32, sz, "d0");
                 } else if let Some(rr) = self.val_reg(rhs) {
                     let _ = writeln!(self.asm, "    eor.{sf} {rr}, d0");
                 } else {
