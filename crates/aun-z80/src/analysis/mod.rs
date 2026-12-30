@@ -128,6 +128,8 @@ pub struct ByteCopyLoop {
 /// Per-function static Z80 backend facts derived solely from `IrProgram` + `IrFunction`.
 #[derive(Debug, Clone)]
 pub struct FnAnalysis {
+    /// Bank switch site -> resident helper and optional folded dynamic-bank store index.
+    pub(crate) bank_calls: HashMap<(aun_ir::BlockId, usize), (String, Option<usize>)>,
     pub is_leaf: bool,
     pub is_loop_hot: bool,
     pub has_inline_asm: bool,
@@ -990,6 +992,7 @@ impl ProgramAnalysis {
             };
             let is_abs_i16_leaf = detect_abs_i16_leaf(func);
             fns.push(FnAnalysis {
+                bank_calls: HashMap::new(),
                 extra_reg_params,
                 is_leaf,
                 is_loop_hot,
@@ -1762,6 +1765,15 @@ impl ProgramAnalysis {
             let truthy_only_params =
                 compute_truthy_only_params(program, &addr_taken_fns, &machine_method_fns);
 
+            crate::codegen::runtime::plan_bank_helpers(
+                program,
+                opts.code_origin,
+                |fid, bid, idx, store, sym| {
+                    fns[fid as usize]
+                        .bank_calls
+                        .insert((bid, idx), (sym.to_owned(), store));
+                },
+            );
             let mut analysis = Self {
                 fns,
                 fn_clobbers,

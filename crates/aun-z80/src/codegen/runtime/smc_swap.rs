@@ -1300,6 +1300,15 @@ pub(in crate::codegen) fn collect_shared_bank_helpers(
     program: &IrProgram,
     code_origin: u16,
 ) -> std::collections::HashMap<BankHelperKey, SharedBankHelper> {
+    plan_bank_helpers(program, code_origin, |_, _, _, _, _| {})
+}
+
+pub(crate) fn plan_bank_helpers(
+    program: &IrProgram,
+    code_origin: u16,
+    mut record: impl FnMut(u32, BlockId, usize, Option<usize>, &str),
+) -> HashMap<BankHelperKey, SharedBankHelper> {
+    let mut sites = Vec::new();
     let mut out = std::collections::HashMap::new();
     let Some(target) = &program.target else {
         return out;
@@ -1369,9 +1378,13 @@ pub(in crate::codegen) fn collect_shared_bank_helpers(
                         .is_none_or(|g| code_origin >= g.start && code_origin <= g.end);
                     if !resident_in_window {
                         let site_dyn = dyn_bank_gids.get(group).and_then(|&dgid| {
-                            let next = bb.insts[(idx + 1)..].iter().find(|ni| {
-                                !matches!(ni, IrInst::AddrGlobal { .. } | IrInst::ConstInt { .. })
-                            })?;
+                            let (offset, next) =
+                                bb.insts[(idx + 1)..].iter().enumerate().find(|(_, ni)| {
+                                    !matches!(
+                                        ni,
+                                        IrInst::AddrGlobal { .. } | IrInst::ConstInt { .. }
+                                    )
+                                })?;
                             if let IrInst::StorePtr {
                                 addr,
                                 val,
@@ -1382,12 +1395,27 @@ pub(in crate::codegen) fn collect_shared_bank_helpers(
                                 && let Some(&v) = const_ints.get(val)
                                 && (0..=255).contains(&v)
                             {
-                                Some((dgid, v as u8))
+                                Some(((dgid, v as u8), idx + 1 + offset))
                             } else {
                                 None
                             }
                         });
-                        let k = BankHelperKey::new(is_enter, group, banks, di_or_ei, site_dyn);
+                        let k = BankHelperKey::new(
+                            is_enter,
+                            group,
+                            banks,
+                            di_or_ei,
+                            site_dyn.map(|(store, _)| store),
+                        );
+                        if func.cycle_budget.is_none() {
+                            sites.push((
+                                func.id,
+                                bb.id,
+                                idx,
+                                site_dyn.map(|(_, pos)| pos),
+                                k.clone(),
+                            ));
+                        }
                         if func.is_hot {
                             hot_keys.insert(k.clone());
                         }
@@ -1418,6 +1446,11 @@ pub(in crate::codegen) fn collect_shared_bank_helpers(
                     has_hot_caller,
                 },
             );
+        }
+    }
+    for (fid, bid, idx, store, key) in sites {
+        if let Some(helper) = out.get(&key) {
+            record(fid, bid, idx, store, &helper.sym);
         }
     }
     out

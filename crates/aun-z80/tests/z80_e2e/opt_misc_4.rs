@@ -2392,6 +2392,36 @@ pub fn main() {
 "#;
     let mut prog = aun_front::compile_str(0, src).expect("front #815");
     prog.opt_goal = aun_ir::OptGoal::Size;
+    // Exercise VMIR directly even when the hybrid cost comparison selects legacy.
+    for (goal, origin, shared) in [
+        (aun_ir::OptGoal::Speed, 0x0100, false),
+        (aun_ir::OptGoal::Size, 0xc000, false),
+        (aun_ir::OptGoal::Size, 0x0100, true),
+    ] {
+        prog.opt_goal = goal;
+        let analysis = aun_z80::analysis::ProgramAnalysis::analyze_with_options(
+            &prog,
+            &CompileOptions {
+                code_origin: origin,
+                ..CompileOptions::release()
+            },
+        );
+        let f = prog.functions.iter().find(|f| f.name == "f1").unwrap();
+        let vmir = aun_z80::vmir::isel::lower_mir_to_vmir(
+            &prog,
+            f,
+            &analysis.fns[f.id as usize],
+            &analysis.fns,
+            &analysis.fn_clobbers,
+            false,
+            false,
+        )
+        .unwrap();
+        let calls = vmir.blocks.iter().flat_map(|b| &b.insts).filter(|i|
+            matches!(i, aun_z80::vmir::VmirInst::Call {target, ..} if target.starts_with("__aun_bank_"))
+        ).count();
+        assert_eq!(calls, if shared { 2 } else { 0 });
+    }
     let out = aun_z80::compile_z80_with_options(
         &prog,
         &[],

@@ -1958,6 +1958,19 @@ impl<'a> IselCtx<'a> {
                     continue;
                 }
                 self.cur_mir_inst_idx = ii;
+                if let Some((target, store)) = self.fa.bank_calls.get(&(bb.id, ii)) {
+                    if let Some(index) = store {
+                        skip_indices.insert(*index);
+                    }
+                    insts.push(VmirInst::Call {
+                        target: target.clone(),
+                        args: vec![],
+                        rets: vec![],
+                        clobbers: RegMask::A,
+                        caller_save: RegMask::NONE,
+                    });
+                    continue;
+                }
                 if let Some((lbl, iy_v)) = ldi8_asm_sites.get(&(bi, ii))
                     && let IrInst::InlineAsm(asm) = inst
                 {

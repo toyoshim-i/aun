@@ -9,8 +9,8 @@ pub(super) use div::*;
 pub(super) use mul::*;
 pub(super) use smc_swap::*;
 pub(crate) use smc_swap::{
-    has_zero_state_buffers, owned_smc_table_states, smc_bind_label, smc_methods, smc_table_label,
-    smc_uses_table_binder,
+    has_zero_state_buffers, owned_smc_table_states, plan_bank_helpers, smc_bind_label, smc_methods,
+    smc_table_label, smc_uses_table_binder,
 };
 
 use crate::lir::builder as b;
