@@ -620,16 +620,22 @@ fn ret_live_annotations_match_return_vals_and_ipra_preserved_regs() {
     assert_eq!(live_hl, Some(vec![Reg8::H, Reg8::L]));
     assert!(text_hl.contains("ret ; @live=h,l"), "{text_hl}");
 
-    // Partial clobber mask (only A|L clobbered) must keep IPRA-preserved B,C,D,E,H in @live=.
+    // Partial clobber mask (only A|L clobbered) keeps IPRA-preserved B,C,D,E in @live=,
+    // never H/L/A unless explicitly returned in `vals` (#899).
     let (live_ipra, text_ipra) = lower_ret(
         Some(PhysLoc::Reg8(PhysReg8::A)),
         RegMask::A.union(RegMask::L),
     );
     assert_eq!(
         live_ipra,
-        Some(vec![Reg8::A, Reg8::B, Reg8::C, Reg8::D, Reg8::E, Reg8::H])
+        Some(vec![Reg8::A, Reg8::B, Reg8::C, Reg8::D, Reg8::E])
     );
-    assert!(text_ipra.contains("ret ; @live=a,b,c,d,e,h"), "{text_ipra}");
+    assert!(text_ipra.contains("ret ; @live=a,b,c,d,e"), "{text_ipra}");
+
+    // Void return with only B|C clobbered keeps IPRA-preserved D,E only (never A,H,L).
+    let (live_void_de, text_void_de) = lower_ret(None, RegMask::BC);
+    assert_eq!(live_void_de, Some(vec![Reg8::D, Reg8::E]));
+    assert!(text_void_de.contains("ret ; @live=d,e"), "{text_void_de}");
 }
 
 #[test]
@@ -1325,4 +1331,153 @@ fn single_access_1byte_hoist_cand_skips_dual_wrapper_but_keeps_only_fast() {
             && analysis.fns[fast_idx].ix_static_only_fast,
         "all-fast private single-access 1-byte callee should keep zero-wrapper ix_static_only_fast"
     );
+}
+
+#[test]
+fn set_and_res_on_a_lower_to_or_and_only_when_flags_dead() {
+    // 1. Dead flags before `ret`: Set(3, A) -> `or 0x08`, Res(5, A) -> `and 0xDF`,
+    //    while Set(1, B) still emits `set 1, b`.
+    let mut f_dead = VmirFunction::new(0, "bit_a_dead", "bit_a_dead");
+    let a0 = f_dead.new_vreg(RegClass::Acc8);
+    let a1 = f_dead.new_vreg(RegClass::Acc8);
+    let a2 = f_dead.new_vreg(RegClass::Acc8);
+    let b0 = f_dead.new_vreg(RegClass::B8);
+    let b1 = f_dead.new_vreg(RegClass::B8);
+    f_dead.entry_params.extend([
+        (a0, PhysLoc::Reg8(PhysReg8::A)),
+        (b0, PhysLoc::Reg8(PhysReg8::B)),
+    ]);
+    for v in [a0, a1, a2] {
+        f_dead.allocated.insert(v, PhysLoc::Reg8(PhysReg8::A));
+    }
+    for v in [b0, b1] {
+        f_dead.allocated.insert(v, PhysLoc::Reg8(PhysReg8::B));
+    }
+    f_dead.blocks.push(VmirBlock {
+        id: VBlockId(0),
+        label: None,
+        insts: vec![
+            VmirInst::Set {
+                bit: 3,
+                dst: a1,
+                src: a0,
+            },
+            VmirInst::Res {
+                bit: 5,
+                dst: a2,
+                src: a1,
+            },
+            VmirInst::Set {
+                bit: 1,
+                dst: b1,
+                src: b0,
+            },
+        ],
+        term: VmirTerm::Ret {
+            cond: None,
+            vals: vec![(a2, PhysLoc::Reg8(PhysReg8::A))],
+        },
+    });
+    let mut asm = LirEmission::new();
+    lower_vmir_to_lir(&f_dead, &HashMap::new(), &mut asm).expect("lower dead-flag set/res");
+    let text = asm.into_text();
+    assert!(text.contains("or 0x08"), "{text}");
+    assert!(text.contains("and 0xDF"), "{text}");
+    assert!(text.contains("set 1, b"), "{text}");
+    assert!(!text.contains("set 3, a"), "{text}");
+    assert!(!text.contains("res 5, a"), "{text}");
+
+    // 2. Live carry consumed by `adc a, 0` MUST keep flag-preserving `set 3, a` / `res 5, a`.
+    let mut f_live = VmirFunction::new(1, "bit_a_live", "bit_a_live");
+    let a0 = f_live.new_vreg(RegClass::Acc8);
+    let a1 = f_live.new_vreg(RegClass::Acc8);
+    let a2 = f_live.new_vreg(RegClass::Acc8);
+    let a3 = f_live.new_vreg(RegClass::Acc8);
+    f_live.entry_params.push((a0, PhysLoc::Reg8(PhysReg8::A)));
+    for v in [a0, a1, a2, a3] {
+        f_live.allocated.insert(v, PhysLoc::Reg8(PhysReg8::A));
+    }
+    f_live.blocks.push(VmirBlock {
+        id: VBlockId(0),
+        label: None,
+        insts: vec![
+            VmirInst::Set {
+                bit: 3,
+                dst: a1,
+                src: a0,
+            },
+            VmirInst::Res {
+                bit: 5,
+                dst: a2,
+                src: a1,
+            },
+            VmirInst::Alu8 {
+                op: AluOp8::Adc,
+                dst: Some(a3),
+                lhs: a2,
+                rhs: VOp8::Imm(0),
+            },
+        ],
+        term: VmirTerm::Ret {
+            cond: None,
+            vals: vec![(a3, PhysLoc::Reg8(PhysReg8::A))],
+        },
+    });
+    let mut asm = LirEmission::new();
+    lower_vmir_to_lir(&f_live, &HashMap::new(), &mut asm).expect("lower live-flag set/res");
+    let text = asm.into_text();
+    assert!(text.contains("set 3, a"), "{text}");
+    assert!(text.contains("res 5, a"), "{text}");
+    assert!(!text.contains("or 0x08"), "{text}");
+    assert!(!text.contains("and 0xDF"), "{text}");
+}
+
+#[test]
+fn bit_rmw_ind_lowers_to_hl_and_indexed_set_res() {
+    let mut f = VmirFunction::new(0, "bit_rmw_lower", "bit_rmw_lower");
+    let p_hl = f.new_vreg(RegClass::Ptr16);
+    let p_ix = f.new_vreg(RegClass::Index16);
+    let p_iy = f.new_vreg(RegClass::Index16);
+    f.entry_params.extend([
+        (p_hl, PhysLoc::Reg16(PhysReg16::HL)),
+        (p_ix, PhysLoc::Reg16(PhysReg16::IX)),
+        (p_iy, PhysLoc::Reg16(PhysReg16::IY)),
+    ]);
+    f.allocated.insert(p_hl, PhysLoc::Reg16(PhysReg16::HL));
+    f.allocated.insert(p_ix, PhysLoc::Reg16(PhysReg16::IX));
+    f.allocated.insert(p_iy, PhysLoc::Reg16(PhysReg16::IY));
+    f.blocks.push(VmirBlock {
+        id: VBlockId(0),
+        label: None,
+        insts: vec![
+            VmirInst::BitRmwInd {
+                is_set: true,
+                bit: 4,
+                base: p_hl,
+                disp: 0,
+            },
+            VmirInst::BitRmwInd {
+                is_set: false,
+                bit: 2,
+                base: p_ix,
+                disp: 3,
+            },
+            VmirInst::BitRmwInd {
+                is_set: true,
+                bit: 7,
+                base: p_iy,
+                disp: -1,
+            },
+        ],
+        term: VmirTerm::Ret {
+            cond: None,
+            vals: Vec::new(),
+        },
+    });
+    let mut asm = LirEmission::new();
+    lower_vmir_to_lir(&f, &HashMap::new(), &mut asm).expect("lower BitRmwInd");
+    let text = asm.into_text();
+    assert!(text.contains("set 4, (hl)"), "{text}");
+    assert!(text.contains("res 2, (ix + 3)"), "{text}");
+    assert!(text.contains("set 7, (iy - 1)"), "{text}");
 }

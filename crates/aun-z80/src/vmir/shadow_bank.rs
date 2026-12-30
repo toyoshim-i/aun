@@ -364,6 +364,7 @@ fn inst_reads_mem(inst: &VmirInst) -> bool {
                 target: VOp8::Ind { .. },
                 ..
             }
+            | VmirInst::BitRmwInd { .. }
     )
 }
 
@@ -376,6 +377,7 @@ fn inst_writes_mem(inst: &VmirInst) -> bool {
             | VmirInst::StoreMem16 { .. }
             | VmirInst::StoreInd8 { .. }
             | VmirInst::StoreInd16 { .. }
+            | VmirInst::BitRmwInd { .. }
     )
 }
 

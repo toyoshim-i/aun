@@ -234,11 +234,44 @@ fn verify_inst(
         VmirInst::Mov8 { dst, src }
         | VmirInst::Inc8 { dst, src }
         | VmirInst::Dec8 { dst, src }
-        | VmirInst::Shift8 { dst, src, .. }
-        | VmirInst::Set { dst, src, .. }
-        | VmirInst::Res { dst, src, .. } => {
+        | VmirInst::Shift8 { dst, src, .. } => {
             check_vreg(func, check_allocated, *dst, VRegWidth::W8, ctx, errs);
             check_vreg(func, check_allocated, *src, VRegWidth::W8, ctx, errs);
+        }
+        VmirInst::Set { bit, dst, src } | VmirInst::Res { bit, dst, src } => {
+            if *bit > 7 {
+                errs.push(format!("{}: {ctx}: bit index {bit} > 7", func.name));
+            }
+            check_vreg(func, check_allocated, *dst, VRegWidth::W8, ctx, errs);
+            check_vreg(func, check_allocated, *src, VRegWidth::W8, ctx, errs);
+        }
+        VmirInst::BitRmwInd {
+            bit, base, disp, ..
+        } => {
+            if *bit > 7 {
+                errs.push(format!(
+                    "{}: {ctx}: BitRmwInd bit index {bit} > 7",
+                    func.name
+                ));
+            }
+            check_vreg(func, check_allocated, *base, VRegWidth::W16, ctx, errs);
+            if check_allocated {
+                match func.allocated.get(base) {
+                    Some(PhysLoc::Reg16(PhysReg16::HL | PhysReg16::HLAlt)) => {
+                        if *disp != 0 {
+                            errs.push(format!(
+                                "{}: {ctx}: BitRmwInd via HL cannot have non-zero disp {disp}",
+                                func.name
+                            ));
+                        }
+                    }
+                    Some(PhysLoc::Reg16(PhysReg16::IX | PhysReg16::IY)) => {}
+                    other => errs.push(format!(
+                        "{}: {ctx}: BitRmwInd base {:?} must be HL/HL'/IX/IY, got {:?}",
+                        func.name, base, other
+                    )),
+                }
+            }
         }
         VmirInst::Neg { dst, src }
         | VmirInst::Cpl { dst, src }

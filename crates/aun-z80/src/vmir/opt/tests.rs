@@ -969,3 +969,207 @@ fn folds_cmp_sub_carry_branch_into_single_sub_reusing_diff_and_carry() {
         f.blocks[2].insts
     );
 }
+
+#[test]
+fn fold_mem_bit_ops_folds_indirect_bit_test_and_rmw() {
+    let mut f = VmirFunction::new(0, "fold_bits", "fold_bits");
+    let p_ix = f.new_vreg(RegClass::Any16);
+    let p_hl = f.new_vreg(RegClass::Any16);
+    f.entry_params.extend([
+        (p_hl, PhysLoc::Reg16(PhysReg16::HL)),
+        (p_ix, PhysLoc::Reg16(PhysReg16::IX)),
+    ]);
+    let [v0, v1, v2, v3, v4, v5, v6] = std::array::from_fn(|_| f.new_vreg(RegClass::Any8));
+    let [a0, a1] = std::array::from_fn(|_| f.new_vreg(RegClass::Acc8));
+    f.blocks.push(mk_bb(
+        0,
+        vec![
+            // 1. LoadInd8 + Bit on (ix+4) -> Bit(3, Ind(p_ix, 4)).
+            VmirInst::LoadInd8 {
+                dst: v0,
+                base: p_ix,
+                disp: 4,
+            },
+            VmirInst::Bit {
+                bit: 3,
+                target: VOp8::VReg(v0),
+            },
+            // 2. LoadInd8(Acc8) + Mov8 + Set + Mov8(Acc8) + StoreInd8 on HL param -> BitRmwInd.
+            VmirInst::LoadInd8 {
+                dst: a0,
+                base: p_hl,
+                disp: 0,
+            },
+            m8(v1, a0),
+            VmirInst::Set {
+                bit: 5,
+                dst: v2,
+                src: v1,
+            },
+            m8(a1, v2),
+            VmirInst::StoreInd8 {
+                base: p_hl,
+                disp: 0,
+                src: VOp8::VReg(a1),
+            },
+            // 3. LoadInd8 + Res + StoreInd8 on (ix+2) -> BitRmwInd.
+            VmirInst::LoadInd8 {
+                dst: v3,
+                base: p_ix,
+                disp: 2,
+            },
+            VmirInst::Res {
+                bit: 1,
+                dst: v4,
+                src: v3,
+            },
+            VmirInst::StoreInd8 {
+                base: p_ix,
+                disp: 2,
+                src: VOp8::VReg(v4),
+            },
+            // 4. Multi-use load (v5 used by Bit AND returned) must NOT fold.
+            VmirInst::LoadInd8 {
+                dst: v5,
+                base: p_ix,
+                disp: 6,
+            },
+            VmirInst::Bit {
+                bit: 0,
+                target: VOp8::VReg(v5),
+            },
+            m8(v6, v5),
+        ],
+        VmirTerm::Ret {
+            cond: None,
+            vals: vec![(v6, PhysLoc::Reg8(PhysReg8::A))],
+        },
+    ));
+
+    optimize_vmir_pre_alloc(&mut f, false);
+    let insts = &f.blocks[0].insts;
+    assert!(
+        insts.contains(&VmirInst::Bit {
+            bit: 3,
+            target: VOp8::Ind {
+                base: p_ix,
+                disp: 4,
+            },
+        }),
+        "expected LoadInd8+Bit to fold to Bit(Ind): {insts:#?}"
+    );
+    assert!(
+        insts.contains(&VmirInst::BitRmwInd {
+            is_set: true,
+            bit: 5,
+            base: p_hl,
+            disp: 0,
+        }),
+        "expected HL Set RMW to fold to BitRmwInd: {insts:#?}"
+    );
+    assert!(
+        insts.contains(&VmirInst::BitRmwInd {
+            is_set: false,
+            bit: 1,
+            base: p_ix,
+            disp: 2,
+        }),
+        "expected IX Res RMW to fold to BitRmwInd: {insts:#?}"
+    );
+    assert_eq!(
+        insts
+            .iter()
+            .filter(|i| matches!(i, VmirInst::LoadInd8 { .. }))
+            .count(),
+        1,
+        "only the multi-use LoadInd8(disp=6) should remain: {insts:#?}"
+    );
+    assert!(
+        !insts
+            .iter()
+            .any(|i| matches!(i, VmirInst::StoreInd8 { .. })),
+        "both RMW stores should fold to BitRmwInd: {insts:#?}"
+    );
+}
+
+#[test]
+fn fold_mem_bit_ops_respects_volatile_barriers_and_bc_de_bases() {
+    let mut f = VmirFunction::new(0, "no_fold_bits", "no_fold_bits");
+    let p_ix = f.new_vreg(RegClass::Index16);
+    let p_de = f.new_vreg(RegClass::Fixed16(PhysReg16::DE));
+    f.entry_params.extend([
+        (p_ix, PhysLoc::Reg16(PhysReg16::IX)),
+        (p_de, PhysLoc::Reg16(PhysReg16::DE)),
+    ]);
+    let [v_vol, v_vol2, v_de, v_bar] = std::array::from_fn(|_| f.new_vreg(RegClass::Any8));
+    let [a_de, a_wr] = std::array::from_fn(|_| f.new_vreg(RegClass::Acc8));
+    f.blocks.push(mk_bb(
+        0,
+        vec![
+            // 1. Volatile region: MUST NOT fold.
+            VmirInst::VolatileBegin,
+            VmirInst::LoadInd8 {
+                dst: v_vol,
+                base: p_ix,
+                disp: 1,
+            },
+            VmirInst::Set {
+                bit: 2,
+                dst: v_vol2,
+                src: v_vol,
+            },
+            VmirInst::StoreInd8 {
+                base: p_ix,
+                disp: 1,
+                src: VOp8::VReg(v_vol2),
+            },
+            VmirInst::VolatileEnd,
+            // 2. DE-fixed base with disp == 0: MUST NOT fold (DE cannot encode bit/set/res (de)).
+            VmirInst::LoadInd8 {
+                dst: a_de,
+                base: p_de,
+                disp: 0,
+            },
+            m8(v_de, a_de),
+            VmirInst::Bit {
+                bit: 4,
+                target: VOp8::VReg(v_de),
+            },
+            // 3. Intervening memory write between LoadInd8 and Bit: MUST NOT fold.
+            VmirInst::LoadInd8 {
+                dst: v_bar,
+                base: p_ix,
+                disp: 3,
+            },
+            c8(a_wr, 1),
+            VmirInst::StoreMem8 {
+                addr: SymExpr::Addr(0xC000),
+                src: a_wr,
+            },
+            VmirInst::Bit {
+                bit: 6,
+                target: VOp8::VReg(v_bar),
+            },
+        ],
+        ret_void(),
+    ));
+
+    optimize_vmir_pre_alloc(&mut f, false);
+    let insts = &f.blocks[0].insts;
+    assert!(
+        !insts
+            .iter()
+            .any(|i| matches!(i, VmirInst::BitRmwInd { .. })),
+        "volatile RMW must not fold to BitRmwInd: {insts:#?}"
+    );
+    assert!(
+        !insts.iter().any(|i| matches!(
+            i,
+            VmirInst::Bit {
+                target: VOp8::Ind { .. },
+                ..
+            }
+        )),
+        "DE-base and barrier-separated Bit tests must not fold: {insts:#?}"
+    );
+}

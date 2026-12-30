@@ -28,6 +28,7 @@ pub fn optimize_vmir_pre_alloc(func: &mut VmirFunction, size_mode: bool) {
     cfg::fold_cmp_sub_carry_branch(func);
     forward_local_mem_and_kill_dead_stores(func);
     collapse_local_single_use_moves(func);
+    fold_mem_bit_ops(func);
     canonicalize_add16_const_rhs(func);
     hoist_loop_invariant_const16(func);
     byte_chain::chain_consecutive_static_byte_ops(func, size_mode);
@@ -311,7 +312,8 @@ fn infer_operand_eff_classes(func: &VmirFunction) -> (Vec<RegClass>, Vec<bool>) 
                 VmirInst::Bit {
                     target: VOp8::Ind { base, disp },
                     ..
-                } => req(base, ind_cls(disp)),
+                }
+                | VmirInst::BitRmwInd { base, disp, .. } => req(base, ind_cls(disp)),
                 VmirInst::PairSplit { src: g, .. } | VmirInst::PairJoin { dst: g, .. } => {
                     req(g, RegClass::Gpr16);
                 }
@@ -976,6 +978,7 @@ fn forward_local_mem_and_kill_dead_stores(func: &mut VmirFunction) {
                 }
                 VmirInst::StoreInd8 { .. }
                 | VmirInst::StoreInd16 { .. }
+                | VmirInst::BitRmwInd { .. }
                 | VmirInst::Call { .. }
                 | VmirInst::CallInd { .. }
                 | VmirInst::InlineAsm { .. }
@@ -1001,6 +1004,269 @@ fn forward_local_mem_and_kill_dead_stores(func: &mut VmirFunction) {
             bb.insts[idx] = repl;
         }
         remove_inst_indices(&mut bb.insts, &mut dead_indices);
+    }
+}
+
+/// Folds intra-block indirect memory single-bit tests and RMW sequences (#608, #962):
+/// - `LoadInd8(v, base, disp) [-> Mov8] -> Bit(k, v)` => `Bit(k, Ind { base, disp })`
+/// - `LoadInd8(v, base, disp) [-> Mov8] -> Set/Res(k, v2, v) [-> Mov8] -> StoreInd8(base, disp, v2)`
+///   => `BitRmwInd { is_set, bit: k, base, disp }`
+///
+/// Strictly respects `VolatileBegin`..`VolatileEnd` regions, intervening memory/call/effect
+/// barriers, writes to `base`, single-use liveness, and pointer register class legality (never
+/// folding `BC`/`DE`-only indirect bases).
+fn fold_mem_bit_ops(func: &mut VmirFunction) {
+    let nv = func.vregs.len();
+    if nv == 0 || func.blocks.is_empty() {
+        return;
+    }
+    let (uses, defs) = compute_vreg_use_def_counts(func);
+    let (eff_classes, has_conflict) = infer_operand_eff_classes(func);
+    let mut entry_param_loc: Vec<Option<PhysLoc>> = vec![None; nv];
+    for &(v, loc) in &func.entry_params {
+        if (v.0 as usize) < nv {
+            entry_param_loc[v.0 as usize] = Some(loc);
+        }
+    }
+    let single = |v: VReg| {
+        let vi = v.0 as usize;
+        vi < nv && defs[vi] == 1 && uses[vi] == 1
+    };
+    let is_ptr_cls = |cls: RegClass| {
+        matches!(
+            cls,
+            RegClass::Ptr16
+                | RegClass::Index16
+                | RegClass::Hl16
+                | RegClass::Fixed16(
+                    PhysReg16::HL | PhysReg16::HLAlt | PhysReg16::IX | PhysReg16::IY
+                )
+        )
+    };
+    let is_ptr_loc = |loc: PhysLoc| {
+        matches!(
+            loc,
+            PhysLoc::Reg16(PhysReg16::HL | PhysReg16::HLAlt | PhysReg16::IX | PhysReg16::IY)
+        )
+    };
+    let base_eligible = |base: VReg, disp: i8| -> bool {
+        let bi = base.0 as usize;
+        if bi >= nv || has_conflict[bi] {
+            return false;
+        }
+        let req = if disp != 0 {
+            RegClass::Index16
+        } else {
+            RegClass::Ptr16
+        };
+        if eff_classes[bi].intersect(req).is_none() || func.vregs[bi].class.intersect(req).is_none()
+        {
+            return false;
+        }
+        if disp != 0 {
+            return true;
+        }
+        is_ptr_cls(eff_classes[bi])
+            || is_ptr_cls(func.vregs[bi].class)
+            || entry_param_loc[bi].is_some_and(is_ptr_loc)
+            || func.vregs[bi].hint.is_some_and(is_ptr_loc)
+    };
+    let is_mem_write_or_barrier = |inst: &VmirInst| -> bool {
+        matches!(
+            inst,
+            VmirInst::StoreFrame8 { .. }
+                | VmirInst::StoreFrame16 { .. }
+                | VmirInst::StoreMem8 { .. }
+                | VmirInst::StoreMem16 { .. }
+                | VmirInst::StoreInd8 { .. }
+                | VmirInst::StoreInd16 { .. }
+                | VmirInst::BitRmwInd { .. }
+                | VmirInst::Call { .. }
+                | VmirInst::CallInd { .. }
+                | VmirInst::InlineAsm { .. }
+                | VmirInst::Ldi
+                | VmirInst::Ldir
+                | VmirInst::PortIn { .. }
+                | VmirInst::PortOut { .. }
+                | VmirInst::PortInReg { .. }
+                | VmirInst::PortOutReg { .. }
+                | VmirInst::Di
+                | VmirInst::Ei
+        )
+    };
+
+    struct PendingLoad {
+        base: VReg,
+        disp: i8,
+        kills: Vec<usize>,
+    }
+    struct PendingRmw {
+        is_set: bool,
+        bit: u8,
+        base: VReg,
+        disp: i8,
+        kills: Vec<usize>,
+    }
+
+    let mut tighten: Vec<(VReg, RegClass)> = Vec::new();
+    for bb in &mut func.blocks {
+        let n = bb.insts.len();
+        if n < 2 {
+            continue;
+        }
+        let mut pending_load: HashMap<VReg, PendingLoad> = HashMap::new();
+        let mut pending_rmw: HashMap<VReg, PendingRmw> = HashMap::new();
+        let mut dead = vec![false; n];
+        let mut repl: HashMap<usize, Vec<VmirInst>> = HashMap::new();
+        let mut in_volatile = 0usize;
+
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            match *inst {
+                VmirInst::VolatileBegin => {
+                    in_volatile = in_volatile.saturating_add(1);
+                    pending_load.clear();
+                    pending_rmw.clear();
+                    continue;
+                }
+                VmirInst::VolatileEnd => {
+                    in_volatile = in_volatile.saturating_sub(1);
+                    pending_load.clear();
+                    pending_rmw.clear();
+                    continue;
+                }
+                _ if in_volatile > 0 => continue,
+                _ => {}
+            }
+
+            let mut inserted_load: Option<VReg> = None;
+            let mut inserted_rmw: Option<VReg> = None;
+            match *inst {
+                VmirInst::LoadInd8 { dst, base, disp } => {
+                    if single(dst) && base_eligible(base, disp) {
+                        pending_load.insert(
+                            dst,
+                            PendingLoad {
+                                base,
+                                disp,
+                                kills: vec![ii],
+                            },
+                        );
+                        inserted_load = Some(dst);
+                    }
+                }
+                VmirInst::Mov8 { dst, src } if dst != src && single(dst) => {
+                    if let Some(mut pl) = pending_load.remove(&src) {
+                        pl.kills.push(ii);
+                        pending_load.insert(dst, pl);
+                        inserted_load = Some(dst);
+                    } else if let Some(mut pr) = pending_rmw.remove(&src) {
+                        pr.kills.push(ii);
+                        pending_rmw.insert(dst, pr);
+                        inserted_rmw = Some(dst);
+                    }
+                }
+                VmirInst::Bit {
+                    bit,
+                    target: VOp8::VReg(t),
+                } if bit < 8 => {
+                    if let Some(pl) = pending_load.remove(&t) {
+                        for ki in pl.kills {
+                            dead[ki] = true;
+                        }
+                        repl.insert(
+                            ii,
+                            vec![VmirInst::Bit {
+                                bit,
+                                target: VOp8::Ind {
+                                    base: pl.base,
+                                    disp: pl.disp,
+                                },
+                            }],
+                        );
+                        tighten.push((
+                            pl.base,
+                            if pl.disp != 0 {
+                                RegClass::Index16
+                            } else {
+                                RegClass::Ptr16
+                            },
+                        ));
+                    }
+                }
+                VmirInst::Set { bit, dst, src } | VmirInst::Res { bit, dst, src }
+                    if bit < 8 && single(dst) =>
+                {
+                    let is_set = matches!(*inst, VmirInst::Set { .. });
+                    if let Some(mut pl) = pending_load.remove(&src) {
+                        pl.kills.push(ii);
+                        pending_rmw.insert(
+                            dst,
+                            PendingRmw {
+                                is_set,
+                                bit,
+                                base: pl.base,
+                                disp: pl.disp,
+                                kills: pl.kills,
+                            },
+                        );
+                        inserted_rmw = Some(dst);
+                    }
+                }
+                VmirInst::StoreInd8 {
+                    base,
+                    disp,
+                    src: VOp8::VReg(s),
+                } => {
+                    if let Some(pr) = pending_rmw.remove(&s)
+                        && pr.base == base
+                        && pr.disp == disp
+                    {
+                        for ki in pr.kills {
+                            dead[ki] = true;
+                        }
+                        repl.insert(
+                            ii,
+                            vec![VmirInst::BitRmwInd {
+                                is_set: pr.is_set,
+                                bit: pr.bit,
+                                base,
+                                disp,
+                            }],
+                        );
+                        tighten.push((
+                            base,
+                            if disp != 0 {
+                                RegClass::Index16
+                            } else {
+                                RegClass::Ptr16
+                            },
+                        ));
+                    }
+                }
+                _ => {}
+            }
+
+            if is_mem_write_or_barrier(inst) {
+                pending_load.clear();
+                pending_rmw.clear();
+            } else {
+                inst.for_each_def(|d| {
+                    pending_load.retain(|&k, pl| {
+                        (inserted_load == Some(k) && k == d) || (k != d && pl.base != d)
+                    });
+                    pending_rmw.retain(|&k, pr| {
+                        (inserted_rmw == Some(k) && k == d) || (k != d && pr.base != d)
+                    });
+                });
+            }
+        }
+        apply_inst_replacements(&mut bb.insts, &dead, &mut repl);
+    }
+
+    for (base, req) in tighten {
+        if let Some(inter) = func.vregs[base.0 as usize].class.intersect(req) {
+            func.vregs[base.0 as usize].class = inter;
+        }
     }
 }
 
@@ -1612,6 +1878,7 @@ fn rewrite_vreg_uses_in_inst(inst: &mut VmirInst, repl: &HashMap<VReg, VReg>) {
             ru(rhs);
         }
         VmirInst::Bit { target, .. } => rop(target),
+        VmirInst::BitRmwInd { base, .. } => ru(base),
         VmirInst::PairJoin { hi, lo, .. } => {
             ru(hi);
             ru(lo);
@@ -1765,7 +2032,8 @@ fn hoist_loop_invariant_const16(func: &mut VmirFunction) {
                     VmirInst::LoadInd8 { base, .. }
                     | VmirInst::StoreInd8 { base, .. }
                     | VmirInst::LoadInd16 { base, .. }
-                    | VmirInst::StoreInd16 { base, .. } => {
+                    | VmirInst::StoreInd16 { base, .. }
+                    | VmirInst::BitRmwInd { base, .. } => {
                         used_as_ind_base[base.0 as usize] = true;
                         used_as_ptr_in_loop[base.0 as usize] = true;
                     }

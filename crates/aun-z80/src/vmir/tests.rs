@@ -797,8 +797,14 @@ fn vmir_isel_lowers_indexed_fields_bit_ops_signed_cmp_u16_shr_and_port_in() {
         "expected indexed field ops:\n{text}"
     );
     assert!(text.contains("bit 4,"), "expected fused bit 4:\n{text}");
-    assert!(text.contains("set 1,"), "expected set 1:\n{text}");
-    assert!(text.contains("res 2,"), "expected res 2:\n{text}");
+    assert!(
+        text.contains("set 1,") || text.contains("or 0x02"),
+        "expected set 1 or dead-flag or 0x02:\n{text}"
+    );
+    assert!(
+        text.contains("res 2,") || text.contains("and 0xFB"),
+        "expected res 2 or dead-flag and 0xFB:\n{text}"
+    );
     assert!(
         text.contains("srl ") && text.contains("rr "),
         "expected u16 shr via srl+rr:\n{text}"

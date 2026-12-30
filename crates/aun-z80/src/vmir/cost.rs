@@ -938,7 +938,7 @@ pub(crate) fn run_vmir_wave_probing(
                 .any(|s| s.swap_boundary || s.overlay_slot.is_some())
         })
         .collect();
-    let use_memzero_helper = program
+    let mut memzero_sites = program
         .globals
         .iter()
         .filter(|g| {
@@ -948,8 +948,30 @@ pub(crate) fn run_vmir_wave_probing(
                 && g.owner_state.is_some()
                 && program.type_size(&g.ty) >= 5
         })
-        .count()
-        >= 2;
+        .count();
+    for f in &program.functions {
+        if f.is_test
+            || f.blocks.is_empty()
+            || program.fn_opt_goal(f.id) != OptGoal::Size
+            || f.cycle_budget.is_some()
+        {
+            continue;
+        }
+        let zero_vals: HashSet<aun_ir::ValueId> = f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter_map(|i| {
+                matches!(i, aun_ir::IrInst::ConstInt { val: 0, .. })
+                    .then(|| i.dst())
+                    .flatten()
+            })
+            .collect();
+        memzero_sites += f.blocks.iter().flat_map(|b| &b.insts)
+            .filter(|i| matches!(i, aun_ir::IrInst::MemSet { val, len, .. } if *len >= 4 && zero_vals.contains(val)))
+            .count();
+    }
+    let use_memzero_helper = memzero_sites >= 2;
     let use_cmp_s16_helper = crate::vmir::isel::program_uses_cmp_s16_helper(program, &analysis.fns);
 
     enum SwapCallee {

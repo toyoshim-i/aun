@@ -318,6 +318,7 @@ impl VmirLiveness {
                         | VmirInst::StoreMem16 { .. }
                         | VmirInst::StoreInd8 { .. }
                         | VmirInst::StoreInd16 { .. }
+                        | VmirInst::BitRmwInd { .. }
                         | VmirInst::Call { .. }
                         | VmirInst::CallInd { .. }
                         | VmirInst::InlineAsm { .. }

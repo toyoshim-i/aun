@@ -154,7 +154,8 @@ pub(super) fn enforce_inst_operand_classes(func: &mut VmirFunction, cfg: &RegAll
                 VmirInst::Bit {
                     target: VOp8::Ind { base, disp },
                     ..
-                } => {
+                }
+                | VmirInst::BitRmwInd { base, disp, .. } => {
                     updates.push((
                         base,
                         if disp != 0 {
@@ -223,6 +224,18 @@ pub(super) fn enforce_inst_operand_classes(func: &mut VmirFunction, cfg: &RegAll
                 .class
                 .intersect(RegClass::Index16)
                 .is_none(),
+            VmirInst::Bit {
+                target: VOp8::Ind { base, disp },
+                ..
+            }
+            | VmirInst::BitRmwInd { base, disp, .. } => {
+                let req = if disp != 0 {
+                    RegClass::Index16
+                } else {
+                    RegClass::Ptr16
+                };
+                func.vregs[base.0 as usize].class.intersect(req).is_none()
+            }
             VmirInst::LoadInd16 { dst, base, disp } => {
                 let base_req = if disp != 0 {
                     RegClass::Index16
@@ -327,6 +340,30 @@ pub(super) fn enforce_inst_operand_classes(func: &mut VmirFunction, cfg: &RegAll
                         src: orig,
                     });
                     *base = tmp;
+                }
+                VmirInst::Bit {
+                    target: VOp8::Ind { base, disp },
+                    ..
+                }
+                | VmirInst::BitRmwInd { base, disp, .. } => {
+                    let base_req = if *disp != 0 {
+                        RegClass::Index16
+                    } else {
+                        RegClass::Ptr16
+                    };
+                    if func.vregs[base.0 as usize]
+                        .class
+                        .intersect(base_req)
+                        .is_none()
+                    {
+                        let orig = *base;
+                        let tmp = func.new_vreg(base_req);
+                        new_insts.push(VmirInst::Mov16 {
+                            dst: tmp,
+                            src: orig,
+                        });
+                        *base = tmp;
+                    }
                 }
                 VmirInst::LoadInd16 { dst, base, disp } => {
                     let base_req = if *disp != 0 {

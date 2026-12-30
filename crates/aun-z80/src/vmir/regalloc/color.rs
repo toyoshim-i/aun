@@ -233,7 +233,8 @@ pub(super) fn color_graph(
                 | VmirInst::Bit {
                     target: VOp8::Ind { base, .. },
                     ..
-                } => {
+                }
+                | VmirInst::BitRmwInd { base, .. } => {
                     b_ind_base[base.0 as usize] = true;
                 }
                 VmirInst::Mov16 { dst, src } => {
@@ -957,7 +958,8 @@ pub(super) fn color_graph(
                 VmirInst::Bit {
                     target: VOp8::Ind { base, .. },
                     ..
-                } => {
+                }
+                | VmirInst::BitRmwInd { base, .. } => {
                     b_is_ind_base[uf.find(base.0 as usize)] = true;
                 }
                 VmirInst::LoadInd8 { dst, base, .. } => {

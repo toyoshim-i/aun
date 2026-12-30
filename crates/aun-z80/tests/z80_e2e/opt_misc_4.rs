@@ -1230,14 +1230,17 @@ pub fn main() {
         .split("\nmain:")
         .next()
         .unwrap_or(&out.asm_listing);
+    let direct_de_iy = proj_asm.contains("ld e, (iy + 0)\n    ld d, (iy + 1)")
+        && proj_asm.contains("ld e, (iy + 2)\n    ld d, (iy + 3)")
+        && !proj_asm.contains("ld l, (iy +")
+        && !proj_asm.contains("ld h, (iy +");
+    let direct_de_ix = proj_asm.contains("ld e, (ix + 0)\n    ld d, (ix + 1)")
+        && proj_asm.contains("ld e, (ix + 2)\n    ld d, (ix + 3)")
+        && !proj_asm.contains("ld l, (ix +")
+        && !proj_asm.contains("ld h, (ix +");
     assert!(
-        proj_asm.contains("ld e, (iy + 0)\n    ld d, (iy + 1)")
-            && proj_asm.contains("ld e, (iy + 2)\n    ld d, (iy + 3)"),
-        "issue #799: 16-bit IY fields must load directly into DE without push hl / ex de, hl / pop hl:\n{proj_asm}"
-    );
-    assert!(
-        !proj_asm.contains("ld l, (iy +") && !proj_asm.contains("ld h, (iy +"),
-        "issue #799: must not bounce IY field through HL + push/pop hl:\n{proj_asm}"
+        direct_de_iy || direct_de_ix,
+        "issue #799: 16-bit indexed fields must load directly into DE without bouncing through HL:\n{proj_asm}"
     );
     let mut cpu = Z80::new();
     let mut hal = MockHal::default();

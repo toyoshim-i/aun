@@ -364,58 +364,7 @@ impl<'a> IselCtx<'a> {
                 len,
             } => self.lower_mem_copy(*dst_addr, *src_addr, *len, insts),
             IrInst::MemSet { dst_addr, val, len } => {
-                if *len == 0 {
-                    return Some(());
-                }
-                let vop = self.materialize_vop8(*val)?;
-                if *len == 1 {
-                    let dst = self.materialize_vreg(*dst_addr, insts)?;
-                    insts.push(VmirInst::StoreInd8 {
-                        base: dst,
-                        disp: 0,
-                        src: vop,
-                    });
-                    return Some(());
-                }
-                // Short constant fills (2..16B): compact `djnz` loop (smaller & faster than `ldir`).
-                if *len < 16 {
-                    let ptr = self.vmir.new_vreg(RegClass::Ptr16);
-                    self.emit_assign_val_to_vreg(ptr, *dst_addr, VRegWidth::W16, insts)?;
-                    let cnt = self.vmir.new_vreg(RegClass::B8);
-                    insts.push(VmirInst::Const8 {
-                        dst: cnt,
-                        val: *len as u8,
-                    });
-                    let lp_bb = self.alloc_vbid();
-                    let done_bb = self.alloc_vbid();
-                    self.split_cur_block(insts, VmirTerm::Jump(lp_bb), lp_bb);
-                    insts.push(VmirInst::StoreInd8 {
-                        base: ptr,
-                        disp: 0,
-                        src: vop,
-                    });
-                    insts.push(VmirInst::Inc16 { dst: ptr, src: ptr });
-                    self.split_cur_block(
-                        insts,
-                        VmirTerm::Djnz {
-                            counter_in: cnt,
-                            counter_out: cnt,
-                            target: lp_bb,
-                            fallthrough: done_bb,
-                        },
-                        done_bb,
-                    );
-                    return Some(());
-                }
-                let dst = self.materialize_vreg(*dst_addr, insts)?;
-                insts.push(VmirInst::StoreInd8 {
-                    base: dst,
-                    disp: 0,
-                    src: vop,
-                });
-                let dst1 = self.emit_ptr_add_const(dst, 1, insts);
-                self.emit_ldir(dst, dst1, *len - 1, insts);
-                Some(())
+                self.lower_mem_set(*dst_addr, *val, *len, insts)
             }
             IrInst::MemFill {
                 dst_addr,
@@ -1192,6 +1141,9 @@ impl<'a> IselCtx<'a> {
         volatile: bool,
         insts: &mut Vec<VmirInst>,
     ) -> Option<()> {
+        if !volatile && self.try_lower_bool_bit_rmw(addr, val, ty, insts)? {
+            return Some(());
+        }
         let w = is_scalar_1_or_2(self.program, ty)?;
         match self.vals.get(&addr)?.clone() {
             ValBinding::GlobalAddr(gid, off) => {
@@ -1324,7 +1276,7 @@ impl<'a> IselCtx<'a> {
         Some(())
     }
 
-    fn emit_assign_val_to_vreg(
+    pub(super) fn emit_assign_val_to_vreg(
         &mut self,
         dst: VReg,
         val: ValueId,
@@ -1811,12 +1763,18 @@ impl<'a> IselCtx<'a> {
                     self.emit_alu8_acc(AluOp8::Or, a0, VOp8::VReg(hi), insts)
                 }
             };
-            // Branchless Z80 `a != 0 ? 1 : 0`: `neg` sets C=(a!=0); `sbc a, a` -> 0xFF/0; `and 1`.
-            let a1 = self.vmir.new_vreg(RegClass::Acc8);
-            insts.push(VmirInst::Neg { dst: a1, src: a });
-            let a2 = self.emit_alu8_acc(AluOp8::Sbc, a1, VOp8::VReg(a1), insts);
-            let a3 = self.emit_alu8_acc(AluOp8::And, a2, VOp8::Imm(1), insts);
-            let out = self.emit_mov8_to(a3, RegClass::Any8, insts);
+            // Branchless Z80 `a != 0 ? 1 : 0` (#962):
+            // `cp 1` sets C=(a==0); `sbc a, a` -> 0xFF/0; `inc a` -> 0/1 (4B, 15T).
+            insts.push(VmirInst::Alu8 {
+                op: AluOp8::Cp,
+                dst: None,
+                lhs: a,
+                rhs: VOp8::Imm(1),
+            });
+            let a1 = self.emit_alu8_acc(AluOp8::Sbc, a, VOp8::VReg(a), insts);
+            let a2 = self.vmir.new_vreg(RegClass::Acc8);
+            insts.push(VmirInst::Inc8 { dst: a2, src: a1 });
+            let out = self.emit_mov8_to(a2, RegClass::Any8, insts);
             self.vals.insert(dst, ValBinding::VReg(out));
             return Some(());
         }

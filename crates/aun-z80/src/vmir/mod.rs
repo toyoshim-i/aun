@@ -591,6 +591,14 @@ pub enum VmirInst {
         dst: VReg,
         src: VReg,
     },
+    /// Direct in-memory single-bit set/reset (`set/res bit, (hl)` when `disp == 0`,
+    /// or `set/res bit, (ix+disp)` / `(iy+disp)`).
+    BitRmwInd {
+        is_set: bool,
+        bit: u8,
+        base: VReg,
+        disp: i8,
+    },
     Neg {
         dst: VReg,
         src: VReg,
@@ -721,7 +729,9 @@ impl VmirInst {
                 f(*port);
                 f(*src);
             }
-            Self::LoadInd8 { base, .. } | Self::LoadInd16 { base, .. } => f(*base),
+            Self::LoadInd8 { base, .. }
+            | Self::LoadInd16 { base, .. }
+            | Self::BitRmwInd { base, .. } => f(*base),
             Self::StoreInd8 { base, src, .. } => {
                 f(*base);
                 match *src {
@@ -855,6 +865,7 @@ impl VmirInst {
             | Self::StoreInd8 { .. }
             | Self::StoreInd16 { .. }
             | Self::Bit { .. }
+            | Self::BitRmwInd { .. }
             | Self::Push16(_)
             | Self::PushByte8(_)
             | Self::PushAf(_)

@@ -425,6 +425,7 @@ pub(super) fn rewrite_spills(
                     | VmirInst::StoreMem16 { .. }
                     | VmirInst::StoreInd8 { .. }
                     | VmirInst::StoreInd16 { .. }
+                    | VmirInst::BitRmwInd { .. }
                     | VmirInst::Call { .. }
                     | VmirInst::CallInd { .. }
                     | VmirInst::InlineAsm { .. }
@@ -1258,6 +1259,7 @@ fn rewrite_inst_vregs(
             rd(dst);
         }
         VmirInst::Bit { target, .. } => rop(target),
+        VmirInst::BitRmwInd { base, .. } => ru(base),
         VmirInst::PairSplit { hi, lo, src } => {
             ru(src);
             rd(hi);

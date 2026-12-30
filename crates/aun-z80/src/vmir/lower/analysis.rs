@@ -221,6 +221,7 @@ pub(super) fn flags_dead_after(func: &VmirFunction, vcfg: &VmirCfg, bi: usize, i
                 | VmirInst::Cpl { .. }
                 | VmirInst::Set { .. }
                 | VmirInst::Res { .. }
+                | VmirInst::BitRmwInd { .. }
                 | VmirInst::PairSplit { .. }
                 | VmirInst::PairJoin { .. }
                 | VmirInst::Push16(_)

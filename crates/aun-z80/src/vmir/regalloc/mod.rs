@@ -832,6 +832,12 @@ fn try_offload_ptr_to_index_for_spill(
                     deref_count[bi_v] = deref_count[bi_v].saturating_add(1);
                     own_overhead[bi_v] = own_overhead[bi_v].saturating_add(12 * w);
                 }
+                VmirInst::BitRmwInd { base, disp: 0, .. } => {
+                    let bi_v = base.0 as usize;
+                    is_deref_ptr[bi_v] = true;
+                    deref_count[bi_v] = deref_count[bi_v].saturating_add(1);
+                    own_overhead[bi_v] = own_overhead[bi_v].saturating_add(8 * w);
+                }
                 VmirInst::Const16 { dst, .. }
                 | VmirInst::FrameAddr { dst, .. }
                 | VmirInst::LoadFrame16 { dst, .. }
