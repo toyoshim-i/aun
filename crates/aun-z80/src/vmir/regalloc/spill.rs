@@ -54,27 +54,38 @@ pub(super) fn rewrite_spills(
         }
     }
 
-    // If an entry parameter is spilled, store it into its frame slot at entry block 0.
-    let mut entry_spills: Vec<(VReg, FrameSlotId, VRegWidth)> = Vec::new();
+    // If an entry parameter is spilled, replace it with an unspillable temp (and store it into its
+    // frame slot at entry block 0 when used) so spilled entry params can never re-spill.
+    let mut entry_spills: Vec<(u8, u32, VReg, FrameSlotId, VRegWidth)> = Vec::new();
     let mut entry_params = std::mem::take(&mut func.entry_params);
     for (v, loc) in &mut entry_params {
-        if let Some(&sid) = slot_map.get(v) {
-            let w = func.vregs[v.0 as usize].width;
-            let fcls = fixed_class_for(*loc).unwrap_or(func.vregs[v.0 as usize].class);
-            let tmp = func.new_vreg(fcls);
+        if spill_set.contains(v) {
+            let orig = *v;
+            let fcls = fixed_class_for(*loc).unwrap_or(func.vregs[orig.0 as usize].class);
+            let tmp = func.new_unspillable_vreg(fcls);
+            if let Some(&sid) = slot_map.get(&orig) {
+                let w = func.vregs[orig.0 as usize].width;
+                let bucket = store_bucket(fcls, w);
+                entry_spills.push((bucket, orig.0, tmp, sid, w));
+            }
             *v = tmp;
-            entry_spills.push((tmp, sid, w));
         }
     }
+    entry_spills.sort_unstable_by_key(|&(bucket, orig_id, _, _, _)| (bucket, orig_id));
     func.entry_params = entry_params;
 
     let nb = func.blocks.len();
     for bi in 0..nb {
-        // Compute whether any `Acc8` vreg is live across each instruction in `bi`, and which
-        // spilled defs are actually live after their defining instruction (preventing dead stores).
+        // Compute exact `acc_live_before[ii]`, `acc_live_after[ii]`, `term_a_busy`, and
+        // `entry_a_busy` in O(I) via an incremental count of live unspilled `is_acc_class` vregs,
+        // plus which spilled defs are actually live after their defining instruction.
         let n_insts = func.blocks[bi].insts.len();
+        let mut acc_live_before = vec![false; n_insts];
         let mut acc_live_after = vec![false; n_insts];
         let mut spilled_defs_live = vec![Vec::<VReg>::new(); n_insts];
+        let is_unspilled_acc = |vi: usize| -> bool {
+            !spill_set.contains(&VReg(vi as u32)) && is_acc_class(func.vregs[vi].class)
+        };
         let mut live = liveness.live_out[bi].clone();
         func.blocks[bi].term.for_each_def(|v| {
             live.remove(v.0 as usize);
@@ -82,40 +93,40 @@ pub(super) fn rewrite_spills(
         func.blocks[bi].term.for_each_use(|v| {
             live.insert(v.0 as usize);
         });
+        let mut live_acc_count = live.iter().filter(|&vi| is_unspilled_acc(vi)).count();
+        let term_a_busy = live_acc_count > 0;
         for ii in (0..n_insts).rev() {
             let inst = &func.blocks[bi].insts[ii];
-            let mut has_acc = false;
-            for vi in live.iter() {
-                if !spill_set.contains(&VReg(vi as u32))
-                    && matches!(
-                        func.vregs[vi].class,
-                        RegClass::Acc8 | RegClass::Fixed8(PhysReg8::A | PhysReg8::AAlt)
-                    )
-                {
-                    has_acc = true;
-                    break;
-                }
-            }
-            acc_live_after[ii] = has_acc;
+            acc_live_after[ii] = live_acc_count > 0;
             inst.for_each_def(|v| {
                 if slot_map.contains_key(&v) && live.contains(v.0 as usize) {
                     spilled_defs_live[ii].push(v);
                 }
             });
             inst.for_each_def(|v| {
-                live.remove(v.0 as usize);
+                let vi = v.0 as usize;
+                if live.remove(vi) && is_unspilled_acc(vi) {
+                    live_acc_count -= 1;
+                }
             });
             inst.for_each_use(|v| {
-                live.insert(v.0 as usize);
+                let vi = v.0 as usize;
+                if live.insert(vi) && is_unspilled_acc(vi) {
+                    live_acc_count += 1;
+                }
             });
+            acc_live_before[ii] = live_acc_count > 0;
         }
+        let entry_a_busy = live_acc_count > 0;
 
         let old_insts = std::mem::take(&mut func.blocks[bi].insts);
         let mut new_insts = Vec::with_capacity(old_insts.len() + 8);
 
         if bi == 0 {
-            for (tmp, sid, w) in &entry_spills {
-                emit_spill_store(func, &mut new_insts, *tmp, *sid, *w, false);
+            for &(_, _, tmp, sid, w) in &entry_spills {
+                let t_cls = func.vregs[tmp.0 as usize].class;
+                let via_ptr = entry_a_busy && w == VRegWidth::W8 && !is_acc_class(t_cls);
+                emit_spill_store(func, &mut new_insts, tmp, sid, w, via_ptr);
             }
         }
 
@@ -181,41 +192,30 @@ pub(super) fn rewrite_spills(
                 }
             }
 
-            let inst_uses_acc = matches!(
-                inst,
-                VmirInst::Alu8 { .. }
-                    | VmirInst::Neg { .. }
-                    | VmirInst::Cpl { .. }
-                    | VmirInst::Rlca { .. }
-                    | VmirInst::Rrca { .. }
-                    | VmirInst::Rla { .. }
-                    | VmirInst::Rra { .. }
-                    | VmirInst::LoadFrame8 { .. }
-                    | VmirInst::StoreFrame8 { .. }
-                    | VmirInst::LoadMem8 { .. }
-                    | VmirInst::StoreMem8 { .. }
-                    | VmirInst::PortIn { .. }
-                    | VmirInst::PortOut { .. }
-                    | VmirInst::PortInReg { .. }
-                    | VmirInst::PortOutReg { .. }
-            );
-            let a_busy = acc_live_after[ii] || inst_uses_acc;
+            let a_busy = acc_live_before[ii];
 
-            // Reload every spilled/remat USE into a fresh tiny-live-range vreg.
-            let mut use_repl: HashMap<VReg, VReg> = HashMap::new();
-            let mut uses_list = Vec::new();
-            inst.for_each_use(|u| uses_list.push(u));
-            for u in uses_list {
-                if !spill_set.contains(&u) || use_repl.contains_key(&u) {
-                    continue;
+            // Reload every spilled/remat USE into a fresh tiny-live-range vreg in deterministic
+            // order: (1) non-acc W8 -> (2) W16 -> (3) is_acc_class (`Acc8`/`Fixed8(A)`).
+            let mut spilled_uses: Vec<VReg> = Vec::new();
+            inst.for_each_use(|u| {
+                if spill_set.contains(&u) {
+                    spilled_uses.push(u);
                 }
+            });
+            spilled_uses.sort_unstable_by_key(|&u| {
+                let info = &func.vregs[u.0 as usize];
+                (reload_bucket(info.class, info.width), u.0)
+            });
+            spilled_uses.dedup();
+            let mut use_repl: HashMap<VReg, VReg> = HashMap::new();
+            for u in spilled_uses {
                 let u_cls = func.vregs[u.0 as usize].class;
                 let u_w = func.vregs[u.0 as usize].width;
                 let tmp = func.new_unspillable_vreg(u_cls);
                 if let Some(op) = remat_map.get(&u) {
                     emit_remat(func, &mut new_insts, tmp, op, a_busy);
                 } else if let Some(&sid) = slot_map.get(&u) {
-                    let via_ptr = a_busy && u_w == VRegWidth::W8 && u_cls != RegClass::Acc8;
+                    let via_ptr = a_busy && u_w == VRegWidth::W8 && !is_acc_class(u_cls);
                     emit_spill_load(func, &mut new_insts, tmp, sid, u_w, via_ptr);
                 }
                 use_repl.insert(u, tmp);
@@ -236,9 +236,10 @@ pub(super) fn rewrite_spills(
                 }
             }
 
-            // Prepare fresh tiny-live-range vregs for every spilled DEF.
-            let mut def_repl: HashMap<VReg, (VReg, Option<FrameSlotId>, VRegWidth, bool)> =
-                HashMap::new();
+            // Prepare fresh tiny-live-range vregs for every spilled DEF and collect live stores
+            // in deterministic order: (1) is_acc_class -> (2) W16 -> (3) non-acc W8.
+            let mut def_repl: HashMap<VReg, VReg> = HashMap::new();
+            let mut def_stores: Vec<(u8, u32, VReg, FrameSlotId, VRegWidth)> = Vec::new();
             let mut defs_list = Vec::new();
             inst.for_each_def(|d| defs_list.push(d));
             for d in defs_list {
@@ -251,23 +252,22 @@ pub(super) fn rewrite_spills(
                     } else {
                         func.new_unspillable_vreg(d_cls)
                     };
-                    let is_live = sid.is_some() && spilled_defs_live[ii].contains(&d);
-                    def_repl.insert(d, (tmp, sid, d_w, is_live));
+                    def_repl.insert(d, tmp);
+                    if let Some(sid) = sid
+                        && spilled_defs_live[ii].contains(&d)
+                    {
+                        def_stores.push((store_bucket(d_cls, d_w), d.0, tmp, sid, d_w));
+                    }
                 }
             }
 
             rewrite_inst_vregs(&mut inst, &use_repl, &def_repl);
             new_insts.push(inst);
 
-            for (_, (tmp, sid, w, is_live)) in def_repl {
-                if !is_live {
-                    continue;
-                }
-                let Some(sid) = sid else {
-                    continue;
-                };
+            def_stores.sort_unstable_by_key(|&(bucket, d_id, _, _, _)| (bucket, d_id));
+            for (_, _, tmp, sid, w) in def_stores {
                 let t_cls = func.vregs[tmp.0 as usize].class;
-                let via_ptr = acc_live_after[ii] && w == VRegWidth::W8 && t_cls != RegClass::Acc8;
+                let via_ptr = acc_live_after[ii] && w == VRegWidth::W8 && !is_acc_class(t_cls);
                 emit_spill_store(func, &mut new_insts, tmp, sid, w, via_ptr);
             }
         }
@@ -318,20 +318,27 @@ pub(super) fn rewrite_spills(
             func.blocks[bi].insts = new_insts;
             continue;
         }
-        let mut term_uses = Vec::new();
-        func.blocks[bi].term.for_each_use(|u| term_uses.push(u));
-        let mut term_repl: HashMap<VReg, VReg> = HashMap::new();
-        for u in term_uses {
-            if !spill_set.contains(&u) || term_repl.contains_key(&u) {
-                continue;
+        let mut spilled_term_uses: Vec<VReg> = Vec::new();
+        func.blocks[bi].term.for_each_use(|u| {
+            if spill_set.contains(&u) {
+                spilled_term_uses.push(u);
             }
+        });
+        spilled_term_uses.sort_unstable_by_key(|&u| {
+            let info = &func.vregs[u.0 as usize];
+            (reload_bucket(info.class, info.width), u.0)
+        });
+        spilled_term_uses.dedup();
+        let mut term_repl: HashMap<VReg, VReg> = HashMap::new();
+        for u in spilled_term_uses {
             let u_cls = func.vregs[u.0 as usize].class;
             let u_w = func.vregs[u.0 as usize].width;
             let tmp = func.new_unspillable_vreg(u_cls);
             if let Some(op) = remat_map.get(&u) {
-                emit_remat(func, &mut new_insts, tmp, op, false);
+                emit_remat(func, &mut new_insts, tmp, op, term_a_busy);
             } else if let Some(&sid) = slot_map.get(&u) {
-                emit_spill_load(func, &mut new_insts, tmp, sid, u_w, false);
+                let via_ptr = term_a_busy && u_w == VRegWidth::W8 && !is_acc_class(u_cls);
+                emit_spill_load(func, &mut new_insts, tmp, sid, u_w, via_ptr);
             }
             term_repl.insert(u, tmp);
         }
@@ -370,6 +377,28 @@ pub(super) fn rewrite_spills(
 
     let _ = vcfg;
     Ok(())
+}
+
+/// Deterministic reload ordering bucket: (0) non-acc W8 -> (1) W16 -> (2) `Acc8`/`Fixed8(A)`.
+fn reload_bucket(class: RegClass, width: VRegWidth) -> u8 {
+    if is_acc_class(class) {
+        2
+    } else if width == VRegWidth::W16 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Deterministic store ordering bucket: (0) `Acc8`/`Fixed8(A)` -> (1) W16 -> (2) non-acc W8.
+fn store_bucket(class: RegClass, width: VRegWidth) -> u8 {
+    if is_acc_class(class) {
+        0
+    } else if width == VRegWidth::W16 {
+        1
+    } else {
+        2
+    }
 }
 
 fn emit_remat(
@@ -438,7 +467,7 @@ fn emit_spill_load(
             offset: 0,
         }),
         VRegWidth::W8 => {
-            if func.vregs[dst.0 as usize].class == RegClass::Acc8 {
+            if is_acc_class(func.vregs[dst.0 as usize].class) {
                 out.push(VmirInst::LoadFrame8 {
                     dst,
                     slot,
@@ -484,7 +513,7 @@ fn emit_spill_store(
             src,
         }),
         VRegWidth::W8 => {
-            if func.vregs[src.0 as usize].class == RegClass::Acc8 {
+            if is_acc_class(func.vregs[src.0 as usize].class) {
                 out.push(VmirInst::StoreFrame8 {
                     slot,
                     offset: 0,
@@ -518,7 +547,7 @@ fn emit_spill_store(
 fn rewrite_inst_vregs(
     inst: &mut VmirInst,
     use_repl: &HashMap<VReg, VReg>,
-    def_repl: &HashMap<VReg, (VReg, Option<FrameSlotId>, VRegWidth, bool)>,
+    def_repl: &HashMap<VReg, VReg>,
 ) {
     let ru = |v: &mut VReg| {
         if let Some(&t) = use_repl.get(v) {
@@ -526,7 +555,7 @@ fn rewrite_inst_vregs(
         }
     };
     let rd = |v: &mut VReg| {
-        if let Some(&(t, _, _, _)) = def_repl.get(v) {
+        if let Some(&t) = def_repl.get(v) {
             *v = t;
         }
     };

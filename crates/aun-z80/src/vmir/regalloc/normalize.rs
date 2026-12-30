@@ -510,9 +510,19 @@ pub(super) fn normalize_abi_boundaries(func: &mut VmirFunction) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DjnzAction {
+    None,
+    CopyIn(RegClass),
+    ReplaceDeadOut(RegClass),
+    CopyInAndReplaceDeadOut,
+    LowerToDec,
+}
+
 /// Inserts a copy before any two-address hard-tied instruction (`Alu8`, `Add16`, `AdcHl`, `SbcHl`,
 /// `Neg`, `Cpl`, rotates, `Djnz`) whenever `lhs` is still live after the instruction (and `lhs !=
-/// dst`) or `lhs` has an incompatible register class with `dst` (or the op's required class).
+/// dst`) or `lhs` has an incompatible register class with `dst` (or the op's required class), and
+/// decouples `dst` whenever its class is disjoint from the op's required class.
 /// Also decouples `Add16`/`AdcHl`/`SbcHl` `rhs` when `rhs != lhs` is constrained to `HL`/`IX`/`IY`
 /// so Z80 never hits an uncolorable `add ix, hl` or `add hl, ix` conflict.
 pub(super) fn normalize_two_address_ops(func: &mut VmirFunction, cfg: &RegAllocConfig) {
@@ -529,7 +539,7 @@ pub(super) fn normalize_two_address_ops(func: &mut VmirFunction, cfg: &RegAllocC
         // Compute live-after for every instruction in `bi` via a quick reverse pass.
         let n_insts = func.blocks[bi].insts.len();
         let mut live = liveness.live_out[bi].clone();
-        let mut djnz_needs_copy = false;
+        let mut djnz_action = DjnzAction::None;
         if let VmirTerm::Djnz {
             counter_in,
             counter_out,
@@ -538,8 +548,21 @@ pub(super) fn normalize_two_address_ops(func: &mut VmirFunction, cfg: &RegAllocC
         {
             let ci = counter_in.0 as usize;
             let co = counter_out.0 as usize;
-            if ci != co && live.contains(ci) {
-                djnz_needs_copy = true;
+            let ci_cls = func.vregs[ci].class;
+            let co_cls = func.vregs[co].class;
+            if let Some(co_eff) = co_cls.intersect(RegClass::B8) {
+                let class_conflict = co_eff.intersect(ci_cls).is_none();
+                if (ci != co && live.contains(ci)) || class_conflict {
+                    djnz_action = DjnzAction::CopyIn(co_eff);
+                }
+            } else if live.contains(co) {
+                djnz_action = DjnzAction::LowerToDec;
+            } else if let Some(ci_eff) = ci_cls.intersect(RegClass::B8)
+                && !live.contains(ci)
+            {
+                djnz_action = DjnzAction::ReplaceDeadOut(ci_eff);
+            } else {
+                djnz_action = DjnzAction::CopyInAndReplaceDeadOut;
             }
             live.remove(co);
             live.insert(ci);
@@ -551,6 +574,7 @@ pub(super) fn normalize_two_address_ops(func: &mut VmirFunction, cfg: &RegAllocC
 
         let mut need_pre_copy = vec![false; n_insts];
         let mut need_rhs_copy = vec![false; n_insts];
+        let mut need_dst_copy: Vec<Option<RegClass>> = vec![None; n_insts];
         for ii in (0..n_insts).rev() {
             let inst = &func.blocks[bi].insts[ii];
             let hard_req: Option<(VReg, VReg, RegClass)> = match *inst {
@@ -590,7 +614,11 @@ pub(super) fn normalize_two_address_ops(func: &mut VmirFunction, cfg: &RegAllocC
             if let Some((d, lhs, req_cls)) = hard_req {
                 let di = d.0 as usize;
                 let li = lhs.0 as usize;
-                let d_eff = func.vregs[di].class.intersect(req_cls).unwrap_or(req_cls);
+                let d_inter = func.vregs[di].class.intersect(req_cls);
+                if d_inter.is_none() {
+                    need_dst_copy[ii] = Some(req_cls);
+                }
+                let d_eff = d_inter.unwrap_or(req_cls);
                 let class_conflict = d_eff.intersect(func.vregs[li].class).is_none();
                 if (li != di && live.contains(li)) || class_conflict {
                     need_pre_copy[ii] = true;
@@ -604,10 +632,15 @@ pub(super) fn normalize_two_address_ops(func: &mut VmirFunction, cfg: &RegAllocC
             });
         }
 
-        if need_pre_copy.iter().any(|&b| b) || need_rhs_copy.iter().any(|&b| b) || djnz_needs_copy {
+        if need_pre_copy.iter().any(|&b| b)
+            || need_rhs_copy.iter().any(|&b| b)
+            || need_dst_copy.iter().any(Option::is_some)
+            || djnz_action != DjnzAction::None
+        {
             let old_insts = std::mem::take(&mut func.blocks[bi].insts);
             let mut new_insts = Vec::with_capacity(old_insts.len() + 2);
             for (ii, mut inst) in old_insts.into_iter().enumerate() {
+                let mut post_inst: Option<VmirInst> = None;
                 if need_pre_copy[ii] {
                     match &mut inst {
                         VmirInst::Alu8 {
@@ -631,7 +664,7 @@ pub(super) fn normalize_two_address_ops(func: &mut VmirFunction, cfg: &RegAllocC
                             });
                             *lhs = tmp;
                         }
-                        VmirInst::Add16 { dst: d, lhs, .. } => {
+                        VmirInst::Add16 { dst: d, lhs, rhs } => {
                             let dcls = func.vregs[d.0 as usize]
                                 .class
                                 .intersect(add16_dst_cls)
@@ -643,9 +676,12 @@ pub(super) fn normalize_two_address_ops(func: &mut VmirFunction, cfg: &RegAllocC
                                 src: orig,
                             });
                             *lhs = tmp;
+                            if *rhs == orig {
+                                *rhs = tmp;
+                            }
                         }
-                        VmirInst::AdcHl { dst: d, lhs, .. }
-                        | VmirInst::SbcHl { dst: d, lhs, .. } => {
+                        VmirInst::AdcHl { dst: d, lhs, rhs }
+                        | VmirInst::SbcHl { dst: d, lhs, rhs } => {
                             let dcls = func.vregs[d.0 as usize]
                                 .class
                                 .intersect(RegClass::Hl16)
@@ -657,6 +693,9 @@ pub(super) fn normalize_two_address_ops(func: &mut VmirFunction, cfg: &RegAllocC
                                 src: orig,
                             });
                             *lhs = tmp;
+                            if *rhs == orig {
+                                *rhs = tmp;
+                            }
                         }
                         _ => {}
                     }
@@ -677,23 +716,97 @@ pub(super) fn normalize_two_address_ops(func: &mut VmirFunction, cfg: &RegAllocC
                         _ => {}
                     }
                 }
+                if let Some(req_cls) = need_dst_copy[ii] {
+                    let dst_slot = match &mut inst {
+                        VmirInst::Alu8 { dst: Some(d), .. }
+                        | VmirInst::Neg { dst: d, .. }
+                        | VmirInst::Cpl { dst: d, .. }
+                        | VmirInst::Rlca { dst: d, .. }
+                        | VmirInst::Rrca { dst: d, .. }
+                        | VmirInst::Rla { dst: d, .. }
+                        | VmirInst::Rra { dst: d, .. }
+                        | VmirInst::Add16 { dst: d, .. }
+                        | VmirInst::AdcHl { dst: d, .. }
+                        | VmirInst::SbcHl { dst: d, .. } => Some(d),
+                        _ => None,
+                    };
+                    if let Some(d) = dst_slot {
+                        let orig_dst = *d;
+                        let tmp = func.new_vreg(req_cls);
+                        *d = tmp;
+                        post_inst = Some(emit_mov(req_cls.width(), orig_dst, tmp));
+                    }
+                }
                 new_insts.push(inst);
+                if let Some(post) = post_inst {
+                    new_insts.push(post);
+                }
             }
-            if djnz_needs_copy
-                && let VmirTerm::Djnz {
-                    counter_in,
-                    counter_out,
-                    ..
-                } = func.blocks[bi].term
-            {
-                let dcls = func.vregs[counter_out.0 as usize].class;
-                let tmp = func.new_vreg(dcls);
-                new_insts.push(VmirInst::Mov8 {
-                    dst: tmp,
-                    src: counter_in,
-                });
-                if let VmirTerm::Djnz { counter_in: ci, .. } = &mut func.blocks[bi].term {
-                    *ci = tmp;
+            match djnz_action {
+                DjnzAction::None => {}
+                DjnzAction::CopyIn(dcls) => {
+                    if let VmirTerm::Djnz { counter_in, .. } = func.blocks[bi].term {
+                        let tmp = func.new_vreg(dcls);
+                        new_insts.push(VmirInst::Mov8 {
+                            dst: tmp,
+                            src: counter_in,
+                        });
+                        if let VmirTerm::Djnz { counter_in: ci, .. } = &mut func.blocks[bi].term {
+                            *ci = tmp;
+                        }
+                    }
+                }
+                DjnzAction::ReplaceDeadOut(dcls) => {
+                    let tmp = func.new_vreg(dcls);
+                    if let VmirTerm::Djnz {
+                        counter_out: co, ..
+                    } = &mut func.blocks[bi].term
+                    {
+                        *co = tmp;
+                    }
+                }
+                DjnzAction::CopyInAndReplaceDeadOut => {
+                    if let VmirTerm::Djnz { counter_in, .. } = func.blocks[bi].term {
+                        let tmp = func.new_vreg(RegClass::B8);
+                        new_insts.push(VmirInst::Mov8 {
+                            dst: tmp,
+                            src: counter_in,
+                        });
+                        if let VmirTerm::Djnz {
+                            counter_in: ci,
+                            counter_out: co,
+                            ..
+                        } = &mut func.blocks[bi].term
+                        {
+                            *ci = tmp;
+                            *co = tmp;
+                        }
+                    }
+                }
+                DjnzAction::LowerToDec => {
+                    if let VmirTerm::Djnz {
+                        counter_in,
+                        counter_out,
+                        target,
+                        fallthrough,
+                    } = func.blocks[bi].term
+                    {
+                        if counter_in != counter_out {
+                            new_insts.push(VmirInst::Mov8 {
+                                dst: counter_out,
+                                src: counter_in,
+                            });
+                        }
+                        new_insts.push(VmirInst::Dec8 {
+                            dst: counter_out,
+                            src: counter_out,
+                        });
+                        func.blocks[bi].term = VmirTerm::CondJump {
+                            cond: Cond::NZ,
+                            then_bb: target,
+                            else_bb: fallthrough,
+                        };
+                    }
                 }
             }
             func.blocks[bi].insts = new_insts;

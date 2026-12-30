@@ -890,6 +890,111 @@ pub fn lower_mir_to_vmir_with_opts(
             _ => {}
         }
     }
+    // Collect SSA values that instruction selection may fold to a compile-time constant
+    // (`ValBinding::Const8` / `Const16` / `Const32` / `ConstSlice`) in RPO order so constants
+    // defined in dominating blocks are visible when analyzing later blocks.
+    let mir_cfg = aun_ir::cfg::Cfg::build(func);
+    let mut const_vals: HashSet<ValueId> = HashSet::new();
+    let mut const_slice_len: HashSet<ValueId> = HashSet::new();
+    for &bi in mir_cfg.rpo_indices() {
+        for inst in &func.blocks[bi].insts {
+            match inst {
+                IrInst::ConstInt { dst, .. } | IrInst::ConstBool { dst, .. } => {
+                    const_vals.insert(*dst);
+                }
+                IrInst::Cast {
+                    dst,
+                    val,
+                    from_ty,
+                    to_ty,
+                } => {
+                    let fixed_shift = match (from_ty, to_ty) {
+                        (IrType::Int(_), IrType::Fixed { frac_bits, .. }) => i16::from(*frac_bits),
+                        (IrType::Fixed { frac_bits, .. }, IrType::Int(_)) => -i16::from(*frac_bits),
+                        (
+                            IrType::Fixed { frac_bits: f1, .. },
+                            IrType::Fixed { frac_bits: f2, .. },
+                        ) => i16::from(*f2) - i16::from(*f1),
+                        _ => 0,
+                    };
+                    if const_vals.contains(val) || fixed_shift.unsigned_abs() >= 8 {
+                        const_vals.insert(*dst);
+                    }
+                }
+                IrInst::FixedInt { dst, val, .. } | IrInst::BitCount { dst, val, .. } => {
+                    if const_vals.contains(val) {
+                        const_vals.insert(*dst);
+                    }
+                }
+                IrInst::UnOp {
+                    dst,
+                    op,
+                    mode,
+                    ty,
+                    val,
+                    ..
+                } => {
+                    if const_vals.contains(val)
+                        || (*op == IrUnOp::Neg
+                            && *mode == ArithMode::Saturating
+                            && !is_signed_int(ty))
+                    {
+                        const_vals.insert(*dst);
+                    }
+                }
+                IrInst::BinOp {
+                    dst, op, lhs, rhs, ..
+                } => {
+                    if (const_vals.contains(lhs) && const_vals.contains(rhs))
+                        || (matches!(
+                            op,
+                            IrBinOp::Mul
+                                | IrBinOp::MulFixedTrunc
+                                | IrBinOp::Shl
+                                | IrBinOp::Shr
+                                | IrBinOp::Rem
+                        ) && (const_vals.contains(lhs) || const_vals.contains(rhs)))
+                    {
+                        const_vals.insert(*dst);
+                    }
+                }
+                IrInst::Select {
+                    dst,
+                    cond,
+                    true_val,
+                    false_val,
+                    ..
+                } => {
+                    if (const_vals.contains(true_val) && const_vals.contains(false_val))
+                        || (const_vals.contains(cond)
+                            && (const_vals.contains(true_val) || const_vals.contains(false_val)))
+                    {
+                        const_vals.insert(*dst);
+                    }
+                }
+                IrInst::MakeSlice { dst, ptr, len, .. } => {
+                    if const_vals.contains(len) {
+                        const_slice_len.insert(*dst);
+                        if const_vals.contains(ptr) {
+                            const_vals.insert(*dst);
+                        }
+                    }
+                }
+                IrInst::SliceLen { dst, slice } => {
+                    if const_vals.contains(slice) || const_slice_len.contains(slice) {
+                        const_vals.insert(*dst);
+                    }
+                }
+                IrInst::SlicePtr { dst, slice, .. } => {
+                    if const_vals.contains(slice) {
+                        const_vals.insert(*dst);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     let mut direct_load_vals: HashSet<ValueId> = HashSet::new();
     for bb in &func.blocks {
         let mut last_use: HashMap<ValueId, usize> = HashMap::new();
@@ -907,9 +1012,25 @@ pub fn lower_mir_to_vmir_with_opts(
             }
             _ => {}
         }
-        // Propagate transitive last-use back through lazy/zero-copy bindings (`FieldAddr`,
-        // `IndexAddr`, same-width `Cast`) so a derived `IndexedPtr` never outlives a later store.
+        // Propagate transitive last-use and cross-block escape back through all lazy/zero-copy
+        // and identity-folded bindings (`FieldAddr`, `IndexAddr`, `Cast`, `Slice*`, `FixedInt`,
+        // `PoolElemAddr`, constant-operand `BinOp`, and `Select`) so overwriting a local slot
+        // before a derived/aliased value's last use never aliases the live local VReg.
         let mut trans_outside = used_outside_def_bb.clone();
+        let propagate = |dst: ValueId,
+                         src: ValueId,
+                         trans_outside: &mut HashSet<ValueId>,
+                         last_use: &mut HashMap<ValueId, usize>| {
+            if trans_outside.contains(&dst) {
+                trans_outside.insert(src);
+            }
+            if let Some(&du) = last_use.get(&dst) {
+                let entry = last_use.entry(src).or_insert(du);
+                if du > *entry {
+                    *entry = du;
+                }
+            }
+        };
         for inst in bb.insts.iter().rev() {
             match inst {
                 IrInst::FieldAddr { dst, base, .. }
@@ -919,30 +1040,32 @@ pub fn lower_mir_to_vmir_with_opts(
                     dst, slice: base, ..
                 }
                 | IrInst::SliceLen { dst, slice: base }
-                | IrInst::FixedInt { dst, val: base, .. } => {
-                    if trans_outside.contains(dst) {
-                        trans_outside.insert(*base);
-                    }
-                    if let Some(&du) = last_use.get(dst) {
-                        let entry = last_use.entry(*base).or_insert(du);
-                        if du > *entry {
-                            *entry = du;
-                        }
-                    }
+                | IrInst::FixedInt { dst, val: base, .. }
+                | IrInst::PoolElemAddr {
+                    dst,
+                    pool_addr: base,
+                    ..
+                } => {
+                    propagate(*dst, *base, &mut trans_outside, &mut last_use);
                 }
                 IrInst::MakeSlice { dst, ptr, len, .. } => {
-                    if trans_outside.contains(dst) {
-                        trans_outside.insert(*ptr);
-                        trans_outside.insert(*len);
-                    }
-                    if let Some(&du) = last_use.get(dst) {
-                        for b in [*ptr, *len] {
-                            let entry = last_use.entry(b).or_insert(du);
-                            if du > *entry {
-                                *entry = du;
-                            }
-                        }
-                    }
+                    propagate(*dst, *ptr, &mut trans_outside, &mut last_use);
+                    propagate(*dst, *len, &mut trans_outside, &mut last_use);
+                }
+                IrInst::BinOp { dst, lhs, rhs, .. }
+                    if const_vals.contains(lhs) || const_vals.contains(rhs) =>
+                {
+                    propagate(*dst, *lhs, &mut trans_outside, &mut last_use);
+                    propagate(*dst, *rhs, &mut trans_outside, &mut last_use);
+                }
+                IrInst::Select {
+                    dst,
+                    true_val,
+                    false_val,
+                    ..
+                } => {
+                    propagate(*dst, *true_val, &mut trans_outside, &mut last_use);
+                    propagate(*dst, *false_val, &mut trans_outside, &mut last_use);
                 }
                 _ => {}
             }

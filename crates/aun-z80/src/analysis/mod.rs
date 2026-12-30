@@ -1685,6 +1685,13 @@ impl ProgramAnalysis {
                 smc_self_dropped,
                 truthy_only_params,
             };
+            let full_call_graph = aun_ir::call_graph::build_call_graph(program);
+            let bc_unlocked = unlock_bc_for_intra_block_16bit_spills(
+                program,
+                &analysis.fns,
+                &full_call_graph,
+                &mut analysis.fn_clobbers,
+            );
 
             // Phase 4.4.3d / 4.4.4d / #990 / #995: Compile eligible functions bottom-up via
             // unified VMIR + graph-coloring allocation (both shadow-bank when permitted and
@@ -1712,6 +1719,7 @@ impl ProgramAnalysis {
                     iy_reserved,
                     &must_preserve_ix,
                     &addr_taken_fns,
+                    &bc_unlocked,
                 );
                 // If any VMIR function was adopted, refine ONLY legacy callers whose callee
                 // clobber mask actually changed so unrelated legacy functions stay untouched.
@@ -1750,6 +1758,13 @@ impl ProgramAnalysis {
                         &analysis.fns,
                         &vmir_clobber_overrides,
                     );
+                    apply_bc_unlocked_clobbers(
+                        program,
+                        &full_call_graph,
+                        &bc_unlocked,
+                        &analysis.vmir_fns,
+                        &mut analysis.fn_clobbers,
+                    );
                     let smc_ref = &analysis.smc_self_dropped;
                     let vmir_ref = &analysis.vmir_fns;
                     aun_ir::parallel::par_for_each_mut_vec(&mut analysis.fns, |i, fa| {
@@ -1768,11 +1783,6 @@ impl ProgramAnalysis {
                     });
                 }
             }
-            unlock_bc_for_intra_block_16bit_spills(
-                program,
-                &analysis.fns,
-                &mut analysis.fn_clobbers,
-            );
 
             analysis
         }
@@ -1804,27 +1814,16 @@ impl ProgramAnalysis {
 fn unlock_bc_for_intra_block_16bit_spills(
     program: &IrProgram,
     fns: &[FnAnalysis],
+    callees: &[Vec<usize>],
     fn_clobbers: &mut [RegMask],
-) {
+) -> Vec<bool> {
     let n = program.functions.len();
-    let mut callees: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (i, f) in program.functions.iter().enumerate() {
-        for bb in &f.blocks {
-            for inst in &bb.insts {
-                if let IrInst::Call { func: cid, .. } = inst
-                    && (*cid as usize) < n
-                {
-                    callees[i].push(*cid as usize);
-                }
-            }
-        }
-    }
     let mut bc_preserved_needed = vec![false; n];
     let mut work: Vec<usize> = Vec::new();
     for (i, fa) in fns.iter().enumerate() {
         if fa.reg_alloc.uses_bc() {
             for &c in &callees[i] {
-                if !bc_preserved_needed[c] {
+                if c < n && !bc_preserved_needed[c] {
                     bc_preserved_needed[c] = true;
                     work.push(c);
                 }
@@ -1833,18 +1832,63 @@ fn unlock_bc_for_intra_block_16bit_spills(
     }
     while let Some(u) = work.pop() {
         for &v in &callees[u] {
-            if !bc_preserved_needed[v] {
+            if v < n && !bc_preserved_needed[v] {
                 bc_preserved_needed[v] = true;
                 work.push(v);
             }
         }
     }
+    let mut bc_unlocked = vec![false; n];
     for (i, func) in program.functions.iter().enumerate() {
         if func.is_test || fn_clobbers[i].contains(RegMask::BC) || bc_preserved_needed[i] {
             continue;
         }
         if has_intra_block_16bit_de_overlapping_temp(program, func) {
+            bc_unlocked[i] = true;
+        }
+    }
+    apply_bc_unlocked_clobbers(program, callees, &bc_unlocked, &HashMap::new(), fn_clobbers);
+    bc_unlocked
+}
+
+/// Re-applies pre-VMIR `#806` `BC` unlocks for still-legacy functions and propagates `RegMask::BC`
+/// upward to all transitive callers (including ISRs and VMIR callers) so `compute_fn_clobbers_*`
+/// recomputations stay monotone and sound across waves.
+pub(crate) fn apply_bc_unlocked_clobbers(
+    program: &IrProgram,
+    callees: &[Vec<usize>],
+    bc_unlocked: &[bool],
+    vmir_fns: &HashMap<u32, crate::vmir::isel::VmirCompiledFn>,
+    fn_clobbers: &mut [RegMask],
+) {
+    let n = program.functions.len();
+    let mut has_unlocked_bc = vec![false; n];
+    let mut work: Vec<usize> = Vec::new();
+    for (i, func) in program.functions.iter().enumerate() {
+        if bc_unlocked.get(i).copied().unwrap_or(false) && !vmir_fns.contains_key(&func.id) {
             fn_clobbers[i] = fn_clobbers[i].union(RegMask::BC);
+            has_unlocked_bc[i] = true;
+            work.push(i);
+        }
+    }
+    if work.is_empty() {
+        return;
+    }
+    let mut callers: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (u, cs) in callees.iter().enumerate() {
+        for &v in cs {
+            if v < n {
+                callers[v].push(u);
+            }
+        }
+    }
+    while let Some(v) = work.pop() {
+        for &u in &callers[v] {
+            if !has_unlocked_bc[u] {
+                has_unlocked_bc[u] = true;
+                fn_clobbers[u] = fn_clobbers[u].union(RegMask::BC);
+                work.push(u);
+            }
         }
     }
 }

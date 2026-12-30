@@ -660,16 +660,8 @@ impl VmirCostProbe {
             &mut vmir_raw,
         )
         .ok()?;
-        let mut vmir_priv_vec: Vec<(u16, u16)> = Vec::new();
-        for slot in &compiled.vmir.frame_slots {
-            if !slot.addr_taken
-                && slot.size > 0
-                && let Some(&rel_off) = compiled.slot_offsets.get(&slot.id)
-            {
-                let addr = fn_base.saturating_add(rel_off);
-                vmir_priv_vec.push((addr, addr.saturating_add(slot.size)));
-            }
-        }
+        let vmir_priv_vec =
+            crate::peephole::collect_vmir_private_ranges(compiled, func.id, fn_base, &fn_layout);
         let mut vmir_priv = HashMap::new();
         vmir_priv.insert(sym.to_string(), vmir_priv_vec);
         let mut vmir_no_bc = HashSet::new();
@@ -844,6 +836,7 @@ pub(crate) fn run_vmir_wave_probing(
     iy_reserved: bool,
     must_preserve_ix: &[bool],
     addr_taken_fns: &HashSet<usize>,
+    bc_unlocked: &[bool],
 ) -> HashMap<u32, RegMask> {
     let n = program.functions.len();
     let fn_flags: Vec<(bool, bool)> =
@@ -1033,17 +1026,13 @@ pub(crate) fn run_vmir_wave_probing(
         if active_wave.is_empty() {
             continue;
         }
+        // Downstream peepholes only respect `no_bc_fns` and may scratch `A`, `DE`, `HL` inside
+        // callees (both legacy and VMIR), while `BC`, `IX`, `IY`, and shadow regs stay strictly
+        // exact via IPRA. Keep `analysis.fn_clobbers` exact for ISR frame plans and `no_bc_fns`.
         let vmir_call_clobbers: Vec<RegMask> = analysis
             .fn_clobbers
             .iter()
-            .enumerate()
-            .map(|(ci, &m)| {
-                if vmir_clobber_overrides.contains_key(&program.functions[ci].id) {
-                    m
-                } else {
-                    m.union(RegMask::A).union(RegMask::HL)
-                }
-            })
+            .map(|&m| m.union(RegMask::A).union(RegMask::DE).union(RegMask::HL))
             .collect();
         let wave_swap_clobbers = swap_callees.iter().fold(RegMask::NONE, |acc, sc| {
             let m = match *sc {
@@ -1424,6 +1413,13 @@ pub(crate) fn run_vmir_wave_probing(
                 program,
                 &analysis.fns,
                 &vmir_clobber_overrides,
+            );
+            crate::analysis::apply_bc_unlocked_clobbers(
+                program,
+                &full_call_graph,
+                bc_unlocked,
+                &analysis.vmir_fns,
+                &mut analysis.fn_clobbers,
             );
         }
     }

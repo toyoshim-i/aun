@@ -58,6 +58,8 @@ pub(super) fn color_graph(
     let mut b_class: Vec<RegClass> = func.vregs.iter().map(|v| v.class).collect();
     let mut b_clob: Vec<RegMask> = graph.clobber_mask.clone();
     let mut b_adj: SparseAdj = graph.adj.clone();
+    let mut b_has_unsp: Vec<bool> = func.vregs.iter().map(|v| v.unspillable).collect();
+    let mut b_all_unsp: Vec<bool> = b_has_unsp.clone();
     let mut merge_buf: Vec<u32> = Vec::new();
     let mut coalesced = 0u32;
 
@@ -68,6 +70,8 @@ pub(super) fn color_graph(
                      b_class: &mut [RegClass],
                      b_clob: &mut [RegMask],
                      b_adj: &mut SparseAdj,
+                     b_has_unsp: &mut [bool],
+                     b_all_unsp: &mut [bool],
                      merge_buf: &mut Vec<u32>|
      -> bool {
         let ru = uf.find(u);
@@ -76,6 +80,9 @@ pub(super) fn color_graph(
             return true;
         }
         if b_adj.contains(ru, rv) {
+            return false;
+        }
+        if !mandatory && (b_has_unsp[ru] || b_has_unsp[rv]) && !(b_all_unsp[ru] && b_all_unsp[rv]) {
             return false;
         }
         let Some(new_cls) = b_class[ru].intersect(b_class[rv]) else {
@@ -226,6 +233,8 @@ pub(super) fn color_graph(
         let drop = if keep == ru { rv } else { ru };
         b_class[keep] = new_cls;
         b_clob[keep] = new_clob;
+        b_has_unsp[keep] |= b_has_unsp[drop];
+        b_all_unsp[keep] &= b_all_unsp[drop];
         b_adj.merge_roots(keep, drop, merge_buf);
         true
     };
@@ -240,6 +249,8 @@ pub(super) fn color_graph(
             &mut b_class,
             &mut b_clob,
             &mut b_adj,
+            &mut b_has_unsp,
+            &mut b_all_unsp,
             &mut merge_buf,
         ) {
             coalesced += 1;
@@ -258,6 +269,8 @@ pub(super) fn color_graph(
             &mut b_class,
             &mut b_clob,
             &mut b_adj,
+            &mut b_has_unsp,
+            &mut b_all_unsp,
             &mut merge_buf,
         ) {
             coalesced += 1;
@@ -305,6 +318,7 @@ pub(super) fn color_graph(
         let mut hint = None;
         let mut all_remat = true;
         let mut any_unspillable = false;
+        let mut all_unspillable = true;
         for &m in &members[r] {
             w = w.saturating_add(liveness.total_weight(VReg(m as u32)));
             if hint.is_none() {
@@ -315,6 +329,8 @@ pub(super) fn color_graph(
             }
             if func.vregs[m].unspillable {
                 any_unspillable = true;
+            } else {
+                all_unspillable = false;
             }
         }
         // `b_adj.slice(r)` is already strictly sorted, deduplicated, self-loop-free, and
@@ -329,7 +345,7 @@ pub(super) fn color_graph(
         b_neighbors[r] = nvec;
         b_weight[r] = w;
         b_remat[r] = all_remat && !any_unspillable;
-        b_unspillable[r] = any_unspillable;
+        b_unspillable[r] = all_unspillable;
         b_hint[r] = hint;
     }
 
@@ -615,16 +631,22 @@ pub(super) fn color_graph(
                     }
                 } else if r == rhi
                     && let Some(PhysLoc::Reg16(pr)) = root_color[rp]
-                    && let Some((ph, _)) = pr.halves()
-                    && cand == PhysLoc::Reg8(ph)
+                    && let Some((ph, pl)) = pr.halves()
                 {
-                    score += bonus;
+                    if cand == PhysLoc::Reg8(ph) {
+                        score += bonus;
+                    } else if cand == PhysLoc::Reg8(pl) && r != rlo {
+                        score -= bonus;
+                    }
                 } else if r == rlo
                     && let Some(PhysLoc::Reg16(pr)) = root_color[rp]
-                    && let Some((_, pl)) = pr.halves()
-                    && cand == PhysLoc::Reg8(pl)
+                    && let Some((ph, pl)) = pr.halves()
                 {
-                    score += bonus;
+                    if cand == PhysLoc::Reg8(pl) {
+                        score += bonus;
+                    } else if cand == PhysLoc::Reg8(ph) {
+                        score -= bonus;
+                    }
                 }
             }
             // Bank-cohesive temporal & loop-partitioning scoring (active only when shadow regs
@@ -727,89 +749,301 @@ pub(super) fn color_graph(
     }
 
     if !spilled_roots.is_empty() {
-        // Choose spill victims: never spill an `unspillable` tiny spill-temp bundle; when an
-        // unspillable or fixed/tight bundle fails to color, spill its cheapest spillable neighbor!
-        let mut victims = Vec::new();
+        // Clobber-aware, complete-candidate Chaitin-Briggs victim selection in O(V + E):
+        // never spill a pure-`unspillable` bundle; spill intrinsically clobbered spillable roots
+        // immediately; otherwise evaluate complete candidate blocker sets across interference and
+        // Z80 encoding constraints.
+        struct CandChoice {
+            cand_cost: u64,
+            total_cost: u64,
+            cand_idx: usize,
+            blockers: Vec<usize>,
+        }
+
+        let adj_weight = |r: usize| -> u64 {
+            if b_remat[r] {
+                (b_weight[r] / 4).max(1)
+            } else {
+                b_weight[r].max(1)
+            }
+        };
+        let spill_cost =
+            |r: usize| -> u64 { adj_weight(r).saturating_mul(100) / (b_deg[r] as u64 + 1) };
+        let node_tier = |n: usize| -> u8 {
+            if b_unspillable[n] {
+                3
+            } else if matches!(b_class[n], RegClass::Fixed8(_) | RegClass::Fixed16(_)) {
+                2
+            } else if matches!(b_class[n], RegClass::Acc8 | RegClass::B8 | RegClass::Hl16) {
+                1
+            } else {
+                0
+            }
+        };
+        let add_victim = |v: usize, in_victims: &mut [bool], victims: &mut Vec<usize>| {
+            if !in_victims[v] {
+                in_victims[v] = true;
+                victims.push(v);
+            }
+        };
+
+        let mut in_victims = vec![false; nv];
+        let mut victims: Vec<usize> = Vec::new();
+        let mut blockers: Vec<usize> = Vec::new();
+
         for &sr in &spilled_roots {
-            let adj_weight = |n: usize| -> u64 {
-                let w = b_weight[n];
-                if b_remat[n] { w / 4 } else { w }
-            };
-            let must_delegate = b_unspillable[sr]
-                || matches!(
-                    b_class[sr],
-                    RegClass::Fixed8(_) | RegClass::Fixed16(_) | RegClass::Acc8 | RegClass::B8
-                );
-            let sr_cand_mask = candidates_for_class(b_class[sr], cfg, false)
-                .iter()
-                .fold(RegMask::NONE, |acc, &c| acc.union(c.mask()));
-            let blocks_sr = |n: usize| -> bool {
-                if let Some(nloc) = root_color[n]
-                    && nloc.mask().intersects(sr_cand_mask)
-                {
-                    return true;
-                }
-                same_gpr_nbs[sr].binary_search(&n).is_ok()
-                    || same_af_nbs[sr].binary_search(&n).is_ok()
-                    || add16_rels_by_root[sr]
-                        .iter()
-                        .any(|&(a, b)| (a == sr && b == n) || (b == sr && a == n))
-                    || pair_indices_by_root[sr].iter().any(|&pidx| {
-                        let (p, hi, lo, _) = pair_rel[pidx];
-                        (p == sr && (hi == n || lo == n))
-                            || ((hi == sr || lo == sr) && (p == n || hi == n || lo == n))
-                    })
-            };
-            let pick_from = |require_blocker: bool, skip_narrow: bool, skip_chosen: bool| {
-                b_neighbors[sr]
-                    .iter()
-                    .copied()
-                    .filter(|&n| {
-                        !b_unspillable[n]
-                            && (!skip_chosen || !victims.contains(&n))
-                            && !matches!(b_class[n], RegClass::Fixed8(_) | RegClass::Fixed16(_))
-                            && (!skip_narrow
-                                || !matches!(
-                                    b_class[n],
-                                    RegClass::Acc8 | RegClass::B8 | RegClass::Hl16
-                                ))
-                            && (!require_blocker || blocks_sr(n))
-                    })
-                    .min_by_key(|&n| (adj_weight(n), n))
-            };
-            if must_delegate {
-                if let Some(cheapest_nb) = pick_from(true, true, true)
-                    .or_else(|| pick_from(true, false, true))
-                    .or_else(|| pick_from(false, true, true))
-                    .or_else(|| pick_from(false, false, true))
-                    .or_else(|| pick_from(true, true, false))
-                    .or_else(|| pick_from(true, false, false))
-                    .or_else(|| pick_from(false, true, false))
-                    .or_else(|| pick_from(false, false, false))
-                {
-                    victims.push(cheapest_nb);
-                    continue;
-                }
-            } else if let Some(cheapest_nb) =
-                pick_from(true, true, true).or_else(|| pick_from(true, true, false))
-                && adj_weight(cheapest_nb) < adj_weight(sr)
-            {
-                // Chaitin-Briggs spill cost rule: when a hot lower-tier bundle (e.g. a loop
-                // accumulator in `Any8`) is blocked by cooler neighbors, spill the strictly
-                // cheaper blocking neighbor instead of spilling the hot accumulator.
-                victims.push(cheapest_nb);
+            if in_victims[sr] {
                 continue;
             }
-            if !b_unspillable[sr] {
-                victims.push(sr);
+            let mut effective_cands = PhysLocCandidates::new();
+            for &c in candidates_for_class(b_class[sr], cfg, false).iter() {
+                if !c.mask().intersects(b_clob[sr]) {
+                    effective_cands.push(c);
+                }
+            }
+            if !b_unspillable[sr] && effective_cands.is_empty() {
+                add_victim(sr, &mut in_victims, &mut victims);
+                continue;
+            }
+
+            let mut already_freed = false;
+            let mut best_by_tier: [Option<CandChoice>; 3] = [None, None, None];
+
+            for (cand_idx, &cand) in effective_cands.iter().enumerate() {
+                if cand == PhysLoc::Reg8(PhysReg8::AAlt)
+                    && !matches!(b_class[sr], RegClass::Acc8 | RegClass::Fixed8(_))
+                    && copy_aff[sr]
+                        .iter()
+                        .any(|&(n, w)| w >= 10 && root_color[n] == Some(PhysLoc::Reg8(PhysReg8::A)))
+                {
+                    continue;
+                }
+
+                blockers.clear();
+                let cmask = cand.mask();
+                for &n in &b_neighbors[sr] {
+                    if let Some(nloc) = root_color[n]
+                        && nloc.mask().intersects(cmask)
+                    {
+                        blockers.push(n);
+                    }
+                }
+                if let Some(cb) = cand.gpr_bank()
+                    && cb != RegBank::Shared
+                {
+                    for &n in &same_gpr_nbs[sr] {
+                        if let Some(oloc) = root_color[n]
+                            && let Some(ob) = oloc.gpr_bank()
+                            && ob != RegBank::Shared
+                            && ob != cb
+                        {
+                            blockers.push(n);
+                        }
+                    }
+                }
+                if let Some(cb) = cand.af_bank() {
+                    for &n in &same_af_nbs[sr] {
+                        if let Some(oloc) = root_color[n]
+                            && let Some(ob) = oloc.af_bank()
+                            && ob != cb
+                        {
+                            blockers.push(n);
+                        }
+                    }
+                }
+                let mut cand_self_illegal = false;
+                for &(rd, rr) in &add16_rels_by_root[sr] {
+                    let d_loc = if sr == rd { Some(cand) } else { root_color[rd] };
+                    let r_loc = if sr == rr { Some(cand) } else { root_color[rr] };
+                    if let (Some(PhysLoc::Reg16(d)), Some(PhysLoc::Reg16(rhs))) = (d_loc, r_loc)
+                        && !add16_pair_ok(d, rhs)
+                    {
+                        if rd == sr && rr == sr {
+                            cand_self_illegal = true;
+                            break;
+                        }
+                        if rd != sr {
+                            blockers.push(rd);
+                        }
+                        if rr != sr {
+                            blockers.push(rr);
+                        }
+                    }
+                }
+                if cand_self_illegal {
+                    continue;
+                }
+                for &pidx in &pair_indices_by_root[sr] {
+                    let (rp, rhi, rlo, _) = pair_rel[pidx];
+                    let p_loc = if sr == rp { Some(cand) } else { root_color[rp] };
+                    let hi_loc = if sr == rhi {
+                        Some(cand)
+                    } else {
+                        root_color[rhi]
+                    };
+                    let lo_loc = if sr == rlo {
+                        Some(cand)
+                    } else {
+                        root_color[rlo]
+                    };
+                    if let (
+                        Some(PhysLoc::Reg16(pr)),
+                        Some(PhysLoc::Reg8(h)),
+                        Some(PhysLoc::Reg8(l)),
+                    ) = (p_loc, hi_loc, lo_loc)
+                        && let Some((ph, pl)) = pr.halves()
+                        && h.base_lir() == pl.base_lir()
+                        && l.base_lir() == ph.base_lir()
+                    {
+                        let others = if sr == rp {
+                            [rhi, rlo]
+                        } else if sr == rhi {
+                            [rp, rlo]
+                        } else {
+                            [rp, rhi]
+                        };
+                        let chosen = if in_victims[others[0]] {
+                            others[0]
+                        } else if in_victims[others[1]] {
+                            others[1]
+                        } else {
+                            let k0 = (node_tier(others[0]), spill_cost(others[0]), others[0]);
+                            let k1 = (node_tier(others[1]), spill_cost(others[1]), others[1]);
+                            if k0 <= k1 { others[0] } else { others[1] }
+                        };
+                        blockers.push(chosen);
+                    }
+                }
+
+                blockers.sort_unstable();
+                blockers.dedup();
+                if blockers.is_empty() {
+                    continue;
+                }
+                if blockers.iter().all(|&n| in_victims[n]) {
+                    already_freed = true;
+                    break;
+                }
+
+                let cand_tier = blockers.iter().map(|&n| node_tier(n)).max().unwrap_or(3);
+                if cand_tier >= 3 {
+                    continue;
+                }
+
+                let mut cand_cost = 0u64;
+                let mut total_cost = 0u64;
+                for &n in &blockers {
+                    let c = spill_cost(n);
+                    total_cost = total_cost.saturating_add(c);
+                    if !in_victims[n] {
+                        cand_cost = cand_cost.saturating_add(c);
+                    }
+                }
+                let slot = &mut best_by_tier[cand_tier as usize];
+                let better = match slot {
+                    None => true,
+                    Some(prev) => {
+                        (cand_cost, total_cost, blockers.len(), cand_idx)
+                            < (
+                                prev.cand_cost,
+                                prev.total_cost,
+                                prev.blockers.len(),
+                                prev.cand_idx,
+                            )
+                    }
+                };
+                if better {
+                    *slot = Some(CandChoice {
+                        cand_cost,
+                        total_cost,
+                        cand_idx,
+                        blockers: blockers.clone(),
+                    });
+                }
+            }
+
+            if already_freed {
+                continue;
+            }
+
+            if b_unspillable[sr] {
+                if let Some(choice) = best_by_tier[0]
+                    .as_ref()
+                    .or(best_by_tier[1].as_ref())
+                    .or(best_by_tier[2].as_ref())
+                {
+                    for &n in &choice.blockers {
+                        add_victim(n, &mut in_victims, &mut victims);
+                    }
+                } else {
+                    let fb = {
+                        let mut best_fb: Option<(bool, u8, u64, usize)> = None;
+                        let mut consider_fb = |n: usize| {
+                            if n == sr || b_unspillable[n] {
+                                return;
+                            }
+                            let key = (in_victims[n], node_tier(n), spill_cost(n), n);
+                            if best_fb.is_none_or(|prev| key < prev) {
+                                best_fb = Some(key);
+                            }
+                        };
+                        for &n in &b_neighbors[sr] {
+                            consider_fb(n);
+                        }
+                        for &n in &same_gpr_nbs[sr] {
+                            consider_fb(n);
+                        }
+                        for &n in &same_af_nbs[sr] {
+                            consider_fb(n);
+                        }
+                        for &(rd, rr) in &add16_rels_by_root[sr] {
+                            consider_fb(rd);
+                            consider_fb(rr);
+                        }
+                        for &pidx in &pair_indices_by_root[sr] {
+                            let (rp, rhi, rlo, _) = pair_rel[pidx];
+                            consider_fb(rp);
+                            consider_fb(rhi);
+                            consider_fb(rlo);
+                        }
+                        best_fb.map(|(_, _, _, n)| n)
+                    };
+                    if let Some(n) = fb {
+                        add_victim(n, &mut in_victims, &mut victims);
+                    }
+                }
+            } else if matches!(
+                b_class[sr],
+                RegClass::Fixed8(_) | RegClass::Fixed16(_) | RegClass::Acc8 | RegClass::B8
+            ) {
+                if let Some(choice) = best_by_tier[0].as_ref().or(best_by_tier[1].as_ref())
+                    && (matches!(b_class[sr], RegClass::Fixed8(_) | RegClass::Fixed16(_))
+                        || choice.total_cost < spill_cost(sr)
+                        || choice.blockers.len() <= 2)
+                {
+                    for &n in &choice.blockers {
+                        add_victim(n, &mut in_victims, &mut victims);
+                    }
+                } else {
+                    add_victim(sr, &mut in_victims, &mut victims);
+                }
+            } else if let Some(choice) = best_by_tier[0].as_ref()
+                && choice.total_cost < spill_cost(sr)
+            {
+                for &n in &choice.blockers {
+                    add_victim(n, &mut in_victims, &mut victims);
+                }
+            } else {
+                add_victim(sr, &mut in_victims, &mut victims);
             }
         }
         victims.sort_unstable();
-        victims.dedup();
         let mut spill_vregs = Vec::new();
         for vr in victims {
             for &m in &members[vr] {
-                spill_vregs.push(VReg(m as u32));
+                if !func.vregs[m].unspillable {
+                    spill_vregs.push(VReg(m as u32));
+                }
             }
         }
         spill_vregs.sort_unstable();
@@ -899,6 +1133,24 @@ fn same_gpr_bank_ok(cand: PhysLoc, same_gpr_nbs: &[usize], root_color: &[Option<
     true
 }
 
+fn add16_pair_ok(d: PhysReg16, rhs: PhysReg16) -> bool {
+    match d {
+        PhysReg16::HL => matches!(rhs, PhysReg16::BC | PhysReg16::DE | PhysReg16::HL),
+        PhysReg16::HLAlt => {
+            matches!(rhs, PhysReg16::BCAlt | PhysReg16::DEAlt | PhysReg16::HLAlt)
+        }
+        PhysReg16::IX => matches!(
+            rhs,
+            PhysReg16::BC | PhysReg16::DE | PhysReg16::BCAlt | PhysReg16::DEAlt | PhysReg16::IX
+        ),
+        PhysReg16::IY => matches!(
+            rhs,
+            PhysReg16::BC | PhysReg16::DE | PhysReg16::BCAlt | PhysReg16::DEAlt | PhysReg16::IY
+        ),
+        _ => false,
+    }
+}
+
 fn add16_legality_ok(
     r: usize,
     cand: PhysLoc,
@@ -908,33 +1160,10 @@ fn add16_legality_ok(
     for &(rd, rr) in add16_rels {
         let d_loc = if r == rd { Some(cand) } else { root_color[rd] };
         let r_loc = if r == rr { Some(cand) } else { root_color[rr] };
-        if let (Some(PhysLoc::Reg16(d)), Some(PhysLoc::Reg16(rhs))) = (d_loc, r_loc) {
-            let ok = match d {
-                PhysReg16::HL => matches!(rhs, PhysReg16::BC | PhysReg16::DE | PhysReg16::HL),
-                PhysReg16::HLAlt => {
-                    matches!(rhs, PhysReg16::BCAlt | PhysReg16::DEAlt | PhysReg16::HLAlt)
-                }
-                PhysReg16::IX => matches!(
-                    rhs,
-                    PhysReg16::BC
-                        | PhysReg16::DE
-                        | PhysReg16::BCAlt
-                        | PhysReg16::DEAlt
-                        | PhysReg16::IX
-                ),
-                PhysReg16::IY => matches!(
-                    rhs,
-                    PhysReg16::BC
-                        | PhysReg16::DE
-                        | PhysReg16::BCAlt
-                        | PhysReg16::DEAlt
-                        | PhysReg16::IY
-                ),
-                _ => false,
-            };
-            if !ok {
-                return false;
-            }
+        if let (Some(PhysLoc::Reg16(d)), Some(PhysLoc::Reg16(rhs))) = (d_loc, r_loc)
+            && !add16_pair_ok(d, rhs)
+        {
+            return false;
         }
     }
     true

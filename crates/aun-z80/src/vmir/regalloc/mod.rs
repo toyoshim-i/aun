@@ -141,16 +141,17 @@ pub fn allocate_vregs(
     let vcfg = VmirCfg::build(func);
     eliminate_dead_pure_defs(func, &vcfg);
 
-    // Hard memory & iteration guardrails: bound the O(V^2/8) interference bitset matrix so
-    // pathological spill graphs fail fast in <1ms and <2MB RAM instead of growing unboundedly.
+    // Hard memory & iteration guardrails: bound the `SparseAdj` interference graph so
+    // pathological spill graphs fail fast in <1ms and bounded RAM instead of growing unboundedly.
     const MAX_ITERS: u32 = 32;
     const MAX_VREGS: usize = 2048;
     let vreg_budget = (func.vregs.len().saturating_mul(6) + 256).min(MAX_VREGS);
     let mut last_spilled: Vec<VReg> = Vec::new();
+    let mut offload_budget: u32 = 4;
     for iter in 0..MAX_ITERS {
         stats.iterations = iter + 1;
-        normalize_two_address_ops(func, cfg);
         enforce_inst_operand_classes(func, cfg);
+        normalize_two_address_ops(func, cfg);
         if func.vregs.len() > vreg_budget {
             return Err(format!(
                 "VMIR register allocation exceeded vreg budget ({} > {vreg_budget}) in `{}` at iter {}",
@@ -195,6 +196,13 @@ pub fn allocate_vregs(
                 ));
             }
             return Ok(stats);
+        }
+
+        if offload_budget > 0
+            && try_offload_ptr_to_index_for_spill(func, &vcfg, &liveness, &graph, &spilled, cfg)
+        {
+            offload_budget -= 1;
+            continue;
         }
 
         last_spilled = spilled.clone();
@@ -572,4 +580,409 @@ fn eliminate_redundant_moves(func: &mut VmirFunction) -> u32 {
         });
     }
     removed
+}
+
+/// Cost-driven `HL` vs `IX`/`IY` pointer offloading on spill: when an 8-bit/16-bit value (or a
+/// loop-hot hoisted `Const16` stride) is about to spill because a `disp == 0` pointer occupies
+/// `HL` while an index register (`IX` or `IY`) is free, checks exact Z80 weighted T-state
+/// profitability and loop-depth dominance before promoting that pointer cluster to `Index16`.
+/// Leaves `disp == 0` cursors in fast `HL` whenever there is no spill or the pointer runs in a
+/// deeper loop than the spilled value (e.g. `issue823` inner-loop `ld (hl), imm; inc hl; djnz`).
+fn try_offload_ptr_to_index_for_spill(
+    func: &mut VmirFunction,
+    vcfg: &VmirCfg,
+    liveness: &VmirLiveness,
+    graph: &InterferenceGraph,
+    spilled: &[VReg],
+    cfg: &RegAllocConfig,
+) -> bool {
+    use super::liveness::RematOp;
+    use std::collections::HashSet;
+
+    if !cfg.has_index_regs {
+        return false;
+    }
+    let allow_ix = !cfg.reserved_ix;
+    let allow_iy = !cfg.reserved_iy;
+    let avail_idx_mask = RegMask(
+        (if allow_ix { RegMask::IX.0 } else { 0 }) | (if allow_iy { RegMask::IY.0 } else { 0 }),
+    );
+    if avail_idx_mask == RegMask::NONE {
+        return false;
+    }
+
+    let nv = func.vregs.len();
+    let mut illegal_for_index: Vec<bool> = func
+        .vregs
+        .iter()
+        .map(|info| info.class.intersect(RegClass::Index16).is_none())
+        .collect();
+    let mut is_deref_ptr = vec![false; nv];
+    let mut read_w = vec![0u64; nv];
+    let mut write_w = vec![0u64; nv];
+    let mut max_depth = vec![0u32; nv];
+    let mut own_overhead = vec![0u64; nv];
+
+    let is_index_loc = |loc: PhysLoc| matches!(loc, PhysLoc::Reg16(PhysReg16::IX | PhysReg16::IY));
+    for &(v, loc) in &func.entry_params {
+        if !is_index_loc(loc) {
+            illegal_for_index[v.0 as usize] = true;
+        }
+    }
+
+    // Union-Find over 16-bit pointer-compatible copies/in-place updates (`Mov16`/`Inc16`/`Dec16`/
+    // `Add16(dst, lhs)`).
+    let mut parent: Vec<usize> = (0..nv).collect();
+    let find = |parent: &mut [usize], mut x: usize| -> usize {
+        while parent[x] != x {
+            let p = parent[x];
+            parent[x] = parent[p];
+            x = p;
+        }
+        x
+    };
+    let union = |parent: &mut [usize], a: usize, b: usize| {
+        let ra = find(parent, a);
+        let rb = find(parent, b);
+        if ra != rb {
+            if ra < rb {
+                parent[rb] = ra;
+            } else {
+                parent[ra] = rb;
+            }
+        }
+    };
+
+    // First pass: mark Index16-illegal instructions so Union-Find never merges illegal fixed regs.
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            match inst {
+                VmirInst::PairSplit { src, .. } => illegal_for_index[src.0 as usize] = true,
+                VmirInst::PairJoin { dst, .. } => illegal_for_index[dst.0 as usize] = true,
+                VmirInst::AdcHl { dst, lhs, rhs } | VmirInst::SbcHl { dst, lhs, rhs } => {
+                    illegal_for_index[dst.0 as usize] = true;
+                    illegal_for_index[lhs.0 as usize] = true;
+                    illegal_for_index[rhs.0 as usize] = true;
+                }
+                VmirInst::Add16 { lhs, rhs, .. } if rhs != lhs => {
+                    illegal_for_index[rhs.0 as usize] = true;
+                }
+                VmirInst::Call { args, rets, .. }
+                | VmirInst::InlineAsm {
+                    uses: args,
+                    defs: rets,
+                    ..
+                } => {
+                    for &(v, loc) in args.iter().chain(rets.iter()) {
+                        if !is_index_loc(loc) {
+                            illegal_for_index[v.0 as usize] = true;
+                        }
+                    }
+                }
+                VmirInst::CallInd {
+                    target,
+                    helper,
+                    args,
+                    rets,
+                    ..
+                } => {
+                    if !helper.starts_with("__aun_jp_iy") {
+                        illegal_for_index[target.0 as usize] = true;
+                    }
+                    for &(v, loc) in args.iter().chain(rets.iter()) {
+                        if !is_index_loc(loc) {
+                            illegal_for_index[v.0 as usize] = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let VmirTerm::Ret { vals, .. } = &bb.term {
+            for &(v, loc) in vals {
+                if !is_index_loc(loc) {
+                    illegal_for_index[v.0 as usize] = true;
+                }
+            }
+        }
+    }
+
+    // Second pass: merge pointer copy/step chains and accumulate exact per-vreg weights/overheads.
+    let mut mov16_edges: Vec<(usize, usize, u64)> = Vec::new();
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        let w = vcfg.block_weight(bi);
+        let d = vcfg.loop_depth[bi];
+        for inst in &bb.insts {
+            inst.for_each_use(|v| {
+                let vi = v.0 as usize;
+                read_w[vi] = read_w[vi].saturating_add(w);
+                max_depth[vi] = max_depth[vi].max(d);
+            });
+            inst.for_each_def(|v| {
+                let vi = v.0 as usize;
+                write_w[vi] = write_w[vi].saturating_add(w);
+                max_depth[vi] = max_depth[vi].max(d);
+            });
+            match *inst {
+                VmirInst::Mov16 { dst, src } => {
+                    let di = dst.0 as usize;
+                    let si = src.0 as usize;
+                    if !illegal_for_index[di]
+                        && !illegal_for_index[si]
+                        && !graph.adj.contains(di, si)
+                    {
+                        union(&mut parent, di, si);
+                    } else {
+                        mov16_edges.push((di, si, w));
+                    }
+                }
+                VmirInst::Inc16 { dst, src } | VmirInst::Dec16 { dst, src } => {
+                    let di = dst.0 as usize;
+                    let si = src.0 as usize;
+                    if !illegal_for_index[di]
+                        && !illegal_for_index[si]
+                        && !graph.adj.contains(di, si)
+                    {
+                        union(&mut parent, di, si);
+                    } else {
+                        mov16_edges.push((di, si, w));
+                    }
+                    own_overhead[di] = own_overhead[di].saturating_add(4 * w);
+                }
+                VmirInst::Add16 { dst, lhs, .. } => {
+                    let di = dst.0 as usize;
+                    let li = lhs.0 as usize;
+                    if !illegal_for_index[di] && !illegal_for_index[li] {
+                        union(&mut parent, di, li);
+                    }
+                    own_overhead[di] = own_overhead[di].saturating_add(4 * w);
+                }
+                VmirInst::LoadInd8 { base, disp: 0, .. } => {
+                    let bi_v = base.0 as usize;
+                    is_deref_ptr[bi_v] = true;
+                    own_overhead[bi_v] = own_overhead[bi_v].saturating_add(12 * w);
+                }
+                VmirInst::StoreInd8 { base, disp: 0, src } => {
+                    let bi_v = base.0 as usize;
+                    is_deref_ptr[bi_v] = true;
+                    let delta = if matches!(src, VOp8::Imm(_)) { 9 } else { 12 };
+                    own_overhead[bi_v] = own_overhead[bi_v].saturating_add(delta * w);
+                }
+                VmirInst::Alu8 {
+                    rhs: VOp8::Ind { base, disp: 0 },
+                    ..
+                }
+                | VmirInst::Bit {
+                    target: VOp8::Ind { base, disp: 0 },
+                    ..
+                } => {
+                    let bi_v = base.0 as usize;
+                    is_deref_ptr[bi_v] = true;
+                    own_overhead[bi_v] = own_overhead[bi_v].saturating_add(12 * w);
+                }
+                VmirInst::Const16 { dst, .. }
+                | VmirInst::FrameAddr { dst, .. }
+                | VmirInst::LoadFrame16 { dst, .. }
+                | VmirInst::LoadMem16 { dst, .. } => {
+                    own_overhead[dst.0 as usize] =
+                        own_overhead[dst.0 as usize].saturating_add(4 * w);
+                }
+                VmirInst::StoreFrame16 { src, .. } | VmirInst::StoreMem16 { src, .. } => {
+                    own_overhead[src.0 as usize] =
+                        own_overhead[src.0 as usize].saturating_add(4 * w);
+                }
+                _ => {}
+            }
+        }
+        bb.term.for_each_use(|v| {
+            let vi = v.0 as usize;
+            read_w[vi] = read_w[vi].saturating_add(w);
+            max_depth[vi] = max_depth[vi].max(d);
+        });
+        bb.term.for_each_def(|v| {
+            let vi = v.0 as usize;
+            write_w[vi] = write_w[vi].saturating_add(w);
+            max_depth[vi] = max_depth[vi].max(d);
+        });
+    }
+
+    // Group vregs by component root.
+    let mut comp_members: Vec<Vec<usize>> = vec![Vec::new(); nv];
+    for vi in 0..nv {
+        let r = find(&mut parent, vi);
+        comp_members[r].push(vi);
+    }
+
+    // Precompute spill benefit for each spilled vreg (real RAM spill OR loop-hot hoisted Const16).
+    let spill_benefit_of = |s: VReg| -> Option<(u64, u32, u8)> {
+        let si = s.0 as usize;
+        let info = &func.vregs[si];
+        if info.unspillable {
+            return None;
+        }
+        match liveness.is_rematerializable(s) {
+            None => {
+                let per_access = match info.width {
+                    VRegWidth::W8 => 9u64,
+                    VRegWidth::W16 => 12u64,
+                };
+                let rw = read_w[si].saturating_add(write_w[si]);
+                let bytes = match info.width {
+                    VRegWidth::W8 => 1u8,
+                    VRegWidth::W16 => 2u8,
+                };
+                Some((per_access.saturating_mul(rw), max_depth[si], bytes))
+            }
+            Some(RematOp::Const16(_)) if read_w[si] >= 10 => {
+                // Hoisted loop Const16 stride (`ld de, imm16`) evicted by an interfering loop
+                // scalar: un-hoisting it costs `10 * read_w` AND leaves the scalar still
+                // interfering with `DE` at the `Add16` site.
+                let mut benefit = 10u64.saturating_mul(read_w[si]);
+                let mut best_depth = max_depth[si];
+                let mut extra_rw8 = 0u64;
+                for n in graph.adj.neighbors(si) {
+                    if func.vregs[n].width == VRegWidth::W8
+                        && !is_acc_class(func.vregs[n].class)
+                        && liveness.is_rematerializable(VReg(n as u32)).is_none()
+                        && read_w[n] >= 10
+                        && write_w[n] >= 10
+                    {
+                        let b8 = 9u64.saturating_mul(read_w[n].saturating_add(write_w[n]));
+                        if b8 > extra_rw8 {
+                            extra_rw8 = b8;
+                            best_depth = best_depth.max(max_depth[n]);
+                        }
+                    }
+                }
+                benefit = benefit.saturating_add(extra_rw8);
+                Some((benefit, best_depth, 2u8))
+            }
+            _ => None,
+        }
+    };
+
+    // Extra cross-component `Mov16` overhead (`push/pop` 25T vs `ld h,d; ld l,e` 8T = +17T).
+    let mut comp_mov_overhead = vec![0u64; nv];
+    for &(di, si, w) in &mov16_edges {
+        let rd = find(&mut parent, di);
+        let rs = find(&mut parent, si);
+        if rd != rs {
+            let d_idx = func.vregs[di].class == RegClass::Index16;
+            let s_idx = func.vregs[si].class == RegClass::Index16;
+            if !s_idx {
+                comp_mov_overhead[rd] = comp_mov_overhead[rd].saturating_add(17 * w);
+            }
+            if !d_idx {
+                comp_mov_overhead[rs] = comp_mov_overhead[rs].saturating_add(17 * w);
+            }
+        }
+    }
+
+    let is_already_index = |vi: usize| {
+        matches!(
+            func.vregs[vi].class,
+            RegClass::Index16 | RegClass::Fixed16(PhysReg16::IX | PhysReg16::IY)
+        )
+    };
+
+    let mut best: Option<(i64, u64, usize)> = None;
+    for r in 0..nv {
+        let members = &comp_members[r];
+        if members.is_empty() {
+            continue;
+        }
+        if members.iter().any(|&v| illegal_for_index[v]) {
+            continue;
+        }
+        if !members.iter().any(|&v| is_deref_ptr[v]) {
+            continue;
+        }
+        if members.iter().all(|&v| is_already_index(v)) {
+            continue;
+        }
+
+        // Check unclobbered index register availability against already-Index16 neighbors.
+        let mut comp_clob = RegMask::NONE;
+        let mut idx_nb_roots: HashSet<usize> = HashSet::new();
+        for &v in members {
+            comp_clob = comp_clob.union(graph.clobber_mask[v]);
+            for n in graph.adj.neighbors(v) {
+                if is_already_index(n) {
+                    idx_nb_roots.insert(find(&mut parent, n));
+                }
+            }
+        }
+        let unclob = RegMask(avail_idx_mask.0 & !comp_clob.0);
+        let unclob_count =
+            usize::from(unclob.contains(RegMask::IX)) + usize::from(unclob.contains(RegMask::IY));
+        if idx_nb_roots.len() >= unclob_count {
+            continue;
+        }
+
+        // Collect interfering spilled vregs that benefit from releasing `HL` (2 GPR8 bytes).
+        let mut inter_spills: Vec<(u64, u32, u8)> = Vec::new();
+        for &s in spilled {
+            let si = s.0 as usize;
+            if members.iter().any(|&v| graph.adj.contains(v, si))
+                && let Some(b) = spill_benefit_of(s)
+            {
+                inter_spills.push(b);
+            }
+        }
+        if inter_spills.is_empty() {
+            continue;
+        }
+        let comp_max_depth = members.iter().map(|&v| max_depth[v]).max().unwrap_or(0);
+        let max_spill_depth = inter_spills.iter().map(|&(_, d, _)| d).max().unwrap_or(0);
+        if comp_max_depth > max_spill_depth {
+            continue;
+        }
+
+        // Sum top benefit fitting within the 2 freed GPR8 slots (`H` + `L`).
+        inter_spills.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        let mut total_benefit = 0u64;
+        let mut freed_bytes = 0u8;
+        for (b, _, sz) in inter_spills {
+            if freed_bytes + sz <= 2 {
+                total_benefit = total_benefit.saturating_add(b);
+                freed_bytes += sz;
+            }
+        }
+
+        let mut total_overhead = comp_mov_overhead[r];
+        for &v in members {
+            total_overhead = total_overhead.saturating_add(own_overhead[v]);
+        }
+        let needs_save = !func.is_isr
+            && if idx_nb_roots.is_empty() {
+                (allow_ix && cfg.save_ix_if_used) || (!allow_ix && allow_iy && cfg.save_iy_if_used)
+            } else {
+                allow_iy && cfg.save_iy_if_used
+            };
+        if needs_save {
+            total_overhead = total_overhead.saturating_add(29);
+        }
+
+        if total_benefit >= total_overhead {
+            let gain = (total_benefit - total_overhead) as i64;
+            let cand = (gain, total_overhead, r);
+            if best.is_none_or(|prev| {
+                cand.0 > prev.0
+                    || (cand.0 == prev.0
+                        && (cand.1 < prev.1 || (cand.1 == prev.1 && cand.2 < prev.2)))
+            }) {
+                best = Some(cand);
+            }
+        }
+    }
+
+    let Some((_, _, chosen_r)) = best else {
+        return false;
+    };
+    for &v in &comp_members[chosen_r] {
+        if let Some(inter) = func.vregs[v].class.intersect(RegClass::Index16) {
+            func.vregs[v].class = inter;
+        }
+    }
+    true
 }

@@ -226,20 +226,30 @@ fn lower_cross_bank_moves(
                         }
                         stats.cross_bank_moves_lowered += 1;
                     } else if cross_af {
-                        // Transfer between A and A': prefer any free Main GPR (3B, 12T, 0 stack),
-                        // else PushAf(src_bank); PopAf(dst_bank) (3B, 25T, 0 scratch GPRs).
+                        // Transfer between A and A': prefer any free Main GPR, then any allowed
+                        // free Alt GPR (0 stack, flag-preserving); else save/restore Main BC via
+                        // stack (`push bc; ld c, a; ex af, af'; ld a, c; pop bc`) rather than
+                        // `push af; pop af`, which would overwrite live flags in the target bank.
                         let free_gpr = PhysReg8::ALL_MAIN_GPR
                             .into_iter()
-                            .find(|r| !live_m.intersects(r.mask()));
+                            .find(|r| !live_m.intersects(r.mask()))
+                            .or_else(|| {
+                                PhysReg8::ALL_ALT_GPR.into_iter().find(|r| {
+                                    allowed_shadow_mask.contains(r.mask())
+                                        && !live_m.intersects(r.mask())
+                                })
+                            });
                         if let Some(r) = free_gpr {
                             let tmp_r = alloc_temp_vreg(func, PhysLoc::Reg8(r));
                             new_insts.push(VmirInst::Mov8 { dst: tmp_r, src });
                             new_insts.push(VmirInst::Mov8 { dst, src: tmp_r });
                         } else {
-                            let sb = sl.af_bank().unwrap();
-                            let db = dl.af_bank().unwrap();
-                            new_insts.push(VmirInst::PushAf(sb));
-                            new_insts.push(VmirInst::PopAf(db));
+                            let tmp_bc = alloc_temp_vreg(func, PhysLoc::Reg16(PhysReg16::BC));
+                            let tmp_c = alloc_temp_vreg(func, PhysLoc::Reg8(PhysReg8::C));
+                            new_insts.push(VmirInst::Push16(tmp_bc));
+                            new_insts.push(VmirInst::Mov8 { dst: tmp_c, src });
+                            new_insts.push(VmirInst::Mov8 { dst, src: tmp_c });
+                            new_insts.push(VmirInst::Pop16(tmp_bc));
                         }
                         stats.cross_bank_moves_lowered += 1;
                     } else {
@@ -1053,13 +1063,13 @@ fn insert_lazy_switches(
             };
             emit_transition(&mut new_insts, &mut cur, want, true, true, stats);
             let writes_flags = inst_writes_flags(&inst);
-            let clobbers_flags = matches!(
-                inst,
-                VmirInst::Call { .. }
-                    | VmirInst::CallInd { .. }
-                    | VmirInst::InlineAsm { .. }
-                    | VmirInst::PopAf(_)
-            );
+            let clobbers_flags = match inst {
+                VmirInst::Call { .. } | VmirInst::CallInd { .. } | VmirInst::InlineAsm { .. } => {
+                    true
+                }
+                VmirInst::PopAf(b) => flag_bank == Some(b),
+                _ => false,
+            };
             new_insts.push(inst);
             if writes_flags {
                 flag_bank = Some(cur.af);

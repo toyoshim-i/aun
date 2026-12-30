@@ -85,6 +85,29 @@ fn check_vreg(
     }
 }
 
+fn check_abi_pair(
+    func: &VmirFunction,
+    check_allocated: bool,
+    (v, loc): (VReg, PhysLoc),
+    ctx: &str,
+    role: &str,
+    errs: &mut Vec<String>,
+) {
+    let Some(info) = func.vregs.get(v.0 as usize) else {
+        errs.push(format!("{}: {ctx}: {role} vreg {:?} OOB", func.name, v));
+        return;
+    };
+    if let Some(expected_w) = loc.width()
+        && info.width != expected_w
+    {
+        errs.push(format!(
+            "{}: {ctx}: {role} vreg {:?} width {:?} mismatches {:?} (expected {:?})",
+            func.name, v, info.width, loc, expected_w
+        ));
+    }
+    check_vreg(func, check_allocated, v, info.width, ctx, errs);
+}
+
 fn check_acc8(func: &VmirFunction, v: VReg, ctx: &str, role: &str, errs: &mut Vec<String>) {
     if !matches!(
         func.allocated.get(&v),
@@ -614,12 +637,8 @@ fn verify_inst(
             }
         }
         VmirInst::Call { args, rets, .. } => {
-            for &(v, _) in args.iter().chain(rets.iter()) {
-                if let Some(info) = func.vregs.get(v.0 as usize) {
-                    check_vreg(func, check_allocated, v, info.width, ctx, errs);
-                } else {
-                    errs.push(format!("{}: {ctx}: call vreg {:?} OOB", func.name, v));
-                }
+            for &pair in args.iter().chain(rets.iter()) {
+                check_abi_pair(func, check_allocated, pair, ctx, "call", errs);
             }
         }
         VmirInst::CallInd {
@@ -647,21 +666,13 @@ fn verify_inst(
                     ));
                 }
             }
-            for &(v, _) in args.iter().chain(rets.iter()) {
-                if let Some(info) = func.vregs.get(v.0 as usize) {
-                    check_vreg(func, check_allocated, v, info.width, ctx, errs);
-                } else {
-                    errs.push(format!("{}: {ctx}: callind vreg {:?} OOB", func.name, v));
-                }
+            for &pair in args.iter().chain(rets.iter()) {
+                check_abi_pair(func, check_allocated, pair, ctx, "callind", errs);
             }
         }
         VmirInst::InlineAsm { uses, defs, .. } => {
-            for &(v, _) in uses.iter().chain(defs.iter()) {
-                if let Some(info) = func.vregs.get(v.0 as usize) {
-                    check_vreg(func, check_allocated, v, info.width, ctx, errs);
-                } else {
-                    errs.push(format!("{}: {ctx}: asm vreg {:?} OOB", func.name, v));
-                }
+            for &pair in uses.iter().chain(defs.iter()) {
+                check_abi_pair(func, check_allocated, pair, ctx, "asm", errs);
             }
         }
         VmirInst::PushAf(_)
@@ -723,12 +734,8 @@ fn verify_term(
         }
         VmirTerm::JpInd(v) => check_vreg(func, check_allocated, *v, VRegWidth::W16, &ctx, errs),
         VmirTerm::Ret { vals, .. } => {
-            for &(v, _) in vals {
-                if let Some(info) = func.vregs.get(v.0 as usize) {
-                    check_vreg(func, check_allocated, v, info.width, &ctx, errs);
-                } else {
-                    errs.push(format!("{}: {ctx}: ret vreg {:?} OOB", func.name, v));
-                }
+            for &pair in vals {
+                check_abi_pair(func, check_allocated, pair, &ctx, "ret", errs);
             }
         }
         VmirTerm::Jump(_) | VmirTerm::CondJump { .. } | VmirTerm::Reti | VmirTerm::Unreachable => {}

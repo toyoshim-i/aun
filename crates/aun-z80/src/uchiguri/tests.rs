@@ -159,7 +159,7 @@ fn caller_and_callee_scratch_do_not_overlap() {
         branch_hints: Default::default(),
         unroll_hints: Default::default(),
         locals: vec![],
-        ret_ty: IrType::Int(IntType::U8),
+        ret_ty: IrType::Int(IntType::U16),
         is_test: false,
         expected_panic: None,
         is_reentrant: false,
