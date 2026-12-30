@@ -132,7 +132,9 @@ pub fn detect_dense_u8_switches(
         let mut visited: HashSet<BlockId> = HashSet::new();
         visited.insert(bb0.id);
 
-        while pred_counts.get(&cur_next).copied().unwrap_or(0) == 1
+        while arms.len() < 256
+            && !skip_blocks.contains(&cur_next)
+            && pred_counts.get(&cur_next).copied().unwrap_or(0) == 1
             && !visited.contains(&cur_next)
             && let Some(&cidx) = bid_to_idx.get(&cur_next)
         {
@@ -213,34 +215,44 @@ pub fn detect_dense_u8_switches(
 
         let mut dedup: Vec<(u8, BlockId)> = Vec::new();
         let mut seen_vals = [false; 256];
-        for (v, arm) in arms {
+        // Keep the longest profitable prefix. An outlying suffix is still
+        // evaluated in source order on a miss, and may form its own table.
+        let (mut lo, mut hi) = (u8::MAX, u8::MIN);
+        let mut best = None;
+        for (pos, (v, arm)) in arms.into_iter().enumerate() {
             if !seen_vals[v as usize] {
                 seen_vals[v as usize] = true;
                 dedup.push((v, arm));
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+            let span = usize::from(hi - lo) + 1;
+            if dedup.len() >= min_arms && span <= max_span && dedup.len() * 2 >= span {
+                best = Some((pos, dedup.len(), lo, span));
             }
         }
-        if dedup.len() >= min_arms {
-            let min_v = dedup.iter().map(|&(v, _)| v).min().unwrap();
-            let max_v = dedup.iter().map(|&(v, _)| v).max().unwrap();
-            let span = (max_v as usize - min_v as usize) + 1;
-            if span <= max_span && dedup.len() * 2 >= span {
-                let mut targets = vec![cur_next; span];
-                for (v, arm) in dedup {
-                    targets[(v - min_v) as usize] = arm;
-                }
-                for &b_id in &absorbed {
-                    skip_blocks.insert(b_id);
-                }
-                out.push(DenseU8Switch {
-                    head_bb: bb0.id,
-                    cond_idx: ci0,
-                    scrutinee_val: scrut_val,
-                    min_v,
-                    default_bb: cur_next,
-                    targets,
-                    absorbed_blocks: absorbed,
-                });
+        if let Some((pos, count, min_v, span)) = best {
+            if let Some(&suffix) = absorbed.get(pos) {
+                cur_next = suffix;
+                absorbed.truncate(pos);
+                dedup.truncate(count);
             }
+            let mut targets = vec![cur_next; span];
+            for (v, arm) in dedup {
+                targets[(v - min_v) as usize] = arm;
+            }
+            for &b_id in &absorbed {
+                skip_blocks.insert(b_id);
+            }
+            out.push(DenseU8Switch {
+                head_bb: bb0.id,
+                cond_idx: ci0,
+                scrutinee_val: scrut_val,
+                min_v,
+                default_bb: cur_next,
+                targets,
+                absorbed_blocks: absorbed,
+            });
         }
     }
 
@@ -721,6 +733,17 @@ mod tests {
             next_val: 21,
             ..IrFunction::default()
         });
+
+        // A sparse suffix stays reachable via the dense prefix's default.
+        let mut sparse = prog.clone();
+        if let IrInst::ConstInt { val, .. } = &mut sparse.functions[0].blocks[2].insts[0] {
+            *val = 200;
+        }
+        assert_eq!(promote_dense_u8_switches(&mut sparse, 2, 16), 1);
+        assert!(
+            matches!(&sparse.functions[0].blocks[0].term,Terminator::Switch(sw) if sw.default_bb==2 && sw.cases.len()==2)
+        );
+        verify_program(&sparse).unwrap();
 
         assert_eq!(promote_dense_u8_switches(&mut prog, 3, 16), 1);
         assert!(matches!(

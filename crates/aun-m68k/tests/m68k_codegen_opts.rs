@@ -1675,3 +1675,43 @@ fn constant_long_mul_uses_short_shifts_with_wrapping_results() {
         out.asm_listing
     );
 }
+
+#[test]
+fn ctz_and_boolean_branch_on_x68000() {
+    let src = r#"
+ target x68000 : m68k { space Ram @ 0x000000..0x1FFFFF; stack UserStack @ 0x000000..0x003FFF; }
+ static mut ACTIVE:bool=false;
+ #[inline(never)]
+ pub fn count(x:u32)->u8 { if ACTIVE { return ctz(x); } 99u8 }
+ pub fn main()->u16 {
+   if count(8u32)!=99u8 {return 1u16;}
+   ACTIVE=true;
+   if count(0u32)!=32u8 {return 2u16;}
+   let mut i:u8=0u8;
+   while i<32u8 {
+     if count(1u32 << (i as u32))!=i {return 3u16;}
+     i=i +% 1u8;
+   }
+   0u16
+ }
+ "#;
+    let prog = aun_front::compile_str(0, src).unwrap();
+    let mut opts = CompileOptions::release();
+    opts.x68k_exec = true;
+    opts.code_origin = 0;
+    let out = compile_m68k(&prog, opts).unwrap();
+    assert!(
+        out.asm_listing.contains("__ctz_scan"),
+        "{}",
+        out.asm_listing
+    );
+    let mut vm = M68kVm::new();
+    vm.load_x68k_x(out.x68k_x.as_ref().unwrap(), 0x10000)
+        .unwrap();
+    assert_eq!(
+        vm.run(100_000),
+        StopReason::DosExit(0),
+        "{}",
+        out.asm_listing
+    );
+}

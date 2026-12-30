@@ -1729,6 +1729,47 @@ impl Codegen<'_> {
         }
     }
 
+    /// Skip zero halfwords and bytes, then scan at most eight bits in registers.
+    pub(super) fn emit_ctz(
+        &mut self,
+        fid: u32,
+        dst: ValueId,
+        val: ValueId,
+        size: u16,
+        non_zero: bool,
+    ) {
+        self.emit_load_val_reg("d0", fid, val, size, false);
+        let done = self.fresh_lbl("ctz_done");
+        let scan = self.fresh_lbl("ctz_scan");
+        if !non_zero {
+            let _ = writeln!(
+                self.asm,
+                "    moveq #{}, d1\n    tst.{} d0\n    beq {done}",
+                size * 8,
+                sz_suf(size)
+            );
+        }
+        let _ = writeln!(self.asm, "    moveq #0, d1");
+        if size == 4 {
+            let byte = self.fresh_lbl("ctz_byte");
+            let _ = writeln!(
+                self.asm,
+                "    tst.w d0\n    bne {byte}\n    swap d0\n    moveq #16, d1\n{byte}:"
+            );
+        }
+        if size >= 2 {
+            let _ = writeln!(
+                self.asm,
+                "    tst.b d0\n    bne {scan}\n    lsr.w #8, d0\n    addq.b #8, d1"
+            );
+        }
+        let _ = writeln!(
+            self.asm,
+            "{scan}:\n    lsr.b #1, d0\n    bcs {done}\n    addq.b #1, d1\n    bra {scan}\n{done}:"
+        );
+        self.emit_store_val_from_reg("d1", fid, dst, 1);
+    }
+
     pub(super) fn emit_binop(
         &mut self,
         fid: u32,

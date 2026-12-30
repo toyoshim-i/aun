@@ -238,7 +238,10 @@ impl TargetArch {
                 select_form_mode: SelectFormMode::Basic,
                 scalar_schedule_mode: ScalarScheduleMode::None,
                 has_native_switch: true,
-                native_bitcount: NativeBitCountSupport::NONE,
+                native_bitcount: NativeBitCountSupport {
+                    ctz_max_bytes: 4,
+                    ..NativeBitCountSupport::NONE
+                },
                 default_target_variant: None,
             },
             TargetArch::I8086 => TargetOptProfile {

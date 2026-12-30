@@ -1447,6 +1447,18 @@ impl<'a> Codegen<'a> {
             } else {
                 None
             };
+            let bool_addr = match (&bb.term, bb.insts.last()) {
+                (
+                    Terminator::Branch { cond, .. },
+                    Some(IrInst::LoadPtr {
+                        dst,
+                        addr,
+                        ty: IrType::Bool,
+                        volatile: false,
+                    }),
+                ) if cond == dst && total_uses.get(dst) == Some(&1) => Some(*addr),
+                _ => None,
+            };
             let tail_call = if !is_rte_isr
                 && fused_bit.is_none()
                 && fused_cmp.is_none()
@@ -1476,7 +1488,7 @@ impl<'a> Codegen<'a> {
                 bb.insts.len() - fb.absorbed
             } else if let Some(fc) = fused_cmp {
                 bb.insts.len() - fc.absorbed
-            } else if tail_call.is_some() {
+            } else if tail_call.is_some() || bool_addr.is_some() {
                 bb.insts.len() - 1
             } else {
                 bb.insts.len()
@@ -1520,6 +1532,16 @@ impl<'a> Codegen<'a> {
                 &self.fn_even_ptrs,
                 |v| self.val_size(fid, v),
             );
+            // Direct BSS references need no temporary address register.
+            for inst in &bb.insts {
+                if let IrInst::AddrGlobal { dst, global } = inst
+                    && matches!(self.layout.global_locs[&(*global as usize)],crate::layout::GlobalLoc::Bss(off) if self.bss_a5_disp(off).is_some())
+                    && self.fn_remat_addrs.contains_key(dst)
+                    && total_uses.get(dst) == Some(&1)
+                {
+                    self.bb_dst_regs.remove(dst);
+                }
+            }
             self.cur_folded_fields = regalloc::finalize_bb_folded_fields(
                 bb,
                 emit_end,
@@ -1701,6 +1723,7 @@ impl<'a> Codegen<'a> {
                     &phi_copies,
                     fused_cmp,
                     fused_bit,
+                    bool_addr,
                 )
             };
             self.asm = saved_fn_asm;
@@ -1778,6 +1801,7 @@ impl<'a> Codegen<'a> {
         phi_copies: &PhiCopyMap,
         fused_cmp: Option<arith::FusedCmpBranch>,
         fused_bit: Option<arith::FusedBitBranch>,
+        bool_addr: Option<ValueId>,
     ) -> shrink_wrap::EmittedTerm {
         match term {
             Terminator::Goto(target) => {
@@ -1811,7 +1835,11 @@ impl<'a> Codegen<'a> {
                 } else if let Some(fc) = fused_cmp {
                     self.emit_fused_cmp_branch(fid, fc)
                 } else {
-                    let c_ea = self.val_ea(fid, *cond);
+                    let c_ea = if let Some(addr) = bool_addr {
+                        self.resolve_ptr_ea(fid, addr, "a0", "d0")
+                    } else {
+                        self.val_ea(fid, *cond)
+                    };
                     let _ = writeln!(self.asm, "    tst.b {c_ea}");
                     ("bne", "beq")
                 };
@@ -1923,7 +1951,11 @@ impl<'a> Codegen<'a> {
                     let _ = writeln!(self.asm, "    move.b {discr_ea}, d0");
                 }
                 if min_v > 0 {
-                    let _ = writeln!(self.asm, "    subi.w #${:04X}, d0", u16::from(min_v));
+                    if min_v <= 8 {
+                        let _ = writeln!(self.asm, "    subq.w #{min_v}, d0");
+                    } else {
+                        let _ = writeln!(self.asm, "    subi.w #${:04X}, d0", u16::from(min_v));
+                    }
                     let _ = writeln!(self.asm, "    bcs {default_lbl}");
                 }
                 if max_v < 255 {
@@ -1965,6 +1997,13 @@ impl<'a> Codegen<'a> {
 
     fn emit_inst(&mut self, fid: u32, inst: &IrInst) -> Result<(), String> {
         match inst {
+            IrInst::BitCount {
+                op: aun_ir::BitCountOp::Ctz,
+                dst,
+                val,
+                src_ty,
+                non_zero,
+            } => self.emit_ctz(fid, *dst, *val, src_ty.byte_size(), *non_zero),
             IrInst::Phi { .. } => {}
             IrInst::ConstInt { dst, ty, val } => {
                 if self.elided_consts.contains(dst) {

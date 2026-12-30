@@ -1030,6 +1030,20 @@ impl M68kVm {
                 };
                 self.write_dreg(dn, sz, res);
                 self.set_nz(res, sz);
+                // Nonzero AS/LS counts copy the last shifted bit to C and X.
+                if cnt != 0 && kind <= 1 {
+                    let width = u32::from(sz) * 8;
+                    let carry = if cnt > width {
+                        !dir_left && kind == 0 && cur >> (width - 1) != 0
+                    } else {
+                        let bit = if dir_left { width - cnt } else { cnt - 1 };
+                        cur & (1 << bit) != 0
+                    };
+                    self.sr &= !FLAG_X;
+                    if carry {
+                        self.sr |= FLAG_X | FLAG_C;
+                    }
+                }
                 continue;
             }
 

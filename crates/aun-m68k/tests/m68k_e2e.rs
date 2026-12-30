@@ -1511,7 +1511,8 @@ fn m68k_e2e_even_alignment_shared_helpers_and_const_div() {
             "move.l (a0),",
             "move.l (a2),",
             "move.l (a3),",
-            "move.l (a4),"
+            "move.l (a4),",
+            "move.l 0(a2, d0.l),"
         ]
         .iter()
         .any(|pat| out.asm_listing[write_even_start..const_udiv_start].contains(pat)),

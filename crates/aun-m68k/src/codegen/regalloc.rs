@@ -632,12 +632,13 @@ pub(super) fn plan_cross_block_aregs(
     plan
 }
 
-/// Folded `IndexAddr(..., elem_size=1)` lowered directly into 68000 `d8(An, Xn.w/l)` (#1002).
+/// Folded `IndexAddr(..., elem_size=1/2/4)` lowered directly into 68000 `d8(An, Xn.w/l)` (#1002).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FoldedIndexAddr {
     pub(crate) base: ValueId,
     pub(crate) index: ValueId,
     pub(crate) disp8: i8,
+    pub(crate) shift: u8,
 }
 
 /// Formats a canonical Motorola 68000 `movem.l` register list (e.g. `d5-d7/a4/a6`) (#1004).
@@ -678,7 +679,7 @@ pub(super) fn format_movem_reglist(regs: &[&'static str]) -> String {
     parts.join("/")
 }
 
-/// Computes same-block `IndexAddr(elem_size=1)` candidates foldable into 68000 indexed
+/// Computes same-block `IndexAddr(elem_size=1/2/4)` candidates foldable into 68000 indexed
 /// addressing `d8(An, Xn.w/l)` (#1002), along with any block-local `FieldAddr` bases folded
 /// into `disp8` (`0..=127`).
 #[allow(clippy::too_many_arguments)]
@@ -697,7 +698,7 @@ pub(super) fn compute_bb_folded_index_cands(
     HashMap<ValueId, FoldedIndexAddr>,
     HashMap<ValueId, (ValueId, i16)>,
 ) {
-    let mut raw_cands: HashMap<ValueId, (ValueId, ValueId)> = HashMap::new();
+    let mut raw_cands: HashMap<ValueId, (ValueId, ValueId, u8)> = HashMap::new();
     let mut term_uses: HashSet<ValueId> = HashSet::new();
     bb.term.for_each_use(|v| {
         term_uses.insert(v);
@@ -707,7 +708,7 @@ pub(super) fn compute_bb_folded_index_cands(
             dst,
             base,
             index,
-            elem_size: 1,
+            elem_size: elem_size @ (1 | 2 | 4),
             len,
             ..
         } = inst
@@ -718,7 +719,7 @@ pub(super) fn compute_bb_folded_index_cands(
             && !fn_val_regs.contains_key(dst)
             && !term_uses.contains(dst)
         {
-            raw_cands.insert(*dst, (*base, *index));
+            raw_cands.insert(*dst, (*base, *index, elem_size.trailing_zeros() as u8));
         }
     }
     if raw_cands.is_empty() {
@@ -783,13 +784,13 @@ pub(super) fn compute_bb_folded_index_cands(
     bb.term.for_each_use(|v| {
         *field_use_counts.entry(v).or_default() += 1;
     });
-    for &(base, _) in raw_cands.values() {
+    for &(base, _, _) in raw_cands.values() {
         *field_idx_uses.entry(base).or_default() += 1;
     }
 
     let mut out: HashMap<ValueId, FoldedIndexAddr> = HashMap::new();
     let mut absorbed_fields: HashMap<ValueId, (ValueId, i16)> = HashMap::new();
-    for (dst, (base, index)) in raw_cands {
+    for (dst, (base, index, shift)) in raw_cands {
         if let Some(&(root, disp)) = chains.transitive.get(&base)
             && (0..=127).contains(&disp)
             && (fn_val_regs.get(&root).is_some_and(|r| r.starts_with('a'))
@@ -800,6 +801,7 @@ pub(super) fn compute_bb_folded_index_cands(
                 FoldedIndexAddr {
                     base: root,
                     index,
+                    shift,
                     disp8: disp as i8,
                 },
             );
@@ -816,6 +818,7 @@ pub(super) fn compute_bb_folded_index_cands(
                 FoldedIndexAddr {
                     base,
                     index,
+                    shift,
                     disp8: 0,
                 },
             );

@@ -869,6 +869,18 @@ impl Codegen<'_> {
         addr: ValueId,
         scratch_a: &'static str,
     ) -> (&'static str, i16) {
+        let (root, offset) = self
+            .cur_folded_fields
+            .get(&addr)
+            .copied()
+            .unwrap_or((addr, 0));
+        if let Some(super::regalloc::RematAddr::Global(g)) = self.fn_remat_addrs.get(&root)
+            && self.addr_in_areg(root).is_none()
+            && let GlobalLoc::Bss(off) = self.layout.global_locs[&(*g as usize)]
+            && let Some(disp) = self.bss_a5_disp(off).and_then(|d| d.checked_add(offset))
+        {
+            return ("a5", disp);
+        }
         if let Some(&(base, disp)) = self.cur_folded_fields.get(&addr) {
             let base_reg = if let Some(ar) = self.addr_in_areg(base) {
                 ar
@@ -930,7 +942,13 @@ impl Codegen<'_> {
             };
             let idx_sz = self.val_size(fid, fia.index);
             let idx_signed = self.fn_val_signed.get(&fia.index).copied().unwrap_or(false);
-            let (idx_reg, is_long) = if let Some(dr) = self.val_reg(fia.index)
+            let (idx_reg, is_long) = if fia.shift != 0 {
+                // MC68000 has no scaled index. Extend before shifting so
+                // unsigned word offsets above 32767 remain positive.
+                self.emit_load_val_reg(scratch_d, fid, fia.index, idx_sz, idx_signed);
+                let _ = writeln!(self.asm, "    lsl.l #{}, {scratch_d}", fia.shift);
+                (scratch_d, true)
+            } else if let Some(dr) = self.val_reg(fia.index)
                 && !dr.starts_with('a')
             {
                 if idx_sz == 4 {
