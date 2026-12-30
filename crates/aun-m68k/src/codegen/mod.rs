@@ -1544,6 +1544,13 @@ impl<'a> Codegen<'a> {
                     self.bb_dst_regs.remove(dst);
                 }
             }
+            let program = self.program;
+            let slot_addrs = &self.layout.slot_addrs[fid as usize];
+            let slot_range = |slot: SlotId| {
+                let start = slot_addrs[slot as usize];
+                let size = type_size(program, &f.locals[slot as usize].ty);
+                (start, start + u32::from(size.max(1)))
+            };
             self.cur_folded_fields = regalloc::finalize_bb_folded_fields(
                 bb,
                 emit_end,
@@ -1554,10 +1561,13 @@ impl<'a> Codegen<'a> {
                 &self.fn_remat_addrs,
                 &self.bb_dst_regs,
                 &self.elided_consts,
+                &self.cur_slot_regs,
+                slot_range,
                 |v| self.layout.val_addrs[&(fid, v)],
                 |v| self.val_size(fid, v),
             );
             self.cur_folded_index_addrs = regalloc::finalize_bb_folded_index_addrs(
+                self.program,
                 bb,
                 &bb_index_cands,
                 &field_chains,
@@ -1566,6 +1576,8 @@ impl<'a> Codegen<'a> {
                 &self.cur_folded_fields,
                 &self.bb_dst_regs,
                 &self.elided_consts,
+                &self.cur_slot_regs,
+                slot_range,
                 |v| self.layout.val_addrs[&(fid, v)],
                 |v| self.val_size(fid, v),
             );

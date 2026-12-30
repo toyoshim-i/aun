@@ -894,6 +894,7 @@ pub(super) fn compute_bb_folded_index_cands(
 /// both `base` and `index` must remain intact from `def_pos(v)` through `last_use(v)` in `bb` (#1002).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn finalize_bb_folded_index_addrs(
+    program: &IrProgram,
     bb: &BasicBlock,
     bb_index_cands: &HashMap<ValueId, FoldedIndexAddr>,
     chains: &FieldChainSummary,
@@ -902,6 +903,8 @@ pub(super) fn finalize_bb_folded_index_addrs(
     fn_folded: &HashMap<ValueId, (ValueId, i16)>,
     bb_dst_regs: &HashMap<ValueId, &'static str>,
     elided_consts: &HashSet<ValueId>,
+    slot_regs: &HashMap<SlotId, &'static str>,
+    slot_range: impl Fn(SlotId) -> (u32, u32),
     val_addr: impl Fn(ValueId) -> u32,
     val_size: impl Fn(ValueId) -> u16,
 ) -> HashMap<ValueId, FoldedIndexAddr> {
@@ -919,9 +922,29 @@ pub(super) fn finalize_bb_folded_index_addrs(
         });
     }
 
-    let operand_safe = |op: ValueId, lpos: usize, skip_v: ValueId, is_base: bool| -> bool {
-        if fn_val_regs.contains_key(&op)
-            || elided_consts.contains(&op)
+    // Register allocation knows nothing of the reads added by folding, so a call may still
+    // clobber the register, or a store may change the slot whose register `op` shares.
+    let fn_reg_lost = |r: &'static str, inst: &IrInst| match inst {
+        IrInst::StoreLocal { slot, .. } => slot_regs.get(slot) == Some(&r),
+        _ => match r {
+            "d2" => inst_clobbers_d2(program, inst),
+            "a2" | "a3" => inst_clobbers_a_scratch(inst),
+            _ => false,
+        },
+    };
+    let operand_safe = |op: ValueId,
+                        lpos: usize,
+                        skip_v: ValueId,
+                        is_base: bool,
+                        folded: &HashMap<ValueId, FoldedIndexAddr>|
+     -> bool {
+        let start_pos = def_pos.get(&op).map_or(0, |&p| p + 1);
+        if let Some(&r) = fn_val_regs.get(&op) {
+            return !bb.insts[start_pos..lpos]
+                .iter()
+                .any(|inst| fn_reg_lost(r, inst));
+        }
+        if elided_consts.contains(&op)
             || (is_base
                 && (chains.imm_ref_slots.contains_key(&op) || fn_remat_addrs.contains_key(&op)))
         {
@@ -929,23 +952,12 @@ pub(super) fn finalize_bb_folded_index_addrs(
         }
         if let Some(&op_r) = bb_dst_regs.get(&op) {
             // Ensure no instruction between def(op) and lpos clobbers or reassigns `op_r`.
-            let start_pos = def_pos.get(&op).map_or(0, |&p| p + 1);
             for j in start_pos..lpos {
                 let inst = &bb.insts[j];
                 if op_r.starts_with('a') && inst_clobbers_a_scratch(inst) {
                     return false;
                 }
-                if op_r == "d2"
-                    && matches!(
-                        inst,
-                        IrInst::Call { .. }
-                            | IrInst::CallIndirect { .. }
-                            | IrInst::ExternCall { .. }
-                            | IrInst::StateDispatch { .. }
-                            | IrInst::InlineAsm(_)
-                            | IrInst::MemSet { .. }
-                    )
-                {
+                if op_r == "d2" && inst_clobbers_d2(program, inst) {
                     return false;
                 }
                 if let Some(d) = inst.dst()
@@ -961,16 +973,23 @@ pub(super) fn finalize_bb_folded_index_addrs(
         if fn_folded.contains_key(&op) || bb_index_cands.contains_key(&op) {
             return false;
         }
-        let start_pos = def_pos.get(&op).map_or(0, |&p| p + 1);
         let o_start = val_addr(op);
         let o_end = o_start + u32::from(val_size(op).max(1));
         for j in start_pos..lpos {
+            if let IrInst::StoreLocal { slot, .. } = &bb.insts[j]
+                && !slot_regs.contains_key(slot)
+            {
+                let (s_start, s_end) = slot_range(*slot);
+                if s_start < o_end && o_start < s_end {
+                    return false;
+                }
+            }
             if let Some(d) = bb.insts[j].dst() {
                 if d == skip_v
                     || d == op
                     || elided_consts.contains(&d)
                     || fn_folded.contains_key(&d)
-                    || bb_index_cands.contains_key(&d)
+                    || folded.contains_key(&d)
                     || fn_val_regs.contains_key(&d)
                     || fn_remat_addrs.contains_key(&d)
                     || bb_dst_regs.contains_key(&d)
@@ -987,16 +1006,28 @@ pub(super) fn finalize_bb_folded_index_addrs(
         true
     };
 
+    let safe = |v: ValueId, fia: &FoldedIndexAddr, folded: &HashMap<ValueId, FoldedIndexAddr>| {
+        def_pos.contains_key(&v)
+            && last_use.get(&v).is_some_and(|&lpos| {
+                operand_safe(fia.base, lpos, v, true, folded)
+                    && operand_safe(fia.index, lpos, v, false, folded)
+            })
+    };
+
+    // A rejected candidate is stored to its own slot after all, which may overlap an operand of
+    // one accepted before. Repeat until nothing changes, then settle by assuming all are stored.
+    const MAX_ROUNDS: usize = 4;
     let mut kept = bb_index_cands.clone();
-    kept.retain(|&v, fia| {
-        let Some(&lpos) = last_use.get(&v) else {
-            return false;
-        };
-        if !def_pos.contains_key(&v) {
-            return false;
+    for _ in 0..MAX_ROUNDS {
+        let mut next = kept.clone();
+        next.retain(|&v, fia| safe(v, fia, &kept));
+        if next.len() == kept.len() {
+            return kept;
         }
-        operand_safe(fia.base, lpos, v, true) && operand_safe(fia.index, lpos, v, false)
-    });
+        kept = next;
+    }
+    let none = HashMap::new();
+    kept.retain(|&v, fia| safe(v, fia, &none));
     kept
 }
 
@@ -1466,6 +1497,8 @@ pub(super) fn finalize_bb_folded_fields(
     fn_remat_addrs: &HashMap<ValueId, RematAddr>,
     bb_dst_regs: &HashMap<ValueId, &'static str>,
     elided_consts: &HashSet<ValueId>,
+    slot_regs: &HashMap<SlotId, &'static str>,
+    slot_range: impl Fn(SlotId) -> (u32, u32),
     val_addr: impl Fn(ValueId) -> u32,
     val_size: impl Fn(ValueId) -> u16,
 ) -> HashMap<ValueId, (ValueId, i16)> {
@@ -1509,6 +1542,14 @@ pub(super) fn finalize_bb_folded_fields(
         let r_start = val_addr(root);
         let r_end = r_start + u32::from(val_size(root).max(4));
         for j in start_pos..lpos.min(emit_end) {
+            if let IrInst::StoreLocal { slot, .. } = &bb.insts[j]
+                && !slot_regs.contains_key(slot)
+            {
+                let (s_start, s_end) = slot_range(*slot);
+                if s_start < r_end && r_start < s_end {
+                    return false;
+                }
+            }
             if let Some(d) = bb.insts[j].dst() {
                 if d == v
                     || elided_consts.contains(&d)
@@ -2075,4 +2116,120 @@ pub(super) fn plan_bb_regs(
     }
 
     assigned
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aun_ir::IntType;
+
+    const BASE: ValueId = 0;
+    const IDX: ValueId = 1;
+
+    fn addr(dst: ValueId, index: ValueId) -> IrInst {
+        IrInst::IndexAddr {
+            dst,
+            base: BASE,
+            index,
+            elem_size: 2,
+            len: 0,
+            site_id: 0,
+        }
+    }
+
+    fn load(dst: ValueId, addr: ValueId) -> IrInst {
+        IrInst::LoadPtr {
+            dst,
+            addr,
+            ty: IrType::Int(IntType::U16),
+            volatile: false,
+        }
+    }
+
+    /// The addresses in `insts` that stay folded, with `BASE` in `a6`, slot 0 in `d3`, slot 1
+    /// at 0x40, and every value at the address given by `slots` or else in a slot of its own.
+    fn folded(
+        insts: Vec<IrInst>,
+        val_regs: &[(ValueId, &'static str)],
+        slots: &[(ValueId, u32)],
+    ) -> Vec<ValueId> {
+        let bb = BasicBlock {
+            id: 0,
+            insts,
+            term: Terminator::Return(None),
+        };
+        let cands = bb
+            .insts
+            .iter()
+            .filter_map(|inst| match *inst {
+                IrInst::IndexAddr {
+                    dst, base, index, ..
+                } => Some((
+                    dst,
+                    FoldedIndexAddr {
+                        base,
+                        index,
+                        disp8: 0,
+                        shift: 1,
+                    },
+                )),
+                _ => None,
+            })
+            .collect();
+        let mut regs: HashMap<_, _> = val_regs.iter().copied().collect();
+        regs.insert(BASE, "a6");
+        let slots: HashMap<_, _> = slots.iter().copied().collect();
+        let kept = finalize_bb_folded_index_addrs(
+            &IrProgram::default(),
+            &bb,
+            &cands,
+            &FieldChainSummary::default(),
+            &regs,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashSet::new(),
+            &HashMap::from([(0, "d3")]),
+            |slot| (0x40 * slot, 0x40 * slot + 2),
+            |v| slots.get(&v).copied().unwrap_or(0x1000 + 4 * v),
+            |v| if cands.contains_key(&v) { 4 } else { 2 },
+        );
+        let mut kept: Vec<_> = kept.into_keys().collect();
+        kept.sort_unstable();
+        kept
+    }
+
+    #[test]
+    fn rejected_index_address_occupies_its_slot() {
+        // v11 loses its index v2 to v20, so it is stored over v1, which v10 still reads.
+        let insts = vec![addr(10, IDX), addr(11, 2), load(20, 10), load(21, 11)];
+        assert_eq!(
+            folded(insts.clone(), &[], &[(11, 0x100), (IDX, 0x102)]),
+            [10, 11]
+        );
+        let slots = [(11, 0x100), (IDX, 0x102), (2, 0x200), (20, 0x200)];
+        assert!(folded(insts, &[], &slots).is_empty());
+    }
+
+    #[test]
+    fn index_must_survive_stores_and_calls_before_the_access() {
+        let store = |slot| IrInst::StoreLocal {
+            slot,
+            val: 5,
+            ty: IrType::Int(IntType::U16),
+        };
+        let call = IrInst::Call {
+            dst: None,
+            func: 0,
+            args: vec![],
+            site_id: None,
+        };
+        let with = |inst: IrInst| vec![addr(10, IDX), inst, load(20, 10)];
+        assert_eq!(folded(with(store(1)), &[], &[]), [10]);
+        assert!(folded(with(store(1)), &[], &[(IDX, 0x40)]).is_empty());
+        assert!(folded(with(store(0)), &[(IDX, "d3")], &[]).is_empty());
+        assert_eq!(folded(with(store(0)), &[(IDX, "d4")], &[]), [10]);
+        assert_eq!(folded(with(call.clone()), &[(IDX, "d4")], &[]), [10]);
+        assert!(folded(with(call), &[(IDX, "d2")], &[]).is_empty());
+    }
 }
