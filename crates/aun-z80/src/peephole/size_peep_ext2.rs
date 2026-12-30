@@ -533,16 +533,31 @@ fn fold_de_imm_add_hl_ldir_wrappers(lines: &mut Vec<LirLine>) -> bool {
             )
             && let Some(i4) = next_code(lines, i3 + 1)
             && matches!(inst_of(&lines[i4]), Some(LirInst::ExDeHl))
+            && !lines[i..=i4].iter().any(|l| l.annotations.region.is_some())
+            && reg_dead_after(lines, i4 + 1, RegSet::r16(Reg16::HL), FlagSet::NONE)
         {
             let hi = (*base_u16 >> 8) as u8;
-            out.push(LirLine::from(LirInst::Ld8 {
-                dst: Reg8::D,
-                src: Op8::Imm(hi),
-            }));
-            out.push(LirLine::from(LirInst::Ld8 {
-                dst: Reg8::E,
-                src: Op8::Reg(*r),
-            }));
+            if *r == Reg8::D {
+                out.push(LirLine::from(LirInst::Ld8 {
+                    dst: Reg8::E,
+                    src: Op8::Reg(Reg8::D),
+                }));
+                out.push(LirLine::from(LirInst::Ld8 {
+                    dst: Reg8::D,
+                    src: Op8::Imm(hi),
+                }));
+            } else {
+                out.push(LirLine::from(LirInst::Ld8 {
+                    dst: Reg8::D,
+                    src: Op8::Imm(hi),
+                }));
+                if *r != Reg8::E {
+                    out.push(LirLine::from(LirInst::Ld8 {
+                        dst: Reg8::E,
+                        src: Op8::Reg(*r),
+                    }));
+                }
+            }
             changed = true;
             i = i4 + 1;
             continue;

@@ -608,6 +608,67 @@ fn inst_preserves_reg_axis(eff: InstEffects<'_>, reg: Reg16) -> bool {
     }
 }
 
+/// Returns `true` if `lines[s..e]` performs an unbalanced indirect tail-call / dispatch via
+/// `push <rp>; ret` (such as table-driven `emit_dispatch_stub` `Actor_disp_step`), where `ret`
+/// pops a synthesized target address instead of returning directly to the caller.
+fn fn_has_unbalanced_ret_dispatch(lines: &[LirLine], s: usize, e: usize) -> bool {
+    let mut prev_is_push = false;
+    let mut straight_line = true;
+    let mut sp_delta: i32 = 0;
+    for line in lines.iter().take(e).skip(s + 1) {
+        if line.inline_asm {
+            prev_is_push = false;
+            straight_line = false;
+            continue;
+        }
+        match &line.item {
+            LirItem::Blank | LirItem::Comment(_) | LirItem::Region(_) => continue,
+            LirItem::Label(_) => {
+                prev_is_push = false;
+                straight_line = false;
+            }
+            LirItem::Inst(inst) => match inst {
+                LirInst::Push(_) => {
+                    prev_is_push = true;
+                    sp_delta += 1;
+                }
+                LirInst::Pop(_) => {
+                    prev_is_push = false;
+                    sp_delta -= 1;
+                }
+                LirInst::Ret(_) => {
+                    if prev_is_push || (straight_line && sp_delta > 0) {
+                        return true;
+                    }
+                    prev_is_push = false;
+                }
+                LirInst::Jp { .. }
+                | LirInst::Jr { .. }
+                | LirInst::Djnz(_)
+                | LirInst::Inc16(Reg16::SP)
+                | LirInst::Dec16(Reg16::SP)
+                | LirInst::LdSp(_)
+                | LirInst::Ld16Imm { dst: Reg16::SP, .. }
+                | LirInst::Ld16Mem { dst: Reg16::SP, .. }
+                | LirInst::ExSpHl
+                | LirInst::ExSpIndex(_)
+                | LirInst::Raw(_) => {
+                    prev_is_push = false;
+                    straight_line = false;
+                }
+                _ => {
+                    prev_is_push = false;
+                }
+            },
+            _ => {
+                prev_is_push = false;
+                straight_line = false;
+            }
+        }
+    }
+    false
+}
+
 /// Returns `true` if `target` (looked up in the current chunk or active whole-module summaries)
 /// provably preserves 16-bit register `reg`.
 pub(super) fn local_fn_preserves_reg(
@@ -620,6 +681,9 @@ pub(super) fn local_fn_preserves_reg(
     let Some(&(fs, fe)) = fn_span_map.get(target) else {
         return callee_preserves_reg(target, reg);
     };
+    if fn_has_unbalanced_ret_dispatch(lines, fs, fe) {
+        return false;
+    }
     let mask = RegSet::r16(reg);
     let parity = verify_fn_bank_parity(lines, fs, fe);
     for idx in (fs + 1)..fe {
@@ -759,6 +823,9 @@ fn compute_fn_preserves_regs(
         let LirItem::Label(name) = &lines[fs].item else {
             continue;
         };
+        if fn_has_unbalanced_ret_dispatch(lines, fs, fe) {
+            continue;
+        }
         let local_labels: HashSet<&str> = lines[fs..fe]
             .iter()
             .filter_map(|l| match &l.item {
@@ -977,6 +1044,12 @@ fn compute_lir_fn_clobbers_with_base<'a>(
         }
         fn_names.push(name);
 
+        if fn_has_unbalanced_ret_dispatch(lines, s, e) {
+            direct.push(all_regs);
+            callees.push(Vec::new());
+            continue;
+        }
+
         let mut local_labels: HashSet<&'a str> = HashSet::new();
         for l in &lines[s..e] {
             if let LirItem::Label(lbl) = &l.item {
@@ -1166,6 +1239,9 @@ pub(super) fn compute_fn_no_hl_input<'a>(
         let LirItem::Label(name) = &lines[s].item else {
             continue;
         };
+        if fn_has_unbalanced_ret_dispatch(lines, s, e) {
+            continue;
+        }
         let mut killed_h = false;
         let mut killed_l = false;
         let mut entry_resolved = false;
@@ -1339,6 +1415,11 @@ fn compute_fn_no_mem_write_with_base<'a>(
             name_to_idx.insert(n, fi);
         }
         fn_names.push(name);
+        if fn_has_unbalanced_ret_dispatch(lines, s, e) {
+            writes_mem.push(true);
+            callees.push(Vec::new());
+            continue;
+        }
         let own_priv = name.and_then(|n| fn_private_ranges.get(n).map(Vec::as_slice));
 
         let mut local_labels: HashSet<&'a str> = HashSet::new();
@@ -1638,5 +1719,68 @@ bad_call:
         assert!(verify_fn_bank_parity(&lines, ms, me).is_none());
         let (cs, ce) = spans["bad_call"];
         assert!(verify_fn_bank_parity(&lines, cs, ce).is_none());
+    }
+
+    #[test]
+    fn unbalanced_push_ret_dispatch_stub_treated_as_indirect_jump() {
+        let lines = parse_lines(
+            "\
+Actor_disp_step:
+    push hl
+    ld a, (hl)
+    add a, a
+    ld e, a
+    ld d, 0
+    ld hl, Actor_vtbl_step
+    add hl, de
+    ld e, (hl)
+    inc hl
+    ld d, (hl)
+    pop hl
+    push de
+    ret
+no_hl_push_ret:
+    ld de, 0x1234
+    push de
+    ret
+balanced_push_pop:
+    push ix
+    ld a, 1
+    pop ix
+    ret ; @live=-
+",
+        );
+        let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+        let spans = fn_span_map(&lines, &kinds);
+        let summaries = compute_module_callee_summaries(&lines, &HashMap::new());
+        let all = all_gpr_mask();
+
+        for stub in ["Actor_disp_step", "no_hl_push_ret"] {
+            assert_eq!(summaries.fn_clobbers[stub], all, "{stub} must clobber all");
+            assert!(
+                !summaries.fn_preserves_regs.contains_key(stub),
+                "{stub} must preserve no regs"
+            );
+            for reg in [Reg16::HL, Reg16::IX, Reg16::IY, Reg16::BC] {
+                assert!(
+                    !local_fn_preserves_reg(&lines, &kinds, &spans, stub, reg),
+                    "{stub} must not locally preserve {reg:?}"
+                );
+            }
+            assert!(
+                !summaries.fn_no_hl_input.contains(stub),
+                "{stub} must be excluded from no_hl_input"
+            );
+            assert!(
+                !summaries.fn_no_mem_write.contains(stub),
+                "{stub} must be excluded from no_mem_write"
+            );
+        }
+
+        // Balanced `push ix; ...; pop ix; ret` must NOT trigger the dispatch detector.
+        assert_ne!(summaries.fn_clobbers["balanced_push_pop"], all);
+        assert!(summaries.fn_preserves_regs["balanced_push_pop"].contains(RegSet::r16(Reg16::HL)));
+        assert!(summaries.fn_no_hl_input.contains("balanced_push_pop"));
+        assert!(summaries.fn_no_mem_write.contains("balanced_push_pop"));
     }
 }

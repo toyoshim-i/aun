@@ -1502,9 +1502,11 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
                                                 b::Arg::R8(crate::lir::Reg8::L),
                                             ],
                                         )));
+                                        cache.invalidate_r8("de");
                                         cache.de_addrs = cache.hl_addrs.clone();
                                         cache.de_ix_disp = Some(wd);
                                         cache.de_imm = None;
+                                        cache.a_eq_reg = None;
                                         changed = true;
                                     } else if cur_can_use_bc
                                         && should_save_ix_store_to_pair(

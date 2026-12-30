@@ -353,7 +353,11 @@ impl DupSpillState {
             }
             return;
         }
-        if matches!(mnemonic.as_str(), "rst" | "exx" | "reti" | "retn" | "halt") {
+        if matches!(
+            inst,
+            crate::lir::LirInst::Exx | crate::lir::LirInst::ExAf | crate::lir::LirInst::Raw(_)
+        ) || matches!(mnemonic.as_str(), "rst" | "exx" | "reti" | "retn" | "halt")
+        {
             self.clear_all();
             return;
         }

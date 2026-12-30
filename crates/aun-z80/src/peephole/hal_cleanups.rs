@@ -63,36 +63,38 @@ pub(super) fn elide_redundant_reg_copies(lines: &[LirLine]) -> LineBuffer {
 
     for (start, end) in fn_spans {
         let mut label_pos: HashMap<&str, usize> = HashMap::new();
-        for (idx, kind) in kinds.iter().enumerate().take(end).skip(start) {
+        for (rel, kind) in kinds[start..end].iter().enumerate() {
             if let RuleKind::Label(lbl) = kind {
-                label_pos.insert(lbl.as_str(), idx);
+                label_pos.insert(lbl.as_str(), rel);
             }
         }
         let mut fn_lines: Vec<LirLine> = lines[start..end].to_vec();
+        let mut fn_kinds: Vec<RuleKind> = kinds[start..end].to_vec();
+        let fn_len = fn_lines.len();
         let mut delete: HashSet<usize> = HashSet::new();
 
-        for i in start..end {
+        for i in 0..fn_len {
             if delete.contains(&i) {
                 continue;
             }
-            let RuleKind::Inst {
-                inst:
-                    LirInst::Ld8 {
-                        dst: tmp,
-                        src: Op8::Reg(src),
-                    },
-                ..
-            } = &kinds[i]
-            else {
-                continue;
+            let (tmp, src) = match &fn_kinds[i] {
+                RuleKind::Inst {
+                    inst:
+                        LirInst::Ld8 {
+                            dst,
+                            src: Op8::Reg(src),
+                        },
+                    ..
+                } => (*dst, *src),
+                _ => continue,
             };
-            if *tmp == *src || *tmp == Reg8::A || *src == Reg8::A {
+            if tmp == src || tmp == Reg8::A || src == Reg8::A {
                 continue;
             }
-            let tmp_mask = RegSet::r8(*tmp);
-            let src_mask = RegSet::r8(*src);
+            let tmp_mask = RegSet::r8(tmp);
+            let src_mask = RegSet::r8(src);
             let mut found_j: Option<(usize, Option<AluOp8>)> = None;
-            for (j, kj) in kinds.iter().enumerate().take(end).skip(i + 1) {
+            for (j, kj) in fn_kinds.iter().enumerate().skip(i + 1) {
                 if delete.contains(&j) {
                     continue;
                 }
@@ -101,7 +103,7 @@ pub(super) fn elide_redundant_reg_copies(lines: &[LirLine]) -> LineBuffer {
                     RuleKind::Inst { inst, .. } => {
                         if matches!(
                             inst,
-                            LirInst::Ld8 { dst: Reg8::A, src: Op8::Reg(r) } if *r == *tmp
+                            LirInst::Ld8 { dst: Reg8::A, src: Op8::Reg(r) } if *r == tmp
                         ) {
                             found_j = Some((j, None));
                             break;
@@ -110,7 +112,7 @@ pub(super) fn elide_redundant_reg_copies(lines: &[LirLine]) -> LineBuffer {
                             op,
                             src: Op8::Reg(r),
                         } = inst
-                            && *r == *tmp
+                            && *r == tmp
                         {
                             found_j = Some((j, Some(*op)));
                             break;
@@ -131,9 +133,9 @@ pub(super) fn elide_redundant_reg_copies(lines: &[LirLine]) -> LineBuffer {
                 continue;
             };
             if !is_dead_at(
-                lines,
-                &kinds,
-                end,
+                &fn_lines,
+                &fn_kinds,
+                fn_len,
                 &label_pos,
                 j + 1,
                 tmp_mask,
@@ -142,56 +144,65 @@ pub(super) fn elide_redundant_reg_copies(lines: &[LirLine]) -> LineBuffer {
                 continue;
             }
             delete.insert(i);
+            fn_lines[i] = LirLine::blank();
+            fn_kinds[i] = RuleKind::EmptyOrComment;
             if let Some(op) = alu_op {
-                fn_lines[j - start] = LirLine::from(LirInst::Alu8 {
+                fn_lines[j] = LirLine::from(LirInst::Alu8 {
                     op,
-                    src: Op8::Reg(*src),
+                    src: Op8::Reg(src),
                 });
+                fn_kinds[j] = rule_view(&fn_lines[j]);
                 continue;
             }
-            fn_lines[j - start] = LirLine::from(LirInst::Ld8 {
+            fn_lines[j] = LirLine::from(LirInst::Ld8 {
                 dst: Reg8::A,
-                src: Op8::Reg(*src),
+                src: Op8::Reg(src),
             });
+            fn_kinds[j] = rule_view(&fn_lines[j]);
 
             // Check if `ld a, src` is immediately followed by `inc a; ld src, a` -> `inc src; ld a, src`.
-            let next_inst = |from: usize| -> Option<usize> {
-                for (k, kk) in kinds.iter().enumerate().take(end).skip(from) {
-                    if delete.contains(&k) || matches!(kk, RuleKind::EmptyOrComment) {
-                        continue;
+            let next_inst =
+                |kinds_slice: &[RuleKind], del: &HashSet<usize>, from: usize| -> Option<usize> {
+                    for (k, kk) in kinds_slice.iter().enumerate().skip(from) {
+                        if del.contains(&k) || matches!(kk, RuleKind::EmptyOrComment) {
+                            continue;
+                        }
+                        return matches!(kk, RuleKind::Inst { .. }).then_some(k);
                     }
-                    return matches!(kk, RuleKind::Inst { .. }).then_some(k);
-                }
-                None
-            };
-            if let Some(k1) = next_inst(j + 1)
+                    None
+                };
+            if let Some(k1) = next_inst(&fn_kinds, &delete, j + 1)
                 && matches!(
-                    &kinds[k1],
+                    &fn_kinds[k1],
                     RuleKind::Inst {
                         inst: LirInst::Inc8(Op8::Reg(Reg8::A)),
                         ..
                     }
                 )
-                && let Some(k2) = next_inst(k1 + 1)
+                && let Some(k2) = next_inst(&fn_kinds, &delete, k1 + 1)
                 && matches!(
-                    &kinds[k2],
+                    &fn_kinds[k2],
                     RuleKind::Inst {
                         inst: LirInst::Ld8 { dst, src: Op8::Reg(Reg8::A) },
                         ..
-                    } if *dst == *src
+                    } if *dst == src
                 )
             {
-                fn_lines[j - start] = LirLine::from(LirInst::Inc8(Op8::Reg(*src)));
-                fn_lines[k1 - start] = LirLine::from(LirInst::Ld8 {
+                fn_lines[j] = LirLine::from(LirInst::Inc8(Op8::Reg(src)));
+                fn_kinds[j] = rule_view(&fn_lines[j]);
+                fn_lines[k1] = LirLine::from(LirInst::Ld8 {
                     dst: Reg8::A,
-                    src: Op8::Reg(*src),
+                    src: Op8::Reg(src),
                 });
+                fn_kinds[k1] = rule_view(&fn_lines[k1]);
                 delete.insert(k2);
+                fn_lines[k2] = LirLine::blank();
+                fn_kinds[k2] = RuleKind::EmptyOrComment;
             }
         }
 
         for (offset, line) in fn_lines.into_iter().enumerate() {
-            if !delete.contains(&(start + offset)) {
+            if !delete.contains(&offset) {
                 out.push(line);
             }
         }

@@ -489,12 +489,15 @@ pub(super) fn cleanup_hal_714_patterns(
                         | LirInst::JpInd(_)
                         | LirInst::Ret(_)
                         | LirInst::Reti
-                        | LirInst::Retn => {
+                        | LirInst::Retn
+                        | LirInst::ExAf
+                        | LirInst::Exx => {
                             clobbered = true;
                             break;
                         }
                         _ => {
-                            if inst.effects().writes.intersects(saved_mask) {
+                            let eff = inst.effects();
+                            if eff.is_reg_opaque() || eff.writes.intersects(saved_mask) {
                                 clobbered = true;
                                 break;
                             }
@@ -769,6 +772,7 @@ pub(super) fn cleanup_hal_714_patterns(
         out = super::hal_cleanups_742::hoist_invariant_ram_byte_in_call_loop(
             &out,
             fn_private_ranges,
+            no_bc_fns,
             &fn_clobbers,
             &fn_kills_a,
             &fn_no_hl_input,
@@ -955,7 +959,10 @@ pub(super) fn sink_sat16_store_above_zero_join(lines: &[LirLine]) -> (LineBuffer
                             | LirInst::Reti
                             | LirInst::Retn
                             | LirInst::Halt
-                    ) {
+                            | LirInst::Exx
+                            | LirInst::ExAf
+                    ) || inst.effects().is_reg_opaque()
+                    {
                         break;
                     }
                     scan += 1;

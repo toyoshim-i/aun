@@ -1738,11 +1738,11 @@ fn is_top_level_fn_label_lir(line: &LirLine) -> Option<&str> {
 
 fn inst_touches_reg_e_or_d_lir(line: &LirLine, r: Reg8) -> bool {
     match &line.item {
-        LirItem::Inst(LirInst::Ret(_)) => line
+        LirItem::Inst(LirInst::Ret(_) | LirInst::Reti | LirInst::Retn) => line
             .annotations
             .live
             .as_ref()
-            .is_some_and(|regs| regs.contains(&r)),
+            .is_none_or(|regs| regs.contains(&r)),
         LirItem::Inst(inst) => {
             let eff = inst.effects();
             eff.is_reg_opaque()
@@ -1909,23 +1909,31 @@ fn outline_countdown_to_zero_helpers(
             && (de_dead_in_enclosing_fn(i)
                 || (is_reg8_dead_lir(live, out, i8 + 1, Reg8::D, true)
                     && is_reg8_dead_lir(live, out, i8 + 1, Reg8::E, true)
-                    && br_kind.as_deref().is_none_or(|lbl1| {
-                        label_idx
+                    && match br_kind.as_deref() {
+                        Some(lbl1) => label_idx
                             .get(lbl1)
                             .copied()
                             .filter(|&k| out[k].is_some())
                             .is_some_and(|tidx| {
                                 is_reg8_dead_lir(live, out, tidx + 1, Reg8::D, true)
                                     && is_reg8_dead_lir(live, out, tidx + 1, Reg8::E, true)
+                            }),
+                        None => [i3, i8].into_iter().all(|ridx| {
+                            out[ridx].as_ref().is_some_and(|l| {
+                                !inst_touches_reg_e_or_d_lir(l, Reg8::D)
+                                    && !inst_touches_reg_e_or_d_lir(l, Reg8::E)
                             })
-                    })))
+                        }),
+                    }))
         {
             let tail_inst = match br_kind {
                 Some(lbl1) => LirLine::from(LirInst::Jp {
                     cond: Some(Cond::NZ),
                     target: lbl1,
                 }),
-                None => LirLine::from(LirInst::Ret(Some(Cond::NZ))),
+                None => out[i8]
+                    .clone()
+                    .unwrap_or_else(|| LirLine::from(LirInst::Ret(Some(Cond::NZ)))),
             };
             dec16_sites.push(([i, i1, i2, i3, i4, i5, i6, i7, i8], mem.clone(), tail_inst));
             i = i8 + 1;

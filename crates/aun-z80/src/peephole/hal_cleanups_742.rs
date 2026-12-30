@@ -493,9 +493,11 @@ pub(super) fn demote_sequential_ix_reads_to_hl(
 /// #742 A3: Hoist loop-invariant private-RAM byte loads (`>= 2×` `ld a, (M)` in a single-entry,
 /// single-block loop whose callees perform no memory writes) into a free 8-bit register preserved
 /// by the loop's callees and dead on loop exit.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn hoist_invariant_ram_byte_in_call_loop(
     lines: &[LirLine],
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+    no_bc_fns: &HashSet<String>,
     fn_clobbers: &HashMap<&str, RegSet>,
     fn_kills_a: &HashSet<&str>,
     fn_no_hl_input: &HashSet<&str>,
@@ -509,10 +511,15 @@ pub(super) fn hoist_invariant_ram_byte_in_call_loop(
     let mut cursor = 0usize;
 
     for (start, end) in fn_spans {
-        let priv_ranges: &[(u16, u16)] = match &kinds[start] {
-            RuleKind::Label(lbl) => fn_private_ranges.get(lbl).map(Vec::as_slice).unwrap_or(&[]),
-            _ => &[],
+        let fn_name = match &kinds[start] {
+            RuleKind::Label(lbl) => Some(lbl.as_str()),
+            _ => None,
         };
+        let priv_ranges: &[(u16, u16)] = fn_name
+            .and_then(|lbl| fn_private_ranges.get(lbl))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let forbid_bc = fn_name.is_some_and(|lbl| no_bc_fns.contains(lbl));
         while cursor < start {
             out.push(lines[cursor].clone());
             cursor += 1;
@@ -585,7 +592,10 @@ pub(super) fn hoist_invariant_ram_byte_in_call_loop(
                     }
                     LirItem::Inst(inst) => {
                         let eff = inst.effects();
-                        if eff.is_reg_opaque() || eff.flow != ControlFlow::Next {
+                        if eff.is_reg_opaque()
+                            || eff.flow != ControlFlow::Next
+                            || matches!(inst, LirInst::Exx | LirInst::ExAf)
+                        {
                             body_ok = false;
                             break;
                         }
@@ -649,6 +659,7 @@ pub(super) fn hoist_invariant_ram_byte_in_call_loop(
             }
             let free_reg = [Reg8::L, Reg8::H, Reg8::E, Reg8::D, Reg8::C, Reg8::B]
                 .into_iter()
+                .filter(|&r| !forbid_bc || !matches!(r, Reg8::B | Reg8::C))
                 .find(|&r| {
                     !used_regs.intersects(RegSet::r8(r))
                         && is_dead_742(

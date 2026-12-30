@@ -405,6 +405,8 @@ pub(super) fn promote_single_block_spills_to_regs(
                     sb_range.is_some_and(|(lo, hi)| addr_in_sb(addr, uchiguri_base, 2, lo, hi));
                 let is_priv16_unique = priv_ranges.is_some_and(|r| {
                     in_private_ranges(addr, uchiguri_base, r)
+                        && !addr_imm_taken.contains(&addr)
+                        && !addr_imm_taken.contains(&addr.add(1))
                         && ref_count.get(&addr).copied() == Some(2)
                         && ref_count.get(&addr.add(1)).copied().unwrap_or(0) == 0
                         && addr
@@ -1054,27 +1056,47 @@ impl StackSpillKind {
 }
 
 /// Returns `true` if `pop af` at `load_idx` cannot observe/corrupt live CPU flags.
-fn pop_af_flags_safe(kinds: &[RuleKind], start: usize) -> bool {
+///
+/// Requires full CFG-sound flag deadness (`liveness::is_dead_at`) AND stays within the current
+/// straight-line region up to an unconditional terminator or full-flag clobber so loop-tail
+/// `dec b; jp nz` spills aren't prematurely wrapped in `push af / pop af` before `loop_u8_spill`
+/// hoists loop-tail IV updates.
+fn pop_af_flags_safe(
+    lines: &[LirLine],
+    kinds: &[RuleKind],
+    fn_end: usize,
+    fn_label_pos: &HashMap<&str, usize>,
+    start: usize,
+) -> bool {
+    if !super::liveness::is_dead_at(
+        lines,
+        kinds,
+        fn_end,
+        fn_label_pos,
+        start,
+        crate::lir::RegSet::NONE,
+        crate::lir::FlagSet::ALL,
+    ) {
+        return false;
+    }
     let mut k = start;
-    while k < kinds.len() {
+    while k < fn_end {
         match &kinds[k] {
             RuleKind::EmptyOrComment => k += 1,
             RuleKind::Label(_) | RuleKind::Directive => return false,
-            kind @ RuleKind::Inst { mnemonic, ops, .. } => {
-                if reads_flags(kind)
-                    || (mnemonic == "ex"
-                        && ops.first().is_some_and(|o| o.eq_ignore_ascii_case("af")))
-                {
+            RuleKind::Inst {
+                mnemonic,
+                ops,
+                inst,
+            } => {
+                let eff = inst.effects();
+                if eff.flags_read != crate::lir::FlagSet::NONE || matches!(inst, LirInst::ExAf) {
                     return false;
                 }
-                if clobbers_all_flags(kind) {
-                    return true;
-                }
-                if (matches!(mnemonic.as_str(), "ret" | "reti") && ops.is_empty())
-                    || (matches!(mnemonic.as_str(), "call") && ops.len() == 1)
-                    || (matches!(mnemonic.as_str(), "jp" | "jr")
-                        && ops.len() == 1
-                        && is_bb_label(&ops[0]))
+                if eff.flags_written == crate::lir::FlagSet::ALL
+                    || (matches!(mnemonic.as_str(), "ret" | "reti") && ops.is_empty())
+                    || (mnemonic == "call" && ops.len() == 1)
+                    || (matches!(mnemonic.as_str(), "jp" | "jr") && ops.len() == 1)
                 {
                     return true;
                 }
@@ -1161,17 +1183,60 @@ pub(super) fn promote_single_block_spills_to_stack(
             }
         }
 
+        let fn_label_pos = super::liveness::build_label_pos(&kinds, start, end);
         let mut replace: HashMap<usize, Vec<LirLine>> = HashMap::new();
-        // Partition the function into straight-line intra-block regions separated by labels/directives.
+        // Partition the function into straight-line intra-block regions separated by labels,
+        // directives, inline-asm / volatile regions, and barriers.
+        let mut in_asm = false;
+        let mut in_volatile = false;
         let mut reg_start = start;
         while reg_start < end {
-            if matches!(kinds[reg_start], RuleKind::Label(_) | RuleKind::Directive) {
+            match lines[reg_start].annotations.region {
+                Some(LirRegion::AsmBegin) => {
+                    in_asm = true;
+                    reg_start += 1;
+                    continue;
+                }
+                Some(LirRegion::AsmEnd) => {
+                    in_asm = false;
+                    reg_start += 1;
+                    continue;
+                }
+                Some(LirRegion::VolatileBegin) => {
+                    in_volatile = true;
+                    reg_start += 1;
+                    continue;
+                }
+                Some(LirRegion::VolatileEnd) => {
+                    in_volatile = false;
+                    reg_start += 1;
+                    continue;
+                }
+                None => {}
+            }
+            if in_asm
+                || in_volatile
+                || lines[reg_start].inline_asm
+                || lines[reg_start].is_barrier()
+                || matches!(kinds[reg_start], RuleKind::Label(_) | RuleKind::Directive)
+            {
                 reg_start += 1;
                 continue;
             }
             let mut reg_end = reg_start;
             while reg_end < end
                 && !matches!(kinds[reg_end], RuleKind::Label(_) | RuleKind::Directive)
+                && !lines[reg_end].inline_asm
+                && !lines[reg_end].is_barrier()
+                && !matches!(
+                    lines[reg_end].annotations.region,
+                    Some(
+                        LirRegion::AsmBegin
+                            | LirRegion::AsmEnd
+                            | LirRegion::VolatileBegin
+                            | LirRegion::VolatileEnd
+                    )
+                )
             {
                 reg_end += 1;
             }
@@ -1215,14 +1280,34 @@ pub(super) fn promote_single_block_spills_to_stack(
                 let mut depth: isize = 0;
                 let mut found: Option<(usize, StackSpillKind, bool)> = None;
                 for (j, kind_j) in kinds[..reg_end].iter().enumerate().skip(i + 1) {
+                    if lines[j].inline_asm
+                        || lines[j].is_barrier()
+                        || matches!(
+                            lines[j].annotations.region,
+                            Some(
+                                LirRegion::AsmBegin
+                                    | LirRegion::AsmEnd
+                                    | LirRegion::VolatileBegin
+                                    | LirRegion::VolatileEnd
+                            )
+                        )
+                    {
+                        break;
+                    }
                     let RuleKind::Inst {
                         mnemonic: m2,
                         ops: ops2,
-                        ..
+                        inst: inst2,
                     } = kind_j
                     else {
                         continue;
                     };
+                    // Abort on shadow-bank swaps (`exx`, `ex af, af'`) or opaque instructions (`Raw`).
+                    if matches!(inst2, LirInst::Exx | LirInst::ExAf)
+                        || inst2.effects().is_reg_opaque()
+                    {
+                        break;
+                    }
                     // Abort on any branch, jump, return, or SP mutation.
                     if matches!(
                         m2.as_str(),
@@ -1303,7 +1388,7 @@ pub(super) fn promote_single_block_spills_to_stack(
                 }
 
                 if matches!(load_kind, StackSpillKind::RegA)
-                    && !pop_af_flags_safe(&kinds[..reg_end], load_idx + 1)
+                    && !pop_af_flags_safe(lines, &kinds, end, &fn_label_pos, load_idx + 1)
                 {
                     continue;
                 }
@@ -1319,11 +1404,14 @@ pub(super) fn promote_single_block_spills_to_stack(
                                 ))],
                             )
                         } else {
-                            if !reg_a_dead_after(
-                                &lines[..reg_end],
-                                &kinds[..reg_end],
-                                &label_pos,
+                            if !super::liveness::is_dead_at(
+                                lines,
+                                &kinds,
+                                end,
+                                &fn_label_pos,
                                 i + 1,
+                                crate::lir::RegSet::r8(crate::lir::Reg8::A),
+                                crate::lir::FlagSet::NONE,
                             ) {
                                 continue;
                             }

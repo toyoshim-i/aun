@@ -169,6 +169,7 @@ shr3_live_a_preserved:
 #[test]
 fn issue945_page_add_avoids_de_clobber_and_folds_spill_to_ex_de_hl() {
     let asm = "\
+__aun_ram = 0xE000
 restore_2x5:
     ld de, 0xC000
     add hl, de
@@ -192,7 +193,9 @@ blit_bb8:
     ret ; @live=
 ";
     let lines: Vec<LirLine> = asm.lines().map(LirLine::from).collect();
-    let out = run_late_peep_folds(&lines);
+    let mut priv1 = std::collections::HashMap::new();
+    priv1.insert("restore_2x5".to_string(), vec![(0xE000, 0xE010)]);
+    let out = super::run_late_peep_folds_with_priv(&lines, &priv1);
     let got = format_zilog_lir(&out.iter().map(|l| l.item.clone()).collect::<Vec<_>>());
     assert!(
         !got.contains("ld de, 0xC000"),
@@ -211,6 +214,7 @@ blit_bb8:
     // @clobbers=a,b,c,d,e,h,l` with `ld bc, 0x0050; ldi; ...`) must not block page-add
     // lowering or `fold_hl_spill_to_ex_de_hl` (even when `__aun_ram` is reused later).
     let asm_sldi = "\
+__aun_ram = 0xE000
 _gfx_restore_balls_2x5:
     ld de, 0xC000
     add hl, de
@@ -254,7 +258,9 @@ _gfx_save_draw_2x5:
     ret ; @live=
 ";
     let lines_sldi: Vec<LirLine> = asm_sldi.lines().map(LirLine::from).collect();
-    let out_sldi = run_late_peep_folds(&lines_sldi);
+    let mut priv2 = std::collections::HashMap::new();
+    priv2.insert("_gfx_restore_balls_2x5".to_string(), vec![(0xE000, 0xE010)]);
+    let out_sldi = super::run_late_peep_folds_with_priv(&lines_sldi, &priv2);
     let got_sldi = format_zilog_lir(&out_sldi.iter().map(|l| l.item.clone()).collect::<Vec<_>>());
     assert!(
         !got_sldi.contains("ld de, 0xC000"),

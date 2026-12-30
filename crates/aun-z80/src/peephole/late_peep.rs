@@ -1704,7 +1704,7 @@ fn fold_hl_spill_to_ex_de_hl(
     use crate::lir::{FlagSet, LirRegion, RegSet, SymExpr};
     use std::collections::HashSet;
 
-    let uchiguri_base = super::detect_uchiguri_base(lines).unwrap_or(0);
+    let uchiguri_base = super::detect_uchiguri_base(lines);
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let fn_spans = collect_fn_spans(lines, &kinds);
     let mut out = LineBuffer::with_capacity(lines.len());
@@ -1773,7 +1773,8 @@ fn fold_hl_spill_to_ex_de_hl(
             else {
                 continue;
             };
-            if lines[i].inline_asm || lines[i].is_barrier() || !is_aun_ram_sym(m_sym) {
+            let is_priv = super::is_private_ram_span(m_sym, 2, uchiguri_base, priv_ranges, None);
+            if lines[i].inline_asm || lines[i].is_barrier() || !is_aun_ram_sym(m_sym) || !is_priv {
                 continue;
             }
             if !is_dead_at(
@@ -1838,19 +1839,6 @@ fn fold_hl_spill_to_ex_de_hl(
             let used_elsewhere =
                 (fn_s..fn_e).any(|k| k != i && k != reload_idx && sym_overlaps(&lines[k], m_sym));
             if used_elsewhere {
-                let is_priv = sym_base_off(m_sym)
-                    .and_then(|(b, o)| {
-                        if b == "__aun_ram" {
-                            uchiguri_base.checked_add_signed(o as i16)
-                        } else {
-                            None
-                        }
-                    })
-                    .is_some_and(|abs| {
-                        priv_ranges
-                            .iter()
-                            .any(|&(lo, hi)| abs >= lo && abs.saturating_add(1) < hi)
-                    });
                 // Verify `m_sym` is dead from `reload_idx + 1` (never read on any reachable path
                 // before a full 16-bit overwrite at some other instruction or function return).
                 // Note: `i` and `reload_idx` themselves are being removed, so step past them
@@ -1939,12 +1927,12 @@ fn fold_hl_spill_to_ex_de_hl(
                                 dead_after = false;
                                 break;
                             }
-                            LirItem::Inst(LirInst::Call { .. }) if is_priv => {
+                            LirItem::Inst(LirInst::Call { .. }) => {
                                 // Private uchiguri frame slots cannot be accessed by callees.
                                 cur += 1;
                                 continue;
                             }
-                            LirItem::Inst(LirInst::Call { .. } | LirInst::JpInd(_)) => {
+                            LirItem::Inst(LirInst::JpInd(_)) => {
                                 dead_after = false;
                                 break;
                             }

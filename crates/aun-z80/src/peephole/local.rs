@@ -679,7 +679,7 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                 }
 
                 // Rule 3b: `ld a, (ix + d); inc/dec a; ld (ix + d), a` -> `inc/dec (ix + d)` (7B -> 3B!)
-                // when `a` is dead afterward (next instruction overwrites `a` or jumps to a `_bb` label).
+                // when `a` is dead afterward.
                 if mnemonic == "ld"
                     && ops.len() == 2
                     && ops[0].eq_ignore_ascii_case("a")
@@ -736,6 +736,7 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                         && ops5.len() == 2
                         && matches!(ops5[0].to_ascii_lowercase().as_str(), "z" | "nz")
                         && is_bb_label(&ops5[1])
+                        && reg_a_dead_after(lines, &kinds, &label_pos, n4 + 1)
                     {
                         out.push(LirLine::from(b::build(
                             rule_opcode(&kinds[n1]),
@@ -748,28 +749,7 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     if folded_test {
                         continue;
                     }
-                    let a_dead =
-                        next_non_comment(&kinds, n2 + 1).is_some_and(|n3| match &kinds[n3] {
-                            RuleKind::Label(lbl) => is_bb_label(lbl),
-                            RuleKind::Inst {
-                                mnemonic: m3,
-                                ops: ops3,
-                                ..
-                            } => {
-                                (m3 == "ld"
-                                    && ops3.len() == 2
-                                    && ops3[0].eq_ignore_ascii_case("a")
-                                    && !ops3[1].eq_ignore_ascii_case("a"))
-                                    || (m3 == "xor"
-                                        && ops3.len() == 1
-                                        && ops3[0].eq_ignore_ascii_case("a"))
-                                    || (matches!(m3.as_str(), "jp" | "jr")
-                                        && ops3.len() == 1
-                                        && is_bb_label(&ops3[0]))
-                            }
-                            _ => false,
-                        });
-                    if a_dead {
+                    if reg_a_dead_after(lines, &kinds, &label_pos, n2 + 1) {
                         out.push(LirLine::from(b::build(
                             rule_opcode(&kinds[n1]),
                             vec![b::arg(&(ix_op))],
@@ -804,37 +784,15 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     && ops2.len() == 2
                     && ops2[0].eq_ignore_ascii_case("(hl)")
                     && ops2[1].eq_ignore_ascii_case("a")
+                    && reg_a_dead_after(lines, &kinds, &label_pos, n2 + 1)
                 {
-                    let a_dead =
-                        next_non_comment(&kinds, n2 + 1).is_some_and(|n3| match &kinds[n3] {
-                            RuleKind::Label(lbl) => is_bb_label(lbl),
-                            RuleKind::Inst {
-                                mnemonic: m3,
-                                ops: ops3,
-                                ..
-                            } => {
-                                (m3 == "ld"
-                                    && ops3.len() == 2
-                                    && ops3[0].eq_ignore_ascii_case("a")
-                                    && !ops3[1].eq_ignore_ascii_case("a"))
-                                    || (m3 == "xor"
-                                        && ops3.len() == 1
-                                        && ops3[0].eq_ignore_ascii_case("a"))
-                                    || (matches!(m3.as_str(), "jp" | "jr")
-                                        && ops3.len() == 1
-                                        && is_bb_label(&ops3[0]))
-                            }
-                            _ => false,
-                        });
-                    if a_dead {
-                        out.push(LirLine::from(b::build(
-                            rule_opcode(&kinds[n1]),
-                            vec![b::mem(b::Arg::R16(crate::lir::Reg16::HL))],
-                        )));
-                        changed = true;
-                        i = n2 + 1;
-                        continue;
-                    }
+                    out.push(LirLine::from(b::build(
+                        rule_opcode(&kinds[n1]),
+                        vec![b::mem(b::Arg::R16(crate::lir::Reg16::HL))],
+                    )));
+                    changed = true;
+                    i = n2 + 1;
+                    continue;
                 }
 
                 // Rule 3d: `ld a, c/b; inc/dec a; ld c/b, a` -> `inc/dec c/b` (3B -> 1B!) when `a` is dead
@@ -861,38 +819,16 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     && ops2.len() == 2
                     && ops2[0].eq_ignore_ascii_case(&ops[1])
                     && ops2[1].eq_ignore_ascii_case("a")
+                    && reg_a_dead_after(lines, &kinds, &label_pos, n2 + 1)
                 {
                     let reg = ops[1].to_ascii_lowercase();
-                    let a_dead =
-                        next_non_comment(&kinds, n2 + 1).is_some_and(|n3| match &kinds[n3] {
-                            RuleKind::Label(lbl) => is_bb_label(lbl),
-                            RuleKind::Inst {
-                                mnemonic: m3,
-                                ops: ops3,
-                                ..
-                            } => {
-                                (m3 == "ld"
-                                    && ops3.len() == 2
-                                    && ops3[0].eq_ignore_ascii_case("a")
-                                    && !ops3[1].eq_ignore_ascii_case("a"))
-                                    || (m3 == "xor"
-                                        && ops3.len() == 1
-                                        && ops3[0].eq_ignore_ascii_case("a"))
-                                    || (matches!(m3.as_str(), "jp" | "jr")
-                                        && ops3.len() == 1
-                                        && is_bb_label(&ops3[0]))
-                            }
-                            _ => false,
-                        });
-                    if a_dead {
-                        out.push(LirLine::from(b::build(
-                            rule_opcode(&kinds[n1]),
-                            vec![b::arg(&(reg))],
-                        )));
-                        changed = true;
-                        i = n2 + 1;
-                        continue;
-                    }
+                    out.push(LirLine::from(b::build(
+                        rule_opcode(&kinds[n1]),
+                        vec![b::arg(&(reg))],
+                    )));
+                    changed = true;
+                    i = n2 + 1;
+                    continue;
                 }
 
                 // Rule 3d2: `ld a, (addr); inc/dec a; ld (addr), a` -> `ld hl, addr; inc/dec (hl)` (7B -> 4B!)
@@ -1023,11 +959,9 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     span_idxs.truncate(last_zero_end);
                     if zero_count >= 2 {
                         let last_idx = *span_idxs.last().unwrap();
-                        let a_dead = reg_a_dead_after(lines, &kinds, &label_pos, last_idx + 1)
-                            || next_non_comment(&kinds, last_idx + 1).is_some_and(
-                                |n3| matches!(&kinds[n3], RuleKind::Label(lbl) if is_bb_label(lbl)),
-                            );
-                        if a_dead && flags_dead_after(&kinds, last_idx + 1) {
+                        if reg_a_dead_after(lines, &kinds, &label_pos, last_idx + 1)
+                            && flags_dead_after(&kinds, last_idx + 1)
+                        {
                             out.push(LirLine::from(b::build(
                                 b::Opcode::Xor,
                                 vec![b::Arg::R8(crate::lir::Reg8::A)],

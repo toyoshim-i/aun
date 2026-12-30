@@ -1463,6 +1463,13 @@ fn parse_u16_lit(s: &str) -> Option<u16> {
     }
 }
 
+fn is_z80_reg_name(s: &str) -> bool {
+    matches!(
+        s.to_ascii_lowercase().as_str(),
+        "a" | "b" | "c" | "d" | "e" | "h" | "l" | "af" | "bc" | "de" | "hl" | "ix" | "iy" | "sp"
+    )
+}
+
 fn parse_norm_static_addr_expr(expr: &str) -> Option<NormStaticAddr> {
     let t = expr.trim();
     if t.is_empty() {
@@ -1475,6 +1482,7 @@ fn parse_norm_static_addr_expr(expr: &str) -> Option<NormStaticAddr> {
         let base = base.trim();
         let off = parse_u16_lit(rest.trim())? as i32;
         if !base.is_empty()
+            && !is_z80_reg_name(base)
             && base
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
@@ -1485,22 +1493,7 @@ fn parse_norm_static_addr_expr(expr: &str) -> Option<NormStaticAddr> {
     }
     if t.chars()
         .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
-        && !matches!(
-            t.to_ascii_lowercase().as_str(),
-            "a" | "b"
-                | "c"
-                | "d"
-                | "e"
-                | "h"
-                | "l"
-                | "af"
-                | "bc"
-                | "de"
-                | "hl"
-                | "ix"
-                | "iy"
-                | "sp"
-        )
+        && !is_z80_reg_name(t)
     {
         return Some(NormStaticAddr::SymOff(t.to_string(), 0));
     }

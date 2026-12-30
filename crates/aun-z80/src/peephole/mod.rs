@@ -136,6 +136,68 @@ pub(crate) fn build_fn_sb_ranges(
     out
 }
 
+/// Resolves concrete private RAM byte ranges `[addr, addr + size)` for a VMIR-compiled function,
+/// excluding any slot that is `addr_taken`, referenced by `VmirInst::FrameAddr`, or byte-overlapping
+/// any such indirect-addressed slot (matching `vmir::lower::emit_vmir_compiled_fn_with_ctx` slot
+/// address resolution and the legacy `#1015` overlap guard).
+pub(crate) fn collect_vmir_private_ranges(
+    compiled: &crate::vmir::isel::VmirCompiledFn,
+    func_id: u32,
+    locals_base: u16,
+    layout: &crate::uchiguri::RamLayout,
+) -> Vec<(u16, u16)> {
+    let mut frame_addr_slots: HashSet<crate::vmir::FrameSlotId> = HashSet::new();
+    for block in &compiled.vmir.blocks {
+        for inst in &block.insts {
+            if let crate::vmir::VmirInst::FrameAddr { slot, .. } = inst {
+                frame_addr_slots.insert(*slot);
+            }
+        }
+    }
+    let resolve_slot_span = |slot: &crate::vmir::FrameSlotInfo| -> Option<(u16, u16)> {
+        if slot.size == 0 {
+            return None;
+        }
+        let &rel_off = compiled.slot_offsets.get(&slot.id)?;
+        let addr = match slot.kind {
+            crate::vmir::FrameSlotKind::Local(lid) => layout
+                .slot_addrs
+                .get(&(func_id, lid))
+                .copied()
+                .unwrap_or_else(|| locals_base.wrapping_add(rel_off)),
+            _ => locals_base.wrapping_add(rel_off),
+        };
+        Some((addr, addr.wrapping_add(slot.size)))
+    };
+    let indirect_ranges: Vec<(u16, u16)> = compiled
+        .vmir
+        .frame_slots
+        .iter()
+        .filter_map(|slot| {
+            if slot.addr_taken || frame_addr_slots.contains(&slot.id) {
+                resolve_slot_span(slot)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let mut ranges: Vec<(u16, u16)> = Vec::new();
+    for slot in &compiled.vmir.frame_slots {
+        if slot.addr_taken || frame_addr_slots.contains(&slot.id) {
+            continue;
+        }
+        if let Some((addr, end)) = resolve_slot_span(slot) {
+            let overlaps_indirect = indirect_ranges
+                .iter()
+                .any(|&(is, ie)| addr < ie && end > is);
+            if !overlaps_indirect {
+                ranges.push((addr, end));
+            }
+        }
+    }
+    ranges
+}
+
 pub(crate) fn build_fn_private_ranges(
     program: &aun_ir::IrProgram,
     analysis: &crate::analysis::ProgramAnalysis,
@@ -143,19 +205,12 @@ pub(crate) fn build_fn_private_ranges(
 ) -> HashMap<String, Vec<(u16, u16)>> {
     let mut fn_private_ranges: HashMap<String, Vec<(u16, u16)>> = HashMap::new();
     for frame in &layout.fn_frames {
-        let mut ranges: Vec<(u16, u16)> = Vec::new();
         let fa = analysis.fns.get(frame.func_id as usize);
-        if let Some(compiled) = analysis.vmir_fns.get(&frame.func_id) {
-            for slot in &compiled.vmir.frame_slots {
-                if !slot.addr_taken
-                    && slot.size > 0
-                    && let Some(&rel_off) = compiled.slot_offsets.get(&slot.id)
-                {
-                    let addr = frame.locals_base.wrapping_add(rel_off);
-                    ranges.push((addr, addr.wrapping_add(slot.size)));
-                }
-            }
+        let ranges: Vec<(u16, u16)> = if let Some(compiled) = analysis.vmir_fns.get(&frame.func_id)
+        {
+            collect_vmir_private_ranges(compiled, frame.func_id, frame.locals_base, layout)
         } else {
+            let mut ranges: Vec<(u16, u16)> = Vec::new();
             if frame.scratch_size > 0 {
                 ranges.push((
                     frame.scratch_base,
@@ -198,7 +253,8 @@ pub(crate) fn build_fn_private_ranges(
                     }
                 }
             }
-        }
+            ranges
+        };
         // Always register every top-level function symbol so `partition_fn_spans` sees
         // every function boundary even when a callee has zero private RAM ranges.
         let sym = crate::analysis::z80_sym(&frame.name);
@@ -1495,11 +1551,13 @@ pub(super) fn is_zero_imm(op: &Operand) -> bool {
     op.immediate() == Some(0)
 }
 
+#[cfg(test)]
 pub(super) fn reads_flags(kind: &RuleKind) -> bool {
     matches!(kind, RuleKind::Inst { inst, .. } if inst.effects().flags_read != crate::lir::FlagSet::NONE)
 }
 
 /// Keep the old rule-selection boundary while sourcing flag facts from LIR.
+#[cfg(test)]
 pub(super) fn clobbers_all_flags(kind: &RuleKind) -> bool {
     use crate::lir::{AluOp8, FlagSet, LirInst, ShiftOp};
     let RuleKind::Inst { inst, ops, .. } = kind else {

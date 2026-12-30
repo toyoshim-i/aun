@@ -152,7 +152,7 @@ foo:
     ld (0xD001), a
     ld a, (0xC012)
     ld (0xD002), a
-    call bar
+    call bar ; @uses=b,c,d,e,h,l
     ld de, (0xC010)
     ret
 ";
