@@ -15,6 +15,7 @@ mod arith;
 mod control;
 mod hsm;
 mod inst;
+mod mul_div;
 mod special;
 mod wide32;
 
