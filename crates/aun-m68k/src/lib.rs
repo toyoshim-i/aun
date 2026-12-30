@@ -3,6 +3,7 @@
 pub mod asm;
 pub mod backend;
 pub mod codegen;
+mod cost_model;
 pub mod layout;
 mod peephole;
 

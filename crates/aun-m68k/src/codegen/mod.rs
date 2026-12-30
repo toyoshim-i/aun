@@ -2393,7 +2393,15 @@ fn prepare_m68k_mir(program: &IrProgram, opts: &CompileOptions) -> aun_ir::pipel
         opts.check_asserts,
         opts.check_range,
     );
-    aun_ir::pipeline::prepare(program, TargetArch::M68k, &prep)
+    let config = TargetArch::M68k.opt_profile().opt_config;
+    let costs = crate::cost_model::M68kCostModel(aun_ir::DefaultCostModel::from_config(&config));
+    aun_ir::pipeline::prepare_with_cost_model_and_hook(
+        program,
+        TargetArch::M68k,
+        &prep,
+        &costs,
+        |_| {},
+    )
 }
 
 pub fn compile(program: &IrProgram, opts: CompileOptions) -> Result<M68kOutput, String> {

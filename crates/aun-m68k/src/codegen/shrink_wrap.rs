@@ -76,6 +76,18 @@ impl ShrinkWrapPlan {
         }
     }
 
+    /// The group that both `from_bi -> a_bi` and `from_bi -> b_bi` leave without entering
+    /// another group on the edge, so that one restore before the branch serves both.
+    fn group_left_on_both(&self, from_bi: usize, a_bi: usize, b_bi: usize) -> Option<usize> {
+        let group = |bi: usize| self.group_of_bb.get(bi).copied().flatten();
+        let g = group(from_bi)?;
+        let only_leaves = |to: usize| {
+            group(to) != Some(g)
+                && (group(to).is_none() || self.push_at_bb_entry.get(to).copied().unwrap_or(false))
+        };
+        (only_leaves(a_bi) && only_leaves(b_bi)).then_some(g)
+    }
+
     /// Emits the register save at entry of block `bi`, if `push_at_bb_entry[bi]` is set.
     pub(super) fn emit_bb_entry_save(&self, asm: &mut String, bi: usize) {
         if self.push_at_bb_entry.get(bi).copied().unwrap_or(false)
@@ -125,6 +137,16 @@ pub(super) fn emit_restore_regs(asm: &mut String, regs: &[&'static str]) {
                 let _ = writeln!(asm, "    move.l (sp)+, {r}");
             }
         }
+    }
+}
+
+/// Restores `regs` without changing the condition codes, which `move.l (sp)+, dN` would do.
+fn emit_restore_regs_keeping_ccr(asm: &mut String, regs: &[&'static str]) {
+    if regs.len() >= 3 {
+        return emit_restore_regs(asm, regs);
+    }
+    for &r in regs.iter().rev() {
+        let _ = writeln!(asm, "    movem.l (sp)+, {r}");
     }
 }
 
@@ -617,8 +639,16 @@ pub(super) fn stitch_function(
                 else_phi_asm,
             } => {
                 out_asm.push_str(cmp_asm);
-                let then_edge = !then_phi_asm.is_empty() || plan.edge_needs_code(eb.bi, *then_bi);
-                let else_edge = !else_phi_asm.is_empty() || plan.edge_needs_code(eb.bi, *else_bi);
+                let shared_restore = (then_phi_asm.is_empty() && else_phi_asm.is_empty())
+                    .then(|| plan.group_left_on_both(eb.bi, *then_bi, *else_bi))
+                    .flatten();
+                if let Some(g) = shared_restore {
+                    emit_restore_regs_keeping_ccr(out_asm, &plan.groups[g].regs);
+                }
+                let needs_code =
+                    |to_bi| shared_restore.is_none() && plan.edge_needs_code(eb.bi, to_bi);
+                let then_edge = !then_phi_asm.is_empty() || needs_code(*then_bi);
+                let else_edge = !else_phi_asm.is_empty() || needs_code(*else_bi);
                 if !then_edge && !else_edge {
                     if next_bb == Some(*then_id) {
                         let _ = writeln!(out_asm, "    {br_false} {fn_lbl}_bb{else_id}");
@@ -763,5 +793,12 @@ mod tests {
         assert!(!plan.edge_needs_code(0, 2)); // pushed at bb2 entry!
         assert!(plan.edge_needs_code(2, 3)); // popped on bb2 -> bb3!
         assert!(!plan.edge_needs_code(1, 3)); // fast path zero stack traffic!
+        assert_eq!(plan.group_left_on_both(2, 3, 1), Some(0));
+        assert_eq!(plan.group_left_on_both(2, 3, 2), None);
+        assert_eq!(plan.group_left_on_both(0, 1, 3), None);
+
+        let mut asm = String::new();
+        emit_restore_regs_keeping_ccr(&mut asm, &["d4", "d5"]);
+        assert_eq!(asm, "    movem.l (sp)+, d5\n    movem.l (sp)+, d4\n");
     }
 }
