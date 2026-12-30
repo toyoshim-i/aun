@@ -553,3 +553,414 @@ fn folds_pair_join_split_ping_pong_frame_relay_and_hl_rhs_add16() {
         f3.blocks[0].insts
     );
 }
+
+#[test]
+fn propagates_single_def_ix_param_aliases_and_chains_across_blocks() {
+    let mut f = VmirFunction::new(0, "ix_alias_prop", "ix_alias_prop");
+    let v_orb = f.new_vreg(RegClass::Any16);
+    let v_alias1 = f.new_vreg(RegClass::Any16);
+    let v_alias2 = f.new_vreg(RegClass::Any16);
+    let [a0, a1, a2] = std::array::from_fn(|_| f.new_vreg(RegClass::Acc8));
+    let [b0, b1] = std::array::from_fn(|_| f.new_vreg(RegClass::Gpr8));
+    f.entry_params.push((v_orb, PhysLoc::Reg16(PhysReg16::IX)));
+    f.blocks.push(mk_bb(
+        0,
+        vec![
+            m16(v_alias1, v_orb),
+            VmirInst::LoadInd8 {
+                dst: b0,
+                base: v_orb,
+                disp: 2,
+            },
+        ],
+        VmirTerm::Jump(VBlockId(1)),
+    ));
+    f.blocks.push(mk_bb(
+        1,
+        vec![
+            m16(v_alias2, v_alias1),
+            VmirInst::LoadInd8 {
+                dst: b1,
+                base: v_alias2,
+                disp: 4,
+            },
+            m8(a0, b0),
+            VmirInst::Alu8 {
+                op: AluOp8::Add,
+                dst: Some(a1),
+                lhs: a0,
+                rhs: VOp8::VReg(b1),
+            },
+            VmirInst::StoreInd8 {
+                base: v_alias1,
+                disp: 6,
+                src: VOp8::VReg(a1),
+            },
+            m8(a2, a1),
+        ],
+        VmirTerm::Ret {
+            cond: None,
+            vals: vec![
+                (a2, PhysLoc::Reg8(PhysReg8::A)),
+                (v_alias2, PhysLoc::Reg16(PhysReg16::IX)),
+            ],
+        },
+    ));
+
+    optimize_vmir_pre_alloc(&mut f, false);
+    verify::verify_vmir(&f, false).expect("post-copyprop verify");
+    assert!(
+        !f.blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .any(|i| matches!(i, VmirInst::Mov16 { .. })),
+        "both single-def IX param alias Mov16s must be propagated & deleted: {:#?}",
+        f.blocks
+    );
+    let mut cfg = super::regalloc::RegAllocConfig::main_only(true, false);
+    cfg.save_iy_if_used = true;
+    super::regalloc::allocate_vregs(&mut f, &cfg).expect("alloc ok");
+    assert!(!f.save_iy, "eliminated IX alias must not spill into IY");
+    assert_eq!(
+        f.allocated.get(&v_orb),
+        Some(&PhysLoc::Reg16(PhysReg16::IX))
+    );
+}
+
+#[test]
+fn copy_prop_guards_ix_clobbers_pinned_classes_and_loop_carries() {
+    // 1. Fixed16(IX) must NOT propagate into an alias that crosses a Call clobbering IX.
+    let mut f1 = VmirFunction::new(0, "ix_clobber_guard", "ix_clobber_guard");
+    let ix_p = f1.new_vreg(RegClass::Fixed16(PhysReg16::IX));
+    let saved = f1.new_vreg(RegClass::Any16);
+    f1.entry_params.push((ix_p, PhysLoc::Reg16(PhysReg16::IX)));
+    f1.blocks.push(mk_bb(
+        0,
+        vec![
+            m16(saved, ix_p),
+            VmirInst::Call {
+                target: "clobbers_ix".into(),
+                args: Vec::new(),
+                rets: Vec::new(),
+                clobbers: RegMask::IX,
+            },
+        ],
+        VmirTerm::Ret {
+            cond: None,
+            vals: vec![(saved, PhysLoc::Reg16(PhysReg16::HL))],
+        },
+    ));
+    optimize_vmir_pre_alloc(&mut f1, false);
+    assert!(
+        f1.blocks[0]
+            .insts
+            .iter()
+            .any(|i| matches!(i, VmirInst::Mov16 { dst, src } if *dst == saved && *src == ix_p)),
+        "Fixed16(IX) copy crossing an IX-clobbering Call must not be propagated"
+    );
+
+    // 2. Loop-carried Mov16 where `prev` is live across `def(cur)` must NOT propagate.
+    let mut f2 = VmirFunction::new(0, "loop_carry_guard", "loop_carry_guard");
+    let [cur, prev] = std::array::from_fn(|_| f2.new_vreg(RegClass::Any16));
+    let cnt = f2.new_vreg(RegClass::B8);
+    f2.entry_params.push((cnt, PhysLoc::Reg8(PhysReg8::B)));
+    f2.blocks
+        .push(mk_bb(0, Vec::new(), VmirTerm::Jump(VBlockId(1))));
+    f2.blocks.push(mk_bb(
+        1,
+        vec![
+            VmirInst::Call {
+                target: "gen".into(),
+                args: Vec::new(),
+                rets: vec![(cur, PhysLoc::Reg16(PhysReg16::HL))],
+                clobbers: RegMask::MAIN_CALLER_SAVED,
+            },
+            VmirInst::Call {
+                target: "consume".into(),
+                args: vec![(prev, PhysLoc::Reg16(PhysReg16::DE))],
+                rets: Vec::new(),
+                clobbers: RegMask::MAIN_CALLER_SAVED,
+            },
+            m16(prev, cur),
+        ],
+        VmirTerm::Djnz {
+            counter_in: cnt,
+            counter_out: cnt,
+            target: VBlockId(1),
+            fallthrough: VBlockId(2),
+        },
+    ));
+    f2.blocks.push(mk_bb(2, Vec::new(), ret_void()));
+    optimize_vmir_pre_alloc(&mut f2, false);
+    assert!(
+        f2.blocks[1]
+            .insts
+            .iter()
+            .any(|i| matches!(i, VmirInst::Mov16 { dst, src } if *dst == prev && *src == cur)),
+        "loop-carried Mov16 must not be propagated across def(cur): {:#?}",
+        f2.blocks[1].insts
+    );
+}
+
+#[test]
+fn commutes_add16_for_pairjoin_hl_split_intervening_hl_op_and_skips_index() {
+    // 1. PairJoin whose hi came from PairSplit(Add16) commutes onto lhs.
+    let mut f1 = VmirFunction::new(0, "pairjoin_hl_comm", "pairjoin_hl_comm");
+    let base = f1.new_vreg(RegClass::Any16);
+    let idx = f1.new_vreg(RegClass::Hl16);
+    let [h0, l0, h1] = std::array::from_fn(|_| f1.new_vreg(RegClass::Gpr8));
+    let joined = f1.new_vreg(RegClass::Gpr16);
+    let out = f1.new_vreg(RegClass::Hl16);
+    let rv = f1.new_vreg(RegClass::BcDe16);
+    f1.entry_params.extend([
+        (base, PhysLoc::Reg16(PhysReg16::DE)),
+        (idx, PhysLoc::Reg16(PhysReg16::HL)),
+    ]);
+    f1.blocks.push(mk_bb(
+        0,
+        vec![
+            add16(idx, idx, idx),
+            VmirInst::PairSplit {
+                hi: h0,
+                lo: l0,
+                src: idx,
+            },
+            VmirInst::Inc8 { dst: h1, src: h0 },
+            VmirInst::PairJoin {
+                dst: joined,
+                hi: h1,
+                lo: l0,
+            },
+            m16(out, base),
+            m16(rv, joined),
+            add16(out, out, rv),
+        ],
+        VmirTerm::Ret {
+            cond: None,
+            vals: vec![(out, PhysLoc::Reg16(PhysReg16::HL))],
+        },
+    ));
+    optimize_vmir_pre_alloc(&mut f1, false);
+    assert!(
+        f1.blocks[0]
+            .insts
+            .iter()
+            .any(|i| matches!(i, VmirInst::Mov16 { dst, src } if *dst == out && *src == joined)),
+        "PairJoin from HL PairSplit must commute onto Add16 lhs: {:#?}",
+        f1.blocks[0].insts
+    );
+
+    // 2. Intervening HL-producing Call between def(lhs) and def(rhs) commutes rhs onto lhs.
+    let mut f2 = VmirFunction::new(0, "inter_hl_comm", "inter_hl_comm");
+    let [v_lhs, v_call, v_rhs] = std::array::from_fn(|_| f2.new_vreg(RegClass::Any16));
+    let out2 = f2.new_vreg(RegClass::Hl16);
+    let rv2 = f2.new_vreg(RegClass::BcDe16);
+    f2.blocks.push(mk_bb(
+        0,
+        vec![
+            VmirInst::LoadMem16 {
+                dst: v_lhs,
+                addr: SymExpr::Sym("__aun_vmir_g0".into()),
+            },
+            VmirInst::Call {
+                target: "helper_hl".into(),
+                args: Vec::new(),
+                rets: vec![(v_call, PhysLoc::Reg16(PhysReg16::HL))],
+                clobbers: RegMask::A.union(RegMask::HL),
+            },
+            VmirInst::StoreMem16 {
+                addr: SymExpr::Sym("__aun_vmir_g2".into()),
+                src: v_call,
+            },
+            VmirInst::LoadMem16 {
+                dst: v_rhs,
+                addr: SymExpr::Sym("__aun_vmir_g1".into()),
+            },
+            m16(out2, v_lhs),
+            m16(rv2, v_rhs),
+            add16(out2, out2, rv2),
+        ],
+        VmirTerm::Ret {
+            cond: None,
+            vals: vec![(out2, PhysLoc::Reg16(PhysReg16::HL))],
+        },
+    ));
+    optimize_vmir_pre_alloc(&mut f2, false);
+    assert!(
+        f2.blocks[0]
+            .insts
+            .iter()
+            .any(|i| matches!(i, VmirInst::Mov16 { dst, src } if *dst == out2 && *src == v_rhs)),
+        "rhs defined after intervening HL Call must commute onto Add16 lhs: {:#?}",
+        f2.blocks[0].insts
+    );
+
+    // 3. Index16 dst/lhs must NEVER be commuted.
+    let mut f3 = VmirFunction::new(0, "no_idx_comm", "no_idx_comm");
+    let ix_dst = f3.new_vreg(RegClass::Index16);
+    let hl_rhs = f3.new_vreg(RegClass::Hl16);
+    let rv3 = f3.new_vreg(RegClass::BcDe16);
+    f3.entry_params.extend([
+        (ix_dst, PhysLoc::Reg16(PhysReg16::IX)),
+        (hl_rhs, PhysLoc::Reg16(PhysReg16::HL)),
+    ]);
+    f3.blocks.push(mk_bb(
+        0,
+        vec![
+            add16(hl_rhs, hl_rhs, hl_rhs),
+            m16(rv3, hl_rhs),
+            add16(ix_dst, ix_dst, rv3),
+        ],
+        VmirTerm::Ret {
+            cond: None,
+            vals: vec![(ix_dst, PhysLoc::Reg16(PhysReg16::IX))],
+        },
+    ));
+    optimize_vmir_pre_alloc(&mut f3, false);
+    assert!(
+        f3.blocks[0]
+            .insts
+            .iter()
+            .any(|i| matches!(i, VmirInst::Add16 { dst, lhs, rhs } if *dst == ix_dst && *lhs == ix_dst && *rhs == rv3)),
+        "Index16 Add16 must never commute: {:#?}",
+        f3.blocks[0].insts
+    );
+}
+
+#[test]
+fn folds_cmp_sub_carry_branch_into_single_sub_reusing_diff_and_carry() {
+    let mut f = VmirFunction::new(0, "err_step", "err_step");
+    let err = f.new_vreg(RegClass::Gpr8);
+    let dy = f.new_vreg(RegClass::Gpr8);
+    let dx = f.new_vreg(RegClass::Gpr8);
+    let a_cmp = f.new_vreg(RegClass::Acc8);
+    let a_lt0 = f.new_vreg(RegClass::Acc8);
+    let a_lt1 = f.new_vreg(RegClass::Acc8);
+    let a_lt2 = f.new_vreg(RegClass::Acc8);
+    let a_ge0 = f.new_vreg(RegClass::Acc8);
+    let a_ge1 = f.new_vreg(RegClass::Acc8);
+    let ret_a = f.new_vreg(RegClass::Acc8);
+    f.entry_params.extend([
+        (err, PhysLoc::Reg8(PhysReg8::E)),
+        (dy, PhysLoc::Reg8(PhysReg8::D)),
+        (dx, PhysLoc::Reg8(PhysReg8::L)),
+    ]);
+    f.blocks.push(mk_bb(
+        0,
+        vec![
+            VmirInst::Mov8 {
+                dst: a_cmp,
+                src: err,
+            },
+            VmirInst::Alu8 {
+                op: AluOp8::Cp,
+                dst: None,
+                lhs: a_cmp,
+                rhs: VOp8::VReg(dy),
+            },
+        ],
+        VmirTerm::CondJump {
+            cond: Cond::C,
+            then_bb: VBlockId(1),
+            else_bb: VBlockId(2),
+        },
+    ));
+    f.blocks.push(mk_bb(
+        1,
+        vec![
+            VmirInst::Mov8 {
+                dst: a_lt0,
+                src: err,
+            },
+            VmirInst::Alu8 {
+                op: AluOp8::Sub,
+                dst: Some(a_lt1),
+                lhs: a_lt0,
+                rhs: VOp8::VReg(dy),
+            },
+            VmirInst::Alu8 {
+                op: AluOp8::Add,
+                dst: Some(a_lt2),
+                lhs: a_lt1,
+                rhs: VOp8::VReg(dx),
+            },
+            VmirInst::Mov8 {
+                dst: err,
+                src: a_lt2,
+            },
+        ],
+        VmirTerm::Jump(VBlockId(3)),
+    ));
+    f.blocks.push(mk_bb(
+        2,
+        vec![
+            VmirInst::Mov8 {
+                dst: a_ge0,
+                src: err,
+            },
+            VmirInst::Alu8 {
+                op: AluOp8::Sub,
+                dst: Some(a_ge1),
+                lhs: a_ge0,
+                rhs: VOp8::VReg(dy),
+            },
+            VmirInst::Mov8 {
+                dst: err,
+                src: a_ge1,
+            },
+        ],
+        VmirTerm::Jump(VBlockId(3)),
+    ));
+    f.blocks.push(mk_bb(
+        3,
+        vec![VmirInst::Mov8 {
+            dst: ret_a,
+            src: err,
+        }],
+        VmirTerm::Ret {
+            cond: None,
+            vals: vec![(ret_a, PhysLoc::Reg8(PhysReg8::A))],
+        },
+    ));
+
+    optimize_vmir_pre_alloc(&mut f, false);
+
+    assert!(
+        !f.blocks[0]
+            .insts
+            .iter()
+            .any(|i| matches!(i, VmirInst::Alu8 { op: AluOp8::Cp, .. })),
+        "bb0 Cp must fold into Sub: {:#?}",
+        f.blocks[0].insts
+    );
+    assert!(
+        f.blocks[0].insts.iter().any(|i| matches!(
+            i,
+            VmirInst::Alu8 {
+                op: AluOp8::Sub,
+                dst: Some(_),
+                ..
+            }
+        )),
+        "bb0 must compute Sub directly: {:#?}",
+        f.blocks[0].insts
+    );
+    assert!(
+        !f.blocks[1].insts.iter().any(|i| matches!(
+            i,
+            VmirInst::Alu8 {
+                op: AluOp8::Sub,
+                ..
+            }
+        )) && !f.blocks[2].insts.iter().any(|i| matches!(
+            i,
+            VmirInst::Alu8 {
+                op: AluOp8::Sub,
+                ..
+            }
+        )),
+        "duplicate Sub in both arms must be eliminated:\nbb1={:#?}\nbb2={:#?}",
+        f.blocks[1].insts,
+        f.blocks[2].insts
+    );
+}

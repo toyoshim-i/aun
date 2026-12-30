@@ -39,18 +39,45 @@ pub(super) fn rewrite_spills(
         if let Some(op) = liveness.is_rematerializable(v) {
             remat_map.insert(v, op.clone());
             stats.remats += 1;
+        }
+    }
+
+    // Identify single-def spilled `Mov8`/`Mov16 { dst, src }` copies that can safely share `src`'s
+    // `FrameSlotId` (turning the copy into an elided self-slot no-op and saving 1-2B of RAM).
+    let shared_slot_root =
+        find_shared_spilled_mov_roots(func, vcfg, liveness, &spill_set, &use_counts, &remat_map);
+
+    let assign_slot = |func: &mut VmirFunction,
+                       slot_map: &mut HashMap<VReg, FrameSlotId>,
+                       stats: &mut RegAllocStats,
+                       v: VReg|
+     -> FrameSlotId {
+        if let Some(&sid) = slot_map.get(&v) {
+            return sid;
+        }
+        let sid = if let Some(home) = func.vregs[v.0 as usize].home_slot {
+            home
         } else {
-            let sid = if let Some(home) = func.vregs[v.0 as usize].home_slot {
-                home
-            } else {
-                let sz = match func.vregs[v.0 as usize].width {
-                    VRegWidth::W8 => 1,
-                    VRegWidth::W16 => 2,
-                };
-                func.new_frame_slot(sz, FrameSlotKind::Spill, format!("spill_v{}", v.0), false)
+            let sz = match func.vregs[v.0 as usize].width {
+                VRegWidth::W8 => 1,
+                VRegWidth::W16 => 2,
             };
+            func.new_frame_slot(sz, FrameSlotKind::Spill, format!("spill_v{}", v.0), false)
+        };
+        slot_map.insert(v, sid);
+        stats.spills += 1;
+        sid
+    };
+
+    for &v in spilled {
+        if use_counts.get(&v).copied().unwrap_or(0) == 0 || remat_map.contains_key(&v) {
+            continue;
+        }
+        if let Some(&root) = shared_slot_root.get(&v) {
+            let sid = assign_slot(func, &mut slot_map, stats, root);
             slot_map.insert(v, sid);
-            stats.spills += 1;
+        } else {
+            assign_slot(func, &mut slot_map, stats, v);
         }
     }
 
@@ -168,7 +195,12 @@ pub(super) fn rewrite_spills(
         // writes so `LoadFrame(sid) -> Mov -> StoreFrame(sid)` no-op stores are skipped.
         let mut loaded_from_slot: HashMap<VReg, (FrameSlotId, VRegWidth)> = HashMap::new();
         let mut in_volatile = 0usize;
-        for (ii, mut inst) in old_insts.into_iter().enumerate() {
+        let mut old_insts = old_insts;
+        let mut next_ii = 0usize;
+        while next_ii < old_insts.len() {
+            let ii = next_ii;
+            next_ii += 1;
+            let mut inst = std::mem::replace(&mut old_insts[ii], VmirInst::Nop);
             match inst {
                 VmirInst::VolatileBegin => {
                     in_volatile = in_volatile.saturating_add(1);
@@ -202,6 +234,95 @@ pub(super) fn rewrite_spills(
                 && slot_map.get(&src) == Some(&dsid)
             {
                 continue;
+            }
+
+            // Direct `Mov16` spill load/store folding: Z80 natively supports `ld rr, (nn)` and
+            // `ld (nn), rr` for every 16-bit register pair (`BC`/`DE`/`HL`/`IX`/`IY` & shadows).
+            if in_volatile == 0
+                && let VmirInst::Mov16 { dst, src } = inst
+                && dst != src
+            {
+                if let Some(&sid) = slot_map.get(&src)
+                    && !spill_set.contains(&dst)
+                {
+                    new_insts.push(VmirInst::LoadFrame16 {
+                        dst,
+                        slot: sid,
+                        offset: 0,
+                    });
+                    loaded_from_slot.insert(dst, (sid, VRegWidth::W16));
+                    continue;
+                }
+                if let Some(&sid) = slot_map.get(&dst)
+                    && !spill_set.contains(&src)
+                {
+                    if !spilled_defs_live[ii].contains(&dst) {
+                        continue;
+                    }
+                    if loaded_from_slot.get(&src) == Some(&(sid, VRegWidth::W16)) {
+                        continue;
+                    }
+                    new_insts.push(VmirInst::StoreFrame16 {
+                        slot: sid,
+                        offset: 0,
+                        src,
+                    });
+                    loaded_from_slot.retain(|_, &mut (s, _)| s != sid);
+                    loaded_from_slot.insert(src, (sid, VRegWidth::W16));
+                    continue;
+                }
+            }
+
+            // Coalesce `k >= 2` adjacent in-place `Inc16`/`Dec16 { dst: v, src: v }` on the same
+            // spilled vreg into one `LoadFrame16`, `k` `Inc16`/`Dec16`, and one `StoreFrame16`.
+            if in_volatile == 0
+                && let Some((is_inc, v)) = match inst {
+                    VmirInst::Inc16 { dst, src } if dst == src => Some((true, dst)),
+                    VmirInst::Dec16 { dst, src } if dst == src => Some((false, dst)),
+                    _ => None,
+                }
+                && let Some(&sid) = slot_map.get(&v)
+            {
+                let mut end = next_ii;
+                while end < old_insts.len() {
+                    let same = match old_insts[end] {
+                        VmirInst::Inc16 { dst, src } if is_inc && dst == v && src == v => true,
+                        VmirInst::Dec16 { dst, src } if !is_inc && dst == v && src == v => true,
+                        _ => false,
+                    };
+                    if same {
+                        end += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let k = end - ii;
+                if k >= 2 {
+                    let v_cls = func.vregs[v.0 as usize].class;
+                    let tmp = func.new_unspillable_vreg(v_cls);
+                    new_insts.push(VmirInst::LoadFrame16 {
+                        dst: tmp,
+                        slot: sid,
+                        offset: 0,
+                    });
+                    for _ in 0..k {
+                        new_insts.push(if is_inc {
+                            VmirInst::Inc16 { dst: tmp, src: tmp }
+                        } else {
+                            VmirInst::Dec16 { dst: tmp, src: tmp }
+                        });
+                    }
+                    if spilled_defs_live[end - 1].contains(&v) {
+                        new_insts.push(VmirInst::StoreFrame16 {
+                            slot: sid,
+                            offset: 0,
+                            src: tmp,
+                        });
+                        loaded_from_slot.retain(|_, &mut (s, _)| s != sid);
+                    }
+                    next_ii = end;
+                    continue;
+                }
             }
 
             // Dead-half `PairSplit { hi, lo, src }` on a spilled W16 slot: emit a single 1-byte
@@ -589,6 +710,215 @@ pub(super) fn rewrite_spills(
 
     let _ = vcfg;
     Ok(())
+}
+
+fn spill_def_dominates(vcfg: &VmirCfg, src_loc: (usize, usize), dst_loc: (usize, usize)) -> bool {
+    if src_loc.0 == dst_loc.0 {
+        return src_loc.1 < dst_loc.1;
+    }
+    let dom = src_loc.0;
+    let mut node = dst_loc.0;
+    if vcfg.idom[node].is_none() || vcfg.idom[dom].is_none() {
+        return false;
+    }
+    loop {
+        if node == dom {
+            return true;
+        }
+        let parent = vcfg.idom[node].unwrap();
+        if parent == node {
+            return false;
+        }
+        node = parent;
+    }
+}
+
+/// Finds single-def spilled `Mov8`/`Mov16 { dst, src }` copies that can share `src`'s frame slot.
+///
+/// Soundness requires: both `dst` and `src` have `def_count == 1` (never redefined or mutated in
+/// place), `def(src)` dominates `def(dst)`, `dst` is not live across `def(src)` (safe in loops),
+/// and neither slot is externally overwritten or directly read as an independent home slot.
+fn find_shared_spilled_mov_roots(
+    func: &VmirFunction,
+    vcfg: &VmirCfg,
+    liveness: &VmirLiveness,
+    spill_set: &HashSet<VReg>,
+    use_counts: &HashMap<VReg, usize>,
+    remat_map: &HashMap<VReg, RematOp>,
+) -> HashMap<VReg, VReg> {
+    let nv = func.vregs.len();
+    let eligible = |v: VReg| -> bool {
+        let vi = v.0 as usize;
+        vi < nv
+            && spill_set.contains(&v)
+            && !remat_map.contains_key(&v)
+            && use_counts.get(&v).copied().unwrap_or(0) > 0
+            && liveness.def_count.get(vi).copied() == Some(1)
+    };
+
+    let mut slot_written_or_addr: HashSet<FrameSlotId> = HashSet::new();
+    let mut slot_read_or_addr: HashSet<FrameSlotId> = HashSet::new();
+    let mut def_loc: Vec<Option<(usize, usize)>> = vec![None; nv];
+    let mut entry_set: HashSet<VReg> = HashSet::new();
+    for &(v, _) in &func.entry_params {
+        entry_set.insert(v);
+        if eligible(v) {
+            def_loc[v.0 as usize] = Some((0, 0));
+        }
+    }
+
+    let mut raw_mov_src: HashMap<VReg, VReg> = HashMap::new();
+    let mut cands: Vec<(usize, usize, VReg, VReg)> = Vec::new();
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        let mut in_volatile = 0usize;
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            match *inst {
+                VmirInst::VolatileBegin => in_volatile = in_volatile.saturating_add(1),
+                VmirInst::VolatileEnd => in_volatile = in_volatile.saturating_sub(1),
+                VmirInst::StoreFrame8 { slot, .. } | VmirInst::StoreFrame16 { slot, .. } => {
+                    slot_written_or_addr.insert(slot);
+                }
+                VmirInst::LoadFrame8 { slot, .. } | VmirInst::LoadFrame16 { slot, .. } => {
+                    slot_read_or_addr.insert(slot);
+                }
+                VmirInst::FrameAddr { slot, .. } => {
+                    slot_written_or_addr.insert(slot);
+                    slot_read_or_addr.insert(slot);
+                }
+                _ => {}
+            }
+            inst.for_each_def(|v| {
+                if eligible(v) {
+                    def_loc[v.0 as usize] = Some((bi, ii + 1));
+                }
+            });
+            if in_volatile == 0
+                && let VmirInst::Mov8 { dst, src } | VmirInst::Mov16 { dst, src } = *inst
+                && dst != src
+                && eligible(dst)
+                && eligible(src)
+                && !entry_set.contains(&dst)
+                && func.vregs[dst.0 as usize].width == func.vregs[src.0 as usize].width
+                && !liveness.live_in[0].contains(dst.0 as usize)
+                && vcfg.idom[bi].is_some()
+            {
+                raw_mov_src.insert(dst, src);
+                cands.push((bi, ii, dst, src));
+            }
+        }
+        bb.term.for_each_def(|v| {
+            if eligible(v) {
+                def_loc[v.0 as usize] = Some((bi, bb.insts.len() + 1));
+            }
+        });
+    }
+    if cands.is_empty() {
+        return HashMap::new();
+    }
+
+    let mut rpo_pos = vec![usize::MAX; func.blocks.len()];
+    for (pos, &bi) in vcfg.rpo.iter().enumerate() {
+        rpo_pos[bi] = pos;
+    }
+    cands.sort_unstable_by_key(|&(bi, ii, _, _)| (rpo_pos[bi], ii));
+
+    let mut check_at_def: HashMap<VReg, Vec<VReg>> = HashMap::new();
+    for &(_, _, dst, src) in &cands {
+        let Some(dloc) = def_loc[dst.0 as usize] else {
+            continue;
+        };
+        let mut cur = src;
+        for _ in 0..8 {
+            let Some(sloc) = def_loc[cur.0 as usize] else {
+                break;
+            };
+            if !spill_def_dominates(vcfg, sloc, dloc) {
+                break;
+            }
+            check_at_def.entry(cur).or_default().push(dst);
+            let Some(&next) = raw_mov_src.get(&cur) else {
+                break;
+            };
+            if next == cur || next == dst {
+                break;
+            }
+            cur = next;
+        }
+    }
+
+    let mut interferes_with_def: HashSet<(VReg, VReg)> = HashSet::new();
+    if !check_at_def.is_empty() {
+        for (bi, bb) in func.blocks.iter().enumerate() {
+            if vcfg.idom[bi].is_none() {
+                continue;
+            }
+            let mut live = liveness.live_out[bi].clone();
+            bb.term.for_each_def(|v| {
+                if let Some(dsts) = check_at_def.get(&v) {
+                    for &d in dsts {
+                        if live.contains(d.0 as usize) {
+                            interferes_with_def.insert((d, v));
+                        }
+                    }
+                }
+                live.remove(v.0 as usize);
+            });
+            bb.term.for_each_use(|v| {
+                live.insert(v.0 as usize);
+            });
+            for inst in bb.insts.iter().rev() {
+                inst.for_each_def(|v| {
+                    if let Some(dsts) = check_at_def.get(&v) {
+                        for &d in dsts {
+                            if live.contains(d.0 as usize) {
+                                interferes_with_def.insert((d, v));
+                            }
+                        }
+                    }
+                });
+                inst.for_each_def(|v| {
+                    live.remove(v.0 as usize);
+                });
+                inst.for_each_use(|v| {
+                    live.insert(v.0 as usize);
+                });
+            }
+        }
+    }
+
+    let mut shared: HashMap<VReg, VReg> = HashMap::new();
+    for (_, _, dst, src) in cands {
+        if let Some(ds) = func.vregs[dst.0 as usize].home_slot
+            && (slot_read_or_addr.contains(&ds) || func.frame_slots[ds.0 as usize].addr_taken)
+        {
+            continue;
+        }
+        let mut root = src;
+        let mut hops = 0usize;
+        while let Some(&next) = shared.get(&root) {
+            root = next;
+            hops += 1;
+            if hops >= 8 {
+                break;
+            }
+        }
+        if root == dst || shared.contains_key(&root) {
+            continue;
+        }
+        if let Some(rs) = func.vregs[root.0 as usize].home_slot
+            && slot_written_or_addr.contains(&rs)
+        {
+            continue;
+        }
+        let (Some(rloc), Some(dloc)) = (def_loc[root.0 as usize], def_loc[dst.0 as usize]) else {
+            continue;
+        };
+        if !spill_def_dominates(vcfg, rloc, dloc) || interferes_with_def.contains(&(dst, root)) {
+            continue;
+        }
+        shared.insert(dst, root);
+    }
+    shared
 }
 
 /// Deterministic reload ordering bucket: (0) non-acc W8 -> (1) W16 -> (2) `Acc8`/`Fixed8(A)`.
@@ -1033,6 +1363,257 @@ mod tests {
             f.vregs[dst.0 as usize].class,
             RegClass::Hl16,
             "folded Alu8 FrameAddr temp must use Hl16 when HL is free"
+        );
+    }
+
+    #[test]
+    fn direct_mov16_spill_load_and_store_folding_and_noop_self_store() {
+        let mut f = VmirFunction::new(201, "mov16_fold", "mov16_fold");
+        let s0 = f.new_frame_slot(2, FrameSlotKind::Local(0), "s0", false);
+        let v_sp = f.new_vreg(RegClass::Any16);
+        f.vregs[v_sp.0 as usize].home_slot = Some(s0);
+        let v_in = f.new_vreg(RegClass::Any16);
+        let v_out = f.new_vreg(RegClass::Index16);
+        f.entry_params.push((v_in, PhysLoc::Reg16(PhysReg16::DE)));
+        f.blocks = vec![VmirBlock {
+            id: VBlockId(0),
+            label: None,
+            insts: vec![
+                // Spilled dst <- unspilled src => direct StoreFrame16(s0, v_in).
+                VmirInst::Mov16 {
+                    dst: v_sp,
+                    src: v_in,
+                },
+                // Unspilled dst <- spilled src => direct LoadFrame16(v_out, s0).
+                VmirInst::Mov16 {
+                    dst: v_out,
+                    src: v_sp,
+                },
+                // Immediate write-back of freshly loaded v_out to same slot s0 => skipped no-op.
+                VmirInst::Mov16 {
+                    dst: v_sp,
+                    src: v_out,
+                },
+            ],
+            term: VmirTerm::Ret {
+                cond: None,
+                vals: vec![
+                    (v_out, PhysLoc::Reg16(PhysReg16::IX)),
+                    (v_sp, PhysLoc::Reg16(PhysReg16::HL)),
+                ],
+            },
+        }];
+
+        let vcfg = VmirCfg::build(&f);
+        let liveness = VmirLiveness::compute(&f, &vcfg);
+        let mut stats = RegAllocStats::default();
+        rewrite_spills(&mut f, &vcfg, &liveness, &[v_sp], &mut stats).expect("rewrite_spills");
+
+        let insts = &f.blocks[0].insts;
+        assert!(
+            !insts.iter().any(|i| matches!(i, VmirInst::Mov16 { .. })),
+            "Mov16 spill copies must fold directly to LoadFrame16/StoreFrame16: {insts:?}"
+        );
+        assert_eq!(
+            insts
+                .iter()
+                .filter(|i| matches!(i, VmirInst::StoreFrame16 { slot, src, .. } if *slot == s0 && *src == v_in))
+                .count(),
+            1,
+            "expected exactly one direct StoreFrame16(s0, v_in) and elided self-store: {insts:?}"
+        );
+        assert!(
+            insts.iter().any(|i| matches!(i, VmirInst::LoadFrame16 { dst, slot, offset: 0 } if *dst == v_out && *slot == s0)),
+            "expected direct LoadFrame16(v_out, s0): {insts:?}"
+        );
+    }
+
+    #[test]
+    fn coalesces_consecutive_inplace_inc16_and_dec16_on_spilled_vreg() {
+        let mut f = VmirFunction::new(202, "inc16_coalesce", "inc16_coalesce");
+        let s_live = f.new_frame_slot(2, FrameSlotKind::Local(0), "p_live", false);
+        let s_dead = f.new_frame_slot(2, FrameSlotKind::Local(1), "p_dead", false);
+        let v_live = f.new_vreg(RegClass::Any16);
+        let v_dead = f.new_vreg(RegClass::Any16);
+        f.vregs[v_live.0 as usize].home_slot = Some(s_live);
+        f.vregs[v_dead.0 as usize].home_slot = Some(s_dead);
+        f.entry_params.extend([
+            (v_live, PhysLoc::Reg16(PhysReg16::HL)),
+            (v_dead, PhysLoc::Reg16(PhysReg16::DE)),
+        ]);
+        f.blocks = vec![VmirBlock {
+            id: VBlockId(0),
+            label: None,
+            insts: vec![
+                VmirInst::Inc16 {
+                    dst: v_live,
+                    src: v_live,
+                },
+                VmirInst::Inc16 {
+                    dst: v_live,
+                    src: v_live,
+                },
+                VmirInst::Inc16 {
+                    dst: v_live,
+                    src: v_live,
+                },
+                VmirInst::Dec16 {
+                    dst: v_dead,
+                    src: v_dead,
+                },
+                VmirInst::Dec16 {
+                    dst: v_dead,
+                    src: v_dead,
+                },
+            ],
+            term: VmirTerm::Ret {
+                cond: None,
+                vals: vec![(v_live, PhysLoc::Reg16(PhysReg16::HL))],
+            },
+        }];
+
+        let vcfg = VmirCfg::build(&f);
+        let liveness = VmirLiveness::compute(&f, &vcfg);
+        let mut stats = RegAllocStats::default();
+        rewrite_spills(&mut f, &vcfg, &liveness, &[v_live, v_dead], &mut stats)
+            .expect("rewrite_spills");
+
+        let insts = &f.blocks[0].insts;
+        // 1 load for the 3x Inc16 run + 1 load for Ret(v_live) = 2 loads of s_live (not 4).
+        assert_eq!(
+            insts
+                .iter()
+                .filter(|i| matches!(i, VmirInst::LoadFrame16 { slot, .. } if *slot == s_live))
+                .count(),
+            2,
+            "3x Inc16 on spilled v_live must coalesce to one LoadFrame16: {insts:?}"
+        );
+        // 1 entry store + 1 post-run store = 2 stores of s_live (not 4).
+        assert_eq!(
+            insts
+                .iter()
+                .filter(|i| matches!(i, VmirInst::StoreFrame16 { slot, .. } if *slot == s_live))
+                .count(),
+            2,
+            "3x Inc16 on spilled v_live must coalesce to one StoreFrame16: {insts:?}"
+        );
+        assert_eq!(
+            insts
+                .iter()
+                .filter(|i| matches!(i, VmirInst::Inc16 { .. }))
+                .count(),
+            3
+        );
+        // `v_dead` is dead after the 2x Dec16 run: only the entry-param store should write s_dead.
+        assert_eq!(
+            insts
+                .iter()
+                .filter(|i| matches!(i, VmirInst::StoreFrame16 { slot, .. } if *slot == s_dead))
+                .count(),
+            1,
+            "dead-after-last 2x Dec16 run must omit post-run StoreFrame16: {insts:?}"
+        );
+    }
+
+    #[test]
+    fn shares_frame_slot_across_single_def_spilled_mov_but_not_loop_carried() {
+        // 1. Dominated non-interfering single-def Mov16 shares one FrameSlotId and elides Mov16.
+        let mut f = VmirFunction::new(203, "share_slot", "share_slot");
+        let v1 = f.new_vreg(RegClass::Any16);
+        let v2 = f.new_vreg(RegClass::Any16);
+        f.entry_params.push((v1, PhysLoc::Reg16(PhysReg16::HL)));
+        f.blocks = vec![VmirBlock {
+            id: VBlockId(0),
+            label: None,
+            insts: vec![VmirInst::Mov16 { dst: v2, src: v1 }],
+            term: VmirTerm::Ret {
+                cond: None,
+                vals: vec![
+                    (v1, PhysLoc::Reg16(PhysReg16::DE)),
+                    (v2, PhysLoc::Reg16(PhysReg16::HL)),
+                ],
+            },
+        }];
+        let vcfg = VmirCfg::build(&f);
+        let liveness = VmirLiveness::compute(&f, &vcfg);
+        let mut stats = RegAllocStats::default();
+        rewrite_spills(&mut f, &vcfg, &liveness, &[v1, v2], &mut stats).expect("rewrite_spills");
+        assert_eq!(
+            f.frame_slots.len(),
+            1,
+            "single-def spilled Mov16 must share one FrameSlotId: {:?}",
+            f.frame_slots
+        );
+        assert!(
+            !f.blocks[0]
+                .insts
+                .iter()
+                .any(|i| matches!(i, VmirInst::Mov16 { .. })),
+            "shared-slot Mov16 must be elided: {:?}",
+            f.blocks[0].insts
+        );
+
+        // 2. Loop-carried Mov16 where `v_prev` is live across `def(v_cur)` MUST NOT share slots.
+        let mut f2 = VmirFunction::new(204, "no_share_loop", "no_share_loop");
+        let v_cur = f2.new_vreg(RegClass::Any16);
+        let v_prev = f2.new_vreg(RegClass::Any16);
+        let cnt = f2.new_vreg(RegClass::B8);
+        f2.entry_params.push((cnt, PhysLoc::Reg8(PhysReg8::B)));
+        f2.blocks = vec![
+            VmirBlock {
+                id: VBlockId(0),
+                label: None,
+                insts: Vec::new(),
+                term: VmirTerm::Jump(VBlockId(1)),
+            },
+            VmirBlock {
+                id: VBlockId(1),
+                label: None,
+                insts: vec![
+                    VmirInst::Call {
+                        target: "next_val".into(),
+                        args: Vec::new(),
+                        rets: vec![(v_cur, PhysLoc::Reg16(PhysReg16::HL))],
+                        clobbers: RegMask::MAIN_CALLER_SAVED,
+                    },
+                    VmirInst::Call {
+                        target: "use_prev".into(),
+                        args: vec![(v_prev, PhysLoc::Reg16(PhysReg16::DE))],
+                        rets: Vec::new(),
+                        clobbers: RegMask::MAIN_CALLER_SAVED,
+                    },
+                    VmirInst::Mov16 {
+                        dst: v_prev,
+                        src: v_cur,
+                    },
+                ],
+                term: VmirTerm::Djnz {
+                    counter_in: cnt,
+                    counter_out: cnt,
+                    target: VBlockId(1),
+                    fallthrough: VBlockId(2),
+                },
+            },
+            VmirBlock {
+                id: VBlockId(2),
+                label: None,
+                insts: Vec::new(),
+                term: VmirTerm::Ret {
+                    cond: None,
+                    vals: Vec::new(),
+                },
+            },
+        ];
+        let vcfg2 = VmirCfg::build(&f2);
+        let liv2 = VmirLiveness::compute(&f2, &vcfg2);
+        let mut stats2 = RegAllocStats::default();
+        rewrite_spills(&mut f2, &vcfg2, &liv2, &[v_cur, v_prev], &mut stats2)
+            .expect("rewrite_spills");
+        assert_eq!(
+            f2.frame_slots.len(),
+            2,
+            "loop-carried spilled Mov16 must keep two distinct FrameSlotIds: {:?}",
+            f2.frame_slots
         );
     }
 }

@@ -102,6 +102,9 @@ impl<'a> IselCtx<'a> {
     ) -> Option<(VReg, VReg)> {
         match self.vals.get(&vid)?.clone() {
             ValBinding::Pair32(lo, hi) => Some((lo, hi)),
+            ValBinding::VReg(v8) if self.vmir.vregs[v8.0 as usize].width == VRegWidth::W8 => {
+                Some(self.emit_ext8_to_32(v8, false, insts))
+            }
             ValBinding::Const32(c) => {
                 let lo = self.w32_const16(RegClass::Any16, c as u16, insts);
                 let hi = self.w32_const16(RegClass::Any16, (c >> 16) as u16, insts);
@@ -490,7 +493,9 @@ impl<'a> IselCtx<'a> {
         if self.can_use_index
             && matches!(
                 self.vmir.vregs[base.0 as usize].class,
-                RegClass::Index16 | RegClass::Fixed16(PhysReg16::IX | PhysReg16::IY)
+                RegClass::Index16
+                    | RegClass::Ptr16
+                    | RegClass::Fixed16(PhysReg16::IX | PhysReg16::IY)
             )
         {
             let lo = self.vmir.new_vreg(RegClass::Gpr16);
@@ -513,13 +518,13 @@ impl<'a> IselCtx<'a> {
             }
             return (lo, hi);
         }
-        let p0 = self.w32_mov16(RegClass::Ptr16, base, insts);
+        let p0 = self.w32_mov16(RegClass::Hl16, base, insts);
         let b0 = self.vmir.new_vreg(RegClass::Gpr8);
-        let p1 = self.vmir.new_vreg(RegClass::Ptr16);
+        let p1 = self.vmir.new_vreg(RegClass::Hl16);
         let b1 = self.vmir.new_vreg(RegClass::Gpr8);
-        let p2 = self.vmir.new_vreg(RegClass::Ptr16);
+        let p2 = self.vmir.new_vreg(RegClass::Hl16);
         let b2 = self.vmir.new_vreg(RegClass::Gpr8);
-        let p3 = self.vmir.new_vreg(RegClass::Ptr16);
+        let p3 = self.vmir.new_vreg(RegClass::Hl16);
         let b3 = self.vmir.new_vreg(RegClass::Gpr8);
         if volatile {
             insts.push(VmirInst::VolatileBegin);
@@ -675,7 +680,9 @@ impl<'a> IselCtx<'a> {
         if self.can_use_index
             && matches!(
                 self.vmir.vregs[base.0 as usize].class,
-                RegClass::Index16 | RegClass::Fixed16(PhysReg16::IX | PhysReg16::IY)
+                RegClass::Index16
+                    | RegClass::Ptr16
+                    | RegClass::Fixed16(PhysReg16::IX | PhysReg16::IY)
             )
         {
             if volatile {
@@ -698,10 +705,10 @@ impl<'a> IselCtx<'a> {
         }
         let (b1, b0) = self.emit_pair_split(lo, insts);
         let (b3, b2) = self.emit_pair_split(hi, insts);
-        let p0 = self.w32_mov16(RegClass::Ptr16, base, insts);
-        let p1 = self.vmir.new_vreg(RegClass::Ptr16);
-        let p2 = self.vmir.new_vreg(RegClass::Ptr16);
-        let p3 = self.vmir.new_vreg(RegClass::Ptr16);
+        let p0 = self.w32_mov16(RegClass::Hl16, base, insts);
+        let p1 = self.vmir.new_vreg(RegClass::Hl16);
+        let p2 = self.vmir.new_vreg(RegClass::Hl16);
+        let p3 = self.vmir.new_vreg(RegClass::Hl16);
         if volatile {
             insts.push(VmirInst::VolatileBegin);
         }
@@ -962,9 +969,15 @@ impl<'a> IselCtx<'a> {
                 self.vals.insert(dst, ValBinding::VReg(lo));
             }
             (None, Some(VRegWidth::W8)) => {
-                let (lo, _) = self.materialize_pair32(val, insts)?;
-                let b0 = self.emit_pair_split(lo, insts).1;
-                self.vals.insert(dst, ValBinding::VReg(b0));
+                if let Some(&ValBinding::VReg(v8)) = self.vals.get(&val)
+                    && self.vmir.vregs[v8.0 as usize].width == VRegWidth::W8
+                {
+                    self.vals.insert(dst, ValBinding::VReg(v8));
+                } else {
+                    let (lo, _) = self.materialize_pair32(val, insts)?;
+                    let b0 = self.emit_pair_split(lo, insts).1;
+                    self.vals.insert(dst, ValBinding::VReg(b0));
+                }
             }
             (Some(VRegWidth::W8), None) => {
                 let v8 = self.materialize_vreg(val, insts)?;
