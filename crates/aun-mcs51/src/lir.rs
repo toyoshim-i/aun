@@ -87,13 +87,17 @@ pub enum Mcs51Inst {
 }
 
 fn parse_u8_hex_or_dec(s: &str) -> Option<u8> {
+    parse_u16_hex_or_dec(s)?.try_into().ok()
+}
+
+fn parse_u16_hex_or_dec(s: &str) -> Option<u16> {
     let t = s.trim();
     if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        u8::from_str_radix(hex, 16).ok()
+        u16::from_str_radix(hex, 16).ok()
     } else if let Some(hex) = t.strip_prefix('$') {
-        u8::from_str_radix(hex, 16).ok()
+        u16::from_str_radix(hex, 16).ok()
     } else {
-        t.parse::<u8>().ok()
+        t.parse::<u16>().ok()
     }
 }
 
@@ -647,9 +651,21 @@ fn peephole_optimize_chunk(items: &mut Vec<Mcs51Item>) {
                                 changed = true;
                                 continue;
                             }
+                            let adjacent = !dptr_auto_inc
+                                && known_dptr
+                                    .as_deref()
+                                    .and_then(parse_u16_hex_or_dec)
+                                    .is_some_and(|old| {
+                                        Some(old.wrapping_add(1)) == parse_u16_hex_or_dec(expr)
+                                    });
                             known_dptr = Some(expr.clone());
                             a_matches_dptr = false;
-                            out.push(item.clone());
+                            if adjacent {
+                                out.push(Mcs51Item::Inst(Mcs51Inst::IncDptr));
+                                changed = true;
+                            } else {
+                                out.push(item.clone());
+                            }
                         }
                         Mcs51Inst::MovAImm(0) => {
                             if known_a == Some(AState::Imm(0)) {
@@ -1897,6 +1913,20 @@ pub fn prune_unused_isr_saves(program: &aun_ir::IrProgram, items: &mut Vec<Mcs51
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adjacent_xdata_access_respects_dptr_clobbers() {
+        let mut items = parse_lir(
+            "main:\n mov dptr, #0x00ff\n movx @dptr, a\n mov dptr, #0x0100\n movx a, @dptr\n mov 0x82, a\n mov dptr, #0x0101\n movx @dptr, a\n ret\n",
+        );
+        peephole_optimize(&mut items);
+        let out = format_lir(&items);
+        assert_eq!(out.matches("inc dptr").count(), 1, "{out}");
+        assert!(
+            out.contains("mov dptr, #0x0101") && out.contains("movx a, @dptr"),
+            "{out}"
+        );
+    }
 
     #[test]
     fn issue220_peephole_elides_non_volatile_movx_reload_and_keeps_volatile() {

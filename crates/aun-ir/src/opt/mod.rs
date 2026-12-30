@@ -46,6 +46,7 @@ pub struct InlinePolicy {
     pub max_caller_insts_after_inline: usize,
     pub max_hot_caller_insts_after_inline: usize,
     pub max_inline_rounds: usize,
+    pub explicit_only: bool,
 }
 
 impl InlinePolicy {
@@ -62,6 +63,7 @@ impl InlinePolicy {
             max_ref_mismatch_insts: 20,
             max_caller_insts_after_inline: 600,
             max_hot_caller_insts_after_inline: 800,
+            explicit_only: false,
             max_inline_rounds: 4,
         }
     }
@@ -84,6 +86,7 @@ impl InlinePolicy {
             max_ref_mismatch_insts: 16,
             max_caller_insts_after_inline: 320,
             max_hot_caller_insts_after_inline: 480,
+            explicit_only: false,
             max_inline_rounds: 3,
         }
     }
@@ -103,6 +106,7 @@ impl InlinePolicy {
             max_ref_mismatch_insts: usize::MAX,
             max_caller_insts_after_inline: 800,
             max_hot_caller_insts_after_inline: 2000,
+            explicit_only: false,
             max_inline_rounds: 4,
         }
     }

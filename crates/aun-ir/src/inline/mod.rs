@@ -851,6 +851,9 @@ fn is_callee_basically_inlineable(
     policy: &InlinePolicy,
     cost_model: &dyn TargetCostModel,
 ) -> bool {
+    if policy.explicit_only && callee.inline_hint != InlineHint::Always {
+        return false;
+    }
     let callee_is_leaf = is_leaf_fn_with(callee, cost_model);
     let callee_cost = fn_inst_cost_with(callee, cost_model);
     let is_wide_target = policy.max_tiny_leaf_insts >= 10;

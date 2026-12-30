@@ -1,5 +1,6 @@
 //! MCS-51 / WCH CH559 memory layout, pointer-space inference, and *Uchiguri* frame allocator.
 
+mod xdata;
 use aun_ir::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -1296,7 +1297,7 @@ pub fn compute_layout(
     let mut xdata_global_intervals: Vec<(u32, u32, bool)> = Vec::new();
     let mut data_inits = Vec::new();
     let mut xdata_inits = Vec::new();
-    let mut xdata_used_intervals: Vec<(u16, u16)> = Vec::new();
+    let mut xdata_used_intervals: Vec<(u32, u32)> = Vec::new();
     let mut xdata_ram_intervals: Vec<(u16, u16)> = Vec::new();
 
     // First pass: fixed-address & ROM/SFR/Bit globals.
@@ -1369,7 +1370,7 @@ pub fn compute_layout(
                     }
                 }
                 PtrSpace::XData => {
-                    xdata_used_intervals.push((fa, fa.saturating_add(size)));
+                    xdata_used_intervals.push((u32::from(fa), u32::from(fa) + u32::from(size)));
                     if !g.volatile && fa >= xdata_range.0 && fa <= xdata_range.1 {
                         xdata_ram_intervals.push((fa, fa.saturating_add(size)));
                     }
@@ -1420,36 +1421,31 @@ pub fn compute_layout(
     }
 
     fn alloc_xdata(
-        xdata_used_intervals: &mut Vec<(u16, u16)>,
+        xdata_used_intervals: &mut Vec<(u32, u32)>,
         xdata_range: (u16, u16),
         sz: u16,
         align: u16,
     ) -> Result<u16, String> {
-        let a = align.max(1);
+        let a = u32::from(align.max(1));
+        let sz = u32::from(sz);
         xdata_used_intervals.sort_unstable();
-        let mut pos = xdata_range.0;
-        if !pos.is_multiple_of(a) {
-            pos = pos.saturating_add(a - (pos % a));
-        }
+        let mut pos = u32::from(xdata_range.0).next_multiple_of(a);
         for &(s, e) in xdata_used_intervals.iter() {
-            if pos.saturating_add(sz) <= s {
+            if pos + sz <= s {
                 break;
             }
             if e > pos {
-                pos = e;
-                if !pos.is_multiple_of(a) {
-                    pos = pos.saturating_add(a - (pos % a));
-                }
+                pos = e.next_multiple_of(a);
             }
         }
-        if pos.saturating_add(sz) > xdata_range.1.saturating_add(1) {
+        if pos + sz > u32::from(xdata_range.1) + 1 {
             return Err(format!(
-                "MCS-51 XData RAM overflow: need {} bytes at 0x{pos:04X}, limit 0x{:04X}",
-                sz, xdata_range.1
+                "MCS-51 XData RAM overflow: need {sz} bytes at 0x{pos:04X}, limit 0x{:04X}",
+                xdata_range.1
             ));
         }
         xdata_used_intervals.push((pos, pos + sz));
-        Ok(pos)
+        Ok(pos as u16)
     }
 
     for gid in pending_globals {
@@ -1535,6 +1531,38 @@ pub fn compute_layout(
                 main_roots.push(f.id as usize);
             }
         }
+    }
+    // Public module visibility does not create a second execution context
+    // for ISR-only helpers in a standalone firmware. Keep exported and
+    // address-taken symbols conservative, and retain library entry points.
+    if program
+        .functions
+        .iter()
+        .any(|f| f.name == "main" && !f.blocks.is_empty() && !f.is_test)
+    {
+        let irq = collect_reachable(&isr_roots, &fn_callees);
+        let taken: HashSet<_> = program
+            .functions
+            .iter()
+            .flat_map(|f| &f.blocks)
+            .flat_map(|b| &b.insts)
+            .filter_map(|i| match i {
+                IrInst::AddrFn {
+                    target: IrFnTarget::Fn(id),
+                    ..
+                } => Some(*id as usize),
+                _ => None,
+            })
+            .collect();
+        main_roots.retain(|&id| {
+            let f = &program.functions[id];
+            f.name == "main"
+                || program.entry_fn == Some(f.id)
+                || program.pre_init_fn == Some(f.id)
+                || f.export_name.is_some()
+                || taken.contains(&id)
+                || !irq.contains(&id)
+        });
     }
     let main_reach = collect_reachable(&main_roots, &fn_callees);
     let mut trees: Vec<(Option<usize>, HashSet<usize>, Vec<usize>)> = Vec::new();
@@ -1676,12 +1704,13 @@ pub fn compute_layout(
         .rposition(|&u| u)
         .map_or(data_range.0 as usize, |p| data_range.0 as usize + p + 1);
     let mut data_frame_cursor = first_free_data as u16;
-    let mut xdata_frame_cursor = xdata_ram_intervals
+    let high = xdata_ram_intervals
         .iter()
         .map(|&(_, e)| e)
         .max()
         .unwrap_or(xdata_range.0);
 
+    let mut gaps = xdata::Gaps::new(xdata_range, &mut xdata_used_intervals, high);
     let mut slot_locs: HashMap<(u32, SlotId), SlotRegion> = HashMap::new();
     let mut val_locs: HashMap<(u32, ValueId), SlotRegion> = HashMap::new();
     let mut reentrant_frames: HashMap<u32, ReentrantFrame> = HashMap::new();
@@ -1700,23 +1729,15 @@ pub fn compute_layout(
         let use_xdata_for_data = data_frame_cursor + d_sz + min_stack_reserve > idata_range.1 + 1
             || data_frame_cursor + d_sz > data_range.1 + 1;
         let (d_base, x_base, frame_d_sz, frame_x_sz) = if use_xdata_for_data {
-            let xb = xdata_frame_cursor;
-            xdata_frame_cursor += d_sz + x_sz;
+            let xb = gaps.alloc(d_sz.checked_add(x_sz).ok_or("MCS-51 XData RAM overflow")?)?;
             (0u8, xb, 0u16, d_sz + x_sz)
         } else {
             let db = data_frame_cursor;
             data_used[db as usize..(db + d_sz) as usize].fill(true);
             data_frame_cursor += d_sz;
-            let xb = xdata_frame_cursor;
-            xdata_frame_cursor += x_sz;
+            let xb = gaps.alloc(x_sz)?;
             (db as u8, xb, d_sz, x_sz)
         };
-        if u32::from(xdata_frame_cursor) > u32::from(xdata_range.1) + 1 {
-            return Err(format!(
-                "MCS-51 XData RAM overflow: {} bytes exceeds 0x{:04X}",
-                xdata_frame_cursor, xdata_range.1
-            ));
-        }
         let materialize = |rel: RelRegion| match rel {
             RelRegion::Data(r) if !use_xdata_for_data => SlotRegion::Data(d_base + r as u8),
             RelRegion::Data(r) => SlotRegion::XData(x_base + r),
@@ -1882,17 +1903,8 @@ pub fn compute_layout(
         if data_in_idata > 0 {
             idata_frame_cursor += data_in_idata;
         }
-        let d_spill_base = xdata_frame_cursor;
-        xdata_frame_cursor += data_overflow;
-        let x_base = xdata_frame_cursor;
-        xdata_frame_cursor += x_total;
-
-        if u32::from(xdata_frame_cursor) > u32::from(xdata_range.1) + 1 {
-            return Err(format!(
-                "MCS-51 XData RAM overflow: {} bytes exceeds 0x{:04X}",
-                xdata_frame_cursor, xdata_range.1
-            ));
-        }
+        let d_spill_base = gaps.alloc(data_overflow)?;
+        let x_base = gaps.alloc(x_total)?;
 
         let iram_plus_idata = data_in_iram + data_in_idata;
         // For any multi-byte slot that straddles a region boundary, place it cleanly in the next region.
@@ -1903,34 +1915,35 @@ pub fn compute_layout(
             let f_id = fid as u32;
             let f_doff = d_offsets.get(&fid).copied().unwrap_or(0);
             let fxb = x_base + x_offsets.get(&fid).copied().unwrap_or(0);
-            let mut materialize = |rel: RelRegion, sz: u16| match rel {
-                RelRegion::Data(r) => {
-                    let tree_off = f_doff + r;
-                    if tree_off + sz <= data_in_iram {
-                        SlotRegion::Data((d_iram_base + tree_off) as u8)
-                    } else if tree_off >= data_in_iram && tree_off + sz <= iram_plus_idata {
-                        SlotRegion::IData((d_idata_base + (tree_off - data_in_iram)) as u8)
-                    } else if tree_off >= iram_plus_idata {
-                        SlotRegion::XData(d_spill_base + (tree_off - iram_plus_idata))
-                    } else if idata_frame_cursor + sz <= idata_budget_end {
-                        // Straddles Data/IData boundary: place cleanly in spare IDATA.
-                        let a = idata_frame_cursor as u8;
-                        idata_frame_cursor += sz;
-                        SlotRegion::IData(a)
-                    } else {
-                        // Straddles boundary and IDATA full: place cleanly in XData.
-                        let a = xdata_frame_cursor;
-                        xdata_frame_cursor += sz;
-                        SlotRegion::XData(a)
+            let mut materialize = |rel: RelRegion, sz: u16| -> Result<SlotRegion, String> {
+                Ok(match rel {
+                    RelRegion::Data(r) => {
+                        let tree_off = f_doff + r;
+                        if tree_off + sz <= data_in_iram {
+                            SlotRegion::Data((d_iram_base + tree_off) as u8)
+                        } else if tree_off >= data_in_iram && tree_off + sz <= iram_plus_idata {
+                            SlotRegion::IData((d_idata_base + (tree_off - data_in_iram)) as u8)
+                        } else if tree_off >= iram_plus_idata {
+                            SlotRegion::XData(d_spill_base + (tree_off - iram_plus_idata))
+                        } else if idata_frame_cursor + sz <= idata_budget_end {
+                            // Straddles Data/IData boundary: place cleanly in spare IDATA.
+                            let a = idata_frame_cursor as u8;
+                            idata_frame_cursor += sz;
+                            SlotRegion::IData(a)
+                        } else {
+                            // Straddles boundary and IDATA full: place cleanly in XData.
+                            let a = gaps.alloc(sz)?;
+                            SlotRegion::XData(a)
+                        }
                     }
-                }
-                RelRegion::XData(r) => SlotRegion::XData(fxb + r),
+                    RelRegion::XData(r) => SlotRegion::XData(fxb + r),
+                })
             };
             for (&sid, &(rel, sz)) in &fn_slot_rel[fid] {
-                slot_locs.insert((f_id, sid), materialize(rel, sz));
+                slot_locs.insert((f_id, sid), materialize(rel, sz)?);
             }
             for (&vid, &(rel, sz)) in &fn_val_rel[fid] {
-                val_locs.insert((f_id, vid), materialize(rel, sz));
+                val_locs.insert((f_id, vid), materialize(rel, sz)?);
             }
         }
     }
@@ -1949,8 +1962,7 @@ pub fn compute_layout(
                 }
                 SlotRegion::Data(a)
             } else {
-                let a = xdata_frame_cursor;
-                xdata_frame_cursor += 1;
+                let a = gaps.alloc(1)?;
                 SlotRegion::XData(a)
             };
             slot_ptr_tags.insert(k, loc);
@@ -1964,8 +1976,7 @@ pub fn compute_layout(
                 }
                 SlotRegion::Data(a)
             } else {
-                let a = xdata_frame_cursor;
-                xdata_frame_cursor += 1;
+                let a = gaps.alloc(1)?;
                 SlotRegion::XData(a)
             };
             val_ptr_tags.insert(k, loc);
@@ -1973,12 +1984,6 @@ pub fn compute_layout(
     }
 
     // Track any Mixed ptr tags belonging to `#[reentrant]` functions so they are saved/restored.
-    if u32::from(xdata_frame_cursor) > u32::from(xdata_range.1) + 1 {
-        return Err(format!(
-            "MCS-51 XData RAM overflow: {} bytes exceeds 0x{:04X}",
-            xdata_frame_cursor, xdata_range.1
-        ));
-    }
     for (&(fid, _), &loc) in &slot_ptr_tags {
         if let Some(rf) = reentrant_frames.get_mut(&fid) {
             rf.extra_tags.push(loc);
@@ -2023,7 +2028,7 @@ pub fn compute_layout(
         sp_init,
         max_stack_bytes,
         xdata_start: xdata_range.0,
-        xdata_end: xdata_frame_cursor,
+        xdata_end: gaps.high,
         code_start: code_range.0,
         code_end: code_range.1,
         globals: global_allocs,

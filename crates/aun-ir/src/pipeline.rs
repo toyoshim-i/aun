@@ -549,7 +549,16 @@ where
         opt_config.specialize_singleton_refs = false;
     }
     if profile.disable_inlining_in_debug && !opts.release {
-        opt_config.inline_policy.max_inline_rounds = 0;
+        if arch == TargetArch::Mcs51
+            && prog
+                .functions
+                .iter()
+                .any(|f| f.inline_hint == crate::InlineHint::Always)
+        {
+            opt_config.inline_policy.explicit_only = true;
+        } else {
+            opt_config.inline_policy.max_inline_rounds = 0;
+        }
     }
 
     if profile.loop_opt.pre_opt_smc_fold && opts.release {
