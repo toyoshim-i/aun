@@ -109,11 +109,79 @@ pub(super) fn optimize_aligned256_lut_pairs(
 ) {
     let adjacent_256 = collect_adjacent_256_pages(lines);
 
-    // Pass 1: rewrite `ld h, >SYM_A; ... (H preserved); ld h, >SYM_B` -> `inc h`.
+    // Pass 0: narrow `ld rr, SYM; ld lo, src` (where `lo` is overwritten before being read, and
+    // `src` does not dereference `(hl)` when `rr == HL`) into `ld hi, >SYM; ld lo, src`
+    // (-1 B, -3 T), exposing `Ld8SymHi` to Pass 1 (`inc h`) for VMIR-lowered 256B-aligned LUTs.
+    let n_lines = lines.len();
+    for i in 0..n_lines {
+        if lines[i].inline_asm || lines[i].is_barrier() {
+            continue;
+        }
+        let LirItem::Inst(LirInst::Ld16Imm { dst, val }) = &lines[i].item else {
+            continue;
+        };
+        let Some((hi, lo)) = (match dst {
+            Reg16::HL => Some((Reg8::H, Reg8::L)),
+            Reg16::DE => Some((Reg8::D, Reg8::E)),
+            Reg16::BC => Some((Reg8::B, Reg8::C)),
+            _ => None,
+        }) else {
+            continue;
+        };
+        let mut j = i + 1;
+        while j < n_lines
+            && !lines[j].inline_asm
+            && !lines[j].is_barrier()
+            && matches!(lines[j].item, LirItem::Blank | LirItem::Comment(_))
+        {
+            j += 1;
+        }
+        if j >= n_lines || lines[j].inline_asm || lines[j].is_barrier() {
+            continue;
+        }
+        let LirItem::Inst(LirInst::Ld8 { dst: d8, src }) = &lines[j].item else {
+            continue;
+        };
+        if *d8 != lo {
+            continue;
+        }
+        let reads_lo = match src {
+            Op8::Reg(r) => *r == lo,
+            Op8::HlInd => *dst == Reg16::HL,
+            Op8::Imm(_) | Op8::Indexed(_, _) => false,
+        };
+        if reads_lo {
+            continue;
+        }
+        let narrowed = match val {
+            SymExpr::Addr(a) => LirInst::Ld8 {
+                dst: hi,
+                src: Op8::Imm((a >> 8) as u8),
+            },
+            sym => LirInst::Ld8SymHi {
+                dst: hi,
+                sym: sym.clone(),
+            },
+        };
+        lines[i] = LirLine::from(narrowed);
+    }
+
+    // Pass 1: rewrite `ld h, >SYM_A; ... (H preserved); ld h, >SYM_B` -> `inc h`, and drop
+    // redundant `ld l, r/imm` reloads when `L` already holds the identical value across `inc h`.
     let mut cur_h_sym: Option<SymExpr> = None;
-    for line in lines.iter_mut() {
+    let mut cur_l_src: Option<Op8> = None;
+    let mut drop_redundant_l: Vec<usize> = Vec::new();
+    for (idx, line) in lines.iter_mut().enumerate() {
+        if line.inline_asm || line.is_barrier() {
+            cur_h_sym = None;
+            cur_l_src = None;
+            continue;
+        }
         match &line.item {
-            LirItem::Label(_) => cur_h_sym = None,
+            LirItem::Label(_) => {
+                cur_h_sym = None;
+                cur_l_src = None;
+            }
             LirItem::Inst(inst) => {
                 if let LirInst::Ld8SymHi { dst: Reg8::H, sym } = inst {
                     if let Some(ref prev) = cur_h_sym
@@ -127,15 +195,129 @@ pub(super) fn optimize_aligned256_lut_pairs(
                     cur_h_sym = Some(sym.clone());
                     continue;
                 }
-                let eff = inst.effects();
-                if eff.is_reg_opaque()
-                    || eff.flow != crate::lir::ControlFlow::Next
-                    || eff.writes.intersects(RegSet::r8(Reg8::H))
+                if let LirInst::Ld8 { dst: Reg8::L, src } = inst
+                    && matches!(src, Op8::Reg(r) if *r != Reg8::L)
                 {
+                    if cur_l_src.as_ref() == Some(src) {
+                        drop_redundant_l.push(idx);
+                        continue;
+                    }
+                    cur_l_src = Some(*src);
+                    continue;
+                }
+                let eff = inst.effects();
+                if eff.is_reg_opaque() || eff.flow != crate::lir::ControlFlow::Next {
                     cur_h_sym = None;
+                    cur_l_src = None;
+                    continue;
+                }
+                if eff.writes.intersects(RegSet::r8(Reg8::H)) {
+                    cur_h_sym = None;
+                }
+                if eff.writes.intersects(RegSet::r8(Reg8::L))
+                    || cur_l_src.is_some_and(|s| match s {
+                        Op8::Reg(r) => eff.writes.intersects(RegSet::r8(r)),
+                        _ => false,
+                    })
+                {
+                    cur_l_src = None;
                 }
             }
             _ => {}
+        }
+    }
+    let dropped_any_l = !drop_redundant_l.is_empty();
+    for idx in drop_redundant_l.into_iter().rev() {
+        lines.remove(idx);
+    }
+
+    // Pass 1b: if Pass 1 removed a redundant `ld l, r` reload, an earlier `ld r, s; ...; ld l, r`
+    // may now have `r` dead right after the sole remaining `ld l, r` -> fold into `ld l, s`
+    // (-1 B, -4 T, e.g. `ld d, a; ld c, e; ld h, >LUT; ld l, d` -> `ld c, e; ld h, >LUT; ld l, a`).
+    if dropped_any_l {
+        let kinds1: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+        let spans1 = collect_fn_spans(lines, &kinds1);
+        let mut to_del: Vec<usize> = Vec::new();
+        let mut rewrites: Vec<(usize, LirLine)> = Vec::new();
+        for &(start, end) in &spans1 {
+            let mut label_pos: HashMap<&str, usize> = HashMap::new();
+            for (k, kind) in kinds1.iter().enumerate().take(end).skip(start) {
+                if let RuleKind::Label(lbl) = kind {
+                    label_pos.insert(lbl.as_str(), k);
+                }
+            }
+            for i in start..end {
+                if lines[i].inline_asm || lines[i].is_barrier() {
+                    continue;
+                }
+                let LirItem::Inst(LirInst::Ld8 {
+                    dst: r,
+                    src: Op8::Reg(s),
+                }) = lines[i].item
+                else {
+                    continue;
+                };
+                if r == Reg8::L || r == s {
+                    continue;
+                }
+                let r_mask = RegSet::r8(r);
+                let s_mask = RegSet::r8(s);
+                let mut found_use = None;
+                for (k, line) in lines.iter().enumerate().take(end).skip(i + 1) {
+                    if line.inline_asm || line.is_barrier() {
+                        break;
+                    }
+                    match &line.item {
+                        LirItem::Blank | LirItem::Comment(_) => continue,
+                        LirItem::Inst(LirInst::Ld8 {
+                            dst: Reg8::L,
+                            src: Op8::Reg(r2),
+                        }) if *r2 == r => {
+                            found_use = Some(k);
+                            break;
+                        }
+                        LirItem::Inst(inst) => {
+                            let eff = inst.effects();
+                            if eff.is_reg_opaque()
+                                || eff.flow != crate::lir::ControlFlow::Next
+                                || eff.reads.intersects(r_mask)
+                                || eff.writes.intersects(r_mask | s_mask)
+                            {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                if let Some(u) = found_use
+                    && is_dead_at(
+                        lines,
+                        &kinds1,
+                        end,
+                        &label_pos,
+                        u + 1,
+                        r_mask,
+                        FlagSet::NONE,
+                    )
+                {
+                    to_del.push(i);
+                    rewrites.push((
+                        u,
+                        LirLine::from(LirInst::Ld8 {
+                            dst: Reg8::L,
+                            src: Op8::Reg(s),
+                        }),
+                    ));
+                }
+            }
+        }
+        for (u, rep) in rewrites {
+            lines[u] = rep;
+        }
+        to_del.sort_unstable();
+        to_del.dedup();
+        for idx in to_del.into_iter().rev() {
+            lines.remove(idx);
         }
     }
 
