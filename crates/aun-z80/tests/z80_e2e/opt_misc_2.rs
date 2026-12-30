@@ -874,8 +874,9 @@ fn z80_e2e_issue194_zero_hi_reg_reuse_and_no_spilled_u16_table_iv() {
 
     let lut_asm = extract_fn("multi_lut_hoist");
     assert!(
-        lut_asm.contains("ld b, 0x00") && lut_asm.contains("ld h, b"),
-        "issue #194: multi_lut_hoist must hoist `ld b, 0` and reuse `ld h, b` for narrowed LUT indices:\n{lut_asm}"
+        (lut_asm.contains("ld b, 0x00") && lut_asm.contains("ld h, b"))
+            || (!lut_asm.contains("__aun_ram") && lut_asm.contains("add hl, hl")),
+        "issue #194: multi_lut_hoist must hoist `ld b, 0` or keep all LUT indices register-resident with zero RAM spills:\n{lut_asm}"
     );
 
     let cap_asm = extract_fn("capsule_sum");
@@ -1485,14 +1486,14 @@ fn z80_e2e_issue548_sign_diff_branchless_bool_and_branch_fusion() {
 
     let u8_asm = slice_fn("branchless_u8_bools");
     assert!(
-        u8_asm.contains("rla") && !u8_asm.contains("_cmp_"),
-        "expected branchless rla lowering without _cmp_ labels in branchless_u8_bools:\n{u8_asm}"
+        (u8_asm.contains("rla") || u8_asm.contains("sbc a, a")) && !u8_asm.contains("_cmp_"),
+        "expected branchless rla/sbc lowering without _cmp_ labels in branchless_u8_bools:\n{u8_asm}"
     );
 
     let u16_asm = slice_fn("branchless_u16_zero");
     assert!(
-        u16_asm.contains("rla") && !u16_asm.contains("_cmp_"),
-        "expected branchless rla lowering without _cmp_ labels in branchless_u16_zero:\n{u16_asm}"
+        (u16_asm.contains("rla") || u16_asm.contains("sbc a, a")) && !u16_asm.contains("_cmp_"),
+        "expected branchless rla/sbc lowering without _cmp_ labels in branchless_u16_zero:\n{u16_asm}"
     );
 
     let mut cpu = Z80::new();

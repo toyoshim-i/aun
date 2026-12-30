@@ -1231,8 +1231,11 @@ fn issue42_u8_rot_shifts_u16_bitpack_and_ldir_memset_codegen() {
         "expected rlca + #0x07:\n{sh_asm}"
     );
     assert!(
-        sh_asm.contains("sra\ta") || sh_asm.contains("sra a"),
-        "expected exact sra a for i8 >> 5:\n{sh_asm}"
+        sh_asm.contains("sra\ta")
+            || sh_asm.contains("sra a")
+            || sh_asm.contains("sra\te")
+            || sh_asm.contains("sra e"),
+        "expected exact sra a/e for i8 >> 5:\n{sh_asm}"
     );
 
     let pack_asm = fn_body("pack_key");
@@ -1436,16 +1439,18 @@ fn issue51_codegen_hl_walk_and_invalidation_negative_cases() {
     assert!(
         !w16.contains("0x000D")
             && (w16.matches("inc hl").count() >= 2
-                || (w16.contains("(iy + 11)") && w16.contains("(iy + 13)"))),
-        "walk_after_16bit_read should use (iy + 11)/(iy + 13) or update HL offset after 16-bit read (+11..+12 -> +13 via inc hl without 0x000D add):\n{w16}"
+                || (w16.contains("(iy + 11)") && w16.contains("(iy + 13)"))
+                || (w16.contains("(ix + 11)") && w16.contains("(ix + 13)"))),
+        "walk_after_16bit_read should use (ix/iy + 11)/(ix/iy + 13) or update HL offset after 16-bit read (+11..+12 -> +13 via inc hl without 0x000D add):\n{w16}"
     );
 
     let cross_bb = fn_body("walk_across_branch");
     assert!(
         (cross_bb.contains("inc hl")
-            || (cross_bb.contains("(iy + 9)") && cross_bb.contains("(iy + 10)")))
+            || cross_bb.contains("(iy + 10)")
+            || cross_bb.contains("(ix + 10)"))
             && !cross_bb.contains("0x000A"),
-        "walk_across_branch should use (iy + 9)/(iy + 10) or propagate HL across BB boundary and walk +9 -> +10 via inc hl:\n{cross_bb}"
+        "walk_across_branch should use (ix/iy + 10) or propagate HL across BB boundary and walk +9 -> +10 via inc hl:\n{cross_bb}"
     );
 }
 

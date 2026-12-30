@@ -668,8 +668,11 @@ fn issue872_strided_xor8_loop_promotes_hl_ix_and_hoists_stride() {
         .next()
         .unwrap_or("");
     assert!(
-        xor_asm.contains("xor (hl)\n    ld (hl), a\n    add hl, de"),
-        "issue #872: xor8_all must promote RMW g to HL, hoist DE=80, and keep p in IX:\n{xor_asm}"
+        xor_asm.contains("xor (hl)\n    ld (hl), a\n    add hl, de")
+            || (xor_asm.contains("ld de, 0x0050")
+                && xor_asm.contains("exx")
+                && xor_asm.contains("ld (hl), a\n    add hl, de")),
+        "issue #872: xor8_all must promote RMW g to HL, hoist DE=80, and keep p in IX or shadow DE':\n{xor_asm}"
     );
     assert!(
         !xor_asm.contains("ld (__aun_ram"),

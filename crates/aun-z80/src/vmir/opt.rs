@@ -14,13 +14,15 @@
 use super::*;
 use std::collections::HashMap;
 
-/// Runs pre-allocation local optimizations on `func` in $O(N)$ time.
+/// Runs pre-allocation local and loop-level optimizations on `func` in $O(N)$ / $O(N \log N)$ time.
 pub fn optimize_vmir_pre_alloc(func: &mut VmirFunction, size_mode: bool) {
     if func.blocks.is_empty() {
         return;
     }
     collapse_local_single_use_moves(func);
     forward_local_mem_and_kill_dead_stores(func);
+    canonicalize_add16_const_rhs(func);
+    hoist_loop_invariant_const16(func);
     chain_consecutive_static_byte_ops(func, size_mode);
 }
 
@@ -28,6 +30,11 @@ fn compute_vreg_use_def_counts(func: &VmirFunction) -> (Vec<u32>, Vec<u32>) {
     let nv = func.vregs.len();
     let mut uses = vec![0u32; nv];
     let mut defs = vec![0u32; nv];
+    for &(v, _) in &func.entry_params {
+        if let Some(c) = defs.get_mut(v.0 as usize) {
+            *c = c.saturating_add(1);
+        }
+    }
     for bb in &func.blocks {
         for inst in &bb.insts {
             inst.for_each_use(|v| {
@@ -95,6 +102,19 @@ fn collapse_local_single_use_moves(func: &mut VmirFunction) {
                         out.push(VmirInst::Mov16 {
                             dst: *dst,
                             src: *src,
+                        });
+                        i += 2;
+                        continue;
+                    }
+                    (VmirInst::Const16 { dst: mid, val }, VmirInst::Mov16 { dst, src: mid2 })
+                        if mid == mid2
+                            && mid != dst
+                            && uses[mid.0 as usize] == 1
+                            && defs[mid.0 as usize] == 1 =>
+                    {
+                        out.push(VmirInst::Const16 {
+                            dst: *dst,
+                            val: val.clone(),
                         });
                         i += 2;
                         continue;
@@ -354,6 +374,829 @@ fn forward_local_mem_and_kill_dead_stores(func: &mut VmirFunction) {
                 let k = keep[idx];
                 idx += 1;
                 k
+            });
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Const16Def {
+    Const(SymExpr),
+    Frame(FrameSlotId, i16),
+}
+
+fn inst_touches_vreg(inst: &VmirInst, target: VReg) -> bool {
+    let mut hit = false;
+    inst.for_each_use(|v| {
+        if v == target {
+            hit = true;
+        }
+    });
+    inst.for_each_def(|v| {
+        if v == target {
+            hit = true;
+        }
+    });
+    hit
+}
+
+fn inst_defines_vreg(inst: &VmirInst, target: VReg) -> bool {
+    let mut hit = false;
+    inst.for_each_def(|v| {
+        if v == target {
+            hit = true;
+        }
+    });
+    hit
+}
+
+/// Canonicalizes commutative `Add16(const16, var)` -> `Add16(var, const16)` when `const16` is a
+/// local single-use `Const16`/`FrameAddr` and `var` is dead after the add (or prefers `HL`/`IX`/`IY`
+/// over `BC`/`DE`). Putting the immediate on `rhs` (`BcDe16`) keeps `var` in `HL` without a
+/// `Mov16` or artificial `IX` spill (e.g. `0xC000 + row_init` and `TABLE + (idx << k)`).
+fn canonicalize_add16_const_rhs(func: &mut VmirFunction) {
+    use super::liveness::{VmirCfg, VmirLiveness};
+
+    let (uses, defs) = compute_vreg_use_def_counts(func);
+    let vcfg = VmirCfg::build(func);
+    let liveness = VmirLiveness::compute(func, &vcfg);
+
+    let nv = func.vregs.len();
+    let mut prefers_bcde = vec![false; nv];
+    for &(v, loc) in &func.entry_params {
+        if matches!(
+            loc,
+            PhysLoc::Reg16(PhysReg16::BC | PhysReg16::DE | PhysReg16::BCAlt | PhysReg16::DEAlt)
+        ) {
+            prefers_bcde[v.0 as usize] = true;
+        }
+    }
+    for (vi, info) in func.vregs.iter().enumerate() {
+        if matches!(
+            info.hint,
+            Some(PhysLoc::Reg16(
+                PhysReg16::BC | PhysReg16::DE | PhysReg16::BCAlt | PhysReg16::DEAlt
+            ))
+        ) {
+            prefers_bcde[vi] = true;
+        }
+    }
+
+    let nb = func.blocks.len();
+    for bi in 0..nb {
+        let n = func.blocks[bi].insts.len();
+        if n < 2 {
+            continue;
+        }
+        // Compute exact live-after sets for each instruction in block `bi`.
+        let mut live_after = Vec::with_capacity(n);
+        let mut live = liveness.live_out[bi].clone();
+        func.blocks[bi].term.for_each_def(|v| {
+            live.remove(v.0 as usize);
+        });
+        func.blocks[bi].term.for_each_use(|v| {
+            live.insert(v.0 as usize);
+        });
+        for inst in func.blocks[bi].insts.iter().rev() {
+            live_after.push(live.clone());
+            inst.for_each_def(|v| {
+                live.remove(v.0 as usize);
+            });
+            inst.for_each_use(|v| {
+                live.insert(v.0 as usize);
+            });
+        }
+        live_after.reverse();
+
+        let mut deleted = vec![false; n];
+        let mut replacements: HashMap<usize, Vec<VmirInst>> = HashMap::new();
+        let mut in_volatile = 0usize;
+
+        for (ii, live_after_ii) in live_after.iter().enumerate() {
+            match func.blocks[bi].insts[ii] {
+                VmirInst::VolatileBegin => {
+                    in_volatile = in_volatile.saturating_add(1);
+                    continue;
+                }
+                VmirInst::VolatileEnd => {
+                    in_volatile = in_volatile.saturating_sub(1);
+                    continue;
+                }
+                _ if in_volatile > 0 => continue,
+                _ => {}
+            }
+            let VmirInst::Add16 { dst, lhs, rhs } = func.blocks[bi].insts[ii] else {
+                continue;
+            };
+            if lhs == rhs {
+                continue;
+            }
+            // Look back up to 6 instructions in the same block for the single-use const definition of `lhs`.
+            let win_start = ii.saturating_sub(6);
+            let mut lhs_def_idx: Option<usize> = None;
+            let mut lhs_const: Option<Const16Def> = None;
+            let mut lhs_extra_del: Option<usize> = None;
+            let mut scan_ok = true;
+            for j in (win_start..ii).rev() {
+                if deleted[j] {
+                    continue;
+                }
+                let inst_j = &func.blocks[bi].insts[j];
+                if matches!(inst_j, VmirInst::VolatileBegin | VmirInst::VolatileEnd) {
+                    scan_ok = false;
+                    break;
+                }
+                if inst_touches_vreg(inst_j, lhs) {
+                    match inst_j {
+                        VmirInst::Const16 { dst: d, val } if *d == lhs => {
+                            if dst == lhs
+                                || (defs[lhs.0 as usize] == 1 && uses[lhs.0 as usize] == 1)
+                            {
+                                lhs_def_idx = Some(j);
+                                lhs_const = Some(Const16Def::Const(val.clone()));
+                            }
+                        }
+                        VmirInst::FrameAddr {
+                            dst: d,
+                            slot,
+                            offset,
+                        } if *d == lhs => {
+                            if dst == lhs
+                                || (defs[lhs.0 as usize] == 1 && uses[lhs.0 as usize] == 1)
+                            {
+                                lhs_def_idx = Some(j);
+                                lhs_const = Some(Const16Def::Frame(*slot, *offset));
+                            }
+                        }
+                        VmirInst::Mov16 { dst: d, src: c }
+                            if *d == lhs
+                                && *c != lhs
+                                && (dst == lhs
+                                    || (defs[lhs.0 as usize] == 1
+                                        && uses[lhs.0 as usize] == 1))
+                                && defs[c.0 as usize] == 1
+                                && uses[c.0 as usize] == 1 =>
+                        {
+                            // Check if `c` was defined by `Const16`/`FrameAddr` right before `j`.
+                            for k in (win_start..j).rev() {
+                                if deleted[k] {
+                                    continue;
+                                }
+                                let inst_k = &func.blocks[bi].insts[k];
+                                if matches!(inst_k, VmirInst::VolatileBegin | VmirInst::VolatileEnd)
+                                {
+                                    break;
+                                }
+                                if inst_touches_vreg(inst_k, *c) {
+                                    match inst_k {
+                                        VmirInst::Const16 { dst: cd, val } if cd == c => {
+                                            lhs_def_idx = Some(j);
+                                            lhs_extra_del = Some(k);
+                                            lhs_const = Some(Const16Def::Const(val.clone()));
+                                        }
+                                        VmirInst::FrameAddr {
+                                            dst: cd,
+                                            slot,
+                                            offset,
+                                        } if cd == c => {
+                                            lhs_def_idx = Some(j);
+                                            lhs_extra_del = Some(k);
+                                            lhs_const = Some(Const16Def::Frame(*slot, *offset));
+                                        }
+                                        _ => {}
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    break;
+                }
+            }
+            let (Some(def_i), Some(cdef)) = (lhs_def_idx, lhs_const) else {
+                continue;
+            };
+            if !scan_ok {
+                continue;
+            }
+            // If `rhs` was moved from `var` via a single-use `Mov16`, look through it.
+            let mut rhs_mov_idx: Option<usize> = None;
+            let mut var = rhs;
+            if defs[rhs.0 as usize] == 1 && uses[rhs.0 as usize] == 1 {
+                for j in (win_start..ii).rev() {
+                    if deleted[j] || j == def_i || lhs_extra_del == Some(j) {
+                        continue;
+                    }
+                    let inst_j = &func.blocks[bi].insts[j];
+                    if matches!(inst_j, VmirInst::VolatileBegin | VmirInst::VolatileEnd) {
+                        break;
+                    }
+                    if inst_touches_vreg(inst_j, rhs) {
+                        if let VmirInst::Mov16 { dst: d, src } = *inst_j
+                            && d == rhs
+                            && src != rhs
+                            && !func.blocks[bi].insts[(j + 1)..ii]
+                                .iter()
+                                .any(|ins| inst_defines_vreg(ins, src))
+                        {
+                            rhs_mov_idx = Some(j);
+                            var = src;
+                        }
+                        break;
+                    }
+                }
+            }
+            if var == lhs {
+                continue;
+            }
+            // Do not commute if `var` is itself a constant/address, cannot live in `Ptr16`,
+            // prefers `BC`/`DE`, or stays live after `Add16` (where `ld hl, const; add hl, de`
+            // preserves `var` in `DE`/`BC` with zero copy).
+            if liveness.is_rematerializable(var).is_some() {
+                continue;
+            }
+            if func.vregs[var.0 as usize]
+                .class
+                .intersect(RegClass::Ptr16)
+                .is_none()
+                || func.vregs[lhs.0 as usize]
+                    .class
+                    .intersect(RegClass::Ptr16)
+                    .is_none()
+            {
+                continue;
+            }
+            if prefers_bcde[var.0 as usize] {
+                continue;
+            }
+            if live_after_ii.contains(var.0 as usize) {
+                continue;
+            }
+
+            deleted[def_i] = true;
+            if let Some(k) = lhs_extra_del {
+                deleted[k] = true;
+            }
+            if let Some(rm) = rhs_mov_idx {
+                deleted[rm] = true;
+            }
+            let new_rhs = func.new_vreg(RegClass::BcDe16);
+            let mat_const = match cdef {
+                Const16Def::Const(val) => VmirInst::Const16 { dst: new_rhs, val },
+                Const16Def::Frame(slot, offset) => VmirInst::FrameAddr {
+                    dst: new_rhs,
+                    slot,
+                    offset,
+                },
+            };
+            replacements.insert(
+                ii,
+                vec![
+                    VmirInst::Mov16 { dst: lhs, src: var },
+                    mat_const,
+                    VmirInst::Add16 {
+                        dst,
+                        lhs,
+                        rhs: new_rhs,
+                    },
+                ],
+            );
+        }
+
+        if !replacements.is_empty() {
+            let old = std::mem::take(&mut func.blocks[bi].insts);
+            let mut next = Vec::with_capacity(old.len() + replacements.len() * 2);
+            for (ii, inst) in old.into_iter().enumerate() {
+                if deleted[ii] {
+                    continue;
+                }
+                if let Some(repl) = replacements.remove(&ii) {
+                    next.extend(repl);
+                } else {
+                    next.push(inst);
+                }
+            }
+            func.blocks[bi].insts = next;
+        }
+    }
+}
+
+fn rewrite_vreg_uses_in_inst(inst: &mut VmirInst, repl: &HashMap<VReg, VReg>) {
+    let ru = |v: &mut VReg| {
+        if let Some(&t) = repl.get(v) {
+            *v = t;
+        }
+    };
+    let rop = |op: &mut VOp8| match op {
+        VOp8::VReg(v) => ru(v),
+        VOp8::Ind { base, .. } => ru(base),
+        VOp8::Imm(_) => {}
+    };
+    match inst {
+        VmirInst::Mov8 { src, .. }
+        | VmirInst::Mov16 { src, .. }
+        | VmirInst::StoreFrame8 { src, .. }
+        | VmirInst::StoreFrame16 { src, .. }
+        | VmirInst::StoreMem8 { src, .. }
+        | VmirInst::StoreMem16 { src, .. }
+        | VmirInst::Inc8 { src, .. }
+        | VmirInst::Dec8 { src, .. }
+        | VmirInst::Inc16 { src, .. }
+        | VmirInst::Dec16 { src, .. }
+        | VmirInst::Shift8 { src, .. }
+        | VmirInst::Set { src, .. }
+        | VmirInst::Res { src, .. }
+        | VmirInst::Neg { src, .. }
+        | VmirInst::Cpl { src, .. }
+        | VmirInst::Rlca { src, .. }
+        | VmirInst::Rrca { src, .. }
+        | VmirInst::Rla { src, .. }
+        | VmirInst::Rra { src, .. }
+        | VmirInst::PairSplit { src, .. }
+        | VmirInst::Push16(src)
+        | VmirInst::PushByte8(src)
+        | VmirInst::PortOut { src, .. } => ru(src),
+        VmirInst::PortInReg { port, .. } => ru(port),
+        VmirInst::PortOutReg { port, src } => {
+            ru(port);
+            ru(src);
+        }
+        VmirInst::LoadInd8 { base, .. } | VmirInst::LoadInd16 { base, .. } => ru(base),
+        VmirInst::StoreInd8 { base, src, .. } => {
+            ru(base);
+            rop(src);
+        }
+        VmirInst::StoreInd16 { base, src, .. } => {
+            ru(base);
+            ru(src);
+        }
+        VmirInst::Alu8 { lhs, rhs, .. } => {
+            ru(lhs);
+            rop(rhs);
+        }
+        VmirInst::Add16 { lhs, rhs, .. }
+        | VmirInst::AdcHl { lhs, rhs, .. }
+        | VmirInst::SbcHl { lhs, rhs, .. } => {
+            ru(lhs);
+            ru(rhs);
+        }
+        VmirInst::Bit { target, .. } => rop(target),
+        VmirInst::PairJoin { hi, lo, .. } => {
+            ru(hi);
+            ru(lo);
+        }
+        VmirInst::Call { args, .. } => {
+            for (v, _) in args.iter_mut() {
+                ru(v);
+            }
+        }
+        VmirInst::CallInd { target, args, .. } => {
+            ru(target);
+            for (v, _) in args.iter_mut() {
+                ru(v);
+            }
+        }
+        VmirInst::InlineAsm { uses, .. } => {
+            for (v, _) in uses.iter_mut() {
+                ru(v);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Hoists loop-invariant single-def `Const16` values (especially `Add16`/`AdcHl`/`SbcHl` strides
+/// and non-mutated indirect base addresses) out of call-free innermost natural loops into a
+/// preheader whenever Z80 GPR/index register pressure permits, deduplicating identical constants.
+fn hoist_loop_invariant_const16(func: &mut VmirFunction) {
+    use super::liveness::{VmirCfg, VmirLiveness};
+    use std::cmp::Reverse;
+    use std::collections::{BTreeMap, VecDeque};
+
+    let nb = func.blocks.len();
+    if nb < 2 {
+        return;
+    }
+    let vcfg = VmirCfg::build(func);
+    let liveness = VmirLiveness::compute(func, &vcfg);
+    let (uses, defs) = compute_vreg_use_def_counts(func);
+
+    let dominates = |h: usize, mut u: usize| -> bool {
+        if vcfg.idom[u].is_none() || vcfg.idom[h].is_none() {
+            return false;
+        }
+        loop {
+            if u == h {
+                return true;
+            }
+            let p = vcfg.idom[u].unwrap();
+            if p == u {
+                return false;
+            }
+            u = p;
+        }
+    };
+
+    let mut header_latches: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for &u in &vcfg.rpo {
+        for &h in &vcfg.succs[u] {
+            if dominates(h, u) {
+                header_latches.entry(h).or_default().push(u);
+            }
+        }
+    }
+    if header_latches.is_empty() {
+        return;
+    }
+
+    struct NatLoop {
+        header: usize,
+        depth: u32,
+        body: Vec<usize>,
+        in_loop: Vec<bool>,
+    }
+
+    let mut loops: Vec<NatLoop> = Vec::with_capacity(header_latches.len());
+    for (h, latches) in header_latches {
+        let mut in_loop = vec![false; nb];
+        in_loop[h] = true;
+        let mut wl = VecDeque::new();
+        for l in latches {
+            if !in_loop[l] {
+                in_loop[l] = true;
+                wl.push_back(l);
+            }
+        }
+        while let Some(cur) = wl.pop_front() {
+            for &p in &vcfg.preds[cur] {
+                if vcfg.idom[p].is_some() && !in_loop[p] {
+                    in_loop[p] = true;
+                    wl.push_back(p);
+                }
+            }
+        }
+        let body: Vec<usize> = (0..nb).filter(|&b| in_loop[b]).collect();
+        loops.push(NatLoop {
+            header: h,
+            depth: vcfg.loop_depth[h],
+            body,
+            in_loop,
+        });
+    }
+    loops.sort_by_key(|lp| (Reverse(lp.depth), lp.header));
+
+    let nv = func.vregs.len();
+    let mut next_vbid = func.blocks.iter().map(|b| b.id.0).max().unwrap_or(0) + 1;
+
+    for lp in loops {
+        // Restrict hoisting to innermost loops so outer-loop constants never starve inner loops.
+        if lp.body.iter().any(|&b| vcfg.loop_depth[b] > lp.depth) {
+            continue;
+        }
+        let outside_preds: Vec<usize> = vcfg.preds[lp.header]
+            .iter()
+            .copied()
+            .filter(|&p| !lp.in_loop[p] && vcfg.idom[p].is_some())
+            .collect();
+        if outside_preds.len() != 1 {
+            continue;
+        }
+        let pre = outside_preds[0];
+
+        // Skip loops with calls/asm/block-ops/ExDeHl that clobber DE/BC/HL.
+        let mut has_barrier = false;
+        let mut has_djnz_or_bc_pin = false;
+        let mut used_as_add16_rhs = vec![false; nv];
+        let mut used_as_ind_base = vec![false; nv];
+        let mut used_as_ptr_in_loop = vec![false; nv];
+        let mut used_destructively = vec![false; nv];
+        let mut uses_in_loop = vec![0u32; nv];
+
+        for &bi in &lp.body {
+            let bb = &func.blocks[bi];
+            if matches!(bb.term, VmirTerm::Djnz { .. }) {
+                has_djnz_or_bc_pin = true;
+            }
+            bb.term.for_each_use(|v| {
+                uses_in_loop[v.0 as usize] += 1;
+                used_destructively[v.0 as usize] = true;
+            });
+            for inst in &bb.insts {
+                match inst {
+                    VmirInst::Call { .. }
+                    | VmirInst::CallInd { .. }
+                    | VmirInst::InlineAsm { .. }
+                    | VmirInst::Ldi
+                    | VmirInst::Ldir
+                    | VmirInst::ExDeHl => {
+                        has_barrier = true;
+                    }
+                    VmirInst::Add16 { lhs, rhs, .. }
+                    | VmirInst::AdcHl { lhs, rhs, .. }
+                    | VmirInst::SbcHl { lhs, rhs, .. } => {
+                        used_destructively[lhs.0 as usize] = true;
+                        used_as_ptr_in_loop[lhs.0 as usize] = true;
+                        if rhs != lhs {
+                            used_as_add16_rhs[rhs.0 as usize] = true;
+                        }
+                    }
+                    VmirInst::Inc16 { src, .. } | VmirInst::Dec16 { src, .. } => {
+                        used_destructively[src.0 as usize] = true;
+                        used_as_ptr_in_loop[src.0 as usize] = true;
+                    }
+                    VmirInst::PairSplit { src, .. } => {
+                        used_destructively[src.0 as usize] = true;
+                    }
+                    VmirInst::LoadInd8 { base, .. }
+                    | VmirInst::StoreInd8 { base, .. }
+                    | VmirInst::LoadInd16 { base, .. }
+                    | VmirInst::StoreInd16 { base, .. } => {
+                        used_as_ind_base[base.0 as usize] = true;
+                        used_as_ptr_in_loop[base.0 as usize] = true;
+                    }
+                    VmirInst::Alu8 {
+                        rhs: VOp8::Ind { base, .. },
+                        ..
+                    }
+                    | VmirInst::Bit {
+                        target: VOp8::Ind { base, .. },
+                        ..
+                    } => {
+                        used_as_ind_base[base.0 as usize] = true;
+                        used_as_ptr_in_loop[base.0 as usize] = true;
+                    }
+                    VmirInst::Mov16 { src, .. }
+                    | VmirInst::Push16(src)
+                    | VmirInst::StoreFrame16 { src, .. }
+                    | VmirInst::StoreMem16 { src, .. } => {
+                        used_destructively[src.0 as usize] = true;
+                    }
+                    _ => {}
+                }
+                inst.for_each_use(|v| {
+                    uses_in_loop[v.0 as usize] += 1;
+                    if matches!(
+                        func.vregs[v.0 as usize].class,
+                        RegClass::B8
+                            | RegClass::Fixed8(
+                                PhysReg8::B | PhysReg8::C | PhysReg8::BAlt | PhysReg8::CAlt
+                            )
+                            | RegClass::Fixed16(PhysReg16::BC | PhysReg16::BCAlt)
+                    ) {
+                        has_djnz_or_bc_pin = true;
+                    }
+                });
+                inst.for_each_def(|v| {
+                    if matches!(
+                        func.vregs[v.0 as usize].class,
+                        RegClass::B8
+                            | RegClass::Fixed8(
+                                PhysReg8::B | PhysReg8::C | PhysReg8::BAlt | PhysReg8::CAlt
+                            )
+                            | RegClass::Fixed16(PhysReg16::BC | PhysReg16::BCAlt)
+                    ) {
+                        has_djnz_or_bc_pin = true;
+                    }
+                });
+            }
+        }
+        if has_barrier {
+            continue;
+        }
+        // Propagate pointer role across intra-loop `Mov16` copies so persistent loop-header
+        // pointer VRegs copied into `Add16`/`Inc16` temporaries are recognized as pointers.
+        for _ in 0..2 {
+            for &bi in &lp.body {
+                for inst in &func.blocks[bi].insts {
+                    if let VmirInst::Mov16 { dst, src } = *inst {
+                        let di = dst.0 as usize;
+                        let si = src.0 as usize;
+                        if used_as_ptr_in_loop[di] || used_as_ptr_in_loop[si] {
+                            used_as_ptr_in_loop[di] = true;
+                            used_as_ptr_in_loop[si] = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Discover hoistable single-def Const16 candidates inside `lp.body`.
+        struct Cand {
+            bi: usize,
+            ii: usize,
+            dst: VReg,
+            val: SymExpr,
+            is_add16_rhs: bool,
+        }
+        let mut cands: Vec<Cand> = Vec::new();
+        for &bi in &lp.body {
+            let mut in_volatile = 0usize;
+            for (ii, inst) in func.blocks[bi].insts.iter().enumerate() {
+                match inst {
+                    VmirInst::VolatileBegin => {
+                        in_volatile = in_volatile.saturating_add(1);
+                        continue;
+                    }
+                    VmirInst::VolatileEnd => {
+                        in_volatile = in_volatile.saturating_sub(1);
+                        continue;
+                    }
+                    _ if in_volatile > 0 => continue,
+                    _ => {}
+                }
+                if let VmirInst::Const16 { dst, val } = inst {
+                    let di = dst.0 as usize;
+                    if defs[di] != 1
+                        || uses[di] == 0
+                        || uses_in_loop[di] != uses[di]
+                        || used_destructively[di]
+                        || matches!(func.vregs[di].class, RegClass::Fixed16(_))
+                    {
+                        continue;
+                    }
+                    let is_rhs = used_as_add16_rhs[di];
+                    let is_base = used_as_ind_base[di];
+                    if !is_rhs && !is_base {
+                        continue;
+                    }
+                    cands.push(Cand {
+                        bi,
+                        ii,
+                        dst: *dst,
+                        val: val.clone(),
+                        is_add16_rhs: is_rhs,
+                    });
+                }
+            }
+        }
+        if cands.is_empty() {
+            continue;
+        }
+
+        // Estimate Z80 Main GPR8 + IX/IY occupancy from loop header live-ins.
+        let mut live_8_gpr = 0usize;
+        let mut live_16_ptr = 0usize;
+        let mut live_16_other = 0usize;
+        for vi in liveness.live_in[lp.header].iter() {
+            let info = &func.vregs[vi];
+            if liveness.is_rematerializable(VReg(vi as u32)).is_some() {
+                continue;
+            }
+            match info.width {
+                VRegWidth::W8 => {
+                    if !matches!(
+                        info.class,
+                        RegClass::Acc8 | RegClass::Fixed8(PhysReg8::A | PhysReg8::AAlt)
+                    ) {
+                        live_8_gpr += 1;
+                    }
+                }
+                VRegWidth::W16 => {
+                    if used_as_ptr_in_loop[vi]
+                        || matches!(
+                            info.class,
+                            RegClass::Ptr16 | RegClass::Index16 | RegClass::Hl16
+                        )
+                    {
+                        live_16_ptr += 1;
+                    } else {
+                        live_16_other += 1;
+                    }
+                }
+            }
+        }
+        let gpr8_used = live_8_gpr + 2 * (live_16_ptr.saturating_sub(2) + live_16_other);
+        let gpr8_free = 6usize.saturating_sub(gpr8_used);
+        let avail_bcde = if has_djnz_or_bc_pin { 1 } else { 2 };
+        let max_bcde_hoist = avail_bcde.min(gpr8_free / 2);
+        let mut rem_bcde = max_bcde_hoist;
+        let mut rem_ptr_slots = 2usize.saturating_sub(live_16_ptr);
+        let mut rem_gpr8 = gpr8_free;
+
+        // Group candidates by `(is_add16_rhs, val)` so duplicate loop constants share one register.
+        let mut groups: Vec<(bool, SymExpr, Vec<usize>)> = Vec::new();
+        for (ci, c) in cands.iter().enumerate() {
+            if let Some((_, _, idxs)) = groups
+                .iter_mut()
+                .find(|(is_rhs, v, _)| *is_rhs == c.is_add16_rhs && *v == c.val)
+            {
+                idxs.push(ci);
+            } else {
+                groups.push((c.is_add16_rhs, c.val.clone(), vec![ci]));
+            }
+        }
+        // Prioritize `Add16` strides first, then highest occurrence count.
+        groups.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.2.len().cmp(&a.2.len()))
+                .then_with(|| a.2[0].cmp(&b.2[0]))
+        });
+
+        let mut hoisted_insts: Vec<VmirInst> = Vec::new();
+        let mut remove_set: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut repl_vreg: HashMap<VReg, VReg> = HashMap::new();
+
+        for (is_rhs, val, member_idxs) in groups {
+            if is_rhs {
+                if rem_bcde == 0 || rem_gpr8 < 2 {
+                    continue;
+                }
+                rem_bcde -= 1;
+                rem_gpr8 -= 2;
+            } else if rem_ptr_slots > 0 {
+                rem_ptr_slots -= 1;
+            } else if rem_gpr8 >= 2 {
+                rem_gpr8 -= 2;
+            } else {
+                continue;
+            }
+
+            let primary = &cands[member_idxs[0]];
+            let keep_v = primary.dst;
+            if is_rhs
+                && let Some(inter) = func.vregs[keep_v.0 as usize]
+                    .class
+                    .intersect(RegClass::BcDe16)
+            {
+                func.vregs[keep_v.0 as usize].class = inter;
+            }
+            hoisted_insts.push(VmirInst::Const16 { dst: keep_v, val });
+            for &mi in &member_idxs {
+                let c = &cands[mi];
+                remove_set.entry(c.bi).or_default().push(c.ii);
+                if c.dst != keep_v {
+                    repl_vreg.insert(c.dst, keep_v);
+                }
+            }
+        }
+
+        if hoisted_insts.is_empty() {
+            continue;
+        }
+
+        // Remove hoisted Const16s from loop body and rewrite deduplicated uses.
+        for (bi, mut idxs) in remove_set {
+            idxs.sort_unstable();
+            idxs.dedup();
+            let mut keep = vec![true; func.blocks[bi].insts.len()];
+            for ii in idxs {
+                keep[ii] = false;
+            }
+            let mut k = 0usize;
+            func.blocks[bi].insts.retain(|_| {
+                let flag = keep[k];
+                k += 1;
+                flag
+            });
+        }
+        if !repl_vreg.is_empty() {
+            for &bi in &lp.body {
+                for inst in &mut func.blocks[bi].insts {
+                    rewrite_vreg_uses_in_inst(inst, &repl_vreg);
+                }
+            }
+        }
+
+        // Place hoisted instructions at the end of `pre` (when single-successor `Jump(header)`)
+        // or in a fresh dedicated preheader block splicing `pre -> header`.
+        let h_id = func.blocks[lp.header].id;
+        if matches!(func.blocks[pre].term, VmirTerm::Jump(t) if t == h_id) {
+            func.blocks[pre].insts.extend(hoisted_insts);
+        } else {
+            let ph_id = VBlockId(next_vbid);
+            next_vbid += 1;
+            match &mut func.blocks[pre].term {
+                VmirTerm::Jump(t) if *t == h_id => *t = ph_id,
+                VmirTerm::CondJump {
+                    then_bb, else_bb, ..
+                } => {
+                    if *then_bb == h_id {
+                        *then_bb = ph_id;
+                    }
+                    if *else_bb == h_id {
+                        *else_bb = ph_id;
+                    }
+                }
+                VmirTerm::Djnz {
+                    target,
+                    fallthrough,
+                    ..
+                } => {
+                    if *target == h_id {
+                        *target = ph_id;
+                    }
+                    if *fallthrough == h_id {
+                        *fallthrough = ph_id;
+                    }
+                }
+                _ => {}
+            }
+            func.blocks.push(VmirBlock {
+                id: ph_id,
+                label: None,
+                insts: hoisted_insts,
+                term: VmirTerm::Jump(h_id),
             });
         }
     }
@@ -941,6 +1784,482 @@ mod tests {
                 .iter()
                 .any(|i| matches!(i, VmirInst::LoadFrame8 { .. })),
             "immediate LoadFrame8 must be forwarded from StoreFrame8: {insts:#?}"
+        );
+    }
+
+    #[test]
+    fn hoists_loop_invariant_add16_stride_and_deduplicates() {
+        let mut f = VmirFunction::new(0, "stride_licm", "stride_licm");
+        let p0 = f.new_vreg(RegClass::Ptr16);
+        let p1 = f.new_vreg(RegClass::Ptr16);
+        let cnt = f.new_vreg(RegClass::B8);
+        let c0 = f.new_vreg(RegClass::BcDe16);
+        let c1 = f.new_vreg(RegClass::BcDe16);
+        let acc = f.new_vreg(RegClass::Acc8);
+
+        f.blocks.push(VmirBlock {
+            id: VBlockId(0),
+            label: None,
+            insts: vec![
+                VmirInst::Const16 {
+                    dst: p0,
+                    val: SymExpr::Sym("__aun_vmir_g0".into()),
+                },
+                VmirInst::Const16 {
+                    dst: p1,
+                    val: SymExpr::Sym("__aun_vmir_g1".into()),
+                },
+                VmirInst::Const8 { dst: cnt, val: 6 },
+            ],
+            term: VmirTerm::Jump(VBlockId(1)),
+        });
+        f.blocks.push(VmirBlock {
+            id: VBlockId(1),
+            label: None,
+            insts: vec![
+                VmirInst::LoadInd8 {
+                    dst: acc,
+                    base: p0,
+                    disp: 0,
+                },
+                VmirInst::StoreInd8 {
+                    base: p1,
+                    disp: 0,
+                    src: VOp8::VReg(acc),
+                },
+                VmirInst::Const16 {
+                    dst: c0,
+                    val: SymExpr::Addr(5),
+                },
+                VmirInst::Add16 {
+                    dst: p0,
+                    lhs: p0,
+                    rhs: c0,
+                },
+                VmirInst::Const16 {
+                    dst: c1,
+                    val: SymExpr::Addr(5),
+                },
+                VmirInst::Add16 {
+                    dst: p1,
+                    lhs: p1,
+                    rhs: c1,
+                },
+            ],
+            term: VmirTerm::Djnz {
+                counter_in: cnt,
+                counter_out: cnt,
+                target: VBlockId(1),
+                fallthrough: VBlockId(2),
+            },
+        });
+        f.blocks.push(VmirBlock {
+            id: VBlockId(2),
+            label: None,
+            insts: Vec::new(),
+            term: VmirTerm::Ret {
+                cond: None,
+                vals: Vec::new(),
+            },
+        });
+
+        optimize_vmir_pre_alloc(&mut f, false);
+        verify::verify_vmir(&f, false).expect("post-LICM verify");
+
+        assert!(
+            !f.blocks[1].insts.iter().any(|i| matches!(
+                i,
+                VmirInst::Const16 {
+                    val: SymExpr::Addr(5),
+                    ..
+                }
+            )),
+            "stride Const16(5) must be hoisted out of loop bb1: {:#?}",
+            f.blocks[1].insts
+        );
+        let hoisted_count = f.blocks[0]
+            .insts
+            .iter()
+            .filter(|i| {
+                matches!(
+                    i,
+                    VmirInst::Const16 {
+                        val: SymExpr::Addr(5),
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(
+            hoisted_count, 1,
+            "duplicate loop strides must deduplicate into one preheader Const16: {:#?}",
+            f.blocks[0].insts
+        );
+    }
+
+    #[test]
+    fn canonicalizes_commutative_add16_const_lhs_to_bcde_rhs() {
+        let mut f = VmirFunction::new(0, "add16_comm", "add16_comm");
+        let row_init = f.new_vreg(RegClass::Any16);
+        let h_param = f.new_vreg(RegClass::Any8);
+        let c_param = f.new_vreg(RegClass::Any8);
+        let b_param = f.new_vreg(RegClass::Any8);
+        f.entry_params
+            .push((row_init, PhysLoc::Reg16(PhysReg16::HL)));
+        f.entry_params.push((h_param, PhysLoc::Reg8(PhysReg8::E)));
+        f.entry_params.push((c_param, PhysLoc::Reg8(PhysReg8::C)));
+        f.entry_params.push((b_param, PhysLoc::Reg8(PhysReg8::B)));
+
+        let s_h = f.new_frame_slot(1, FrameSlotKind::Local(1), "h", false);
+        let s_c = f.new_frame_slot(1, FrameSlotKind::Local(2), "c", false);
+        let s_b = f.new_frame_slot(1, FrameSlotKind::Local(3), "b", false);
+        let a_h = f.new_vreg(RegClass::Acc8);
+        let a_c = f.new_vreg(RegClass::Acc8);
+        let a_b = f.new_vreg(RegClass::Acc8);
+        let v_c000 = f.new_vreg(RegClass::Any16);
+        let out = f.new_vreg(RegClass::Ptr16);
+        let r_idx = f.new_vreg(RegClass::BcDe16);
+
+        f.blocks.push(VmirBlock {
+            id: VBlockId(0),
+            label: None,
+            insts: vec![
+                VmirInst::Mov8 {
+                    dst: a_h,
+                    src: h_param,
+                },
+                VmirInst::StoreFrame8 {
+                    slot: s_h,
+                    offset: 0,
+                    src: a_h,
+                },
+                VmirInst::Mov8 {
+                    dst: a_c,
+                    src: c_param,
+                },
+                VmirInst::StoreFrame8 {
+                    slot: s_c,
+                    offset: 0,
+                    src: a_c,
+                },
+                VmirInst::Mov8 {
+                    dst: a_b,
+                    src: b_param,
+                },
+                VmirInst::StoreFrame8 {
+                    slot: s_b,
+                    offset: 0,
+                    src: a_b,
+                },
+                VmirInst::Const16 {
+                    dst: v_c000,
+                    val: SymExpr::Addr(0xC000),
+                },
+                VmirInst::Mov16 {
+                    dst: out,
+                    src: v_c000,
+                },
+                VmirInst::Mov16 {
+                    dst: r_idx,
+                    src: row_init,
+                },
+                VmirInst::Add16 {
+                    dst: out,
+                    lhs: out,
+                    rhs: r_idx,
+                },
+            ],
+            term: VmirTerm::Ret {
+                cond: None,
+                vals: vec![(out, PhysLoc::Reg16(PhysReg16::HL))],
+            },
+        });
+
+        optimize_vmir_pre_alloc(&mut f, true);
+        verify::verify_vmir(&f, false).expect("post-canon verify");
+
+        let mut cfg = super::regalloc::RegAllocConfig::main_only(true, false);
+        cfg.save_ix_if_used = true;
+        cfg.save_iy_if_used = true;
+        super::regalloc::allocate_vregs(&mut f, &cfg).expect("alloc ok");
+        assert!(
+            !f.save_ix && !f.save_iy,
+            "commuted Add16 must keep row_init in HL with zero IX/IY save: allocated={:?}",
+            f.allocated
+        );
+    }
+
+    #[test]
+    fn does_not_hoist_const16_across_call() {
+        let mut f = VmirFunction::new(0, "no_licm_call", "no_licm_call");
+        let p = f.new_vreg(RegClass::Ptr16);
+        let cnt = f.new_vreg(RegClass::B8);
+        let c = f.new_vreg(RegClass::BcDe16);
+
+        f.blocks.push(VmirBlock {
+            id: VBlockId(0),
+            label: None,
+            insts: vec![
+                VmirInst::Const16 {
+                    dst: p,
+                    val: SymExpr::Addr(0xC000),
+                },
+                VmirInst::Const8 { dst: cnt, val: 4 },
+            ],
+            term: VmirTerm::Jump(VBlockId(1)),
+        });
+        f.blocks.push(VmirBlock {
+            id: VBlockId(1),
+            label: None,
+            insts: vec![
+                VmirInst::Call {
+                    target: "side_fx".into(),
+                    args: Vec::new(),
+                    rets: Vec::new(),
+                    clobbers: RegMask::MAIN_CALLER_SAVED,
+                },
+                VmirInst::Const16 {
+                    dst: c,
+                    val: SymExpr::Addr(5),
+                },
+                VmirInst::Add16 {
+                    dst: p,
+                    lhs: p,
+                    rhs: c,
+                },
+            ],
+            term: VmirTerm::Djnz {
+                counter_in: cnt,
+                counter_out: cnt,
+                target: VBlockId(1),
+                fallthrough: VBlockId(2),
+            },
+        });
+        f.blocks.push(VmirBlock {
+            id: VBlockId(2),
+            label: None,
+            insts: Vec::new(),
+            term: VmirTerm::Ret {
+                cond: None,
+                vals: Vec::new(),
+            },
+        });
+
+        optimize_vmir_pre_alloc(&mut f, false);
+        assert!(
+            f.blocks[1].insts.iter().any(|i| matches!(
+                i,
+                VmirInst::Const16 {
+                    val: SymExpr::Addr(5),
+                    ..
+                }
+            )),
+            "Const16 stride must not hoist across a loop containing a Call"
+        );
+    }
+
+    #[test]
+    fn issue823_depth2_hl_cursor_and_commuted_base_avoid_ix_iy_save() {
+        // Mirrors `fill_split_live_ptr` (issue #823):
+        // - `0xC000 + row_init` at entry commutes so `row_init` stays in `HL` (no `IX`),
+        // - outer loop contains nested inner `djnz` loops so `0x0050` is not over-hoisted,
+        // - outer-loop read-only params spilling at depth 1 never offload depth-2 `HL` cursors.
+        let mut f = VmirFunction::new(0, "fill_split_live_ptr", "fill_split_live_ptr");
+        let row_init = f.new_vreg(RegClass::Any16);
+        let h_p = f.new_vreg(RegClass::Any8);
+        let full_p = f.new_vreg(RegClass::Any8);
+        let trail_p = f.new_vreg(RegClass::Any8);
+        f.entry_params
+            .push((row_init, PhysLoc::Reg16(PhysReg16::HL)));
+        f.entry_params.push((h_p, PhysLoc::Reg8(PhysReg8::E)));
+        f.entry_params.push((full_p, PhysLoc::Reg8(PhysReg8::C)));
+        f.entry_params.push((trail_p, PhysLoc::Reg8(PhysReg8::B)));
+
+        let v_c000 = f.new_vreg(RegClass::Any16);
+        let row_base = f.new_vreg(RegClass::Ptr16);
+        let r_idx = f.new_vreg(RegClass::BcDe16);
+        let row = f.new_vreg(RegClass::Any16);
+        let r_cnt = f.new_vreg(RegClass::Any8);
+        let p = f.new_vreg(RegClass::Ptr16);
+        let x1 = f.new_vreg(RegClass::B8);
+        let x2 = f.new_vreg(RegClass::B8);
+        let a_cmp = f.new_vreg(RegClass::Acc8);
+        let row_tmp = f.new_vreg(RegClass::Ptr16);
+        let stride80 = f.new_vreg(RegClass::BcDe16);
+
+        f.blocks.push(VmirBlock {
+            id: VBlockId(0),
+            label: None,
+            insts: vec![
+                VmirInst::Const16 {
+                    dst: v_c000,
+                    val: SymExpr::Addr(0xC000),
+                },
+                VmirInst::Mov16 {
+                    dst: row_base,
+                    src: v_c000,
+                },
+                VmirInst::Mov16 {
+                    dst: r_idx,
+                    src: row_init,
+                },
+                VmirInst::Add16 {
+                    dst: row_base,
+                    lhs: row_base,
+                    rhs: r_idx,
+                },
+                VmirInst::Mov16 {
+                    dst: row,
+                    src: row_base,
+                },
+                VmirInst::Const8 { dst: r_cnt, val: 0 },
+            ],
+            term: VmirTerm::Jump(VBlockId(1)),
+        });
+        f.blocks.push(VmirBlock {
+            id: VBlockId(1),
+            label: None,
+            insts: vec![
+                VmirInst::Mov8 {
+                    dst: a_cmp,
+                    src: r_cnt,
+                },
+                VmirInst::Alu8 {
+                    op: AluOp8::Cp,
+                    dst: None,
+                    lhs: a_cmp,
+                    rhs: VOp8::VReg(h_p),
+                },
+            ],
+            term: VmirTerm::CondJump {
+                cond: Cond::C,
+                then_bb: VBlockId(2),
+                else_bb: VBlockId(7),
+            },
+        });
+        f.blocks.push(VmirBlock {
+            id: VBlockId(2),
+            label: None,
+            insts: vec![
+                VmirInst::Mov16 { dst: p, src: row },
+                VmirInst::Mov8 {
+                    dst: x1,
+                    src: full_p,
+                },
+            ],
+            term: VmirTerm::Jump(VBlockId(3)),
+        });
+        f.blocks.push(VmirBlock {
+            id: VBlockId(3),
+            label: None,
+            insts: vec![
+                VmirInst::VolatileBegin,
+                VmirInst::StoreInd8 {
+                    base: p,
+                    disp: 0,
+                    src: VOp8::Imm(0xFF),
+                },
+                VmirInst::VolatileEnd,
+                VmirInst::Inc16 { dst: p, src: p },
+            ],
+            term: VmirTerm::Djnz {
+                counter_in: x1,
+                counter_out: x1,
+                target: VBlockId(3),
+                fallthrough: VBlockId(4),
+            },
+        });
+        f.blocks.push(VmirBlock {
+            id: VBlockId(4),
+            label: None,
+            insts: vec![
+                VmirInst::VolatileBegin,
+                VmirInst::StoreInd8 {
+                    base: p,
+                    disp: 0,
+                    src: VOp8::Imm(0x55),
+                },
+                VmirInst::VolatileEnd,
+                VmirInst::Inc16 { dst: p, src: p },
+                VmirInst::Mov8 {
+                    dst: x2,
+                    src: trail_p,
+                },
+            ],
+            term: VmirTerm::Jump(VBlockId(5)),
+        });
+        f.blocks.push(VmirBlock {
+            id: VBlockId(5),
+            label: None,
+            insts: vec![
+                VmirInst::VolatileBegin,
+                VmirInst::StoreInd8 {
+                    base: p,
+                    disp: 0,
+                    src: VOp8::Imm(0xAA),
+                },
+                VmirInst::VolatileEnd,
+                VmirInst::Inc16 { dst: p, src: p },
+            ],
+            term: VmirTerm::Djnz {
+                counter_in: x2,
+                counter_out: x2,
+                target: VBlockId(5),
+                fallthrough: VBlockId(6),
+            },
+        });
+        f.blocks.push(VmirBlock {
+            id: VBlockId(6),
+            label: None,
+            insts: vec![
+                VmirInst::Mov16 {
+                    dst: row_tmp,
+                    src: row,
+                },
+                VmirInst::Const16 {
+                    dst: stride80,
+                    val: SymExpr::Addr(80),
+                },
+                VmirInst::Add16 {
+                    dst: row_tmp,
+                    lhs: row_tmp,
+                    rhs: stride80,
+                },
+                VmirInst::Mov16 {
+                    dst: row,
+                    src: row_tmp,
+                },
+                VmirInst::Inc8 {
+                    dst: r_cnt,
+                    src: r_cnt,
+                },
+            ],
+            term: VmirTerm::Jump(VBlockId(1)),
+        });
+        f.blocks.push(VmirBlock {
+            id: VBlockId(7),
+            label: None,
+            insts: Vec::new(),
+            term: VmirTerm::Ret {
+                cond: None,
+                vals: Vec::new(),
+            },
+        });
+
+        optimize_vmir_pre_alloc(&mut f, true);
+        let mut cfg = super::regalloc::RegAllocConfig::main_only(true, false);
+        cfg.save_ix_if_used = true;
+        cfg.save_iy_if_used = true;
+        super::regalloc::allocate_vregs(&mut f, &cfg).expect("alloc ok");
+        assert!(
+            !f.save_ix && !f.save_iy,
+            "issue #823 model must keep HL cursors without saving IX/IY: allocated={:?}",
+            f.allocated
+        );
+        assert_eq!(
+            f.allocated.get(&p),
+            Some(&PhysLoc::Reg16(PhysReg16::HL)),
+            "depth-2 volatile cursor must stay in HL"
         );
     }
 }

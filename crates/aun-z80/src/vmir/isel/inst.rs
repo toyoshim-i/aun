@@ -225,56 +225,7 @@ impl<'a> IselCtx<'a> {
                 if *elem_size == 0 {
                     return None;
                 }
-                let mut idx16 = if self.is_bound_32(*index) {
-                    self.materialize_pair32(*index, insts)?.0
-                } else {
-                    match *self.val_width.get(index)? {
-                        VRegWidth::W8 => {
-                            let lo = self.materialize_vreg(*index, insts)?;
-                            let hi = self.vmir.new_vreg(RegClass::Gpr8);
-                            insts.push(VmirInst::Const8 { dst: hi, val: 0 });
-                            let pair = self.vmir.new_vreg(RegClass::Gpr16);
-                            insts.push(VmirInst::PairJoin { dst: pair, hi, lo });
-                            pair
-                        }
-                        VRegWidth::W16 => self.materialize_vreg(*index, insts)?,
-                    }
-                };
-                if *elem_size > 1 {
-                    if elem_size.is_power_of_two() && *elem_size <= 16 {
-                        let shifts = elem_size.trailing_zeros();
-                        let tmp = self.vmir.new_vreg(RegClass::Hl16);
-                        insts.push(VmirInst::Mov16 {
-                            dst: tmp,
-                            src: idx16,
-                        });
-                        idx16 = tmp;
-                        for _ in 0..shifts {
-                            let next = self.vmir.new_vreg(RegClass::Hl16);
-                            insts.push(VmirInst::Add16 {
-                                dst: next,
-                                lhs: idx16,
-                                rhs: idx16,
-                            });
-                            idx16 = next;
-                        }
-                    } else {
-                        idx16 = self.emit_scale_index_non_pow2(idx16, *elem_size, insts)?;
-                    }
-                }
-                let vb = self.materialize_vreg(*base, insts)?;
-                let out = self.vmir.new_vreg(RegClass::Ptr16);
-                insts.push(VmirInst::Mov16 { dst: out, src: vb });
-                let r_idx = self.vmir.new_vreg(RegClass::BcDe16);
-                insts.push(VmirInst::Mov16 {
-                    dst: r_idx,
-                    src: idx16,
-                });
-                insts.push(VmirInst::Add16 {
-                    dst: out,
-                    lhs: out,
-                    rhs: r_idx,
-                });
+                let out = self.emit_dynamic_index_addr(*base, *index, *elem_size, *len, insts)?;
                 self.vals.insert(*dst, ValBinding::VReg(out));
                 Some(())
             }
@@ -362,12 +313,36 @@ impl<'a> IselCtx<'a> {
                 args,
             } => {
                 let ef = self.program.externs.get(*extern_fn as usize)?;
-                if args.len() != ef.params.len() {
+                if args.len() > ef.params.len() {
                     return None;
                 }
+                // Push SDCC `--sdcccall(1)` `"stack"` arguments right-to-left (callee-cleanup).
+                for (&av, (_, pty, preg)) in args.iter().zip(ef.params.iter()).rev() {
+                    if !preg.eq_ignore_ascii_case("stack") {
+                        continue;
+                    }
+                    if is_scalar_32(self.program, pty) {
+                        let (lo, hi) = self.materialize_pair32(av, insts)?;
+                        insts.push(VmirInst::Push16(hi));
+                        insts.push(VmirInst::Push16(lo));
+                    } else {
+                        match is_scalar_1_or_2(self.program, pty)? {
+                            VRegWidth::W8 => {
+                                let a = self.materialize_acc8(av, insts)?;
+                                insts.push(VmirInst::PushByte8(a));
+                            }
+                            VRegWidth::W16 => {
+                                let v = self.materialize_vreg(av, insts)?;
+                                insts.push(VmirInst::Push16(v));
+                            }
+                        }
+                    }
+                }
                 let mut v_args = Vec::with_capacity(args.len() + 1);
-                for (i, &av) in args.iter().enumerate() {
-                    let (_, ref pty, ref preg) = ef.params[i];
+                for (&av, (_, pty, preg)) in args.iter().zip(ef.params.iter()) {
+                    if preg.eq_ignore_ascii_case("stack") {
+                        continue;
+                    }
                     if is_scalar_32(self.program, pty) {
                         let (lo_loc, hi_loc) = parse_z80_pair32_locs(preg)?;
                         let (lo, hi) = self.materialize_pair32(av, insts)?;
@@ -420,29 +395,7 @@ impl<'a> IselCtx<'a> {
                 dst_addr,
                 src_addr,
                 len,
-            } => {
-                if *len == 0 {
-                    return Some(());
-                }
-                let src = self.materialize_vreg(*src_addr, insts)?;
-                let dst = self.materialize_vreg(*dst_addr, insts)?;
-                if *len == 1 {
-                    let tmp = self.vmir.new_vreg(RegClass::Acc8);
-                    insts.push(VmirInst::LoadInd8 {
-                        dst: tmp,
-                        base: src,
-                        disp: 0,
-                    });
-                    insts.push(VmirInst::StoreInd8 {
-                        base: dst,
-                        disp: 0,
-                        src: VOp8::VReg(tmp),
-                    });
-                    return Some(());
-                }
-                self.emit_ldir(src, dst, *len, insts);
-                Some(())
-            }
+            } => self.lower_mem_copy(*dst_addr, *src_addr, *len, insts),
             IrInst::MemSet { dst_addr, val, len } => {
                 if *len == 0 {
                     return Some(());
@@ -938,31 +891,17 @@ impl<'a> IselCtx<'a> {
             });
             return Some(dst);
         }
-        let idx16 = if self.is_bound_32(idx_val) {
-            self.materialize_pair32(idx_val, insts)?.0
-        } else {
-            match *self.val_width.get(&idx_val)? {
-                VRegWidth::W8 => {
-                    let lo = self.materialize_vreg(idx_val, insts)?;
-                    self.emit_ext8_to_16(lo, false, insts)
-                }
-                VRegWidth::W16 => self.materialize_vreg(idx_val, insts)?,
-            }
-        };
-        let scaled = if callee_ise.elem_size == 1 {
-            idx16
-        } else {
-            self.emit_scale_index_non_pow2(idx16, callee_ise.elem_size, insts)?
-        };
-        let out = self.vmir.new_vreg(RegClass::Ptr16);
-        insts.push(VmirInst::Const16 {
-            dst: out,
-            val: self.global_sym(callee_ise.global, callee_ise.base_offset as i16),
-        });
+        let scaled = self.emit_scale_index_val(
+            idx_val,
+            callee_ise.elem_size,
+            u32::from(callee_ise.len),
+            insts,
+        )?;
+        let out = self.sp_mov16(RegClass::Ptr16, scaled, insts);
         let rhs = self.vmir.new_vreg(RegClass::BcDe16);
-        insts.push(VmirInst::Mov16 {
+        insts.push(VmirInst::Const16 {
             dst: rhs,
-            src: scaled,
+            val: self.global_sym(callee_ise.global, callee_ise.base_offset as i16),
         });
         insts.push(VmirInst::Add16 {
             dst: out,
@@ -970,6 +909,38 @@ impl<'a> IselCtx<'a> {
             rhs,
         });
         Some(out)
+    }
+
+    pub(super) fn is_size_mode(&self) -> bool {
+        self.program.fn_opt_goal(self.func.id) == OptGoal::Size && self.func.cycle_budget.is_none()
+    }
+
+    pub(super) fn materialize_vreg_in_class(
+        &mut self,
+        vid: ValueId,
+        cls: RegClass,
+        insts: &mut Vec<VmirInst>,
+    ) -> Option<VReg> {
+        let sym = match self.vals.get(&vid)?.clone() {
+            ValBinding::Const16(w) => Some(SymExpr::Addr(w)),
+            ValBinding::GlobalAddr(gid, off) => Some(self.global_sym(gid, off)),
+            ValBinding::FnAddr(fid) => Some(SymExpr::Sym(z80_sym(
+                &self.program.functions.get(fid as usize)?.name,
+            ))),
+            ValBinding::FrameAddr(slot, offset) => {
+                let dst = self.vmir.new_vreg(cls);
+                insts.push(VmirInst::FrameAddr { dst, slot, offset });
+                return Some(dst);
+            }
+            _ => None,
+        };
+        if let Some(val) = sym {
+            let dst = self.vmir.new_vreg(cls);
+            insts.push(VmirInst::Const16 { dst, val });
+            return Some(dst);
+        }
+        let v = self.materialize_vreg(vid, insts)?;
+        Some(self.sp_mov16(cls, v, insts))
     }
 
     pub(super) fn emit_ldir(
@@ -1113,17 +1084,30 @@ impl<'a> IselCtx<'a> {
     ) -> VReg {
         match w {
             VRegWidth::W8 => {
-                // Load through Acc8 so `base` stays `Any16` (`BC`/`DE`/`HL`/`BC'`/`DE'`/`HL'`
-                // all work as 1B stream pointers via `ld a, (bc)` / `ld a, (de)` / `ld a, (hl)`).
-                let a = self.vmir.new_vreg(RegClass::Acc8);
-                emit_volatile(insts, volatile, |i| {
-                    i.push(VmirInst::LoadInd8 {
-                        dst: a,
-                        base,
-                        disp: 0,
+                if is_ptr_reg_class(self.vmir.vregs[base.0 as usize].class) {
+                    // `HL`/`HL'`/`IX`/`IY` directly support `ld r, (hl)` / `ld r, (ix/iy+0)` for any 8-bit reg.
+                    let res = self.vmir.new_vreg(RegClass::Any8);
+                    emit_volatile(insts, volatile, |i| {
+                        i.push(VmirInst::LoadInd8 {
+                            dst: res,
+                            base,
+                            disp: 0,
+                        });
                     });
-                });
-                self.emit_mov8_to(a, RegClass::Any8, insts)
+                    res
+                } else {
+                    // Load through Acc8 so `base` stays `Any16` (`BC`/`DE`/`HL`/`BC'`/`DE'`/`HL'`
+                    // all work as 1B stream pointers via `ld a, (bc)` / `ld a, (de)` / `ld a, (hl)`).
+                    let a = self.vmir.new_vreg(RegClass::Acc8);
+                    emit_volatile(insts, volatile, |i| {
+                        i.push(VmirInst::LoadInd8 {
+                            dst: a,
+                            base,
+                            disp: 0,
+                        });
+                    });
+                    self.emit_mov8_to(a, RegClass::Any8, insts)
+                }
             }
             VRegWidth::W16 => {
                 let lo = self.vmir.new_vreg(RegClass::Gpr8);
@@ -1224,11 +1208,16 @@ impl<'a> IselCtx<'a> {
         let base = self.materialize_vreg(addr, insts)?;
         match w {
             VRegWidth::W8 => {
-                // Store non-immediate values through `Acc8` so `base` stays `Any16`
-                // (`ld (bc), a` / `ld (de), a` / `ld (hl), a` in main or shadow banks).
-                let src = match self.vals.get(&val) {
-                    Some(ValBinding::Const8(b)) => VOp8::Imm(*b),
-                    _ => VOp8::VReg(self.materialize_acc8(val, insts)?),
+                let src = if is_ptr_reg_class(self.vmir.vregs[base.0 as usize].class) {
+                    // `HL`/`HL'`/`IX`/`IY` directly support `ld (hl), r` / `ld (ix/iy+0), r` for any 8-bit reg.
+                    self.materialize_vop8(val)?
+                } else {
+                    // Store non-immediate values through `Acc8` so `base` stays `Any16`
+                    // (`ld (bc), a` / `ld (de), a` / `ld (hl), a` in main or shadow banks).
+                    match self.vals.get(&val) {
+                        Some(ValBinding::Const8(b)) => VOp8::Imm(*b),
+                        _ => VOp8::VReg(self.materialize_acc8(val, insts)?),
+                    }
                 };
                 emit_volatile(insts, volatile, |i| {
                     i.push(VmirInst::StoreInd8 { base, disp: 0, src });
@@ -1438,7 +1427,7 @@ impl<'a> IselCtx<'a> {
             let a_sign = self.emit_sign_mask_acc8(src, insts);
             return self.emit_mov8_to(a_sign, RegClass::Any8, insts);
         }
-        if !signed && k >= 5 {
+        if !signed && k >= 4 {
             let mut cur = self.emit_mov8_to(src, RegClass::Acc8, insts);
             for _ in 0..(8 - k) {
                 let next = self.vmir.new_vreg(RegClass::Acc8);
@@ -1468,41 +1457,32 @@ impl<'a> IselCtx<'a> {
     pub(super) fn emit_const_shl16(&mut self, src: VReg, k: u8, insts: &mut Vec<VmirInst>) -> VReg {
         match k {
             0 => src,
-            1..=7 => {
-                let mut cur = self.vmir.new_vreg(RegClass::Hl16);
-                insts.push(VmirInst::Mov16 { dst: cur, src });
+            1..=6 => {
+                let mut cur = self.sp_mov16(RegClass::Hl16, src, insts);
                 for _ in 0..k {
-                    let next = self.vmir.new_vreg(RegClass::Hl16);
-                    insts.push(VmirInst::Add16 {
-                        dst: next,
-                        lhs: cur,
-                        rhs: cur,
-                    });
-                    cur = next;
+                    cur = self.sp_add16(RegClass::Hl16, cur, cur, insts);
                 }
                 cur
+            }
+            7 => {
+                let (hi, lo) = self.emit_pair_split(src, insts);
+                let a = self.emit_mov8_to(hi, RegClass::Acc8, insts);
+                insts.push(VmirInst::Rra { dst: a, src: a });
+                insts.push(VmirInst::Mov8 { dst: a, src: lo });
+                insts.push(VmirInst::Rra { dst: a, src: a });
+                let new_hi = self.emit_mov8_to(a, RegClass::Gpr8, insts);
+                insts.push(VmirInst::Const8 { dst: a, val: 0 });
+                insts.push(VmirInst::Rra { dst: a, src: a });
+                let new_lo = self.emit_mov8_to(a, RegClass::Gpr8, insts);
+                self.sp_pair_join(new_hi, new_lo, insts)
             }
             8..=15 => {
                 let (_, lo_old) = self.emit_pair_split(src, insts);
                 let new_hi = self.emit_const_shl8(lo_old, k - 8, insts);
-                let zero = self.vmir.new_vreg(RegClass::Gpr8);
-                insts.push(VmirInst::Const8 { dst: zero, val: 0 });
-                let out = self.vmir.new_vreg(RegClass::Gpr16);
-                insts.push(VmirInst::PairJoin {
-                    dst: out,
-                    hi: new_hi,
-                    lo: zero,
-                });
-                out
+                let zero = self.sp_const8(RegClass::Gpr8, 0, insts);
+                self.sp_pair_join(new_hi, zero, insts)
             }
-            _ => {
-                let z = self.vmir.new_vreg(RegClass::Any16);
-                insts.push(VmirInst::Const16 {
-                    dst: z,
-                    val: SymExpr::Addr(0),
-                });
-                z
-            }
+            _ => self.sp_const16(RegClass::Any16, 0, insts),
         }
     }
 
@@ -1513,80 +1493,92 @@ impl<'a> IselCtx<'a> {
         signed: bool,
         insts: &mut Vec<VmirInst>,
     ) -> VReg {
-        if k == 0 {
-            return src;
-        }
-        if k >= 16 && !signed {
-            let z = self.vmir.new_vreg(RegClass::Any16);
-            insts.push(VmirInst::Const16 {
-                dst: z,
-                val: SymExpr::Addr(0),
-            });
-            return z;
-        }
-        let (mut hi, mut lo) = self.emit_pair_split(src, insts);
-        if signed && k >= 15 {
-            let sign = self.emit_const_shr8(hi, 8, true, insts);
-            let out = self.vmir.new_vreg(RegClass::Gpr16);
-            insts.push(VmirInst::PairJoin {
-                dst: out,
-                hi: sign,
-                lo: sign,
-            });
-            return out;
-        }
-        if k >= 8 {
-            let shifted = self.emit_const_shr8(hi, k - 8, signed, insts);
-            return self.emit_ext8_to_16(shifted, signed, insts);
-        }
-        let hi_op = if signed { ShiftOp::Sra } else { ShiftOp::Srl };
-        if k <= 3 {
-            for _ in 0..k {
-                let next_hi = self.vmir.new_vreg(RegClass::Gpr8);
-                insts.push(VmirInst::Shift8 {
-                    op: hi_op,
-                    dst: next_hi,
-                    src: hi,
-                });
-                let next_lo = self.vmir.new_vreg(RegClass::Gpr8);
-                insts.push(VmirInst::Shift8 {
-                    op: ShiftOp::Rr,
-                    dst: next_lo,
-                    src: lo,
-                });
-                hi = next_hi;
-                lo = next_lo;
+        match k {
+            0 => src,
+            16.. if !signed => self.sp_const16(RegClass::Any16, 0, insts),
+            1..=3 => {
+                let (mut hi, mut lo) = self.emit_pair_split(src, insts);
+                let hi_op = if signed { ShiftOp::Sra } else { ShiftOp::Srl };
+                for _ in 0..k {
+                    let (nh, nl) = (
+                        self.vmir.new_vreg(RegClass::Gpr8),
+                        self.vmir.new_vreg(RegClass::Gpr8),
+                    );
+                    insts.push(VmirInst::Shift8 {
+                        op: hi_op,
+                        dst: nh,
+                        src: hi,
+                    });
+                    insts.push(VmirInst::Shift8 {
+                        op: ShiftOp::Rr,
+                        dst: nl,
+                        src: lo,
+                    });
+                    (hi, lo) = (nh, nl);
+                }
+                self.sp_pair_join(hi, lo, insts)
             }
-        } else {
-            let cnt = self.vmir.new_vreg(RegClass::B8);
-            insts.push(VmirInst::Const8 { dst: cnt, val: k });
-            let lp_bb = self.alloc_vbid();
-            let done_bb = self.alloc_vbid();
-            self.split_cur_block(insts, VmirTerm::Jump(lp_bb), lp_bb);
-            insts.push(VmirInst::Shift8 {
-                op: hi_op,
-                dst: hi,
-                src: hi,
-            });
-            insts.push(VmirInst::Shift8 {
-                op: ShiftOp::Rr,
-                dst: lo,
-                src: lo,
-            });
-            self.split_cur_block(
-                insts,
-                VmirTerm::Djnz {
-                    counter_in: cnt,
-                    counter_out: cnt,
-                    target: lp_bb,
-                    fallthrough: done_bb,
-                },
-                done_bb,
-            );
+            4..=6 => {
+                let mut hl = self.sp_mov16(RegClass::Hl16, src, insts);
+                // Flag-writing setup before `Add16` pins `AF` bank across the `Add16; Rla` chain.
+                let mut acc = if signed {
+                    let (hi0, _) = self.emit_pair_split(src, insts);
+                    self.emit_sign_mask_acc8(hi0, insts)
+                } else {
+                    let a0 = self.sp_const8(RegClass::Acc8, 0, insts);
+                    insts.push(VmirInst::Alu8 {
+                        op: AluOp8::Or,
+                        dst: None,
+                        lhs: a0,
+                        rhs: VOp8::VReg(a0),
+                    });
+                    a0
+                };
+                for _ in 0..(8 - k) {
+                    hl = self.sp_add16(RegClass::Hl16, hl, hl, insts);
+                    let next_acc = self.vmir.new_vreg(RegClass::Acc8);
+                    insts.push(VmirInst::Rla {
+                        dst: next_acc,
+                        src: acc,
+                    });
+                    acc = next_acc;
+                }
+                let (hi_after, _) = self.emit_pair_split(hl, insts);
+                let new_hi = self.emit_mov8_to(acc, RegClass::Gpr8, insts);
+                self.sp_pair_join(new_hi, hi_after, insts)
+            }
+            7 => {
+                let hl = self.sp_mov16(RegClass::Hl16, src, insts);
+                let a = self.sp_const8(RegClass::Acc8, 0, insts);
+                insts.push(VmirInst::Alu8 {
+                    op: AluOp8::Or,
+                    dst: None,
+                    lhs: a,
+                    rhs: VOp8::VReg(a),
+                });
+                let hl2 = self.sp_add16(RegClass::Hl16, hl, hl, insts);
+                let a_hi = if signed {
+                    self.emit_alu8_acc(AluOp8::Sbc, a, VOp8::VReg(a), insts)
+                } else {
+                    let r = self.vmir.new_vreg(RegClass::Acc8);
+                    insts.push(VmirInst::Rla { dst: r, src: a });
+                    r
+                };
+                let (hi_after, _) = self.emit_pair_split(hl2, insts);
+                let new_hi = self.emit_mov8_to(a_hi, RegClass::Gpr8, insts);
+                self.sp_pair_join(new_hi, hi_after, insts)
+            }
+            _ => {
+                let (hi, _) = self.emit_pair_split(src, insts);
+                if signed && k >= 15 {
+                    let sign_a = self.emit_sign_mask_acc8(hi, insts);
+                    let sign = self.emit_mov8_to(sign_a, RegClass::Gpr8, insts);
+                    return self.sp_pair_join(sign, sign, insts);
+                }
+                let shifted = self.emit_const_shr8(hi, k - 8, signed, insts);
+                self.emit_ext8_to_16(shifted, signed, insts)
+            }
         }
-        let out = self.vmir.new_vreg(RegClass::Gpr16);
-        insts.push(VmirInst::PairJoin { dst: out, hi, lo });
-        out
     }
 
     fn lower_cast(
@@ -2192,6 +2184,16 @@ impl<'a> IselCtx<'a> {
         };
         Some(self.emit_mov8_to(lo, RegClass::Fixed8(PhysReg8::C), insts))
     }
+}
+
+pub(super) fn is_ptr_reg_class(cls: RegClass) -> bool {
+    matches!(
+        cls,
+        RegClass::Hl16
+            | RegClass::Ptr16
+            | RegClass::Index16
+            | RegClass::Fixed16(PhysReg16::HL | PhysReg16::HLAlt | PhysReg16::IX | PhysReg16::IY)
+    )
 }
 
 fn emit_volatile(insts: &mut Vec<VmirInst>, volatile: bool, f: impl FnOnce(&mut Vec<VmirInst>)) {

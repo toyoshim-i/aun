@@ -2335,7 +2335,7 @@ fn z80_e2e_issue565_clamp_spring_d_branchless_lo0_cmp() {
         prog.opt_goal = goal;
         let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("z80 #565");
         assert!(
-            !out.asm_listing.contains("call __aun_cmp_s16") && out.asm_listing.contains("sbc a, h"),
+            !out.asm_listing.contains("call __aun_cmp_s16") && out.asm_listing.contains("sbc a, "),
             "issue #565 ({label}): stage_common_clamp_spring_d must not call __aun_cmp_s16:\n{}",
             out.asm_listing
         );

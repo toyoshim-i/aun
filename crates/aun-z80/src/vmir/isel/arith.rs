@@ -1,12 +1,24 @@
 //! Binary arithmetic, materialized comparison, and unary operator lowering for MIR -> VMIR.
 
 use super::*;
+use std::cell::Cell;
 
 const R_A: PhysLoc = PhysLoc::Reg8(PhysReg8::A);
 const R_E: PhysLoc = PhysLoc::Reg8(PhysReg8::E);
 const R_BC: PhysLoc = PhysLoc::Reg16(PhysReg16::BC);
 const R_DE: PhysLoc = PhysLoc::Reg16(PhysReg16::DE);
 const R_HL: PhysLoc = PhysLoc::Reg16(PhysReg16::HL);
+
+#[derive(Copy, Clone)]
+struct BinArgs {
+    dst: ValueId,
+    op: IrBinOp,
+    w: VRegWidth,
+    signed: bool,
+    frac_bits: u8,
+    lhs: ValueId,
+    rhs: ValueId,
+}
 
 impl<'a> IselCtx<'a> {
     fn const_val(&self, vid: ValueId, w: VRegWidth) -> Option<u16> {
@@ -22,6 +34,371 @@ impl<'a> IselCtx<'a> {
             VRegWidth::W8 => ValBinding::Const8(v as u8),
             VRegWidth::W16 => ValBinding::Const16(v),
         }
+    }
+
+    fn cur_mir_bb_idx(&self) -> usize {
+        self.cur_first_block
+            .as_ref()
+            .map_or(self.cur_vbid.0, |b| b.id.0) as usize
+    }
+
+    fn mir_def_inst(&self, vid: ValueId, budget: &Cell<usize>) -> Option<&'a IrInst> {
+        let cur = self.cur_mir_bb_idx();
+        let scan = |bi: usize| -> Option<&'a IrInst> {
+            for inst in self.func.blocks.get(bi)?.insts.iter().rev() {
+                let rem = budget.get();
+                if rem == 0 {
+                    return None;
+                }
+                budget.set(rem - 1);
+                if inst.dst() == Some(vid) {
+                    return Some(inst);
+                }
+            }
+            None
+        };
+        scan(cur)
+            .or_else(|| (cur != 0).then(|| scan(0)).flatten())
+            .or_else(|| {
+                (1..self.func.blocks.len())
+                    .rev()
+                    .find_map(|bi| (bi != cur && budget.get() > 0).then(|| scan(bi)).flatten())
+            })
+    }
+
+    fn possible_bits(&self, vid: ValueId) -> u16 {
+        self.possible_bits_inner(vid, 4, &Cell::new(256))
+    }
+
+    fn possible_bits_inner(&self, vid: ValueId, depth: u8, budget: &Cell<usize>) -> u16 {
+        match self.vals.get(&vid) {
+            Some(ValBinding::Const8(b)) => return u16::from(*b),
+            Some(ValBinding::Const16(w)) => return *w,
+            _ => {}
+        }
+        let wmask = if self.val_width.get(&vid) == Some(&VRegWidth::W8) {
+            0x00FF
+        } else {
+            0xFFFF
+        };
+        if depth == 0 || budget.get() == 0 {
+            return wmask;
+        }
+        let Some(inst) = self.mir_def_inst(vid, budget) else {
+            return wmask;
+        };
+        let get_c = |v| match self.vals.get(&v) {
+            Some(ValBinding::Const8(b)) => Some(i64::from(*b)),
+            Some(ValBinding::Const16(w)) => Some(i64::from(*w)),
+            Some(ValBinding::Const32(c)) => Some(i64::from(*c)),
+            _ => None,
+        };
+        let get_slot = |slot: SlotId, ty: &IrType| {
+            let mut mask = aun_ir::known_bits::type_possible_mask(self.program, ty)?;
+            if let Some((lo, hi)) = self.func.local_range(slot)
+                && lo >= 0
+                && hi <= 0xFFFF
+            {
+                mask &= aun_ir::known_bits::mask_up_to(hi as u16);
+            }
+            if mask > 0x000F
+                && !self.slot_frame.contains_key(&slot)
+                && (slot as usize) >= self.func.param_count
+                && self.func.blocks.len() <= 16
+                && budget.get() > 0
+            {
+                let (mut acc, mut any, mut ok) = (0u16, false, true);
+                'b: for bb in &self.func.blocks {
+                    for si in &bb.insts {
+                        let rem = budget.get();
+                        if rem == 0 {
+                            ok = false;
+                            break 'b;
+                        }
+                        budget.set(rem - 1);
+                        if let IrInst::StoreLocal { slot: s, val, .. } = si
+                            && *s == slot
+                        {
+                            any = true;
+                            acc |= self.possible_bits_inner(*val, depth - 1, budget);
+                        }
+                    }
+                }
+                if ok && any {
+                    mask &= acc;
+                }
+            }
+            Some(mask)
+        };
+        aun_ir::known_bits::eval_inst_possible_bits(
+            self.program,
+            inst,
+            &self.u8_bounded32,
+            get_c,
+            |v| self.possible_bits_inner(v, depth - 1, budget),
+            get_slot,
+        )
+        .unwrap_or(wmask)
+            & wmask
+    }
+
+    fn is_low_byte_only(&self, dst: ValueId) -> bool {
+        self.use_counts.get(&dst).copied() == Some(1)
+            && self
+                .func
+                .blocks
+                .get(self.cur_mir_bb_idx())
+                .is_some_and(|bb| {
+                    bb.insts.iter().take(256).any(|inst| {
+                        matches!(
+                            inst,
+                            IrInst::Cast {
+                                val,
+                                from_ty: IrType::Int(IntType::U16 | IntType::I16),
+                                to_ty: IrType::Int(IntType::U8 | IntType::I8),
+                                ..
+                            } if *val == dst
+                        )
+                    })
+                })
+    }
+
+    fn alu_op_of(op: IrBinOp) -> AluOp8 {
+        match op {
+            IrBinOp::Add => AluOp8::Add,
+            IrBinOp::Sub => AluOp8::Sub,
+            IrBinOp::BitAnd => AluOp8::And,
+            IrBinOp::BitOr => AluOp8::Or,
+            IrBinOp::BitXor => AluOp8::Xor,
+            _ => unreachable!(),
+        }
+    }
+
+    fn alloc_vbids<const N: usize>(&mut self) -> [VBlockId; N] {
+        std::array::from_fn(|_| self.alloc_vbid())
+    }
+
+    fn emit_alu8_flags(op: AluOp8, lhs: VReg, rhs: VOp8, insts: &mut Vec<VmirInst>) {
+        insts.push(VmirInst::Alu8 {
+            op,
+            dst: None,
+            lhs,
+            rhs,
+        });
+    }
+
+    fn emit_alu8_in(op: AluOp8, a: VReg, rhs: VOp8, insts: &mut Vec<VmirInst>) {
+        insts.push(VmirInst::Alu8 {
+            op,
+            dst: Some(a),
+            lhs: a,
+            rhs,
+        });
+    }
+
+    fn emit_bit(bit: u8, reg: VReg, insts: &mut Vec<VmirInst>) {
+        insts.push(VmirInst::Bit {
+            bit,
+            target: VOp8::VReg(reg),
+        });
+    }
+
+    fn emit_set_const(dst: VReg, w: VRegWidth, val: u16, insts: &mut Vec<VmirInst>) {
+        insts.push(match w {
+            VRegWidth::W8 => VmirInst::Const8 {
+                dst,
+                val: val as u8,
+            },
+            VRegWidth::W16 => VmirInst::Const16 {
+                dst,
+                val: SymExpr::Addr(val),
+            },
+        });
+    }
+
+    fn emit_add16_inplace(dst: VReg, rhs: VReg, insts: &mut Vec<VmirInst>) {
+        insts.push(VmirInst::Add16 { dst, lhs: dst, rhs });
+    }
+
+    fn emit_shl16(&mut self, vl: VReg, k: u8, insts: &mut Vec<VmirInst>) -> VReg {
+        self.emit_shift16_const(vl, IrBinOp::Shl, false, k, false, insts)
+    }
+
+    fn emit_sbc16_hl(&mut self, lhs: VReg, rhs: VReg, insts: &mut Vec<VmirInst>) -> VReg {
+        insts.push(VmirInst::ClearCarry);
+        let dst = self.vmir.new_vreg(RegClass::Hl16);
+        insts.push(VmirInst::SbcHl { dst, lhs, rhs });
+        dst
+    }
+
+    fn emit_add_neg_bias16(&mut self, hl: VReg, bias: u16, insts: &mut Vec<VmirInst>) {
+        let (h, _) = self.emit_pair_split(hl, insts);
+        Self::emit_bit(7, h, insts);
+        let [neg_bb, pos_bb] = self.alloc_vbids();
+        self.emit_cond_split(insts, Cond::Z, pos_bb, neg_bb, neg_bb);
+        if bias <= 3 {
+            for _ in 0..bias {
+                insts.push(VmirInst::Inc16 { dst: hl, src: hl });
+            }
+        } else {
+            let b_v = self.emit_const16(RegClass::BcDe16, bias, insts);
+            Self::emit_add16_inplace(hl, b_v, insts);
+        }
+        self.split_cur_block(insts, VmirTerm::Jump(pos_bb), pos_bb);
+    }
+
+    fn emit_neg_nonzero_inc16(
+        &mut self,
+        sign_byte: VReg,
+        nz_lhs: VReg,
+        nz_rhs: VReg,
+        out: VReg,
+        insts: &mut Vec<VmirInst>,
+    ) {
+        let [chk_bb, inc_bb, done_bb] = self.alloc_vbids();
+        Self::emit_bit(7, sign_byte, insts);
+        self.emit_cond_split(insts, Cond::Z, done_bb, chk_bb, chk_bb);
+        let a = self.emit_mov8(RegClass::Acc8, nz_lhs, insts);
+        let rhs = if nz_lhs == nz_rhs { a } else { nz_rhs };
+        Self::emit_alu8_flags(AluOp8::Or, a, VOp8::VReg(rhs), insts);
+        self.emit_cond_split(insts, Cond::Z, done_bb, inc_bb, inc_bb);
+        insts.push(VmirInst::Inc16 { dst: out, src: out });
+        self.split_cur_block(insts, VmirTerm::Jump(done_bb), done_bb);
+    }
+
+    fn emit_shift_left_bytes(&mut self, bytes: &[VReg], n: u8, insts: &mut Vec<VmirInst>) {
+        let step = |insts: &mut Vec<VmirInst>| {
+            for (i, &v) in bytes.iter().enumerate() {
+                let op = if i == 0 { ShiftOp::Sla } else { ShiftOp::Rl };
+                insts.push(VmirInst::Shift8 { op, dst: v, src: v });
+            }
+        };
+        if n == 1 {
+            step(insts);
+        } else {
+            let cnt_b = self.emit_const8(RegClass::B8, n, insts);
+            let [lp_bb, done_bb] = self.alloc_vbids();
+            self.split_cur_block(insts, VmirTerm::Jump(lp_bb), lp_bb);
+            step(insts);
+            self.emit_djnz_split(insts, cnt_b, lp_bb, done_bb);
+        }
+    }
+
+    fn eval_const_shift(w: VRegWidth, op: IrBinOp, signed: bool, x: u16, amt: u8) -> u16 {
+        let bits = if w == VRegWidth::W8 { 8 } else { 16 };
+        if amt >= bits {
+            return match (op, signed, w) {
+                (IrBinOp::Shr, true, VRegWidth::W8) if (x as u8 as i8) < 0 => 0xFF,
+                (IrBinOp::Shr, true, VRegWidth::W16) if (x as i16) < 0 => 0xFFFF,
+                _ => 0,
+            };
+        }
+        match (op, signed, w) {
+            (IrBinOp::Shl, _, VRegWidth::W8) => u16::from((x as u8) << amt),
+            (IrBinOp::Shr, true, VRegWidth::W8) => u16::from(((x as u8 as i8) >> amt) as u8),
+            (IrBinOp::Shr, false, VRegWidth::W8) => u16::from((x as u8) >> amt),
+            (IrBinOp::Shl, _, VRegWidth::W16) => x << amt,
+            (IrBinOp::Shr, true, VRegWidth::W16) => ((x as i16) >> amt) as u16,
+            (IrBinOp::Shr, false, VRegWidth::W16) => x >> amt,
+            _ => unreachable!(),
+        }
+    }
+
+    fn emit_ext_byte_gpr8(
+        &mut self,
+        sign_src: VReg,
+        signed: bool,
+        insts: &mut Vec<VmirInst>,
+    ) -> VReg {
+        if signed {
+            let m = self.emit_sign_mask_acc8(sign_src, insts);
+            self.emit_mov8(RegClass::Gpr8, m, insts)
+        } else {
+            self.emit_const8(RegClass::Gpr8, 0, insts)
+        }
+    }
+
+    fn rt1(
+        &mut self,
+        target: &str,
+        args: &[(VReg, PhysLoc)],
+        ret_loc: PhysLoc,
+        clobbers: RegMask,
+        insts: &mut Vec<VmirInst>,
+    ) -> VReg {
+        let cls = match ret_loc {
+            PhysLoc::Reg8(_) => RegClass::Any8,
+            _ => RegClass::Any16,
+        };
+        let out = self.vmir.new_vreg(cls);
+        Self::emit_rt_call(target, args, &[(out, ret_loc)], clobbers, insts);
+        out
+    }
+
+    fn rt_main(
+        &mut self,
+        target: &str,
+        args: &[(VReg, PhysLoc)],
+        ret_loc: PhysLoc,
+        insts: &mut Vec<VmirInst>,
+    ) -> VReg {
+        self.rt1(target, args, ret_loc, RegMask::MAIN_CALLER_SAVED, insts)
+    }
+
+    fn try_fold_fixed_mul_pow2(
+        &mut self,
+        a: BinArgs,
+        insts: &mut Vec<VmirInst>,
+    ) -> Option<Option<ValBinding>> {
+        let is_p2 = |c: u16| {
+            let pos = !a.signed
+                || if a.w == VRegWidth::W8 {
+                    (c as u8 as i8) > 0
+                } else {
+                    (c as i16) > 0
+                };
+            c == 0 || (pos && c.is_power_of_two())
+        };
+        let Some((xv, c)) = self
+            .const_val(a.rhs, a.w)
+            .filter(|&c| is_p2(c))
+            .map(|c| (a.lhs, c))
+            .or_else(|| {
+                self.const_val(a.lhs, a.w)
+                    .filter(|&c| is_p2(c))
+                    .map(|c| (a.rhs, c))
+            })
+        else {
+            return Some(None);
+        };
+        if c == 0 {
+            return Some(Some(Self::const_binding(a.w, 0)));
+        }
+        let p = c.trailing_zeros() as u8;
+        let b = if p == a.frac_bits {
+            self.vals.get(&xv)?.clone()
+        } else {
+            let (sop, amt) = if p < a.frac_bits {
+                (IrBinOp::Shr, a.frac_bits - p)
+            } else {
+                (IrBinOp::Shl, p - a.frac_bits)
+            };
+            match a.w {
+                VRegWidth::W8 => self.emit_shift8_const(xv, sop, a.signed, amt, insts)?,
+                VRegWidth::W16 => {
+                    let vx = self.materialize_vreg(xv, insts)?;
+                    ValBinding::VReg(self.emit_shift16_const(
+                        vx,
+                        sop,
+                        a.signed && sop == IrBinOp::Shr,
+                        amt,
+                        false,
+                        insts,
+                    ))
+                }
+            }
+        };
+        Some(Some(b))
     }
 
     fn emit_alu8(&mut self, op: AluOp8, lhs: VReg, rhs: VOp8, insts: &mut Vec<VmirInst>) -> VReg {
@@ -119,7 +496,7 @@ impl<'a> IselCtx<'a> {
         mut a: VReg,
         right: bool,
         rots: u8,
-        mask: u8,
+        mask: Option<u8>,
         insts: &mut Vec<VmirInst>,
     ) -> VReg {
         for _ in 0..rots {
@@ -131,7 +508,10 @@ impl<'a> IselCtx<'a> {
             });
             a = next;
         }
-        self.emit_alu8(AluOp8::And, a, VOp8::Imm(mask), insts)
+        match mask {
+            Some(m) => self.emit_alu8(AluOp8::And, a, VOp8::Imm(m), insts),
+            None => a,
+        }
     }
 
     fn emit_cond_split(
@@ -190,29 +570,21 @@ impl<'a> IselCtx<'a> {
     ) -> Option<(VReg, VBlockId, VBlockId)> {
         let cnt_a = self.materialize_shift_count_acc8(rhs, insts)?;
         let cnt_b = self.emit_mov8(RegClass::B8, cnt_a, insts);
-        insts.push(VmirInst::Alu8 {
-            op: AluOp8::Or,
-            dst: None,
-            lhs: cnt_a,
-            rhs: VOp8::VReg(cnt_a),
-        });
-        let lp_bb = self.alloc_vbid();
-        let done_bb = self.alloc_vbid();
+        Self::emit_alu8_flags(AluOp8::Or, cnt_a, VOp8::VReg(cnt_a), insts);
+        let (lp_bb, done_bb) = (self.alloc_vbid(), self.alloc_vbid());
         self.emit_cond_split(insts, Cond::Z, done_bb, lp_bb, lp_bb);
         Some((cnt_b, lp_bb, done_bb))
     }
 
     fn emit_neg16(&mut self, v: VReg, insts: &mut Vec<VmirInst>) -> VReg {
-        let zero = self.emit_const16(RegClass::Hl16, 0, insts);
-        let rhs = self.emit_mov16(RegClass::BcDe16, v, insts);
-        insts.push(VmirInst::ClearCarry);
-        let out = self.vmir.new_vreg(RegClass::Hl16);
-        insts.push(VmirInst::SbcHl {
-            dst: out,
-            lhs: zero,
-            rhs,
-        });
-        out
+        let (h, l) = self.emit_pair_split(v, insts);
+        let a0 = self.emit_const8(RegClass::Acc8, 0, insts);
+        let a1 = self.emit_alu8(AluOp8::Sub, a0, VOp8::VReg(l), insts);
+        let l2 = self.emit_mov8(RegClass::Gpr8, a1, insts);
+        let a2 = self.emit_alu8(AluOp8::Sbc, a1, VOp8::VReg(a1), insts);
+        let a3 = self.emit_alu8(AluOp8::Sub, a2, VOp8::VReg(h), insts);
+        let h2 = self.emit_mov8(RegClass::Gpr8, a3, insts);
+        self.emit_pair_join(h2, l2, insts)
     }
 
     fn extend_val8_to_16(
@@ -231,12 +603,7 @@ impl<'a> IselCtx<'a> {
         }
         let v = self.materialize_vreg(vid, insts)?;
         let lo = self.emit_mov8(RegClass::Gpr8, v, insts);
-        let hi = if signed {
-            let m = self.emit_sign_mask_acc8(lo, insts);
-            self.emit_mov8(RegClass::Gpr8, m, insts)
-        } else {
-            self.emit_const8(RegClass::Gpr8, 0, insts)
-        };
+        let hi = self.emit_ext_byte_gpr8(lo, signed, insts);
         Some(self.emit_pair_join(hi, lo, insts))
     }
 
@@ -301,235 +668,292 @@ impl<'a> IselCtx<'a> {
         let w = is_scalar_1_or_2(self.program, ty)?;
         let signed = is_signed_int(ty);
         self.val_width.insert(dst, w);
-
-        if mode == ArithMode::Saturating {
-            return match op {
-                IrBinOp::Add | IrBinOp::Sub => {
-                    self.lower_saturating_add_sub(dst, op, w, signed, lhs, rhs, insts)
-                }
-                IrBinOp::Mul => {
-                    self.lower_saturating_mul(dst, w, signed, frac_bits, lhs, rhs, insts)
-                }
-                _ => None,
-            };
-        }
-        if frac_bits > 0 && matches!(op, IrBinOp::Mul | IrBinOp::MulFixedTrunc | IrBinOp::Div) {
-            return match w {
-                VRegWidth::W8 => {
-                    self.lower_fixed8_mul_div(dst, op, signed, frac_bits, lhs, rhs, insts)
-                }
-                VRegWidth::W16 => {
-                    self.lower_fixed16_mul_div(dst, op, signed, frac_bits, lhs, rhs, insts)
-                }
-            };
-        }
+        let mut a = BinArgs {
+            dst,
+            op,
+            w,
+            signed,
+            frac_bits,
+            lhs,
+            rhs,
+        };
 
         let is_comm = matches!(
             op,
             IrBinOp::Add | IrBinOp::Mul | IrBinOp::BitAnd | IrBinOp::BitOr | IrBinOp::BitXor
         );
-        match w {
-            VRegWidth::W8 => {
-                let (lhs, rhs) = if is_comm
-                    && self.const_val(lhs, w).is_some()
-                    && self.const_val(rhs, w).is_none()
-                {
-                    (rhs, lhs)
-                } else if is_comm
-                    && self.const_val(lhs, w).is_none()
-                    && self.const_val(rhs, w).is_none()
-                    && let Some(&ValBinding::VReg(rv)) = self.vals.get(&rhs)
-                    && matches!(
-                        insts.last(),
-                        Some(VmirInst::Mov8 { dst: md, src: ms })
-                            if *md == rv && self.vmir.vregs[ms.0 as usize].class == RegClass::Acc8
-                    )
-                {
-                    (rhs, lhs)
-                } else {
-                    (lhs, rhs)
-                };
-                if matches!(op, IrBinOp::Add | IrBinOp::Sub) && self.const_val(rhs, w) == Some(1) {
-                    let vl = self.materialize_vreg(lhs, insts)?;
-                    let out = self.vmir.new_vreg(RegClass::Any8);
-                    insts.push(if op == IrBinOp::Add {
-                        VmirInst::Inc8 { dst: out, src: vl }
+        let b = if mode == ArithMode::Saturating {
+            match op {
+                IrBinOp::Add | IrBinOp::Sub => self.lower_saturating_add_sub(a, insts)?,
+                IrBinOp::Mul => self.lower_saturating_mul(a, insts)?,
+                _ => return None,
+            }
+        } else if frac_bits > 0
+            && matches!(op, IrBinOp::Mul | IrBinOp::MulFixedTrunc | IrBinOp::Div)
+        {
+            match w {
+                VRegWidth::W8 => self.lower_fixed8_mul_div(a, insts)?,
+                VRegWidth::W16 => self.lower_fixed16_mul_div(a, insts)?,
+            }
+        } else {
+            let swap = is_comm
+                && ((self.const_val(lhs, w).is_some() && self.const_val(rhs, w).is_none())
+                    || (w == VRegWidth::W8
+                        && self.const_val(lhs, w).is_none()
+                        && self.const_val(rhs, w).is_none()
+                        && matches!(
+                            (self.vals.get(&rhs), insts.last()),
+                            (Some(&ValBinding::VReg(rv)), Some(VmirInst::Mov8 { dst: md, src: ms }))
+                                if *md == rv && self.vmir.vregs[ms.0 as usize].class == RegClass::Acc8
+                        )));
+            if swap {
+                std::mem::swap(&mut a.lhs, &mut a.rhs);
+            }
+            match w {
+                VRegWidth::W8 => {
+                    if matches!(op, IrBinOp::Add | IrBinOp::Sub)
+                        && self.const_val(a.rhs, w) == Some(1)
+                    {
+                        let vl = self.materialize_vreg(a.lhs, insts)?;
+                        let out = self.vmir.new_vreg(RegClass::Any8);
+                        insts.push(if op == IrBinOp::Add {
+                            VmirInst::Inc8 { dst: out, src: vl }
+                        } else {
+                            VmirInst::Dec8 { dst: out, src: vl }
+                        });
+                        ValBinding::VReg(out)
+                    } else if let Some(m) = self.const_val(a.rhs, w).map(|v| v as u8)
+                        && ((op == IrBinOp::BitOr && m.is_power_of_two())
+                            || (op == IrBinOp::BitAnd && (!m).is_power_of_two()))
+                    {
+                        let vl = self.materialize_vreg(a.lhs, insts)?;
+                        let out = self.vmir.new_vreg(RegClass::Any8);
+                        insts.push(if op == IrBinOp::BitOr {
+                            VmirInst::Set {
+                                bit: m.trailing_zeros() as u8,
+                                dst: out,
+                                src: vl,
+                            }
+                        } else {
+                            VmirInst::Res {
+                                bit: (!m).trailing_zeros() as u8,
+                                dst: out,
+                                src: vl,
+                            }
+                        });
+                        ValBinding::VReg(out)
                     } else {
-                        VmirInst::Dec8 { dst: out, src: vl }
-                    });
-                    self.vals.insert(dst, ValBinding::VReg(out));
-                    return Some(());
-                }
-                if op == IrBinOp::BitOr
-                    && let Some(m) = self.const_val(rhs, w).map(|v| v as u8)
-                    && m.is_power_of_two()
-                {
-                    let vl = self.materialize_vreg(lhs, insts)?;
-                    let out = self.vmir.new_vreg(RegClass::Any8);
-                    insts.push(VmirInst::Set {
-                        bit: m.trailing_zeros() as u8,
-                        dst: out,
-                        src: vl,
-                    });
-                    self.vals.insert(dst, ValBinding::VReg(out));
-                    return Some(());
-                }
-                if op == IrBinOp::BitAnd
-                    && let Some(m) = self.const_val(rhs, w).map(|v| v as u8)
-                    && (!m).is_power_of_two()
-                {
-                    let vl = self.materialize_vreg(lhs, insts)?;
-                    let out = self.vmir.new_vreg(RegClass::Any8);
-                    insts.push(VmirInst::Res {
-                        bit: (!m).trailing_zeros() as u8,
-                        dst: out,
-                        src: vl,
-                    });
-                    self.vals.insert(dst, ValBinding::VReg(out));
-                    return Some(());
-                }
-                match op {
-                    IrBinOp::Mul => self.lower_mul8(dst, lhs, rhs, insts),
-                    IrBinOp::Div | IrBinOp::Rem => {
-                        self.lower_divrem(dst, op, w, signed, lhs, rhs, insts)
+                        match op {
+                            IrBinOp::Mul => self.lower_mul8(a, insts)?,
+                            IrBinOp::Div | IrBinOp::Rem => self.lower_divrem(a, insts)?,
+                            IrBinOp::Shl | IrBinOp::Shr => self.lower_shift8(a, insts)?,
+                            IrBinOp::Add
+                            | IrBinOp::Sub
+                            | IrBinOp::BitAnd
+                            | IrBinOp::BitOr
+                            | IrBinOp::BitXor => {
+                                let acc = self.materialize_acc8(a.lhs, insts)?;
+                                let r = self.materialize_vop8(a.rhs)?;
+                                let a_out = self.emit_alu8(Self::alu_op_of(op), acc, r, insts);
+                                ValBinding::VReg(self.emit_mov8(RegClass::Any8, a_out, insts))
+                            }
+                            _ => return None,
+                        }
                     }
-                    IrBinOp::Shl | IrBinOp::Shr => {
-                        self.lower_shift8(dst, op, signed, lhs, rhs, insts)
+                }
+                VRegWidth::W16 => {
+                    if matches!(op, IrBinOp::Add | IrBinOp::Sub)
+                        && let Some(k @ 1..=3) = self.const_val(a.rhs, w)
+                    {
+                        let mut cur = self.materialize_vreg(a.lhs, insts)?;
+                        for _ in 0..k {
+                            let next = self.vmir.new_vreg(RegClass::Any16);
+                            insts.push(if op == IrBinOp::Add {
+                                VmirInst::Inc16 {
+                                    dst: next,
+                                    src: cur,
+                                }
+                            } else {
+                                VmirInst::Dec16 {
+                                    dst: next,
+                                    src: cur,
+                                }
+                            });
+                            cur = next;
+                        }
+                        ValBinding::VReg(cur)
+                    } else {
+                        match op {
+                            IrBinOp::Mul => self.lower_mul16(a, insts)?,
+                            IrBinOp::Div | IrBinOp::Rem => self.lower_divrem(a, insts)?,
+                            IrBinOp::Shl | IrBinOp::Shr => self.lower_shift16(a, insts)?,
+                            IrBinOp::Add => {
+                                if let Some(k) = self.const_val(a.rhs, w) {
+                                    let v = self.materialize_vreg(a.lhs, insts)?;
+                                    ValBinding::VReg(self.emit_ptr_add_const(v, k, insts))
+                                } else {
+                                    let (vl, vr) = (
+                                        self.materialize_vreg(a.lhs, insts)?,
+                                        self.materialize_vreg(a.rhs, insts)?,
+                                    );
+                                    let out = self.emit_mov16(RegClass::Ptr16, vl, insts);
+                                    let rv = if vl == vr {
+                                        out
+                                    } else {
+                                        self.emit_mov16(RegClass::BcDe16, vr, insts)
+                                    };
+                                    Self::emit_add16_inplace(out, rv, insts);
+                                    ValBinding::VReg(out)
+                                }
+                            }
+                            IrBinOp::Sub => {
+                                if let (Some(cl), Some(cr)) =
+                                    (self.const_val(a.lhs, w), self.const_val(a.rhs, w))
+                                {
+                                    ValBinding::Const16(cl.wrapping_sub(cr))
+                                } else if self.const_val(a.lhs, w) == Some(0) {
+                                    let vr = self.materialize_vreg(a.rhs, insts)?;
+                                    ValBinding::VReg(self.emit_neg16(vr, insts))
+                                } else {
+                                    let (vl, vr) = (
+                                        self.materialize_vreg(a.lhs, insts)?,
+                                        self.materialize_vreg(a.rhs, insts)?,
+                                    );
+                                    let hl = self.emit_mov16(RegClass::Hl16, vl, insts);
+                                    let rv = if vl == vr {
+                                        hl
+                                    } else {
+                                        self.emit_mov16(RegClass::BcDe16, vr, insts)
+                                    };
+                                    ValBinding::VReg(self.emit_sbc16_hl(hl, rv, insts))
+                                }
+                            }
+                            IrBinOp::BitAnd | IrBinOp::BitOr | IrBinOp::BitXor => {
+                                self.lower_bitop16(a, insts)?
+                            }
+                            _ => return None,
+                        }
                     }
-                    IrBinOp::Add
-                    | IrBinOp::Sub
-                    | IrBinOp::BitAnd
-                    | IrBinOp::BitOr
-                    | IrBinOp::BitXor => {
-                        let alu = match op {
-                            IrBinOp::Add => AluOp8::Add,
-                            IrBinOp::Sub => AluOp8::Sub,
-                            IrBinOp::BitAnd => AluOp8::And,
-                            IrBinOp::BitOr => AluOp8::Or,
-                            IrBinOp::BitXor => AluOp8::Xor,
-                            _ => unreachable!(),
-                        };
-                        let a = self.materialize_acc8(lhs, insts)?;
-                        let r = self.materialize_vop8(rhs)?;
-                        let a_out = self.emit_alu8(alu, a, r, insts);
-                        let out = self.emit_mov8(RegClass::Any8, a_out, insts);
-                        self.vals.insert(dst, ValBinding::VReg(out));
-                        Some(())
-                    }
-                    _ => None,
                 }
             }
-            VRegWidth::W16 => {
-                let (lhs, rhs) = if is_comm
-                    && self.const_val(lhs, w).is_some()
-                    && self.const_val(rhs, w).is_none()
-                {
-                    (rhs, lhs)
-                } else {
-                    (lhs, rhs)
-                };
-                if matches!(op, IrBinOp::Add | IrBinOp::Sub)
-                    && let Some(k @ 1..=3) = self.const_val(rhs, w)
-                {
-                    let mut cur = self.materialize_vreg(lhs, insts)?;
-                    for _ in 0..k {
-                        let next = self.vmir.new_vreg(RegClass::Any16);
-                        insts.push(if op == IrBinOp::Add {
-                            VmirInst::Inc16 {
-                                dst: next,
-                                src: cur,
-                            }
-                        } else {
-                            VmirInst::Dec16 {
-                                dst: next,
-                                src: cur,
-                            }
-                        });
-                        cur = next;
-                    }
-                    self.vals.insert(dst, ValBinding::VReg(cur));
-                    return Some(());
-                }
-                match op {
-                    IrBinOp::Mul => self.lower_mul16(dst, lhs, rhs, insts),
-                    IrBinOp::Div | IrBinOp::Rem => {
-                        self.lower_divrem(dst, op, w, signed, lhs, rhs, insts)
-                    }
-                    IrBinOp::Shl | IrBinOp::Shr => {
-                        self.lower_shift16(dst, op, signed, lhs, rhs, insts)
-                    }
-                    IrBinOp::Add => {
-                        if let Some(k) = self.const_val(rhs, w) {
-                            let vl = self.materialize_vreg(lhs, insts)?;
-                            let out = self.emit_ptr_add_const(vl, k, insts);
-                            self.vals.insert(dst, ValBinding::VReg(out));
-                            return Some(());
-                        }
-                        if let Some(k) = self.const_val(lhs, w) {
-                            let vr = self.materialize_vreg(rhs, insts)?;
-                            let out = self.emit_ptr_add_const(vr, k, insts);
-                            self.vals.insert(dst, ValBinding::VReg(out));
-                            return Some(());
-                        }
-                        let vl = self.materialize_vreg(lhs, insts)?;
-                        let vr = self.materialize_vreg(rhs, insts)?;
-                        let out = self.emit_mov16(RegClass::Ptr16, vl, insts);
-                        let rhs_v = if vl == vr {
-                            out
-                        } else {
-                            self.emit_mov16(RegClass::BcDe16, vr, insts)
-                        };
-                        insts.push(VmirInst::Add16 {
-                            dst: out,
-                            lhs: out,
-                            rhs: rhs_v,
-                        });
-                        self.vals.insert(dst, ValBinding::VReg(out));
-                        Some(())
-                    }
-                    IrBinOp::Sub => {
-                        let vl = self.materialize_vreg(lhs, insts)?;
-                        let vr = self.materialize_vreg(rhs, insts)?;
-                        let out = self.emit_mov16(RegClass::Hl16, vl, insts);
-                        let rhs_v = if vl == vr {
-                            out
-                        } else {
-                            self.emit_mov16(RegClass::BcDe16, vr, insts)
-                        };
-                        insts.push(VmirInst::ClearCarry);
-                        insts.push(VmirInst::SbcHl {
-                            dst: out,
-                            lhs: out,
-                            rhs: rhs_v,
-                        });
-                        self.vals.insert(dst, ValBinding::VReg(out));
-                        Some(())
-                    }
-                    IrBinOp::BitAnd | IrBinOp::BitOr | IrBinOp::BitXor => {
-                        let alu = match op {
-                            IrBinOp::BitAnd => AluOp8::And,
-                            IrBinOp::BitOr => AluOp8::Or,
-                            IrBinOp::BitXor => AluOp8::Xor,
-                            _ => unreachable!(),
-                        };
-                        let vl = self.materialize_vreg(lhs, insts)?;
-                        let vr = self.materialize_vreg(rhs, insts)?;
-                        let (lh, ll) = self.emit_pair_split(vl, insts);
-                        let (rh, rl) = self.emit_pair_split(vr, insts);
-                        let a_lo = self.emit_mov8(RegClass::Acc8, ll, insts);
-                        let r_lo = self.emit_alu8(alu, a_lo, VOp8::VReg(rl), insts);
-                        let o_lo = self.emit_mov8(RegClass::Gpr8, r_lo, insts);
-                        let a_hi = self.emit_mov8(RegClass::Acc8, lh, insts);
-                        let r_hi = self.emit_alu8(alu, a_hi, VOp8::VReg(rh), insts);
-                        let o_hi = self.emit_mov8(RegClass::Gpr8, r_hi, insts);
-                        let out = self.emit_pair_join(o_hi, o_lo, insts);
-                        self.vals.insert(dst, ValBinding::VReg(out));
-                        Some(())
-                    }
-                    _ => None,
-                }
+        };
+        self.vals.insert(dst, b);
+        Some(())
+    }
+
+    fn emit_bitop8_const(
+        &mut self,
+        b: VReg,
+        is_zero: bool,
+        op: IrBinOp,
+        imm: u8,
+        insts: &mut Vec<VmirInst>,
+    ) -> VReg {
+        if is_zero {
+            return match (op, imm) {
+                (IrBinOp::BitAnd, _) | (IrBinOp::BitOr | IrBinOp::BitXor, 0) => b,
+                _ => self.emit_const8(RegClass::Gpr8, imm, insts),
+            };
+        }
+        match (op, imm) {
+            (IrBinOp::BitAnd, 0xFF) | (IrBinOp::BitOr | IrBinOp::BitXor, 0x00) => b,
+            (IrBinOp::BitAnd, 0x00) => self.emit_const8(RegClass::Gpr8, 0, insts),
+            (IrBinOp::BitOr, 0xFF) => self.emit_const8(RegClass::Gpr8, 0xFF, insts),
+            (IrBinOp::BitAnd, m) if (!m).is_power_of_two() => {
+                let dst = self.vmir.new_vreg(RegClass::Gpr8);
+                insts.push(VmirInst::Res {
+                    bit: (!m).trailing_zeros() as u8,
+                    dst,
+                    src: b,
+                });
+                dst
+            }
+            (IrBinOp::BitOr, m) if m.is_power_of_two() => {
+                let dst = self.vmir.new_vreg(RegClass::Gpr8);
+                insts.push(VmirInst::Set {
+                    bit: m.trailing_zeros() as u8,
+                    dst,
+                    src: b,
+                });
+                dst
+            }
+            (IrBinOp::BitXor, 0xFF) => {
+                let a = self.emit_mov8(RegClass::Acc8, b, insts);
+                let c = self.emit_cpl_acc8(a, insts);
+                self.emit_mov8(RegClass::Gpr8, c, insts)
+            }
+            _ => {
+                let a = self.emit_mov8(RegClass::Acc8, b, insts);
+                let r = self.emit_alu8(Self::alu_op_of(op), a, VOp8::Imm(imm), insts);
+                self.emit_mov8(RegClass::Gpr8, r, insts)
             }
         }
+    }
+
+    fn lower_bitop16(&mut self, a: BinArgs, insts: &mut Vec<VmirInst>) -> Option<ValBinding> {
+        let (op, lhs, rhs) = (a.op, a.lhs, a.rhs);
+        if let (Some(cl), Some(cr)) = (
+            self.const_val(lhs, VRegWidth::W16),
+            self.const_val(rhs, VRegWidth::W16),
+        ) {
+            return Some(ValBinding::Const16(match op {
+                IrBinOp::BitAnd => cl & cr,
+                IrBinOp::BitOr => cl | cr,
+                _ => cl ^ cr,
+            }));
+        }
+        let l_bits = self.possible_bits(lhs);
+        if let Some(k) = self.const_val(rhs, VRegWidth::W16) {
+            if (op == IrBinOp::BitAnd && (l_bits & k) == 0) || (op == IrBinOp::BitOr && k == 0xFFFF)
+            {
+                return Some(ValBinding::Const16(if op == IrBinOp::BitAnd {
+                    0
+                } else {
+                    0xFFFF
+                }));
+            }
+            if (op == IrBinOp::BitAnd && (l_bits & !k) == 0) || (op != IrBinOp::BitAnd && k == 0) {
+                return self.vals.get(&lhs).cloned();
+            }
+            let vl = self.materialize_vreg(lhs, insts)?;
+            let (lh, ll) = self.emit_pair_split(vl, insts);
+            let o_lo = self.emit_bitop8_const(ll, (l_bits & 0xFF) == 0, op, k as u8, insts);
+            let o_hi =
+                self.emit_bitop8_const(lh, (l_bits & 0xFF00) == 0, op, (k >> 8) as u8, insts);
+            return Some(ValBinding::VReg(self.emit_pair_join(o_hi, o_lo, insts)));
+        }
+        let r_bits = self.possible_bits(rhs);
+        if op == IrBinOp::BitAnd && (l_bits & r_bits) == 0 {
+            return Some(ValBinding::Const16(0));
+        }
+        if l_bits == 0 || r_bits == 0 {
+            return self
+                .vals
+                .get(if l_bits == 0 { &rhs } else { &lhs })
+                .cloned();
+        }
+        let (vl, vr) = (
+            self.materialize_vreg(lhs, insts)?,
+            self.materialize_vreg(rhs, insts)?,
+        );
+        let ((lh, ll), (rh, rl)) = (
+            self.emit_pair_split(vl, insts),
+            self.emit_pair_split(vr, insts),
+        );
+        let mut pair_byte = |lb: VReg, l0: bool, rb: VReg, r0: bool| match op {
+            IrBinOp::BitAnd if l0 => lb,
+            IrBinOp::BitAnd if r0 => rb,
+            IrBinOp::BitOr | IrBinOp::BitXor if l0 => rb,
+            IrBinOp::BitOr | IrBinOp::BitXor if r0 => lb,
+            _ => {
+                let acc = self.emit_mov8(RegClass::Acc8, lb, insts);
+                let r = self.emit_alu8(Self::alu_op_of(op), acc, VOp8::VReg(rb), insts);
+                self.emit_mov8(RegClass::Gpr8, r, insts)
+            }
+        };
+        let o_lo = pair_byte(ll, (l_bits & 0xFF) == 0, rl, (r_bits & 0xFF) == 0);
+        let o_hi = pair_byte(lh, (l_bits & 0xFF00) == 0, rh, (r_bits & 0xFF00) == 0);
+        Some(ValBinding::VReg(self.emit_pair_join(o_hi, o_lo, insts)))
     }
 
     fn emit_shift8_const(
@@ -541,21 +965,13 @@ impl<'a> IselCtx<'a> {
         insts: &mut Vec<VmirInst>,
     ) -> Option<ValBinding> {
         if let Some(ValBinding::Const8(x)) = self.vals.get(&lhs).cloned() {
-            let res = match (op, signed, amt >= 8) {
-                (IrBinOp::Shl, _, true) | (IrBinOp::Shr, false, true) => 0,
-                (IrBinOp::Shr, true, true) => {
-                    if (x as i8) < 0 {
-                        0xFF
-                    } else {
-                        0
-                    }
-                }
-                (IrBinOp::Shl, _, false) => x << amt,
-                (IrBinOp::Shr, true, false) => ((x as i8) >> amt) as u8,
-                (IrBinOp::Shr, false, false) => x >> amt,
-                _ => return None,
-            };
-            return Some(ValBinding::Const8(res));
+            return Some(ValBinding::Const8(Self::eval_const_shift(
+                VRegWidth::W8,
+                op,
+                signed,
+                u16::from(x),
+                amt,
+            ) as u8));
         }
         if amt == 0 {
             return self.vals.get(&lhs).cloned();
@@ -568,21 +984,39 @@ impl<'a> IselCtx<'a> {
             let m = self.emit_sign_mask_acc8(vl, insts);
             return Some(ValBinding::VReg(self.emit_mov8(RegClass::Any8, m, insts)));
         }
-        if op == IrBinOp::Shl && (5..=7).contains(&amt) {
-            let a = self.materialize_acc8(lhs, insts)?;
-            let m = self.emit_rotate_mask_acc8(a, true, 8 - amt, 0xFFu8 << amt, insts);
-            return Some(ValBinding::VReg(self.emit_mov8(RegClass::Any8, m, insts)));
+        if op == IrBinOp::Shl && (1..=4).contains(&amt) {
+            let mut a = self.materialize_acc8(lhs, insts)?;
+            for _ in 0..amt {
+                a = self.emit_alu8(AluOp8::Add, a, VOp8::VReg(a), insts);
+            }
+            return Some(ValBinding::VReg(self.emit_mov8(RegClass::Any8, a, insts)));
         }
-        if op == IrBinOp::Shr && !signed && (4..=7).contains(&amt) {
+        if (op == IrBinOp::Shl && (5..=7).contains(&amt))
+            || (op == IrBinOp::Shr && !signed && (2..=7).contains(&amt))
+        {
+            let bits = self.possible_bits(lhs);
+            let (right, rots, mask) = if op == IrBinOp::Shl {
+                (
+                    true,
+                    8 - amt,
+                    ((bits & !(0xFFu16 >> amt)) != 0).then_some(0xFFu8 << amt),
+                )
+            } else {
+                let r = amt <= 3;
+                (
+                    r,
+                    if r { amt } else { 8 - amt },
+                    ((bits & ((1u16 << amt) - 1)) != 0).then_some(0xFFu8 >> amt),
+                )
+            };
             let a = self.materialize_acc8(lhs, insts)?;
-            let m = self.emit_rotate_mask_acc8(a, false, 8 - amt, 0xFFu8 >> amt, insts);
+            let m = self.emit_rotate_mask_acc8(a, right, rots, mask, insts);
             return Some(ValBinding::VReg(self.emit_mov8(RegClass::Any8, m, insts)));
         }
         let sop = match op {
             IrBinOp::Shl => ShiftOp::Sla,
             IrBinOp::Shr if signed => ShiftOp::Sra,
-            IrBinOp::Shr => ShiftOp::Srl,
-            _ => unreachable!(),
+            _ => ShiftOp::Srl,
         };
         let vl = self.materialize_vreg(lhs, insts)?;
         Some(ValBinding::VReg(self.emit_shift8_n(
@@ -594,46 +1028,33 @@ impl<'a> IselCtx<'a> {
         )))
     }
 
-    fn lower_shift8(
-        &mut self,
-        dst: ValueId,
-        op: IrBinOp,
-        signed: bool,
-        lhs: ValueId,
-        rhs: ValueId,
-        insts: &mut Vec<VmirInst>,
-    ) -> Option<()> {
-        let const_amt = match self.vals.get(&rhs) {
+    fn lower_shift8(&mut self, a: BinArgs, insts: &mut Vec<VmirInst>) -> Option<ValBinding> {
+        let const_amt = match self.vals.get(&a.rhs) {
             Some(ValBinding::Const8(b)) => Some(*b),
             Some(ValBinding::Const16(w)) => Some((*w).min(8) as u8),
             _ => None,
         };
         if let Some(amt) = const_amt {
-            let binding = self.emit_shift8_const(lhs, op, signed, amt, insts)?;
-            self.vals.insert(dst, binding);
-            return Some(());
+            return self.emit_shift8_const(a.lhs, a.op, a.signed, amt, insts);
         }
-        if self.const_val(lhs, VRegWidth::W8) == Some(0) {
-            self.vals.insert(dst, ValBinding::Const8(0));
-            return Some(());
+        if self.const_val(a.lhs, VRegWidth::W8) == Some(0) {
+            return Some(ValBinding::Const8(0));
         }
-        let sop = match op {
+        let sop = match a.op {
             IrBinOp::Shl => ShiftOp::Sla,
-            IrBinOp::Shr if signed => ShiftOp::Sra,
-            IrBinOp::Shr => ShiftOp::Srl,
-            _ => unreachable!(),
+            IrBinOp::Shr if a.signed => ShiftOp::Sra,
+            _ => ShiftOp::Srl,
         };
-        let vl = self.materialize_vreg(lhs, insts)?;
+        let vl = self.materialize_vreg(a.lhs, insts)?;
         let out = self.emit_mov8(RegClass::Any8, vl, insts);
-        let (cnt_b, lp_bb, done_bb) = self.emit_shift_guard_head(rhs, insts)?;
+        let (cnt_b, lp_bb, done_bb) = self.emit_shift_guard_head(a.rhs, insts)?;
         insts.push(VmirInst::Shift8 {
             op: sop,
             dst: out,
             src: out,
         });
         self.emit_djnz_split(insts, cnt_b, lp_bb, done_bb);
-        self.vals.insert(dst, ValBinding::VReg(out));
-        Some(())
+        Some(ValBinding::VReg(out))
     }
 
     fn emit_shift16_const(
@@ -642,6 +1063,7 @@ impl<'a> IselCtx<'a> {
         op: IrBinOp,
         signed: bool,
         k: u8,
+        low_byte_only: bool,
         insts: &mut Vec<VmirInst>,
     ) -> VReg {
         match (op, k) {
@@ -674,7 +1096,7 @@ impl<'a> IselCtx<'a> {
                     lo
                 } else if sh >= 5 {
                     let a = self.emit_mov8(RegClass::Acc8, lo, insts);
-                    let m = self.emit_rotate_mask_acc8(a, true, 8 - sh, 0xFFu8 << sh, insts);
+                    let m = self.emit_rotate_mask_acc8(a, true, 8 - sh, Some(0xFFu8 << sh), insts);
                     self.emit_mov8(RegClass::Gpr8, m, insts)
                 } else {
                     self.emit_shift8_n(ShiftOp::Sla, RegClass::Gpr8, lo, sh, insts)
@@ -691,54 +1113,40 @@ impl<'a> IselCtx<'a> {
                 }
                 self.emit_pair_join(hi, lo, insts)
             }
-            (IrBinOp::Shr, 4..=6) => {
+            (IrBinOp::Shr, 4..=7) => {
                 let mut hl = self.emit_mov16(RegClass::Hl16, vl, insts);
-                // Flag-writing setup before `Add16` pins `AF` bank across the `Add16; Rla` chain.
-                let mut acc = if signed {
+                if low_byte_only {
+                    for _ in 0..(8 - k) {
+                        hl = self.emit_add16_hl(hl, hl, insts);
+                    }
+                    let (hi_after, _) = self.emit_pair_split(hl, insts);
+                    return self.emit_pair_join(hi_after, hi_after, insts);
+                }
+                // Flag-writing setup before `Add16` pins `AF` bank across the `Add16; Rla/Sbc` chain.
+                let mut acc = if signed && k < 7 {
                     let (hi0, _) = self.emit_pair_split(vl, insts);
                     self.emit_sign_mask_acc8(hi0, insts)
                 } else {
                     let a0 = self.emit_const8(RegClass::Acc8, 0, insts);
-                    insts.push(VmirInst::Alu8 {
-                        op: AluOp8::Or,
-                        dst: None,
-                        lhs: a0,
-                        rhs: VOp8::VReg(a0),
-                    });
+                    Self::emit_alu8_flags(AluOp8::Or, a0, VOp8::VReg(a0), insts);
                     a0
                 };
-                for _ in 0..(8 - k) {
+                if signed && k == 7 {
                     hl = self.emit_add16_hl(hl, hl, insts);
-                    let next_acc = self.vmir.new_vreg(RegClass::Acc8);
-                    insts.push(VmirInst::Rla {
-                        dst: next_acc,
-                        src: acc,
-                    });
-                    acc = next_acc;
+                    acc = self.emit_alu8(AluOp8::Sbc, acc, VOp8::VReg(acc), insts);
+                } else {
+                    for _ in 0..(8 - k) {
+                        hl = self.emit_add16_hl(hl, hl, insts);
+                        let next = self.vmir.new_vreg(RegClass::Acc8);
+                        insts.push(VmirInst::Rla {
+                            dst: next,
+                            src: acc,
+                        });
+                        acc = next;
+                    }
                 }
                 let (hi_after, _) = self.emit_pair_split(hl, insts);
                 let new_hi = self.emit_mov8(RegClass::Gpr8, acc, insts);
-                self.emit_pair_join(new_hi, hi_after, insts)
-            }
-            (IrBinOp::Shr, 7) => {
-                let hl = self.emit_mov16(RegClass::Hl16, vl, insts);
-                let a = self.emit_const8(RegClass::Acc8, 0, insts);
-                insts.push(VmirInst::Alu8 {
-                    op: AluOp8::Or,
-                    dst: None,
-                    lhs: a,
-                    rhs: VOp8::VReg(a),
-                });
-                let hl2 = self.emit_add16_hl(hl, hl, insts);
-                let a_hi = if signed {
-                    self.emit_alu8(AluOp8::Sbc, a, VOp8::VReg(a), insts)
-                } else {
-                    let r = self.vmir.new_vreg(RegClass::Acc8);
-                    insts.push(VmirInst::Rla { dst: r, src: a });
-                    r
-                };
-                let (hi_after, _) = self.emit_pair_split(hl2, insts);
-                let new_hi = self.emit_mov8(RegClass::Gpr8, a_hi, insts);
                 self.emit_pair_join(new_hi, hi_after, insts)
             }
             (IrBinOp::Shr, 8..=15) if !signed => {
@@ -748,15 +1156,25 @@ impl<'a> IselCtx<'a> {
                 } else if k >= 12 {
                     let rot = 16 - k;
                     let a = self.emit_mov8(RegClass::Acc8, hi, insts);
-                    let m = self.emit_rotate_mask_acc8(a, false, rot, (1u8 << rot) - 1, insts);
+                    let m =
+                        self.emit_rotate_mask_acc8(a, false, rot, Some((1u8 << rot) - 1), insts);
                     self.emit_mov8(RegClass::Gpr8, m, insts)
                 } else {
                     self.emit_shift8_n(ShiftOp::Srl, RegClass::Gpr8, hi, k - 8, insts)
                 };
-                let zero = self.emit_const8(RegClass::Gpr8, 0, insts);
-                self.emit_pair_join(zero, new_lo, insts)
+                let new_hi = if low_byte_only {
+                    new_lo
+                } else {
+                    self.emit_const8(RegClass::Gpr8, 0, insts)
+                };
+                self.emit_pair_join(new_hi, new_lo, insts)
             }
             (IrBinOp::Shr, 16..) if !signed => self.emit_const16(RegClass::Any16, 0, insts),
+            (IrBinOp::Shr, 8..=14) if low_byte_only => {
+                let (hi, _) = self.emit_pair_split(vl, insts);
+                let new_lo = self.emit_shift8_n(ShiftOp::Sra, RegClass::Gpr8, hi, k - 8, insts);
+                self.emit_pair_join(new_lo, new_lo, insts)
+            }
             (IrBinOp::Shr, 8..) => {
                 let (hi, _) = self.emit_pair_split(vl, insts);
                 let m = self.emit_sign_mask_acc8(hi, insts);
@@ -772,250 +1190,491 @@ impl<'a> IselCtx<'a> {
         }
     }
 
-    fn lower_shift16(
-        &mut self,
-        dst: ValueId,
-        op: IrBinOp,
-        signed: bool,
-        lhs: ValueId,
-        rhs: ValueId,
-        insts: &mut Vec<VmirInst>,
-    ) -> Option<()> {
-        let const_amt = match self.vals.get(&rhs) {
+    fn lower_shift16(&mut self, a: BinArgs, insts: &mut Vec<VmirInst>) -> Option<ValBinding> {
+        let const_amt = match self.vals.get(&a.rhs) {
             Some(ValBinding::Const8(b)) => Some(*b),
             Some(ValBinding::Const16(w)) => Some((*w).min(16) as u8),
             _ => None,
         };
         if let Some(amt) = const_amt {
-            if let Some(ValBinding::Const16(x)) = self.vals.get(&lhs).cloned() {
-                let res = match (op, signed, amt >= 16) {
-                    (IrBinOp::Shl, _, true) | (IrBinOp::Shr, false, true) => 0,
-                    (IrBinOp::Shr, true, true) => {
-                        if (x as i16) < 0 {
-                            0xFFFF
-                        } else {
-                            0
-                        }
-                    }
-                    (IrBinOp::Shl, _, false) => x << amt,
-                    (IrBinOp::Shr, true, false) => ((x as i16) >> amt) as u16,
-                    (IrBinOp::Shr, false, false) => x >> amt,
-                    _ => unreachable!(),
-                };
-                self.vals.insert(dst, ValBinding::Const16(res));
-                return Some(());
+            if let Some(ValBinding::Const16(x)) = self.vals.get(&a.lhs).cloned() {
+                return Some(ValBinding::Const16(Self::eval_const_shift(
+                    VRegWidth::W16,
+                    a.op,
+                    a.signed,
+                    x,
+                    amt,
+                )));
             }
             if amt == 0 {
-                let b = self.vals.get(&lhs)?.clone();
-                self.vals.insert(dst, b);
-                return Some(());
+                return self.vals.get(&a.lhs).cloned();
             }
-            if amt >= 16 && (op == IrBinOp::Shl || !signed) {
-                self.vals.insert(dst, ValBinding::Const16(0));
-                return Some(());
+            if amt >= 16 && (a.op == IrBinOp::Shl || !a.signed) {
+                return Some(ValBinding::Const16(0));
             }
-            let vl = self.materialize_vreg(lhs, insts)?;
-            let out = self.emit_shift16_const(vl, op, signed, amt, insts);
-            self.vals.insert(dst, ValBinding::VReg(out));
-            return Some(());
+            let low_only = a.op == IrBinOp::Shr && self.is_low_byte_only(a.dst);
+            let vl = self.materialize_vreg(a.lhs, insts)?;
+            return Some(ValBinding::VReg(
+                self.emit_shift16_const(vl, a.op, a.signed, amt, low_only, insts),
+            ));
         }
-        if self.const_val(lhs, VRegWidth::W16) == Some(0) {
-            self.vals.insert(dst, ValBinding::Const16(0));
-            return Some(());
+        if self.const_val(a.lhs, VRegWidth::W16) == Some(0) {
+            return Some(ValBinding::Const16(0));
         }
-        let vl = self.materialize_vreg(lhs, insts)?;
-        if op == IrBinOp::Shl {
-            let out = self.emit_mov16(RegClass::Hl16, vl, insts);
-            let (cnt_b, lp_bb, done_bb) = self.emit_shift_guard_head(rhs, insts)?;
-            insts.push(VmirInst::Add16 {
-                dst: out,
-                lhs: out,
-                rhs: out,
+        let vl = self.materialize_vreg(a.lhs, insts)?;
+        let out = if a.op == IrBinOp::Shl {
+            let hl = self.emit_mov16(RegClass::Hl16, vl, insts);
+            let (cnt_b, lp_bb, done_bb) = self.emit_shift_guard_head(a.rhs, insts)?;
+            Self::emit_add16_inplace(hl, hl, insts);
+            self.emit_djnz_split(insts, cnt_b, lp_bb, done_bb);
+            self.emit_mov16(RegClass::Any16, hl, insts)
+        } else {
+            let (hi, lo) = self.emit_pair_split(vl, insts);
+            let (cnt_b, lp_bb, done_bb) = self.emit_shift_guard_head(a.rhs, insts)?;
+            let hi_op = if a.signed { ShiftOp::Sra } else { ShiftOp::Srl };
+            insts.push(VmirInst::Shift8 {
+                op: hi_op,
+                dst: hi,
+                src: hi,
+            });
+            insts.push(VmirInst::Shift8 {
+                op: ShiftOp::Rr,
+                dst: lo,
+                src: lo,
             });
             self.emit_djnz_split(insts, cnt_b, lp_bb, done_bb);
-            let res = self.emit_mov16(RegClass::Any16, out, insts);
-            self.vals.insert(dst, ValBinding::VReg(res));
-            return Some(());
-        }
-        let (hi, lo) = self.emit_pair_split(vl, insts);
-        let (cnt_b, lp_bb, done_bb) = self.emit_shift_guard_head(rhs, insts)?;
-        insts.push(VmirInst::Shift8 {
-            op: if signed { ShiftOp::Sra } else { ShiftOp::Srl },
-            dst: hi,
-            src: hi,
-        });
-        insts.push(VmirInst::Shift8 {
-            op: ShiftOp::Rr,
-            dst: lo,
-            src: lo,
-        });
-        self.emit_djnz_split(insts, cnt_b, lp_bb, done_bb);
-        let out = self.emit_pair_join(hi, lo, insts);
-        self.vals.insert(dst, ValBinding::VReg(out));
-        Some(())
+            self.emit_pair_join(hi, lo, insts)
+        };
+        Some(ValBinding::VReg(out))
     }
 
-    fn lower_mul8(
-        &mut self,
-        dst: ValueId,
-        lhs: ValueId,
-        rhs: ValueId,
-        insts: &mut Vec<VmirInst>,
-    ) -> Option<()> {
-        if let Some(ValBinding::Const8(k)) = self.vals.get(&rhs).cloned() {
-            if let Some(ValBinding::Const8(x)) = self.vals.get(&lhs).cloned() {
-                self.vals.insert(dst, ValBinding::Const8(x.wrapping_mul(k)));
-                return Some(());
+    fn lower_mul8(&mut self, a: BinArgs, insts: &mut Vec<VmirInst>) -> Option<ValBinding> {
+        if let Some(ValBinding::Const8(k)) = self.vals.get(&a.rhs).cloned() {
+            if let Some(ValBinding::Const8(x)) = self.vals.get(&a.lhs).cloned() {
+                return Some(ValBinding::Const8(x.wrapping_mul(k)));
             }
-            match k {
-                0 => {
-                    self.vals.insert(dst, ValBinding::Const8(0));
-                }
-                1 => {
-                    let b = self.vals.get(&lhs)?.clone();
-                    self.vals.insert(dst, b);
-                }
+            return match k {
+                0 => Some(ValBinding::Const8(0)),
+                1 => self.vals.get(&a.lhs).cloned(),
                 0xFF => {
-                    let a = self.materialize_acc8(lhs, insts)?;
+                    let acc = self.materialize_acc8(a.lhs, insts)?;
                     let a_out = self.vmir.new_vreg(RegClass::Acc8);
-                    insts.push(VmirInst::Neg { dst: a_out, src: a });
-                    let out = self.emit_mov8(RegClass::Any8, a_out, insts);
-                    self.vals.insert(dst, ValBinding::VReg(out));
+                    insts.push(VmirInst::Neg {
+                        dst: a_out,
+                        src: acc,
+                    });
+                    Some(ValBinding::VReg(self.emit_mov8(
+                        RegClass::Any8,
+                        a_out,
+                        insts,
+                    )))
                 }
                 0x80 => {
-                    let a = self.materialize_acc8(lhs, insts)?;
-                    let m = self.emit_rotate_mask_acc8(a, true, 1, 0x80, insts);
-                    let out = self.emit_mov8(RegClass::Any8, m, insts);
-                    self.vals.insert(dst, ValBinding::VReg(out));
+                    let acc = self.materialize_acc8(a.lhs, insts)?;
+                    let m = self.emit_rotate_mask_acc8(acc, true, 1, Some(0x80), insts);
+                    Some(ValBinding::VReg(self.emit_mov8(RegClass::Any8, m, insts)))
                 }
-                _ if k.is_power_of_two() => {
-                    let b = self.emit_shift8_const(
-                        lhs,
-                        IrBinOp::Shl,
-                        false,
-                        k.trailing_zeros() as u8,
-                        insts,
-                    )?;
-                    self.vals.insert(dst, b);
-                }
+                _ if k.is_power_of_two() => self.emit_shift8_const(
+                    a.lhs,
+                    IrBinOp::Shl,
+                    false,
+                    k.trailing_zeros() as u8,
+                    insts,
+                ),
                 _ => {
-                    let vl = self.materialize_vreg(lhs, insts)?;
+                    let vl = self.materialize_vreg(a.lhs, insts)?;
                     let d = self.emit_mov8(RegClass::Gpr8, vl, insts);
-                    let mut a = self.emit_mov8(RegClass::Acc8, d, insts);
-                    let msb = 7 - k.leading_zeros() as usize;
-                    for bit in (0..msb).rev() {
-                        a = self.emit_alu8(AluOp8::Add, a, VOp8::VReg(a), insts);
+                    let mut acc = self.emit_mov8(RegClass::Acc8, d, insts);
+                    for bit in (0..(7 - k.leading_zeros() as usize)).rev() {
+                        acc = self.emit_alu8(AluOp8::Add, acc, VOp8::VReg(acc), insts);
                         if (k & (1u8 << bit)) != 0 {
-                            a = self.emit_alu8(AluOp8::Add, a, VOp8::VReg(d), insts);
+                            acc = self.emit_alu8(AluOp8::Add, acc, VOp8::VReg(d), insts);
                         }
                     }
-                    let out = self.emit_mov8(RegClass::Any8, a, insts);
-                    self.vals.insert(dst, ValBinding::VReg(out));
+                    Some(ValBinding::VReg(self.emit_mov8(RegClass::Any8, acc, insts)))
                 }
-            }
-            return Some(());
+            };
         }
-        let vl = self.materialize_vreg(lhs, insts)?;
-        let vr = self.materialize_vreg(rhs, insts)?;
-        let out = self.vmir.new_vreg(RegClass::Any8);
-        let clob = RegMask::A
-            .union(RegMask::B)
-            .union(RegMask::D)
-            .union(RegMask::E);
-        Self::emit_rt_call(
+        let (vl, vr) = (
+            self.materialize_vreg(a.lhs, insts)?,
+            self.materialize_vreg(a.rhs, insts)?,
+        );
+        let c = RegMask::A.union(RegMask::B).union(RegMask::DE);
+        Some(ValBinding::VReg(self.rt1(
             "__aun_mul8",
             &[(vl, R_A), (vr, R_E)],
-            &[(out, R_A)],
-            clob,
+            R_A,
+            c,
             insts,
-        );
-        self.vals.insert(dst, ValBinding::VReg(out));
-        Some(())
+        )))
     }
 
-    fn lower_mul16(
-        &mut self,
-        dst: ValueId,
-        lhs: ValueId,
-        rhs: ValueId,
-        insts: &mut Vec<VmirInst>,
-    ) -> Option<()> {
-        if let Some(ValBinding::Const16(k)) = self.vals.get(&rhs).cloned() {
-            if let Some(ValBinding::Const16(x)) = self.vals.get(&lhs).cloned() {
-                self.vals
-                    .insert(dst, ValBinding::Const16(x.wrapping_mul(k)));
-                return Some(());
-            }
-            match k {
-                0 => {
-                    self.vals.insert(dst, ValBinding::Const16(0));
-                }
-                1 => {
-                    let b = self.vals.get(&lhs)?.clone();
-                    self.vals.insert(dst, b);
-                }
-                0xFFFF => {
-                    let vl = self.materialize_vreg(lhs, insts)?;
-                    let out = self.emit_neg16(vl, insts);
-                    self.vals.insert(dst, ValBinding::VReg(out));
-                }
-                _ if k.is_power_of_two() => {
-                    let vl = self.materialize_vreg(lhs, insts)?;
-                    let out = self.emit_shift16_const(
-                        vl,
-                        IrBinOp::Shl,
-                        false,
-                        k.trailing_zeros() as u8,
-                        insts,
-                    );
-                    self.vals.insert(dst, ValBinding::VReg(out));
-                }
-                _ => {
-                    let vl = self.materialize_vreg(lhs, insts)?;
-                    let de = self.emit_mov16(RegClass::BcDe16, vl, insts);
-                    let mut hl = self.emit_mov16(RegClass::Hl16, de, insts);
-                    let msb = 15 - k.leading_zeros() as usize;
-                    for bit in (0..msb).rev() {
-                        hl = self.emit_add16_hl(hl, hl, insts);
-                        if (k & (1u16 << bit)) != 0 {
-                            hl = self.emit_add16_hl(hl, de, insts);
-                        }
-                    }
-                    self.vals.insert(dst, ValBinding::VReg(hl));
-                }
-            }
-            return Some(());
+    fn emit_mul16_const(&mut self, vl: VReg, k: u16, insts: &mut Vec<VmirInst>) -> VReg {
+        if k == 1 {
+            return vl;
         }
-        let vl = self.materialize_vreg(lhs, insts)?;
-        let vr = self.materialize_vreg(rhs, insts)?;
-        let out = self.vmir.new_vreg(RegClass::Any16);
-        let clob = RegMask::A.union(RegMask::BC).union(RegMask::HL);
-        Self::emit_rt_call(
-            "__aun_mul16",
-            &[(vl, R_DE), (vr, R_HL)],
-            &[(out, R_HL)],
-            clob,
-            insts,
-        );
-        self.vals.insert(dst, ValBinding::VReg(out));
-        Some(())
+        if k == 0xFFFF {
+            return self.emit_neg16(vl, insts);
+        }
+        if k.is_power_of_two() {
+            return self.emit_shl16(vl, k.trailing_zeros() as u8, insts);
+        }
+        let neg_k = k.wrapping_neg();
+        if neg_k.is_power_of_two() {
+            let sh = self.emit_shl16(vl, neg_k.trailing_zeros() as u8, insts);
+            return self.emit_neg16(sh, insts);
+        }
+        if (k & 0x00FF) == 0 {
+            let s = self.emit_mul16_const(vl, k >> 8, insts);
+            return self.emit_shl16(s, 8, insts);
+        }
+        if let Some((p, is_sub)) = (k >= 257 && (k - 1).is_power_of_two())
+            .then(|| ((k - 1).trailing_zeros() as u8, false))
+            .or_else(|| {
+                (k >= 255 && (k + 1).is_power_of_two())
+                    .then(|| ((k + 1).trailing_zeros() as u8, true))
+            })
+        {
+            let de = self.emit_mov16(RegClass::BcDe16, vl, insts);
+            let sh = self.emit_shl16(vl, p, insts);
+            let hl = self.emit_mov16(RegClass::Hl16, sh, insts);
+            return if is_sub {
+                self.emit_sbc16_hl(hl, de, insts)
+            } else {
+                self.emit_add16_hl(hl, de, insts)
+            };
+        }
+        let bin = |n: u16| -> Vec<i8> {
+            (0..=(15 - n.leading_zeros()))
+                .map(|b| i8::from((n >> b) & 1 != 0))
+                .collect()
+        };
+        let naf = |mut n: u32| -> Vec<i8> {
+            let mut d = Vec::with_capacity(17);
+            while n > 0 {
+                let s = if (n & 1) != 0 { 2 - (n & 3) as i8 } else { 0 };
+                n = ((n as i32 - i32::from(s)) as u32) >> 1;
+                d.push(s);
+            }
+            d
+        };
+        let size_mode = self.program.fn_opt_goal(self.func.id) == OptGoal::Size
+            && self.func.cycle_budget.is_none();
+        let score = |digits: &[i8], neg: bool| -> (usize, usize) {
+            let sh = digits.len() - 1;
+            let adds = digits[..sh].iter().filter(|&&x| x > 0).count();
+            let subs = digits[..sh].iter().filter(|&&x| x < 0).count();
+            let b = sh + adds + 3 * subs + if neg { 6 } else { 0 };
+            let t = 11 * (sh + adds) + 19 * subs + if neg { 24 } else { 0 };
+            if size_mode { (b, t) } else { (t, b) }
+        };
+        let (digits, negate) = [
+            (bin(k), false),
+            (naf(u32::from(k)), false),
+            (bin(neg_k), true),
+            (naf(u32::from(neg_k)), true),
+        ]
+        .into_iter()
+        .min_by_key(|(d, neg)| score(d, *neg))
+        .unwrap();
+        let de = self.emit_mov16(RegClass::BcDe16, vl, insts);
+        let mut hl = self.emit_mov16(RegClass::Hl16, de, insts);
+        for &d in digits[..digits.len() - 1].iter().rev() {
+            hl = self.emit_add16_hl(hl, hl, insts);
+            if d > 0 {
+                hl = self.emit_add16_hl(hl, de, insts);
+            } else if d < 0 {
+                hl = self.emit_sbc16_hl(hl, de, insts);
+            }
+        }
+        if negate {
+            self.emit_neg16(hl, insts)
+        } else {
+            hl
+        }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn lower_divrem(
+    fn emit_mul16_djnz_loop(
         &mut self,
-        dst: ValueId,
-        op: IrBinOp,
-        w: VRegWidth,
-        signed: bool,
-        lhs: ValueId,
-        rhs: ValueId,
+        wide_v: VReg,
+        narrow_lo: VReg,
+        nbits: u8,
         insts: &mut Vec<VmirInst>,
-    ) -> Option<()> {
-        if let (Some(cl), Some(cr)) = (self.const_val(lhs, w), self.const_val(rhs, w))
+    ) -> VReg {
+        let a0 = self.emit_mov8(RegClass::Acc8, narrow_lo, insts);
+        let a = self.emit_rotate_mask_acc8(a0, true, 8 - nbits, None, insts);
+        let de = self.emit_mov16(RegClass::BcDe16, wide_v, insts);
+        let hl = self.emit_const16(RegClass::Hl16, 0, insts);
+        let cnt_b = self.emit_const8(RegClass::B8, nbits, insts);
+        let [lp_bb, add_bb, sk_bb, done_bb] = self.alloc_vbids();
+        self.split_cur_block(insts, VmirTerm::Jump(lp_bb), lp_bb);
+        Self::emit_add16_inplace(hl, hl, insts);
+        Self::emit_alu8_in(AluOp8::Add, a, VOp8::VReg(a), insts);
+        self.emit_cond_split(insts, Cond::NC, sk_bb, add_bb, add_bb);
+        Self::emit_add16_inplace(hl, de, insts);
+        self.split_cur_block(insts, VmirTerm::Jump(sk_bb), sk_bb);
+        self.emit_djnz_split(insts, cnt_b, lp_bb, done_bb);
+        hl
+    }
+
+    fn lower_mul16(&mut self, a: BinArgs, insts: &mut Vec<VmirInst>) -> Option<ValBinding> {
+        if let Some(ValBinding::Const16(k)) = self.vals.get(&a.rhs).cloned() {
+            if let Some(ValBinding::Const16(x)) = self.vals.get(&a.lhs).cloned() {
+                return Some(ValBinding::Const16(x.wrapping_mul(k)));
+            }
+            return match k {
+                0 => Some(ValBinding::Const16(0)),
+                1 => self.vals.get(&a.lhs).cloned(),
+                _ => {
+                    let vl = self.materialize_vreg(a.lhs, insts)?;
+                    Some(ValBinding::VReg(self.emit_mul16_const(vl, k, insts)))
+                }
+            };
+        }
+        let (l_bits, r_bits) = (self.possible_bits(a.lhs), self.possible_bits(a.rhs));
+        let (wide_id, narrow_id, narrow_bits) = if r_bits <= l_bits {
+            (a.lhs, a.rhs, r_bits)
+        } else {
+            (a.rhs, a.lhs, l_bits)
+        };
+        if narrow_bits == 0 {
+            return Some(ValBinding::Const16(0));
+        }
+        let (wide_v, narrow_v) = (
+            self.materialize_vreg(wide_id, insts)?,
+            self.materialize_vreg(narrow_id, insts)?,
+        );
+        let out = if narrow_bits <= 0x000F {
+            let nbits = (16 - narrow_bits.leading_zeros()) as u8;
+            let (_, narrow_lo) = self.emit_pair_split(narrow_v, insts);
+            let size_mode = self.program.fn_opt_goal(self.func.id) == OptGoal::Size
+                && self.func.cycle_budget.is_none();
+            if nbits == 1 {
+                let res = self.emit_const16(RegClass::Any16, 0, insts);
+                let acc = self.emit_mov8(RegClass::Acc8, narrow_lo, insts);
+                insts.push(VmirInst::Rrca { dst: acc, src: acc });
+                let [set_bb, done_bb] = self.alloc_vbids();
+                self.emit_cond_split(insts, Cond::NC, done_bb, set_bb, set_bb);
+                insts.push(VmirInst::Mov16 {
+                    dst: res,
+                    src: wide_v,
+                });
+                self.split_cur_block(insts, VmirTerm::Jump(done_bb), done_bb);
+                res
+            } else if nbits == 4 && size_mode {
+                self.emit_mul16_djnz_loop(wide_v, narrow_lo, 4, insts)
+            } else {
+                let de = self.emit_mov16(RegClass::BcDe16, wide_v, insts);
+                let hl = self.emit_const16(RegClass::Hl16, 0, insts);
+                let acc = self.emit_mov8(RegClass::Acc8, narrow_lo, insts);
+                for bit in (1..nbits).rev() {
+                    let [add_bb, sk_bb] = self.alloc_vbids();
+                    Self::emit_bit(bit, acc, insts);
+                    self.emit_cond_split(insts, Cond::Z, sk_bb, add_bb, add_bb);
+                    Self::emit_add16_inplace(hl, de, insts);
+                    self.split_cur_block(insts, VmirTerm::Jump(sk_bb), sk_bb);
+                    Self::emit_add16_inplace(hl, hl, insts);
+                }
+                let [add0_bb, done_bb] = self.alloc_vbids();
+                insts.push(VmirInst::Rrca { dst: acc, src: acc });
+                self.emit_cond_split(insts, Cond::NC, done_bb, add0_bb, add0_bb);
+                Self::emit_add16_inplace(hl, de, insts);
+                self.split_cur_block(insts, VmirTerm::Jump(done_bb), done_bb);
+                hl
+            }
+        } else if narrow_bits <= 0x00FF {
+            let (_, narrow_lo) = self.emit_pair_split(narrow_v, insts);
+            let hot_speed = self.program.fn_opt_goal(self.func.id) == OptGoal::Speed
+                && (self.func.is_hot || self.fa.is_loop_hot || self.func.cycle_budget.is_some());
+            if hot_speed {
+                self.emit_mul16_djnz_loop(wide_v, narrow_lo, 8, insts)
+            } else {
+                let c = RegMask::A.union(RegMask::B).union(RegMask::HL);
+                self.rt1(
+                    "__aun_mul16x8",
+                    &[(wide_v, R_DE), (narrow_lo, R_A)],
+                    R_HL,
+                    c,
+                    insts,
+                )
+            }
+        } else if self.is_low_byte_only(a.dst) {
+            let ((_, wl), (_, nl)) = (
+                self.emit_pair_split(wide_v, insts),
+                self.emit_pair_split(narrow_v, insts),
+            );
+            let c = RegMask::A.union(RegMask::B).union(RegMask::DE);
+            let lo = self.rt1("__aun_mul8", &[(wl, R_A), (nl, R_E)], R_A, c, insts);
+            let lo = self.emit_mov8(RegClass::Gpr8, lo, insts);
+            self.emit_pair_join(lo, lo, insts)
+        } else {
+            let c = RegMask::A.union(RegMask::BC).union(RegMask::HL);
+            self.rt1(
+                "__aun_mul16",
+                &[(wide_v, R_DE), (narrow_v, R_HL)],
+                R_HL,
+                c,
+                insts,
+            )
+        };
+        Some(ValBinding::VReg(out))
+    }
+
+    fn should_inline_signed_pow2_divrem(&self, w: VRegWidth) -> bool {
+        if self.program.fn_opt_goal(self.func.id) == OptGoal::Speed
+            || self.func.cycle_budget.is_some()
+        {
+            return true;
+        }
+        let (want_sz, max_p2) = match w {
+            VRegWidth::W8 => (1u16, 64i64),
+            VRegWidth::W16 => (2u16, 16384i64),
+        };
+        let mut pow2_sites = 0usize;
+        for f in &self.program.functions {
+            let consts: HashMap<ValueId, i64> = f
+                .blocks
+                .iter()
+                .flat_map(|bb| bb.insts.iter())
+                .filter_map(|i| match i {
+                    IrInst::ConstInt { dst, val, .. } => Some((*dst, *val)),
+                    _ => None,
+                })
+                .collect();
+            for inst in f.blocks.iter().flat_map(|bb| bb.insts.iter()) {
+                if let IrInst::BinOp { op, ty, rhs, .. } = inst
+                    && matches!(op, IrBinOp::Div | IrBinOp::Rem)
+                    && self.program.type_size(ty) == want_sz
+                    && is_signed_int(ty)
+                {
+                    let is_p2 = !matches!(ty, IrType::Fixed { frac_bits, .. } if *frac_bits != 0)
+                        && consts.get(rhs).is_some_and(|&c| {
+                            (2..=max_p2).contains(&c) && (c as u16).is_power_of_two()
+                        });
+                    if !is_p2 || {
+                        pow2_sites += 1;
+                        pow2_sites > 6
+                    } {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn lower_signed_pow2_divrem(
+        &mut self,
+        a: BinArgs,
+        c: u16,
+        insts: &mut Vec<VmirInst>,
+    ) -> Option<ValBinding> {
+        let (k, bias) = (c.trailing_zeros() as u8, c - 1);
+        let vl = self.materialize_vreg(a.lhs, insts)?;
+        let out = match (a.w, a.op) {
+            (VRegWidth::W8, IrBinOp::Div) => {
+                let acc = self.emit_mov8(RegClass::Acc8, vl, insts);
+                let [neg_bb, pos_bb] = self.alloc_vbids();
+                Self::emit_bit(7, acc, insts);
+                self.emit_cond_split(insts, Cond::Z, pos_bb, neg_bb, neg_bb);
+                if bias == 1 {
+                    insts.push(VmirInst::Inc8 { dst: acc, src: acc });
+                } else {
+                    Self::emit_alu8_in(AluOp8::Add, acc, VOp8::Imm(bias as u8), insts);
+                }
+                self.split_cur_block(insts, VmirTerm::Jump(pos_bb), pos_bb);
+                self.emit_shift8_n(ShiftOp::Sra, RegClass::Any8, acc, k, insts)
+            }
+            (VRegWidth::W8, IrBinOp::Rem) => {
+                let mask = bias as u8;
+                let acc = self.emit_mov8(RegClass::Acc8, vl, insts);
+                let [chk_bb, neg_bb, done_bb] = self.alloc_vbids();
+                Self::emit_alu8_in(AluOp8::And, acc, VOp8::Imm(mask), insts);
+                self.emit_cond_split(insts, Cond::Z, done_bb, chk_bb, chk_bb);
+                Self::emit_bit(7, vl, insts);
+                self.emit_cond_split(insts, Cond::Z, done_bb, neg_bb, neg_bb);
+                Self::emit_alu8_in(AluOp8::Or, acc, VOp8::Imm(!mask), insts);
+                self.split_cur_block(insts, VmirTerm::Jump(done_bb), done_bb);
+                self.emit_mov8(RegClass::Any8, acc, insts)
+            }
+            (VRegWidth::W16, IrBinOp::Div) => {
+                let hl = self.emit_mov16(RegClass::Hl16, vl, insts);
+                self.emit_add_neg_bias16(hl, bias, insts);
+                let low_only = self.is_low_byte_only(a.dst);
+                self.emit_shift16_const(hl, IrBinOp::Shr, true, k, low_only, insts)
+            }
+            (VRegWidth::W16, IrBinOp::Rem) => {
+                let (h, l) = self.emit_pair_split(vl, insts);
+                let [chk_bb, neg_bb, pos_bb, done_bb] = self.alloc_vbids();
+                let out_hi = self.vmir.new_vreg(RegClass::Gpr8);
+                let out_lo = if k <= 7 {
+                    self.vmir.new_vreg(RegClass::Gpr8)
+                } else {
+                    l
+                };
+                let (a_rem, d_hi) = if k <= 7 {
+                    let a0 = self.emit_mov8(RegClass::Acc8, l, insts);
+                    (
+                        self.emit_alu8(AluOp8::And, a0, VOp8::Imm(bias as u8), insts),
+                        h,
+                    )
+                } else if k == 8 {
+                    let a0 = self.emit_mov8(RegClass::Acc8, l, insts);
+                    Self::emit_alu8_flags(AluOp8::Or, a0, VOp8::VReg(a0), insts);
+                    (a0, h)
+                } else {
+                    let a0 = self.emit_mov8(RegClass::Acc8, h, insts);
+                    let a1 = self.emit_alu8(AluOp8::And, a0, VOp8::Imm((bias >> 8) as u8), insts);
+                    let dh = self.emit_mov8(RegClass::Gpr8, a1, insts);
+                    Self::emit_alu8_flags(AluOp8::Or, a1, VOp8::VReg(l), insts);
+                    (a1, dh)
+                };
+                self.emit_cond_split(insts, Cond::Z, pos_bb, chk_bb, chk_bb);
+                Self::emit_bit(7, h, insts);
+                self.emit_cond_split(insts, Cond::Z, pos_bb, neg_bb, neg_bb);
+                if k <= 7 {
+                    let a2 = self.emit_alu8(AluOp8::Or, a_rem, VOp8::Imm(!(bias as u8)), insts);
+                    insts.push(VmirInst::Mov8 {
+                        dst: out_lo,
+                        src: a2,
+                    });
+                    Self::emit_set_const(out_hi, VRegWidth::W8, 0xFF, insts);
+                    self.split_cur_block(insts, VmirTerm::Jump(done_bb), pos_bb);
+                    insts.push(VmirInst::Mov8 {
+                        dst: out_lo,
+                        src: a_rem,
+                    });
+                    Self::emit_set_const(out_hi, VRegWidth::W8, 0, insts);
+                } else if k == 8 {
+                    Self::emit_set_const(out_hi, VRegWidth::W8, 0xFF, insts);
+                    self.split_cur_block(insts, VmirTerm::Jump(done_bb), pos_bb);
+                    Self::emit_set_const(out_hi, VRegWidth::W8, 0, insts);
+                } else {
+                    let a2 = self.emit_mov8(RegClass::Acc8, d_hi, insts);
+                    let a3 = self.emit_alu8(AluOp8::Or, a2, VOp8::Imm(!((bias >> 8) as u8)), insts);
+                    insts.push(VmirInst::Mov8 {
+                        dst: out_hi,
+                        src: a3,
+                    });
+                    self.split_cur_block(insts, VmirTerm::Jump(done_bb), pos_bb);
+                    insts.push(VmirInst::Mov8 {
+                        dst: out_hi,
+                        src: d_hi,
+                    });
+                }
+                self.split_cur_block(insts, VmirTerm::Jump(done_bb), done_bb);
+                self.emit_pair_join(out_hi, out_lo, insts)
+            }
+            _ => unreachable!(),
+        };
+        Some(ValBinding::VReg(out))
+    }
+
+    fn lower_divrem(&mut self, a: BinArgs, insts: &mut Vec<VmirInst>) -> Option<ValBinding> {
+        if let (Some(cl), Some(cr)) = (self.const_val(a.lhs, a.w), self.const_val(a.rhs, a.w))
             && cr != 0
         {
-            let res = match (w, op, signed) {
+            let res = match (a.w, a.op, a.signed) {
                 (VRegWidth::W8, IrBinOp::Div, false) => u16::from((cl as u8) / (cr as u8)),
                 (VRegWidth::W8, IrBinOp::Rem, false) => u16::from((cl as u8) % (cr as u8)),
                 (VRegWidth::W8, IrBinOp::Div, true) => {
@@ -1030,116 +1689,92 @@ impl<'a> IselCtx<'a> {
                 (VRegWidth::W16, IrBinOp::Rem, true) => (cl as i16).wrapping_rem(cr as i16) as u16,
                 _ => unreachable!(),
             };
-            self.vals.insert(dst, Self::const_binding(w, res));
-            return Some(());
+            return Some(Self::const_binding(a.w, res));
         }
-        let vl = self.materialize_vreg(lhs, insts)?;
-        let vr = self.materialize_vreg(rhs, insts)?;
-        match w {
+        if let Some(cr) = self.const_val(a.rhs, a.w) {
+            if cr == 1 {
+                return if a.op == IrBinOp::Div {
+                    self.vals.get(&a.lhs).cloned()
+                } else {
+                    Some(Self::const_binding(a.w, 0))
+                };
+            }
+            let max_p2 = if a.w == VRegWidth::W8 { 64 } else { 16384 };
+            if a.signed
+                && (2..=max_p2).contains(&cr)
+                && cr.is_power_of_two()
+                && self.should_inline_signed_pow2_divrem(a.w)
+            {
+                return self.lower_signed_pow2_divrem(a, cr, insts);
+            }
+        }
+        let (vl, vr) = (
+            self.materialize_vreg(a.lhs, insts)?,
+            self.materialize_vreg(a.rhs, insts)?,
+        );
+        let out = match a.w {
             VRegWidth::W8 => {
-                let out = self.vmir.new_vreg(RegClass::Any8);
-                let clob = if signed {
+                let clob = if a.signed {
                     RegMask::A.union(RegMask::BC).union(RegMask::DE)
                 } else {
-                    RegMask::A
-                        .union(RegMask::B)
-                        .union(RegMask::D)
-                        .union(RegMask::E)
+                    RegMask::A.union(RegMask::B).union(RegMask::DE)
                 };
-                let target = match (op, signed) {
+                let target = match (a.op, a.signed) {
                     (IrBinOp::Div, false) => "__aun_udiv8",
                     (IrBinOp::Rem, false) => "__aun_urem8",
                     (IrBinOp::Div, true) => "__aun_sdiv8",
-                    (IrBinOp::Rem, true) => "__aun_srem8",
-                    _ => unreachable!(),
+                    _ => "__aun_srem8",
                 };
-                Self::emit_rt_call(target, &[(vl, R_A), (vr, R_E)], &[(out, R_A)], clob, insts);
-                self.vals.insert(dst, ValBinding::VReg(out));
+                self.rt1(target, &[(vl, R_A), (vr, R_E)], R_A, clob, insts)
             }
             VRegWidth::W16 => {
-                let out = self.vmir.new_vreg(RegClass::Any16);
-                let target = match (op, signed) {
+                let target = match (a.op, a.signed) {
                     (IrBinOp::Div, false) => "__aun_udiv16",
                     (IrBinOp::Rem, false) => "__aun_urem16",
                     (IrBinOp::Div, true) => "__aun_sdiv16",
-                    (IrBinOp::Rem, true) => "__aun_srem16",
-                    _ => unreachable!(),
+                    _ => "__aun_srem16",
                 };
-                Self::emit_rt_call(
-                    target,
-                    &[(vl, R_HL), (vr, R_DE)],
-                    &[(out, R_HL)],
-                    RegMask::MAIN_CALLER_SAVED,
-                    insts,
-                );
-                self.vals.insert(dst, ValBinding::VReg(out));
+                self.rt_main(target, &[(vl, R_HL), (vr, R_DE)], R_HL, insts)
             }
-        }
-        Some(())
+        };
+        Some(ValBinding::VReg(out))
     }
 
     /// Emits bank-safe signed overflow clamping immediately after a P/V-setting instruction:
     /// tests bit 7 of the wrapped result in `ovf_bb` (never relying on `S` across an edge) so
     /// wrapped negative (bit 7 == 1, NZ) clamps to `MAX` and wrapped non-negative clamps to `MIN`.
     fn emit_signed_ovf_clamp(&mut self, res_vreg: VReg, w: VRegWidth, insts: &mut Vec<VmirInst>) {
-        let (ovf_bb, pos_bb, neg_bb, done_bb) = (
-            self.alloc_vbid(),
-            self.alloc_vbid(),
-            self.alloc_vbid(),
-            self.alloc_vbid(),
-        );
+        let [ovf_bb, pos_bb, neg_bb, done_bb] = self.alloc_vbids();
         self.emit_cond_split(insts, Cond::PO, done_bb, ovf_bb, ovf_bb);
         let sign_byte = match w {
             VRegWidth::W8 => res_vreg,
             VRegWidth::W16 => self.emit_pair_split(res_vreg, insts).0,
         };
-        insts.push(VmirInst::Bit {
-            bit: 7,
-            target: VOp8::VReg(sign_byte),
-        });
+        Self::emit_bit(7, sign_byte, insts);
         self.emit_cond_split(insts, Cond::NZ, pos_bb, neg_bb, pos_bb);
-        match w {
-            VRegWidth::W8 => insts.push(VmirInst::Const8 {
-                dst: res_vreg,
-                val: 0x7F,
-            }),
-            VRegWidth::W16 => insts.push(VmirInst::Const16 {
-                dst: res_vreg,
-                val: SymExpr::Addr(0x7FFF),
-            }),
-        }
+        let (max_v, min_v) = match w {
+            VRegWidth::W8 => (0x7F, 0x80),
+            VRegWidth::W16 => (0x7FFF, 0x8000),
+        };
+        Self::emit_set_const(res_vreg, w, max_v, insts);
         self.split_cur_block(insts, VmirTerm::Jump(done_bb), neg_bb);
-        match w {
-            VRegWidth::W8 => insts.push(VmirInst::Const8 {
-                dst: res_vreg,
-                val: 0x80,
-            }),
-            VRegWidth::W16 => insts.push(VmirInst::Const16 {
-                dst: res_vreg,
-                val: SymExpr::Addr(0x8000),
-            }),
-        }
+        Self::emit_set_const(res_vreg, w, min_v, insts);
         self.split_cur_block(insts, VmirTerm::Jump(done_bb), done_bb);
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn lower_saturating_add_sub(
         &mut self,
-        dst: ValueId,
-        op: IrBinOp,
-        w: VRegWidth,
-        signed: bool,
-        lhs: ValueId,
-        rhs: ValueId,
+        a: BinArgs,
         insts: &mut Vec<VmirInst>,
-    ) -> Option<()> {
+    ) -> Option<ValBinding> {
+        let (op, w, signed) = (a.op, a.w, a.signed);
         let (lhs, rhs) = if op == IrBinOp::Add
-            && self.const_val(lhs, w).is_some()
-            && self.const_val(rhs, w).is_none()
+            && self.const_val(a.lhs, w).is_some()
+            && self.const_val(a.rhs, w).is_none()
         {
-            (rhs, lhs)
+            (a.rhs, a.lhs)
         } else {
-            (lhs, rhs)
+            (a.lhs, a.rhs)
         };
         if let (Some(cl), Some(cr)) = (self.const_val(lhs, w), self.const_val(rhs, w)) {
             let res = match (w, op, signed) {
@@ -1165,15 +1800,12 @@ impl<'a> IselCtx<'a> {
                 }
                 _ => unreachable!(),
             };
-            self.vals.insert(dst, Self::const_binding(w, res));
-            return Some(());
+            return Some(Self::const_binding(w, res));
         }
         if self.const_val(rhs, w) == Some(0) {
-            let b = self.vals.get(&lhs)?.clone();
-            self.vals.insert(dst, b);
-            return Some(());
+            return self.vals.get(&lhs).cloned();
         }
-        match w {
+        let out = match w {
             VRegWidth::W8 => {
                 // Branchless `u8 +| 1` (`add a, 1; sbc a, 0`) / `u8 -| 1` (`sub 1; adc a, 0`).
                 if !signed && self.const_val(rhs, w) == Some(1) {
@@ -1185,41 +1817,33 @@ impl<'a> IselCtx<'a> {
                     };
                     let a1 = self.emit_alu8(op1, a0, VOp8::Imm(1), insts);
                     let a2 = self.emit_alu8(op2, a1, VOp8::Imm(0), insts);
-                    let out = self.emit_mov8(RegClass::Any8, a2, insts);
-                    self.vals.insert(dst, ValBinding::VReg(out));
-                    return Some(());
-                }
-                let acc = self.materialize_acc8(lhs, insts)?;
-                let rhs_op = self.materialize_vop8(rhs)?;
-                // Place `CondJump` IMMEDIATELY after `Alu8` (never insert `Mov8` between them).
-                insts.push(VmirInst::Alu8 {
-                    op: if op == IrBinOp::Add {
-                        AluOp8::Add
-                    } else {
-                        AluOp8::Sub
-                    },
-                    dst: Some(acc),
-                    lhs: acc,
-                    rhs: rhs_op,
-                });
-                if !signed {
-                    let (sat_bb, done_bb) = (self.alloc_vbid(), self.alloc_vbid());
-                    self.emit_cond_split(insts, Cond::NC, done_bb, sat_bb, sat_bb);
-                    insts.push(VmirInst::Const8 {
-                        dst: acc,
-                        val: if op == IrBinOp::Add { 0xFF } else { 0x00 },
-                    });
-                    self.split_cur_block(insts, VmirTerm::Jump(done_bb), done_bb);
+                    self.emit_mov8(RegClass::Any8, a2, insts)
                 } else {
-                    self.emit_signed_ovf_clamp(acc, VRegWidth::W8, insts);
+                    let acc = self.materialize_acc8(lhs, insts)?;
+                    let rhs_op = self.materialize_vop8(rhs)?;
+                    // Place `CondJump` IMMEDIATELY after `Alu8` (never insert `Mov8` between them).
+                    Self::emit_alu8_in(Self::alu_op_of(op), acc, rhs_op, insts);
+                    if !signed {
+                        let [sat_bb, done_bb] = self.alloc_vbids();
+                        self.emit_cond_split(insts, Cond::NC, done_bb, sat_bb, sat_bb);
+                        Self::emit_set_const(
+                            acc,
+                            w,
+                            if op == IrBinOp::Add { 0xFF } else { 0 },
+                            insts,
+                        );
+                        self.split_cur_block(insts, VmirTerm::Jump(done_bb), done_bb);
+                    } else {
+                        self.emit_signed_ovf_clamp(acc, w, insts);
+                    }
+                    self.emit_mov8(RegClass::Any8, acc, insts)
                 }
-                let out = self.emit_mov8(RegClass::Any8, acc, insts);
-                self.vals.insert(dst, ValBinding::VReg(out));
-                Some(())
             }
             VRegWidth::W16 => {
-                let vl = self.materialize_vreg(lhs, insts)?;
-                let vr = self.materialize_vreg(rhs, insts)?;
+                let (vl, vr) = (
+                    self.materialize_vreg(lhs, insts)?,
+                    self.materialize_vreg(rhs, insts)?,
+                );
                 let hl = self.emit_mov16(RegClass::Hl16, vl, insts);
                 let rv = if vl == vr {
                     hl
@@ -1228,11 +1852,7 @@ impl<'a> IselCtx<'a> {
                 };
                 if !signed {
                     if op == IrBinOp::Add {
-                        insts.push(VmirInst::Add16 {
-                            dst: hl,
-                            lhs: hl,
-                            rhs: rv,
-                        });
+                        Self::emit_add16_inplace(hl, rv, insts);
                     } else {
                         insts.push(VmirInst::ClearCarry);
                         insts.push(VmirInst::SbcHl {
@@ -1241,12 +1861,9 @@ impl<'a> IselCtx<'a> {
                             rhs: rv,
                         });
                     }
-                    let (sat_bb, done_bb) = (self.alloc_vbid(), self.alloc_vbid());
+                    let [sat_bb, done_bb] = self.alloc_vbids();
                     self.emit_cond_split(insts, Cond::NC, done_bb, sat_bb, sat_bb);
-                    insts.push(VmirInst::Const16 {
-                        dst: hl,
-                        val: SymExpr::Addr(if op == IrBinOp::Add { 0xFFFF } else { 0x0000 }),
-                    });
+                    Self::emit_set_const(hl, w, if op == IrBinOp::Add { 0xFFFF } else { 0 }, insts);
                     self.split_cur_block(insts, VmirTerm::Jump(done_bb), done_bb);
                 } else {
                     // Signed 16-bit add MUST use `adc hl, rr` (Z80 `add hl, rr` does NOT set P/V).
@@ -1264,342 +1881,208 @@ impl<'a> IselCtx<'a> {
                             rhs: rv,
                         }
                     });
-                    self.emit_signed_ovf_clamp(hl, VRegWidth::W16, insts);
+                    self.emit_signed_ovf_clamp(hl, w, insts);
                 }
-                let out = self.emit_mov16(RegClass::Any16, hl, insts);
-                self.vals.insert(dst, ValBinding::VReg(out));
-                Some(())
+                self.emit_mov16(RegClass::Any16, hl, insts)
             }
-        }
+        };
+        Some(ValBinding::VReg(out))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn lower_saturating_mul(
         &mut self,
-        dst: ValueId,
-        w: VRegWidth,
-        signed: bool,
-        frac_bits: u8,
-        lhs: ValueId,
-        rhs: ValueId,
+        a: BinArgs,
         insts: &mut Vec<VmirInst>,
-    ) -> Option<()> {
-        if frac_bits >= 32 {
+    ) -> Option<ValBinding> {
+        if a.frac_bits >= 32 {
             return None;
         }
-        if let (Some(cl), Some(cr)) = (self.const_val(lhs, w), self.const_val(rhs, w)) {
-            let res = match (w, signed) {
+        if let (Some(cl), Some(cr)) = (self.const_val(a.lhs, a.w), self.const_val(a.rhs, a.w)) {
+            let res = match (a.w, a.signed) {
                 (VRegWidth::W8, false) => {
-                    ((u32::from(cl) * u32::from(cr)) >> frac_bits).min(0xFF) as u16
+                    ((u32::from(cl) * u32::from(cr)) >> a.frac_bits).min(0xFF) as u16
                 }
                 (VRegWidth::W8, true) => {
-                    let p = (i32::from(cl as u8 as i8) * i32::from(cr as u8 as i8)) >> frac_bits;
+                    let p = (i32::from(cl as u8 as i8) * i32::from(cr as u8 as i8)) >> a.frac_bits;
                     u16::from(p.clamp(i32::from(i8::MIN), i32::from(i8::MAX)) as i8 as u8)
                 }
                 (VRegWidth::W16, false) => {
-                    ((u32::from(cl) * u32::from(cr)) >> frac_bits).min(0xFFFF) as u16
+                    ((u32::from(cl) * u32::from(cr)) >> a.frac_bits).min(0xFFFF) as u16
                 }
                 (VRegWidth::W16, true) => {
-                    let p = (i32::from(cl as i16) * i32::from(cr as i16)) >> frac_bits;
+                    let p = (i32::from(cl as i16) * i32::from(cr as i16)) >> a.frac_bits;
                     p.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16 as u16
                 }
             };
-            self.vals.insert(dst, Self::const_binding(w, res));
-            return Some(());
+            return Some(Self::const_binding(a.w, res));
         }
-        if self.const_val(lhs, w) == Some(0) || self.const_val(rhs, w) == Some(0) {
-            self.vals.insert(dst, Self::const_binding(w, 0));
-            return Some(());
+        if self.const_val(a.lhs, a.w) == Some(0) || self.const_val(a.rhs, a.w) == Some(0) {
+            return Some(Self::const_binding(a.w, 0));
         }
-        if frac_bits == 0 {
-            if self.const_val(rhs, w) == Some(1) {
-                let b = self.vals.get(&lhs)?.clone();
-                self.vals.insert(dst, b);
-                return Some(());
+        if a.frac_bits == 0 {
+            if self.const_val(a.rhs, a.w) == Some(1) {
+                return self.vals.get(&a.lhs).cloned();
             }
-            if self.const_val(lhs, w) == Some(1) {
-                let b = self.vals.get(&rhs)?.clone();
-                self.vals.insert(dst, b);
-                return Some(());
+            if self.const_val(a.lhs, a.w) == Some(1) {
+                return self.vals.get(&a.rhs).cloned();
             }
         }
-        let (lhs16, rhs16) = match w {
+        let (lhs16, rhs16) = match a.w {
             VRegWidth::W8 => (
-                self.extend_val8_to_16(lhs, signed, insts)?,
-                self.extend_val8_to_16(rhs, signed, insts)?,
+                self.extend_val8_to_16(a.lhs, a.signed, insts)?,
+                self.extend_val8_to_16(a.rhs, a.signed, insts)?,
             ),
             VRegWidth::W16 => (
-                self.materialize_vreg(lhs, insts)?,
-                self.materialize_vreg(rhs, insts)?,
+                self.materialize_vreg(a.lhs, insts)?,
+                self.materialize_vreg(a.rhs, insts)?,
             ),
         };
-        let fb_v = self.emit_const8(RegClass::Any8, frac_bits, insts);
-        let (target, out, ret_loc) = match (w, signed) {
-            (VRegWidth::W8, false) => ("__aun_umulsat8", self.vmir.new_vreg(RegClass::Any8), R_A),
-            (VRegWidth::W8, true) => ("__aun_smulsat8", self.vmir.new_vreg(RegClass::Any8), R_A),
-            (VRegWidth::W16, false) => {
-                ("__aun_umulsat16", self.vmir.new_vreg(RegClass::Any16), R_HL)
-            }
-            (VRegWidth::W16, true) => {
-                ("__aun_smulsat16", self.vmir.new_vreg(RegClass::Any16), R_HL)
-            }
+        let fb_v = self.emit_const8(RegClass::Any8, a.frac_bits, insts);
+        let (target, ret_loc) = match (a.w, a.signed) {
+            (VRegWidth::W8, false) => ("__aun_umulsat8", R_A),
+            (VRegWidth::W8, true) => ("__aun_smulsat8", R_A),
+            (VRegWidth::W16, false) => ("__aun_umulsat16", R_HL),
+            (VRegWidth::W16, true) => ("__aun_smulsat16", R_HL),
         };
-        Self::emit_rt_call(
+        Some(ValBinding::VReg(self.rt_main(
             target,
             &[(lhs16, R_DE), (rhs16, R_BC), (fb_v, R_A)],
-            &[(out, ret_loc)],
-            RegMask::MAIN_CALLER_SAVED,
+            ret_loc,
             insts,
-        );
-        self.vals.insert(dst, ValBinding::VReg(out));
-        Some(())
+        )))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn lower_fixed8_mul_div(
         &mut self,
-        dst: ValueId,
-        op: IrBinOp,
-        signed: bool,
-        frac_bits: u8,
-        lhs: ValueId,
-        rhs: ValueId,
+        a: BinArgs,
         insts: &mut Vec<VmirInst>,
-    ) -> Option<()> {
-        if frac_bits >= 16 {
+    ) -> Option<ValBinding> {
+        if a.frac_bits >= 16 {
             return None;
         }
-        if matches!(op, IrBinOp::Mul | IrBinOp::MulFixedTrunc) {
-            if let (Some(ValBinding::Const8(cl)), Some(ValBinding::Const8(cr))) =
-                (self.vals.get(&lhs).cloned(), self.vals.get(&rhs).cloned())
-            {
-                let raw = if signed {
+        if matches!(a.op, IrBinOp::Mul | IrBinOp::MulFixedTrunc) {
+            if let (Some(ValBinding::Const8(cl)), Some(ValBinding::Const8(cr))) = (
+                self.vals.get(&a.lhs).cloned(),
+                self.vals.get(&a.rhs).cloned(),
+            ) {
+                let raw = if a.signed {
                     let p = i32::from(cl as i8) * i32::from(cr as i8);
-                    if op == IrBinOp::MulFixedTrunc && p < 0 {
-                        -((-p) >> frac_bits)
+                    if a.op == IrBinOp::MulFixedTrunc && p < 0 {
+                        -((-p) >> a.frac_bits)
                     } else {
-                        p >> frac_bits
+                        p >> a.frac_bits
                     }
                 } else {
-                    ((u32::from(cl) * u32::from(cr)) >> frac_bits) as i32
+                    ((u32::from(cl) * u32::from(cr)) >> a.frac_bits) as i32
                 };
-                self.vals.insert(dst, ValBinding::Const8(raw as u8));
-                return Some(());
+                return Some(ValBinding::Const8(raw as u8));
             }
-            if op == IrBinOp::Mul || !signed {
-                let is_pow2 = |c: u8| {
-                    c == 0
-                        || if signed {
-                            (c as i8) > 0 && c.is_power_of_two()
-                        } else {
-                            c.is_power_of_two()
-                        }
-                };
-                let pow2_side = match (self.vals.get(&rhs), self.vals.get(&lhs)) {
-                    (Some(&ValBinding::Const8(c)), _) if is_pow2(c) => Some((lhs, c)),
-                    (_, Some(&ValBinding::Const8(c))) if is_pow2(c) => Some((rhs, c)),
-                    _ => None,
-                };
-                if let Some((x_val, c)) = pow2_side {
-                    if c == 0 {
-                        self.vals.insert(dst, ValBinding::Const8(0));
-                        return Some(());
-                    }
-                    let p = c.trailing_zeros() as u8;
-                    let b = match p.cmp(&frac_bits) {
-                        std::cmp::Ordering::Less => self.emit_shift8_const(
-                            x_val,
-                            IrBinOp::Shr,
-                            signed,
-                            frac_bits - p,
-                            insts,
-                        )?,
-                        std::cmp::Ordering::Greater => self.emit_shift8_const(
-                            x_val,
-                            IrBinOp::Shl,
-                            false,
-                            p - frac_bits,
-                            insts,
-                        )?,
-                        std::cmp::Ordering::Equal => self.vals.get(&x_val)?.clone(),
-                    };
-                    self.vals.insert(dst, b);
-                    return Some(());
-                }
+            if (a.op == IrBinOp::Mul || !a.signed)
+                && let Some(b) = self.try_fold_fixed_mul_pow2(a, insts)?
+            {
+                return Some(b);
             }
-            let lhs16 = self.extend_val8_to_16(lhs, signed, insts)?;
-            let rhs16 = self.extend_val8_to_16(rhs, signed, insts)?;
-            let prod_lo16 = self.vmir.new_vreg(RegClass::Any16);
-            let helper = if signed {
+            let (lhs16, rhs16) = (
+                self.extend_val8_to_16(a.lhs, a.signed, insts)?,
+                self.extend_val8_to_16(a.rhs, a.signed, insts)?,
+            );
+            let helper = if a.signed {
                 "__aun_muls16_32"
             } else {
                 "__aun_mulu16_32"
             };
-            Self::emit_rt_call(
-                helper,
-                &[(lhs16, R_DE), (rhs16, R_BC)],
-                &[(prod_lo16, R_DE)],
-                RegMask::MAIN_CALLER_SAVED,
-                insts,
-            );
+            let prod_lo16 = self.rt_main(helper, &[(lhs16, R_DE), (rhs16, R_BC)], R_DE, insts);
             let prod = self.emit_mov16(RegClass::Hl16, prod_lo16, insts);
-            if op == IrBinOp::MulFixedTrunc && signed {
-                let (hi, _) = self.emit_pair_split(prod, insts);
-                insts.push(VmirInst::Bit {
-                    bit: 7,
-                    target: VOp8::VReg(hi),
-                });
-                let (neg_bb, pos_bb) = (self.alloc_vbid(), self.alloc_vbid());
-                self.emit_cond_split(insts, Cond::Z, pos_bb, neg_bb, neg_bb);
-                let bias_v = self.emit_const16(RegClass::BcDe16, (1u16 << frac_bits) - 1, insts);
-                insts.push(VmirInst::Add16 {
-                    dst: prod,
-                    lhs: prod,
-                    rhs: bias_v,
-                });
-                self.split_cur_block(insts, VmirTerm::Jump(pos_bb), pos_bb);
+            if a.op == IrBinOp::MulFixedTrunc && a.signed {
+                self.emit_add_neg_bias16(prod, (1u16 << a.frac_bits) - 1, insts);
             }
-            let shifted = self.emit_shift16_const(prod, IrBinOp::Shr, signed, frac_bits, insts);
-            let (_, out_lo) = self.emit_pair_split(shifted, insts);
-            self.vals.insert(dst, ValBinding::VReg(out_lo));
-            return Some(());
+            let shifted =
+                self.emit_shift16_const(prod, IrBinOp::Shr, a.signed, a.frac_bits, true, insts);
+            return Some(ValBinding::VReg(self.emit_pair_split(shifted, insts).1));
         }
 
         // 1B Fixed Div: `((lhs << frac_bits) / rhs)` via 16-bit signed/unsigned div.
-        if let (Some(ValBinding::Const8(cl)), Some(ValBinding::Const8(cr))) =
-            (self.vals.get(&lhs).cloned(), self.vals.get(&rhs).cloned())
-            && cr != 0
+        if let (Some(ValBinding::Const8(cl)), Some(ValBinding::Const8(cr))) = (
+            self.vals.get(&a.lhs).cloned(),
+            self.vals.get(&a.rhs).cloned(),
+        ) && cr != 0
         {
-            let raw = if signed {
-                let num = i16::from(cl as i8).wrapping_shl(u32::from(frac_bits));
-                num.wrapping_div(i16::from(cr as i8)) as u8
+            let raw = if a.signed {
+                i16::from(cl as i8)
+                    .wrapping_shl(u32::from(a.frac_bits))
+                    .wrapping_div(i16::from(cr as i8)) as u8
             } else {
-                let num = u16::from(cl).wrapping_shl(u32::from(frac_bits));
-                (num / u16::from(cr)) as u8
+                (u16::from(cl).wrapping_shl(u32::from(a.frac_bits)) / u16::from(cr)) as u8
             };
-            self.vals.insert(dst, ValBinding::Const8(raw));
-            return Some(());
+            return Some(ValBinding::Const8(raw));
         }
-        let lhs16 = self.extend_val8_to_16(lhs, signed, insts)?;
-        let num16 = self.emit_shift16_const(lhs16, IrBinOp::Shl, false, frac_bits, insts);
-        let den16 = self.extend_val8_to_16(rhs, signed, insts)?;
-        let quot16 = self.vmir.new_vreg(RegClass::Any16);
-        let helper = if signed {
+        let lhs16 = self.extend_val8_to_16(a.lhs, a.signed, insts)?;
+        let num16 = self.emit_shl16(lhs16, a.frac_bits, insts);
+        let den16 = self.extend_val8_to_16(a.rhs, a.signed, insts)?;
+        let helper = if a.signed {
             "__aun_sdiv16"
         } else {
             "__aun_udiv16"
         };
-        Self::emit_rt_call(
-            helper,
-            &[(num16, R_HL), (den16, R_DE)],
-            &[(quot16, R_HL)],
-            RegMask::MAIN_CALLER_SAVED,
-            insts,
-        );
-        let (_, out_lo) = self.emit_pair_split(quot16, insts);
-        self.vals.insert(dst, ValBinding::VReg(out_lo));
-        Some(())
+        let quot16 = self.rt_main(helper, &[(num16, R_HL), (den16, R_DE)], R_HL, insts);
+        Some(ValBinding::VReg(self.emit_pair_split(quot16, insts).1))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn lower_fixed16_mul_div(
         &mut self,
-        dst: ValueId,
-        op: IrBinOp,
-        signed: bool,
-        frac_bits: u8,
-        lhs: ValueId,
-        rhs: ValueId,
+        a: BinArgs,
         insts: &mut Vec<VmirInst>,
-    ) -> Option<()> {
-        if frac_bits > 16 {
+    ) -> Option<ValBinding> {
+        if a.frac_bits > 16 {
             return None;
         }
-        if op == IrBinOp::Div {
-            return self.lower_fixed16_div(dst, signed, frac_bits, lhs, rhs, insts);
+        if a.op == IrBinOp::Div {
+            return self.lower_fixed16_div(a, insts);
         }
-        if let (Some(ValBinding::Const16(cl)), Some(ValBinding::Const16(cr))) =
-            (self.vals.get(&lhs).cloned(), self.vals.get(&rhs).cloned())
-        {
-            let raw = if signed {
+        if let (Some(ValBinding::Const16(cl)), Some(ValBinding::Const16(cr))) = (
+            self.vals.get(&a.lhs).cloned(),
+            self.vals.get(&a.rhs).cloned(),
+        ) {
+            let raw = if a.signed {
                 let p = i64::from(cl as i16) * i64::from(cr as i16);
-                if op == IrBinOp::MulFixedTrunc && p < 0 {
-                    -((-p) >> frac_bits)
+                if a.op == IrBinOp::MulFixedTrunc && p < 0 {
+                    -((-p) >> a.frac_bits)
                 } else {
-                    p >> frac_bits
+                    p >> a.frac_bits
                 }
             } else {
-                ((u64::from(cl) * u64::from(cr)) >> frac_bits) as i64
+                ((u64::from(cl) * u64::from(cr)) >> a.frac_bits) as i64
             };
-            self.vals.insert(dst, ValBinding::Const16(raw as u16));
-            return Some(());
+            return Some(ValBinding::Const16(raw as u16));
         }
-        if op == IrBinOp::Mul || !signed {
-            let is_pow2 = |c: u16| {
-                c == 0
-                    || if signed {
-                        (c as i16) > 0 && c.is_power_of_two()
-                    } else {
-                        c.is_power_of_two()
-                    }
-            };
-            let pow2_side = match (self.vals.get(&rhs), self.vals.get(&lhs)) {
-                (Some(&ValBinding::Const16(c)), _) if is_pow2(c) => Some((lhs, c)),
-                (_, Some(&ValBinding::Const16(c))) if is_pow2(c) => Some((rhs, c)),
-                _ => None,
-            };
-            if let Some((x_val, c)) = pow2_side {
-                if c == 0 {
-                    self.vals.insert(dst, ValBinding::Const16(0));
-                    return Some(());
-                }
-                let p = c.trailing_zeros() as u8;
-                match p.cmp(&frac_bits) {
-                    std::cmp::Ordering::Equal => {
-                        let b = self.vals.get(&x_val)?.clone();
-                        self.vals.insert(dst, b);
-                    }
-                    std::cmp::Ordering::Less => {
-                        let vx = self.materialize_vreg(x_val, insts)?;
-                        let out =
-                            self.emit_shift16_const(vx, IrBinOp::Shr, signed, frac_bits - p, insts);
-                        self.vals.insert(dst, ValBinding::VReg(out));
-                    }
-                    std::cmp::Ordering::Greater => {
-                        let vx = self.materialize_vreg(x_val, insts)?;
-                        let out =
-                            self.emit_shift16_const(vx, IrBinOp::Shl, false, p - frac_bits, insts);
-                        self.vals.insert(dst, ValBinding::VReg(out));
-                    }
-                }
-                return Some(());
-            }
+        if (a.op == IrBinOp::Mul || !a.signed)
+            && let Some(b) = self.try_fold_fixed_mul_pow2(a, insts)?
+        {
+            return Some(b);
         }
-        let vl = self.materialize_vreg(lhs, insts)?;
-        let vr = self.materialize_vreg(rhs, insts)?;
-        if frac_bits == 8 {
-            let target = if op == IrBinOp::MulFixedTrunc && signed {
-                "__aun_mulfix_s16_trunc"
-            } else if signed {
-                "__aun_mulfix_s16"
-            } else {
-                "__aun_mulfix_u16"
+        let (vl, vr) = (
+            self.materialize_vreg(a.lhs, insts)?,
+            self.materialize_vreg(a.rhs, insts)?,
+        );
+        if a.frac_bits == 8 {
+            let target = match (a.signed, a.op == IrBinOp::MulFixedTrunc) {
+                (true, true) => "__aun_mulfix_s16_trunc",
+                (true, false) => "__aun_mulfix_s16",
+                _ => "__aun_mulfix_u16",
             };
-            let out = self.vmir.new_vreg(RegClass::Any16);
-            Self::emit_rt_call(
+            return Some(ValBinding::VReg(self.rt_main(
                 target,
                 &[(vl, R_HL), (vr, R_DE)],
-                &[(out, R_HL)],
-                RegMask::MAIN_CALLER_SAVED,
+                R_HL,
                 insts,
-            );
-            self.vals.insert(dst, ValBinding::VReg(out));
-            return Some(());
+            )));
         }
-        if frac_bits < 8 {
-            let hl_res = self.vmir.new_vreg(RegClass::Gpr16);
-            let e_res = self.vmir.new_vreg(RegClass::Gpr8);
-            let target = if signed {
+        if a.frac_bits < 8 {
+            let (hl_res, e_res) = (
+                self.vmir.new_vreg(RegClass::Gpr16),
+                self.vmir.new_vreg(RegClass::Gpr8),
+            );
+            let target = if a.signed {
                 "__aun_mulfix_s16"
             } else {
                 "__aun_mulfix_u16"
@@ -1613,82 +2096,36 @@ impl<'a> IselCtx<'a> {
             );
             let (mut hi, mut lo) = self.emit_pair_split(hl_res, insts);
             let mut e = e_res;
-            for _ in 0..(8 - frac_bits) {
+            for _ in 0..(8 - a.frac_bits) {
                 e = self.emit_shift8_n(ShiftOp::Sla, RegClass::Gpr8, e, 1, insts);
                 lo = self.emit_shift8_n(ShiftOp::Rl, RegClass::Gpr8, lo, 1, insts);
                 hi = self.emit_shift8_n(ShiftOp::Rl, RegClass::Gpr8, hi, 1, insts);
             }
             let out = self.emit_pair_join(hi, lo, insts);
-            if op == IrBinOp::MulFixedTrunc && signed {
-                let (chk_e_bb, inc_bb, done_bb) =
-                    (self.alloc_vbid(), self.alloc_vbid(), self.alloc_vbid());
-                insts.push(VmirInst::Bit {
-                    bit: 7,
-                    target: VOp8::VReg(hi),
-                });
-                self.emit_cond_split(insts, Cond::Z, done_bb, chk_e_bb, chk_e_bb);
-                let ea = self.emit_mov8(RegClass::Acc8, e, insts);
-                insts.push(VmirInst::Alu8 {
-                    op: AluOp8::Or,
-                    dst: None,
-                    lhs: ea,
-                    rhs: VOp8::VReg(ea),
-                });
-                self.emit_cond_split(insts, Cond::Z, done_bb, inc_bb, inc_bb);
-                insts.push(VmirInst::Inc16 { dst: out, src: out });
-                self.split_cur_block(insts, VmirTerm::Jump(done_bb), done_bb);
+            if a.op == IrBinOp::MulFixedTrunc && a.signed {
+                self.emit_neg_nonzero_inc16(hi, e, e, out, insts);
             }
-            self.vals.insert(dst, ValBinding::VReg(out));
-            return Some(());
+            return Some(ValBinding::VReg(out));
         }
 
         // `frac_bits in 9..=16`: widen via `__aun_muls16_32` / `__aun_mulu16_32` (`HLDE = DE * BC`).
-        let target = if signed {
+        let target = if a.signed {
             "__aun_muls16_32"
         } else {
             "__aun_mulu16_32"
         };
-        if frac_bits == 16 {
-            if op == IrBinOp::MulFixedTrunc && signed {
-                let out = self.vmir.new_vreg(RegClass::Gpr16);
-                let lo16 = self.vmir.new_vreg(RegClass::Gpr16);
-                Self::emit_rt_call(
-                    target,
-                    &[(vl, R_DE), (vr, R_BC)],
-                    &[(out, R_HL), (lo16, R_DE)],
-                    RegMask::MAIN_CALLER_SAVED,
-                    insts,
-                );
-                let (h, _) = self.emit_pair_split(out, insts);
-                let (chk_lo_bb, inc_bb, done_bb) =
-                    (self.alloc_vbid(), self.alloc_vbid(), self.alloc_vbid());
-                insts.push(VmirInst::Bit {
-                    bit: 7,
-                    target: VOp8::VReg(h),
-                });
-                self.emit_cond_split(insts, Cond::Z, done_bb, chk_lo_bb, chk_lo_bb);
-                let (d, e) = self.emit_pair_split(lo16, insts);
-                let da = self.emit_mov8(RegClass::Acc8, d, insts);
-                let _ = self.emit_alu8(AluOp8::Or, da, VOp8::VReg(e), insts);
-                self.emit_cond_split(insts, Cond::Z, done_bb, inc_bb, inc_bb);
-                insts.push(VmirInst::Inc16 { dst: out, src: out });
-                self.split_cur_block(insts, VmirTerm::Jump(done_bb), done_bb);
-                self.vals.insert(dst, ValBinding::VReg(out));
-                return Some(());
-            }
-            let out = self.vmir.new_vreg(RegClass::Any16);
-            Self::emit_rt_call(
+        if a.frac_bits == 16 && !(a.op == IrBinOp::MulFixedTrunc && a.signed) {
+            return Some(ValBinding::VReg(self.rt_main(
                 target,
                 &[(vl, R_DE), (vr, R_BC)],
-                &[(out, R_HL)],
-                RegMask::MAIN_CALLER_SAVED,
+                R_HL,
                 insts,
-            );
-            self.vals.insert(dst, ValBinding::VReg(out));
-            return Some(());
+            )));
         }
-        let hi16 = self.vmir.new_vreg(RegClass::Gpr16);
-        let lo16 = self.vmir.new_vreg(RegClass::Gpr16);
+        let (hi16, lo16) = (
+            self.vmir.new_vreg(RegClass::Gpr16),
+            self.vmir.new_vreg(RegClass::Gpr16),
+        );
         Self::emit_rt_call(
             target,
             &[(vl, R_DE), (vr, R_BC)],
@@ -1696,10 +2133,18 @@ impl<'a> IselCtx<'a> {
             RegMask::MAIN_CALLER_SAVED,
             insts,
         );
+        if a.frac_bits == 16 {
+            let ((h, _), (d, e)) = (
+                self.emit_pair_split(hi16, insts),
+                self.emit_pair_split(lo16, insts),
+            );
+            self.emit_neg_nonzero_inc16(h, d, e, hi16, insts);
+            return Some(ValBinding::VReg(hi16));
+        }
         let (mut h, mut l) = self.emit_pair_split(hi16, insts);
         let (mut d, e) = self.emit_pair_split(lo16, insts);
-        let sh = frac_bits - 8;
-        let rem = if op == IrBinOp::MulFixedTrunc && signed {
+        let sh = a.frac_bits - 8;
+        let rem = if a.op == IrBinOp::MulFixedTrunc && a.signed {
             let a0 = self.emit_mov8(RegClass::Acc8, d, insts);
             let a1 = self.emit_alu8(AluOp8::And, a0, VOp8::Imm((1u8 << sh) - 1), insts);
             let a2 = self.emit_alu8(AluOp8::Or, a1, VOp8::VReg(e), insts);
@@ -1707,7 +2152,7 @@ impl<'a> IselCtx<'a> {
         } else {
             None
         };
-        let hi_op = if signed { ShiftOp::Sra } else { ShiftOp::Srl };
+        let hi_op = if a.signed { ShiftOp::Sra } else { ShiftOp::Srl };
         for _ in 0..sh {
             h = self.emit_shift8_n(hi_op, RegClass::Gpr8, h, 1, insts);
             l = self.emit_shift8_n(ShiftOp::Rr, RegClass::Gpr8, l, 1, insts);
@@ -1715,65 +2160,44 @@ impl<'a> IselCtx<'a> {
         }
         let out = self.emit_pair_join(l, d, insts);
         if let Some(rem) = rem {
-            let (chk_rem_bb, inc_bb, done_bb) =
-                (self.alloc_vbid(), self.alloc_vbid(), self.alloc_vbid());
-            insts.push(VmirInst::Bit {
-                bit: 7,
-                target: VOp8::VReg(h),
-            });
-            self.emit_cond_split(insts, Cond::Z, done_bb, chk_rem_bb, chk_rem_bb);
-            let ra = self.emit_mov8(RegClass::Acc8, rem, insts);
-            insts.push(VmirInst::Alu8 {
-                op: AluOp8::Or,
-                dst: None,
-                lhs: ra,
-                rhs: VOp8::VReg(ra),
-            });
-            self.emit_cond_split(insts, Cond::Z, done_bb, inc_bb, inc_bb);
-            insts.push(VmirInst::Inc16 { dst: out, src: out });
-            self.split_cur_block(insts, VmirTerm::Jump(done_bb), done_bb);
+            self.emit_neg_nonzero_inc16(h, rem, rem, out, insts);
         }
-        self.vals.insert(dst, ValBinding::VReg(out));
-        Some(())
+        Some(ValBinding::VReg(out))
     }
 
     /// 16-bit Fixed Div: `((lhs << frac_bits) / rhs)` via `__aun_sdiv32` / `__aun_udiv32`
     /// (`HLDE` = dividend, stacked `[sp+2..5]` = divisor pushed `hi16` then `lo16`, returns `DE` lo16).
-    fn lower_fixed16_div(
-        &mut self,
-        dst: ValueId,
-        signed: bool,
-        frac_bits: u8,
-        lhs: ValueId,
-        rhs: ValueId,
-        insts: &mut Vec<VmirInst>,
-    ) -> Option<()> {
-        if let (Some(ValBinding::Const16(cl)), Some(ValBinding::Const16(cr))) =
-            (self.vals.get(&lhs).cloned(), self.vals.get(&rhs).cloned())
-            && cr != 0
+    fn lower_fixed16_div(&mut self, a: BinArgs, insts: &mut Vec<VmirInst>) -> Option<ValBinding> {
+        if let (Some(ValBinding::Const16(cl)), Some(ValBinding::Const16(cr))) = (
+            self.vals.get(&a.lhs).cloned(),
+            self.vals.get(&a.rhs).cloned(),
+        ) && cr != 0
         {
-            let raw = if signed {
-                let num = i32::from(cl as i16).wrapping_shl(u32::from(frac_bits));
-                num.wrapping_div(i32::from(cr as i16)) as u16
+            let raw = if a.signed {
+                i32::from(cl as i16)
+                    .wrapping_shl(u32::from(a.frac_bits))
+                    .wrapping_div(i32::from(cr as i16)) as u16
             } else {
-                let num = u32::from(cl).wrapping_shl(u32::from(frac_bits));
-                (num / u32::from(cr)) as u16
+                (u32::from(cl).wrapping_shl(u32::from(a.frac_bits)) / u32::from(cr)) as u16
             };
-            self.vals.insert(dst, ValBinding::Const16(raw));
-            return Some(());
+            return Some(ValBinding::Const16(raw));
         }
 
         // Push 32-bit sign/zero-extended divisor (`rhs_hi` first, then `rhs_lo`) before shifting
         // `lhs` so `rhs` frees its registers during the numerator shift.
-        if let Some(ValBinding::Const16(cr)) = self.vals.get(&rhs).cloned() {
-            let hi_val = if signed && (cr as i16) < 0 { 0xFFFF } else { 0 };
+        if let Some(ValBinding::Const16(cr)) = self.vals.get(&a.rhs).cloned() {
+            let hi_val = if a.signed && (cr as i16) < 0 {
+                0xFFFF
+            } else {
+                0
+            };
             let rhs_hi = self.emit_const16(RegClass::Any16, hi_val, insts);
             let rhs_lo = self.emit_const16(RegClass::Any16, cr, insts);
             insts.push(VmirInst::Push16(rhs_hi));
             insts.push(VmirInst::Push16(rhs_lo));
         } else {
-            let vr = self.materialize_vreg(rhs, insts)?;
-            let rhs_hi = if signed {
+            let vr = self.materialize_vreg(a.rhs, insts)?;
+            let rhs_hi = if a.signed {
                 let (d, _) = self.emit_pair_split(vr, insts);
                 let m = self.emit_sign_mask_acc8(d, insts);
                 self.emit_pair_join(m, m, insts)
@@ -1784,27 +2208,24 @@ impl<'a> IselCtx<'a> {
             insts.push(VmirInst::Push16(vr));
         }
 
-        let (num_hi, num_lo) = if let Some(ValBinding::Const16(cl)) = self.vals.get(&lhs).cloned() {
-            let num = if signed {
-                i32::from(cl as i16).wrapping_shl(u32::from(frac_bits)) as u32
+        let (num_hi, num_lo) = if let Some(ValBinding::Const16(cl)) = self.vals.get(&a.lhs).cloned()
+        {
+            let num = if a.signed {
+                i32::from(cl as i16).wrapping_shl(u32::from(a.frac_bits)) as u32
             } else {
-                u32::from(cl).wrapping_shl(u32::from(frac_bits))
+                u32::from(cl).wrapping_shl(u32::from(a.frac_bits))
             };
             (
                 self.emit_const16(RegClass::Any16, (num >> 16) as u16, insts),
                 self.emit_const16(RegClass::Any16, num as u16, insts),
             )
         } else {
-            let vl = self.materialize_vreg(lhs, insts)?;
-            match frac_bits {
+            let vl = self.materialize_vreg(a.lhs, insts)?;
+            match a.frac_bits {
                 16 => (vl, self.emit_const16(RegClass::Any16, 0, insts)),
                 8 => {
                     let (d, e) = self.emit_pair_split(vl, insts);
-                    let ext = if signed {
-                        self.emit_sign_mask_acc8(d, insts)
-                    } else {
-                        self.emit_const8(RegClass::Gpr8, 0, insts)
-                    };
+                    let ext = self.emit_ext_byte_gpr8(d, a.signed, insts);
                     let zero = self.emit_const8(RegClass::Gpr8, 0, insts);
                     (
                         self.emit_pair_join(ext, d, insts),
@@ -1813,33 +2234,9 @@ impl<'a> IselCtx<'a> {
                 }
                 1..=7 => {
                     let (d, e) = self.emit_pair_split(vl, insts);
-                    let (h, l) = if signed {
-                        let m = self.emit_sign_mask_acc8(d, insts);
-                        (
-                            self.emit_mov8(RegClass::Gpr8, m, insts),
-                            self.emit_mov8(RegClass::Gpr8, m, insts),
-                        )
-                    } else {
-                        (
-                            self.emit_const8(RegClass::Gpr8, 0, insts),
-                            self.emit_const8(RegClass::Gpr8, 0, insts),
-                        )
-                    };
-                    if frac_bits == 1 {
-                        for v in [e, d, l, h] {
-                            let op = if v == e { ShiftOp::Sla } else { ShiftOp::Rl };
-                            insts.push(VmirInst::Shift8 { op, dst: v, src: v });
-                        }
-                    } else {
-                        let cnt_b = self.emit_const8(RegClass::B8, frac_bits, insts);
-                        let (lp_bb, done_bb) = (self.alloc_vbid(), self.alloc_vbid());
-                        self.split_cur_block(insts, VmirTerm::Jump(lp_bb), lp_bb);
-                        for v in [e, d, l, h] {
-                            let op = if v == e { ShiftOp::Sla } else { ShiftOp::Rl };
-                            insts.push(VmirInst::Shift8 { op, dst: v, src: v });
-                        }
-                        self.emit_djnz_split(insts, cnt_b, lp_bb, done_bb);
-                    }
+                    let h = self.emit_ext_byte_gpr8(d, a.signed, insts);
+                    let l = self.emit_mov8(RegClass::Gpr8, h, insts);
+                    self.emit_shift_left_bytes(&[e, d, l, h], a.frac_bits, insts);
                     (
                         self.emit_pair_join(h, l, insts),
                         self.emit_pair_join(d, e, insts),
@@ -1847,28 +2244,8 @@ impl<'a> IselCtx<'a> {
                 }
                 _ => {
                     let (l, d) = self.emit_pair_split(vl, insts);
-                    let h = if signed {
-                        let m = self.emit_sign_mask_acc8(l, insts);
-                        self.emit_mov8(RegClass::Gpr8, m, insts)
-                    } else {
-                        self.emit_const8(RegClass::Gpr8, 0, insts)
-                    };
-                    let rem_sh = frac_bits - 8;
-                    if rem_sh == 1 {
-                        for v in [d, l, h] {
-                            let op = if v == d { ShiftOp::Sla } else { ShiftOp::Rl };
-                            insts.push(VmirInst::Shift8 { op, dst: v, src: v });
-                        }
-                    } else {
-                        let cnt_b = self.emit_const8(RegClass::B8, rem_sh, insts);
-                        let (lp_bb, done_bb) = (self.alloc_vbid(), self.alloc_vbid());
-                        self.split_cur_block(insts, VmirTerm::Jump(lp_bb), lp_bb);
-                        for v in [d, l, h] {
-                            let op = if v == d { ShiftOp::Sla } else { ShiftOp::Rl };
-                            insts.push(VmirInst::Shift8 { op, dst: v, src: v });
-                        }
-                        self.emit_djnz_split(insts, cnt_b, lp_bb, done_bb);
-                    }
+                    let h = self.emit_ext_byte_gpr8(l, a.signed, insts);
+                    self.emit_shift_left_bytes(&[d, l, h], a.frac_bits - 8, insts);
                     let zero = self.emit_const8(RegClass::Gpr8, 0, insts);
                     (
                         self.emit_pair_join(h, l, insts),
@@ -1878,25 +2255,17 @@ impl<'a> IselCtx<'a> {
             }
         };
 
-        let out = self.vmir.new_vreg(RegClass::Any16);
-        let helper = if signed {
+        let helper = if a.signed {
             "__aun_sdiv32"
         } else {
             "__aun_udiv32"
         };
-        Self::emit_rt_call(
-            helper,
-            &[(num_hi, R_HL), (num_lo, R_DE)],
-            &[(out, R_DE)],
-            RegMask::MAIN_CALLER_SAVED,
-            insts,
-        );
-        let pop1 = self.vmir.new_vreg(RegClass::Fixed16(PhysReg16::BC));
-        let pop2 = self.vmir.new_vreg(RegClass::Fixed16(PhysReg16::BC));
-        insts.push(VmirInst::Pop16(pop1));
-        insts.push(VmirInst::Pop16(pop2));
-        self.vals.insert(dst, ValBinding::VReg(out));
-        Some(())
+        let out = self.rt_main(helper, &[(num_hi, R_HL), (num_lo, R_DE)], R_DE, insts);
+        for _ in 0..2 {
+            let pop = self.vmir.new_vreg(RegClass::Fixed16(PhysReg16::BC));
+            insts.push(VmirInst::Pop16(pop));
+        }
+        Some(ValBinding::VReg(out))
     }
 
     fn lower_materialized_cmp(
@@ -1912,8 +2281,7 @@ impl<'a> IselCtx<'a> {
         let signed = is_signed_int(ty);
         self.val_width.insert(dst, VRegWidth::W8);
 
-        // Branchless `Eq` / `Ne` for both 8-bit and 16-bit values.
-        if matches!(op, IrBinOp::Eq | IrBinOp::Ne) {
+        let (flag_acc, invert) = if matches!(op, IrBinOp::Eq | IrBinOp::Ne) {
             let diff_a = match w {
                 VRegWidth::W8 => {
                     let a = self.materialize_acc8(lhs, insts)?;
@@ -1925,30 +2293,21 @@ impl<'a> IselCtx<'a> {
                     }
                 }
                 VRegWidth::W16 => {
-                    let vl = self.materialize_vreg(lhs, insts)?;
-                    let vr = self.materialize_vreg(rhs, insts)?;
+                    let (vl, vr) = (
+                        self.materialize_vreg(lhs, insts)?,
+                        self.materialize_vreg(rhs, insts)?,
+                    );
                     let hl = self.emit_mov16(RegClass::Hl16, vl, insts);
                     let rr = self.emit_mov16(RegClass::BcDe16, vr, insts);
-                    insts.push(VmirInst::ClearCarry);
-                    let diff16 = self.vmir.new_vreg(RegClass::Hl16);
-                    insts.push(VmirInst::SbcHl {
-                        dst: diff16,
-                        lhs: hl,
-                        rhs: rr,
-                    });
+                    let diff16 = self.emit_sbc16_hl(hl, rr, insts);
                     let (hi, lo) = self.emit_pair_split(diff16, insts);
                     let a0 = self.emit_mov8(RegClass::Acc8, hi, insts);
                     self.emit_alu8(AluOp8::Or, a0, VOp8::VReg(lo), insts)
                 }
             };
             // `cp 1` sets C=1 iff `diff_a == 0` (`Eq`); `neg` sets C=1 iff `diff_a != 0` (`Ne`).
-            let flag_a = if op == IrBinOp::Eq {
-                insts.push(VmirInst::Alu8 {
-                    op: AluOp8::Cp,
-                    dst: None,
-                    lhs: diff_a,
-                    rhs: VOp8::Imm(1),
-                });
+            let fa = if op == IrBinOp::Eq {
+                Self::emit_alu8_flags(AluOp8::Cp, diff_a, VOp8::Imm(1), insts);
                 diff_a
             } else {
                 let n = self.vmir.new_vreg(RegClass::Acc8);
@@ -1958,82 +2317,65 @@ impl<'a> IselCtx<'a> {
                 });
                 n
             };
-            let mask = self.emit_alu8(AluOp8::Sbc, flag_a, VOp8::VReg(flag_a), insts);
-            let bit = self.emit_alu8(AluOp8::And, mask, VOp8::Imm(1), insts);
-            let out = self.emit_mov8(RegClass::Any8, bit, insts);
-            self.vals.insert(dst, ValBinding::VReg(out));
-            return Some(());
-        }
-
-        // Branchless ordered comparisons `<` / `>=` / `>` / `<=` via `C` flag (`sbc a, a`).
-        let (a_val, b_val, invert) = match op {
-            IrBinOp::Lt => (lhs, rhs, false),
-            IrBinOp::Ge => (lhs, rhs, true),
-            IrBinOp::Gt => (rhs, lhs, false),
-            IrBinOp::Le => (rhs, lhs, true),
-            _ => return None,
-        };
-        let flag_acc = match w {
-            VRegWidth::W8 => {
-                let (a, b) = if signed {
-                    let b_op = match self.vals.get(&b_val)?.clone() {
-                        ValBinding::Const8(k) => VOp8::Imm(k ^ 0x80),
-                        ValBinding::VReg(_) => {
-                            let ba = self.materialize_acc8(b_val, insts)?;
-                            let bx = self.emit_alu8(AluOp8::Xor, ba, VOp8::Imm(0x80), insts);
-                            VOp8::VReg(self.emit_mov8(RegClass::Gpr8, bx, insts))
-                        }
-                        _ => return None,
+            (fa, false)
+        } else {
+            // Branchless ordered comparisons `<` / `>=` / `>` / `<=` via `C` flag (`sbc a, a`).
+            let (a_val, b_val, inv) = match op {
+                IrBinOp::Lt => (lhs, rhs, false),
+                IrBinOp::Ge => (lhs, rhs, true),
+                IrBinOp::Gt => (rhs, lhs, false),
+                IrBinOp::Le => (rhs, lhs, true),
+                _ => return None,
+            };
+            let fa = match w {
+                VRegWidth::W8 => {
+                    let (a, b) = if signed {
+                        let b_op = match self.vals.get(&b_val)?.clone() {
+                            ValBinding::Const8(k) => VOp8::Imm(k ^ 0x80),
+                            ValBinding::VReg(_) => {
+                                let ba = self.materialize_acc8(b_val, insts)?;
+                                let bx = self.emit_alu8(AluOp8::Xor, ba, VOp8::Imm(0x80), insts);
+                                VOp8::VReg(self.emit_mov8(RegClass::Gpr8, bx, insts))
+                            }
+                            _ => return None,
+                        };
+                        let aa = self.materialize_acc8(a_val, insts)?;
+                        (
+                            self.emit_alu8(AluOp8::Xor, aa, VOp8::Imm(0x80), insts),
+                            b_op,
+                        )
+                    } else {
+                        (
+                            self.materialize_acc8(a_val, insts)?,
+                            self.materialize_vop8(b_val)?,
+                        )
                     };
-                    let aa = self.materialize_acc8(a_val, insts)?;
-                    let ax = self.emit_alu8(AluOp8::Xor, aa, VOp8::Imm(0x80), insts);
-                    (ax, b_op)
-                } else {
-                    (
-                        self.materialize_acc8(a_val, insts)?,
-                        self.materialize_vop8(b_val)?,
-                    )
-                };
-                insts.push(VmirInst::Alu8 {
-                    op: AluOp8::Cp,
-                    dst: None,
-                    lhs: a,
-                    rhs: b,
-                });
-                a
-            }
-            VRegWidth::W16 => {
-                // Convert signed i16 to order-preserving unsigned u16 by flipping bit 15 (`^ 0x8000`).
-                let bias_sign16 = |this: &mut Self, v: VReg, insts: &mut Vec<VmirInst>| -> VReg {
-                    if !signed {
-                        return v;
-                    }
-                    let (hi, lo) = this.emit_pair_split(v, insts);
-                    let a0 = this.emit_mov8(RegClass::Acc8, hi, insts);
-                    let ax = this.emit_alu8(AluOp8::Xor, a0, VOp8::Imm(0x80), insts);
-                    let hi2 = this.emit_mov8(RegClass::Gpr8, ax, insts);
-                    this.emit_pair_join(hi2, lo, insts)
-                };
-                let va = self.materialize_vreg(a_val, insts)?;
-                let vb = self.materialize_vreg(b_val, insts)?;
-                let va_u = bias_sign16(self, va, insts);
-                let vb_u = bias_sign16(self, vb, insts);
-                let hl = self.emit_mov16(RegClass::Hl16, va_u, insts);
-                let rr = self.emit_mov16(RegClass::BcDe16, vb_u, insts);
-                // Materialize `dummy = 1` BEFORE `ClearCarry`/`SbcHl` so:
-                // 1) `shadow_bank` switches `AF` to `dummy`'s bank before `SbcHl` sets `C`,
-                //    guaranteeing zero `ex af, af'` between `SbcHl` and `sbc a, a`.
-                // 2) `val = 1` (never `0`) prevents any peephole `ld a, 0 -> xor a` carry clobber.
-                let dummy = self.emit_const8(RegClass::Acc8, 1, insts);
-                insts.push(VmirInst::ClearCarry);
-                let diff16 = self.vmir.new_vreg(RegClass::Hl16);
-                insts.push(VmirInst::SbcHl {
-                    dst: diff16,
-                    lhs: hl,
-                    rhs: rr,
-                });
-                dummy
-            }
+                    Self::emit_alu8_flags(AluOp8::Cp, a, b, insts);
+                    a
+                }
+                VRegWidth::W16 => {
+                    let (va, vb) = (
+                        self.materialize_vreg(a_val, insts)?,
+                        self.materialize_vreg(b_val, insts)?,
+                    );
+                    let mut bias16 = |v: VReg| {
+                        if !signed {
+                            return v;
+                        }
+                        let (hi, lo) = self.emit_pair_split(v, insts);
+                        let hi2 = self.emit_bitop8_const(hi, false, IrBinOp::BitXor, 0x80, insts);
+                        self.emit_pair_join(hi2, lo, insts)
+                    };
+                    let (va_u, vb_u) = (bias16(va), bias16(vb));
+                    let hl = self.emit_mov16(RegClass::Hl16, va_u, insts);
+                    let rr = self.emit_mov16(RegClass::BcDe16, vb_u, insts);
+                    // `dummy = 1` before `SbcHl` pins `AF` bank and avoids `ld a, 0 -> xor a` clobber.
+                    let dummy = self.emit_const8(RegClass::Acc8, 1, insts);
+                    let _ = self.emit_sbc16_hl(hl, rr, insts);
+                    dummy
+                }
+            };
+            (fa, inv)
         };
         let mask = self.emit_alu8(AluOp8::Sbc, flag_acc, VOp8::VReg(flag_acc), insts);
         let mut bit = self.emit_alu8(AluOp8::And, mask, VOp8::Imm(1), insts);
@@ -2060,107 +2402,66 @@ impl<'a> IselCtx<'a> {
         let w = is_scalar_1_or_2(self.program, ty)?;
         let signed = is_signed_int(ty);
         self.val_width.insert(dst, w);
-        match (w, op) {
-            (VRegWidth::W8, IrUnOp::Neg) => {
-                if mode == ArithMode::Saturating && !signed {
-                    self.vals.insert(dst, ValBinding::Const8(0));
-                    return Some(());
+        let sat = mode == ArithMode::Saturating;
+        let b = if op == IrUnOp::Neg && sat && !signed {
+            Self::const_binding(w, 0)
+        } else if let Some(c) = self.const_val(val, w) {
+            let res = match (w, op) {
+                (VRegWidth::W8, IrUnOp::Neg) if sat && c == 0x80 => 0x7F,
+                (VRegWidth::W16, IrUnOp::Neg) if sat && c == 0x8000 => 0x7FFF,
+                (_, IrUnOp::Neg) => c.wrapping_neg(),
+                (_, IrUnOp::Not) if *ty == IrType::Bool => c ^ 1,
+                (_, IrUnOp::Not) => !c,
+            };
+            Self::const_binding(w, res)
+        } else {
+            let out = match (w, op) {
+                (VRegWidth::W8, IrUnOp::Neg) => {
+                    let acc = self.materialize_acc8(val, insts)?;
+                    insts.push(VmirInst::Neg { dst: acc, src: acc });
+                    if sat {
+                        let [ovf_bb, done_bb] = self.alloc_vbids();
+                        self.emit_cond_split(insts, Cond::PO, done_bb, ovf_bb, ovf_bb);
+                        Self::emit_set_const(acc, w, 0x7F, insts);
+                        self.split_cur_block(insts, VmirTerm::Jump(done_bb), done_bb);
+                    }
+                    self.emit_mov8(RegClass::Any8, acc, insts)
                 }
-                if let Some(ValBinding::Const8(b)) = self.vals.get(&val).cloned() {
-                    let res = if mode == ArithMode::Saturating && b == 0x80 {
-                        0x7F
+                (VRegWidth::W8, IrUnOp::Not) => {
+                    let a = self.materialize_acc8(val, insts)?;
+                    let a_out = if *ty == IrType::Bool {
+                        self.emit_alu8(AluOp8::Xor, a, VOp8::Imm(1), insts)
                     } else {
-                        b.wrapping_neg()
+                        self.emit_cpl_acc8(a, insts)
                     };
-                    self.vals.insert(dst, ValBinding::Const8(res));
-                    return Some(());
+                    self.emit_mov8(RegClass::Any8, a_out, insts)
                 }
-                let acc = self.materialize_acc8(val, insts)?;
-                insts.push(VmirInst::Neg { dst: acc, src: acc });
-                if mode == ArithMode::Saturating {
-                    let (ovf_bb, done_bb) = (self.alloc_vbid(), self.alloc_vbid());
-                    self.emit_cond_split(insts, Cond::PO, done_bb, ovf_bb, ovf_bb);
-                    insts.push(VmirInst::Const8 {
-                        dst: acc,
-                        val: 0x7F,
-                    });
-                    self.split_cur_block(insts, VmirTerm::Jump(done_bb), done_bb);
-                }
-                let out = self.emit_mov8(RegClass::Any8, acc, insts);
-                self.vals.insert(dst, ValBinding::VReg(out));
-                Some(())
-            }
-            (VRegWidth::W8, IrUnOp::Not) => {
-                if let Some(ValBinding::Const8(b)) = self.vals.get(&val).cloned() {
-                    let res = if *ty == IrType::Bool { b ^ 1 } else { !b };
-                    self.vals.insert(dst, ValBinding::Const8(res));
-                    return Some(());
-                }
-                let a = self.materialize_acc8(val, insts)?;
-                let a_out = if *ty == IrType::Bool {
-                    self.emit_alu8(AluOp8::Xor, a, VOp8::Imm(1), insts)
-                } else {
-                    self.emit_cpl_acc8(a, insts)
-                };
-                let out = self.emit_mov8(RegClass::Any8, a_out, insts);
-                self.vals.insert(dst, ValBinding::VReg(out));
-                Some(())
-            }
-            (VRegWidth::W16, IrUnOp::Neg) => {
-                if mode == ArithMode::Saturating && !signed {
-                    self.vals.insert(dst, ValBinding::Const16(0));
-                    return Some(());
-                }
-                if let Some(ValBinding::Const16(w)) = self.vals.get(&val).cloned() {
-                    let res = if mode == ArithMode::Saturating && w == 0x8000 {
-                        0x7FFF
+                (VRegWidth::W16, IrUnOp::Neg) => {
+                    let v = self.materialize_vreg(val, insts)?;
+                    if sat {
+                        let rhs = self.emit_mov16(RegClass::BcDe16, v, insts);
+                        let zero = self.emit_const16(RegClass::Hl16, 0, insts);
+                        let hl = self.emit_sbc16_hl(zero, rhs, insts);
+                        let [ovf_bb, done_bb] = self.alloc_vbids();
+                        self.emit_cond_split(insts, Cond::PO, done_bb, ovf_bb, ovf_bb);
+                        Self::emit_set_const(hl, w, 0x7FFF, insts);
+                        self.split_cur_block(insts, VmirTerm::Jump(done_bb), done_bb);
+                        self.emit_mov16(RegClass::Any16, hl, insts)
                     } else {
-                        w.wrapping_neg()
-                    };
-                    self.vals.insert(dst, ValBinding::Const16(res));
-                    return Some(());
+                        self.emit_neg16(v, insts)
+                    }
                 }
-                let v = self.materialize_vreg(val, insts)?;
-                let out = if mode == ArithMode::Saturating {
-                    let rhs = self.emit_mov16(RegClass::BcDe16, v, insts);
-                    let hl = self.emit_const16(RegClass::Hl16, 0, insts);
-                    insts.push(VmirInst::ClearCarry);
-                    insts.push(VmirInst::SbcHl {
-                        dst: hl,
-                        lhs: hl,
-                        rhs,
-                    });
-                    let (ovf_bb, done_bb) = (self.alloc_vbid(), self.alloc_vbid());
-                    self.emit_cond_split(insts, Cond::PO, done_bb, ovf_bb, ovf_bb);
-                    insts.push(VmirInst::Const16 {
-                        dst: hl,
-                        val: SymExpr::Addr(0x7FFF),
-                    });
-                    self.split_cur_block(insts, VmirTerm::Jump(done_bb), done_bb);
-                    self.emit_mov16(RegClass::Any16, hl, insts)
-                } else {
-                    self.emit_neg16(v, insts)
-                };
-                self.vals.insert(dst, ValBinding::VReg(out));
-                Some(())
-            }
-            (VRegWidth::W16, IrUnOp::Not) => {
-                if let Some(ValBinding::Const16(w)) = self.vals.get(&val).cloned() {
-                    self.vals.insert(dst, ValBinding::Const16(!w));
-                    return Some(());
+                (VRegWidth::W16, IrUnOp::Not) => {
+                    let v = self.materialize_vreg(val, insts)?;
+                    let (hi, lo) = self.emit_pair_split(v, insts);
+                    let lo2 = self.emit_bitop8_const(lo, false, IrBinOp::BitXor, 0xFF, insts);
+                    let hi2 = self.emit_bitop8_const(hi, false, IrBinOp::BitXor, 0xFF, insts);
+                    self.emit_pair_join(hi2, lo2, insts)
                 }
-                let v = self.materialize_vreg(val, insts)?;
-                let (hi, lo) = self.emit_pair_split(v, insts);
-                let a0 = self.emit_mov8(RegClass::Acc8, lo, insts);
-                let a1 = self.emit_cpl_acc8(a0, insts);
-                let lo2 = self.emit_mov8(RegClass::Gpr8, a1, insts);
-                let a2 = self.emit_mov8(RegClass::Acc8, hi, insts);
-                let a3 = self.emit_cpl_acc8(a2, insts);
-                let hi2 = self.emit_mov8(RegClass::Gpr8, a3, insts);
-                let out = self.emit_pair_join(hi2, lo2, insts);
-                self.vals.insert(dst, ValBinding::VReg(out));
-                Some(())
-            }
-        }
+            };
+            ValBinding::VReg(out)
+        };
+        self.vals.insert(dst, b);
+        Some(())
     }
 }

@@ -77,25 +77,47 @@ fn push_repeated_asm(lines: &mut Vec<String>, body: &str, step: &str, count: u8)
     }
 }
 
+fn direct_bindings_non_overlapping(a: &ValBinding, b: &ValBinding, len: u16) -> bool {
+    match (a, b) {
+        (ValBinding::GlobalAddr(g1, o1), ValBinding::GlobalAddr(g2, o2)) => {
+            g1 != g2 || (i32::from(*o1) - i32::from(*o2)).unsigned_abs() >= u32::from(len)
+        }
+        (ValBinding::FrameAddr(s1, o1), ValBinding::FrameAddr(s2, o2)) => {
+            s1 != s2 || (i32::from(*o1) - i32::from(*o2)).unsigned_abs() >= u32::from(len)
+        }
+        (ValBinding::Const16(a1), ValBinding::Const16(a2)) => {
+            (i32::from(*a1) - i32::from(*a2)).unsigned_abs() >= u32::from(len)
+        }
+        (ValBinding::GlobalAddr(..), ValBinding::FrameAddr(..))
+        | (ValBinding::FrameAddr(..), ValBinding::GlobalAddr(..)) => true,
+        _ => false,
+    }
+}
+
 fn pool_bm_off(elem_size: u16, capacity: u16) -> Option<u16> {
     (1..=255).contains(&capacity).then_some(())?;
     elem_size.checked_mul(capacity)
 }
 
 impl<'a> IselCtx<'a> {
-    fn sp_mov16(&mut self, cls: RegClass, src: VReg, insts: &mut Vec<VmirInst>) -> VReg {
+    pub(super) fn sp_mov16(&mut self, cls: RegClass, src: VReg, insts: &mut Vec<VmirInst>) -> VReg {
         let dst = self.vmir.new_vreg(cls);
         insts.push(VmirInst::Mov16 { dst, src });
         dst
     }
 
-    fn sp_const8(&mut self, cls: RegClass, val: u8, insts: &mut Vec<VmirInst>) -> VReg {
+    pub(super) fn sp_const8(&mut self, cls: RegClass, val: u8, insts: &mut Vec<VmirInst>) -> VReg {
         let dst = self.vmir.new_vreg(cls);
         insts.push(VmirInst::Const8 { dst, val });
         dst
     }
 
-    fn sp_const16(&mut self, cls: RegClass, val: u16, insts: &mut Vec<VmirInst>) -> VReg {
+    pub(super) fn sp_const16(
+        &mut self,
+        cls: RegClass,
+        val: u16,
+        insts: &mut Vec<VmirInst>,
+    ) -> VReg {
         let dst = self.vmir.new_vreg(cls);
         insts.push(VmirInst::Const16 {
             dst,
@@ -116,9 +138,21 @@ impl<'a> IselCtx<'a> {
         dst
     }
 
-    fn sp_add16(&mut self, cls: RegClass, lhs: VReg, rhs: VReg, insts: &mut Vec<VmirInst>) -> VReg {
+    pub(super) fn sp_add16(
+        &mut self,
+        cls: RegClass,
+        lhs: VReg,
+        rhs: VReg,
+        insts: &mut Vec<VmirInst>,
+    ) -> VReg {
         let dst = self.vmir.new_vreg(cls);
         insts.push(VmirInst::Add16 { dst, lhs, rhs });
+        dst
+    }
+
+    pub(super) fn sp_pair_join(&mut self, hi: VReg, lo: VReg, insts: &mut Vec<VmirInst>) -> VReg {
+        let dst = self.vmir.new_vreg(RegClass::Gpr16);
+        insts.push(VmirInst::PairJoin { dst, hi, lo });
         dst
     }
 
@@ -221,7 +255,7 @@ impl<'a> IselCtx<'a> {
         self.split_cur_block(insts, VmirTerm::Unreachable, ok_bb);
     }
 
-    fn binding_plus_const(&self, addr: ValueId, off: u16) -> Option<ValBinding> {
+    pub(super) fn binding_plus_const(&self, addr: ValueId, off: u16) -> Option<ValBinding> {
         let binding = self.vals.get(&addr)?.clone();
         if off == 0 {
             return Some(binding);
@@ -336,8 +370,12 @@ impl<'a> IselCtx<'a> {
     ) {
         match w {
             VRegWidth::W8 => {
-                let a = self.emit_mov8_to(val, RegClass::Acc8, insts);
-                push_store_ind8(insts, base, VOp8::VReg(a));
+                let src = if inst::is_ptr_reg_class(self.vmir.vregs[base.0 as usize].class) {
+                    VOp8::VReg(val)
+                } else {
+                    VOp8::VReg(self.emit_mov8_to(val, RegClass::Acc8, insts))
+                };
+                push_store_ind8(insts, base, src);
             }
             VRegWidth::W16 => {
                 let (hi, lo) = self.emit_pair_split(val, insts);
@@ -356,12 +394,83 @@ impl<'a> IselCtx<'a> {
         size: u16,
         insts: &mut Vec<VmirInst>,
     ) {
+        if size == 0 {
+            return;
+        }
         if size == 1 {
             let tmp = self.sp_load_ind8(RegClass::Acc8, src, insts);
             push_store_ind8(insts, dst, VOp8::VReg(tmp));
-        } else if size > 1 {
+            return;
+        }
+        let fn_hot = self.func.is_hot || self.func.unroll_hints.values().any(|&p| p > 0);
+        // `ldi; ldi` (4B, 32T) beats `ld bc, 2; ldir` (5B, 47T) in both size and speed;
+        // 3..=6B unrolls in speed mode (up to 16B in `#[hot]` functions), staying compact in `-Os`.
+        let unroll_limit = if fn_hot {
+            16
+        } else if self.is_size_mode() {
+            2
+        } else {
+            6
+        };
+        if size <= unroll_limit {
+            let template = std::iter::repeat_n("ldi", size as usize)
+                .collect::<Vec<_>>()
+                .join("\n");
+            push_asm(
+                insts,
+                template,
+                &[(src, R_HL), (dst, R_DE)],
+                &[],
+                RegMask::BC.union(RegMask::DE).union(RegMask::HL),
+            );
+        } else {
             self.emit_ldir(src, dst, size, insts);
         }
+    }
+
+    pub(super) fn lower_mem_copy(
+        &mut self,
+        dst_addr: ValueId,
+        src_addr: ValueId,
+        len: u16,
+        insts: &mut Vec<VmirInst>,
+    ) -> Option<()> {
+        if len == 0 || self.same_val_addr(src_addr, dst_addr) {
+            return Some(());
+        }
+        if len == 1 {
+            let src_b = self.vals.get(&src_addr)?.clone();
+            let dst_b = self.vals.get(&dst_addr)?.clone();
+            let byte = self.emit_load_from_binding(src_b, VRegWidth::W8, false, insts)?;
+            return self.emit_store_vreg_to_binding(dst_b, byte, VRegWidth::W8, insts);
+        }
+        let allow_direct_static = len == 2 || ((3..=6).contains(&len) && !self.is_size_mode());
+        if allow_direct_static
+            && let (Some(sb), Some(db)) = (self.vals.get(&src_addr), self.vals.get(&dst_addr))
+            && direct_bindings_non_overlapping(sb, db, len)
+            && self.binding_plus_const(src_addr, len - 1).is_some()
+            && self.binding_plus_const(dst_addr, len - 1).is_some()
+        {
+            let mut off = 0u16;
+            while off + 2 <= len {
+                let s_off = self.binding_plus_const(src_addr, off)?;
+                let d_off = self.binding_plus_const(dst_addr, off)?;
+                let w16 = self.emit_load_from_binding(s_off, VRegWidth::W16, false, insts)?;
+                self.emit_store_vreg_to_binding(d_off, w16, VRegWidth::W16, insts)?;
+                off += 2;
+            }
+            if off < len {
+                let s_off = self.binding_plus_const(src_addr, off)?;
+                let d_off = self.binding_plus_const(dst_addr, off)?;
+                let b8 = self.emit_load_from_binding(s_off, VRegWidth::W8, false, insts)?;
+                self.emit_store_vreg_to_binding(d_off, b8, VRegWidth::W8, insts)?;
+            }
+            return Some(());
+        }
+        let src = self.materialize_vreg(src_addr, insts)?;
+        let dst = self.materialize_vreg(dst_addr, insts)?;
+        self.emit_copy_bytes(src, dst, len, insts);
+        Some(())
     }
 
     // -------------------------------------------------------------------------
@@ -511,6 +620,263 @@ impl<'a> IselCtx<'a> {
             _ => {}
         }
         Some(())
+    }
+
+    fn materialize_index_lo8(
+        &mut self,
+        index: ValueId,
+        is_u8_idx: bool,
+        insts: &mut Vec<VmirInst>,
+    ) -> Option<VReg> {
+        if is_u8_idx {
+            self.materialize_vreg(index, insts)
+        } else if self.is_bound_32(index) {
+            let lo16 = self.materialize_pair32(index, insts)?.0;
+            Some(self.emit_pair_split(lo16, insts).1)
+        } else {
+            let v16 = self.materialize_vreg(index, insts)?;
+            Some(self.emit_pair_split(v16, insts).1)
+        }
+    }
+
+    fn emit_mul_u8_const(&mut self, val: VReg, k: u8, insts: &mut Vec<VmirInst>) -> VReg {
+        match k {
+            0 => self.sp_const8(RegClass::Any8, 0, insts),
+            1 => val,
+            _ if k.is_power_of_two() => {
+                self.emit_const_shl8_pub(val, k.trailing_zeros() as u8, insts)
+            }
+            _ => {
+                let d = self.emit_mov8_to(val, RegClass::Gpr8, insts);
+                let mut a = self.emit_mov8_to(d, RegClass::Acc8, insts);
+                let msb = 7 - k.leading_zeros() as usize;
+                for bit in (0..msb).rev() {
+                    a = self.emit_alu8_acc(AluOp8::Add, a, VOp8::VReg(a), insts);
+                    if (k & (1u8 << bit)) != 0 {
+                        a = self.emit_alu8_acc(AluOp8::Add, a, VOp8::VReg(d), insts);
+                    }
+                }
+                a
+            }
+        }
+    }
+
+    /// Tight $O(1)$-bounded upper bound on a non-negative index value (from fixed array `len`,
+    /// local ranged-type `local_range`, or masking/unsigned-shift in the current MIR block).
+    fn index_max_bound(&self, index: ValueId, len: u32) -> Option<u32> {
+        let mut bound = len.checked_sub(1);
+        let cur_bi = self
+            .cur_first_block
+            .as_ref()
+            .map_or(self.cur_vbid.0, |b| b.id.0) as usize;
+        if let Some(bb) = self.func.blocks.get(cur_bi) {
+            let find_def = |vid: ValueId| {
+                bb.insts
+                    .iter()
+                    .rev()
+                    .take(32)
+                    .find(|i| i.dst() == Some(vid))
+            };
+            let mut cur = index;
+            for _ in 0..2 {
+                let Some(inst) = find_def(cur) else { break };
+                match inst {
+                    IrInst::LoadLocal { slot, .. } => {
+                        if let Some((lo, hi)) = self.func.local_range(*slot)
+                            && lo >= 0
+                            && let Ok(h) = u32::try_from(hi)
+                        {
+                            bound = Some(bound.map_or(h, |b| b.min(h)));
+                        }
+                        break;
+                    }
+                    IrInst::Cast {
+                        val,
+                        from_ty,
+                        to_ty,
+                        ..
+                    } if !is_signed_int(from_ty)
+                        && !matches!(from_ty, IrType::Fixed { .. })
+                        && !matches!(to_ty, IrType::Fixed { .. }) =>
+                    {
+                        if is_scalar_1_or_2(self.program, from_ty) == Some(VRegWidth::W8) {
+                            bound = Some(bound.map_or(255, |b| b.min(255)));
+                        }
+                        cur = *val;
+                    }
+                    IrInst::BinOp {
+                        op: IrBinOp::BitAnd,
+                        lhs,
+                        rhs,
+                        ..
+                    } => {
+                        for &opv in &[lhs, rhs] {
+                            let c = match self.vals.get(opv) {
+                                Some(ValBinding::Const8(m)) => Some(u32::from(*m)),
+                                Some(ValBinding::Const16(m)) => Some(u32::from(*m)),
+                                _ => None,
+                            };
+                            if let Some(m) = c {
+                                bound = Some(bound.map_or(m, |b| b.min(m)));
+                            }
+                        }
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        bound
+    }
+
+    fn use_small_u8_scale(&self, elem_size: u16, max_idx: Option<u32>) -> bool {
+        elem_size > 1
+            && max_idx
+                .and_then(|m| m.checked_mul(u32::from(elem_size)))
+                .is_some_and(|off| off <= 255)
+            && (!elem_size.is_power_of_two()
+                || elem_size >= 32
+                || (!self.is_size_mode() && elem_size >= 4))
+    }
+
+    pub(super) fn emit_scale_index_val(
+        &mut self,
+        index: ValueId,
+        elem_size: u16,
+        len: u32,
+        insts: &mut Vec<VmirInst>,
+    ) -> Option<VReg> {
+        let is_u8_idx =
+            !self.is_bound_32(index) && self.val_width.get(&index) == Some(&VRegWidth::W8);
+        let max_idx = self.index_max_bound(index, len);
+        if self.use_small_u8_scale(elem_size, max_idx) {
+            let idx8 = self.materialize_index_lo8(index, is_u8_idx, insts)?;
+            let off8 = self.emit_mul_u8_const(idx8, elem_size as u8, insts);
+            let hi = self.sp_const8(RegClass::Gpr8, 0, insts);
+            return Some(self.sp_pair_join(hi, off8, insts));
+        }
+        let idx16 = if self.is_bound_32(index) {
+            self.materialize_pair32(index, insts)?.0
+        } else {
+            match *self.val_width.get(&index)? {
+                VRegWidth::W8 => {
+                    let lo = self.materialize_vreg(index, insts)?;
+                    let hi = self.sp_const8(RegClass::Gpr8, 0, insts);
+                    self.sp_pair_join(hi, lo, insts)
+                }
+                VRegWidth::W16 => self.materialize_vreg(index, insts)?,
+            }
+        };
+        if elem_size == 1 {
+            Some(idx16)
+        } else {
+            self.emit_scale_index_non_pow2(idx16, elem_size, insts)
+        }
+    }
+
+    fn try_emit_page_aligned_index(
+        &mut self,
+        base: ValueId,
+        index: ValueId,
+        is_u8_idx: bool,
+        elem_size: u16,
+        max_off: u8,
+        insts: &mut Vec<VmirInst>,
+    ) -> Option<Option<VReg>> {
+        let fixed_addr = match self.vals.get(&base)? {
+            ValBinding::Const16(abs) => Some(*abs),
+            ValBinding::GlobalAddr(gid, off) => {
+                let g = self.program.globals.get(*gid as usize)?;
+                if !g.in_rom && !g.is_extern && *off >= 0 {
+                    g.fixed_addr
+                        .and_then(|fa| fa.checked_add(*off as u32))
+                        .and_then(|a| u16::try_from(a).ok())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(abs) = fixed_addr {
+            let hi_byte = (abs >> 8) as u8;
+            let lo_base = (abs & 0xFF) as u8;
+            if u16::from(lo_base) + u16::from(max_off) <= 255 {
+                let idx8 = self.materialize_index_lo8(index, is_u8_idx, insts)?;
+                let mut off8 = if elem_size > 1 {
+                    self.emit_mul_u8_const(idx8, elem_size as u8, insts)
+                } else {
+                    idx8
+                };
+                if lo_base != 0 {
+                    let a0 = self.emit_mov8_to(off8, RegClass::Acc8, insts);
+                    off8 = self.emit_alu8_acc(AluOp8::Add, a0, VOp8::Imm(lo_base), insts);
+                }
+                let hi = self.sp_const8(RegClass::Gpr8, hi_byte, insts);
+                return Some(Some(self.sp_pair_join(hi, off8, insts)));
+            }
+            return Some(None);
+        }
+        if let ValBinding::GlobalAddr(gid, off) = *self.vals.get(&base)? {
+            let g = self.program.globals.get(gid as usize)?;
+            let guaranteed_aligned = !g.is_extern
+                && (g.in_rom
+                    || (g.fixed_addr.is_none() && g.space.is_some() && g.owner_state.is_none()))
+                && g.align >= 256
+                && g.align.is_multiple_of(256);
+            if guaranteed_aligned && off >= 0 && (off & 0xFF) == 0 {
+                let idx8 = self.materialize_index_lo8(index, is_u8_idx, insts)?;
+                let off8 = if elem_size > 1 {
+                    self.emit_mul_u8_const(idx8, elem_size as u8, insts)
+                } else {
+                    idx8
+                };
+                let base16 = self.vmir.new_vreg(RegClass::Gpr16);
+                insts.push(VmirInst::Const16 {
+                    dst: base16,
+                    val: self.global_sym(gid, off),
+                });
+                let (hi, _) = self.emit_pair_split(base16, insts);
+                return Some(Some(self.sp_pair_join(hi, off8, insts)));
+            }
+        }
+        Some(None)
+    }
+
+    pub(super) fn emit_dynamic_index_addr(
+        &mut self,
+        base: ValueId,
+        index: ValueId,
+        elem_size: u16,
+        len: u32,
+        insts: &mut Vec<VmirInst>,
+    ) -> Option<VReg> {
+        let is_u8_idx =
+            !self.is_bound_32(index) && self.val_width.get(&index) == Some(&VRegWidth::W8);
+        let max_idx = self.index_max_bound(index, len);
+        let max_off_u8: Option<u8> = if let Some(m) = max_idx {
+            m.checked_mul(u32::from(elem_size))
+                .and_then(|off| u8::try_from(off).ok())
+        } else if is_u8_idx && elem_size == 1 {
+            Some(255)
+        } else {
+            None
+        };
+        if let Some(max_off) = max_off_u8
+            && let Some(out) =
+                self.try_emit_page_aligned_index(base, index, is_u8_idx, elem_size, max_off, insts)?
+        {
+            return Some(out);
+        }
+        let idx16 = self.emit_scale_index_val(index, elem_size, len, insts)?;
+        // Keep variable scaled index in `lhs` (`Ptr16`/`HL`) and base in `rhs` (`BcDe16`).
+        let out = self.sp_mov16(RegClass::Ptr16, idx16, insts);
+        let r_base = self.materialize_vreg_in_class(base, RegClass::BcDe16, insts)?;
+        insts.push(VmirInst::Add16 {
+            dst: out,
+            lhs: out,
+            rhs: r_base,
+        });
+        Some(out)
     }
 
     pub(super) fn emit_scale_index_non_pow2(
@@ -903,7 +1269,7 @@ impl<'a> IselCtx<'a> {
     // 5. Hardware BCD (all 7 IrInst::Bcd* variants)
     // -------------------------------------------------------------------------
 
-    fn same_val_addr(&self, a: ValueId, b: ValueId) -> bool {
+    pub(super) fn same_val_addr(&self, a: ValueId, b: ValueId) -> bool {
         a == b
             || match (self.vals.get(&a), self.vals.get(&b)) {
                 (Some(ValBinding::GlobalAddr(g1, o1)), Some(ValBinding::GlobalAddr(g2, o2))) => {
@@ -1274,13 +1640,16 @@ impl<'a> IselCtx<'a> {
         sl_tag: &str,
         insts: &mut Vec<VmirInst>,
     ) -> Option<(VReg, VReg)> {
-        let bm_base = self.materialize_addr_plus_const(pool_addr, bm_off, insts)?;
-        let mut bm_ptr = self.sp_mov16(RegClass::Ptr16, bm_base, insts);
-        if capacity > 8 {
+        let bm_ptr_before = if capacity > 8 {
             let byte_off = self.emit_const_shr8(handle_v, 3, false, insts);
             let off16 = self.emit_ext8_to_16(byte_off, false, insts);
-            bm_ptr = self.sp_add16(RegClass::Ptr16, bm_ptr, off16, insts);
-        }
+            let lhs = self.sp_mov16(RegClass::Ptr16, off16, insts);
+            let bm_base = self.materialize_addr_plus_const(pool_addr, bm_off, insts)?;
+            let rhs = self.sp_mov16(RegClass::BcDe16, bm_base, insts);
+            Some(self.sp_add16(RegClass::Ptr16, lhs, rhs, insts))
+        } else {
+            None
+        };
 
         let bit_a0 = self.emit_mov8_to(handle_v, RegClass::Acc8, insts);
         let bit_a = if capacity <= 8 {
@@ -1306,6 +1675,15 @@ impl<'a> IselCtx<'a> {
             fallthrough: sd_bb,
         };
         self.split_cur_block_labeled(insts, sl_label, term, sd_bb);
+        let bm_ptr = match bm_ptr_before {
+            Some(p) => p,
+            None => {
+                // For 1-byte bitmaps (`capacity <= 8`), load `bm_ptr` after the shift loop so HL
+                // stays free across the loop.
+                let bm_base = self.materialize_addr_plus_const(pool_addr, bm_off, insts)?;
+                self.sp_mov16(RegClass::Ptr16, bm_base, insts)
+            }
+        };
         Some((bm_ptr, mask))
     }
 
@@ -1314,9 +1692,17 @@ impl<'a> IselCtx<'a> {
         push_alu_flags(insts, AluOp8::Cp, a, VOp8::Imm(imm));
     }
 
-    fn sp_test_mask8(&mut self, byte: VReg, mask: VReg, insts: &mut Vec<VmirInst>) {
-        let a = self.emit_mov8_to(byte, RegClass::Acc8, insts);
-        let _ = self.emit_alu8_acc(AluOp8::And, a, VOp8::VReg(mask), insts);
+    fn sp_test_mask_ind8(&mut self, bm_ptr: VReg, mask: VReg, insts: &mut Vec<VmirInst>) {
+        let a = self.emit_mov8_to(mask, RegClass::Acc8, insts);
+        let _ = self.emit_alu8_acc(
+            AluOp8::And,
+            a,
+            VOp8::Ind {
+                base: bm_ptr,
+                disp: 0,
+            },
+            insts,
+        );
     }
 
     fn emit_scaled_slot_ptr(
@@ -1324,13 +1710,24 @@ impl<'a> IselCtx<'a> {
         base_addr: ValueId,
         slot_idx8: VReg,
         elem_size: u16,
+        capacity: u16,
         insts: &mut Vec<VmirInst>,
     ) -> Option<VReg> {
-        let idx16 = self.emit_ext8_to_16(slot_idx8, false, insts);
-        let off16 = self.emit_scale_index_non_pow2(idx16, elem_size, insts)?;
-        let base_v = self.materialize_vreg(base_addr, insts)?;
-        let lhs = self.sp_mov16(RegClass::Ptr16, base_v, insts);
-        let rhs = self.sp_mov16(RegClass::BcDe16, off16, insts);
+        let max_idx = (capacity > 0).then(|| u32::from(capacity - 1));
+        let off16 = if self.use_small_u8_scale(elem_size, max_idx) {
+            let off8 = self.emit_mul_u8_const(slot_idx8, elem_size as u8, insts);
+            let hi = self.sp_const8(RegClass::Gpr8, 0, insts);
+            self.sp_pair_join(hi, off8, insts)
+        } else {
+            let idx16 = self.emit_ext8_to_16(slot_idx8, false, insts);
+            if elem_size == 1 {
+                idx16
+            } else {
+                self.emit_scale_index_non_pow2(idx16, elem_size, insts)?
+            }
+        };
+        let lhs = self.sp_mov16(RegClass::Ptr16, off16, insts);
+        let rhs = self.materialize_vreg_in_class(base_addr, RegClass::BcDe16, insts)?;
         Some(self.sp_add16(RegClass::Ptr16, lhs, rhs, insts))
     }
 
@@ -1345,7 +1742,6 @@ impl<'a> IselCtx<'a> {
     ) -> Option<()> {
         let bm_off = pool_bm_off(elem_size, capacity)?;
         let res = self.vmir.new_vreg(RegClass::Any8);
-        let idx = self.sp_const8(RegClass::Gpr8, 0, insts);
         let [scan_bb, next_bb, found_bb, full_bb, done_bb] =
             std::array::from_fn(|_| self.alloc_vbid());
         let scan_lbl = Some(format!(
@@ -1353,16 +1749,22 @@ impl<'a> IselCtx<'a> {
             self.vmir.sym, scan_bb.0
         ));
 
-        let (bm_ptr, bm_byte, mask) = if capacity <= 8 {
+        let (bm_ptr, mask, idx_found) = if capacity <= 8 {
+            // Compact 1-byte bitmap scan: `rrca; jr nc, found; sla mask; djnz scan` (32T/iter,
+            // 7B loop, no live `bm_byte` or `idx` counter inside the loop).
             let bm_raw = self.materialize_addr_plus_const(pool_addr, bm_off, insts)?;
             let bm_ptr = self.sp_mov16(RegClass::Ptr16, bm_raw, insts);
-            let bm_byte = self.sp_load_ind8(RegClass::Gpr8, bm_ptr, insts);
+            let bits = self.sp_load_ind8(RegClass::Acc8, bm_ptr, insts);
             let mask = self.sp_const8(RegClass::Gpr8, 1, insts);
+            let cnt = self.sp_const8(RegClass::B8, capacity as u8, insts);
 
             self.split_cur_block(insts, VmirTerm::Jump(scan_bb), scan_bb);
-            self.sp_test_mask8(bm_byte, mask, insts);
+            insts.push(VmirInst::Rrca {
+                dst: bits,
+                src: bits,
+            });
             let term = VmirTerm::CondJump {
-                cond: Cond::Z,
+                cond: Cond::NC,
                 then_bb: found_bb,
                 else_bb: next_bb,
             };
@@ -1372,11 +1774,31 @@ impl<'a> IselCtx<'a> {
                 dst: mask,
                 src: mask,
             });
-            insts.push(VmirInst::Inc8 { dst: idx, src: idx });
-            self.sp_cmp_imm8(idx, capacity as u8, insts);
-            self.sp_branch(insts, Cond::C, scan_bb, full_bb, found_bb);
-            (bm_ptr, bm_byte, mask)
+            let djnz = VmirTerm::Djnz {
+                counter_in: cnt,
+                counter_out: cnt,
+                target: scan_bb,
+                fallthrough: full_bb,
+            };
+            self.split_cur_block(insts, djnz, found_bb);
+            // `found_bb`: mark alive bit via direct `or (hl)`, then recover `idx = capacity - cnt`.
+            let a_m = self.emit_mov8_to(mask, RegClass::Acc8, insts);
+            let a_set = self.emit_alu8_acc(
+                AluOp8::Or,
+                a_m,
+                VOp8::Ind {
+                    base: bm_ptr,
+                    disp: 0,
+                },
+                insts,
+            );
+            push_store_ind8(insts, bm_ptr, VOp8::VReg(a_set));
+            let a_cap = self.sp_const8(RegClass::Acc8, capacity as u8, insts);
+            let a_idx = self.emit_alu8_acc(AluOp8::Sub, a_cap, VOp8::VReg(cnt), insts);
+            let idx_v = self.emit_mov8_to(a_idx, RegClass::Any8, insts);
+            (bm_ptr, mask, idx_v)
         } else {
+            let idx = self.sp_const8(RegClass::Gpr8, 0, insts);
             let bit_bb = self.alloc_vbid();
             self.split_cur_block(insts, VmirTerm::Jump(scan_bb), scan_bb);
             self.sp_cmp_imm8(idx, capacity as u8, insts);
@@ -1395,24 +1817,41 @@ impl<'a> IselCtx<'a> {
                 "palloc_sl",
                 insts,
             )?;
-            let bm_byte = self.sp_load_ind8(RegClass::Gpr8, bm_ptr, insts);
-            self.sp_test_mask8(bm_byte, mask, insts);
+            self.sp_test_mask_ind8(bm_ptr, mask, insts);
             self.sp_branch(insts, Cond::Z, found_bb, next_bb, next_bb);
             insts.push(VmirInst::Inc8 { dst: idx, src: idx });
             self.split_cur_block(insts, VmirTerm::Jump(scan_bb), found_bb);
-            (bm_ptr, bm_byte, mask)
+            let a_m = self.emit_mov8_to(mask, RegClass::Acc8, insts);
+            let a_set = self.emit_alu8_acc(
+                AluOp8::Or,
+                a_m,
+                VOp8::Ind {
+                    base: bm_ptr,
+                    disp: 0,
+                },
+                insts,
+            );
+            push_store_ind8(insts, bm_ptr, VOp8::VReg(a_set));
+            (bm_ptr, mask, idx)
         };
+        let _ = (bm_ptr, mask);
 
-        // `found_bb`: mark alive bit, initialize element storage, return `idx`.
-        let a_cur = self.emit_mov8_to(bm_byte, RegClass::Acc8, insts);
-        let a_set = self.emit_alu8_acc(AluOp8::Or, a_cur, VOp8::VReg(mask), insts);
-        push_store_ind8(insts, bm_ptr, VOp8::VReg(a_set));
         if elem_size > 0 {
-            let elem_ptr = self.emit_scaled_slot_ptr(pool_addr, idx, elem_size, insts)?;
+            let elem_ptr =
+                self.emit_scaled_slot_ptr(pool_addr, idx_found, elem_size, capacity, insts)?;
+            // Move handle into `res` before `emit_copy_bytes` so `res` can live in `A` across `ldi`/`ldir`.
+            insts.push(VmirInst::Mov8 {
+                dst: res,
+                src: idx_found,
+            });
             let init_v = self.materialize_vreg(init_addr, insts)?;
             self.emit_copy_bytes(init_v, elem_ptr, elem_size, insts);
+        } else {
+            insts.push(VmirInst::Mov8 {
+                dst: res,
+                src: idx_found,
+            });
         }
-        insts.push(VmirInst::Mov8 { dst: res, src: idx });
         self.split_cur_block(insts, VmirTerm::Jump(done_bb), full_bb);
         insts.push(VmirInst::Const8 {
             dst: res,
@@ -1433,6 +1872,46 @@ impl<'a> IselCtx<'a> {
         insts: &mut Vec<VmirInst>,
     ) -> Option<()> {
         let bm_off = pool_bm_off(elem_size, capacity)?;
+        if let Some(&ValBinding::Const8(h)) = self.vals.get(&handle) {
+            if u16::from(h) < capacity {
+                let byte_off = u16::from(h >> 3);
+                let mask_imm = 1u8 << (h & 7);
+                let bm_raw = self.materialize_addr_plus_const(
+                    pool_addr,
+                    bm_off.checked_add(byte_off)?,
+                    insts,
+                )?;
+                let bm_ptr = self.sp_mov16(RegClass::Ptr16, bm_raw, insts);
+                if self.check_bounds {
+                    let a_chk = self.sp_const8(RegClass::Acc8, mask_imm, insts);
+                    let _ = self.emit_alu8_acc(
+                        AluOp8::And,
+                        a_chk,
+                        VOp8::Ind {
+                            base: bm_ptr,
+                            disp: 0,
+                        },
+                        insts,
+                    );
+                    self.sp_panic_unless(Cond::NZ, PanicCode::InvalidHandle as u8, site_id, insts);
+                }
+                let a_inv = self.sp_const8(RegClass::Acc8, !mask_imm, insts);
+                let cleared = self.emit_alu8_acc(
+                    AluOp8::And,
+                    a_inv,
+                    VOp8::Ind {
+                        base: bm_ptr,
+                        disp: 0,
+                    },
+                    insts,
+                );
+                push_store_ind8(insts, bm_ptr, VOp8::VReg(cleared));
+                return Some(());
+            } else if self.check_bounds {
+                self.emit_panic_call(PanicCode::InvalidHandle as u8, site_id, insts);
+                return Some(());
+            }
+        }
         let h_v = self.materialize_vreg(handle, insts)?;
         if self.check_bounds {
             self.sp_cmp_imm8(h_v, capacity as u8, insts);
@@ -1440,15 +1919,23 @@ impl<'a> IselCtx<'a> {
         }
         let (bm_ptr, mask) = self
             .emit_pool_bitmap_addr_and_mask(pool_addr, bm_off, h_v, capacity, "pfree_sl", insts)?;
-        let bm_byte = self.sp_load_ind8(RegClass::Gpr8, bm_ptr, insts);
         if self.check_bounds {
-            self.sp_test_mask8(bm_byte, mask, insts);
+            self.sp_test_mask_ind8(bm_ptr, mask, insts);
             self.sp_panic_unless(Cond::NZ, PanicCode::InvalidHandle as u8, site_id, insts);
         }
+        // Clear alive bit directly with `cpl; and (hl); ld (hl), a` (no extra bitmap byte copy).
         let am = self.emit_mov8_to(mask, RegClass::Acc8, insts);
         let inv = self.vmir.new_vreg(RegClass::Acc8);
         insts.push(VmirInst::Cpl { dst: inv, src: am });
-        let cleared = self.emit_alu8_acc(AluOp8::And, inv, VOp8::VReg(bm_byte), insts);
+        let cleared = self.emit_alu8_acc(
+            AluOp8::And,
+            inv,
+            VOp8::Ind {
+                base: bm_ptr,
+                disp: 0,
+            },
+            insts,
+        );
         push_store_ind8(insts, bm_ptr, VOp8::VReg(cleared));
         Some(())
     }
@@ -1472,8 +1959,7 @@ impl<'a> IselCtx<'a> {
             let (bm_ptr, mask) = self.emit_pool_bitmap_addr_and_mask(
                 pool_addr, bm_off, h_v, capacity, "pget_sl", insts,
             )?;
-            let bm_byte = self.sp_load_ind8(RegClass::Gpr8, bm_ptr, insts);
-            self.sp_test_mask8(bm_byte, mask, insts);
+            self.sp_test_mask_ind8(bm_ptr, mask, insts);
             self.sp_panic_unless(Cond::NZ, PanicCode::InvalidHandle as u8, site_id, insts);
         }
         self.val_width.insert(dst, VRegWidth::W16);
@@ -1482,7 +1968,7 @@ impl<'a> IselCtx<'a> {
             self.vals.insert(dst, b);
             return Some(());
         }
-        let out = self.emit_scaled_slot_ptr(pool_addr, h_v, elem_size, insts)?;
+        let out = self.emit_scaled_slot_ptr(pool_addr, h_v, elem_size, capacity, insts)?;
         self.vals.insert(dst, ValBinding::VReg(out));
         Some(())
     }
@@ -1600,15 +2086,14 @@ impl<'a> IselCtx<'a> {
         let (res, done_bb) = self.emit_queue_guard_ne(next_tl, qm.hd, insts);
 
         if elem_size > 0 {
-            let slot_ptr = self.emit_scaled_slot_ptr(queue_addr, qm.tl, elem_size, insts)?;
+            let slot_ptr =
+                self.emit_scaled_slot_ptr(queue_addr, qm.tl, elem_size, capacity, insts)?;
             if is_scalar_32(self.program, elem_ty) {
                 let pair = self.materialize_pair32(val, insts)?;
                 self.emit_store_pair32_ind(slot_ptr, pair, false, insts);
             } else if elem_ty.is_scalar() && elem_size == 1 {
-                let src = match self.vals.get(&val) {
-                    Some(ValBinding::Const8(b)) => VOp8::Imm(*b),
-                    _ => VOp8::VReg(self.materialize_acc8(val, insts)?),
-                };
+                // `slot_ptr` is `Ptr16`, so any 8-bit register or immediate stores directly.
+                let src = self.materialize_vop8(val)?;
                 push_store_ind8(insts, slot_ptr, src);
             } else if elem_ty.is_scalar() && elem_size == 2 {
                 let v16 = self.materialize_vreg(val, insts)?;
@@ -1638,12 +2123,13 @@ impl<'a> IselCtx<'a> {
 
         let next_hd = self.emit_queue_advance(qm.hd, mask, insts);
         if elem_size > 0 {
-            let slot_ptr = self.emit_scaled_slot_ptr(queue_addr, qm.hd, elem_size, insts)?;
+            let slot_ptr =
+                self.emit_scaled_slot_ptr(queue_addr, qm.hd, elem_size, capacity, insts)?;
             match elem_size {
                 1 | 2 => {
                     let (v, w) = if elem_size == 1 {
                         (
-                            self.sp_load_ind8(RegClass::Acc8, slot_ptr, insts),
+                            self.sp_load_ind8(RegClass::Any8, slot_ptr, insts),
                             VRegWidth::W8,
                         )
                     } else {
@@ -1659,7 +2145,7 @@ impl<'a> IselCtx<'a> {
                 }
                 sz => {
                     let out_ptr = self.materialize_vreg(out_addr, insts)?;
-                    self.emit_ldir(slot_ptr, out_ptr, sz, insts);
+                    self.emit_copy_bytes(slot_ptr, out_ptr, sz, insts);
                 }
             }
         }
