@@ -405,7 +405,7 @@ pub fn bias_global_array_index_slots(
     for &s in &cand_slots {
         adj.entry(s).or_default();
     }
-    for (bi, bb) in func.blocks.iter().enumerate() {
+    for bb in &func.blocks {
         for inst in &bb.insts {
             if let IrInst::StoreLocal {
                 slot: dst_s, val, ..
@@ -416,7 +416,6 @@ pub fn bias_global_array_index_slots(
                 if let Some(&src_s) = val_to_cand_slot.get(val) {
                     link_src = Some(src_s);
                 } else if let Some(&(dbi, dii)) = def_site.get(val)
-                    && dbi == bi
                     && let IrInst::BinOp {
                         op: IrBinOp::Add | IrBinOp::Sub,
                         mode: ArithMode::Wrapping,
@@ -510,7 +509,6 @@ pub fn bias_global_array_index_slots(
                 continue;
             }
             if let Some(&(dbi, dii)) = def_site.get(&val)
-                && dbi == bi
                 && let IrInst::BinOp {
                     dst: _,
                     op: IrBinOp::Add | IrBinOp::Sub,
@@ -920,6 +918,44 @@ mod tests {
             ],
             next_val: 12,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn cross_block_index_update_keeps_its_biased_value() {
+        for ty in [IntType::U16, IntType::U32] {
+            let mut f = make_index_loop_fn(ty);
+            let store = f.blocks[1].insts.remove(7);
+            for dst in [12, 13] {
+                f.blocks[1].insts.push(IrInst::IndexAddr {
+                    dst,
+                    base: 2,
+                    index: 1,
+                    elem_size: 1,
+                    len: 0,
+                    site_id: 0,
+                });
+            }
+            f.next_val = 14;
+            assert!(matches!(store, IrInst::StoreLocal { val: 6, .. }));
+            f.blocks.push(BasicBlock {
+                id: 3,
+                insts: vec![store],
+                term: Terminator::Goto(1),
+            });
+            if let Terminator::Branch { then_bb, .. } = &mut f.blocks[1].term {
+                *then_bb = 3;
+            }
+            assert!(bias_global_array_index_slots(
+                &mut f,
+                true,
+                true,
+                if ty == IntType::U16 { 2 } else { 4 }
+            ));
+            assert!(matches!(
+                f.blocks[3].insts.as_slice(),
+                [IrInst::StoreLocal { val: 6, .. }]
+            ));
         }
     }
 
