@@ -434,3 +434,27 @@ pub(super) fn compute_block_live_across_masks(
     }
     masks
 }
+
+/// Collects the deduplicated 8-bit LIR GPR inputs read by a [`VmirInst::Call`] for `@uses=`
+/// annotation on lowered `LirInst::Call` (enabling `size_peep_ext2::coalesce_pop_push_pairs`).
+pub(super) fn vmir_call_uses_annot(args: &[(VReg, PhysLoc)]) -> Vec<Reg8> {
+    let mut uses = Vec::new();
+    let mut push_uniq = |r: Reg8| {
+        if !uses.contains(&r) {
+            uses.push(r);
+        }
+    };
+    for &(_, loc) in args {
+        match loc {
+            PhysLoc::Reg8(r) => push_uniq(r.base_lir()),
+            PhysLoc::Reg16(r) => {
+                if let Some((hi, lo)) = r.halves() {
+                    push_uniq(hi.base_lir());
+                    push_uniq(lo.base_lir());
+                }
+            }
+            PhysLoc::Frame(_) => {}
+        }
+    }
+    uses
+}

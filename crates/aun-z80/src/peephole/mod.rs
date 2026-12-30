@@ -29,7 +29,7 @@ use view::{Operand, OperandValue};
 mod aligned256_lut;
 mod bit_ops;
 mod index_copy;
-mod liveness;
+pub(crate) mod liveness;
 mod local;
 mod loop_bresenham;
 mod loop_bresenham_ix;

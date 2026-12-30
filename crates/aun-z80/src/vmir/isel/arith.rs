@@ -608,6 +608,7 @@ impl<'a> IselCtx<'a> {
             args: args.to_vec(),
             rets: rets.to_vec(),
             clobbers,
+            caller_save: RegMask::NONE,
         });
     }
 

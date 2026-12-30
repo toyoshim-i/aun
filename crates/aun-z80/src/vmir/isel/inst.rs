@@ -354,6 +354,7 @@ impl<'a> IselCtx<'a> {
                     args: v_args,
                     rets: v_rets,
                     clobbers: clob,
+                    caller_save: RegMask::NONE,
                 });
                 Some(())
             }
@@ -861,6 +862,7 @@ impl<'a> IselCtx<'a> {
             args: v_args,
             rets: v_rets,
             clobbers: clob,
+            caller_save: RegMask::NONE,
         });
         Some(())
     }
@@ -2145,6 +2147,7 @@ impl<'a> IselCtx<'a> {
                 args: vec![(src, arg_loc)],
                 rets: vec![(out, PhysLoc::Reg8(PhysReg8::A))],
                 clobbers,
+                caller_save: RegMask::NONE,
             });
             self.vals.insert(dst, ValBinding::VReg(out));
             return Some(());

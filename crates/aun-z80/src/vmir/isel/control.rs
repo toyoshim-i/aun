@@ -1325,6 +1325,7 @@ impl<'a> IselCtx<'a> {
                 ],
                 rets: vec![],
                 clobbers: RegMask::HL,
+                caller_save: RegMask::NONE,
             });
             return Some(VmirTerm::CondJump {
                 cond: if want_lt { Cond::C } else { Cond::NC },
@@ -1560,6 +1561,7 @@ impl<'a> IselCtx<'a> {
                     ],
                     rets: vec![],
                     clobbers: RegMask::HL,
+                    caller_save: RegMask::NONE,
                 });
                 return Some(VmirTerm::CondJump {
                     cond: if want_lt { Cond::C } else { Cond::NC },

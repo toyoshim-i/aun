@@ -1070,6 +1070,7 @@ impl<'a> IselCtx<'a> {
                     args: vec![(l_lo, R_DE), (r_lo, R_BC)],
                     rets: vec![(out_hi, R_HL), (out_lo, R_DE)],
                     clobbers: RegMask::MAIN_CALLER_SAVED,
+                    caller_save: RegMask::NONE,
                 });
                 self.vals.insert(dst, ValBinding::Pair32(out_lo, out_hi));
                 return Some(());
@@ -1164,6 +1165,7 @@ impl<'a> IselCtx<'a> {
                         .union(RegMask::B)
                         .union(RegMask::DE)
                         .union(RegMask::HL),
+                    caller_save: RegMask::NONE,
                 });
                 let bind_rem = |this: &mut Self, rem_dst: ValueId, insts: &mut Vec<VmirInst>| {
                     if this.is_only_cast_to_8(rem_dst) {
@@ -1216,6 +1218,7 @@ impl<'a> IselCtx<'a> {
             args: vec![(l_hi, R_HL), (l_lo, R_DE)],
             rets: vec![(out_hi, R_HL), (out_lo, R_DE)],
             clobbers: RegMask::MAIN_CALLER_SAVED,
+            caller_save: RegMask::NONE,
         });
         // Pop stacked rhs into BC (disjoint from returned HLDE).
         let trash1 = self.vmir.new_vreg(RegClass::Fixed16(PhysReg16::BC));

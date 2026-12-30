@@ -969,3 +969,360 @@ fn phys_liveness_omits_dead_dec_hl_and_emit_order_inlines_if_body() {
         "single-arm if body must precede merge"
     );
 }
+
+#[test]
+fn commute_idx_const_add_eliminates_push_pop_ix() {
+    // Case A: `s` in `DE`, `c` in `DE` (dead after Add16) -> `ld ix, 0xC100; add ix, de`.
+    let mut f_de = VmirFunction::new(203, "commute_de", "commute_de");
+    let s = f_de.new_vreg(RegClass::BcDe16);
+    let ix0 = f_de.new_vreg(RegClass::Index16);
+    let c = f_de.new_vreg(RegClass::BcDe16);
+    let ix1 = f_de.new_vreg(RegClass::Index16);
+    let out = f_de.new_vreg(RegClass::Acc8);
+    f_de.allocated.insert(s, PhysLoc::Reg16(PhysReg16::DE));
+    f_de.allocated.insert(ix0, PhysLoc::Reg16(PhysReg16::IX));
+    f_de.allocated.insert(c, PhysLoc::Reg16(PhysReg16::DE));
+    f_de.allocated.insert(ix1, PhysLoc::Reg16(PhysReg16::IX));
+    f_de.allocated.insert(out, PhysLoc::Reg8(PhysReg8::A));
+    f_de.entry_params.push((s, PhysLoc::Reg16(PhysReg16::DE)));
+    f_de.blocks = vec![VmirBlock {
+        id: VBlockId(0),
+        label: None,
+        insts: vec![
+            VmirInst::Mov16 { dst: ix0, src: s },
+            VmirInst::Const16 {
+                dst: c,
+                val: SymExpr::Addr(0xC100),
+            },
+            VmirInst::Add16 {
+                dst: ix1,
+                lhs: ix0,
+                rhs: c,
+            },
+            VmirInst::LoadInd8 {
+                dst: out,
+                base: ix1,
+                disp: 2,
+            },
+        ],
+        term: VmirTerm::Ret {
+            cond: None,
+            vals: vec![(out, PhysLoc::Reg8(PhysReg8::A))],
+        },
+    }];
+    let mut asm = LirEmission::new();
+    lower_vmir_to_lir(&f_de, &HashMap::new(), &mut asm).expect("lower de");
+    let text_de = asm.into_text();
+    assert!(
+        text_de.contains("ld ix, 0xC100")
+            && text_de.contains("add ix, de")
+            && !text_de.contains("push de")
+            && !text_de.contains("pop ix"),
+        "Case A should commute to ld ix, sym; add ix, de:\n{text_de}"
+    );
+
+    // Case B1: `s` in `HL` (dead after Add16), `c` in `DE` -> `ld ix, 0xC200; ex de, hl; add ix, de`.
+    let mut f_hl_dead = VmirFunction::new(204, "commute_hl_dead", "commute_hl_dead");
+    let s = f_hl_dead.new_vreg(RegClass::Hl16);
+    let ix0 = f_hl_dead.new_vreg(RegClass::Index16);
+    let c = f_hl_dead.new_vreg(RegClass::BcDe16);
+    let ix1 = f_hl_dead.new_vreg(RegClass::Index16);
+    let out = f_hl_dead.new_vreg(RegClass::Acc8);
+    f_hl_dead.allocated.insert(s, PhysLoc::Reg16(PhysReg16::HL));
+    f_hl_dead
+        .allocated
+        .insert(ix0, PhysLoc::Reg16(PhysReg16::IX));
+    f_hl_dead.allocated.insert(c, PhysLoc::Reg16(PhysReg16::DE));
+    f_hl_dead
+        .allocated
+        .insert(ix1, PhysLoc::Reg16(PhysReg16::IX));
+    f_hl_dead.allocated.insert(out, PhysLoc::Reg8(PhysReg8::A));
+    f_hl_dead
+        .entry_params
+        .push((s, PhysLoc::Reg16(PhysReg16::HL)));
+    f_hl_dead.blocks = vec![VmirBlock {
+        id: VBlockId(0),
+        label: None,
+        insts: vec![
+            VmirInst::Mov16 { dst: ix0, src: s },
+            VmirInst::Const16 {
+                dst: c,
+                val: SymExpr::Addr(0xC200),
+            },
+            VmirInst::Add16 {
+                dst: ix1,
+                lhs: ix0,
+                rhs: c,
+            },
+            VmirInst::LoadInd8 {
+                dst: out,
+                base: ix1,
+                disp: 0,
+            },
+        ],
+        term: VmirTerm::Ret {
+            cond: None,
+            vals: vec![(out, PhysLoc::Reg8(PhysReg8::A))],
+        },
+    }];
+    let mut asm = LirEmission::new();
+    lower_vmir_to_lir(&f_hl_dead, &HashMap::new(), &mut asm).expect("lower hl dead");
+    let text_hl_dead = asm.into_text();
+    assert!(
+        text_hl_dead.contains("ld ix, 0xC200")
+            && text_hl_dead.contains("ex de, hl")
+            && text_hl_dead.contains("add ix, de")
+            && !text_hl_dead.contains("push hl")
+            && !text_hl_dead.contains("pop ix"),
+        "Case B1 should commute dead HL via ex de, hl:\n{text_hl_dead}"
+    );
+
+    // Case B2: `s` in `HL` (LIVE after Add16 — returned in HL!), `c` in `DE`
+    // -> `ld ix, 0xC200; ld d, h; ld e, l; add ix, de` (must NOT clobber HL with ex de, hl!).
+    let mut f_hl_live = f_hl_dead.clone();
+    f_hl_live.blocks[0].term = VmirTerm::Ret {
+        cond: None,
+        vals: vec![(s, PhysLoc::Reg16(PhysReg16::HL))],
+    };
+    let mut asm = LirEmission::new();
+    lower_vmir_to_lir(&f_hl_live, &HashMap::new(), &mut asm).expect("lower hl live");
+    let text_hl_live = asm.into_text();
+    assert!(
+        text_hl_live.contains("ld ix, 0xC200")
+            && text_hl_live.contains("ld d, h")
+            && text_hl_live.contains("ld e, l")
+            && text_hl_live.contains("add ix, de")
+            && !text_hl_live.contains("ex de, hl")
+            && !text_hl_live.contains("push hl"),
+        "Case B2 must preserve live HL via ld d, h; ld e, l:\n{text_hl_live}"
+    );
+
+    // Negative test: `c` has a 2nd use after Add16 -> must NOT skip `ld de, 0xC100`!
+    let mut f_neg = f_de.clone();
+    f_neg.blocks[0].term = VmirTerm::Ret {
+        cond: None,
+        vals: vec![(c, PhysLoc::Reg16(PhysReg16::DE))],
+    };
+    let mut asm = LirEmission::new();
+    lower_vmir_to_lir(&f_neg, &HashMap::new(), &mut asm).expect("lower neg");
+    let text_neg = asm.into_text();
+    assert!(
+        text_neg.contains("ld de, 0xC100") && text_neg.contains("push de"),
+        "Negative case (c live after Add16) must keep Const16 in DE:\n{text_neg}"
+    );
+
+    // FrameAddr Case A + IY: `Mov16(IY, BC); FrameAddr(c, slot, +4); Add16(IY, IY, c)`
+    // -> `ld iy, __aun_ram + 12; add iy, bc`.
+    let mut f_fa = VmirFunction::new(205, "commute_frame", "commute_frame");
+    let fslot = f_fa.new_frame_slot(16, FrameSlotKind::Local(0), "arr", true);
+    let sb = f_fa.new_vreg(RegClass::BcDe16);
+    let iy0 = f_fa.new_vreg(RegClass::Index16);
+    let fc = f_fa.new_vreg(RegClass::BcDe16);
+    let iy1 = f_fa.new_vreg(RegClass::Index16);
+    let fa_out = f_fa.new_vreg(RegClass::Acc8);
+    f_fa.allocated.insert(sb, PhysLoc::Reg16(PhysReg16::BC));
+    f_fa.allocated.insert(iy0, PhysLoc::Reg16(PhysReg16::IY));
+    f_fa.allocated.insert(fc, PhysLoc::Reg16(PhysReg16::DE));
+    f_fa.allocated.insert(iy1, PhysLoc::Reg16(PhysReg16::IY));
+    f_fa.allocated.insert(fa_out, PhysLoc::Reg8(PhysReg8::A));
+    f_fa.entry_params.push((sb, PhysLoc::Reg16(PhysReg16::BC)));
+    f_fa.blocks = vec![VmirBlock {
+        id: VBlockId(0),
+        label: None,
+        insts: vec![
+            VmirInst::Mov16 { dst: iy0, src: sb },
+            VmirInst::FrameAddr {
+                dst: fc,
+                slot: fslot,
+                offset: 4,
+            },
+            VmirInst::Add16 {
+                dst: iy1,
+                lhs: iy0,
+                rhs: fc,
+            },
+            VmirInst::LoadInd8 {
+                dst: fa_out,
+                base: iy1,
+                disp: 0,
+            },
+        ],
+        term: VmirTerm::Ret {
+            cond: None,
+            vals: vec![(fa_out, PhysLoc::Reg8(PhysReg8::A))],
+        },
+    }];
+    let mut frame_addrs = HashMap::new();
+    frame_addrs.insert(fslot, SymExpr::SymOffset("__aun_ram".into(), 8));
+    let mut asm = LirEmission::new();
+    lower_vmir_to_lir(&f_fa, &frame_addrs, &mut asm).expect("lower frame");
+    let text_fa = asm.into_text();
+    assert!(
+        text_fa.contains("ld iy, __aun_ram + 12")
+            && text_fa.contains("add iy, bc")
+            && !text_fa.contains("push bc"),
+        "FrameAddr Case A should commute to ld iy, sym+off; add iy, bc:\n{text_fa}"
+    );
+
+    // Clobber-mask guard: dead HL whose clobber_mask omits HL must use ld d, h; ld e, l (not ex de, hl).
+    let mut f_hl_pres = f_hl_dead.clone();
+    f_hl_pres.clobber_mask = RegMask::A.union(RegMask::DE).union(RegMask::IX);
+    let mut asm = LirEmission::new();
+    lower_vmir_to_lir(&f_hl_pres, &HashMap::new(), &mut asm).expect("lower hl preserved");
+    let text_hl_pres = asm.into_text();
+    assert!(
+        text_hl_pres.contains("ld d, h")
+            && text_hl_pres.contains("ld e, l")
+            && !text_hl_pres.contains("ex de, hl"),
+        "HL not in clobber_mask must not be clobbered by ex de, hl:\n{text_hl_pres}"
+    );
+}
+
+#[test]
+fn static_global_addrs_enables_vmir_page_indexing_only_when_non_relocatable_fixed_base() {
+    let src = r#"
+        static mut INIT_G: [u8; 4] = [1u8, 2u8, 3u8, 4u8];
+        static mut TABLE: [u8; 16] = [0u8; 16];
+        pub fn read_tbl(i: u8) -> u8 {
+            TABLE[i] +% INIT_G[i & 3u8]
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("front");
+    aun_ir::opt::optimize_program(&mut prog);
+    let static_addrs =
+        crate::uchiguri::compute_static_global_addrs(&prog, 0xC000).expect("static addrs");
+    let full_layout = crate::uchiguri::allocate_uchiguri(&prog, 0xC000).expect("uchiguri");
+    for (gid, &addr) in &static_addrs {
+        assert_eq!(
+            full_layout.global_addrs.get(gid),
+            Some(&addr),
+            "compute_static_global_addrs drifted from allocate_uchiguri for gid={gid}"
+        );
+    }
+
+    let analysis = crate::analysis::ProgramAnalysis::analyze(&prog);
+    let fi = prog
+        .functions
+        .iter()
+        .position(|f| f.name == "read_tbl")
+        .unwrap();
+    let empty_smc = std::collections::HashSet::new();
+    let call_clobbers = vec![RegMask::MAIN_CALLER_SAVED; prog.functions.len()];
+    let base_opts = crate::vmir::isel::VmirIselOpts {
+        check_bounds: false,
+        check_overflow: false,
+        check_transitions: false,
+        check_asserts: false,
+        check_range: false,
+        check_bank: false,
+        smc_self_dropped: &empty_smc,
+        machine_has_boundaries: &[],
+        use_memzero_helper: false,
+        use_cmp_s16_helper: false,
+        swap_callee_clobbers: None,
+        static_global_addrs: None,
+    };
+
+    let vmir_page = crate::vmir::isel::lower_mir_to_vmir_with_opts(
+        &prog,
+        &prog.functions[fi],
+        &analysis.fns[fi],
+        &analysis.fns,
+        &call_clobbers,
+        crate::vmir::isel::VmirIselOpts {
+            static_global_addrs: Some(&static_addrs),
+            ..base_opts
+        },
+        true,
+        false,
+    )
+    .expect("vmir with static_global_addrs");
+    let has_add16_page = vmir_page
+        .blocks
+        .iter()
+        .flat_map(|b| b.insts.iter())
+        .any(|i| matches!(i, VmirInst::Add16 { .. }));
+    assert!(
+        !has_add16_page,
+        "256B-page-contained static globals should index without 16-bit Add16:\n{:?}",
+        vmir_page.blocks
+    );
+
+    let vmir_reloc = crate::vmir::isel::lower_mir_to_vmir_with_opts(
+        &prog,
+        &prog.functions[fi],
+        &analysis.fns[fi],
+        &analysis.fns,
+        &call_clobbers,
+        base_opts,
+        true,
+        false,
+    )
+    .expect("vmir without static_global_addrs");
+    let has_add16_reloc = vmir_reloc
+        .blocks
+        .iter()
+        .flat_map(|b| b.insts.iter())
+        .any(|i| matches!(i, VmirInst::Add16 { .. }));
+    assert!(
+        has_add16_reloc,
+        "without static_global_addrs (relocatable/auto_ram_base), VMIR must keep symbolic Add16:\n{:?}",
+        vmir_reloc.blocks
+    );
+}
+
+#[test]
+fn single_access_1byte_hoist_cand_skips_dual_wrapper_but_keeps_only_fast() {
+    let src = r#"
+        static mut ACTIVE: [u8; 8] = [0u8; 8];
+        static mut SCORE: [u8; 8] = [0u8; 8];
+
+        #[inline(never)]
+        fn touch_dual(i: u8) -> u8 {
+            ACTIVE[i] = 1u8;
+            SCORE[i] +% i
+        }
+
+        #[inline(never)]
+        fn touch_only_fast(i: u8) -> u8 {
+            ACTIVE[i] = 2u8;
+            SCORE[i] +% i
+        }
+
+        #[inline(never)]
+        pub fn driver(i: u8) -> u8 {
+            ACTIVE[i] = ACTIVE[i] +% 1u8;
+            ACTIVE[i] = ACTIVE[i] ^ 3u8;
+            let a = touch_dual(i);
+            let b = touch_only_fast(i);
+            ACTIVE[i] +% a +% b
+        }
+
+        pub fn normal_entry(k: u8) -> u8 {
+            touch_dual(k)
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("front");
+    aun_ir::opt::optimize_program(&mut prog);
+    crate::loop_opt::optimize_z80_program(&mut prog, true);
+    let analysis = crate::analysis::ProgramAnalysis::analyze(&prog);
+    let dual_idx = prog
+        .functions
+        .iter()
+        .position(|f| f.name == "touch_dual")
+        .unwrap();
+    let fast_idx = prog
+        .functions
+        .iter()
+        .position(|f| f.name == "touch_only_fast")
+        .unwrap();
+    assert!(
+        !analysis.fns[dual_idx].has_ix_static_fast_entry,
+        "single-access 1-byte callee with a normal caller must not emit a dual-entry __ix wrapper"
+    );
+    assert!(
+        analysis.fns[fast_idx].has_ix_static_fast_entry
+            && analysis.fns[fast_idx].ix_static_only_fast,
+        "all-fast private single-access 1-byte callee should keep zero-wrapper ix_static_only_fast"
+    );
+}

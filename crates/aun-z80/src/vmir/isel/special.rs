@@ -216,6 +216,7 @@ impl<'a> IselCtx<'a> {
             args: vec![(code_v, R_A), (site_v, R_HL)],
             rets: Vec::new(),
             clobbers: RegMask::MAIN_CALLER_SAVED,
+            caller_save: RegMask::NONE,
         });
     }
 
@@ -1054,6 +1055,12 @@ impl<'a> IselCtx<'a> {
                 let g = self.program.globals.get(*gid as usize)?;
                 if !g.in_rom && !g.is_extern && *off >= 0 {
                     g.fixed_addr
+                        .or_else(|| {
+                            g.owner_state
+                                .is_none()
+                                .then(|| self.static_global_addrs?.get(gid).map(|&a| u32::from(a)))
+                                .flatten()
+                        })
                         .and_then(|fa| fa.checked_add(*off as u32))
                         .and_then(|a| u16::try_from(a).ok())
                 } else {
@@ -1078,6 +1085,25 @@ impl<'a> IselCtx<'a> {
                 }
                 let hi = self.sp_const8(RegClass::Gpr8, hi_byte, insts);
                 return Some(Some(self.sp_pair_join(hi, off8, insts)));
+            }
+            // Cross-page 1-byte static global indexing: `add a, lo; ld l, a; adc a, hi; sub l;
+            // ld h, a` is 5T faster than `ld h,0; ld l,idx; ld de,addr; add hl,de` and avoids
+            // consuming `BC`/`DE` inside tight loops (#951).
+            if elem_size == 1 && is_u8_idx && lo_base != 0 {
+                let idx8 = self.materialize_index_lo8(index, true, insts)?;
+                let a0 = self.emit_mov8_to(idx8, RegClass::Acc8, insts);
+                let lo_a = self.emit_alu8_acc(AluOp8::Add, a0, VOp8::Imm(lo_base), insts);
+                let lo_r = self.emit_mov8_to(lo_a, RegClass::Gpr8, insts);
+                let sum_a = self.emit_alu8_acc(AluOp8::Adc, lo_a, VOp8::Imm(hi_byte), insts);
+                let hi_a = self.emit_alu8_acc(AluOp8::Sub, sum_a, VOp8::VReg(lo_r), insts);
+                let hi_r = self.emit_mov8_to(hi_a, RegClass::Gpr8, insts);
+                let dst = self.vmir.new_vreg(RegClass::Hl16);
+                insts.push(VmirInst::PairJoin {
+                    dst,
+                    hi: hi_r,
+                    lo: lo_r,
+                });
+                return Some(Some(dst));
             }
             return Some(None);
         }
@@ -1180,6 +1206,7 @@ impl<'a> IselCtx<'a> {
             args: vec![(idx16, R_HL), (k_v, R_DE)],
             rets: vec![(out, R_HL)],
             clobbers: RegMask::A.union(RegMask::BC).union(RegMask::HL),
+            caller_save: RegMask::NONE,
         });
         Some(out)
     }
@@ -1402,6 +1429,7 @@ impl<'a> IselCtx<'a> {
                 args: v_args,
                 rets: v_rets,
                 clobbers,
+                caller_save: RegMask::NONE,
             });
         } else {
             let uses_mask = |m: RegMask| v_args.iter().any(|&(_, l)| l.mask().intersects(m));
@@ -1692,6 +1720,7 @@ impl<'a> IselCtx<'a> {
                 args: vec![(hi, R_HL), (lo, R_DE)],
                 rets: Vec::new(),
                 clobbers: RegMask::MAIN_CALLER_SAVED,
+                caller_save: RegMask::NONE,
             });
             let trash = self.vmir.new_vreg(RegClass::Fixed16(PhysReg16::BC));
             insts.push(VmirInst::Pop16(trash));
@@ -1708,6 +1737,7 @@ impl<'a> IselCtx<'a> {
             args: vec![(out_v, R_DE), (val_hl, R_HL)],
             rets: Vec::new(),
             clobbers: RegMask::MAIN_CALLER_SAVED,
+            caller_save: RegMask::NONE,
         });
         Some(())
     }

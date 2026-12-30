@@ -611,3 +611,574 @@ fn gpr8_avoids_hl_for_ptr16_and_aligns_pair_halves() {
     assert_eq!(g.allocated[&lo], PhysLoc::Reg8(PhysReg8::E));
     assert_eq!(g.allocated[&out], PhysLoc::Reg16(PhysReg16::DE));
 }
+
+#[test]
+fn nested_djnz_spills_outer_b8_and_keeps_inner_b8_in_b() {
+    // 3-deep nested `Djnz` loops under `--no-shadow-regs`: colder outer/middle `B8` counters
+    // MUST spill themselves rather than evicting the hotter innermost `B8` counter out of `B`.
+    let mut f = VmirFunction::new(108, "nested_djnz_b8", "nested_djnz_b8");
+    let cnt_outer = f.new_vreg(RegClass::B8);
+    let cnt_mid = f.new_vreg(RegClass::B8);
+    let cnt_inner = f.new_vreg(RegClass::B8);
+    let acc = f.new_vreg(RegClass::Acc8);
+    let ret = f.new_vreg(RegClass::Fixed8(PhysReg8::A));
+
+    f.blocks = vec![
+        VmirBlock {
+            id: VBlockId(0),
+            label: None,
+            insts: vec![
+                VmirInst::Const8 { dst: acc, val: 0 },
+                VmirInst::Const8 {
+                    dst: cnt_outer,
+                    val: 3,
+                },
+            ],
+            term: VmirTerm::Jump(VBlockId(1)),
+        },
+        VmirBlock {
+            id: VBlockId(1),
+            label: None,
+            insts: vec![VmirInst::Const8 {
+                dst: cnt_mid,
+                val: 4,
+            }],
+            term: VmirTerm::Jump(VBlockId(2)),
+        },
+        VmirBlock {
+            id: VBlockId(2),
+            label: None,
+            insts: vec![VmirInst::Const8 {
+                dst: cnt_inner,
+                val: 8,
+            }],
+            term: VmirTerm::Jump(VBlockId(3)),
+        },
+        VmirBlock {
+            id: VBlockId(3),
+            label: None,
+            insts: vec![VmirInst::Alu8 {
+                op: AluOp8::Add,
+                dst: Some(acc),
+                lhs: acc,
+                rhs: VOp8::Imm(1),
+            }],
+            term: VmirTerm::Djnz {
+                counter_in: cnt_inner,
+                counter_out: cnt_inner,
+                target: VBlockId(3),
+                fallthrough: VBlockId(4),
+            },
+        },
+        VmirBlock {
+            id: VBlockId(4),
+            label: None,
+            insts: vec![],
+            term: VmirTerm::Djnz {
+                counter_in: cnt_mid,
+                counter_out: cnt_mid,
+                target: VBlockId(2),
+                fallthrough: VBlockId(5),
+            },
+        },
+        VmirBlock {
+            id: VBlockId(5),
+            label: None,
+            insts: vec![],
+            term: VmirTerm::Djnz {
+                counter_in: cnt_outer,
+                counter_out: cnt_outer,
+                target: VBlockId(1),
+                fallthrough: VBlockId(6),
+            },
+        },
+        VmirBlock {
+            id: VBlockId(6),
+            label: None,
+            insts: vec![VmirInst::Mov8 { dst: ret, src: acc }],
+            term: VmirTerm::Ret {
+                cond: None,
+                vals: vec![(ret, PhysLoc::Reg8(PhysReg8::A))],
+            },
+        },
+    ];
+
+    let cfg = RegAllocConfig {
+        has_index_regs: true,
+        reserved_ix: false,
+        save_ix_if_used: true,
+        reserved_iy: false,
+        save_iy_if_used: true,
+        allowed_shadow_mask: RegMask::NONE,
+    };
+    let stats = allocate_vregs(&mut f, &cfg).expect("alloc nested_djnz_b8");
+    assert!(
+        stats.spills >= 2,
+        "outer and middle B8 counters must spill under --no-shadow-regs"
+    );
+    match &f.blocks[3].term {
+        VmirTerm::Djnz {
+            counter_in,
+            counter_out,
+            ..
+        } => {
+            assert_eq!(
+                f.allocated[counter_in],
+                PhysLoc::Reg8(PhysReg8::B),
+                "innermost loop counter must stay in B"
+            );
+            assert_eq!(f.allocated[counter_out], PhysLoc::Reg8(PhysReg8::B));
+        }
+        other => panic!("innermost loop must preserve Djnz terminator, got {other:?}"),
+    }
+    assert!(
+        matches!(f.blocks[4].term, VmirTerm::CondJump { cond: Cond::NZ, .. }),
+        "middle loop Djnz must be the one spilled, got {:?}",
+        f.blocks[4].term
+    );
+    assert!(
+        matches!(f.blocks[5].term, VmirTerm::CondJump { cond: Cond::NZ, .. }),
+        "outer loop Djnz must be the one spilled, got {:?}",
+        f.blocks[5].term
+    );
+}
+
+#[test]
+fn unspillable_ptr16_avoids_evicting_live_hl16_in_loop() {
+    // An unspillable `Ptr16` temporary (as inserted by `spill.rs` when `hl_busy`) interfering
+    // with a live loop-carried `Hl16` must pick free `IX`/`IY` rather than stealing `HL` and
+    // forcing the live `Hl16` to spill.
+    let build_fn = || {
+        let mut f = VmirFunction::new(109, "unsp_ptr16_hl", "unsp_ptr16_hl");
+        let slot = f.new_frame_slot(1, FrameSlotKind::Spill, "s", false);
+        let hl_acc = f.new_vreg(RegClass::Hl16);
+        let step = f.new_vreg(RegClass::BcDe16);
+        let cnt = f.new_vreg(RegClass::B8);
+        let sp_ptr = f.new_unspillable_vreg(RegClass::Ptr16);
+        let ret = f.new_vreg(RegClass::Fixed16(PhysReg16::HL));
+        f.blocks = vec![
+            VmirBlock {
+                id: VBlockId(0),
+                label: None,
+                insts: vec![
+                    VmirInst::Const16 {
+                        dst: hl_acc,
+                        val: SymExpr::Addr(0),
+                    },
+                    VmirInst::Const16 {
+                        dst: step,
+                        val: SymExpr::Addr(3),
+                    },
+                    VmirInst::Const8 { dst: cnt, val: 8 },
+                ],
+                term: VmirTerm::Jump(VBlockId(1)),
+            },
+            VmirBlock {
+                id: VBlockId(1),
+                label: None,
+                insts: vec![
+                    VmirInst::FrameAddr {
+                        dst: sp_ptr,
+                        slot,
+                        offset: 0,
+                    },
+                    VmirInst::StoreInd8 {
+                        base: sp_ptr,
+                        disp: 0,
+                        src: VOp8::Imm(7),
+                    },
+                    VmirInst::Add16 {
+                        dst: hl_acc,
+                        lhs: hl_acc,
+                        rhs: step,
+                    },
+                ],
+                term: VmirTerm::Djnz {
+                    counter_in: cnt,
+                    counter_out: cnt,
+                    target: VBlockId(1),
+                    fallthrough: VBlockId(2),
+                },
+            },
+            VmirBlock {
+                id: VBlockId(2),
+                label: None,
+                insts: vec![VmirInst::Mov16 {
+                    dst: ret,
+                    src: hl_acc,
+                }],
+                term: VmirTerm::Ret {
+                    cond: None,
+                    vals: vec![(ret, PhysLoc::Reg16(PhysReg16::HL))],
+                },
+            },
+        ];
+        (f, hl_acc, sp_ptr)
+    };
+
+    // 1. With IX/IY available (even when callee-saved), `sp_ptr` picks IX/IY and `hl_acc` keeps HL
+    //    with zero spills.
+    let (mut f, hl_acc, sp_ptr) = build_fn();
+    let cfg = RegAllocConfig {
+        has_index_regs: true,
+        reserved_ix: false,
+        save_ix_if_used: true,
+        reserved_iy: false,
+        save_iy_if_used: true,
+        allowed_shadow_mask: RegMask::NONE,
+    };
+    let stats = allocate_vregs(&mut f, &cfg).expect("alloc with IX/IY");
+    assert_eq!(stats.spills, 0, "live Hl16 in loop must not be evicted");
+    assert_eq!(f.allocated[&hl_acc], PhysLoc::Reg16(PhysReg16::HL));
+    assert!(
+        matches!(
+            f.allocated[&sp_ptr],
+            PhysLoc::Reg16(PhysReg16::IX | PhysReg16::IY)
+        ),
+        "unspillable Ptr16 temp must pick IX/IY over HL, got {:?}",
+        f.allocated[&sp_ptr]
+    );
+
+    // 2. When neither IX nor IY is available, HL remains legal and allocation still succeeds.
+    let (mut f_no_idx, _, sp_ptr2) = build_fn();
+    let cfg_no_idx = RegAllocConfig {
+        has_index_regs: true,
+        reserved_ix: true,
+        save_ix_if_used: false,
+        reserved_iy: true,
+        save_iy_if_used: false,
+        allowed_shadow_mask: RegMask::NONE,
+    };
+    allocate_vregs(&mut f_no_idx, &cfg_no_idx).expect("alloc fallback to HL when IX/IY reserved");
+    assert_eq!(f_no_idx.allocated[&sp_ptr2], PhysLoc::Reg16(PhysReg16::HL));
+}
+
+#[test]
+fn caller_save_bc_retains_loop_b8_and_gpr8_across_clobbering_call() {
+    // A loop-carried `B8` DJNZ counter and `Gpr8` accumulator cross a `Call` clobbering
+    // `AF, BC, DE, HL` (passing `A` and `E` only). Under `--no-shadow-regs`, Fix 2.3 must
+    // caller-save `BC` around the call, allocate `cnt` -> `B` and `acc` -> `C` with 0 spills,
+    // pass `verify_vmir`, and lower to `push bc; call ...; pop bc` with `@uses=[a, e]`.
+    let mut f = VmirFunction::new(110, "caller_save_bc_loop", "caller_save_bc_loop");
+    f.size_mode = true;
+    let cnt = f.new_vreg(RegClass::B8);
+    let acc = f.new_vreg(RegClass::Gpr8);
+    let arg_a = f.new_vreg(RegClass::Any8);
+    let arg_e = f.new_vreg(RegClass::Any8);
+    let call_res = f.new_vreg(RegClass::Any8);
+    let sum_a = f.new_vreg(RegClass::Acc8);
+    let ret_a = f.new_vreg(RegClass::Fixed8(PhysReg8::A));
+
+    f.blocks = vec![
+        VmirBlock {
+            id: VBlockId(0),
+            label: None,
+            insts: vec![
+                VmirInst::Const8 { dst: cnt, val: 8 },
+                VmirInst::Const8 { dst: acc, val: 0 },
+            ],
+            term: VmirTerm::Jump(VBlockId(1)),
+        },
+        VmirBlock {
+            id: VBlockId(1),
+            label: None,
+            insts: vec![
+                VmirInst::Const8 { dst: arg_a, val: 1 },
+                VmirInst::Mov8 {
+                    dst: arg_e,
+                    src: acc,
+                },
+                VmirInst::Call {
+                    target: "step_fn".into(),
+                    args: vec![
+                        (arg_a, PhysLoc::Reg8(PhysReg8::A)),
+                        (arg_e, PhysLoc::Reg8(PhysReg8::E)),
+                    ],
+                    rets: vec![(call_res, PhysLoc::Reg8(PhysReg8::A))],
+                    clobbers: RegMask::MAIN_CALLER_SAVED,
+                    caller_save: RegMask::NONE,
+                },
+                VmirInst::Mov8 {
+                    dst: sum_a,
+                    src: call_res,
+                },
+                VmirInst::Alu8 {
+                    op: AluOp8::Add,
+                    dst: Some(sum_a),
+                    lhs: sum_a,
+                    rhs: VOp8::VReg(acc),
+                },
+                VmirInst::Mov8 {
+                    dst: acc,
+                    src: sum_a,
+                },
+            ],
+            term: VmirTerm::Djnz {
+                counter_in: cnt,
+                counter_out: cnt,
+                target: VBlockId(1),
+                fallthrough: VBlockId(2),
+            },
+        },
+        VmirBlock {
+            id: VBlockId(2),
+            label: None,
+            insts: vec![VmirInst::Mov8 {
+                dst: ret_a,
+                src: acc,
+            }],
+            term: VmirTerm::Ret {
+                cond: None,
+                vals: vec![(ret_a, PhysLoc::Reg8(PhysReg8::A))],
+            },
+        },
+    ];
+
+    let cfg = RegAllocConfig::main_only(true, false);
+    let stats = allocate_vregs(&mut f, &cfg).expect("alloc caller_save_bc_loop");
+    assert_eq!(
+        stats.spills, 0,
+        "B8 + Gpr8 should avoid RAM spills via BC caller-save"
+    );
+    assert_eq!(f.allocated[&cnt], PhysLoc::Reg8(PhysReg8::B));
+    assert_eq!(f.allocated[&acc], PhysLoc::Reg8(PhysReg8::C));
+    assert!(f.live_frame_slots().is_empty(), "expected 0 RAM slots");
+
+    let call_inst = f.blocks[1]
+        .insts
+        .iter()
+        .find(|i| matches!(i, VmirInst::Call { .. }))
+        .expect("call present");
+    match call_inst {
+        VmirInst::Call {
+            caller_save,
+            clobbers,
+            ..
+        } => {
+            assert_eq!(*caller_save, RegMask::BC);
+            assert!(!clobbers.intersects(RegMask::BC));
+        }
+        _ => unreachable!(),
+    }
+    super::super::super::verify::verify_vmir(&f, true).expect("verify_vmir");
+
+    let mut asm = crate::lir::LirEmission::new();
+    super::super::super::lower::lower_vmir_to_lir(&f, &HashMap::new(), &mut asm)
+        .expect("lower_vmir_to_lir");
+    let call_line = asm
+        .lines()
+        .iter()
+        .find(|l| {
+            matches!(
+                l.item,
+                crate::lir::LirItem::Inst(crate::lir::LirInst::Call { .. })
+            )
+        })
+        .expect("lowered call line");
+    assert_eq!(
+        call_line.annotations.uses.as_deref(),
+        Some(&[Reg8::A, Reg8::E][..])
+    );
+    let text = asm.into_text();
+    let push_pos = text.find("push bc").expect("missing push bc");
+    let call_pos = text.find("call step_fn").expect("missing call step_fn");
+    let pop_pos = text.find("pop bc").expect("missing pop bc");
+    assert!(
+        push_pos < call_pos && call_pos < pop_pos,
+        "expected push bc; call step_fn; pop bc:\n{text}"
+    );
+}
+
+#[test]
+fn caller_save_skips_stack_arg_and_bc_abi_calls() {
+    let cfg = RegAllocConfig::main_only(true, false);
+
+    // Case 1: Call preceded by `Push16` stack argument must NOT caller-save `BC`.
+    let mut f_stack = VmirFunction::new(111, "skip_stack_arg", "skip_stack_arg");
+    f_stack.size_mode = true;
+    let cnt1 = f_stack.new_vreg(RegClass::B8);
+    let acc1 = f_stack.new_vreg(RegClass::Gpr8);
+    let st_arg = f_stack.new_vreg(RegClass::Any16);
+    let sum1 = f_stack.new_vreg(RegClass::Acc8);
+    let ret1 = f_stack.new_vreg(RegClass::Fixed8(PhysReg8::A));
+    f_stack.blocks = vec![
+        VmirBlock {
+            id: VBlockId(0),
+            label: None,
+            insts: vec![
+                VmirInst::Const8 { dst: cnt1, val: 8 },
+                VmirInst::Const8 { dst: acc1, val: 1 },
+            ],
+            term: VmirTerm::Jump(VBlockId(1)),
+        },
+        VmirBlock {
+            id: VBlockId(1),
+            label: None,
+            insts: vec![
+                VmirInst::Const16 {
+                    dst: st_arg,
+                    val: SymExpr::Addr(0x1234),
+                },
+                VmirInst::Push16(st_arg),
+                VmirInst::Call {
+                    target: "stack_callee".into(),
+                    args: vec![],
+                    rets: vec![],
+                    clobbers: RegMask::MAIN_CALLER_SAVED,
+                    caller_save: RegMask::NONE,
+                },
+                VmirInst::Mov8 {
+                    dst: sum1,
+                    src: acc1,
+                },
+                VmirInst::Inc8 {
+                    dst: sum1,
+                    src: sum1,
+                },
+                VmirInst::Mov8 {
+                    dst: acc1,
+                    src: sum1,
+                },
+            ],
+            term: VmirTerm::Djnz {
+                counter_in: cnt1,
+                counter_out: cnt1,
+                target: VBlockId(1),
+                fallthrough: VBlockId(2),
+            },
+        },
+        VmirBlock {
+            id: VBlockId(2),
+            label: None,
+            insts: vec![VmirInst::Mov8 {
+                dst: ret1,
+                src: acc1,
+            }],
+            term: VmirTerm::Ret {
+                cond: None,
+                vals: vec![(ret1, PhysLoc::Reg8(PhysReg8::A))],
+            },
+        },
+    ];
+    allocate_vregs(&mut f_stack, &cfg).expect("alloc skip_stack_arg");
+    for inst in &f_stack.blocks[1].insts {
+        if let VmirInst::Call { caller_save, .. } = inst {
+            assert_eq!(
+                *caller_save,
+                RegMask::NONE,
+                "stack-arg call must never emit BC/DE caller_save"
+            );
+        }
+    }
+
+    // Case 2: Call taking `C` in `args` must NOT caller-save `BC`.
+    let mut f_bc_arg = VmirFunction::new(112, "skip_bc_arg", "skip_bc_arg");
+    f_bc_arg.size_mode = true;
+    let cnt2 = f_bc_arg.new_vreg(RegClass::B8);
+    let c_arg = f_bc_arg.new_vreg(RegClass::Any8);
+    let ret2 = f_bc_arg.new_vreg(RegClass::Fixed8(PhysReg8::A));
+    let zero2 = f_bc_arg.new_vreg(RegClass::Acc8);
+    f_bc_arg.blocks = vec![
+        VmirBlock {
+            id: VBlockId(0),
+            label: None,
+            insts: vec![VmirInst::Const8 { dst: cnt2, val: 8 }],
+            term: VmirTerm::Jump(VBlockId(1)),
+        },
+        VmirBlock {
+            id: VBlockId(1),
+            label: None,
+            insts: vec![
+                VmirInst::Const8 { dst: c_arg, val: 5 },
+                VmirInst::Call {
+                    target: "uses_c_callee".into(),
+                    args: vec![(c_arg, PhysLoc::Reg8(PhysReg8::C))],
+                    rets: vec![],
+                    clobbers: RegMask::MAIN_CALLER_SAVED,
+                    caller_save: RegMask::NONE,
+                },
+            ],
+            term: VmirTerm::Djnz {
+                counter_in: cnt2,
+                counter_out: cnt2,
+                target: VBlockId(1),
+                fallthrough: VBlockId(2),
+            },
+        },
+        VmirBlock {
+            id: VBlockId(2),
+            label: None,
+            insts: vec![
+                VmirInst::Const8 { dst: zero2, val: 0 },
+                VmirInst::Mov8 {
+                    dst: ret2,
+                    src: zero2,
+                },
+            ],
+            term: VmirTerm::Ret {
+                cond: None,
+                vals: vec![(ret2, PhysLoc::Reg8(PhysReg8::A))],
+            },
+        },
+    ];
+    allocate_vregs(&mut f_bc_arg, &cfg).expect("alloc skip_bc_arg");
+    for inst in &f_bc_arg.blocks[1].insts {
+        if let VmirInst::Call { caller_save, .. } = inst {
+            assert!(
+                !caller_save.intersects(RegMask::BC),
+                "Call with C in args must not caller-save BC, got {caller_save:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn trim_unused_call_caller_saves_clears_unneeded_pair_and_restores_clobbers() {
+    let mut f = VmirFunction::new(113, "trim_cs", "trim_cs");
+    let v_ix = f.new_vreg(RegClass::Fixed16(PhysReg16::IX));
+    let v_ret = f.new_vreg(RegClass::Fixed16(PhysReg16::HL));
+    f.entry_params.push((v_ix, PhysLoc::Reg16(PhysReg16::IX)));
+    f.blocks = vec![VmirBlock {
+        id: VBlockId(0),
+        label: None,
+        insts: vec![
+            VmirInst::Call {
+                target: "work".into(),
+                args: vec![],
+                rets: vec![],
+                clobbers: RegMask::A.union(RegMask::HL),
+                caller_save: RegMask::BC.union(RegMask::DE),
+            },
+            VmirInst::Mov16 {
+                dst: v_ret,
+                src: v_ix,
+            },
+        ],
+        term: VmirTerm::Ret {
+            cond: None,
+            vals: vec![(v_ret, PhysLoc::Reg16(PhysReg16::HL))],
+        },
+    }];
+
+    let vcfg = VmirCfg::build(&f);
+    let liveness = VmirLiveness::compute(&f, &vcfg);
+    let mut coloring = HashMap::new();
+    coloring.insert(v_ix, PhysLoc::Reg16(PhysReg16::IX));
+    coloring.insert(v_ret, PhysLoc::Reg16(PhysReg16::HL));
+
+    super::super::trim_unused_call_caller_saves(&mut f, &vcfg, &liveness, &coloring);
+    match &f.blocks[0].insts[0] {
+        VmirInst::Call {
+            caller_save,
+            clobbers,
+            ..
+        } => {
+            assert_eq!(*caller_save, RegMask::NONE);
+            assert!(clobbers.contains(RegMask::BC));
+            assert!(clobbers.contains(RegMask::DE));
+        }
+        other => panic!("expected Call, got {other:?}"),
+    }
+    f.allocated = coloring;
+    super::super::super::verify::verify_vmir(&f, true).expect("verify_vmir after trim");
+}

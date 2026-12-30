@@ -80,22 +80,26 @@ pub fn allocate_uchiguri_with_analysis(
     allocate_uchiguri_with_overlay_plan(program, analysis, requested_ram_base, None)
 }
 
-/// Allocates Uchiguri RAM using precomputed `ProgramAnalysis` and an optional `OverlayPlan`.
-/// When `overlay_plan` has `#[swap_boundary]` blobs sharing the primary address space with
-/// `ram_base`, each boundary's own state buffers and boundary-local function frames are packed
-/// downward from that boundary's window ceiling instead of inflating global `__aun_ram` (#778).
-pub fn allocate_uchiguri_with_overlay_plan(
+struct PlacedGlobals {
+    ram_base: u16,
+    cursor: u16,
+    init_ram_end: u16,
+    bank_cursors: HashMap<String, (u16, u16)>,
+    banked_spaces: HashSet<String>,
+    global_addrs: HashMap<u32, u16>,
+    global_entries: Vec<GlobalRamEntry>,
+    init_bytes: Vec<u8>,
+}
+
+/// Shared Pass 1 (effective `ram_base` adjustment + Pass 1a/1b static global placement) for
+/// both full Uchiguri allocation and VMIR address-aware page-contained array indexing.
+fn place_static_globals(
     program: &IrProgram,
-    analysis: &crate::analysis::ProgramAnalysis,
     requested_ram_base: u16,
-    overlay_plan: Option<&aun_ir::overlay::OverlayPlan>,
-) -> Result<RamLayout, String> {
+) -> Result<PlacedGlobals, String> {
     // If `requested_ram_base` falls inside a switchable `bank_group` window (e.g. PC-88 HighWindow
     // at 0xC000..0xFFFF), automatically pick an unbanked RAM base inside the primary `space`
     // strictly above any `overlay_slot` and below `stack` so switching banks never unmaps locals!
-    let _t_uch = aun_ir::timings::phase_detail("z80::uchiguri", || {
-        format!("{} fns", program.functions.len())
-    });
     let mut ram_base = requested_ram_base;
     if let Some(target) = &program.target {
         let in_bank_window = target
@@ -222,6 +226,51 @@ pub fn allocate_uchiguri_with_overlay_plan(
             }),
         });
     }
+
+    Ok(PlacedGlobals {
+        ram_base,
+        cursor,
+        init_ram_end,
+        bank_cursors,
+        banked_spaces,
+        global_addrs,
+        global_entries,
+        init_bytes,
+    })
+}
+
+/// Computes exact static RAM addresses for non-state-scoped globals (`owner_state.is_none()`)
+/// using the exact same Pass 1 placement as [`allocate_uchiguri_with_overlay_plan`].
+pub(crate) fn compute_static_global_addrs(
+    program: &IrProgram,
+    ram_base: u16,
+) -> Result<HashMap<u32, u16>, String> {
+    Ok(place_static_globals(program, ram_base)?.global_addrs)
+}
+
+/// Allocates Uchiguri RAM using precomputed `ProgramAnalysis` and an optional `OverlayPlan`.
+/// When `overlay_plan` has `#[swap_boundary]` blobs sharing the primary address space with
+/// `ram_base`, each boundary's own state buffers and boundary-local function frames are packed
+/// downward from that boundary's window ceiling instead of inflating global `__aun_ram` (#778).
+pub fn allocate_uchiguri_with_overlay_plan(
+    program: &IrProgram,
+    analysis: &crate::analysis::ProgramAnalysis,
+    requested_ram_base: u16,
+    overlay_plan: Option<&aun_ir::overlay::OverlayPlan>,
+) -> Result<RamLayout, String> {
+    let _t_uch = aun_ir::timings::phase_detail("z80::uchiguri", || {
+        format!("{} fns", program.functions.len())
+    });
+    let PlacedGlobals {
+        ram_base,
+        mut cursor,
+        init_ram_end,
+        mut bank_cursors,
+        banked_spaces,
+        mut global_addrs,
+        mut global_entries,
+        init_bytes,
+    } = place_static_globals(program, requested_ram_base)?;
 
     // #778: Identify primary-space `#[swap_boundary]` boundaries that share the same address
     // space as `ram_base` (and belong to a single machine) so their state-scoped `static mut`

@@ -279,6 +279,7 @@ impl<'a> IselCtx<'a> {
             args: vec![(ma_v, R_HL)],
             rets: Vec::new(),
             clobbers,
+            caller_save: RegMask::NONE,
         });
         Some(())
     }
@@ -329,6 +330,7 @@ impl<'a> IselCtx<'a> {
                             args: vec![(addr_v, R_HL), (cnt_v, R_A)],
                             rets: Vec::new(),
                             clobbers: RegMask::MAIN_CALLER_SAVED,
+                            caller_save: RegMask::NONE,
                         });
                     } else {
                         let cnt_v = self.hsm_const16(RegClass::Any16, n - 1, insts);
@@ -337,6 +339,7 @@ impl<'a> IselCtx<'a> {
                             args: vec![(addr_v, R_HL), (cnt_v, R_BC)],
                             rets: Vec::new(),
                             clobbers: RegMask::MAIN_CALLER_SAVED,
+                            caller_save: RegMask::NONE,
                         });
                     }
                 }
@@ -571,6 +574,7 @@ impl<'a> IselCtx<'a> {
             args: v_args,
             rets: v_rets,
             clobbers,
+            caller_save: RegMask::NONE,
         });
 
         if let Some((d, rw, rv)) = dst_bind {
@@ -680,6 +684,7 @@ impl<'a> IselCtx<'a> {
                 args,
                 rets: Vec::new(),
                 clobbers,
+                caller_save: RegMask::NONE,
             });
             return Some(());
         }
@@ -763,6 +768,7 @@ impl<'a> IselCtx<'a> {
                     args: vec![(ma_v, R_HL)],
                     rets: Vec::new(),
                     clobbers,
+                    caller_save: RegMask::NONE,
                 });
             } else {
                 let leaf_exits: Vec<(u8, Vec<u32>)> = mdef
@@ -918,6 +924,7 @@ impl<'a> IselCtx<'a> {
                     args: vec![(tbl_v, R_HL)],
                     rets: Vec::new(),
                     clobbers: RegMask::MAIN_CALLER_SAVED,
+                    caller_save: RegMask::NONE,
                 });
             } else {
                 let st = mdef.states.get(to_state as usize)?;

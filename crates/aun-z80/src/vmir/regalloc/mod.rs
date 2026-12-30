@@ -168,6 +168,7 @@ pub fn allocate_vregs(
         stats.coalesced_bundles = coalesced;
 
         if spilled.is_empty() {
+            trim_unused_call_caller_saves(func, &vcfg, &liveness, &coloring);
             func.allocated = coloring;
             stats.eliminated_moves = eliminate_redundant_moves(func);
             stats.shadow_assigned = func
@@ -199,7 +200,8 @@ pub fn allocate_vregs(
         }
 
         if offload_budget > 0
-            && try_offload_ptr_to_index_for_spill(func, &vcfg, &liveness, &graph, &spilled, cfg)
+            && (try_offload_ptr_to_index_for_spill(func, &vcfg, &liveness, &graph, &spilled, cfg)
+                || try_caller_save_pair_for_spill(func, &vcfg, &liveness, &graph, &spilled))
         {
             offload_budget -= 1;
             continue;
@@ -1076,4 +1078,572 @@ fn try_offload_ptr_to_index_for_spill(
         }
     }
     false
+}
+
+/// Computes the effective `(save_bytes, save_tstates)` for caller-saving `pair` around every
+/// `(bi, ii)` in `selected_calls`, modeling `size_peep_ext2::coalesce_pop_push_pairs` merging
+/// consecutive `pop rr; ...; push rr` pairs in the same basic block when nothing between them
+/// references `pair`, any `chosen` vreg, or stack/control/bank barriers.
+fn compute_caller_save_cost(
+    func: &VmirFunction,
+    vcfg: &VmirCfg,
+    pair: RegMask,
+    chosen: &[usize],
+    selected_calls: &std::collections::BTreeSet<(usize, usize)>,
+) -> (u64, u64) {
+    let touches_pair_or_barrier = |inst: &VmirInst| -> bool {
+        if inst.extra_clobbers().intersects(pair) {
+            return true;
+        }
+        if matches!(
+            inst,
+            VmirInst::Call { .. }
+                | VmirInst::CallInd { .. }
+                | VmirInst::InlineAsm { .. }
+                | VmirInst::Push16(_)
+                | VmirInst::PushByte8(_)
+                | VmirInst::Pop16(_)
+                | VmirInst::PushAf(_)
+                | VmirInst::PopAf(_)
+                | VmirInst::ExAf
+                | VmirInst::Exx
+                | VmirInst::VolatileBegin
+                | VmirInst::VolatileEnd
+        ) {
+            return true;
+        }
+        let mut bad = false;
+        let mut check_v = |v: VReg| {
+            let vi = v.0 as usize;
+            if chosen.contains(&vi) {
+                bad = true;
+                return;
+            }
+            match func.vregs[vi].class {
+                RegClass::Fixed8(r) if r.mask().intersects(pair) => bad = true,
+                RegClass::Fixed16(r) if r.mask().intersects(pair) => bad = true,
+                RegClass::B8 if pair == RegMask::BC => bad = true,
+                _ => {}
+            }
+        };
+        inst.for_each_use(&mut check_v);
+        inst.for_each_def(&mut check_v);
+        bad
+    };
+
+    let mut save_bytes = 0u64;
+    let mut save_tstates = 0u64;
+    let mut prev: Option<(usize, usize)> = None;
+    for &(bi, ii) in selected_calls {
+        let coalesced = if let Some((pbi, pii)) = prev
+            && pbi == bi
+        {
+            !func.blocks[bi].insts[(pii + 1)..ii]
+                .iter()
+                .any(&touches_pair_or_barrier)
+        } else {
+            false
+        };
+        if !coalesced {
+            save_bytes = save_bytes.saturating_add(2);
+            save_tstates = save_tstates.saturating_add(21u64.saturating_mul(vcfg.block_weight(bi)));
+        }
+        prev = Some((bi, ii));
+    }
+    (save_bytes, save_tstates)
+}
+
+/// Cost-driven caller-save (`BC`/`DE` `push/pop`) around `VmirInst::Call` on spill:
+/// when one or more non-rematerializable spilled vregs are blocked from `BC` or `DE` solely by
+/// eligible `VmirInst::Call` clobbers (no stack arguments, no `args`/`rets` overlap), weighs the
+/// saved RAM-spill bytes/T-states (including `DJNZ` preservation) against the effective coalesced
+/// `push`/`pop` cost and marks the best profitable pair on the crossed calls.
+fn try_caller_save_pair_for_spill(
+    func: &mut VmirFunction,
+    vcfg: &VmirCfg,
+    liveness: &VmirLiveness,
+    graph: &InterferenceGraph,
+    spilled: &[VReg],
+) -> bool {
+    use super::liveness::BitSet;
+    use std::cmp::Reverse;
+    use std::collections::{BTreeSet, HashMap};
+
+    if spilled.is_empty() || func.blocks.is_empty() {
+        return false;
+    }
+
+    let nb = func.blocks.len();
+    let nv = func.vregs.len();
+
+    // 1. Precompute per-block `pending_stack_args` at every `Call` in O(I).
+    let mut call_has_stack_args: Vec<Vec<bool>> = Vec::with_capacity(nb);
+    for bb in &func.blocks {
+        let mut flags = vec![false; bb.insts.len()];
+        let mut pending: usize = 0;
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            match inst {
+                VmirInst::Push16(_) | VmirInst::PushByte8(_) => {
+                    pending += 1;
+                }
+                VmirInst::Pop16(_) => {
+                    pending = pending.saturating_sub(1);
+                }
+                VmirInst::Call { .. } | VmirInst::CallInd { .. } => {
+                    flags[ii] = pending > 0;
+                    pending = 0;
+                }
+                _ => {}
+            }
+        }
+        call_has_stack_args.push(flags);
+    }
+
+    // 2. Precompute per-vreg counts, weighted accesses, and DJNZ stats in O(I).
+    let mut read_cnt = vec![0u64; nv];
+    let mut write_cnt = vec![0u64; nv];
+    let mut read_w = vec![0u64; nv];
+    let mut write_w = vec![0u64; nv];
+    let mut djnz_w = vec![0u64; nv];
+    let mut is_djnz = vec![false; nv];
+
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        let w = vcfg.block_weight(bi);
+        for inst in &bb.insts {
+            inst.for_each_use(|v| {
+                let vi = v.0 as usize;
+                read_cnt[vi] = read_cnt[vi].saturating_add(1);
+                read_w[vi] = read_w[vi].saturating_add(w);
+            });
+            inst.for_each_def(|v| {
+                let vi = v.0 as usize;
+                write_cnt[vi] = write_cnt[vi].saturating_add(1);
+                write_w[vi] = write_w[vi].saturating_add(w);
+            });
+        }
+        bb.term.for_each_use(|v| {
+            let vi = v.0 as usize;
+            read_cnt[vi] = read_cnt[vi].saturating_add(1);
+            read_w[vi] = read_w[vi].saturating_add(w);
+        });
+        bb.term.for_each_def(|v| {
+            let vi = v.0 as usize;
+            write_cnt[vi] = write_cnt[vi].saturating_add(1);
+            write_w[vi] = write_w[vi].saturating_add(w);
+        });
+        if let VmirTerm::Djnz {
+            counter_in,
+            counter_out,
+            ..
+        } = bb.term
+        {
+            let ci = counter_in.0 as usize;
+            let co = counter_out.0 as usize;
+            is_djnz[ci] = true;
+            djnz_w[ci] = djnz_w[ci].saturating_add(w);
+            if co != ci {
+                is_djnz[co] = true;
+                djnz_w[co] = djnz_w[co].saturating_add(w);
+            }
+        }
+    }
+
+    let is_profitable = |saved_b: u64, saved_t: u64, save_b: u64, save_t: u64| -> bool {
+        if func.size_mode {
+            saved_b > save_b && saved_t.saturating_mul(2) >= save_t
+        } else {
+            saved_t > save_t
+        }
+    };
+    let net_score = |saved_b: u64, saved_t: u64, save_b: u64, save_t: u64| -> (i128, i128) {
+        let db = saved_b as i128 - save_b as i128;
+        let dt = saved_t as i128 - save_t as i128;
+        if func.size_mode { (db, dt) } else { (dt, db) }
+    };
+
+    type NetScore = (i128, i128);
+    type CallSites = BTreeSet<(usize, usize)>;
+
+    let pairs = [
+        (RegMask::BC, PhysReg16::BC, PhysReg8::B, PhysReg8::C),
+        (RegMask::DE, PhysReg16::DE, PhysReg8::D, PhysReg8::E),
+    ];
+
+    let mut best_choice: Option<(NetScore, RegMask, CallSites)> = None;
+
+    for (pair, pair_reg16, hi_reg8, lo_reg8) in pairs {
+        // Filter `spilled` to non-remat, spillable, pair-clobbered, pair-compatible vregs.
+        let mut cand_vregs: Vec<usize> = Vec::new();
+        let mut seen_cand = BitSet::new(nv);
+        let mut cand_slots: HashMap<usize, (bool, bool)> = HashMap::new();
+        for &v in spilled {
+            let vi = v.0 as usize;
+            if seen_cand.contains(vi) {
+                continue;
+            }
+            let info = &func.vregs[vi];
+            if info.unspillable || liveness.is_rematerializable(v).is_some() {
+                continue;
+            }
+            if !graph.clobber_mask[vi].intersects(pair) {
+                continue;
+            }
+            let mut fixed_blk = RegMask::NONE;
+            for n in graph.adj.neighbors(vi) {
+                match func.vregs[n].class {
+                    RegClass::Fixed8(r) => fixed_blk = fixed_blk.union(r.mask()),
+                    RegClass::Fixed16(r) => fixed_blk = fixed_blk.union(r.mask()),
+                    _ => {}
+                }
+            }
+            match info.width {
+                VRegWidth::W16 => {
+                    if !info.class.accepts_reg(PhysLoc::Reg16(pair_reg16))
+                        || fixed_blk.intersects(pair)
+                    {
+                        continue;
+                    }
+                    cand_slots.insert(vi, (true, true));
+                }
+                VRegWidth::W8 => {
+                    let can_hi = info.class.accepts_reg(PhysLoc::Reg8(hi_reg8))
+                        && !fixed_blk.intersects(hi_reg8.mask());
+                    let can_lo = info.class.accepts_reg(PhysLoc::Reg8(lo_reg8))
+                        && !fixed_blk.intersects(lo_reg8.mask());
+                    if !can_hi && !can_lo {
+                        continue;
+                    }
+                    let rel_mask = RegMask(
+                        (if can_hi { hi_reg8.mask().0 } else { 0 })
+                            | (if can_lo { lo_reg8.mask().0 } else { 0 }),
+                    );
+                    if !graph.clobber_mask[vi].intersects(rel_mask) {
+                        continue;
+                    }
+                    cand_slots.insert(vi, (can_hi, can_lo));
+                }
+            }
+            seen_cand.insert(vi);
+            cand_vregs.push(vi);
+        }
+        if cand_vregs.is_empty() {
+            continue;
+        }
+
+        // Compute uneliminable Mov8/Mov16 copy cost to/from registers outside `pair`
+        // (spilling folds those copies directly into LoadFrame/StoreFrame, whereas keeping
+        // the vreg in `pair` still pays the register-to-register move).
+        let accepts_pair8 = |c: RegClass| {
+            c.accepts_reg(PhysLoc::Reg8(hi_reg8)) || c.accepts_reg(PhysLoc::Reg8(lo_reg8))
+        };
+        let mut copy_bytes = vec![0u64; nv];
+        let mut copy_tstates = vec![0u64; nv];
+        for (bi, bb) in func.blocks.iter().enumerate() {
+            let w = vcfg.block_weight(bi);
+            for inst in &bb.insts {
+                match *inst {
+                    VmirInst::Mov16 { dst, src } => {
+                        let di = dst.0 as usize;
+                        let si = src.0 as usize;
+                        if seen_cand.contains(di)
+                            && !func.vregs[si].class.accepts_reg(PhysLoc::Reg16(pair_reg16))
+                        {
+                            copy_bytes[di] = copy_bytes[di].saturating_add(2);
+                            copy_tstates[di] =
+                                copy_tstates[di].saturating_add(8u64.saturating_mul(w));
+                        }
+                        if seen_cand.contains(si)
+                            && !func.vregs[di].class.accepts_reg(PhysLoc::Reg16(pair_reg16))
+                        {
+                            copy_bytes[si] = copy_bytes[si].saturating_add(2);
+                            copy_tstates[si] =
+                                copy_tstates[si].saturating_add(8u64.saturating_mul(w));
+                        }
+                    }
+                    VmirInst::Mov8 { dst, src } => {
+                        let di = dst.0 as usize;
+                        let si = src.0 as usize;
+                        if seen_cand.contains(di) && !accepts_pair8(func.vregs[si].class) {
+                            copy_bytes[di] = copy_bytes[di].saturating_add(1);
+                            copy_tstates[di] =
+                                copy_tstates[di].saturating_add(4u64.saturating_mul(w));
+                        }
+                        if seen_cand.contains(si) && !accepts_pair8(func.vregs[di].class) {
+                            copy_bytes[si] = copy_bytes[si].saturating_add(1);
+                            copy_tstates[si] =
+                                copy_tstates[si].saturating_add(4u64.saturating_mul(w));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Walk each reachable block backward from `live_out` in O(I) to find every instruction
+        // clobbering `pair` while any candidate vreg is live across it.
+        let mut disqualified: HashMap<usize, bool> =
+            cand_vregs.iter().map(|&vi| (vi, false)).collect();
+        let mut calls_for: HashMap<usize, Vec<(usize, usize)>> =
+            cand_vregs.iter().map(|&vi| (vi, Vec::new())).collect();
+
+        for &bi in &vcfg.rpo {
+            let bb = &func.blocks[bi];
+            let mut live = liveness.live_out[bi].clone();
+            if let VmirTerm::Djnz {
+                counter_in,
+                counter_out,
+                ..
+            } = bb.term
+            {
+                live.remove(counter_out.0 as usize);
+                live.insert(counter_in.0 as usize);
+            } else {
+                bb.term.for_each_use(|v| {
+                    live.insert(v.0 as usize);
+                });
+            }
+
+            for (ii, inst) in bb.insts.iter().enumerate().rev() {
+                inst.for_each_def(|v| {
+                    live.remove(v.0 as usize);
+                });
+
+                if inst.extra_clobbers().intersects(pair) {
+                    let call_ok = match inst {
+                        VmirInst::Call {
+                            target,
+                            args,
+                            rets,
+                            caller_save,
+                            ..
+                        } => {
+                            !call_has_stack_args[bi][ii]
+                                && !crate::peephole::liveness::is_stack_arg_runtime_helper(target)
+                                && !caller_save.intersects(pair)
+                                && !args
+                                    .iter()
+                                    .chain(rets.iter())
+                                    .any(|(_, loc)| loc.mask().intersects(pair))
+                        }
+                        _ => false,
+                    };
+                    for &vi in &cand_vregs {
+                        if !live.contains(vi) || disqualified[&vi] {
+                            continue;
+                        }
+                        if call_ok {
+                            calls_for.get_mut(&vi).unwrap().push((bi, ii));
+                        } else {
+                            disqualified.insert(vi, true);
+                        }
+                    }
+                }
+
+                inst.for_each_use(|u| {
+                    live.insert(u.0 as usize);
+                });
+            }
+        }
+
+        let mut surviving: Vec<usize> = cand_vregs
+            .into_iter()
+            .filter(|vi| !disqualified[vi] && !calls_for[vi].is_empty())
+            .collect();
+        if surviving.is_empty() {
+            continue;
+        }
+
+        let spill_cost = |vi: usize| -> (u64, u64) {
+            let (sb, st) = match func.vregs[vi].width {
+                VRegWidth::W8 => (
+                    3u64.saturating_mul(read_cnt[vi].saturating_add(write_cnt[vi]))
+                        .saturating_add(if is_djnz[vi] { 4 } else { 0 }),
+                    13u64
+                        .saturating_mul(read_w[vi].saturating_add(write_w[vi]))
+                        .saturating_add(22u64.saturating_mul(djnz_w[vi])),
+                ),
+                VRegWidth::W16 => (
+                    3u64.saturating_mul(read_cnt[vi].saturating_add(write_cnt[vi])),
+                    16u64.saturating_mul(read_w[vi].saturating_add(write_w[vi])),
+                ),
+            };
+            (
+                sb.saturating_sub(copy_bytes[vi]),
+                st.saturating_sub(copy_tstates[vi]),
+            )
+        };
+
+        surviving.sort_unstable_by(|&a, &b| {
+            let (sba, sta) = spill_cost(a);
+            let (sbb, stb) = spill_cost(b);
+            let key_a = (is_djnz[a], sta.saturating_add(sba.saturating_mul(8)));
+            let key_b = (is_djnz[b], stb.saturating_add(sbb.saturating_mul(8)));
+            key_b.cmp(&key_a).then_with(|| Reverse(b).cmp(&Reverse(a)))
+        });
+
+        // Evaluate best single W16 candidate vs greedy W8 pack into `(hi_slot, lo_slot)`.
+        let mut pair_best: Option<(NetScore, CallSites)> = None;
+
+        for &vi in &surviving {
+            if func.vregs[vi].width != VRegWidth::W16 {
+                continue;
+            }
+            let calls: BTreeSet<(usize, usize)> = calls_for[&vi].iter().copied().collect();
+            let (saved_b, saved_t) = spill_cost(vi);
+            let (save_b, save_t) = compute_caller_save_cost(func, vcfg, pair, &[vi], &calls);
+            if is_profitable(saved_b, saved_t, save_b, save_t) {
+                let sc = net_score(saved_b, saved_t, save_b, save_t);
+                if pair_best.as_ref().is_none_or(|(prev_sc, _)| sc > *prev_sc) {
+                    pair_best = Some((sc, calls));
+                }
+            }
+        }
+
+        let mut hi_slot: Vec<usize> = Vec::new();
+        let mut lo_slot: Vec<usize> = Vec::new();
+        let mut w8_chosen: Vec<usize> = Vec::new();
+        let mut w8_calls: BTreeSet<(usize, usize)> = BTreeSet::new();
+        let mut w8_saved_b = 0u64;
+        let mut w8_saved_t = 0u64;
+        let mut w8_save_b = 0u64;
+        let mut w8_save_t = 0u64;
+
+        for &vi in &surviving {
+            if func.vregs[vi].width != VRegWidth::W8 {
+                continue;
+            }
+            let (can_hi, can_lo) = cand_slots[&vi];
+            let fits_hi = can_hi && hi_slot.iter().all(|&o| !graph.adj.contains(vi, o));
+            let fits_lo = can_lo && lo_slot.iter().all(|&o| !graph.adj.contains(vi, o));
+            let target_hi = if can_hi && !can_lo {
+                if fits_hi { Some(true) } else { None }
+            } else if !can_hi && can_lo {
+                if fits_lo { Some(false) } else { None }
+            } else if fits_lo {
+                // Prefer `lo_slot` (`C`/`E`) so `B` stays free for `B8` (`DJNZ`).
+                Some(false)
+            } else if fits_hi {
+                Some(true)
+            } else {
+                None
+            };
+            let Some(go_hi) = target_hi else {
+                continue;
+            };
+
+            let (sb, st) = spill_cost(vi);
+            let mut trial_chosen = w8_chosen.clone();
+            trial_chosen.push(vi);
+            let mut trial_calls = w8_calls.clone();
+            trial_calls.extend(calls_for[&vi].iter().copied());
+            let new_saved_b = w8_saved_b.saturating_add(sb);
+            let new_saved_t = w8_saved_t.saturating_add(st);
+            let (new_save_b, new_save_t) =
+                compute_caller_save_cost(func, vcfg, pair, &trial_chosen, &trial_calls);
+
+            let accept = if w8_chosen.is_empty() {
+                true
+            } else {
+                let old_prof = is_profitable(w8_saved_b, w8_saved_t, w8_save_b, w8_save_t);
+                let new_prof = is_profitable(new_saved_b, new_saved_t, new_save_b, new_save_t);
+                let old_sc = net_score(w8_saved_b, w8_saved_t, w8_save_b, w8_save_t);
+                let new_sc = net_score(new_saved_b, new_saved_t, new_save_b, new_save_t);
+                (!old_prof && new_prof) || (new_prof == old_prof && new_sc > old_sc)
+            };
+
+            if accept {
+                if go_hi {
+                    hi_slot.push(vi);
+                } else {
+                    lo_slot.push(vi);
+                }
+                w8_chosen = trial_chosen;
+                w8_calls = trial_calls;
+                w8_saved_b = new_saved_b;
+                w8_saved_t = new_saved_t;
+                w8_save_b = new_save_b;
+                w8_save_t = new_save_t;
+            }
+        }
+
+        if !w8_chosen.is_empty() && is_profitable(w8_saved_b, w8_saved_t, w8_save_b, w8_save_t) {
+            let sc = net_score(w8_saved_b, w8_saved_t, w8_save_b, w8_save_t);
+            if pair_best.as_ref().is_none_or(|(prev_sc, _)| sc > *prev_sc) {
+                pair_best = Some((sc, w8_calls));
+            }
+        }
+
+        if let Some((sc, calls)) = pair_best
+            && best_choice
+                .as_ref()
+                .is_none_or(|(prev_sc, _, _)| sc > *prev_sc)
+        {
+            best_choice = Some((sc, pair, calls));
+        }
+    }
+
+    let Some((_, best_pair, selected_calls)) = best_choice else {
+        return false;
+    };
+
+    for (bi, ii) in selected_calls {
+        if let VmirInst::Call {
+            clobbers,
+            caller_save,
+            ..
+        } = &mut func.blocks[bi].insts[ii]
+        {
+            *caller_save = caller_save.union(best_pair);
+            *clobbers = RegMask(clobbers.0 & !best_pair.0);
+        }
+    }
+    true
+}
+
+/// Clears any `caller_save` `BC`/`DE` bits on `VmirInst::Call` where no vreg live across the
+/// call was actually allocated to that physical pair, restoring those bits to `clobbers`.
+fn trim_unused_call_caller_saves(
+    func: &mut VmirFunction,
+    vcfg: &VmirCfg,
+    liveness: &VmirLiveness,
+    coloring: &HashMap<VReg, PhysLoc>,
+) {
+    for &bi in &vcfg.rpo {
+        let bb = &mut func.blocks[bi];
+        let mut live = liveness.live_out[bi].clone();
+        bb.term.for_each_def(|v| {
+            live.remove(v.0 as usize);
+        });
+        bb.term.for_each_use(|v| {
+            live.insert(v.0 as usize);
+        });
+        for inst in bb.insts.iter_mut().rev() {
+            inst.for_each_def(|v| {
+                live.remove(v.0 as usize);
+            });
+            if let VmirInst::Call {
+                clobbers,
+                caller_save,
+                ..
+            } = inst
+                && *caller_save != RegMask::NONE
+            {
+                let mut live_across_phys = RegMask::NONE;
+                for vi in live.iter() {
+                    if let Some(&loc) = coloring.get(&VReg(vi as u32)) {
+                        live_across_phys = live_across_phys.union(loc.mask());
+                    }
+                }
+                for pair in [RegMask::BC, RegMask::DE] {
+                    if caller_save.contains(pair) && !live_across_phys.intersects(pair) {
+                        *caller_save = RegMask(caller_save.0 & !pair.0);
+                        *clobbers = clobbers.union(pair);
+                    }
+                }
+            }
+            inst.for_each_use(|u| {
+                live.insert(u.0 as usize);
+            });
+        }
+    }
 }

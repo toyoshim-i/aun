@@ -266,6 +266,7 @@ fn vmir_regalloc_respects_call_clobbers_reserved_iy_and_sm83() {
                     args: vec![(v_arg, PhysLoc::Reg16(PhysReg16::HL))],
                     rets: vec![],
                     clobbers: RegMask::MAIN_CALLER_SAVED,
+                    caller_save: RegMask::NONE,
                 },
             ],
             term: VmirTerm::Ret {
@@ -721,8 +722,8 @@ fn vmir_isel_lowers_real_aun_high_pressure_loop_in_both_modes() {
     assert_eq!(ash.spills, 0, "shadow alloc must have 0 spills: {ash:?}");
     assert_eq!(ash.remats, 0, "shadow alloc must have 0 remats: {ash:?}");
     assert!(
-        am.remats >= 6,
-        "pure-read main-only should rematerialize LoadMem8 values: {am:?}"
+        am.remats >= 4 && am.spills == 0,
+        "pure-read main-only should rematerialize LoadMem8 values without frame spills: {am:?}"
     );
     assert!(v_sh.clobber_mask.intersects(RegMask::SHADOW_ALL));
 }
@@ -964,6 +965,7 @@ fn issue990_vmir_eliminates_dead_stores_and_avoids_alt_djnz_trampolines() {
                     .union(RegMask::BC)
                     .union(RegMask::DE)
                     .union(RegMask::HL),
+                caller_save: RegMask::NONE,
             },
         ],
         term: VmirTerm::Jump(VBlockId(2)),

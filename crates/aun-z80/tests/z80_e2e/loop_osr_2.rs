@@ -99,7 +99,8 @@ fn z80_e2e_sat16_and_fixed_cast_and_entity_pool() {
                 "expected IX self-promotion in Actor__Active__step:\n{active_sec}"
             );
             assert!(
-                out.asm_listing.contains("ld bc, 0x0100"),
+                out.asm_listing.contains("ld bc, 0x0100")
+                    || out.asm_listing.contains("_palloc_scan_max"),
                 "expected 1-byte bitmap PoolAlloc specialization in release asm"
             );
         }

@@ -69,7 +69,13 @@ impl<'a> IselCtx<'a> {
         )))
     }
 
-    pub(super) fn emit_mul16_const(&mut self, vl: VReg, k: u16, insts: &mut Vec<VmirInst>) -> VReg {
+    pub(super) fn emit_mul16_const(
+        &mut self,
+        vl: VReg,
+        k: u16,
+        lhs_single_use: bool,
+        insts: &mut Vec<VmirInst>,
+    ) -> VReg {
         if k == 1 {
             return vl;
         }
@@ -85,7 +91,7 @@ impl<'a> IselCtx<'a> {
             return self.emit_neg16(sh, insts);
         }
         if (k & 0x00FF) == 0 {
-            let s = self.emit_mul16_const(vl, k >> 8, insts);
+            let s = self.emit_mul16_const(vl, k >> 8, lhs_single_use, insts);
             return self.emit_shl16(s, 8, insts);
         }
         if let Some((p, is_sub)) = (k >= 257 && (k - 1).is_power_of_two())
@@ -137,8 +143,15 @@ impl<'a> IselCtx<'a> {
         .into_iter()
         .min_by_key(|(d, neg)| score(d, *neg))
         .unwrap();
-        let de = self.emit_mov16(RegClass::BcDe16, vl, insts);
-        let mut hl = self.emit_mov16(RegClass::Hl16, vl, insts);
+        let (de, mut hl) = if lhs_single_use {
+            let hl = self.emit_mov16(RegClass::Hl16, vl, insts);
+            let de = self.emit_mov16(RegClass::BcDe16, hl, insts);
+            (de, hl)
+        } else {
+            let de = self.emit_mov16(RegClass::BcDe16, vl, insts);
+            let hl = self.emit_mov16(RegClass::Hl16, vl, insts);
+            (de, hl)
+        };
         for &d in digits[..digits.len() - 1].iter().rev() {
             hl = self.emit_add16_hl(hl, hl, insts);
             if d > 0 {
@@ -279,7 +292,33 @@ impl<'a> IselCtx<'a> {
                 1 => self.vals.get(&a.lhs).cloned(),
                 _ => {
                     let vl = self.materialize_vreg(a.lhs, insts)?;
-                    Some(ValBinding::VReg(self.emit_mul16_const(vl, k, insts)))
+                    let vl_multi_load_slot = self.slot_vreg.iter().any(|(&slot, &sv)| {
+                        sv == vl
+                            && self
+                                .func
+                                .blocks
+                                .iter()
+                                .flat_map(|b| b.insts.iter())
+                                .filter(|i| {
+                                    matches!(
+                                        i,
+                                        IrInst::LoadLocal { slot: s, .. }
+                                            | IrInst::AddrLocal { slot: s, .. }
+                                            if *s == slot
+                                    )
+                                })
+                                .take(2)
+                                .count()
+                                >= 2
+                    });
+                    let lhs_single_use =
+                        self.use_counts.get(&a.lhs) == Some(&1) && !vl_multi_load_slot;
+                    Some(ValBinding::VReg(self.emit_mul16_const(
+                        vl,
+                        k,
+                        lhs_single_use,
+                        insts,
+                    )))
                 }
             };
         }
@@ -1238,6 +1277,17 @@ mod tests {
         assert!(
             !cmul_asm.contains("ex de, hl"),
             "emit_mul16_const should coalesce hl with vl:\n{cmul_asm}"
+        );
+
+        // Single-use global LoadMem16 * const coalesces into `ld hl, (nn)` (3B) instead of `ld de, (nn)` (4B).
+        let gmul_asm = lower_vmir_fn(
+            "static mut G: u16 = 0u16;\npub fn mg() -> u16 { G *% 3u16 }",
+            "mg",
+            false,
+        );
+        assert!(
+            gmul_asm.contains("ld hl, (") && !gmul_asm.contains("ld de, ("),
+            "single-use LoadMem16 in emit_mul16_const should coalesce into HL:\n{gmul_asm}"
         );
 
         // Compact signed saturating add clamp uses `jp/ret po` + `0x7FFF` + `jp/ret m` + `inc hl`.

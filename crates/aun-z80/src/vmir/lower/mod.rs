@@ -5,7 +5,7 @@ mod analysis;
 
 use self::analysis::{
     compute_block_entry_banks, compute_block_live_across_masks, compute_phys_reg_liveness,
-    compute_vmir_emit_order, flags_dead_after,
+    compute_vmir_emit_order, flags_dead_after, vmir_call_uses_annot,
 };
 use super::liveness::VmirCfg;
 use super::*;
@@ -844,7 +844,23 @@ fn lower_vmir_to_lir_full(
             _ => false,
         })
     });
-    let phys_live_out: Vec<RegMask> = if has_hl_ind16 {
+    let has_ix_const_add = func.blocks.iter().any(|bb| {
+        bb.insts.windows(3).any(|w| {
+            matches!(
+                (&w[0], &w[1], &w[2]),
+                (
+                    VmirInst::Mov16 { dst: d, .. },
+                    VmirInst::Const16 { dst: c, .. } | VmirInst::FrameAddr { dst: c, .. },
+                    VmirInst::Add16 { rhs: c2, .. }
+                ) if c2 == c
+                    && matches!(
+                        func.allocated.get(d),
+                        Some(PhysLoc::Reg16(PhysReg16::IX | PhysReg16::IY))
+                    )
+            )
+        })
+    });
+    let phys_live_out: Vec<RegMask> = if has_hl_ind16 || has_ix_const_add {
         compute_phys_reg_liveness(func, &vcfg)
     } else {
         Vec::new()
@@ -877,8 +893,28 @@ fn lower_vmir_to_lir_full(
                 ),
                 _ => false,
             });
+        let bb_has_ix_const_add = has_ix_const_add
+            && bb.insts.windows(3).any(|w| {
+                matches!(
+                    (&w[0], &w[1], &w[2]),
+                    (
+                        VmirInst::Mov16 { dst: d, .. },
+                        VmirInst::Const16 { dst: c, .. } | VmirInst::FrameAddr { dst: c, .. },
+                        VmirInst::Add16 { rhs: c2, .. }
+                    ) if c2 == c
+                        && matches!(
+                            func.allocated.get(d),
+                            Some(PhysLoc::Reg16(PhysReg16::IX | PhysReg16::IY))
+                        )
+                )
+            });
         let live_across_masks: Vec<RegMask> = if bb_has_hl_ind16 {
             compute_block_live_across_masks(func, bi, phys_live_out[bi])
+        } else {
+            Vec::new()
+        };
+        let live_after_inst: Vec<RegMask> = if bb_has_ix_const_add {
+            compute_bb_phys_live_after(func, bb, phys_live_out[bi])
         } else {
             Vec::new()
         };
@@ -889,7 +925,22 @@ fn lower_vmir_to_lir_full(
         };
         let mut pending_stack_args: usize = 0;
 
-        for (ii, inst) in bb.insts.iter().enumerate() {
+        let mut ii = 0usize;
+        while ii < bb.insts.len() {
+            if bb_has_ix_const_add
+                && ii + 2 < bb.insts.len()
+                && try_lower_commuted_idx_const_add(
+                    func,
+                    frame_addrs,
+                    &bb.insts[ii..ii + 3],
+                    live_after_inst[ii + 2],
+                    asm,
+                )?
+            {
+                ii += 3;
+                continue;
+            }
+            let inst = &bb.insts[ii];
             let flags_dead = matches!(inst, VmirInst::Const8 { val: 0, .. })
                 && flags_dead_after(func, &vcfg, bi, ii);
             let call_has_stack_args =
@@ -929,6 +980,7 @@ fn lower_vmir_to_lir_full(
                 }
                 _ => {}
             }
+            ii += 1;
         }
         for line in &asm.lines()[counted_items..] {
             cur_bytes += line.item.byte_len();
@@ -1034,6 +1086,199 @@ fn lower_vmir_to_lir_full(
     }
 
     Ok(())
+}
+
+/// Computes exact physical `RegMask` live immediately after each instruction in `bb`.
+fn compute_bb_phys_live_after(
+    func: &VmirFunction,
+    bb: &VmirBlock,
+    live_out: RegMask,
+) -> Vec<RegMask> {
+    let mut after = vec![RegMask::NONE; bb.insts.len()];
+    let (mut tr, mut tw) = (RegMask::NONE, RegMask::NONE);
+    bb.term.for_each_use(|v| {
+        if let Some(loc) = func.allocated.get(&v) {
+            tr = tr.union(loc.mask());
+        }
+    });
+    bb.term.for_each_def(|v| {
+        if let Some(loc) = func.allocated.get(&v) {
+            tw = tw.union(loc.mask());
+        }
+    });
+    if let VmirTerm::Ret { vals, .. } = &bb.term {
+        for &(_, loc) in vals {
+            tr = tr.union(loc.mask());
+        }
+    }
+    let mut live = RegMask(live_out.0 & !tw.0).union(tr);
+    for (ii, inst) in bb.insts.iter().enumerate().rev() {
+        after[ii] = live;
+        let (mut r, mut w) = (RegMask::NONE, RegMask::NONE);
+        inst.for_each_use(|v| {
+            if let Some(loc) = func.allocated.get(&v) {
+                r = r.union(loc.mask());
+            }
+        });
+        inst.for_each_def(|v| {
+            if let Some(loc) = func.allocated.get(&v) {
+                w = w.union(loc.mask());
+            }
+        });
+        match inst {
+            VmirInst::Call {
+                args,
+                rets,
+                clobbers,
+                ..
+            }
+            | VmirInst::CallInd {
+                args,
+                rets,
+                clobbers,
+                ..
+            } => {
+                for &(_, loc) in args {
+                    r = r.union(loc.mask());
+                }
+                for &(_, loc) in rets {
+                    w = w.union(loc.mask());
+                }
+                w = w.union(*clobbers);
+            }
+            VmirInst::InlineAsm {
+                uses,
+                defs,
+                clobbers,
+                ..
+            } => {
+                for &(_, loc) in uses {
+                    r = r.union(loc.mask());
+                }
+                for &(_, loc) in defs {
+                    w = w.union(loc.mask());
+                }
+                w = w.union(*clobbers);
+            }
+            VmirInst::Ldi | VmirInst::Ldir => {
+                let m = RegMask::HL.union(RegMask::DE).union(RegMask::BC);
+                r = r.union(m);
+                w = w.union(m);
+            }
+            VmirInst::ExDeHl => {
+                let m = RegMask::DE.union(RegMask::HL);
+                r = r.union(m);
+                w = w.union(m);
+            }
+            _ => {}
+        }
+        live = RegMask(live.0 & !w.0).union(r);
+    }
+    after
+}
+
+/// Commutes `Mov16(IX/IY, gpr); Const16/FrameAddr(c, sym); Add16(IX/IY, IX/IY, c)` into
+/// `ld ix/iy, sym; [ex de, hl | ld c_hi, h; ld c_lo, l]; add ix/iy, rr` when `c`'s physical
+/// register is dead after `Add16`, eliminating `push rr; pop ix/iy` stack traffic.
+fn try_lower_commuted_idx_const_add(
+    func: &VmirFunction,
+    frame_addrs: &HashMap<FrameSlotId, SymExpr>,
+    win: &[VmirInst],
+    live_after: RegMask,
+    asm: &mut LirEmission,
+) -> Result<bool, String> {
+    let (
+        VmirInst::Mov16 { dst: d, src: s },
+        const_inst,
+        VmirInst::Add16 {
+            dst: d2,
+            lhs: d3,
+            rhs: c2,
+        },
+    ) = (&win[0], &win[1], &win[2])
+    else {
+        return Ok(false);
+    };
+    let c = match const_inst {
+        VmirInst::Const16 { dst, .. } | VmirInst::FrameAddr { dst, .. } => *dst,
+        _ => return Ok(false),
+    };
+    if *c2 != c {
+        return Ok(false);
+    }
+    let idx_r = reg16_of(func, *d)?;
+    if !matches!(idx_r, PhysReg16::IX | PhysReg16::IY)
+        || reg16_of(func, *d2)? != idx_r
+        || reg16_of(func, *d3)? != idx_r
+    {
+        return Ok(false);
+    }
+    let c_reg = reg16_of(func, c)?;
+    if !matches!(
+        c_reg,
+        PhysReg16::BC | PhysReg16::DE | PhysReg16::BCAlt | PhysReg16::DEAlt
+    ) || live_after.intersects(c_reg.mask())
+    {
+        return Ok(false);
+    }
+    let s_reg = reg16_of(func, *s)?;
+    if !s_reg.is_gpr_bank() || s_reg.bank() != c_reg.bank() {
+        return Ok(false);
+    }
+    let sym_expr = match const_inst {
+        VmirInst::Const16 { val, .. } => val.clone(),
+        VmirInst::FrameAddr { slot, offset, .. } => frame_expr(func, frame_addrs, *slot, *offset)?,
+        _ => unreachable!(),
+    };
+    let idx_lir = idx_r.base_lir();
+    match s_reg {
+        PhysReg16::BC | PhysReg16::DE | PhysReg16::BCAlt | PhysReg16::DEAlt => {
+            asm.emit_instruction(LirInst::Ld16Imm {
+                dst: idx_lir,
+                val: sym_expr,
+            })
+            .unwrap();
+            asm.emit_instruction(LirInst::Add16 {
+                dst: idx_lir,
+                src: s_reg.base_lir(),
+            })
+            .unwrap();
+        }
+        PhysReg16::HL | PhysReg16::HLAlt => {
+            let c_lir = c_reg.base_lir();
+            let clob_known = func.bank_switched || func.clobber_mask != RegMask::NONE;
+            let can_ex_de_hl = c_lir == Reg16::DE
+                && !live_after.intersects(s_reg.mask())
+                && (!clob_known || func.clobber_mask.contains(s_reg.mask()));
+            asm.emit_instruction(LirInst::Ld16Imm {
+                dst: idx_lir,
+                val: sym_expr,
+            })
+            .unwrap();
+            if can_ex_de_hl {
+                asm.emit_instruction(LirInst::ExDeHl).unwrap();
+            } else {
+                let (ch, cl) = c_reg.halves().unwrap();
+                asm.emit_instruction(LirInst::Ld8 {
+                    dst: ch.base_lir(),
+                    src: Op8::Reg(Reg8::H),
+                })
+                .unwrap();
+                asm.emit_instruction(LirInst::Ld8 {
+                    dst: cl.base_lir(),
+                    src: Op8::Reg(Reg8::L),
+                })
+                .unwrap();
+            }
+            asm.emit_instruction(LirInst::Add16 {
+                dst: idx_lir,
+                src: c_lir,
+            })
+            .unwrap();
+        }
+        PhysReg16::IX | PhysReg16::IY => return Ok(false),
+    }
+    Ok(true)
 }
 
 fn lower_inst(
@@ -1495,16 +1740,38 @@ fn lower_inst(
                 (reg8_of(func, *hi)?, reg8_of(func, *lo)?),
             )?;
         }
-        VmirInst::Call { target, .. } => {
-            asm.emit_instruction(LirInst::Call {
-                cond: None,
-                target: target.clone(),
-            })
+        VmirInst::Call {
+            target,
+            args,
+            caller_save,
+            ..
+        } => {
+            if caller_save.contains(RegMask::BC) {
+                asm.emit_instruction(LirInst::Push(Reg16::BC)).unwrap();
+            }
+            if caller_save.contains(RegMask::DE) {
+                asm.emit_instruction(LirInst::Push(Reg16::DE)).unwrap();
+            }
+            let uses = vmir_call_uses_annot(args);
+            asm.emit_annotated(
+                LirInst::Call {
+                    cond: None,
+                    target: target.clone(),
+                },
+                Some(uses),
+                None,
+            )
             .unwrap();
             if ictx.call_has_stack_args
                 && let Some(line) = asm.lines_mut().last_mut()
             {
                 line.annotations.stack_args = true;
+            }
+            if caller_save.contains(RegMask::DE) {
+                asm.emit_instruction(LirInst::Pop(Reg16::DE)).unwrap();
+            }
+            if caller_save.contains(RegMask::BC) {
+                asm.emit_instruction(LirInst::Pop(Reg16::BC)).unwrap();
             }
         }
         VmirInst::CallInd { target, helper, .. } => {

@@ -1031,6 +1031,18 @@ impl ProgramAnalysis {
             });
         }
 
+        let is_private_direct_fn = |idx: usize| -> bool {
+            let f = &program.functions[idx];
+            !f.is_pub
+                && f.export_name.is_none()
+                && f.name != "main"
+                && !f.is_test
+                && f.interrupt_source.is_none()
+                && !addr_taken_fns.contains(&idx)
+                && !machine_method_fns.contains(&idx)
+                && !f.is_fixed_abi
+        };
+
         // Interprocedural fixpoint: synthesize forwarding-only callers (`step_substep`) and promote
         // low-access / inner-region callees when callers in the same overlay (or calling into
         // resident code) share matching `IX`.
@@ -1083,6 +1095,13 @@ impl ProgramAnalysis {
                             cands_iter.push(ise);
                         }
                         for c in &strict_and_cands[cidx].1 {
+                            if c.index_vals.len() == 1
+                                && c.elem_size == 1
+                                && !c.hoist_param_dead_in_body
+                                && !is_private_direct_fn(cidx)
+                            {
+                                continue;
+                            }
                             cands_iter.push(c);
                         }
                         let mut seen_keys = HashSet::new();
@@ -1177,49 +1196,57 @@ impl ProgramAnalysis {
                 {
                     continue;
                 }
-                let caller_matches_cand = |cand: &IxStaticElem, k_hp: SlotId| -> bool {
-                    (0..n).any(|caller_idx| {
-                        if caller_idx == cidx {
-                            return false;
+                let caller_match_counts = |cand: &IxStaticElem, k_hp: SlotId| -> (usize, usize) {
+                    let mut fast = 0usize;
+                    let mut normal = 0usize;
+                    for (caller_idx, caller) in program.functions.iter().enumerate() {
+                        if caller.blocks.is_empty() {
+                            continue;
                         }
-                        let caller = &program.functions[caller_idx];
-                        if !can_direct_fast_ix_call(caller_idx, cidx) {
-                            return false;
-                        }
-                        let cfg_opt: Option<aun_ir::cfg::Cfg> = if fns[caller_idx]
-                            .ix_static_elem
-                            .as_ref()
-                            .is_some_and(|ise| ise.hoist_local.is_some())
+                        let can_fast_caller =
+                            caller_idx != cidx && can_direct_fast_ix_call(caller_idx, cidx);
+                        let cfg_opt: Option<aun_ir::cfg::Cfg> = if can_fast_caller
+                            && fns[caller_idx]
+                                .ix_static_elem
+                                .as_ref()
+                                .is_some_and(|ise| ise.hoist_local.is_some())
                         {
                             Some(aun_ir::cfg::Cfg::build(caller))
                         } else {
                             None
                         };
-                        caller.blocks.iter().enumerate().any(|(bb_idx, bb)| {
-                            bb.insts.iter().enumerate().any(|(inst_idx, inst)| {
+                        for (bb_idx, bb) in caller.blocks.iter().enumerate() {
+                            for (inst_idx, inst) in bb.insts.iter().enumerate() {
                                 let IrInst::Call {
                                     func: cid, args, ..
                                 } = inst
                                 else {
-                                    return false;
+                                    continue;
                                 };
                                 if *cid as usize != cidx {
-                                    return false;
+                                    continue;
                                 }
-                                call_site_matches_callee_ix(
-                                    caller,
-                                    &fns[caller_idx],
-                                    cfg_opt.as_ref(),
-                                    bb_idx,
-                                    bb.id,
-                                    inst_idx,
-                                    args,
-                                    cand,
-                                    k_hp,
-                                )
-                            })
-                        })
-                    })
+                                if can_fast_caller
+                                    && call_site_matches_callee_ix(
+                                        caller,
+                                        &fns[caller_idx],
+                                        cfg_opt.as_ref(),
+                                        bb_idx,
+                                        bb.id,
+                                        inst_idx,
+                                        args,
+                                        cand,
+                                        k_hp,
+                                    )
+                                {
+                                    fast += 1;
+                                } else {
+                                    normal += 1;
+                                }
+                            }
+                        }
+                    }
+                    (fast, normal)
                 };
 
                 for cand in &strict_and_cands[cidx].1 {
@@ -1234,7 +1261,18 @@ impl ProgramAnalysis {
                     {
                         continue;
                     }
-                    if !caller_matches_cand(cand, k_hp) {
+                    let (fast_cnt, normal_cnt) = caller_match_counts(cand, k_hp);
+                    if fast_cnt == 0 {
+                        continue;
+                    }
+                    // Avoid unprofitable 16B dual-entry `{sym}:` -> `{sym}__ix:` wrappers for
+                    // relaxed single-access 1-byte candidates whose index param stays live;
+                    // only promote them when every caller matches (`ix_static_only_fast`).
+                    if cand.index_vals.len() == 1
+                        && cand.elem_size == 1
+                        && !cand.hoist_param_dead_in_body
+                        && (normal_cnt > 0 || !is_private_direct_fn(cidx))
+                    {
                         continue;
                     }
                     if let Some(lslot) = fns[cidx].ix_local_slot {
@@ -1273,7 +1311,7 @@ impl ProgramAnalysis {
                                 break;
                             }
                         } else if let Some(cur_hp) = cur.hoist_param
-                            && !caller_matches_cand(&cur, cur_hp)
+                            && caller_match_counts(&cur, cur_hp).0 == 0
                             && cand.elem_size >= cur.elem_size
                         {
                             fns[cidx].ix_static_elem = Some(cand.clone());
@@ -1289,6 +1327,59 @@ impl ProgramAnalysis {
             }
 
             if !changed {
+                break;
+            }
+        }
+
+        // Drop any synthesized forwarding-only `ix_static_elem` (`index_vals.is_empty()`) that
+        // ended up with zero matching callees (e.g. when a single-access 1-byte callee stayed on
+        // the normal ABI to avoid a 16B dual-entry wrapper).
+        for _ in 0..4 {
+            let mut pruned = false;
+            for caller_idx in 0..n {
+                if !fns[caller_idx]
+                    .ix_static_elem
+                    .as_ref()
+                    .is_some_and(|ise| ise.index_vals.is_empty())
+                {
+                    continue;
+                }
+                let caller = &program.functions[caller_idx];
+                let has_fast_callee = caller.blocks.iter().enumerate().any(|(bb_idx, bb)| {
+                    bb.insts.iter().enumerate().any(|(inst_idx, inst)| {
+                        let IrInst::Call {
+                            func: cid, args, ..
+                        } = inst
+                        else {
+                            return false;
+                        };
+                        let cidx = *cid as usize;
+                        cidx < n
+                            && cidx != caller_idx
+                            && can_direct_fast_ix_call(caller_idx, cidx)
+                            && fns[cidx].ix_static_elem.as_ref().is_some_and(|k_ise| {
+                                k_ise.hoist_param.is_some_and(|k_hp| {
+                                    call_site_matches_callee_ix(
+                                        caller,
+                                        &fns[caller_idx],
+                                        None,
+                                        bb_idx,
+                                        bb.id,
+                                        inst_idx,
+                                        args,
+                                        k_ise,
+                                        k_hp,
+                                    )
+                                })
+                            })
+                    })
+                });
+                if !has_fast_callee {
+                    fns[caller_idx].ix_static_elem = None;
+                    pruned = true;
+                }
+            }
+            if !pruned {
                 break;
             }
         }
@@ -1493,18 +1584,10 @@ impl ProgramAnalysis {
             }
             fns[caller_idx].ix_static_fast_calls = caller_fast_calls;
         }
-        for (i, func) in program.functions.iter().enumerate() {
+        for i in 0..n {
             if fast_call_count[i] > 0 {
                 fns[i].has_ix_static_fast_entry = true;
-                let is_private_direct = !func.is_pub
-                    && func.export_name.is_none()
-                    && func.name != "main"
-                    && !func.is_test
-                    && func.interrupt_source.is_none()
-                    && !addr_taken_fns.contains(&i)
-                    && !machine_method_fns.contains(&i)
-                    && !func.is_fixed_abi;
-                if normal_call_count[i] == 0 && is_private_direct {
+                if normal_call_count[i] == 0 && is_private_direct_fn(i) {
                     fns[i].ix_static_only_fast = true;
                 }
             }

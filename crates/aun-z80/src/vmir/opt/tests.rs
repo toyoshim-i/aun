@@ -307,6 +307,7 @@ fn does_not_hoist_const16_across_call() {
                 args: Vec::new(),
                 rets: Vec::new(),
                 clobbers: RegMask::MAIN_CALLER_SAVED,
+                caller_save: RegMask::NONE,
             },
             c16(c, 5),
             add16(p, p, c),
@@ -643,6 +644,7 @@ fn copy_prop_guards_ix_clobbers_pinned_classes_and_loop_carries() {
                 args: Vec::new(),
                 rets: Vec::new(),
                 clobbers: RegMask::IX,
+                caller_save: RegMask::NONE,
             },
         ],
         VmirTerm::Ret {
@@ -674,12 +676,14 @@ fn copy_prop_guards_ix_clobbers_pinned_classes_and_loop_carries() {
                 args: Vec::new(),
                 rets: vec![(cur, PhysLoc::Reg16(PhysReg16::HL))],
                 clobbers: RegMask::MAIN_CALLER_SAVED,
+                caller_save: RegMask::NONE,
             },
             VmirInst::Call {
                 target: "consume".into(),
                 args: vec![(prev, PhysLoc::Reg16(PhysReg16::DE))],
                 rets: Vec::new(),
                 clobbers: RegMask::MAIN_CALLER_SAVED,
+                caller_save: RegMask::NONE,
             },
             m16(prev, cur),
         ],
@@ -767,6 +771,7 @@ fn commutes_add16_for_pairjoin_hl_split_intervening_hl_op_and_skips_index() {
                 args: Vec::new(),
                 rets: vec![(v_call, PhysLoc::Reg16(PhysReg16::HL))],
                 clobbers: RegMask::A.union(RegMask::HL),
+                caller_save: RegMask::NONE,
             },
             VmirInst::StoreMem16 {
                 addr: SymExpr::Sym("__aun_vmir_g2".into()),

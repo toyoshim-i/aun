@@ -529,6 +529,47 @@ pub(super) fn rewrite_spills(
                 }
             }
 
+            // Fold a spilled `Const8 { dst, val }` directly into its frame slot without
+            // allocating a temporary in `dst`'s original class (e.g. `B8` would needlessly
+            // occupy `B` across the store):
+            // - When `A` is free after `ii`: `Const8(Acc8, val); StoreFrame8(sid, acc)`.
+            // - When `A` is live after `ii`: `FrameAddr(ptr, sid); StoreInd8(ptr, 0, Imm(val))`.
+            if let VmirInst::Const8 { dst, val } = inst
+                && spill_set.contains(&dst)
+                && let Some(&sid) = slot_map.get(&dst)
+                && spilled_defs_live[ii].contains(&dst)
+            {
+                loaded_from_slot.remove(&dst);
+                if !acc_live_after[ii] {
+                    let acc = func.new_unspillable_vreg(RegClass::Acc8);
+                    new_insts.push(VmirInst::Const8 { dst: acc, val });
+                    new_insts.push(VmirInst::StoreFrame8 {
+                        slot: sid,
+                        offset: 0,
+                        src: acc,
+                    });
+                } else {
+                    let ptr_cls = if hl_pinned_after[ii] {
+                        RegClass::Ptr16
+                    } else {
+                        RegClass::Hl16
+                    };
+                    let ptr = func.new_unspillable_vreg(ptr_cls);
+                    new_insts.push(VmirInst::FrameAddr {
+                        dst: ptr,
+                        slot: sid,
+                        offset: 0,
+                    });
+                    new_insts.push(VmirInst::StoreInd8 {
+                        base: ptr,
+                        disp: 0,
+                        src: VOp8::Imm(val),
+                    });
+                }
+                loaded_from_slot.retain(|_, &mut (s, _)| s != sid);
+                continue;
+            }
+
             // Prepare fresh tiny-live-range vregs for every spilled DEF and collect live stores
             // in deterministic order: (1) is_acc_class -> (2) W16 -> (3) non-acc W8.
             let mut def_repl: HashMap<VReg, VReg> = HashMap::new();
@@ -1575,12 +1616,14 @@ mod tests {
                         args: Vec::new(),
                         rets: vec![(v_cur, PhysLoc::Reg16(PhysReg16::HL))],
                         clobbers: RegMask::MAIN_CALLER_SAVED,
+                        caller_save: RegMask::NONE,
                     },
                     VmirInst::Call {
                         target: "use_prev".into(),
                         args: vec![(v_prev, PhysLoc::Reg16(PhysReg16::DE))],
                         rets: Vec::new(),
                         clobbers: RegMask::MAIN_CALLER_SAVED,
+                        caller_save: RegMask::NONE,
                     },
                     VmirInst::Mov16 {
                         dst: v_prev,
@@ -1615,5 +1658,149 @@ mod tests {
             "loop-carried spilled Mov16 must keep two distinct FrameSlotIds: {:?}",
             f2.frame_slots
         );
+    }
+
+    #[test]
+    fn spilled_const8_folds_to_acc8_or_direct_store_ind8_imm_without_b8_temp() {
+        // 1. `!acc_live_after`: spilled `Const8(B8, 5)` folds to `Const8(Acc8, 5) + StoreFrame8`
+        //    with zero `B8` temporary and zero `Mov8`.
+        let mut f1 = VmirFunction::new(205, "const8_acc_fold", "const8_acc_fold");
+        let cnt1 = f1.new_vreg(RegClass::B8);
+        f1.blocks = vec![
+            VmirBlock {
+                id: VBlockId(0),
+                label: None,
+                insts: vec![VmirInst::Const8 { dst: cnt1, val: 5 }],
+                term: VmirTerm::Jump(VBlockId(1)),
+            },
+            VmirBlock {
+                id: VBlockId(1),
+                label: None,
+                insts: vec![],
+                term: VmirTerm::Djnz {
+                    counter_in: cnt1,
+                    counter_out: cnt1,
+                    target: VBlockId(1),
+                    fallthrough: VBlockId(2),
+                },
+            },
+            VmirBlock {
+                id: VBlockId(2),
+                label: None,
+                insts: vec![],
+                term: VmirTerm::Ret {
+                    cond: None,
+                    vals: vec![],
+                },
+            },
+        ];
+        let vcfg1 = VmirCfg::build(&f1);
+        let liv1 = VmirLiveness::compute(&f1, &vcfg1);
+        let mut stats1 = RegAllocStats::default();
+        rewrite_spills(&mut f1, &vcfg1, &liv1, &[cnt1], &mut stats1).expect("rewrite_spills f1");
+        verify::verify_vmir(&f1, false).expect("verify f1");
+
+        let b0 = &f1.blocks[0].insts;
+        assert_eq!(
+            b0.len(),
+            2,
+            "expected Const8(Acc8) + StoreFrame8, got {b0:?}"
+        );
+        match (&b0[0], &b0[1]) {
+            (VmirInst::Const8 { dst, val: 5 }, VmirInst::StoreFrame8 { src, offset: 0, .. }) => {
+                assert_eq!(*dst, *src);
+                assert_eq!(f1.vregs[dst.0 as usize].class, RegClass::Acc8);
+                assert!(f1.vregs[dst.0 as usize].unspillable);
+            }
+            other => panic!("expected Const8(Acc8, 5) + StoreFrame8, got {other:?}"),
+        }
+
+        // 2. `acc_live_after` with HL free vs HL pinned: spilled `Const8(B8, 9)` folds directly
+        //    to `FrameAddr(Hl16|Ptr16) + StoreInd8(Imm(9))` with no `B8` or `Acc8` temp.
+        for hl_busy in [false, true] {
+            let mut f2 = VmirFunction::new(206, "const8_ind_fold", "const8_ind_fold");
+            let cnt2 = f2.new_vreg(RegClass::B8);
+            let live_a = f2.new_vreg(RegClass::Acc8);
+            let live_hl = f2.new_vreg(RegClass::Hl16);
+            let mut init_insts = vec![VmirInst::Const8 {
+                dst: live_a,
+                val: 1,
+            }];
+            if hl_busy {
+                init_insts.push(VmirInst::Const16 {
+                    dst: live_hl,
+                    val: SymExpr::Addr(0xC000),
+                });
+            }
+            init_insts.push(VmirInst::Const8 { dst: cnt2, val: 9 });
+            let mut ret_vals = vec![(live_a, PhysLoc::Reg8(PhysReg8::A))];
+            if hl_busy {
+                ret_vals.push((live_hl, PhysLoc::Reg16(PhysReg16::HL)));
+            }
+            f2.blocks = vec![
+                VmirBlock {
+                    id: VBlockId(0),
+                    label: None,
+                    insts: init_insts,
+                    term: VmirTerm::Jump(VBlockId(1)),
+                },
+                VmirBlock {
+                    id: VBlockId(1),
+                    label: None,
+                    insts: vec![],
+                    term: VmirTerm::Djnz {
+                        counter_in: cnt2,
+                        counter_out: cnt2,
+                        target: VBlockId(1),
+                        fallthrough: VBlockId(2),
+                    },
+                },
+                VmirBlock {
+                    id: VBlockId(2),
+                    label: None,
+                    insts: vec![],
+                    term: VmirTerm::Ret {
+                        cond: None,
+                        vals: ret_vals,
+                    },
+                },
+            ];
+            let vcfg2 = VmirCfg::build(&f2);
+            let liv2 = VmirLiveness::compute(&f2, &vcfg2);
+            let mut stats2 = RegAllocStats::default();
+            rewrite_spills(&mut f2, &vcfg2, &liv2, &[cnt2], &mut stats2)
+                .expect("rewrite_spills f2");
+            verify::verify_vmir(&f2, false).expect("verify f2");
+
+            let b0 = &f2.blocks[0].insts;
+            assert!(
+                !b0.iter()
+                    .any(|i| matches!(i, VmirInst::Const8 { val: 9, .. })),
+                "spilled Const8(9) with live A must fold directly to StoreInd8(Imm(9)): {b0:?}"
+            );
+            let n = b0.len();
+            match (&b0[n - 2], &b0[n - 1]) {
+                (
+                    VmirInst::FrameAddr { dst, offset: 0, .. },
+                    VmirInst::StoreInd8 {
+                        base,
+                        disp: 0,
+                        src: VOp8::Imm(9),
+                    },
+                ) => {
+                    assert_eq!(*dst, *base);
+                    let expected_cls = if hl_busy {
+                        RegClass::Ptr16
+                    } else {
+                        RegClass::Hl16
+                    };
+                    assert_eq!(f2.vregs[dst.0 as usize].class, expected_cls);
+                    assert!(f2.vregs[dst.0 as usize].unspillable);
+                }
+                other => panic!(
+                    "expected FrameAddr + StoreInd8(Imm(9)) (hl_busy={hl_busy}), got {other:?}"
+                ),
+            }
+        }
     }
 }

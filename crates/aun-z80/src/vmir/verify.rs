@@ -652,9 +652,37 @@ fn verify_inst(
                 ));
             }
         }
-        VmirInst::Call { args, rets, .. } => {
+        VmirInst::Call {
+            args,
+            rets,
+            clobbers,
+            caller_save,
+            ..
+        } => {
+            let valid_pairs = RegMask::BC.union(RegMask::DE);
+            if (caller_save.0 & !valid_pairs.0) != 0
+                || (caller_save.intersects(RegMask::BC) && !caller_save.contains(RegMask::BC))
+                || (caller_save.intersects(RegMask::DE) && !caller_save.contains(RegMask::DE))
+            {
+                errs.push(format!(
+                    "{}: {ctx}: Call caller_save {:?} must be whole BC/DE pairs",
+                    func.name, caller_save
+                ));
+            }
+            if caller_save.intersects(*clobbers) {
+                errs.push(format!(
+                    "{}: {ctx}: Call caller_save {:?} overlaps clobbers {:?}",
+                    func.name, caller_save, clobbers
+                ));
+            }
             for &pair in args.iter().chain(rets.iter()) {
                 check_abi_pair(func, check_allocated, pair, ctx, "call", errs);
+                if pair.1.mask().intersects(*caller_save) {
+                    errs.push(format!(
+                        "{}: {ctx}: Call arg/ret {:?} overlaps caller_save {:?}",
+                        func.name, pair.1, caller_save
+                    ));
+                }
             }
         }
         VmirInst::CallInd {

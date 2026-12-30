@@ -1479,11 +1479,13 @@ pub fn main() -> u8 {
         fn_asm.contains("cp b\n    jr c, balls_overlap_rect_"),
         "issue #951: rotated loop latch must keep bound in B (`cp b; jr c`), got:\n{fn_asm}"
     );
-    // `y` stays in `E` across the entire loop (`ld a, e; cp d` and `ld a, e; add a, d`),
-    // and the cross-page `BALL_Y[i]` index preserves `E` via carry propagation (`adc a, 0x80; sub l`).
+    // Cross-page `BALL_Y[i]` index preserves `BC`/`DE` via carry propagation (`adc a, 0x80; sub l`),
+    // keeping loop bounds/coords in registers (`ld a, e; cp d` or `cp d` + `cp c`).
     assert!(
-        fn_asm.contains("ld a, e\n    cp d") && fn_asm.contains("adc a, 0x80\n    sub l"),
-        "issue #951: `y` must stay in `E` and cross-page 1-byte static index must preserve DE:\n{fn_asm}"
+        fn_asm.contains("adc a, 0x80\n    sub l")
+            && (fn_asm.contains("ld a, e\n    cp d")
+                || (fn_asm.contains("cp d\n") && fn_asm.contains("cp c\n"))),
+        "issue #951: cross-page 1-byte static index must preserve BC/DE for loop regs:\n{fn_asm}"
     );
 
     let mut cpu = Z80::new();

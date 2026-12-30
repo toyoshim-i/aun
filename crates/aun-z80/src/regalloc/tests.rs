@@ -1169,8 +1169,30 @@ fn issue560_cold_branch_loop_calls_retain_hot_loop_regs_under_size() {
         .filter(|l| l.trim() == "pop bc")
         .count();
     assert!(
-        push_bc_count == 1 && pop_bc_count == 1,
-        "issue #560: expected hot loop locals in BC with 1 coalesced push/pop across 4 cold calls (got push={push_bc_count}, pop={pop_bc_count}):\n{}",
+        push_bc_count <= 1 && pop_bc_count == push_bc_count,
+        "issue #560: expected hot loop locals in regs (0 push/pop with shadow or 1 coalesced push/pop) across 4 cold calls (got push={push_bc_count}, pop={pop_bc_count}):\n{}",
         out.asm_listing
+    );
+    let opts_ns = crate::CompileOptions {
+        check_bounds: false,
+        no_shadow_regs: true,
+        ..crate::CompileOptions::default()
+    };
+    let out_ns =
+        crate::compile_z80_with_options(&prog, &[], opts_ns).expect("size compile no-shadow");
+    let push_bc_ns = out_ns
+        .asm_listing
+        .lines()
+        .filter(|l| l.trim() == "push bc")
+        .count();
+    let pop_bc_ns = out_ns
+        .asm_listing
+        .lines()
+        .filter(|l| l.trim() == "pop bc")
+        .count();
+    assert!(
+        push_bc_ns == 1 && pop_bc_ns == 1,
+        "issue #560 (--no-shadow-regs): expected hot loop locals in BC with 1 coalesced push/pop across 4 cold calls (got push={push_bc_ns}, pop={pop_bc_ns}):\n{}",
+        out_ns.asm_listing
     );
 }

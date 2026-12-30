@@ -71,6 +71,7 @@ fn assert_zero_vmir_bailouts(prog: &aun_ir::IrProgram, opts: &CompileOptions) {
         use_memzero_helper: false,
         use_cmp_s16_helper: false,
         swap_callee_clobbers: None,
+        static_global_addrs: None,
     };
     let call_clobbers: Vec<aun_z80::regalloc::RegMask> = analysis
         .fn_clobbers

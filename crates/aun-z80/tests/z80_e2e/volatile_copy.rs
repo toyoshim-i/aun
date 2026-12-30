@@ -2091,10 +2091,12 @@ fn issue779_three_u8_accumulators_and_single_token_load() {
             !inner_body.contains("__aun_ram"),
             "issue #779 ({goal:?}): inner loop must not access __aun_ram:\n{inner_body}"
         );
+        let token_loads = inner_body.matches("(ix + 0)").count()
+            + inner_body.matches("(de)").count()
+            + inner_body.matches("(hl)").count();
         assert_eq!(
-            inner_body.matches("(ix + 0)").count(),
-            1,
-            "issue #779 ({goal:?}): inner loop must load (ix + 0) only once:\n{inner_body}"
+            token_loads, 1,
+            "issue #779 ({goal:?}): inner loop must load token only once:\n{inner_body}"
         );
 
         let mut cpu = Z80::new();

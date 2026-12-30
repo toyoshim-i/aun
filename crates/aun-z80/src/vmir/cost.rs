@@ -982,6 +982,10 @@ pub(crate) fn run_vmir_wave_probing(
         format!("{n} fns, {} waves", waves.len())
     });
     let mut vmir_clobber_overrides: HashMap<u32, RegMask> = HashMap::new();
+    let static_global_addrs = (!opts.relocatable_ram && !opts.auto_ram_base)
+        .then(|| crate::uchiguri::compute_static_global_addrs(program, opts.ram_base).ok())
+        .flatten();
+    let static_global_addrs_ref = static_global_addrs.as_ref();
     let cost_probe = VmirCostProbe::new(program, analysis, opts);
     let mut callee_summaries = Arc::new(ModuleCalleeSummaries::new_full());
 
@@ -1098,6 +1102,7 @@ pub(crate) fn run_vmir_wave_probing(
                         && func.cycle_budget.is_none(),
                     use_cmp_s16_helper,
                     swap_callee_clobbers: Some(wave_swap_clobbers),
+                    static_global_addrs: static_global_addrs_ref,
                 };
                 let compiled_opt = crate::vmir::isel::compile_mir_fn_via_vmir_with_opts(
                     program,
@@ -1355,6 +1360,7 @@ pub(crate) fn run_vmir_wave_probing(
                             && func.cycle_budget.is_none(),
                         use_cmp_s16_helper,
                         swap_callee_clobbers: Some(wave_swap_clobbers),
+                        static_global_addrs: static_global_addrs_ref,
                     };
                     let Ok(Some((main_compiled, _, _))) =
                         crate::vmir::isel::compile_mir_fn_via_vmir_with_opts(

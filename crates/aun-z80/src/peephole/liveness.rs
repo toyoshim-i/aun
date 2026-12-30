@@ -152,7 +152,7 @@ fn dead_mask_to_regset(mask: u8) -> RegSet {
 
 /// Returns `true` for Aun Z80 runtime helpers whose calling convention reads
 /// caller-pushed stack arguments (so `push`/`pop` around the call is NOT a dead save).
-pub(super) fn is_stack_arg_runtime_helper(target: &str) -> bool {
+pub(crate) fn is_stack_arg_runtime_helper(target: &str) -> bool {
     (target.starts_with("__aun_bcd_from_")
         && (target.ends_with("_u32") || target.ends_with("_i32")))
         || matches!(

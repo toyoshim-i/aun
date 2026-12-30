@@ -2326,15 +2326,19 @@ pub fn main() -> u8 {
     G_ARR[3] = 0xEF04;
     G_TICK = 0x2A;
     G_GAME.goto(Stage3);
-    // Keep multiple live locals in `main()` across `physics_step_frame()` so they spill into
-    // `main`'s Uchiguri RAM frame; `s3_bits` must NOT overlap or clobber them!
+    // Keep an address-taken local array + live scalars in `main()` across `physics_step_frame()`
+    // so `main()` allocates an Uchiguri RAM frame; `s3_bits` must NOT overlap or clobber it!
     let frame_start_tick: u8 = G_TICK;
-    let keep_a: u8 = frame_start_tick +% 1u8;
-    let keep_b: u8 = frame_start_tick +% 2u8;
-    let keep_c: u8 = frame_start_tick +% 3u8;
-    let keep_d: u8 = frame_start_tick +% 4u8;
+    let mut keep_arr: [u8; 4] = [
+        frame_start_tick +% 1u8,
+        frame_start_tick +% 2u8,
+        frame_start_tick +% 3u8,
+        frame_start_tick +% 4u8,
+    ];
+    let idx: u8 = (frame_start_tick & 3u8);
+    keep_arr[idx] = keep_arr[idx];
     physics_step_frame();
-    let sum: u8 = frame_start_tick +% keep_a +% keep_b +% keep_c +% keep_d;
+    let sum: u8 = frame_start_tick +% keep_arr[0] +% keep_arr[1] +% keep_arr[2] +% keep_arr[3];
     sum
 }
 "#;

@@ -632,6 +632,7 @@ pub enum VmirInst {
         args: Vec<(VReg, PhysLoc)>,
         rets: Vec<(VReg, PhysLoc)>,
         clobbers: RegMask,
+        caller_save: RegMask,
     },
     CallInd {
         target: VReg,
@@ -1067,6 +1068,8 @@ pub struct VmirFunction {
     pub save_iy: bool,
     /// `true` for `#[interrupt]` handlers whose prologue/epilogue are managed by `IsrFramePlan`.
     pub is_isr: bool,
+    /// `true` when optimizing this function for ROM size without a cycle budget (`OptGoal::Size`).
+    pub size_mode: bool,
     /// Optional `in stack` callee-cleanup prologue emitted before `bb0`.
     pub fixed_stack_prologue: Option<VmirFixedStackPrologue>,
     /// Optional dual-entry `{sym}:` -> `{sym}__ix:` wrapper emitted before `bb0`.
@@ -1090,6 +1093,7 @@ impl VmirFunction {
             save_ix: false,
             save_iy: false,
             is_isr: false,
+            size_mode: false,
             fixed_stack_prologue: None,
             ix_fast_entry: None,
         }

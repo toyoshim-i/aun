@@ -58,6 +58,7 @@ pub struct VmirIselOpts<'a> {
     pub use_memzero_helper: bool,
     pub use_cmp_s16_helper: bool,
     pub swap_callee_clobbers: Option<RegMask>,
+    pub static_global_addrs: Option<&'a HashMap<u32, u16>>,
 }
 
 fn default_machine_has_boundaries(program: &IrProgram) -> Vec<bool> {
@@ -99,6 +100,7 @@ pub fn compile_mir_fn_via_vmir(
         use_memzero_helper: false,
         use_cmp_s16_helper: false,
         swap_callee_clobbers: None,
+        static_global_addrs: None,
     };
     compile_mir_fn_via_vmir_with_opts(program, func, fa, all_fns, fn_clobbers, cfg, isel_opts)
 }
@@ -299,6 +301,7 @@ struct IselCtx<'a> {
     pub(super) use_memzero_helper: bool,
     pub(super) use_cmp_s16_helper: bool,
     pub(super) swap_callee_clobbers_cache: Option<RegMask>,
+    pub(super) static_global_addrs: Option<&'a HashMap<u32, u16>>,
     can_use_index: bool,
     pub(super) ix_entry_vreg: Option<VReg>,
     pub(super) ix_hoisted_index_vals: HashSet<ValueId>,
@@ -520,6 +523,7 @@ pub fn lower_mir_to_vmir_with_index(
         use_memzero_helper: false,
         use_cmp_s16_helper: false,
         swap_callee_clobbers: None,
+        static_global_addrs: None,
     };
     lower_mir_to_vmir_with_opts(
         program,
@@ -568,6 +572,7 @@ pub fn lower_mir_to_vmir_with_opts(
 
     let sym = z80_sym(&func.name);
     let mut vmir = VmirFunction::new(func.id, func.name.clone(), sym);
+    vmir.size_mode = program.fn_opt_goal(func.id) == OptGoal::Size && func.cycle_budget.is_none();
     if func.interrupt_source.is_some() {
         vmir.is_isr = true;
     }
@@ -1275,6 +1280,7 @@ pub fn lower_mir_to_vmir_with_opts(
         use_memzero_helper: isel_opts.use_memzero_helper,
         use_cmp_s16_helper: isel_opts.use_cmp_s16_helper,
         swap_callee_clobbers_cache: isel_opts.swap_callee_clobbers,
+        static_global_addrs: isel_opts.static_global_addrs,
         can_use_index,
         ix_entry_vreg,
         ix_hoisted_index_vals,

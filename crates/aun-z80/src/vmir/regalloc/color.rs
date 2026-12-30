@@ -385,7 +385,31 @@ pub(super) fn color_graph(
             let mut rv_only = 0usize;
             let mut tight_overlap_nbs = 0usize;
             let mut has_16bit_pair_conflict = false;
+            let mut blocks_deeper_loop_nb = false;
+            let fixed8_gpr_mask = match new_cls {
+                RegClass::Fixed8(r @ (PhysReg8::B | PhysReg8::C | PhysReg8::D | PhysReg8::E))
+                    if b_vreg_max_depth[ru] == 0 && b_vreg_max_depth[rv] == 0 =>
+                {
+                    let non_fixed_side = if matches!(b_class[ru], RegClass::Fixed8(_)) {
+                        2u8
+                    } else if matches!(b_class[rv], RegClass::Fixed8(_)) {
+                        1u8
+                    } else {
+                        0u8
+                    };
+                    (non_fixed_side != 0).then_some((non_fixed_side, r.mask()))
+                }
+                _ => None,
+            };
             let mut check_nb = |rn: usize, side: u8| -> bool {
+                if let Some((nf_side, rmask)) = fixed8_gpr_mask
+                    && (side == nf_side || side == 0)
+                    && b_vreg_max_depth[rn] > 0
+                    && b_class[rn].width() == VRegWidth::W8
+                    && !b_clob[rn].intersects(rmask)
+                {
+                    blocks_deeper_loop_nb = true;
+                }
                 let nb_cands = candidates_for_class(b_class[rn], cfg, false);
                 let rn_vetoes_idx = b_class[rn] == RegClass::Any16
                     && !b_ind_base[rn]
@@ -513,8 +537,9 @@ pub(super) fn color_graph(
             let subset_safe = (rv_only == 0 && new_cls == b_class[ru] && new_clob == b_clob[ru])
                 || (ru_only == 0 && new_cls == b_class[rv] && new_clob == b_clob[rv]);
             let fixed_pair_safe = matches!(new_cls, RegClass::Fixed8(_) | RegClass::Fixed16(_))
-                && !has_16bit_pair_conflict;
-            if !subset_safe && !fixed_pair_safe && merged_deg >= avail {
+                && !has_16bit_pair_conflict
+                && !blocks_deeper_loop_nb;
+            if !subset_safe && !fixed_pair_safe && (blocks_deeper_loop_nb || merged_deg >= avail) {
                 return false;
             }
         }
@@ -705,7 +730,18 @@ pub(super) fn color_graph(
             if hint.is_none() {
                 hint = func.vregs[m].hint;
             }
-            if liveness.is_rematerializable(VReg(m as u32)).is_none() {
+            // Only discount cheap non-memory remats (`Const8`/`Const16`/`FrameAddr`) in coloring
+            // priority and spill cost: `LoadMem8`/`LoadMem16` remat costs 13-20T/3-4B per reload
+            // (identical to a RAM spill) and must compete at full loop weight (`spill.rs` still
+            // rematerializes them without allocating a duplicate RAM slot if they do spill).
+            if !matches!(
+                liveness.is_rematerializable(VReg(m as u32)),
+                Some(
+                    super::super::liveness::RematOp::Const8(_)
+                        | super::super::liveness::RematOp::Const16(_)
+                        | super::super::liveness::RematOp::FrameAddr(_, _)
+                )
+            ) {
                 all_remat = false;
             }
             if !is_const16_def[m] {
@@ -741,7 +777,10 @@ pub(super) fn color_graph(
         b_hint[r] = hint;
     }
 
-    // Build root-level copy, pair, and same-bank affinity lookup tables.
+    // Build root-level copy, pair, and same-bank affinity lookup tables, plus track which `Mov8`
+    // copy edges execute with an `Acc8`/`Fixed8(A)` vreg live across them (`shadow_bank.rs` lowers
+    // `A`-dead cross-bank `Mov8` via `ld a, src; exx; ld dst, a; exx` = 16T/4B rather than
+    // `push af; ...; pop af` = 41T/6B).
     let mut copy_aff: Vec<Vec<(usize, u64)>> = vec![Vec::new(); nv];
     for &(u, v, w) in &graph.copy_edges {
         let ru = uf.find(u.0 as usize);
@@ -749,6 +788,38 @@ pub(super) fn color_graph(
         if ru != rv {
             copy_aff[ru].push((rv, w));
             copy_aff[rv].push((ru, w));
+        }
+    }
+    let mut copy_aff_a_live: Vec<Vec<(usize, u64)>> = vec![Vec::new(); nv];
+    if cfg.allowed_shadow_mask.intersects(RegMask::SHADOW_GPR) {
+        for (bi, bb) in func.blocks.iter().enumerate() {
+            let bw = vcfg.block_weight(bi);
+            let mut live = liveness.live_out[bi].clone();
+            for inst in bb.insts.iter().rev() {
+                if let VmirInst::Mov8 { dst, src } = *inst {
+                    let rd = uf.find(dst.0 as usize);
+                    let rs = uf.find(src.0 as usize);
+                    if rd != rs {
+                        let a_live = live.iter().any(|vi| {
+                            vi != dst.0 as usize
+                                && matches!(
+                                    func.vregs[vi].class,
+                                    RegClass::Acc8 | RegClass::Fixed8(PhysReg8::A | PhysReg8::AAlt)
+                                )
+                        });
+                        if a_live {
+                            copy_aff_a_live[rd].push((rs, bw));
+                            copy_aff_a_live[rs].push((rd, bw));
+                        }
+                    }
+                }
+                inst.for_each_def(|d| {
+                    live.remove(d.0 as usize);
+                });
+                inst.for_each_use(|u| {
+                    live.insert(u.0 as usize);
+                });
+            }
         }
     }
     let mut bank_aff: Vec<Vec<(usize, u64)>> = vec![Vec::new(); nv];
@@ -1218,29 +1289,41 @@ pub(super) fn color_graph(
             )
         ) && !matches!(b_class[r], RegClass::Fixed8(_))
         {
-            let mut cross_main_mov8_w = 0u64;
+            let mut cross_main_mov8_total_w = 0u64;
+            let mut cross_main_mov8_a_live_w = 0u64;
+            let is_main_gpr8 = |n: usize| {
+                matches!(
+                    root_color[n],
+                    Some(PhysLoc::Reg8(
+                        PhysReg8::B
+                            | PhysReg8::C
+                            | PhysReg8::D
+                            | PhysReg8::E
+                            | PhysReg8::H
+                            | PhysReg8::L
+                    ))
+                )
+            };
             for &(n, w) in &copy_aff[r] {
-                if let Some(nloc) = root_color[n]
-                    && matches!(
-                        nloc,
-                        PhysLoc::Reg8(
-                            PhysReg8::B
-                                | PhysReg8::C
-                                | PhysReg8::D
-                                | PhysReg8::E
-                                | PhysReg8::H
-                                | PhysReg8::L
-                        )
-                    )
-                {
-                    cross_main_mov8_w = cross_main_mov8_w.saturating_add(w);
+                if is_main_gpr8(n) {
+                    cross_main_mov8_total_w = cross_main_mov8_total_w.saturating_add(w);
+                }
+            }
+            for &(n, w) in &copy_aff_a_live[r] {
+                if is_main_gpr8(n) {
+                    cross_main_mov8_a_live_w = cross_main_mov8_a_live_w.saturating_add(w);
                 }
             }
             // Cross-bank 8-bit GPR<->GPR `Mov8` lowers to `push af; ld a, r'; exx; ld r, a; pop af`
-            // (41T, 6B), far worse than static RAM spill (13T, 3B).
-            if cross_main_mov8_w > 0
-                && cross_main_mov8_w.saturating_mul(41) > b_weight[r].max(1).saturating_mul(15)
-            {
+            // (41T, 6B) when `A` is live, vs `ld a, r'; exx; ld r, a; exx` (16T, 4B — ~8T net over
+            // RAM spill's 13T/3B) when `A` is dead. Only veto `Alt` when the actual weighted
+            // cross-bank move penalty exceeds static RAM spill cost.
+            let cross_main_mov8_a_dead_w =
+                cross_main_mov8_total_w.saturating_sub(cross_main_mov8_a_live_w);
+            let penalty = cross_main_mov8_a_live_w
+                .saturating_mul(41)
+                .saturating_add(cross_main_mov8_a_dead_w.saturating_mul(8));
+            if penalty > 0 && penalty > b_weight[r].max(1).saturating_mul(15) {
                 return true;
             }
         }
@@ -1316,6 +1399,29 @@ pub(super) fn color_graph(
                     }
                 }
             }
+        } else if b_unspillable[r] && b_class[r] == RegClass::Ptr16 {
+            // Avoid letting a spill-inserted unspillable `Ptr16` temporary steal `HL`/`HL'` from
+            // an uncolored live `Hl16` / `Fixed16(HL|HL')` neighbor when a free `IX`/`IY` can
+            // serve it instead (only when the neighbor is in a loop or index-save cost is sunk).
+            for &u in &b_neighbors[r] {
+                if root_color[u].is_none() && (b_max_depth[u] > 0 || ix_used || iy_used) {
+                    match b_class[u] {
+                        RegClass::Hl16 => {
+                            fatal_for_uncolored_16 =
+                                fatal_for_uncolored_16.union(RegMask::HL.union(RegMask::HL_ALT));
+                        }
+                        RegClass::Fixed16(PhysReg16::HL)
+                        | RegClass::Fixed8(PhysReg8::H | PhysReg8::L) => {
+                            fatal_for_uncolored_16 = fatal_for_uncolored_16.union(RegMask::HL);
+                        }
+                        RegClass::Fixed16(PhysReg16::HLAlt)
+                        | RegClass::Fixed8(PhysReg8::HAlt | PhysReg8::LAlt) => {
+                            fatal_for_uncolored_16 = fatal_for_uncolored_16.union(RegMask::HL_ALT);
+                        }
+                        _ => {}
+                    }
+                }
+            }
         }
 
         let mut best: Option<(i64, usize, PhysLoc)> = None;
@@ -1375,6 +1481,16 @@ pub(super) fn color_graph(
                     .any(|&(n, _)| b_class[n] == RegClass::BcDe16)
             {
                 score += (hl_mem16_w[r].min(1000) as i64) * 25;
+            }
+            // Single-block transient `Gpr16` indirect pointer (`PairJoin` + `ld a, (rr)`) prefers
+            // scratch `HL` over `BC`/`DE` so it does not consume two scalar loop registers (`B`/`C`)
+            // when `HL` is free for addressing (#951).
+            if matches!(cand, PhysLoc::Reg16(PhysReg16::HL | PhysReg16::HLAlt))
+                && b_class[r] == RegClass::Gpr16
+                && b_is_ind_base[r]
+                && !b_is_multi_block[r]
+            {
+                score += 60;
             }
             // Keep single-block transient `Ptr16` pointers in `HL` rather than stealing `IX`/`IY`
             // from an uncolored loop-carried multi-block pointer neighbor.
@@ -1883,14 +1999,24 @@ pub(super) fn color_graph(
                         add_victim(n, &mut in_victims, &mut victims);
                     }
                 }
-            } else if matches!(
-                b_class[sr],
-                RegClass::Fixed8(_) | RegClass::Fixed16(_) | RegClass::Acc8 | RegClass::B8
-            ) {
-                if let Some(choice) = best_by_tier[0].as_ref().or(best_by_tier[1].as_ref())
-                    && (matches!(b_class[sr], RegClass::Fixed8(_) | RegClass::Fixed16(_))
-                        || choice.total_cost < spill_cost(sr)
-                        || choice.blockers.len() <= 2)
+            } else {
+                let max_tier = if matches!(
+                    b_class[sr],
+                    RegClass::Fixed8(_)
+                        | RegClass::Fixed16(_)
+                        | RegClass::Acc8
+                        | RegClass::B8
+                        | RegClass::Hl16
+                ) {
+                    1
+                } else {
+                    0
+                };
+                let best_choice = (0..=max_tier)
+                    .filter_map(|tier| best_by_tier[tier].as_ref().map(|c| (tier, c)))
+                    .min_by_key(|&(tier, c)| (c.total_cost, tier, c.cand_idx));
+                if let Some((_, choice)) = best_choice
+                    && choice.total_cost < spill_cost(sr)
                 {
                     for &n in &choice.blockers {
                         add_victim(n, &mut in_victims, &mut victims);
@@ -1898,14 +2024,6 @@ pub(super) fn color_graph(
                 } else {
                     add_victim(sr, &mut in_victims, &mut victims);
                 }
-            } else if let Some(choice) = best_by_tier[0].as_ref()
-                && choice.total_cost < spill_cost(sr)
-            {
-                for &n in &choice.blockers {
-                    add_victim(n, &mut in_victims, &mut victims);
-                }
-            } else {
-                add_victim(sr, &mut in_victims, &mut victims);
             }
         }
         victims.sort_unstable();
