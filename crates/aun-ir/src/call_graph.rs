@@ -153,6 +153,7 @@ fn resolve_asm_sym(
 fn scan_template_worklist(
     program: &IrProgram,
     initial_template: Option<&str>,
+    external_regs: &[&str],
     initial_naked: Vec<u32>,
     initial_exact: Vec<usize>,
 ) -> AsmCallScan {
@@ -175,6 +176,7 @@ fn scan_template_worklist(
     let mut has_unknown = false;
 
     let scan_one = |template: &str,
+                    external_regs: &[&str],
                     exact: &mut Vec<usize>,
                     exact_seen: &mut HashSet<usize>,
                     pending_naked: &mut VecDeque<u32>,
@@ -256,9 +258,11 @@ fn scan_template_worklist(
                 {
                     continue;
                 }
-                *has_indirect = true;
                 *has_unknown = true;
-                saw_indirect_here = true;
+                if !external_regs.contains(&target) {
+                    *has_indirect = true;
+                    saw_indirect_here = true;
+                }
                 continue;
             }
             if !syntax
@@ -364,6 +368,7 @@ fn scan_template_worklist(
     if let Some(tpl) = initial_template {
         scan_one(
             tpl,
+            external_regs,
             &mut exact,
             &mut exact_seen,
             &mut pending_naked,
@@ -376,6 +381,7 @@ fn scan_template_worklist(
         if let Some(body) = program.naked_bodies.get(&eid) {
             scan_one(
                 &body.template,
+                &[],
                 &mut exact,
                 &mut exact_seen,
                 &mut pending_naked,
@@ -396,7 +402,74 @@ fn scan_template_worklist(
 /// Scans an inline `asm!` template for outgoing Aun functions, machine dispatch targets,
 /// and transitive `#[naked]` calls (#288, #651).
 pub fn scan_asm_call_targets(program: &IrProgram, template: &str) -> AsmCallScan {
-    scan_template_worklist(program, Some(template), Vec::new(), Vec::new())
+    scan_template_worklist(program, Some(template), &[], Vec::new(), Vec::new())
+}
+
+/// [`scan_asm_call_targets`] for the `asm!` block `asm` in `func`, which also knows the operands.
+///
+/// `blx rN`, where `rN` holds an integer input, calls code outside the program, such as a ROM
+/// routine at a numeric address: Aun functions are passed around as typed `fn` pointers. It is
+/// not an edge to every address-taken function.
+pub fn scan_inline_asm_call_targets(
+    program: &IrProgram,
+    func: &IrFunction,
+    asm: &InlineAsmInst,
+) -> AsmCallScan {
+    let scan = scan_asm_call_targets(program, &asm.template);
+    if !scan.has_indirect || asm.template.contains("@aun_sym(") {
+        return scan;
+    }
+    let mentions = |reg: &str| {
+        asm.template
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .filter(|tok| tok.eq_ignore_ascii_case(reg))
+            .count()
+    };
+    let external_regs: Vec<&str> = asm
+        .inputs
+        .iter()
+        // The branch must be the only mention, so that the block cannot change the register.
+        .filter(|(reg, v, ty)| {
+            matches!(ty, IrType::Int(_)) && mentions(reg) == 1 && !derives_from_fn_addr(func, *v)
+        })
+        .map(|(reg, _, _)| reg.as_str())
+        .collect();
+    if external_regs.is_empty() {
+        return scan;
+    }
+    scan_template_worklist(
+        program,
+        Some(&asm.template),
+        &external_regs,
+        Vec::new(),
+        Vec::new(),
+    )
+}
+
+/// Whether `func` computes `v` from the address of a function it names.
+fn derives_from_fn_addr(func: &IrFunction, v: ValueId) -> bool {
+    let insts = || func.blocks.iter().flat_map(|b| &b.insts);
+    if !insts().any(|i| matches!(i, IrInst::AddrFn { .. })) {
+        return false;
+    }
+    let defs: HashMap<ValueId, &IrInst> = insts().filter_map(|i| Some((i.dst()?, i))).collect();
+    let mut seen = HashSet::from([v]);
+    let mut work = vec![v];
+    while let Some(v) = work.pop() {
+        match defs.get(&v) {
+            // Memory may hold any address this function took.
+            Some(IrInst::AddrFn { .. } | IrInst::LoadLocal { .. } | IrInst::LoadPtr { .. }) => {
+                return true;
+            }
+            Some(def) => def.for_each_use(|u| {
+                if seen.insert(u) {
+                    work.push(u);
+                }
+            }),
+            None => {}
+        }
+    }
+    false
 }
 
 /// Resolves outgoing call targets for an `ExternCall { extern_fn }` when `extern_fn` is a
@@ -407,6 +480,7 @@ pub fn scan_extern_call_targets(program: &IrProgram, extern_fn: u32) -> Option<A
         return Some(scan_template_worklist(
             program,
             None,
+            &[],
             vec![extern_fn],
             Vec::new(),
         ));
@@ -436,7 +510,7 @@ pub fn scan_extern_call_targets(program: &IrProgram, extern_fn: u32) -> Option<A
                     }
                 }
             }
-            let mut scan = scan_template_worklist(program, None, init_naked, init_exact);
+            let mut scan = scan_template_worklist(program, None, &[], init_naked, init_exact);
             scan.has_unknown |= any_opaque_state;
             return Some(scan);
         }
@@ -790,7 +864,7 @@ pub fn build_call_graph(program: &IrProgram) -> Vec<Vec<usize>> {
                         }
                     }
                     IrInst::InlineAsm(asm) => {
-                        let scan = scan_asm_call_targets(program, &asm.template);
+                        let scan = scan_inline_asm_call_targets(program, f, asm);
                         for c in scan.callees {
                             if c != i && c < n && seen.insert(c) {
                                 callees[i].push(c);

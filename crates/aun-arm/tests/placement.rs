@@ -400,3 +400,77 @@ fn arm_e2e_issue702_direct_bl_between_nearby_sram_code_spaces() {
     assert_eq!(vm.read32(0x2001_1000), (10 + 7) * 3 + 1);
     assert_eq!(vm.read32(0x2001_1004), (20 + 7) * 3);
 }
+
+/// A block that branches to a numeric address, such as a ROM routine, does not call the
+/// address-taken function that may swap the image it runs from.
+#[test]
+fn issue1040_asm_call_to_external_address_keeps_overlay_placement() {
+    let src = |call: &str| {
+        format!(
+            r#"
+target rp2350 : arm(cortex_m33) {{
+    space XipFlash : code        @ 0x10000000..0x103FFFFF;
+    space SramCode : sram_code   @ 0x20000000..0x2000FFFF;
+    space SramData : ram         @ 0x20010000..0x2007FFFF;
+    space ScratchX : state_frame @ 0x20080000..0x200807FF;
+    stack Msp                    @ 0x20080800..0x20080FFF;
+    on_swap(ops: &const [LoadOp]) => do_swap(ops);
+}}
+static mut OUT: [u32; 4];
+static mut ENTRY: u32 = 0u32;
+static mut ROM: u32 = 0u32;
+static mut FW: Fw;
+fn do_swap(_ops: &const [LoadOp]) {{}}
+
+#[inline(never)]
+fn rom_call(entry: u32) {{
+    unsafe {{ {call} }}
+}}
+#[inline(never)]
+fn work(i: u32) {{ OUT[i & 3u32] = i; if ROM != 0u32 {{ rom_call(ROM); }} }}
+
+machine Fw {{
+    #[swap_boundary(SramCode)]
+    state Synth;
+    #[swap_boundary(SramCode)]
+    state Game;
+    transitions {{ Synth -> Game; Game -> Synth; }}
+    on Synth {{ fn step(&mut self) {{ work(1u32); OUT[2] = 5u32; }} }}
+    on Game {{ fn step(&mut self) {{ OUT[3] = 7u32; }} }}
+}}
+
+// Started by the boot ROM of the other core.
+pub fn other_core() {{ FW.goto(Game); FW.step(); }}
+
+pub fn main() {{
+    ENTRY = addr_of(other_core) | 1u32;
+    FW = Fw::new();
+    FW.goto(Synth);
+    FW.step();
+}}
+"#
+        )
+    };
+    let compile = |call: &str| {
+        let prog = aun_front::compile_str(0, &src(call)).unwrap();
+        compile_arm(&prog, CompileOptions::release())
+    };
+    let out = compile(
+        r#"asm!("push {{r4, lr}}\nblx r12\npop {{r4, lr}}", in("r12") entry, clobbers(r0, r1, r2, r3, r12));"#,
+    )
+    .unwrap();
+    let start = out.symbols["__aun_overlay_m0_s0_vma"];
+    let image = start..start + out.symbols["__aun_overlay_m0_s0_size"];
+    assert!(
+        out.symbols
+            .iter()
+            .any(|(k, v)| k.starts_with("__work_") && image.contains(v))
+    );
+    // A target that the block computes may be any function, here one that calls back into the
+    // running state.
+    let err = compile(
+        r#"asm!("push {{r4, lr}}\nldr r12, [r12]\nblx r12\npop {{r4, lr}}", in("r12") entry, clobbers(r0, r1, r2, r3, r12));"#,
+    )
+    .unwrap_err();
+    assert!(err.contains("recursive call"), "{err}");
+}
