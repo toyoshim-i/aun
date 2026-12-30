@@ -625,7 +625,9 @@ fn folds_rom_addr_const_return_direct_u8_to_u16_cast_and_branchless_cmp() {
     let (sdas, _ram, _) = compile_z80_sdasz80("fold3", &prog, CompileOptions::release()).unwrap();
     assert!(
         sdas.contains("ld l, c\n        ld h, #0x00")
-            || sdas.contains("ld l, b\n        ld h, #0x00"),
+            || sdas.contains("ld h, #0x00\n        ld l, c")
+            || sdas.contains("ld l, b\n        ld h, #0x00")
+            || sdas.contains("ld h, #0x00\n        ld l, b"),
         "unsigned u8->u16 cast should read reg directly without A:\n{sdas}"
     );
     assert!(
@@ -633,8 +635,10 @@ fn folds_rom_addr_const_return_direct_u8_to_u16_cast_and_branchless_cmp() {
         "constant return 0 must not emit double xor a:\n{sdas}"
     );
     assert!(
-        sdas.contains("rla"),
-        "non-fused < / >= comparison should emit branchless rla:\n{sdas}"
+        sdas.contains("rla")
+            || (sdas.contains("sbc a, a\n        and #0x01")
+                && sdas.contains("sbc a, a\n        inc a")),
+        "non-fused < / >= comparison should emit branchless rla or sbc a, a:\n{sdas}"
     );
 }
 

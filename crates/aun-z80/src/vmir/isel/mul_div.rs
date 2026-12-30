@@ -184,10 +184,13 @@ impl<'a> IselCtx<'a> {
         insts: &mut Vec<VmirInst>,
     ) -> VReg {
         let (raw_hi, raw_lo) = self.emit_pair_split(narrow_v, insts);
-        let de = self.emit_mov16(RegClass::BcDe16, wide_v, insts);
-        // Pin `nb_hi` to Main `A` so `lp_bb` always enters in Main `AF` bank across `Sla; Rla`.
+        // Unique spill-free Main-bank register assignment for the 16-bit DJNZ shift-add loop:
+        // `HL` = accumulator, `DE` = multiplicand, `B` = 16-bit counter, `A:C` = multiplier.
+        // Move `raw_hi`/`raw_lo` into `A`/`C` BEFORE defining `de` (`DE`) so `narrow_v` (often
+        // already in `DE`) dies before `de` goes live and never collides with `DE`.
         let nb_hi = self.emit_mov8(RegClass::Fixed8(PhysReg8::A), raw_hi, insts);
-        let nb_lo = self.emit_mov8(RegClass::Gpr8, raw_lo, insts);
+        let nb_lo = self.emit_mov8(RegClass::Fixed8(PhysReg8::C), raw_lo, insts);
+        let de = self.emit_mov16(RegClass::Fixed16(PhysReg16::DE), wide_v, insts);
         let hl = self.emit_const16(RegClass::Hl16, 0, insts);
         let cnt_b = self.emit_const8(RegClass::B8, 16, insts);
         let [lp_bb, add_bb, sk_bb, done_bb] = self.alloc_vbids();

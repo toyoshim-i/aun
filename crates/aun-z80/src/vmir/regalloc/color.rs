@@ -1051,7 +1051,11 @@ pub(super) fn color_graph(
         if b_unspillable[r] {
             return false;
         }
-        if is_idx_loc(cand) && b_class[r] == RegClass::Any16 && !b_is_ind_base[r] {
+        if is_idx_loc(cand)
+            && matches!(b_class[r], RegClass::Any16 | RegClass::Ptr16)
+            && !b_is_ind_base[r]
+        {
+            let is_ptr_cls = b_class[r] == RegClass::Ptr16;
             let mut idx_match_w = 0u64;
             let mut gpr_in_w = 0u64;
             let mut gpr_out_w = 0u64;
@@ -1101,7 +1105,11 @@ pub(super) fn color_graph(
                 && !has_unclobbered_gpr16
                 && !b_has_direct_gpr_op[r]
                 && !b_remat[r];
-            let veto = if idx_match_w > 0 && !has_gpr_copy {
+            let veto = if is_ptr_cls {
+                // `Ptr16` only has `[HL, IX, IY]`; only veto `IX`/`IY` on non-indirect `Ptr16`
+                // when it round-trips through GPRs in a loop or forces a callee-saved `push/pop`.
+                idx_match_w == 0 && has_gpr_round_trip && (b_max_depth[r] > 0 || needs_callee_save)
+            } else if idx_match_w > 0 && !has_gpr_copy {
                 false
             } else if b_has_direct_gpr_op[r] {
                 true
@@ -1230,9 +1238,12 @@ pub(super) fn color_graph(
 
         // Precompute colors/pairs already forbidden to uncolored non-remat neighbors of `r` so
         // short-lived `BcDe16`/`Gpr8`/`Any8` temps prefer reusing an already-blocked register or
-        // pair (`DE`) over consuming a clean pair (`BC`).
+        // pair (`DE`) over consuming a clean pair (`BC`), and never steal the last surviving
+        // register of an uncolored constrained 16-bit neighbor (e.g. `BcDe16` whose `BC` is
+        // already blocked by a `B8` DJNZ counter).
         let mut uncolored_blocked_16 = RegMask::NONE;
         let mut uncolored_blocked_8 = RegMask::NONE;
+        let mut fatal_for_uncolored_16 = RegMask::NONE;
         let mut uncolored_has_16 = false;
         let mut uncolored_has_8 = false;
         if matches!(
@@ -1245,6 +1256,26 @@ pub(super) fn color_graph(
                     if b_class[u].width() == VRegWidth::W16 {
                         uncolored_has_16 = true;
                         uncolored_blocked_16 = uncolored_blocked_16.union(expand_to_pair_mask(f));
+                        if matches!(b_class[u], RegClass::BcDe16 | RegClass::Gpr16) {
+                            let mut sole: Option<RegMask> = None;
+                            let mut count = 0u8;
+                            for &uc in candidates_for_class(b_class[u], cfg, false).iter() {
+                                if !uc.mask().intersects(f)
+                                    && same_gpr_bank_ok(uc, &same_gpr_nbs[u], &root_color)
+                                {
+                                    sole = Some(uc.mask());
+                                    count += 1;
+                                    if count > 1 {
+                                        break;
+                                    }
+                                }
+                            }
+                            if count == 1
+                                && let Some(m) = sole
+                            {
+                                fatal_for_uncolored_16 = fatal_for_uncolored_16.union(m);
+                            }
+                        }
                     } else {
                         uncolored_has_8 = true;
                         uncolored_blocked_8 = uncolored_blocked_8.union(f);
@@ -1274,6 +1305,11 @@ pub(super) fn color_graph(
                 continue;
             }
             let mut score: i64 = 10_000 - (idx as i64) * 5;
+            if fatal_for_uncolored_16.intersects(cand.mask()) {
+                // Strongly avoid causing a guaranteed spill of an uncolored 16-bit neighbor
+                // just to win a copy-affinity move.
+                score -= 200_000;
+            }
             let is_outer_carried = bank_plan
                 .as_ref()
                 .is_some_and(|p| p.outer_carried_shadow.contains(&r))
@@ -2309,5 +2345,117 @@ mod tests {
             "Any8 temporary with zero-copy A affinity must stay in A, got {:?}",
             f.allocated[&tmp]
         );
+    }
+
+    #[test]
+    fn gpr8_avoids_stealing_sole_surviving_pair_of_uncolored_bcde16() {
+        // Reproduces the 16-bit DJNZ multiply-loop interference graph: `hl` in `HL`, `cnt` in `B`,
+        // `nb_hi` in `A`, `de` (`BcDe16`) with `BC` blocked by `cnt`, and `nb_lo` (`Gpr8`) with
+        // entry copy affinity to `E` (from `src_e`). `nb_lo` has higher loop weight than `de` so
+        // it colors first; `fatal_for_uncolored_16` must steer `nb_lo` into `C` so `de` keeps `DE`
+        // with zero spills.
+        let mut f = VmirFunction::new(105, "djnz_mul_guard", "djnz_mul_guard");
+        let src_e = f.new_vreg(RegClass::Fixed8(PhysReg8::E));
+        let wide_in = f.new_vreg(RegClass::Fixed16(PhysReg16::HL));
+        let de = f.new_vreg(RegClass::BcDe16);
+        let nb_hi = f.new_vreg(RegClass::Fixed8(PhysReg8::A));
+        let nb_lo = f.new_vreg(RegClass::Gpr8);
+        let hl = f.new_vreg(RegClass::Hl16);
+        let cnt = f.new_vreg(RegClass::B8);
+        let ret = f.new_vreg(RegClass::Fixed16(PhysReg16::HL));
+        f.entry_params = vec![
+            (wide_in, PhysLoc::Reg16(PhysReg16::HL)),
+            (src_e, PhysLoc::Reg8(PhysReg8::E)),
+        ];
+        f.blocks = vec![
+            VmirBlock {
+                id: VBlockId(0),
+                label: None,
+                insts: vec![
+                    VmirInst::Mov8 {
+                        dst: nb_lo,
+                        src: src_e,
+                    },
+                    VmirInst::Const8 { dst: nb_hi, val: 1 },
+                    VmirInst::Mov16 {
+                        dst: de,
+                        src: wide_in,
+                    },
+                    VmirInst::Const16 {
+                        dst: hl,
+                        val: SymExpr::Addr(0),
+                    },
+                    VmirInst::Const8 { dst: cnt, val: 16 },
+                ],
+                term: VmirTerm::Jump(VBlockId(1)),
+            },
+            VmirBlock {
+                id: VBlockId(1),
+                label: None,
+                insts: vec![
+                    VmirInst::Add16 {
+                        dst: hl,
+                        lhs: hl,
+                        rhs: hl,
+                    },
+                    VmirInst::Shift8 {
+                        op: ShiftOp::Sla,
+                        dst: nb_lo,
+                        src: nb_lo,
+                    },
+                    VmirInst::Rla {
+                        dst: nb_hi,
+                        src: nb_hi,
+                    },
+                ],
+                term: VmirTerm::CondJump {
+                    cond: Cond::NC,
+                    then_bb: VBlockId(3),
+                    else_bb: VBlockId(2),
+                },
+            },
+            VmirBlock {
+                id: VBlockId(2),
+                label: None,
+                insts: vec![VmirInst::Add16 {
+                    dst: hl,
+                    lhs: hl,
+                    rhs: de,
+                }],
+                term: VmirTerm::Jump(VBlockId(3)),
+            },
+            VmirBlock {
+                id: VBlockId(3),
+                label: None,
+                insts: vec![],
+                term: VmirTerm::Djnz {
+                    counter_in: cnt,
+                    counter_out: cnt,
+                    target: VBlockId(1),
+                    fallthrough: VBlockId(4),
+                },
+            },
+            VmirBlock {
+                id: VBlockId(4),
+                label: None,
+                insts: vec![VmirInst::Mov16 { dst: ret, src: hl }],
+                term: VmirTerm::Ret {
+                    cond: None,
+                    vals: vec![(ret, PhysLoc::Reg16(PhysReg16::HL))],
+                },
+            },
+        ];
+        let cfg = RegAllocConfig {
+            has_index_regs: true,
+            reserved_ix: false,
+            save_ix_if_used: false,
+            reserved_iy: false,
+            save_iy_if_used: false,
+            allowed_shadow_mask: RegMask::NONE,
+        };
+        let stats = allocate_vregs(&mut f, &cfg).expect("alloc");
+        assert_eq!(stats.spills, 0, "must keep full 16-bit loop spill-free");
+        assert_eq!(f.allocated[&de], PhysLoc::Reg16(PhysReg16::DE));
+        assert_eq!(f.allocated[&nb_lo], PhysLoc::Reg8(PhysReg8::C));
     }
 }

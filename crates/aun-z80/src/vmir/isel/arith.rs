@@ -825,7 +825,21 @@ impl<'a> IselCtx<'a> {
                                     self.materialize_vreg(a.lhs, insts)?,
                                     self.materialize_vreg(a.rhs, insts)?,
                                 );
-                                let out = self.emit_mov16(RegClass::Ptr16, vl, insts);
+                                // Non-pointer integer 16-bit adds belong in `HL` (`add hl, de` =
+                                // 11T/1B), never in `IX`/`IY` (`push; pop ix; add ix, de; push ix;
+                                // pop hl` = 65T/8B). Keep `Ptr16` only for actual pointers/index regs.
+                                let lhs_is_idx = matches!(
+                                    self.vmir.vregs[vl.0 as usize].class,
+                                    RegClass::Index16
+                                        | RegClass::Ptr16
+                                        | RegClass::Fixed16(PhysReg16::IX | PhysReg16::IY)
+                                );
+                                let add_cls = if is_ptr || lhs_is_idx {
+                                    RegClass::Ptr16
+                                } else {
+                                    RegClass::Hl16
+                                };
+                                let out = self.emit_mov16(add_cls, vl, insts);
                                 let rv = if vl == vr {
                                     out
                                 } else {
