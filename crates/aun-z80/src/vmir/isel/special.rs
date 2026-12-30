@@ -193,28 +193,6 @@ impl<'a> IselCtx<'a> {
         Some((w, loc))
     }
 
-    /// Flushes the current block with an optional explicit label and switches to `next_vbid`.
-    fn split_cur_block_labeled(
-        &mut self,
-        insts: &mut Vec<VmirInst>,
-        label: Option<String>,
-        term: VmirTerm,
-        next_vbid: VBlockId,
-    ) {
-        let blk = VmirBlock {
-            id: self.cur_vbid,
-            label,
-            insts: std::mem::take(insts),
-            term,
-        };
-        if self.cur_first_block.is_none() {
-            self.cur_first_block = Some(blk);
-        } else {
-            self.extra_blocks.push(blk);
-        }
-        self.cur_vbid = next_vbid;
-    }
-
     fn sp_branch(
         &mut self,
         insts: &mut Vec<VmirInst>,

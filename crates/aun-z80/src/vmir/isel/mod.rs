@@ -16,8 +16,11 @@ mod control;
 mod hsm;
 mod inst;
 mod mul_div;
+pub(crate) mod rot1;
 mod special;
 mod wide32;
+
+pub(crate) use control::program_uses_cmp_s16_helper;
 
 use wide32::{is_scalar_32, parse_z80_pair32_locs};
 
@@ -53,6 +56,7 @@ pub struct VmirIselOpts<'a> {
     pub smc_self_dropped: &'a HashSet<(u32, String)>,
     pub machine_has_boundaries: &'a [bool],
     pub use_memzero_helper: bool,
+    pub use_cmp_s16_helper: bool,
     pub swap_callee_clobbers: Option<RegMask>,
 }
 
@@ -93,6 +97,7 @@ pub fn compile_mir_fn_via_vmir(
         smc_self_dropped: &empty_smc,
         machine_has_boundaries: &machine_has_boundaries,
         use_memzero_helper: false,
+        use_cmp_s16_helper: false,
         swap_callee_clobbers: None,
     };
     compile_mir_fn_via_vmir_with_opts(program, func, fa, all_fns, fn_clobbers, cfg, isel_opts)
@@ -292,6 +297,7 @@ struct IselCtx<'a> {
     pub(super) smc_self_dropped: &'a HashSet<(u32, String)>,
     pub(super) machine_has_boundaries: &'a [bool],
     pub(super) use_memzero_helper: bool,
+    pub(super) use_cmp_s16_helper: bool,
     pub(super) swap_callee_clobbers_cache: Option<RegMask>,
     can_use_index: bool,
     pub(super) ix_entry_vreg: Option<VReg>,
@@ -341,6 +347,14 @@ struct IselCtx<'a> {
     extra_blocks: Vec<VmirBlock>,
     /// Most recent dynamic port register `C` emitted in the current VMIR block (#936).
     pub(super) last_port_c: Option<(VBlockId, usize, ValueId, VReg)>,
+    /// Policy for lowering general signed 16-bit compares via `__aun_cmp_s16` (#546).
+    pub(super) cmp_s16_mode: control::CmpS16Mode,
+    /// MIR blocks belonging to a natural loop (used by `CmpS16Mode::ColdBlocksOnly`).
+    pub(super) loop_bbs: HashSet<BlockId>,
+    /// Fused `u8` 1-bit rotates (`dst -> (src, is_right)`) detected by `rot1` (#827).
+    pub(super) rot1_u8: HashMap<ValueId, (ValueId, bool)>,
+    /// Fused carry-wrap branches (`cmp_dst -> want_carry`) immediately after `rot1_u8` (#827).
+    pub(super) rot1_carry_branch: HashMap<ValueId, bool>,
 }
 
 /// Lowers `func` from MIR to an unallocated [`VmirFunction`], returning `None` if `func` uses
@@ -504,6 +518,7 @@ pub fn lower_mir_to_vmir_with_index(
         smc_self_dropped: &empty_smc,
         machine_has_boundaries: &machine_has_boundaries,
         use_memzero_helper: false,
+        use_cmp_s16_helper: false,
         swap_callee_clobbers: None,
     };
     lower_mir_to_vmir_with_opts(
@@ -1254,6 +1269,7 @@ pub fn lower_mir_to_vmir_with_opts(
         smc_self_dropped: isel_opts.smc_self_dropped,
         machine_has_boundaries: isel_opts.machine_has_boundaries,
         use_memzero_helper: isel_opts.use_memzero_helper,
+        use_cmp_s16_helper: isel_opts.use_cmp_s16_helper,
         swap_callee_clobbers_cache: isel_opts.swap_callee_clobbers,
         can_use_index,
         ix_entry_vreg,
@@ -1281,6 +1297,10 @@ pub fn lower_mir_to_vmir_with_opts(
         cur_first_block: None,
         extra_blocks: Vec::new(),
         last_port_c: None,
+        cmp_s16_mode: control::CmpS16Mode::Inline,
+        loop_bbs: HashSet::new(),
+        rot1_u8: HashMap::new(),
+        rot1_carry_branch: HashMap::new(),
     };
 
     ctx.lower_all_blocks()?;
@@ -1472,19 +1492,57 @@ impl<'a> IselCtx<'a> {
             }
         }
         let mem_params = std::mem::take(&mut self.mem_param_slots);
-        for (_, fsid, v) in mem_params {
+        let mem_params32 = std::mem::take(&mut self.mem_param_slots32);
+        // Defer loading memory-passed parameters that are unused in `bb0` to the end of `bb0`
+        // (right before `bb0`'s terminator) whenever `bb0` has no calls/asm. This avoids false
+        // live-range interference with register entry params and `bb0` setup temps (e.g., `DE`
+        // used by `off0 + 0xC000` in a loop preheader), letting the param stay in `DE`/`BC`
+        // across the loop instead of spilling back to RAM.
+        let bb0_has_call_or_asm = self.func.blocks[0].insts.iter().any(|i| {
+            matches!(
+                i,
+                IrInst::Call { .. }
+                    | IrInst::CallIndirect { .. }
+                    | IrInst::InlineAsm { .. }
+                    | IrInst::StateDispatch { .. }
+                    | IrInst::StateTransition { .. }
+            )
+        });
+        let mut bb0_touched_slots: HashSet<SlotId> = HashSet::new();
+        for inst in &self.func.blocks[0].insts {
+            match inst {
+                IrInst::LoadLocal { slot, .. }
+                | IrInst::StoreLocal { slot, .. }
+                | IrInst::AddrLocal { slot, .. } => {
+                    bb0_touched_slots.insert(*slot);
+                }
+                _ => {}
+            }
+        }
+        if let Some(ise) = self.fa.ix_static_elem.as_ref()
+            && let Some(hp) = ise.hoist_param
+        {
+            bb0_touched_slots.insert(hp);
+        }
+        let mut bb0_late_mem_loads: Vec<VmirInst> = Vec::new();
+        for (slot, fsid, v) in mem_params {
+            let target = if !bb0_has_call_or_asm && !bb0_touched_slots.contains(&slot) {
+                &mut bb0_late_mem_loads
+            } else {
+                &mut entry_prefix
+            };
             match self.vmir.vregs[v.0 as usize].width {
                 VRegWidth::W8 => {
                     let a = self.vmir.new_vreg(RegClass::Acc8);
-                    entry_prefix.push(VmirInst::LoadFrame8 {
+                    target.push(VmirInst::LoadFrame8 {
                         dst: a,
                         slot: fsid,
                         offset: 0,
                     });
-                    entry_prefix.push(VmirInst::Mov8 { dst: v, src: a });
+                    target.push(VmirInst::Mov8 { dst: v, src: a });
                 }
                 VRegWidth::W16 => {
-                    entry_prefix.push(VmirInst::LoadFrame16 {
+                    target.push(VmirInst::LoadFrame16 {
                         dst: v,
                         slot: fsid,
                         offset: 0,
@@ -1492,14 +1550,18 @@ impl<'a> IselCtx<'a> {
                 }
             }
         }
-        let mem_params32 = std::mem::take(&mut self.mem_param_slots32);
-        for (_, fsid, (lo, hi)) in mem_params32 {
-            entry_prefix.push(VmirInst::LoadFrame16 {
+        for (slot, fsid, (lo, hi)) in mem_params32 {
+            let target = if !bb0_has_call_or_asm && !bb0_touched_slots.contains(&slot) {
+                &mut bb0_late_mem_loads
+            } else {
+                &mut entry_prefix
+            };
+            target.push(VmirInst::LoadFrame16 {
                 dst: lo,
                 slot: fsid,
                 offset: 0,
             });
-            entry_prefix.push(VmirInst::LoadFrame16 {
+            target.push(VmirInst::LoadFrame16 {
                 dst: hi,
                 slot: fsid,
                 offset: 2,
@@ -1568,8 +1630,78 @@ impl<'a> IselCtx<'a> {
         // Visit reachable blocks in RPO order so dominating SSA ValueIds are always lowered
         // before their cross-block uses, while preserving block layout order (`blocks[0]` entry).
         let mir_cfg = aun_ir::cfg::Cfg::build(self.func);
+        for lp in mir_cfg.natural_loops() {
+            self.loop_bbs.extend(lp.body.iter().copied());
+        }
+        self.cmp_s16_mode = if self.use_cmp_s16_helper {
+            let (total_cmps, _) =
+                control::count_fn_general_signed_i16_cmps(self.program, self.func, &self.loop_bbs);
+            control::compute_cmp_s16_mode(self.program, self.func, self.fa, total_cmps)
+        } else {
+            control::CmpS16Mode::Inline
+        };
         let n_blocks = self.func.blocks.len();
         let mut lowered: Vec<Option<VmirBlock>> = vec![None; n_blocks];
+
+        // Pre-detect `#827` 1-bit rotate + carry-wrap fusions directly on MIR (keeping
+        // `detect_fused_djnz` and `detect_fused_branch_cmp` inside the RPO block loop so they see
+        // constants lowered in dominating blocks via `self.vals`).
+        let mut fn_consts: HashMap<ValueId, i64> = HashMap::new();
+        let mut fused_cmp_dsts: std::collections::BTreeSet<ValueId> =
+            std::collections::BTreeSet::new();
+        for bb in &self.func.blocks {
+            for inst in &bb.insts {
+                if let IrInst::ConstInt { dst, val, .. } = inst {
+                    fn_consts.insert(*dst, *val);
+                }
+            }
+            if let Terminator::Branch { cond, .. } = bb.term
+                && self.use_counts.get(&cond).copied().unwrap_or(0) == 1
+                && let Some(IrInst::BinOp {
+                    dst,
+                    op:
+                        IrBinOp::Eq
+                        | IrBinOp::Ne
+                        | IrBinOp::Lt
+                        | IrBinOp::Le
+                        | IrBinOp::Gt
+                        | IrBinOp::Ge,
+                    ..
+                }) = bb.insts.last()
+                && *dst == cond
+            {
+                fused_cmp_dsts.insert(cond);
+            }
+        }
+        let mut rot1_skip_insts: HashSet<(usize, usize)> = HashSet::new();
+        let rot1_fusions = rot1::detect_rot1_fusions(
+            self.func,
+            self.fa,
+            &fn_consts,
+            &fused_cmp_dsts,
+            &mut rot1_skip_insts,
+        );
+        // If `rot1_u8` delays reading `chosen_src` across a `StoreLocal` in its block, prevent
+        // `direct_load_vals` from aliasing the overwritten slot's persistent VReg.
+        if !rot1_fusions.rot1_u8.is_empty() {
+            for bb in &self.func.blocks {
+                for (ii, inst) in bb.insts.iter().enumerate() {
+                    if let Some(dst) = inst.dst()
+                        && let Some(&(src_v, _)) = rot1_fusions.rot1_u8.get(&dst)
+                        && self.direct_load_vals.contains(&src_v)
+                        && let Some(def_ii) =
+                            bb.insts[..ii].iter().position(|x| x.dst() == Some(src_v))
+                        && bb.insts[def_ii + 1..ii]
+                            .iter()
+                            .any(|x| matches!(x, IrInst::StoreLocal { .. }))
+                    {
+                        self.direct_load_vals.remove(&src_v);
+                    }
+                }
+            }
+        }
+        self.rot1_u8 = rot1_fusions.rot1_u8;
+        self.rot1_carry_branch = rot1_fusions.carry_branch;
 
         // Sentinel-free `byte_copy_loops` lower directly to hardware `ldir` (21T/B) on `hdr_bb`,
         // skipping `step_bb` when distinct. Sentinel-guarded loops lower through normal VMIR.
@@ -1654,7 +1786,7 @@ impl<'a> IselCtx<'a> {
 
             let fused_branch_cmp = self.detect_fused_branch_cmp(bb);
             let fused_djnz = self.detect_fused_djnz(bb);
-            let skip_indices: HashSet<usize> = match &fused_djnz {
+            let mut skip_indices: HashSet<usize> = match &fused_djnz {
                 Some(dj) => dj.skip_insts.iter().copied().collect(),
                 None => match &fused_branch_cmp {
                     Some(fc) => {
@@ -1668,6 +1800,11 @@ impl<'a> IselCtx<'a> {
                     None => HashSet::new(),
                 },
             };
+            for ii in 0..bb.insts.len() {
+                if rot1_skip_insts.contains(&(bi, ii)) {
+                    skip_indices.insert(ii);
+                }
+            }
 
             for (ii, inst) in bb.insts.iter().enumerate() {
                 if skip_indices.contains(&ii) {
@@ -1675,6 +1812,9 @@ impl<'a> IselCtx<'a> {
                 }
                 self.cur_mir_inst_idx = ii;
                 self.lower_inst(inst, &mut insts)?;
+            }
+            if bi == 0 && !bb0_late_mem_loads.is_empty() {
+                insts.append(&mut bb0_late_mem_loads);
             }
 
             let term = if let Some(dj) = fused_djnz {
@@ -1686,7 +1826,16 @@ impl<'a> IselCtx<'a> {
                     fallthrough: self.bb_map[&dj.fallthrough_bb],
                 }
             } else if let Some(fc) = fused_branch_cmp {
-                if let Some((val, bit, cond)) = fc.bit_test {
+                let cmp_rot_carry = bb.insts[fc.cmp_idx]
+                    .dst()
+                    .and_then(|d| self.rot1_carry_branch.get(&d).copied());
+                if let Some(want_c) = cmp_rot_carry {
+                    VmirTerm::CondJump {
+                        cond: if want_c { Cond::C } else { Cond::NC },
+                        then_bb: self.bb_map[&fc.then_bb],
+                        else_bb: self.bb_map[&fc.else_bb],
+                    }
+                } else if let Some((val, bit, cond)) = fc.bit_test {
                     let vx = self.materialize_vreg(val, &mut insts)?;
                     insts.push(VmirInst::Bit {
                         bit,
@@ -1742,9 +1891,20 @@ impl<'a> IselCtx<'a> {
         term: VmirTerm,
         next_vbid: VBlockId,
     ) {
+        self.split_cur_block_labeled(insts, None, term, next_vbid);
+    }
+
+    /// Flushes the current block with an optional explicit label and switches to `next_vbid`.
+    pub(super) fn split_cur_block_labeled(
+        &mut self,
+        insts: &mut Vec<VmirInst>,
+        label: Option<String>,
+        term: VmirTerm,
+        next_vbid: VBlockId,
+    ) {
         let blk = VmirBlock {
             id: self.cur_vbid,
-            label: None,
+            label,
             insts: std::mem::take(insts),
             term,
         };

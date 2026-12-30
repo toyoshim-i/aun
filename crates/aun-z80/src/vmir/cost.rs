@@ -950,6 +950,7 @@ pub(crate) fn run_vmir_wave_probing(
         })
         .count()
         >= 2;
+    let use_cmp_s16_helper = crate::vmir::isel::program_uses_cmp_s16_helper(program, &analysis.fns);
 
     enum SwapCallee {
         Fn(usize),
@@ -1095,6 +1096,7 @@ pub(crate) fn run_vmir_wave_probing(
                     use_memzero_helper: use_memzero_helper
                         && goal == OptGoal::Size
                         && func.cycle_budget.is_none(),
+                    use_cmp_s16_helper,
                     swap_callee_clobbers: Some(wave_swap_clobbers),
                 };
                 let compiled_opt = crate::vmir::isel::compile_mir_fn_via_vmir_with_opts(
@@ -1351,6 +1353,7 @@ pub(crate) fn run_vmir_wave_probing(
                         use_memzero_helper: use_memzero_helper
                             && fb.goal == OptGoal::Size
                             && func.cycle_budget.is_none(),
+                        use_cmp_s16_helper,
                         swap_callee_clobbers: Some(wave_swap_clobbers),
                     };
                     let Ok(Some((main_compiled, _, _))) =

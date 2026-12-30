@@ -2,7 +2,7 @@ mod bit_rmw;
 mod body;
 mod clamp;
 mod prepass;
-mod rot1;
+use crate::vmir::isel::rot1;
 
 pub(crate) use prepass::detect_countdown_latch;
 use prepass::*;

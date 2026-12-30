@@ -4,12 +4,12 @@ use crate::analysis::{FnAnalysis, count_val_uses};
 use aun_ir::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-pub(super) struct Rot1Fusions {
+pub(crate) struct Rot1Fusions {
     pub rot1_u8: HashMap<ValueId, (ValueId, bool)>,
     pub carry_branch: HashMap<ValueId, bool>,
 }
 
-pub(super) fn detect_rot1_fusions(
+pub(crate) fn detect_rot1_fusions(
     func: &IrFunction,
     fa: &FnAnalysis,
     fn_consts: &HashMap<ValueId, i64>,
@@ -255,7 +255,7 @@ pub(super) fn detect_rot1_fusions(
         if *dst != cond || !fused_cmp_dsts.contains(dst) || *ty != IrType::Int(IntType::U8) {
             continue;
         }
-        let mut rot_match: Option<(bool, Option<usize>)> = None;
+        let mut rot_match: Option<(bool, Option<usize>, Option<usize>)> = None;
         for rot_ii in (0..cmp_ii).rev() {
             if let Some(rot_dst) = bb.insts[rot_ii].dst()
                 && let Some(&(_, is_right)) = rot1_u8.get(&rot_dst)
@@ -263,6 +263,8 @@ pub(super) fn detect_rot1_fusions(
                 let mut stored_slot: Option<SlotId> = None;
                 let mut reload_ii: Option<usize> = None;
                 let mut reload_val: Option<ValueId> = None;
+                let mut mask_and_ii: Option<usize> = None;
+                let mut mask_and_val: Option<(ValueId, u8)> = None;
                 let mut clean = true;
                 for (mid_ii, mid) in bb.insts.iter().enumerate().take(cmp_ii).skip(rot_ii + 1) {
                     if fused_skip_insts.contains(&(bi, mid_ii)) {
@@ -281,6 +283,43 @@ pub(super) fn detect_rot1_fusions(
                             reload_ii = Some(mid_ii);
                             reload_val = Some(*ld_d);
                         }
+                        IrInst::AddrGlobal { .. } => {}
+                        IrInst::StorePtr {
+                            addr,
+                            val,
+                            ty: IrType::Int(IntType::U8),
+                            ..
+                        } if (*val == rot_dst || reload_val == Some(*val))
+                            && matches!(all_defs.get(addr), Some(IrInst::AddrGlobal { .. })) => {}
+                        IrInst::BinOp {
+                            dst: and_d,
+                            op: IrBinOp::BitAnd,
+                            ty: IrType::Int(IntType::U8),
+                            lhs: al,
+                            rhs: ar,
+                            ..
+                        } if mask_and_val.is_none() && count_val_uses(func, *and_d) == 1 => {
+                            let is_rot_v = |v: ValueId| v == rot_dst || reload_val == Some(v);
+                            let bit_mask = if is_rot_v(*al)
+                                && let Some(&m) = fn_consts.get(ar)
+                            {
+                                Some(m as u8)
+                            } else if is_rot_v(*ar)
+                                && let Some(&m) = fn_consts.get(al)
+                            {
+                                Some(m as u8)
+                            } else {
+                                None
+                            };
+                            let want_mask = if is_right { 0x80u8 } else { 0x01u8 };
+                            if bit_mask == Some(want_mask) {
+                                mask_and_ii = Some(mid_ii);
+                                mask_and_val = Some((*and_d, want_mask));
+                            } else {
+                                clean = false;
+                                break;
+                            }
+                        }
                         _ => {
                             clean = false;
                             break;
@@ -288,6 +327,21 @@ pub(super) fn detect_rot1_fusions(
                     }
                 }
                 if clean {
+                    if let Some((and_d, _)) = mask_and_val {
+                        let cmp_vs_zero = (*lhs == and_d && fn_consts.get(rhs) == Some(&0))
+                            || (*rhs == and_d && fn_consts.get(lhs) == Some(&0));
+                        if cmp_vs_zero {
+                            let wc = match *op {
+                                IrBinOp::Ne => Some(true),
+                                IrBinOp::Eq => Some(false),
+                                _ => None,
+                            };
+                            if let Some(wc) = wc {
+                                rot_match = Some((wc, reload_ii, mask_and_ii));
+                            }
+                        }
+                        break;
+                    }
                     let is_cmp_var = |v: ValueId| v == rot_dst || reload_val == Some(v);
                     let (c_val, eff_op) = if is_cmp_var(*lhs)
                         && let Some(&c) = fn_consts.get(rhs)
@@ -335,14 +389,17 @@ pub(super) fn detect_rot1_fusions(
                         }
                     };
                     if let Some(wc) = want_carry {
-                        rot_match = Some((wc, reload_ii));
+                        rot_match = Some((wc, reload_ii, None));
                     }
                 }
                 break;
             }
         }
-        if let Some((wc, reload_ii)) = rot_match {
+        if let Some((wc, reload_ii, mask_and_ii)) = rot_match {
             carry_branch.insert(*dst, wc);
+            if let Some(aii) = mask_and_ii {
+                fused_skip_insts.insert((bi, aii));
+            }
             if let Some(rii) = reload_ii
                 && let Some(rd) = bb.insts[rii].dst()
                 && count_val_uses(func, rd) == 1

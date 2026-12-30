@@ -706,14 +706,24 @@ pub fn main() -> u8 {
             && xm_asm.contains("inc (ix "),
         "issue #932: xl_xmajor_dash must use HL=off, DE=sy, C=mask, A=err, IX=&params + bit 2/inc (ix+d):\n{xm_asm}"
     );
+    let ym_legacy_ix = ym_asm.contains("ld (hl), c")
+        && ym_asm.contains("add hl, de\n    sub (ix + 0)\n    jr nc,")
+        && ym_asm.contains("rrc c\n    jr nc,")
+        && ym_asm.contains("bit 2, (ix ")
+        && ym_asm.contains("inc (ix ")
+        && ym_asm.contains("djnz xl_ymajor_dash_");
+    let ym_loop_body = ym_asm.split("xl_ymajor_dash_bb1:").nth(1).unwrap_or("");
+    let ym_vmir_shadow = ym_loop_body.contains("ld (hl), a")
+        && ym_loop_body.contains("add hl, de")
+        && ym_loop_body.contains("bit 2, c")
+        && ym_loop_body.contains("inc c")
+        && ym_loop_body.contains("rrca")
+        && ym_loop_body.contains("jr nc,")
+        && ym_loop_body.contains("djnz xl_ymajor_dash_")
+        && !ym_loop_body.contains("__aun_ram");
     assert!(
-        ym_asm.contains("ld (hl), c")
-            && ym_asm.contains("add hl, de\n    sub (ix + 0)\n    jr nc,")
-            && ym_asm.contains("rrc c\n    jr nc,")
-            && ym_asm.contains("bit 2, (ix ")
-            && ym_asm.contains("inc (ix ")
-            && ym_asm.contains("djnz xl_ymajor_dash_"),
-        "issue #932: xl_ymajor_dash must use HL=off, DE=sy, C=mask, A=err, IX=&params + bit 2/inc (ix+d):\n{ym_asm}"
+        ym_legacy_ix || ym_vmir_shadow,
+        "issue #932: xl_ymajor_dash must use HL=off, DE=sy with zero loop RAM spills (IX or shadow-reg):\n{ym_asm}"
     );
 
     let mut cpu = Z80::new();

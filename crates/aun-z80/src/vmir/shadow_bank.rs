@@ -416,7 +416,7 @@ pub(super) fn inst_writes_flags(inst: &VmirInst) -> bool {
             | VmirInst::Rra { .. }
             | VmirInst::PortInReg { .. }
             | VmirInst::ClearCarry
-    )
+    ) || matches!(inst, VmirInst::Call { target, .. } if target == "__aun_cmp_s16")
 }
 
 /// Counts total `(ex af, af' + exx)` bank transitions and final GPR bank across `order`.

@@ -2,6 +2,152 @@
 
 use super::*;
 
+/// Policy for lowering general signed 16-bit ordered comparisons via `__aun_cmp_s16` (#546).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CmpS16Mode {
+    Inline,
+    ColdBlocksOnly,
+    AllBlocks,
+}
+
+impl CmpS16Mode {
+    pub(super) fn uses_helper(self, in_loop: bool) -> bool {
+        match self {
+            Self::Inline => false,
+            Self::ColdBlocksOnly => !in_loop,
+            Self::AllBlocks => true,
+        }
+    }
+}
+
+pub(super) fn count_fn_general_signed_i16_cmps(
+    program: &IrProgram,
+    func: &IrFunction,
+    loop_bbs: &HashSet<BlockId>,
+) -> (usize, usize) {
+    let mut consts: HashMap<ValueId, i64> = HashMap::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let IrInst::ConstInt { dst, val, .. } = inst {
+                consts.insert(*dst, *val);
+            }
+        }
+    }
+    let mut total_cmps = 0usize;
+    let mut non_loop_cmps = 0usize;
+    for bb in &func.blocks {
+        let in_loop = loop_bbs.contains(&bb.id);
+        for inst in &bb.insts {
+            let IrInst::BinOp {
+                op, ty, lhs, rhs, ..
+            } = inst
+            else {
+                continue;
+            };
+            if !matches!(op, IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge)
+                || program.type_size(ty) != 2
+                || !is_signed_int(ty)
+            {
+                continue;
+            }
+            let is_hi_aligned = if let Some(&c) = consts.get(rhs) {
+                let c16 = c as i16;
+                match op {
+                    IrBinOp::Lt | IrBinOp::Ge => {
+                        (c16 as u16) & 0x00FF == 0
+                            || (c16 > i16::MIN
+                                && (c16 - 1) != 0
+                                && ((c16 - 1) as u16) & 0x00FF == 0)
+                    }
+                    IrBinOp::Le | IrBinOp::Gt => {
+                        (c16 != 0 && (c16 as u16) & 0x00FF == 0)
+                            || (c16 < i16::MAX && ((c16 + 1) as u16) & 0x00FF == 0)
+                    }
+                    _ => false,
+                }
+            } else if let Some(&c) = consts.get(lhs) {
+                let c16 = c as i16;
+                match op {
+                    IrBinOp::Gt | IrBinOp::Le => {
+                        (c16 as u16) & 0x00FF == 0
+                            || (c16 > i16::MIN
+                                && (c16 - 1) != 0
+                                && ((c16 - 1) as u16) & 0x00FF == 0)
+                    }
+                    IrBinOp::Ge | IrBinOp::Lt => {
+                        (c16 != 0 && (c16 as u16) & 0x00FF == 0)
+                            || (c16 < i16::MAX && ((c16 + 1) as u16) & 0x00FF == 0)
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            if !is_hi_aligned {
+                total_cmps += 1;
+                if !in_loop {
+                    non_loop_cmps += 1;
+                }
+            }
+        }
+    }
+    (total_cmps, non_loop_cmps)
+}
+
+pub(super) fn compute_cmp_s16_mode(
+    program: &IrProgram,
+    func: &IrFunction,
+    fa: &FnAnalysis,
+    total_cmps: usize,
+) -> CmpS16Mode {
+    if func.cycle_budget.is_some() || func.is_hot {
+        return CmpS16Mode::Inline;
+    }
+    if program.fn_opt_goal(func.id) == OptGoal::Size {
+        return CmpS16Mode::AllBlocks;
+    }
+    let is_overlay = func.overlay_state.is_some() || func.owner_state.is_some();
+    if total_cmps >= 10 {
+        CmpS16Mode::AllBlocks
+    } else if !fa.is_loop_hot || is_overlay || total_cmps >= 6 {
+        CmpS16Mode::ColdBlocksOnly
+    } else {
+        CmpS16Mode::Inline
+    }
+}
+
+/// Returns true if `program` has at least 3 helper-eligible signed 16-bit comparisons across all
+/// non-test functions, amortizing the 7-byte `__aun_cmp_s16` resident helper (#546).
+pub(crate) fn program_uses_cmp_s16_helper(program: &IrProgram, all_fns: &[FnAnalysis]) -> bool {
+    let mut count = 0usize;
+    for (fi, f) in program.functions.iter().enumerate() {
+        if f.is_test || f.blocks.is_empty() {
+            continue;
+        }
+        let Some(fa) = all_fns.get(fi) else {
+            continue;
+        };
+        let cfg = aun_ir::cfg::Cfg::build(f);
+        let mut loop_bbs = HashSet::new();
+        for lp in cfg.natural_loops() {
+            loop_bbs.extend(lp.body.iter().copied());
+        }
+        let (total, non_loop) = count_fn_general_signed_i16_cmps(program, f, &loop_bbs);
+        if total == 0 {
+            continue;
+        }
+        match compute_cmp_s16_mode(program, f, fa, total) {
+            CmpS16Mode::Inline => {}
+            CmpS16Mode::ColdBlocksOnly => count += non_loop,
+            CmpS16Mode::AllBlocks => count += total,
+        }
+        if count >= 3 {
+            return true;
+        }
+    }
+    false
+}
+
 fn flip_cmp_op(op: IrBinOp) -> IrBinOp {
     match op {
         IrBinOp::Eq => IrBinOp::Eq,
@@ -826,6 +972,14 @@ impl<'a> IselCtx<'a> {
         };
         let v_then = self.bb_map[&then_bb];
         let v_else = self.bb_map[&else_bb];
+        // Carry-wrap branch immediately after fused `rrca`/`rlca` (#827).
+        if let Some(&want_c) = self.rot1_carry_branch.get(&cmp_dst) {
+            return Some(VmirTerm::CondJump {
+                cond: if want_c { Cond::C } else { Cond::NC },
+                then_bb: v_then,
+                else_bb: v_else,
+            });
+        }
         if is_scalar_32(self.program, ty) {
             return self.emit_fused_branch_cmp_32(
                 op,
@@ -1156,8 +1310,32 @@ impl<'a> IselCtx<'a> {
             });
         }
 
-        // General non-aligned signed constant compare: bias `var_v ^ 0x8000` in HL against
-        // compile-time biased `Const16(bound ^ 0x8000)` in DE (12-13B, 1 BB).
+        // General non-aligned signed constant compare: share `__aun_cmp_s16` when the #546
+        // helper policy selects it; otherwise bias `var_v ^ 0x8000` in HL against compile-time
+        // biased `Const16(bound ^ 0x8000)` in DE (12-13B, 1 BB).
+        let in_loop = self.loop_bbs.contains(&self.cur_mir_bb_id);
+        if self.cmp_s16_mode.uses_helper(in_loop) {
+            let hl = self.ctl_materialize_reg16(var_v, RegClass::Hl16, insts)?;
+            let de = self.vmir.new_vreg(RegClass::Fixed16(PhysReg16::DE));
+            insts.push(VmirInst::Const16 {
+                dst: de,
+                val: SymExpr::Addr(bound as u16),
+            });
+            insts.push(VmirInst::Call {
+                target: "__aun_cmp_s16".to_string(),
+                args: vec![
+                    (hl, PhysLoc::Reg16(PhysReg16::HL)),
+                    (de, PhysLoc::Reg16(PhysReg16::DE)),
+                ],
+                rets: vec![],
+                clobbers: RegMask::HL,
+            });
+            return Some(VmirTerm::CondJump {
+                cond: if want_lt { Cond::C } else { Cond::NC },
+                then_bb: v_then,
+                else_bb: v_else,
+            });
+        }
         let lhs_biased = self.bias_signed16(var_v, insts)?;
         let hl = self.vmir.new_vreg(RegClass::Hl16);
         insts.push(VmirInst::Mov16 {
@@ -1373,6 +1551,26 @@ impl<'a> IselCtx<'a> {
                 IrBinOp::Le => (rhs, lhs, false),
                 _ => unreachable!(),
             };
+            let in_loop = self.loop_bbs.contains(&self.cur_mir_bb_id);
+            if self.cmp_s16_mode.uses_helper(in_loop) {
+                let hl = self.ctl_materialize_reg16(a_val, RegClass::Hl16, insts)?;
+                let de =
+                    self.ctl_materialize_reg16(b_val, RegClass::Fixed16(PhysReg16::DE), insts)?;
+                insts.push(VmirInst::Call {
+                    target: "__aun_cmp_s16".to_string(),
+                    args: vec![
+                        (hl, PhysLoc::Reg16(PhysReg16::HL)),
+                        (de, PhysLoc::Reg16(PhysReg16::DE)),
+                    ],
+                    rets: vec![],
+                    clobbers: RegMask::HL,
+                });
+                return Some(VmirTerm::CondJump {
+                    cond: if want_lt { Cond::C } else { Cond::NC },
+                    then_bb: v_then,
+                    else_bb: v_else,
+                });
+            }
             let hl = self.ctl_materialize_reg16(a_val, RegClass::Hl16, insts)?;
             let de = self.ctl_materialize_reg16(b_val, RegClass::BcDe16, insts)?;
             let diff_hl = self.vmir.new_vreg(RegClass::Hl16);

@@ -578,13 +578,24 @@ impl<'a> IselCtx<'a> {
         lp_bb: VBlockId,
         done_bb: VBlockId,
     ) {
+        self.emit_djnz_split_labeled(insts, None, cnt_b, lp_bb, done_bb);
+    }
+
+    pub(super) fn emit_djnz_split_labeled(
+        &mut self,
+        insts: &mut Vec<VmirInst>,
+        label: Option<String>,
+        cnt_b: VReg,
+        lp_bb: VBlockId,
+        done_bb: VBlockId,
+    ) {
         let term = VmirTerm::Djnz {
             counter_in: cnt_b,
             counter_out: cnt_b,
             target: lp_bb,
             fallthrough: done_bb,
         };
-        self.split_cur_block(insts, term, done_bb);
+        self.split_cur_block_labeled(insts, label, term, done_bb);
     }
 
     pub(super) fn emit_rt_call(
@@ -678,6 +689,24 @@ impl<'a> IselCtx<'a> {
         rhs: ValueId,
         insts: &mut Vec<VmirInst>,
     ) -> Option<()> {
+        if let Some(&(src_v, is_right)) = self.rot1_u8.get(&dst) {
+            let a_in = self.materialize_acc8(src_v, insts)?;
+            let a_out = self.vmir.new_vreg(RegClass::Acc8);
+            insts.push(if is_right {
+                VmirInst::Rrca {
+                    dst: a_out,
+                    src: a_in,
+                }
+            } else {
+                VmirInst::Rlca {
+                    dst: a_out,
+                    src: a_in,
+                }
+            });
+            self.vals.insert(dst, ValBinding::VReg(a_out));
+            self.val_width.insert(dst, VRegWidth::W8);
+            return Some(());
+        }
         let frac_bits = match ty {
             IrType::Fixed { frac_bits, .. } => *frac_bits,
             _ => 0,
@@ -1215,7 +1244,8 @@ impl<'a> IselCtx<'a> {
                 src: cnt_a,
             });
         }
-        self.emit_djnz_split(insts, cnt_b, lp_bb, done_bb);
+        let lp_lbl = Some(format!("{}_sh_lp_{}", self.vmir.sym, lp_bb.0));
+        self.emit_djnz_split_labeled(insts, lp_lbl, cnt_b, lp_bb, done_bb);
         let out = self.emit_mov8(RegClass::Any8, cnt_a, insts);
         Some(ValBinding::VReg(out))
     }
@@ -1389,7 +1419,8 @@ impl<'a> IselCtx<'a> {
             let hl = self.emit_mov16(RegClass::Hl16, vl, insts);
             let (cnt_b, lp_bb, done_bb) = self.emit_shift_guard_head(a.rhs, insts)?;
             Self::emit_add16_inplace(hl, hl, insts);
-            self.emit_djnz_split(insts, cnt_b, lp_bb, done_bb);
+            let lp_lbl = Some(format!("{}_sh16_lp_{}", self.vmir.sym, lp_bb.0));
+            self.emit_djnz_split_labeled(insts, lp_lbl, cnt_b, lp_bb, done_bb);
             self.emit_mov16(RegClass::Any16, hl, insts)
         } else {
             let (hi, lo) = self.emit_pair_split(vl, insts);
@@ -1405,7 +1436,8 @@ impl<'a> IselCtx<'a> {
                 dst: lo,
                 src: lo,
             });
-            self.emit_djnz_split(insts, cnt_b, lp_bb, done_bb);
+            let lp_lbl = Some(format!("{}_sh16_lp_{}", self.vmir.sym, lp_bb.0));
+            self.emit_djnz_split_labeled(insts, lp_lbl, cnt_b, lp_bb, done_bb);
             self.emit_pair_join(hi, lo, insts)
         };
         Some(ValBinding::VReg(out))
