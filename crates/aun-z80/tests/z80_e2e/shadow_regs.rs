@@ -994,6 +994,18 @@ fn aun_vmir_shadow_propagates_exact_16bit_ipra_to_normal_isr_on_z80_vm() {
         "on_vrtc must NOT save untouched DE':\n{isr_asm}"
     );
 
+    // An early return makes the same callee conditional. Its loop must
+    // not impose a new shadow save on every interrupt.
+    let conditional = src.replace(
+        "OUT_SUM = mix_step",
+        "if IN[0] == 0u8 { return; } OUT_SUM = mix_step",
+    );
+    let conditional = aun_front::compile_str(0, &conditional).unwrap();
+    let conditional =
+        aun_z80::compile_z80_with_options(&conditional, &[], CompileOptions::release()).unwrap();
+    let handler = extract_fn_asm(&conditional.asm_listing, "on_vrtc");
+    assert!(!handler.contains("exx"), "{handler}");
+
     // Execute startup + ISR on Z80 VM with sentinels in EVERY main & shadow register.
     let mut cpu = Z80::new();
     let mut hal = MockHal::default();
