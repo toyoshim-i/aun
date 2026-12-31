@@ -83,6 +83,7 @@ pub(super) struct SoaPoolInfo {
 }
 
 pub struct Checker {
+    encoding: TextEncoding,
     pub(super) program: IrProgram,
     pub(super) diagnostics: Vec<Diagnostic>,
     pub(super) struct_ids: HashMap<String, u32>,
@@ -164,6 +165,28 @@ pub struct Checker {
 }
 
 impl Checker {
+    fn encode_text(&mut self, literal: &TextLiteral, span: Span) -> Option<Vec<u8>> {
+        let encoding = literal.encoding.unwrap_or(self.encoding);
+        let mut bytes = Vec::new();
+        for part in &literal.parts {
+            match part {
+                TextPart::Byte(b) => bytes.push(*b),
+                TextPart::Text(s) if encoding == TextEncoding::Utf8 => {
+                    bytes.extend_from_slice(s.as_bytes())
+                }
+                TextPart::Text(s) => {
+                    let (encoded, _, errors) = encoding_rs::SHIFT_JIS.encode(s);
+                    if errors {
+                        self.error("string cannot be represented in sjis", span);
+                        return None;
+                    }
+                    bytes.extend_from_slice(&encoded);
+                }
+            }
+        }
+        Some(bytes)
+    }
+
     fn check_static_targets(&mut self, ty: &IrType, expr: &Expr) {
         match (ty, &expr.kind) {
             (IrType::FnPtr(id), ExprKind::Ident(name)) => {
@@ -434,6 +457,7 @@ impl Checker {
         };
         let file = resolved.as_ref();
         let mut checker = Self {
+            encoding: TextEncoding::default(),
             program: IrProgram::default(),
             diagnostics: Vec::new(),
             struct_ids: HashMap::new(),

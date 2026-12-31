@@ -113,6 +113,7 @@ impl Checker {
                 self.error("`include!` requires compiling from a file path", *span);
             }
             if let Item::Target(t) = item {
+                self.encoding = t.encoding;
                 let mut spaces = Vec::with_capacity(t.spaces.len());
                 for (n, explicit_kind, s, e, sp) in &t.spaces {
                     let kind = match explicit_kind {

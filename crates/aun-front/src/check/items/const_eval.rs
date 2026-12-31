@@ -486,10 +486,9 @@ impl Checker {
                         }
                         Some(out)
                     }
-                    ExprKind::StrLit(s)
-                        if **elem == IrType::Int(IntType::U8) && s.len() == *len as usize =>
-                    {
-                        Some(s.as_bytes().to_vec())
+                    ExprKind::StrLit(s) if **elem == IrType::Int(IntType::U8) => {
+                        let bytes = self.encode_text(s, expr.span)?;
+                        (bytes.len() == *len as usize).then_some(bytes)
                     }
                     ExprKind::ByteStrLit(b)
                         if **elem == IrType::Int(IntType::U8) && b.len() == *len as usize =>

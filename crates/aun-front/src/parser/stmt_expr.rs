@@ -676,7 +676,18 @@ impl Parser {
                     span: tok.span,
                 })
             }
+            TokenKind::DataString(s) => {
+                self.bump();
+                Some(Expr {
+                    kind: ExprKind::StrLit(s),
+                    span: tok.span,
+                })
+            }
             TokenKind::StrLit(s) => {
+                let s = TextLiteral {
+                    encoding: None,
+                    parts: vec![TextPart::Text(s)],
+                };
                 self.bump();
                 Some(Expr {
                     kind: ExprKind::StrLit(s),

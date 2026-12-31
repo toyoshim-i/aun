@@ -140,6 +140,7 @@ pub enum UseTree {
 
 #[derive(Debug, Clone)]
 pub struct TargetDecl {
+    pub encoding: TextEncoding,
     pub name: String,
     pub arch: String,
     pub variant: Option<String>,
@@ -549,7 +550,7 @@ pub enum ExprKind {
     },
     BoolLit(bool),
     ByteLit(u8),
-    StrLit(String),
+    StrLit(TextLiteral),
     ByteStrLit(Vec<u8>),
     Ident(String),
     Path(Vec<String>),
@@ -701,4 +702,23 @@ pub enum BinOp {
     Ge,
     And,
     Or,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextEncoding {
+    #[default]
+    Utf8,
+    Sjis,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextLiteral {
+    pub encoding: Option<TextEncoding>,
+    pub parts: Vec<TextPart>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TextPart {
+    Text(String),
+    Byte(u8),
 }

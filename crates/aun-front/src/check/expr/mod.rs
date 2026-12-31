@@ -527,7 +527,10 @@ impl<'a> FnLowerer<'a> {
                 self.val_ranges.insert(dst, IntRange::singleton(*b as i64));
                 Some((dst, IrType::Int(IntType::U8)))
             }
-            ExprKind::StrLit(s) => self.lower_rom_bytes_expr(s.as_bytes(), expected, expr.span),
+            ExprKind::StrLit(s) => {
+                let bytes = self.checker.encode_text(s, expr.span)?;
+                self.lower_rom_bytes_expr(&bytes, expected, expr.span)
+            }
             ExprKind::ByteStrLit(bytes) => self.lower_rom_bytes_expr(bytes, expected, expr.span),
             ExprKind::Ident(name) => {
                 if self.soa_elem_vars.contains_key(name) {

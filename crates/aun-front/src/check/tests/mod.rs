@@ -2322,3 +2322,41 @@ fn bare_interrupt_attr_marks_isr_root_without_controller_source() {
         "expected fn() signature error, got: {errs:?}"
     );
 }
+
+#[test]
+fn text_encoding_is_selected_before_rom_interning() {
+    let src = r#"
+ target demo : m68k { encoding sjis; }
+ fn a() -> &const [u8] { "表ソ\xff\0" }
+ fn b() -> &const [u8] { utf8"表" }
+ fn c() -> &const [u8] { b"表" }
+ fn d() -> &const [u8] { sjis"①" }
+ static S: [u8; 2] = "表";
+ "#;
+    let file = Parser::parse_str(0, src).unwrap();
+    let ir = Checker::check_and_lower(&file).unwrap();
+    let data: Vec<_> = ir.globals.iter().map(|g| g.init.as_slice()).collect();
+    assert!(data.contains(&&[0x95, 0x5c, 0x83, 0x5c, 255, 0][..]));
+    assert!(data.contains(&"表".as_bytes()));
+    assert!(data.contains(&&[0x87, 0x40][..]));
+    assert!(data.contains(&&[0x95, 0x5c][..]));
+}
+
+#[test]
+fn text_encoding_override_and_unrepresentable_character() {
+    let file = Parser::parse_str(
+        0,
+        r#"fn f()->&const [u8] { sjis"表" } fn g()->&const [u8] { "\xff表" }"#,
+    )
+    .unwrap();
+    let ir = Checker::check_and_lower(&file).unwrap();
+    assert!(ir.globals.iter().any(|g| g.init == [0x95, 0x5c]));
+    assert!(ir.globals.iter().any(|g| g.init == [255, 0xe8, 0xa1, 0xa8]));
+    let file = Parser::parse_str(0, r#"fn f()->&const [u8] { sjis"🦀" }"#).unwrap();
+    assert!(
+        Checker::check_and_lower(&file)
+            .unwrap_err()
+            .iter()
+            .any(|e| e.message.contains("sjis"))
+    );
+}

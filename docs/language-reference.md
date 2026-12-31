@@ -37,6 +37,27 @@ This document specifies the lexical structure, grammar, type system, borrow rule
 - **Boolean**: `true`, `false`.
 - **Byte / String**: `b'A'` (`u8`), `"hello"` (`&const [u8]`, not null-terminated unless explicitly written `"hello\0"`).
 
+#### String encoding
+
+Source files use UTF-8. A target can set the default encoding for string
+expressions, including static byte array initializers.
+
+```aun
+target x68000 : m68k { encoding sjis; }
+fn message() -> &const [u8] { "日本語\0" }
+```
+
+Use `encoding utf8;` (the default) or `encoding sjis;` (CP932-compatible
+Shift_JIS using the WHATWG encoder). The prefixes `utf8"日本語"` and
+`sjis"日本語"` override the target. Conversion happens at compile time.
+Unrepresentable characters are errors. Compiler inputs such as paths,
+attributes and inline assembly remain source text.
+
+Each `\xNN` inserts one raw byte, even in a UTF-8 string. Byte strings
+such as `b"\xff"` bypass conversion entirely. Slice lengths count the
+encoded bytes, including any explicit `\0`. For example, the message above
+occupies seven bytes on this target and ten with UTF-8.
+
 ---
 
 ## 2. Type System

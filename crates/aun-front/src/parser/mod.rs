@@ -673,6 +673,7 @@ impl Parser {
         };
         self.expect(&TokenKind::LBrace, "expected `{`")?;
 
+        let mut encoding = None;
         let mut spaces = Vec::new();
         let mut stacks = Vec::new();
         let mut bank_groups = Vec::new();
@@ -683,6 +684,24 @@ impl Parser {
 
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
             match self.peek_kind() {
+                TokenKind::Ident(key) if key == "encoding" => {
+                    let span = self.bump().span;
+                    let (value, loc) = self.expect_ident("expected utf8 or sjis")?;
+                    if encoding.is_some() {
+                        self.diagnostics
+                            .push(Diagnostic::error("duplicate target encoding", span));
+                    }
+                    encoding = match value.as_str() {
+                        "utf8" => Some(TextEncoding::Utf8),
+                        "sjis" => Some(TextEncoding::Sjis),
+                        _ => {
+                            self.diagnostics
+                                .push(Diagnostic::error("expected utf8 or sjis", loc));
+                            None
+                        }
+                    };
+                    self.expect(&TokenKind::Semi, "expected semi after encoding")?;
+                }
                 TokenKind::Space => {
                     let sp = self.bump().span;
                     let (sname, _) = self.expect_ident("expected space name")?;
@@ -771,6 +790,7 @@ impl Parser {
         }
         let end = self.expect(&TokenKind::RBrace, "expected `}`")?.span;
         Some(TargetDecl {
+            encoding: encoding.unwrap_or_default(),
             name,
             arch,
             variant,

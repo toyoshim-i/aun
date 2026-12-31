@@ -1,5 +1,6 @@
 //! Lexer for Aun source files (`.aun`).
 
+use crate::ast::{TextEncoding, TextLiteral, TextPart};
 use crate::diag::Diagnostic;
 use aun_ir::Span;
 
@@ -17,6 +18,7 @@ pub enum TokenKind {
     },
     ByteLit(u8),
     StrLit(String),
+    DataString(TextLiteral),
     ByteStrLit(Vec<u8>),
 
     // Keywords
@@ -171,9 +173,17 @@ impl<'a> Lexer<'a> {
             let kind = match b {
                 b'b' if self.peek_at(1) == Some(b'\'') => self.lex_byte_lit(start),
                 b'b' if self.peek_at(1) == Some(b'"') => self.lex_byte_string(start),
+                b's' if self.src[start..].starts_with(b"sjis\"") => {
+                    self.pos += 4;
+                    self.lex_string(start, Some(TextEncoding::Sjis))
+                }
+                b'u' if self.src[start..].starts_with(b"utf8\"") => {
+                    self.pos += 4;
+                    self.lex_string(start, Some(TextEncoding::Utf8))
+                }
                 b'A'..=b'Z' | b'a'..=b'z' | b'_' => self.lex_ident_or_kw(start),
                 b'0'..=b'9' => self.lex_number(start),
-                b'"' => self.lex_string(start),
+                b'"' => self.lex_string(start, None),
                 _ => self.lex_punct(start),
             };
 
@@ -478,13 +488,32 @@ impl<'a> Lexer<'a> {
         None
     }
 
-    fn lex_string(&mut self, start: usize) -> Option<TokenKind> {
+    fn lex_string(&mut self, start: usize, encoding: Option<TextEncoding>) -> Option<TokenKind> {
+        let mut parts = Vec::new();
         self.pos += 1; // consume '"'
         let mut out = String::new();
         while let Some(b) = self.bump() {
             match b {
-                b'"' => return Some(TokenKind::StrLit(out)),
-                b'\\' => out.push(self.lex_escape_byte(start, "string literal")? as char),
+                b'"' => {
+                    if parts.is_empty() && encoding.is_none() {
+                        return Some(TokenKind::StrLit(out));
+                    }
+                    if !out.is_empty() {
+                        parts.push(TextPart::Text(out));
+                    }
+                    return Some(TokenKind::DataString(TextLiteral { encoding, parts }));
+                }
+                b'\\' => {
+                    let byte = self.lex_escape_byte(start, "string literal")?;
+                    if byte.is_ascii() {
+                        out.push(byte as char);
+                    } else {
+                        if !out.is_empty() {
+                            parts.push(TextPart::Text(std::mem::take(&mut out)));
+                        }
+                        parts.push(TextPart::Byte(byte));
+                    }
+                }
                 _ => {
                     // ASCII delimiters always fall on UTF-8 character boundaries.
                     let begin = self.pos - 1;
