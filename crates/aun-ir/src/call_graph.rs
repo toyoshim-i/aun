@@ -756,13 +756,12 @@ pub fn build_call_graph(program: &IrProgram) -> Vec<Vec<usize>> {
                         ..
                     } => {
                         let mdef = &program.machines[*machine_id as usize];
-                        for anc in mdef.ancestors(*to_state) {
-                            let below_lca = from_state.is_none_or(|from| {
-                                let lca = mdef.lca(from, *to_state);
-                                lca.is_none_or(|l| anc != l && mdef.is_ancestor(l, anc))
-                            });
-                            if below_lca && let Some(enter_fn) = mdef.states[anc as usize].on_enter
-                            {
+                        let entered = match from_state {
+                            Some(from) => mdef.entered_states(*from, *to_state),
+                            None => mdef.ancestors(*to_state),
+                        };
+                        for s in entered {
+                            if let Some(enter_fn) = mdef.states[s as usize].on_enter {
                                 let c = enter_fn as usize;
                                 if c < n && seen.insert(c) {
                                     callees[i].push(c);
@@ -770,13 +769,8 @@ pub fn build_call_graph(program: &IrProgram) -> Vec<Vec<usize>> {
                             }
                         }
                         if let Some(from) = from_state {
-                            let lca = mdef.lca(*from, *to_state);
-                            for anc in mdef.ancestors(*from) {
-                                let below_lca =
-                                    lca.is_none_or(|l| anc != l && mdef.is_ancestor(l, anc));
-                                if below_lca
-                                    && let Some(exit_fn) = mdef.states[anc as usize].on_exit
-                                {
+                            for s in mdef.left_states(*from, *to_state) {
+                                if let Some(exit_fn) = mdef.states[s as usize].on_exit {
                                     let c = exit_fn as usize;
                                     if c < n && seen.insert(c) {
                                         callees[i].push(c);

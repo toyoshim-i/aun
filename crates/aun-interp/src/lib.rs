@@ -849,15 +849,8 @@ impl Interpreter {
                             }
                         }
 
-                        // 1. Compute LCA and run on_exit hooks bottom-up (from current leaf up to LCA)
-                        let lca = mdef.lca(cur_state, *to_state);
-                        let exit_chain: Vec<u8> = mdef
-                            .ancestors(cur_state)
-                            .into_iter()
-                            .filter(|&a| lca.is_none_or(|l| a != l && mdef.is_ancestor(l, a)))
-                            .rev()
-                            .collect();
-                        for sid in exit_chain {
+                        // 1. Run the on_exit hooks of the states that are left, bottom-up
+                        for sid in mdef.left_states(cur_state, *to_state) {
                             if let Some(exit_fn) =
                                 mdef.states.get(sid as usize).and_then(|s| s.on_exit)
                             {
@@ -900,13 +893,8 @@ impl Interpreter {
                         self.transition_log
                             .push(format!("{}: {cur_name} -> {to_name}", mdef.name));
 
-                        // 4. Run on_enter hooks top-down (from below LCA down to target leaf)
-                        let enter_chain: Vec<u8> = mdef
-                            .ancestors(*to_state)
-                            .into_iter()
-                            .filter(|&a| lca.is_none_or(|l| a != l && mdef.is_ancestor(l, a)))
-                            .collect();
-                        for sid in enter_chain {
+                        // 4. Run the on_enter hooks of the entered states, top-down
+                        for sid in mdef.entered_states(cur_state, *to_state) {
                             let enter_gid_addrs: Vec<(u64, usize, usize)> = program
                                 .globals
                                 .iter()

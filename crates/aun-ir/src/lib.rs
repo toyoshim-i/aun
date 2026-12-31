@@ -449,6 +449,34 @@ impl MachineDef {
         common
     }
 
+    /// The innermost state that stays active in a transition between leaves (`None` if only the
+    /// machine does). A self-transition leaves its state and enters it again.
+    fn kept_state(&self, from: u8, to: u8) -> Option<u8> {
+        if from == to {
+            self.states.get(from as usize).and_then(|s| s.parent)
+        } else {
+            self.lca(from, to)
+        }
+    }
+
+    fn states_below(&self, kept: Option<u8>, leaf: u8) -> Vec<u8> {
+        let mut chain = self.ancestors(leaf);
+        chain.retain(|&s| kept.is_none_or(|k| s != k && self.is_ancestor(k, s)));
+        chain
+    }
+
+    /// States left by a transition, innermost first: the order of their `on_exit` hooks.
+    pub fn left_states(&self, from: u8, to: u8) -> Vec<u8> {
+        let mut left = self.states_below(self.kept_state(from, to), from);
+        left.reverse();
+        left
+    }
+
+    /// States entered by a transition, outermost first: the order of their `on_enter` hooks.
+    pub fn entered_states(&self, from: u8, to: u8) -> Vec<u8> {
+        self.states_below(self.kept_state(from, to), to)
+    }
+
     /// Returns `true` if entering `state_id` defines a code/memory swap boundary.
     pub fn is_boundary_state(&self, state_id: u8) -> bool {
         self.states

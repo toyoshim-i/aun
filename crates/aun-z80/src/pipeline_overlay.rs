@@ -1462,18 +1462,13 @@ pub(crate) fn resolve_resident_overlay_targets_for_stack(
                         }
                     };
                     if let Some(from) = from_state {
-                        let lca = mdef.lca(from, to_state);
-                        for anc in mdef.ancestors(from) {
-                            if lca.is_none_or(|l| anc != l && mdef.is_ancestor(l, anc))
-                                && let Some(exit_fn) = mdef.states[anc as usize].on_exit
-                            {
+                        for s in mdef.left_states(from, to_state) {
+                            if let Some(exit_fn) = mdef.states[s as usize].on_exit {
                                 push_if_addr(exit_fn);
                             }
                         }
-                        for anc in mdef.ancestors(to_state) {
-                            if lca.is_none_or(|l| anc != l && mdef.is_ancestor(l, anc))
-                                && let Some(enter_fn) = mdef.states[anc as usize].on_enter
-                            {
+                        for s in mdef.entered_states(from, to_state) {
+                            if let Some(enter_fn) = mdef.states[s as usize].on_enter {
                                 push_if_addr(enter_fn);
                             }
                         }

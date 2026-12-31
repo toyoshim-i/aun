@@ -3,6 +3,7 @@
 use super::*;
 
 const STATE_EXIT: &str = include_str!("../../../aun-ir/testdata/state_exit.aun");
+const SELF_TRANSITION: &str = include_str!("../../../aun-ir/testdata/self_transition.aun");
 
 const TARGET: &str = r#"
 target board : z80 {
@@ -49,13 +50,18 @@ hal_copy_blob:
 
 /// Runs the program with the given states overlaid and returns the number of swaps.
 fn check(overlaid: &[&str], opts: CompileOptions) -> u8 {
-    let mut program = STATE_EXIT.to_string();
+    run(STATE_EXIT, "run_state_exit", 24228, overlaid, opts)
+}
+
+fn run(program: &str, entry: &str, expected: u16, overlaid: &[&str], opts: CompileOptions) -> u8 {
+    let mut program = program.to_string();
     for state in overlaid {
         let decl = format!("state {state}");
         assert_eq!(program.matches(&decl).count(), 1, "{decl}");
         program = program.replace(&decl, &format!("#[swap_boundary] {decl}"));
     }
-    let prog = aun_front::compile_str(0, &format!("{TARGET}{program}")).expect("front-end compile");
+    let target = TARGET.replace("run_state_exit", entry);
+    let prog = aun_front::compile_str(0, &format!("{target}{program}")).expect("front-end compile");
     let hal = [aun_z80::ExternalAsm {
         name: "hal.s".to_string(),
         source: HAL.to_string(),
@@ -96,7 +102,7 @@ fn check(overlaid: &[&str], opts: CompileOptions) -> u8 {
         );
         cpu.step(&mut hal);
     }
-    assert_eq!(cpu.hl(), 24228, "{overlaid:?} release={release}");
+    assert_eq!(cpu.hl(), expected, "{overlaid:?} release={release}");
     assert_eq!(cpu.sp, 0x9FFF);
     let swaps = out.globals.iter().find(|g| g.name == "SWAPS").unwrap();
     cpu.ram[swaps.addr as usize]
@@ -119,5 +125,27 @@ fn transitions_out_of_overlaid_states_return_before_the_code_is_replaced() {
         assert!(check(&["Play "], opts.clone()) > 0);
         // The code of `Walk` and `Swim` replaces each other.
         assert!(check(&["Play ", "Walk", "Swim"], opts) > 2);
+    }
+}
+
+#[test]
+fn self_transitions_leave_the_state_and_enter_it_again() {
+    let run = |overlaid: &[&str], opts| {
+        run(
+            SELF_TRANSITION,
+            "run_self_transition",
+            53408,
+            overlaid,
+            opts,
+        )
+    };
+    for opts in [
+        CompileOptions::debug(),
+        CompileOptions::release(),
+        release_no_shadow(),
+    ] {
+        assert_eq!(run(&[], opts.clone()), 0);
+        // The code of the state is loaded once, by the transition from `Off`.
+        assert_eq!(run(&["On ", "Run ", "One "], opts), 2);
     }
 }

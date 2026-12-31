@@ -1,9 +1,10 @@
 //! Expands `StateTransition` into explicit hook calls, payload stores, and a bare tag write.
 //!
 //! The order follows the language reference: `on_exit` hooks run bottom-up below the lowest
-//! common ancestor of the source and target states, then the tag and the payload are written,
-//! `#[zero_on_enter]` statics are reset, and `on_enter` hooks run top-down. When the source
-//! state is unknown, leaf states needing different hooks are told apart by their tag.
+//! common ancestor of the source and target states (below the parent in a self-transition),
+//! then the tag and the payload are written, `#[zero_on_enter]` statics are reset, and
+//! `on_enter` hooks run top-down. When the source state is unknown, leaf states needing
+//! different hooks are told apart by their tag.
 //!
 //! What remains is a `StateTransition` without payload, for which a backend only stores the tag,
 //! after loading the overlay image of the target state if the machine has swap boundaries.
@@ -32,18 +33,14 @@ struct Path {
 }
 
 fn path_from(mdef: &MachineDef, from: u8, to: u8, check: bool) -> Path {
-    let lca = mdef.lca(from, to);
-    let below = |s: &u8| lca.is_none_or(|l| *s != l && mdef.is_ancestor(l, *s));
     Path {
         legal: !check || mdef.is_transition_allowed(from, to),
         exits: mdef
-            .ancestors(from)
+            .left_states(from, to)
             .into_iter()
-            .rev()
-            .filter(below)
             .filter_map(|s| mdef.states[s as usize].on_exit)
             .collect(),
-        entered: mdef.ancestors(to).into_iter().filter(below).collect(),
+        entered: mdef.entered_states(from, to),
     }
 }
 

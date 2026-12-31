@@ -1,0 +1,118 @@
+// Shared by the end-to-end tests of the backends, which add the target and `main`.
+// A self-transition leaves the state and enters it again; its parent stays active.
+// `run_self_transition` returns 53408, the hash of the steps in the documented order.
+static mut STEPS: u16;
+
+fn step_log(code: u16) {
+    STEPS = STEPS *% 31u16 +% code;
+}
+
+machine Nested {
+    state Off;
+    state On {
+        level: u8,
+
+        state Run {
+            n: u16,
+            #[zero_on_enter]
+            static mut SEEN: u8;
+        };
+        state Rest;
+        initial Run;
+    }
+
+    initial Off;
+    transitions {
+        Off -> On::Run;
+        On::Run -> On::Run | On::Rest | Off;
+        On::Rest -> On::Run;
+    }
+
+    // The source state is not known here.
+    fn restart(&mut self, n: u16) {
+        self.transit(On::Run { level: 60u8, n: n });
+    }
+
+    on Off {
+        fn go(&mut self) { transit On::Run { level: 50u8, n: 1u16 }; }
+        fn again(&mut self) {}
+    }
+
+    on On {
+        fn on_enter(&mut self) { step_log(1u16); }
+        fn on_exit(&mut self) { step_log(2u16); }
+        // Stays active while the state below it is entered again.
+        fn again(&mut self) {
+            self.go();
+            step_log(self.level as u16);
+        }
+    }
+
+    on On::Run {
+        fn on_enter(&mut self) {
+            step_log(3u16);
+            step_log(self.n);
+            step_log(SEEN as u16);
+            SEEN = 7u8;
+        }
+        fn on_exit(&mut self) {
+            step_log(4u16);
+            step_log(self.n);
+        }
+        fn go(&mut self) {
+            self.level = self.level +% 1u8;
+            transit On::Run { n: self.n +% 10u16 };
+        }
+    }
+
+    on On::Rest {
+        fn on_enter(&mut self) { step_log(5u16); }
+        fn on_exit(&mut self) { step_log(6u16); }
+        fn go(&mut self) {}
+    }
+}
+
+machine Flat {
+    state One { v: u8 };
+    state Two;
+
+    initial Two;
+    transitions {
+        One -> One | Two;
+        Two -> One;
+    }
+
+    fn renew(&mut self, v: u8) {
+        self.transit(One { v: v });
+    }
+
+    on One {
+        fn on_enter(&mut self) { step_log(7u16 +% (self.v as u16)); }
+        fn on_exit(&mut self) { step_log(8u16 +% (self.v as u16)); }
+        fn go(&mut self) { transit One { v: self.v +% 20u8 }; }
+    }
+
+    on Two {
+        fn on_enter(&mut self) { step_log(9u16); }
+        fn on_exit(&mut self) { step_log(10u16); }
+        fn go(&mut self) { transit One { v: 1u8 }; }
+    }
+}
+
+static mut NESTED: Nested;
+static mut FLAT: Flat;
+
+#[export]
+pub fn run_self_transition() -> u16 {
+    NESTED = Nested::new();
+    FLAT = Flat::new();
+    STEPS = 0u16;
+    NESTED.go();
+    NESTED.again();
+    NESTED.restart(200u16);
+    NESTED.again();
+    FLAT.go();
+    FLAT.go();
+    FLAT.renew(90u8);
+    STEPS
+}

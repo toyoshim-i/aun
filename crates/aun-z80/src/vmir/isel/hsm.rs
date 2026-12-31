@@ -109,20 +109,13 @@ impl<'a> IselCtx<'a> {
     ) -> RegMask {
         let mut mask = RegMask::MAIN_CALLER_SAVED;
         if let Some(from) = from_state {
-            let lca = mdef.lca(from, to_state);
-            for anc in mdef.ancestors(from) {
-                let below_lca = lca.is_none_or(|l| anc != l && mdef.is_ancestor(l, anc));
-                if below_lca
-                    && let Some(exit_fn) = mdef.states.get(anc as usize).and_then(|s| s.on_exit)
-                {
+            for s in mdef.left_states(from, to_state) {
+                if let Some(exit_fn) = mdef.states.get(s as usize).and_then(|s| s.on_exit) {
                     mask = mask.union(self.fn_clobber(exit_fn));
                 }
             }
-            for anc in mdef.ancestors(to_state) {
-                let below_lca = lca.is_none_or(|l| anc != l && mdef.is_ancestor(l, anc));
-                if below_lca
-                    && let Some(enter_fn) = mdef.states.get(anc as usize).and_then(|s| s.on_enter)
-                {
+            for s in mdef.entered_states(from, to_state) {
+                if let Some(enter_fn) = mdef.states.get(s as usize).and_then(|s| s.on_enter) {
                     mask = mask.union(self.fn_clobber(enter_fn));
                 }
             }
@@ -745,12 +738,10 @@ impl<'a> IselCtx<'a> {
             self.split_cur_block(insts, VmirTerm::Unreachable, ok_bb);
         }
 
-        // 2. Call current state's `on_exit` chain bottom-up strictly below LCA.
+        // 2. Call the `on_exit` hooks of the states that are left, bottom-up.
         if let Some(from) = from_state {
-            let lca = mdef.lca(from, to_state);
-            for anc in mdef.ancestors(from).into_iter().rev() {
-                let below_lca = lca.is_none_or(|l| anc != l && mdef.is_ancestor(l, anc));
-                if below_lca && let Some(exit_fn) = mdef.states.get(anc as usize)?.on_exit {
+            for s in mdef.left_states(from, to_state) {
+                if let Some(exit_fn) = mdef.states.get(s as usize)?.on_exit {
                     self.emit_hook_call(machine_addr, exit_fn, insts)?;
                 }
             }
@@ -776,12 +767,9 @@ impl<'a> IselCtx<'a> {
                     .iter()
                     .filter(|s| s.is_leaf)
                     .filter_map(|st| {
-                        let lca = mdef.lca(st.id, to_state);
                         let fns: Vec<u32> = mdef
-                            .ancestors(st.id)
+                            .left_states(st.id, to_state)
                             .into_iter()
-                            .rev()
-                            .filter(|&a| lca.is_none_or(|l| a != l && mdef.is_ancestor(l, a)))
                             .filter_map(|a| mdef.states.get(a as usize).and_then(|s| s.on_exit))
                             .collect();
                         (!fns.is_empty()).then_some((st.id, fns))
@@ -943,14 +931,10 @@ impl<'a> IselCtx<'a> {
             }
         }
 
-        // 6. Zero `#[zero_on_enter]` state buffers and call `on_enter` chain top-down below LCA.
+        // 6. Zero the `#[zero_on_enter]` buffers of the entered states and call their `on_enter`
+        // hooks top-down.
         if let Some(from) = from_state {
-            let lca = mdef.lca(from, to_state);
-            let enter_states: Vec<u8> = mdef
-                .ancestors(to_state)
-                .into_iter()
-                .filter(|&anc| lca.is_none_or(|l| anc != l && mdef.is_ancestor(l, anc)))
-                .collect();
+            let enter_states = mdef.entered_states(from, to_state);
             self.emit_vmir_zero_state_buffers(machine_id, &enter_states, insts)?;
             for anc in enter_states {
                 if let Some(enter_fn) = mdef.states.get(anc as usize)?.on_enter {
@@ -961,7 +945,8 @@ impl<'a> IselCtx<'a> {
             let enter_done = self.alloc_vbid();
             let ancs = mdef.ancestors(to_state);
             let mut covered_all = false;
-            for &anc in ancs.iter().rev() {
+            // A self-transition enters the leaf again, like one from a sibling.
+            for &anc in ancs.iter().rev().skip(1) {
                 let st_anc = mdef.states.get(anc as usize)?;
                 let (lo, hi) = st_anc.leaf_range;
                 let enter_states: Vec<u8> = ancs

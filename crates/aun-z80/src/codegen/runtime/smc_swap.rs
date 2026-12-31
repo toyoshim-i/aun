@@ -701,10 +701,8 @@ pub(in crate::codegen) fn emit_swap_tables_and_trampolines(
             let mdef = &program.machines[key.machine_id as usize];
             let lca = mdef.lca(from, key.to_state);
             let exit_fns: Vec<u32> = mdef
-                .ancestors(from)
+                .left_states(from, key.to_state)
                 .into_iter()
-                .rev()
-                .filter(|&a| lca.is_none_or(|l| a != l && mdef.is_ancestor(l, a)))
                 .filter_map(|a| mdef.states[a as usize].on_exit)
                 .collect();
             static_groups
@@ -802,11 +800,8 @@ pub(in crate::codegen) fn emit_swap_tables_and_trampolines(
         let (mid, lca, to_state, exit_fns, _, _) = sig;
         let rep = keys[0];
         let mdef = &program.machines[*mid as usize];
-        let enter_states: Vec<u8> = mdef
-            .ancestors(*to_state)
-            .into_iter()
-            .filter(|&a| lca.is_none_or(|l| a != l && mdef.is_ancestor(l, a)))
-            .collect();
+        // Keys share `lca`, so either all of them or none are self-transitions.
+        let enter_states = mdef.entered_states(rep.from_state.unwrap_or(*to_state), *to_state);
         let enter_fns: Vec<u32> = enter_states
             .iter()
             .filter_map(|&a| mdef.states[a as usize].on_enter)
@@ -911,12 +906,9 @@ pub(in crate::codegen) fn emit_swap_tables_and_trampolines(
             if has_hierarchy && mdef.states.iter().any(|s| s.on_exit.is_some()) {
                 let mut cases = Vec::new();
                 for st in mdef.states.iter().filter(|s| s.is_leaf) {
-                    let lca = mdef.lca(st.id, key.to_state);
                     let fns: Vec<u32> = mdef
-                        .ancestors(st.id)
+                        .left_states(st.id, key.to_state)
                         .into_iter()
-                        .rev()
-                        .filter(|&a| lca.is_none_or(|l| a != l && mdef.is_ancestor(l, a)))
                         .filter_map(|a| mdef.states[a as usize].on_exit)
                         .collect();
                     if !fns.is_empty() {
@@ -1122,7 +1114,8 @@ pub(in crate::codegen) fn emit_swap_tables_and_trampolines(
             }
             emit_enter_chain(asm, &enter_fns);
         } else {
-            for (ci, &anc) in ancs.iter().enumerate().rev() {
+            // A self-transition enters the leaf again, like one from a sibling.
+            for (ci, &anc) in ancs.iter().enumerate().rev().skip(1) {
                 let st_anc = &mdef.states[anc as usize];
                 let (lo, hi) = st_anc.leaf_range;
                 if lo > 0 {

@@ -371,7 +371,7 @@ machine Ball {
   - The transition would end a lifecycle hook, a recursive function, or a function that code outside the program may call and that still has work to do.
   - The transition would leave a `with bank` scope whose bank is selected at run time.
 - `goto`, the former name of `transit`, stays reserved and reports an error.
-- **Self-transitions** (`StateA -> StateA` when explicitly listed in `transitions`): runs `on_exit` -> re-initializes fields -> runs `on_enter`.
+- **Self-transitions** (`StateA -> StateA` when explicitly listed in `transitions`): leaves only the leaf state itself and enters it again. Runs its `on_exit`, re-initializes its fields (the initializer must list all of them) and `#[zero_on_enter]` buffers, then runs its `on_enter`. Ancestor states stay active.
 
 ### 5.4 Static vs. Dynamic Transitions
 - **Static transition**: `transit StateB { ... }` inside `on StateA { ... }` or `match m { StateA(s) => ... }`. Checked against `transitions` at compile time (0 runtime overhead).

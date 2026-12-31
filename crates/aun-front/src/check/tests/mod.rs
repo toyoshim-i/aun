@@ -109,6 +109,30 @@ fn reject_mutable_aliasing_allow_disjoint_fields() {
 }
 
 #[test]
+fn self_transition_initializes_the_fields_of_the_state_again() {
+    let src = |init: &str| {
+        format!(
+            "machine M {{
+                state P {{ kept: u8, state A {{ x: u8 }}; initial A; }}
+                transitions {{ P::A -> P::A; }}
+                on P::A {{ fn step(&mut self) {{ transit P::A{init}; }} }}
+            }}"
+        )
+    };
+    let check = |init: &str| {
+        let file = Parser::parse_str(0, &src(init)).unwrap();
+        Checker::check_and_lower(&file)
+    };
+    assert!(check(" { x: self.x +% 1u8 }").is_ok());
+    let errs = check("").unwrap_err();
+    assert!(
+        errs.iter()
+            .any(|d| d.message.contains("requires 1 field(s), got 0")),
+        "{errs:?}"
+    );
+}
+
+#[test]
 fn reject_forbidden_static_transition_and_strict_dynamic_goto() {
     let bad_static = r#"
             machine Ball {

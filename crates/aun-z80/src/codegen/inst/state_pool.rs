@@ -482,12 +482,10 @@ impl<'a> EmitCtx<'a> {
                         .unwrap();
                 }
 
-                // 2. Call current state's on_exit chain bottom-up strictly below LCA
+                // 2. Call the on_exit hooks of the states that are left, bottom-up
                 if let Some(from) = from_state {
-                    let lca = mdef.lca(*from, *to_state);
-                    for anc in mdef.ancestors(*from).into_iter().rev() {
-                        let below_lca = lca.is_none_or(|l| anc != l && mdef.is_ancestor(l, anc));
-                        if below_lca && let Some(exit_fn) = mdef.states[anc as usize].on_exit {
+                    for s in mdef.left_states(*from, *to_state) {
+                        if let Some(exit_fn) = mdef.states[s as usize].on_exit {
                             let ename = crate::codegen::resolve_fn_target(
                                 self.program,
                                 self.plan,
@@ -539,12 +537,9 @@ impl<'a> EmitCtx<'a> {
                         }
                         let exit_done = self.fresh_label("exit_done");
                         for st in mdef.states.iter().filter(|s| s.is_leaf) {
-                            let lca = mdef.lca(st.id, *to_state);
                             let fns: Vec<u32> = mdef
-                                .ancestors(st.id)
+                                .left_states(st.id, *to_state)
                                 .into_iter()
-                                .rev()
-                                .filter(|&a| lca.is_none_or(|l| a != l && mdef.is_ancestor(l, a)))
                                 .filter_map(|a| mdef.states[a as usize].on_exit)
                                 .collect();
                             if !fns.is_empty() {
@@ -919,12 +914,7 @@ impl<'a> EmitCtx<'a> {
 
                 // 6. Zero `#[zero_on_enter]` state buffers and call target state's on_enter chain top-down strictly below LCA
                 if let Some(from) = from_state {
-                    let lca = mdef.lca(*from, *to_state);
-                    let enter_states: Vec<u8> = mdef
-                        .ancestors(*to_state)
-                        .into_iter()
-                        .filter(|&anc| lca.is_none_or(|l| anc != l && mdef.is_ancestor(l, anc)))
-                        .collect();
+                    let enter_states = mdef.entered_states(*from, *to_state);
                     if crate::codegen::runtime::emit_zero_state_buffers(
                         self.asm,
                         self.program,
@@ -948,7 +938,8 @@ impl<'a> EmitCtx<'a> {
                     emit_inst!(self.asm, Pop, b::r16(Reg16::AF)).unwrap();
                     let enter_done = self.fresh_label("enter_done");
                     let ancs = mdef.ancestors(*to_state);
-                    for anc in ancs.iter().rev() {
+                    // A self-transition enters the leaf again, like one from a sibling.
+                    for anc in ancs.iter().rev().skip(1) {
                         let st_anc = &mdef.states[*anc as usize];
                         let next_lbl = self.fresh_label("ent_nx");
                         let (lo, hi) = st_anc.leaf_range;

@@ -16,6 +16,7 @@ pub fn main() { OUT = run_transitions(); }
 "#;
 const PROGRAM: &str = include_str!("../../aun-ir/testdata/state_transitions.aun");
 const STATE_EXIT: &str = include_str!("../../aun-ir/testdata/state_exit.aun");
+const SELF_TRANSITION: &str = include_str!("../../aun-ir/testdata/self_transition.aun");
 
 fn check(program: &str, entry: &str, expected: u16) {
     let src = format!("{}{program}", TARGET.replace("run_transitions", entry));
@@ -43,4 +44,9 @@ fn hierarchical_transitions_run_hooks_and_copy_payloads() {
 #[test]
 fn transitions_end_the_handlers_of_the_states_they_leave() {
     check(STATE_EXIT, "run_state_exit", 24228);
+}
+
+#[test]
+fn self_transitions_leave_the_state_and_enter_it_again() {
+    check(SELF_TRANSITION, "run_self_transition", 53408);
 }

@@ -599,12 +599,7 @@ impl<'a> FnLowerer<'a> {
                     );
                     return None;
                 }
-                let lca = mdef.lca(cur_sid, to_leaf);
-                let entered: Vec<u8> = mdef
-                    .ancestors(to_leaf)
-                    .into_iter()
-                    .filter(|&a| lca.is_none_or(|l| a != l && mdef.is_ancestor(l, a)))
-                    .collect();
+                let entered = mdef.entered_states(cur_sid, to_leaf);
                 let field_vals =
                     self.lower_state_payload(&mdef, &entered, state_name, fields, expr.span)?;
                 if self.match_ctx.is_some() && self.logical_ret_ty() != IrType::Unit {

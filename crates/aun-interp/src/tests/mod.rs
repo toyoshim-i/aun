@@ -2116,3 +2116,17 @@ fn transitions_end_the_handlers_of_the_states_they_leave() {
         "{results:?}"
     );
 }
+
+#[test]
+fn self_transitions_leave_the_state_and_enter_it_again() {
+    let src = format!(
+        "target t : z80 {{ space Main @ 0x8000..0xEFFF; }}\n{}\n#[test] fn t() {{ assert!(run_self_transition() == 53408u16); }}",
+        include_str!("../../../aun-ir/testdata/self_transition.aun")
+    );
+    let prog = aun_front::compile_str(0, &src).expect("front-end compile");
+    let results = Interpreter::new().run_tests(&prog);
+    assert!(
+        matches!(results[..], [(_, TestOutcome::Passed)]),
+        "{results:?}"
+    );
+}
