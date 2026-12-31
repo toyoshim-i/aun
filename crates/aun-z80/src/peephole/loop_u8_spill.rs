@@ -68,6 +68,112 @@ fn rewrite_hl_ind_to_reg(inst: &LirInst, reg: Reg8) -> Option<LirInst> {
     }
 }
 
+fn is_priv_abs_live_outside(
+    kinds: &[RuleKind],
+    start: usize,
+    end: usize,
+    hdr: usize,
+    be: usize,
+    uchiguri_base: u16,
+    abs: u16,
+) -> bool {
+    let masks = [
+        RegSet::r16(Reg16::HL),
+        RegSet::r16(Reg16::IX),
+        RegSet::r16(Reg16::IY),
+    ];
+    for range in [start..hdr, (be + 1)..end] {
+        // Track known `__aun_ram` pointers in `[HL, IX, IY]` across straight-line code.
+        let mut cur: [Option<u16>; 3] = [None; 3];
+        for kind in &kinds[range] {
+            match kind {
+                RuleKind::Label(_) => cur = [None; 3],
+                RuleKind::Inst { inst, .. } => {
+                    match inst {
+                        LirInst::LdMem8 { addr, .. } => {
+                            if sym_to_abs(addr, uchiguri_base) == Some(abs) {
+                                return true;
+                            }
+                        }
+                        LirInst::Ld16Mem { addr, .. } => {
+                            if let Some(a) = sym_to_abs(addr, uchiguri_base)
+                                && (a == abs || a.wrapping_add(1) == abs)
+                            {
+                                return true;
+                            }
+                        }
+                        LirInst::Ld16Imm { dst, val } => {
+                            let target = sym_to_abs(val, uchiguri_base);
+                            if target == Some(abs) {
+                                return true;
+                            }
+                            match dst {
+                                Reg16::HL => cur[0] = target,
+                                Reg16::IX => cur[1] = target,
+                                Reg16::IY => cur[2] = target,
+                                _ => {}
+                            }
+                            continue;
+                        }
+                        LirInst::Inc16(r @ (Reg16::HL | Reg16::IX | Reg16::IY))
+                        | LirInst::Dec16(r @ (Reg16::HL | Reg16::IX | Reg16::IY)) => {
+                            let idx = match r {
+                                Reg16::HL => 0,
+                                Reg16::IX => 1,
+                                _ => 2,
+                            };
+                            if let Some(a) = cur[idx] {
+                                let na = if matches!(inst, LirInst::Inc16(_)) {
+                                    a.wrapping_add(1)
+                                } else {
+                                    a.wrapping_sub(1)
+                                };
+                                cur[idx] = Some(na);
+                                if na == abs {
+                                    return true;
+                                }
+                            }
+                            continue;
+                        }
+                        LirInst::Ld8 {
+                            src: Op8::Indexed(ir, disp),
+                            ..
+                        }
+                        | LirInst::Alu8 {
+                            src: Op8::Indexed(ir, disp),
+                            ..
+                        }
+                        | LirInst::Bit {
+                            target: Op8::Indexed(ir, disp),
+                            ..
+                        } => {
+                            let base = match ir {
+                                crate::lir::IndexReg::IX => cur[1],
+                                crate::lir::IndexReg::IY => cur[2],
+                            };
+                            if let Some(b) = base
+                                && b.wrapping_add(*disp as i16 as u16) == abs
+                            {
+                                return true;
+                            }
+                        }
+                        LirInst::Add16 { dst: Reg16::HL, .. } if cur[0].is_some() => return true,
+                        _ => {}
+                    }
+                    let eff = inst.effects();
+                    for i in 0..3 {
+                        if eff.writes.intersects(masks[i]) || eff.is_reg_opaque() {
+                            cur[i] = None;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
 /// Promotes 1-byte private RAM slots accessed inside a single-entry straight-line `djnz` /
 /// conditional back-edge loop into free 8-bit registers (`D`, `E`, `C`, `H`, `L`) (#779).
 pub(super) fn promote_djnz_u8_spills_to_regs(
@@ -615,21 +721,8 @@ pub(super) fn promote_djnz_u8_spills_to_regs(
                         continue;
                     }
                     let sym = abs_to_sym(abs, uchiguri_base);
-                    let live_outside = kinds[start..hdr]
-                        .iter()
-                        .chain(kinds[(be + 1)..end].iter())
-                        .any(|k| {
-                            let RuleKind::Inst { inst, .. } = k else {
-                                return false;
-                            };
-                            match inst {
-                                LirInst::LdMem8 { addr, .. }
-                                | LirInst::Ld16Imm { val: addr, .. } => {
-                                    sym_to_abs(addr, uchiguri_base) == Some(abs)
-                                }
-                                _ => false,
-                            }
-                        });
+                    let live_outside =
+                        is_priv_abs_live_outside(&kinds, start, end, hdr, be, uchiguri_base, abs);
                     if live_outside {
                         let post = insert_after.entry(be).or_default();
                         post.push(LirLine::from(LirInst::LdMem8 {
@@ -664,20 +757,8 @@ pub(super) fn promote_djnz_u8_spills_to_regs(
                 }));
 
                 // Write back on exit if `sym` is referenced anywhere outside `(hdr + 1)..be`.
-                let live_outside = kinds[start..hdr]
-                    .iter()
-                    .chain(kinds[(be + 1)..end].iter())
-                    .any(|k| {
-                        let RuleKind::Inst { inst, .. } = k else {
-                            return false;
-                        };
-                        match inst {
-                            LirInst::LdMem8 { addr, .. } | LirInst::Ld16Imm { val: addr, .. } => {
-                                sym_to_abs(addr, uchiguri_base) == Some(abs)
-                            }
-                            _ => false,
-                        }
-                    });
+                let live_outside =
+                    is_priv_abs_live_outside(&kinds, start, end, hdr, be, uchiguri_base, abs);
                 if live_outside {
                     let post = insert_after.entry(be).or_default();
                     post.push(LirLine::from(LirInst::Ld8 {
@@ -2327,5 +2408,56 @@ mod tests {
             op: AluOp8::Xor,
             src: Op8::Reg(Reg8::A)
         }));
+    }
+
+    #[test]
+    fn promote_djnz_u8_spills_preserves_writeback_for_hl_walked_post_loop_read() {
+        let s10 = SymExpr::SymOffset("__aun_ram".to_string(), 10);
+        let s12 = SymExpr::SymOffset("__aun_ram".to_string(), 12);
+        let lines = vec![
+            LirLine::label("f"),
+            LirLine::from(LirInst::Ld8 {
+                dst: Reg8::B,
+                src: Op8::Imm(4),
+            }),
+            LirLine::label("f_bb1"),
+            LirLine::from(LirInst::LdMem8 {
+                dst: Reg8::A,
+                addr: s12.clone(),
+            }),
+            LirLine::from(LirInst::Inc8(Op8::Reg(Reg8::A))),
+            LirLine::from(LirInst::StMem8 {
+                addr: s12.clone(),
+                src: Reg8::A,
+            }),
+            LirLine::from(LirInst::Djnz("f_bb1".to_string())),
+            // Post-loop read of `__aun_ram + 12` via `HL` walk from `__aun_ram + 10`:
+            LirLine::from(LirInst::Ld16Imm {
+                dst: Reg16::HL,
+                val: s10,
+            }),
+            LirLine::from(LirInst::Inc16(Reg16::HL)),
+            LirLine::from(LirInst::Inc16(Reg16::HL)),
+            LirLine::from(LirInst::Ld8 {
+                dst: Reg8::A,
+                src: Op8::HlInd,
+            }),
+            LirLine::from(LirInst::Ret(None)),
+        ];
+        let mut privs = HashMap::new();
+        privs.insert("f".to_string(), vec![(10, 14)]);
+        let out = promote_djnz_u8_spills_to_regs(&lines, &privs, &HashSet::new());
+        let djnz_pos = out
+            .iter()
+            .position(|l| matches!(l.item, LirItem::Inst(LirInst::Djnz(_))))
+            .unwrap();
+        assert!(
+            out[(djnz_pos + 1)..].iter().any(|l| l.item
+                == LirItem::Inst(LirInst::StMem8 {
+                    addr: s12.clone(),
+                    src: Reg8::A
+                })),
+            "promoted slot read via post-loop HL walk must be written back after djnz: {out:?}"
+        );
     }
 }
