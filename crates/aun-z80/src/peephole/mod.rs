@@ -1620,6 +1620,21 @@ pub(super) fn next_non_comment(kinds: &[RuleKind], start: usize) -> Option<usize
     (start..kinds.len()).find(|&idx| !matches!(kinds[idx], RuleKind::EmptyOrComment))
 }
 
+/// Like [`next_non_comment`], but stops at an inline asm marker, so a rule that starts outside an
+/// asm region never edits the instructions inside it.
+pub(super) fn next_in_region(lines: &[LirLine], kinds: &[RuleKind], start: usize) -> Option<usize> {
+    let next = next_non_comment(kinds, start)?;
+    lines[start..next]
+        .iter()
+        .all(|l| {
+            !matches!(
+                l.annotations.region,
+                Some(LirRegion::AsmBegin | LirRegion::AsmEnd)
+            )
+        })
+        .then_some(next)
+}
+
 pub(super) fn build_label_positions(kinds: &[RuleKind]) -> HashMap<String, usize> {
     let mut map = HashMap::new();
     for (idx, kind) in kinds.iter().enumerate() {
@@ -2209,5 +2224,14 @@ mod ex_de_hl_cancel_tests {
             2,
             "ex de, hl must NOT cancel across ret z that returns HL: {out:?}"
         );
+    }
+
+    /// A rule that starts before an asm region must not delete an instruction inside it: the region's
+    /// `@uses` would no longer list what the region reads.
+    #[test]
+    fn copy_before_asm_region_keeps_the_region_body() {
+        let src = "foo:\n    ld b, a\n; @aun:asm_begin @uses=b,c @clobbers=a\n    ld a, b\n    add a, c\n; @aun:asm_end\n    ld (hl), b\n    ret ; @live=a\n";
+        let out = optimize_asm(src);
+        assert!(out.contains("ld a, b\n    add a, c"), "{out}");
     }
 }

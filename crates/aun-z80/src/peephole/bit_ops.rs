@@ -122,9 +122,9 @@ fn has_nearby_addr_reuse(
                 }) if m_addr == addr => {
                     // Only reuse `HL` proactively when followed by a single-bit RMW store to `addr`
                     // (`ld a, (addr); or/and imm | set/res k, a; ld (addr), a`), saving 6 B + 18 T.
-                    if let Some(ni) = next_non_comment(kinds, pos + 1)
+                    if let Some(ni) = next_in_region(lines, kinds, pos + 1)
                         && match_a_bit_rmw(&lines[ni], &kinds[ni]).is_some()
-                        && let Some(n2) = next_non_comment(kinds, ni + 1)
+                        && let Some(n2) = next_in_region(lines, kinds, ni + 1)
                         && let LirItem::Inst(LirInst::StMem8 {
                             addr: st_addr,
                             src: Reg8::A,
@@ -171,6 +171,7 @@ fn has_nearby_addr_reuse(
 }
 
 pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
+    let next_non_comment = |kinds: &[RuleKind], start| next_in_region(lines, kinds, start);
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let label_pos = build_label_positions(&kinds);
     let label_pos_ref: HashMap<&str, usize> =

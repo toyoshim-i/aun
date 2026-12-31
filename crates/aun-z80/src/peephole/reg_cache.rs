@@ -721,7 +721,7 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
                     && ops.len() == 2
                     && (ops[0].eq_ignore_ascii_case("l") || ops[0].eq_ignore_ascii_case("e"))
                     && let Some(d0) = ix_displacement(&ops[1])
-                    && let Some(ni) = next_non_comment(&kinds, i + 1)
+                    && let Some(ni) = next_in_region(lines, &kinds, i + 1)
                     && let RuleKind::Inst {
                         mnemonic: m2,
                         ops: ops2,

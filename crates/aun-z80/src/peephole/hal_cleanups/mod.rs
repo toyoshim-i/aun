@@ -17,8 +17,8 @@ use super::context::{ChunkFeatures, PeepholeFnContext};
 use super::index_copy::{collect_fn_spans, is_dead_at};
 use super::{RuleKind, rule_view};
 use crate::lir::{
-    AluOp8, Cond, ControlFlow, FlagSet, IndexReg, LirInst, LirItem, LirLine, Op8, Reg8, Reg16,
-    RegSet, SymExpr,
+    AluOp8, Cond, ControlFlow, FlagSet, IndexReg, LirInst, LirItem, LirLine, LirRegion, Op8, Reg8,
+    Reg16, RegSet, SymExpr,
 };
 
 mod callee_facts;
@@ -62,6 +62,30 @@ fn is_call_free_local_fn(
         }
     }
     true
+}
+
+/// Replaces the instruction at `at`, keeping its membership in an inline asm region.
+fn replace_inst(lines: &mut [LirLine], kinds: &mut [RuleKind], at: usize, inst: LirInst) {
+    let mut line = LirLine::from(inst);
+    line.inline_asm = lines[at].inline_asm;
+    kinds[at] = rule_view(&line);
+    lines[at] = line;
+}
+
+/// Records that the asm region around `at` now reads `reg` when it was entered after `copy_at`.
+/// Liveness trusts the region's `@uses`, so a missing register would make its last load look dead.
+fn add_asm_region_use(lines: &mut [LirLine], copy_at: usize, at: usize, reg: Reg8) {
+    if !lines[at].inline_asm {
+        return;
+    }
+    let begin = lines[copy_at..at]
+        .iter_mut()
+        .rfind(|l| l.annotations.region == Some(LirRegion::AsmBegin));
+    if let Some(uses) = begin.and_then(|l| l.annotations.uses.as_mut())
+        && !uses.contains(&reg)
+    {
+        uses.push(reg);
+    }
 }
 
 /// Runs before IX->HL loop demotion: eliminates `ld tmp, src; ...; ld a, tmp` when `src` is
@@ -157,19 +181,20 @@ pub(super) fn elide_redundant_reg_copies(lines: &[LirLine]) -> LineBuffer {
             delete.insert(i);
             fn_lines[i] = LirLine::blank();
             fn_kinds[i] = RuleKind::EmptyOrComment;
-            if let Some(op) = alu_op {
-                fn_lines[j] = LirLine::from(LirInst::Alu8 {
-                    op,
-                    src: Op8::Reg(src),
-                });
-                fn_kinds[j] = rule_view(&fn_lines[j]);
-                continue;
-            }
-            fn_lines[j] = LirLine::from(LirInst::Ld8 {
+            add_asm_region_use(&mut fn_lines, i, j, src);
+            let load_a = LirInst::Ld8 {
                 dst: Reg8::A,
                 src: Op8::Reg(src),
-            });
-            fn_kinds[j] = rule_view(&fn_lines[j]);
+            };
+            if let Some(op) = alu_op {
+                let alu = LirInst::Alu8 {
+                    op,
+                    src: Op8::Reg(src),
+                };
+                replace_inst(&mut fn_lines, &mut fn_kinds, j, alu);
+                continue;
+            }
+            replace_inst(&mut fn_lines, &mut fn_kinds, j, load_a.clone());
 
             // Check if `ld a, src` is immediately followed by `inc a; ld src, a` -> `inc src; ld a, src`.
             let next_inst =
@@ -199,13 +224,9 @@ pub(super) fn elide_redundant_reg_copies(lines: &[LirLine]) -> LineBuffer {
                     } if *dst == src
                 )
             {
-                fn_lines[j] = LirLine::from(LirInst::Inc8(Op8::Reg(src)));
-                fn_kinds[j] = rule_view(&fn_lines[j]);
-                fn_lines[k1] = LirLine::from(LirInst::Ld8 {
-                    dst: Reg8::A,
-                    src: Op8::Reg(src),
-                });
-                fn_kinds[k1] = rule_view(&fn_lines[k1]);
+                let inc = LirInst::Inc8(Op8::Reg(src));
+                replace_inst(&mut fn_lines, &mut fn_kinds, j, inc);
+                replace_inst(&mut fn_lines, &mut fn_kinds, k1, load_a);
                 delete.insert(k2);
                 fn_lines[k2] = LirLine::blank();
                 fn_kinds[k2] = RuleKind::EmptyOrComment;
@@ -2273,5 +2294,24 @@ foo:
             overlaps_sym(&ld_ix, &sym_5, 1, Some(0xC000)),
             "ld ix, __aun_ram + 6 must overlap __aun_ram + 5 via negative index displacement"
         );
+    }
+
+    /// Redirecting an operand inside an asm region must update the region's `@uses`; otherwise
+    /// the load of the new source register before the region looks dead.
+    #[test]
+    fn copy_elision_into_asm_region_keeps_source_register_live() {
+        let src = "foo:\n    ld h, a\n    ld d, h\n; @aun:asm_begin @uses=a,e,d @clobbers=e,a,d\n    rra\n    ld a, e\n    adc a, d\n    ld e, a\n; @aun:asm_end\n    ld h, e\n    ld a, h\n    ret ; @live=a\n";
+        let text: Vec<String> = src.lines().map(str::to_string).collect();
+        let lines = elide_redundant_reg_copies(&LirLine::parse_legacy_lines(&text)).into_vec();
+        let adc = lines
+            .iter()
+            .find(|l| l.render_zilog().contains("adc a, h"))
+            .expect("the copy through D is elided");
+        assert!(adc.inline_asm);
+        let begin = lines
+            .iter()
+            .find(|l| l.annotations.region == Some(LirRegion::AsmBegin))
+            .unwrap();
+        assert!(begin.annotations.uses.as_ref().unwrap().contains(&Reg8::H));
     }
 }

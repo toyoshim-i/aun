@@ -75,6 +75,7 @@ pub(super) fn match_redundant_ex_de_hl(lines: &[LirLine], i: usize, limit: usize
 }
 
 pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
+    let next_non_comment = |kinds: &[RuleKind], start| next_in_region(lines, kinds, start);
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let label_pos = build_label_positions(&kinds);
     let local_label_pos: HashMap<&str, usize> = label_pos
