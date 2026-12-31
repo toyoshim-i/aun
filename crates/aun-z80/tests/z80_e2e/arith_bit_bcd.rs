@@ -2010,7 +2010,7 @@ copy_blob_stub::
             },
         )
     };
-    super::issue659_665::check_pack_effort(src, compile);
+    super::check_pack_effort(src, compile);
     let out = compile(&prog, false)
         .expect("issue #70 tight multi-space overlay should pack without E006");
     let main_blob = out

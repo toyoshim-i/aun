@@ -1,4 +1,6 @@
-mod part2;
+mod induction_vars;
+mod load_scheduling;
+mod memory_idioms;
 
 use super::*;
 use std::collections::HashMap;
@@ -1556,4 +1558,43 @@ c
         bcl.sentinel
     );
     assert!(bcl.inc_e_fixed, "0xF100 + c stays within a 256-byte page");
+}
+
+fn make_test_fn(
+    name: &str,
+    param_count: usize,
+    locals: Vec<LocalSlot>,
+    ret_ty: IrType,
+    blocks: Vec<BasicBlock>,
+    next_val: ValueId,
+) -> IrFunction {
+    IrFunction {
+        id: 0,
+        name: name.into(),
+        is_pub: true,
+        inline_hint: Default::default(),
+        is_hot: false,
+        branch_hints: Default::default(),
+        unroll_hints: Default::default(),
+        param_count,
+        locals,
+        ret_ty,
+        is_test: false,
+        expected_panic: None,
+        is_reentrant: false,
+        interrupt_source: None,
+        isr_using: None,
+        allow_regs: Vec::new(),
+        requires_banks: Vec::new(),
+        requires_di: false,
+        overlay_state: None,
+        owner_state: None,
+        mock_target: None,
+        export_name: None,
+        cycle_budget: None,
+        loop_bounds: HashMap::new(),
+        blocks,
+        next_val,
+        ..Default::default()
+    }
 }

@@ -2363,3 +2363,86 @@ fn aun_vmir_nested_2d_loop_partitions_outer_into_shadow_with_zero_inner_exx_on_z
         "default-ON nested 2D loop must beat --no-shadow-regs ({ts_def}T vs {ts_no}T)\nno-sh:\n{asm_no}\ndef:\n{asm_def}"
     );
 }
+
+#[test]
+fn issue827_allow_regs_vmir_shadow_register_promotion() {
+    // E2E check on a 4-stream walking-pointer loop under opt-in target `allow_regs(...)`:
+    // verify VMIR shadow-bank allocation promotes live 16-bit cursors to alternate registers
+    // via `exx` (without requiring `#[requires(di)]` magic) and preserves exact Z80 VM output.
+    let src = r#"
+target pc88 : z80 {
+    space MainRam @ 0x0100..0x7FFF;
+    stack MainStack @ 0xF000..0xF0FF;
+    allow_regs(AF', BC', DE', HL');
+}
+static mut A_BUF: [u8; 64] = [0; 64];
+static mut B_BUF: [u8; 64] = [0; 64];
+static mut C_BUF: [u8; 64] = [0; 64];
+static mut OUT_BUF: [u8; 64] = [0; 64];
+
+#[inline(never)]
+pub fn mix_four_streams(n: u8) {
+    let mut pa: u16 = 0u16;
+    let mut pb: u16 = 0u16;
+    let mut pc: u16 = 0u16;
+    let mut po: u16 = 0u16;
+    for _i in 0u8..n {
+        let v = A_BUF[pa] ^ B_BUF[pb] ^ C_BUF[pc];
+        OUT_BUF[po] = v;
+        pa = pa +% 1u16;
+        pb = pb +% 2u16;
+        pc = pc +% 3u16;
+        po = po +% 1u16;
+    }
+}
+
+pub fn main() -> u8 {
+    for i in 0u8..32u8 {
+        A_BUF[i] = i +% 1u8;
+        B_BUF[i] = i *% 3u8;
+        C_BUF[i] = i ^ 0x55u8;
+    }
+    mix_four_streams(8u8);
+    OUT_BUF[0] +% OUT_BUF[1] +% OUT_BUF[7]
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).expect("front #827 exx");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x8000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 #827 exx");
+
+    let fn_asm = out
+        .asm_listing
+        .split("\nmix_four_streams:\n")
+        .nth(1)
+        .unwrap_or_else(|| panic!("missing mix_four_streams:\n{}", out.asm_listing))
+        .split("\n\n")
+        .next()
+        .unwrap();
+    assert!(
+        fn_asm.contains("exx"),
+        "issue #827: allow_regs four-stream cursor loop should promote to shadow regs via VMIR exx:\n{fn_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 500_000);
+    let calc = |k: u8| -> u8 {
+        let a = k.wrapping_add(1);
+        let b = (k.wrapping_mul(2)).wrapping_mul(3);
+        let c = (k.wrapping_mul(3)) ^ 0x55;
+        a ^ b ^ c
+    };
+    let expected = calc(0).wrapping_add(calc(1)).wrapping_add(calc(7));
+    assert_eq!(cpu.a, expected);
+}

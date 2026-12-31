@@ -26,31 +26,69 @@ fn slice_fn<'a>(asm: &'a str, label: &str, next_sep: &str) -> &'a str {
     &asm[start..end]
 }
 
+fn check_pack_effort(
+    src: &str,
+    compile: impl Fn(&aun_ir::IrProgram, bool) -> Result<aun_z80::LinkOutput, String>,
+) {
+    // #662: one byte of secondary capacity cannot hold an aligned image.
+    let tight = aun_front::compile_str(0, &src.replace("0xD6FF", "0xD600")).unwrap();
+    for max in [false, true] {
+        let err = compile(&tight, max).expect_err("impossible overlay should fail");
+        assert!(err.contains("exceeds"), "{err}");
+        assert_eq!(err.contains("--pack-effort=max"), !max, "{err}");
+    }
+}
+
+fn fn_span_bytes(out: &aun_z80::LinkOutput, name: &str) -> u16 {
+    let start = out.symbols[name];
+    let next = out
+        .symbols
+        .values()
+        .copied()
+        .filter(|&a| a > start)
+        .min()
+        .unwrap_or(out.code_origin + out.resident_bin.len() as u16);
+    next - start
+}
+
 mod abi_call_layout;
-mod abi_call_layout_2;
 mod arith_bit_bcd;
-mod arith_bit_bcd_2;
+mod bcd;
 mod bits_and_aggregates;
+mod blit_loops;
+mod bresenham_loops;
+mod call_args;
+mod checks_and_budgets;
+mod compare;
+mod countdown_loops;
+mod enums_and_structs;
+mod fixed_point;
+mod index_reg_cursors;
+mod index_reg_params;
+mod inline_asm;
+mod inlining_and_outlining;
+mod interrupts;
+mod io_and_bank;
 mod ix_iy_array;
-mod ix_iy_array_2;
+mod ldir_copies;
+mod linking_and_startup;
+mod loop_carried_values;
 mod loop_osr;
-mod loop_osr_2;
-mod opt_misc;
-mod opt_misc_2;
-mod opt_misc_3;
-mod opt_misc_4;
-mod opt_misc_5;
-mod opt_misc_6;
-mod opt_misc_7;
-mod opt_misc_8;
+mod mul_div_shift;
 mod overlay_asm;
-mod overlay_asm_2;
 mod overlay_clone_opt;
+mod overlay_spaces;
+mod page_aligned_tables;
+mod register_reuse;
+mod saturate_and_clamp;
+mod short_circuit_bool;
+mod state_machines;
+mod static_memory_access;
+mod volatile_loops;
 
 #[path = "../support/tracking_bench.rs"]
 mod tracking_bench;
 
-mod issue659_665;
 #[path = "../support/lir_effects.rs"]
 mod lir_effects;
 mod shadow_regs;

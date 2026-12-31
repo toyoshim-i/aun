@@ -1,5 +1,10 @@
-mod part2;
-mod part3;
+mod asm_and_registers;
+mod enums_and_match;
+mod items_and_attributes;
+mod machine_blocks;
+mod ranges_and_numbers;
+mod references_and_generics;
+mod struct_and_array_layout;
 mod transit;
 
 use super::*;

@@ -2307,8 +2307,8 @@ pub fn render(pos_hi_in: u32, pos_lo_in: u32, inc_hi: u32, inc_lo: u32) {
     }
 }
 
-#[path = "regressions/issue515.rs"]
-mod issue515;
+#[path = "regressions/pcm_sample_fetch.rs"]
+mod pcm_sample_fetch;
 
 #[test]
 fn issue528_floor_division_avoids_predicated_decrement() {

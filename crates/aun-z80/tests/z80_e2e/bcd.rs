@@ -1,544 +1,6 @@
+//! Packed BCD arithmetic, conversion and digit access.
+
 use super::*;
-
-#[test]
-fn z80_e2e_issue132_multi_space_respills_after_resident_growth() {
-    // Issue #132: With `overlay_load_align = 256`, if Resident grows slightly between the
-    // initial probe (Pass 1) and the final layout (Pass 3), a multi-space state's usable
-    // primary window `floor(budget / 256) * 256` can drop by a full 256 B step.
-    // The linker must re-run multi-space spilling with the final Resident window whenever
-    // secondary spaces still have room, rather than failing with E006.
-    let ext_asm = aun_z80::ExternalAsm {
-        name: "stub.s".to_string(),
-        source: r#"
-.area _CODE
-copy_blob_stub::
-    ld a, b
-    or c
-    ret z
-    ldir
-    ret
-"#
-        .to_string(),
-        is_startup: false,
-        owner_state: None,
-    };
-
-    let build_src = |main_ram_end: u16| -> String {
-        format!(
-            r#"
-        target pc88_respill : z80 {{
-            space MainRam : flat @ 0x0100..0x{main_ram_end:04X};
-            space SecHigh : flat @ 0xD600..0xDDFF;
-            stack MainStack @ 0xBF00..0xBFFF;
-            on_swap(ops: &const [LoadOp]) => copy_swap(ops);
-        }}
-
-        extern "asm" {{
-            fn copy_blob_stub(src: u16 in HL, dst: u16 in DE, len: u16 in BC);
-        }}
-
-        fn copy_swap(ops: &const [LoadOp]) {{
-            let n: u16 = ops.len();
-            let mut i: u16 = 0u16;
-            while i < n {{
-                let op: LoadOp = ops[i];
-                let src: u16 = 0x7000u16 +% ((op.blob_id as u16) << 10u16);
-                copy_blob_stub(src, op.dst, op.size);
-                i = i +% 1u16;
-            }}
-        }}
-
-        const LUT_A: [u8; 200] = [1u8; 200];
-        const LUT_B: [u8; 200] = [2u8; 200];
-        const LUT_C: [u8; 200] = [3u8; 200];
-        const LUT_D: [u8; 200] = [4u8; 200];
-
-        #[cold]
-        fn work_a(k: u8) -> u8 {{ LUT_A[k as u16] +% LUT_B[k as u16] }}
-
-        #[cold]
-        fn work_b(k: u8) -> u8 {{ LUT_C[k as u16] +% LUT_D[k as u16] }}
-
-        #[dispatch(patchable)]
-        machine App {{
-            initial Boot;
-            state Boot;
-            #[swap_boundary(MainRam, SecHigh)]
-            state S1;
-            #[swap_boundary(MainRam, SecHigh)]
-            state S2;
-
-            transitions {{
-                Boot -> S1;
-                Boot -> S2;
-                S1 -> S2;
-                S2 -> S1;
-                S1 -> Boot;
-                S2 -> Boot;
-            }}
-
-            on Boot {{
-                fn step(&mut self, k: u8) -> u8 {{ k }}
-                fn aux(&mut self, k: u8) -> u8 {{ k +% 1u8 }}
-            }}
-
-            on S1 {{
-                fn step(&mut self, k: u8) -> u8 {{ work_a(k) }}
-                fn aux(&mut self, k: u8) -> u8 {{ work_a(k +% 1u8) ^ 0x5Au8 }}
-            }}
-
-            on S2 {{
-                fn step(&mut self, k: u8) -> u8 {{ work_b(k) }}
-                fn aux(&mut self, k: u8) -> u8 {{ work_b(k +% 1u8) ^ 0xA5u8 }}
-            }}
-        }}
-
-        static mut G_APP: App;
-
-        pub fn main(sel: u8) -> u8 {{
-            G_APP = App::new();
-            if sel == 0u8 {{
-                G_APP.transit(S1);
-            }} else {{
-                G_APP.transit(S2);
-            }}
-            G_APP.step(4u8) +% G_APP.aux(5u8)
-        }}
-    "#
-        )
-    };
-
-    // First measure Resident end with plenty of room, then sweep `MainRam` end right across
-    // the 256 B alignment boundary where Resident growth shrinks the primary window by 256 B.
-    let probe_src = build_src(0x2FFF);
-    let probe_prog = aun_front::compile_str(0, &probe_src).expect("probe compile");
-    let probe_out = aun_z80::compile_z80_with_external_asms(
-        &probe_prog,
-        std::slice::from_ref(&ext_asm),
-        CompileOptions {
-            code_origin: 0x0100,
-            ram_base: 0x6000,
-            overlay_load_align: 256,
-            ..CompileOptions::release()
-        },
-    )
-    .expect("probe link");
-    let res_end = 0x0100u16 + probe_out.resident_bin.len() as u16;
-    // Place MainRam end so primary budget is around 512 B (2 * 256 B), straddling the
-    // 256 B alignment step across +/- 24 B in 4 B increments.
-    let boundary_end = res_end + 511;
-    for delta in (-24i32..=24i32).step_by(4) {
-        let end_addr = (boundary_end as i32 + delta) as u16;
-        let src = build_src(end_addr);
-        let prog = aun_front::compile_str(0, &src).expect("issue #132 source should compile");
-        let out = aun_z80::compile_z80_with_external_asms(
-            &prog,
-            std::slice::from_ref(&ext_asm),
-            CompileOptions {
-                code_origin: 0x0100,
-                ram_base: 0x6000,
-                overlay_load_align: 256,
-                ..CompileOptions::release()
-            },
-        )
-        .unwrap_or_else(|e| {
-            panic!("issue #132 failed at MainRam end 0x{end_addr:04X} (delta={delta}):\n{e}")
-        });
-        for ovl in &out.overlays {
-            assert!(
-                ovl.origin <= ovl.budget_end
-                    && ovl.aligned_size <= (ovl.budget_end - ovl.origin) as usize + 1,
-                "overlay {} in {} exceeded budget at MainRam end 0x{end_addr:04X}",
-                ovl.state_name,
-                ovl.space_name
-            );
-        }
-    }
-}
-
-/// Cross-checks the superoptimizer's instruction semantics (`aun_z80::superopt::exec`), which its
-/// exhaustive equivalence proofs rely on, against this file's reference Z80 emulator for every
-/// modeled instruction form on random register/flag states (documented flag bits only).
-#[test]
-fn z80_e2e_superopt_semantics_match_reference_emulator() {
-    use aun_z80::lir::{LirItem, parse_zilog_to_lir};
-    use aun_z80::superopt::{F_DOCUMENTED, State, exec, is_supported};
-
-    let regs = ["a", "b", "c", "d", "e", "h", "l"];
-    let imms = ["0x00", "0x01", "0x0F", "0x7F", "0x80", "0xFF", "0x3C"];
-    let mut texts: Vec<String> = Vec::new();
-    for d in regs {
-        for s in regs {
-            texts.push(format!("ld {d}, {s}"));
-        }
-        for n in imms {
-            texts.push(format!("ld {d}, {n}"));
-        }
-        for op in ["inc", "dec", "sla", "sra", "srl", "rl", "rr"] {
-            texts.push(format!("{op} {d}"));
-        }
-        for b in [0, 3, 7] {
-            texts.push(format!("set {b}, {d}"));
-            texts.push(format!("res {b}, {d}"));
-        }
-    }
-    for op in [
-        "add a,", "adc a,", "sub", "sbc a,", "and", "xor", "or", "cp",
-    ] {
-        for s in regs.iter().chain(imms.iter()) {
-            texts.push(format!("{op} {s}"));
-        }
-    }
-    for t in [
-        "neg",
-        "cpl",
-        "rla",
-        "rra",
-        "rlca",
-        "rrca",
-        "scf",
-        "ccf",
-        "nop",
-        "ex de, hl",
-    ] {
-        texts.push(t.to_string());
-    }
-    for rr in ["bc", "de", "hl"] {
-        texts.push(format!("add hl, {rr}"));
-        texts.push(format!("adc hl, {rr}"));
-        texts.push(format!("sbc hl, {rr}"));
-        texts.push(format!("inc {rr}"));
-        texts.push(format!("dec {rr}"));
-        texts.push(format!("ld {rr}, 0x8001"));
-    }
-
-    let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
-    let mut next = || {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        seed
-    };
-    let mut checked = 0usize;
-    for text in &texts {
-        let inst = parse_zilog_to_lir(&format!("    {text}\n"))
-            .into_iter()
-            .find_map(|it| match it {
-                LirItem::Inst(i) => Some(i),
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("`{text}` did not parse"));
-        assert!(is_supported(&inst), "`{text}` should be modeled");
-        let effects = inst.effects();
-        let code =
-            aun_z80::asm::assemble_z80(&format!("    {}\n    halt\n", inst.format_zilog()), 0)
-                .unwrap_or_else(|e| panic!("assemble `{text}`: {e}"));
-        for _ in 0..400 {
-            let r = next().to_le_bytes();
-            let init = State { r };
-            let mut model = init;
-            assert!(exec(&inst, &mut model), "`{text}`");
-
-            let mut cpu = Z80::new();
-            let mut hal = MockHal::default();
-            cpu.ram[..code.bytes.len()].copy_from_slice(&code.bytes);
-            [cpu.a, cpu.f, cpu.b, cpu.c, cpu.d, cpu.e, cpu.h, cpu.l] = r;
-            cpu.pc = 0;
-            while !cpu.halted {
-                cpu.step(&mut hal);
-            }
-            let got = [cpu.a, cpu.f, cpu.b, cpu.c, cpu.d, cpu.e, cpu.h, cpu.l];
-            // Verify the shared effect description against actual machine-code
-            // execution, independently of the instruction match in effects().
-            for i in 0..8 {
-                let written = if i == 1 {
-                    effects.flags_written.bits()
-                } else if effects.writes.bits() & (1 << i) != 0 {
-                    0xff
-                } else {
-                    0
-                };
-                let relevant = if i == 1 { F_DOCUMENTED } else { 0xff };
-                assert_eq!(
-                    (r[i] ^ got[i]) & relevant & !written,
-                    0,
-                    "undeclared write by `{text}` to register {i}"
-                );
-                // A non-input bit must not influence any declared output.
-                // exec's semantics are cross-checked against the emulator below.
-                for bit in 0..8 {
-                    let read = if i == 1 {
-                        effects.flags_read.bits() & (1 << bit) != 0
-                    } else {
-                        effects.reads.bits() & (1 << i) != 0
-                    };
-                    if read || (i == 1 && F_DOCUMENTED & (1 << bit) == 0) {
-                        continue;
-                    }
-                    let mut alternate = init;
-                    alternate.r[i] ^= 1 << bit;
-                    assert!(exec(&inst, &mut alternate));
-                    for j in 0..8 {
-                        let output = if j == 1 {
-                            effects.flags_written.bits()
-                        } else if effects.writes.bits() & (1 << j) != 0 {
-                            0xff
-                        } else {
-                            0
-                        };
-                        assert_eq!(
-                            (alternate.r[j] ^ model.r[j]) & output,
-                            0,
-                            "undeclared input to `{text}`: register {i}, bit {bit}, output {j}"
-                        );
-                    }
-                }
-            }
-            for i in 0..8 {
-                let mask = if i == 1 { F_DOCUMENTED } else { 0xFF };
-                assert_eq!(
-                    model.r[i] & mask,
-                    got[i] & mask,
-                    "`{text}` reg #{i} from {init:?}: model {:?} vs emulator {got:?}",
-                    model.r
-                );
-            }
-            checked += 1;
-        }
-    }
-    assert!(checked > 100_000, "checked {checked} cases");
-}
-
-#[test]
-fn z80_e2e_issue76_saturating_ops_clamp_on_every_width() {
-    // (aun type, zero literal, bytes, signed, fraction bits)
-    const TYPES: &[(&str, &str, usize, bool, u32)] = &[
-        ("u8", "0u8", 1, false, 0),
-        ("i8", "0i8", 1, true, 0),
-        ("u16", "0u16", 2, false, 0),
-        ("i16", "0i16", 2, true, 0),
-        ("u32", "0u32", 4, false, 0),
-        ("i32", "0i32", 4, true, 0),
-        ("fixed<u8, 4>", "0.0", 1, false, 4),
-        ("fixed<i8, 4>", "0.0", 1, true, 4),
-        ("fixed<u16, 8>", "0.0", 2, false, 8),
-        ("q8_8", "0.0q8_8", 2, true, 8),
-        ("q10_6", "0.0q10_6", 2, true, 6),
-        ("fixed<u32, 16>", "0.0", 4, false, 16),
-        ("fixed<i32, 16>", "0.0", 4, true, 16),
-    ];
-    const OPS: &[&str] = &["+|", "-|", "*|"];
-
-    // Constant right-hand sides: (type index, literal, raw value)
-    const CONSTS: &[(usize, &str, i64)] = &[
-        (0, "1u8", 1),
-        (0, "7u8", 7),
-        (1, "3i8", 3),
-        (1, "-5i8", -5),
-        (2, "1u16", 1),
-        (2, "1000u16", 1000),
-        (3, "3i16", 3),
-        (3, "-300i16", -300),
-        (4, "300u32", 300),
-        (4, "100000u32", 100_000),
-        (5, "300i32", 300),
-        (5, "-100000i32", -100_000),
-        (9, "1.5q8_8", 384),
-        (9, "-3.0q8_8", -768),
-        (10, "4.0q10_6", 256),
-    ];
-
-    let expected = |ti: usize, op: &str, a: i64, b: i64| -> i64 {
-        let (_, _, bytes, signed, frac) = TYPES[ti];
-        let bits = 8 * bytes as u32;
-        let (min, max) = if signed {
-            (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1)
-        } else {
-            (0, (1i128 << bits) - 1)
-        };
-        let raw = match op {
-            "+|" => a as i128 + b as i128,
-            "-|" => a as i128 - b as i128,
-            _ => (a as i128 * b as i128) >> frac,
-        };
-        raw.clamp(min, max) as i64
-    };
-
-    let mut src = String::new();
-    let mut main_body = String::new();
-    // (function name, type index, op, constant rhs)
-    let mut cases: Vec<(String, usize, &str, Option<i64>)> = Vec::new();
-    for (ti, &(ty, zero, ..)) in TYPES.iter().enumerate() {
-        for g in ["A", "B", "R", "R2", "RA", "RB"] {
-            src.push_str(&format!("static mut {g}{ti}: {ty} = {zero};\n"));
-        }
-        for (oi, &op) in OPS.iter().enumerate() {
-            // Nonzero-fraction fixed32 multiplication is explicitly unsupported on Z80.
-            if op == "*|" && TYPES[ti].2 == 4 && TYPES[ti].4 > 0 {
-                continue;
-            }
-            let name = format!("op{ti}_{oi}");
-            src.push_str(&format!(
-                "pub fn {name}() {{ R{ti} = A{ti} {op} B{ti}; }}\n"
-            ));
-            main_body.push_str(&format!("{name}();\n"));
-            cases.push((name, ti, op, None));
-
-            // Operands stay live across the operation and a surrounding loop counter.
-            let name = format!("live{ti}_{oi}");
-            src.push_str(&format!(
-                "pub fn {name}() {{ let a: {ty} = A{ti}; let b: {ty} = B{ti}; \
-                 for _i in 0u8..3u8 {{ R{ti} = a {op} b; R2{ti} = a {op} b; }} \
-                 RA{ti} = a; RB{ti} = b; }}\n"
-            ));
-            main_body.push_str(&format!("{name}();\n"));
-            cases.push((name, ti, op, None));
-        }
-    }
-    for (ci, &(ti, lit, raw)) in CONSTS.iter().enumerate() {
-        for (oi, &op) in OPS.iter().enumerate() {
-            let name = format!("k{ci}_{oi}");
-            src.push_str(&format!(
-                "pub fn {name}() {{ R{ti} = A{ti} {op} {lit}; }}\n"
-            ));
-            main_body.push_str(&format!("{name}();\n"));
-            cases.push((name, ti, op, Some(raw)));
-        }
-    }
-    src.push_str(&format!("pub fn main() {{\n{main_body}}}\n"));
-
-    let prog = aun_front::compile_str(0, &src).expect("front");
-    aun_ir::verify::verify_program(&prog).expect("verify");
-
-    let values = |ti: usize| -> Vec<i64> {
-        let (_, _, bytes, signed, _) = TYPES[ti];
-        let bits = 8 * bytes as u32;
-        let mask = (1u64 << bits) - 1;
-        let mut raw: Vec<u64> = vec![
-            0,
-            1,
-            2,
-            3,
-            15,
-            16,
-            100,
-            127,
-            128,
-            181,
-            182,
-            255,
-            256,
-            300,
-            0x7FFF,
-            0x8000,
-            0xFFFF,
-            0x1_0000,
-            100_000,
-            46_340,
-            46_341,
-            0x7FFF_FFFF,
-            0x8000_0000,
-            0x8000_0001,
-            0xFFFF_0000,
-            0xFFFF_FFFF,
-        ];
-        raw.extend([1u64, 3, 300, 100_000].map(|v| 0u64.wrapping_sub(v)));
-        raw.push(1u64 << (bits - 1));
-        raw.push((1u64 << (bits - 1)) - 1);
-        let mut out: Vec<i64> = raw
-            .into_iter()
-            .map(|v| {
-                let v = v & mask;
-                if signed && (v >> (bits - 1)) != 0 {
-                    v as i64 - (1i64 << bits)
-                } else {
-                    v as i64
-                }
-            })
-            .collect();
-        out.sort_unstable();
-        out.dedup();
-        out
-    };
-
-    for (label, opts) in [
-        ("debug", CompileOptions::debug()),
-        ("release", CompileOptions::release()),
-    ] {
-        let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("compile_z80");
-        let addr_of = |name: String| -> u16 {
-            out.globals
-                .iter()
-                .find(|g| g.name == name)
-                .unwrap_or_else(|| panic!("missing global {name}"))
-                .addr
-        };
-        let mut cpu = Z80::new();
-        let mut hal = MockHal::default();
-        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
-            .copy_from_slice(&out.resident_bin);
-
-        let mut failures: Vec<String> = Vec::new();
-        for (name, ti, op, konst) in &cases {
-            let (ty, _, bytes, signed, _) = TYPES[*ti];
-            let entry = *out
-                .symbols
-                .get(name.as_str())
-                .unwrap_or_else(|| panic!("missing {name}"));
-            let write = |cpu: &mut Z80, addr: u16, v: i64| {
-                for i in 0..bytes {
-                    cpu.write8(addr + i as u16, (v >> (8 * i)) as u8);
-                }
-            };
-            let read = |cpu: &Z80, addr: u16| -> i64 {
-                let mut v = 0i64;
-                for i in 0..bytes {
-                    v |= (cpu.ram[addr as usize + i] as i64) << (8 * i);
-                }
-                if signed && (v >> (8 * bytes - 1)) != 0 {
-                    v -= 1i64 << (8 * bytes);
-                }
-                v
-            };
-            let rhs_values = konst.map_or_else(|| values(*ti), |k| vec![k]);
-            'pairs: for a in values(*ti) {
-                for &b in &rhs_values {
-                    write(&mut cpu, addr_of(format!("A{ti}")), a);
-                    write(&mut cpu, addr_of(format!("B{ti}")), b);
-                    cpu.sp = 0xF000;
-                    cpu.write8(0xFFFF, 0x76);
-                    cpu.push16(0xFFFF);
-                    cpu.pc = entry;
-                    cpu.halted = false;
-                    cpu.steps = 0;
-                    while !cpu.halted {
-                        assert!(cpu.steps < 100_000, "timeout in {name}");
-                        cpu.step(&mut hal);
-                    }
-                    assert_eq!(cpu.sp, 0xF000, "stack imbalance in {name}");
-                    let want = expected(*ti, op, a, b);
-                    let mut got = vec![("R", read(&cpu, addr_of(format!("R{ti}"))), want)];
-                    if name.starts_with("live") {
-                        got.push(("R2", read(&cpu, addr_of(format!("R2{ti}"))), want));
-                        got.push(("RA", read(&cpu, addr_of(format!("RA{ti}"))), a));
-                        got.push(("RB", read(&cpu, addr_of(format!("RB{ti}"))), b));
-                    }
-                    if let Some((which, g, w)) = got.into_iter().find(|(_, g, w)| g != w) {
-                        failures.push(format!(
-                            "{name} [{ty}] {a} {op} {b}: {which} = {g}, want {w}"
-                        ));
-                        break 'pairs;
-                    }
-                }
-            }
-        }
-        assert!(
-            failures.is_empty(),
-            "{label} mismatches:\n{}",
-            failures.join("\n")
-        );
-    }
-}
 
 #[test]
 fn z80_e2e_bcd_odd_even_arithmetic_and_decimal_shifts() {
@@ -1314,300 +776,6 @@ fn z80_e2e_bcd_issue139_to_ascii_and_digits_lsd() {
 }
 
 #[test]
-fn z80_e2e_issue151_u16_div_rem_fuses_to_single_udivmod16() {
-    // #151: `x / k` and `x % k` on the same u16 operands (even across an intervening call)
-    // must fuse into a single `__aun_udivmod16` call instead of calling `__aun_udiv16` + `__aun_urem16`.
-    let src = r#"
-        static mut T: u16 = 0u16;
-        static mut LINE: [u8; 4] = [0u8; 4];
-
-        #[inline(never)]
-        fn put(pos: u8, v: u8) {
-            LINE[pos] = v;
-        }
-
-        pub fn show(secs: u16) -> u16 {
-            T = secs;
-            let s: u16 = T;
-            put(0u8, (s / 60u16) as u8);
-            put(1u8, (s % 60u16) as u8);
-            ((LINE[0u8] as u16) << 8u16) | (LINE[1u8] as u16)
-        }
-    "#;
-    let prog = aun_front::compile_str(0, src).expect("front");
-    for (mode, opts) in [
-        ("debug", CompileOptions::debug()),
-        ("release", CompileOptions::release()),
-    ] {
-        let out = aun_z80::compile_z80_with_options(&prog, &[], opts)
-            .unwrap_or_else(|e| panic!("[{mode}]: {e}"));
-        if mode == "release" {
-            let body = out
-                .asm_listing
-                .split("show:\n")
-                .nth(1)
-                .expect("show")
-                .split("\n\n")
-                .next()
-                .unwrap();
-            assert!(
-                body.contains("call __aun_udivmod16")
-                    && !body.contains("call __aun_udiv16")
-                    && !body.contains("call __aun_urem16"),
-                "expected single __aun_udivmod16 call in show:\n{body}"
-            );
-        }
-        let mut cpu = Z80::new();
-        let mut hal = MockHal::default();
-        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
-            .copy_from_slice(&out.resident_bin);
-        if let Some(&init) = out.symbols.get("__aun_startup_init") {
-            cpu.call(&mut hal, init, 0, 50_000);
-        }
-        for secs in [0u16, 59, 60, 125, 3599, 5999] {
-            cpu.call(&mut hal, out.symbols["show"], secs, 100_000);
-            let want = (((secs / 60) as u8 as u16) << 8) | ((secs % 60) as u8 as u16);
-            assert_eq!(cpu.hl(), want, "[{mode}] show({secs})");
-        }
-    }
-}
-
-#[test]
-fn z80_e2e_issue158_size_goal_keeps_16bit_shift_and_cmp_helpers_out_of_line() {
-    let src = r#"
-        struct Spring { dx: i16, dy: i16, vx: i16, vy: i16 }
-        static mut S: Spring = Spring { dx: 0i16, dy: 0i16, vx: 0i16, vy: 0i16 };
-
-        fn step_v(d: i16, v: i16) -> i16 {
-            let nv: i16 = v -% (d >> 2i16);
-            nv -% (nv >> 3i16)
-        }
-
-        fn clamp_d(d: i16) -> i16 {
-            if d > 1024i16 { 1024i16 } else if d < -1024i16 { -1024i16 } else { d }
-        }
-
-        fn step(sp: &mut Spring) {
-            let nvx: i16 = step_v(sp.dx, sp.vx);
-            let ndx: i16 = clamp_d(sp.dx +% nvx);
-            let nvy: i16 = step_v(sp.dy, sp.vy);
-            let ndy: i16 = clamp_d(sp.dy +% nvy);
-            sp.dx = ndx; sp.dy = ndy; sp.vx = nvx; sp.vy = nvy;
-        }
-
-        pub fn main() {
-            step(&mut S);
-        }
-    "#;
-    let mut prog = aun_front::compile_str(0, src).expect("front");
-    prog.opt_goal = aun_ir::OptGoal::Size;
-    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
-        .expect("compile_z80");
-    assert!(
-        out.symbols.contains_key("step_v") && out.symbols.contains_key("clamp_d"),
-        "step_v and clamp_d should remain out-of-line under OptGoal::Size:\n{}",
-        out.asm_listing
-    );
-    assert!(
-        out.resident_bin.len() <= 160,
-        "expected compact size <= 160 B, got {} B:\n{}",
-        out.resident_bin.len(),
-        out.asm_listing
-    );
-}
-
-#[test]
-fn z80_e2e_issue160_saturating_clamp_single_branch_and_both_bounds() {
-    let as_sat_src = r#"
-        static mut S_LEN: u8 = 0u8;
-        pub fn clamp_u8() -> u8 {
-            let n: u8 = S_LEN as| u8 in 0..=8;
-            n
-        }
-        pub fn clamp_i16(x: i16) -> i16 {
-            x as| i16 in -100..=100
-        }
-    "#;
-    let manual_if_src = r#"
-        static mut S_LEN: u8 = 0u8;
-        pub fn clamp_u8() -> u8 {
-            let n: u8 = if S_LEN < 8u8 { S_LEN } else { 8u8 };
-            n
-        }
-        pub fn clamp_i16(x: i16) -> i16 {
-            if x < -100i16 { -100i16 } else if x > 100i16 { 100i16 } else { x }
-        }
-    "#;
-    let mut p_sat = aun_front::compile_str(0, as_sat_src).expect("front sat");
-    p_sat.opt_goal = aun_ir::OptGoal::Size;
-    let out_sat =
-        aun_z80::compile_z80_with_options(&p_sat, &[], CompileOptions::release()).expect("z80 sat");
-
-    let mut p_if = aun_front::compile_str(0, manual_if_src).expect("front if");
-    p_if.opt_goal = aun_ir::OptGoal::Size;
-    let out_if =
-        aun_z80::compile_z80_with_options(&p_if, &[], CompileOptions::release()).expect("z80 if");
-
-    assert!(
-        out_sat.resident_bin.len() <= out_if.resident_bin.len(),
-        "as| clamp ({} B) should be <= manual if clamp ({} B)\n--- as| ---\n{}\n--- if ---\n{}",
-        out_sat.resident_bin.len(),
-        out_if.resident_bin.len(),
-        out_sat.asm_listing,
-        out_if.asm_listing
-    );
-
-    // Execute boundary inputs on Z80 emulator to verify exact semantics.
-    let mut cpu = Z80::new();
-    let mut hal = MockHal::default();
-    cpu.ram
-        [out_sat.code_origin as usize..out_sat.code_origin as usize + out_sat.resident_bin.len()]
-        .copy_from_slice(&out_sat.resident_bin);
-    let len_addr = out_sat.symbols["S_LEN"] as usize;
-    let fn_u8 = out_sat.symbols["clamp_u8"];
-    let fn_i16 = out_sat.symbols["clamp_i16"];
-
-    for (inp, exp) in [(0u8, 0u8), (5, 5), (8, 8), (9, 8), (255, 8)] {
-        cpu.ram[len_addr] = inp;
-        cpu.call(&mut hal, fn_u8, 0, 10_000);
-        assert_eq!(cpu.a, exp, "clamp_u8({inp})");
-    }
-    for (inp, exp) in [
-        (-500i16, -100i16),
-        (-100, -100),
-        (0, 0),
-        (100, 100),
-        (500, 100),
-    ] {
-        cpu.call(&mut hal, fn_i16, inp as u16, 10_000);
-        assert_eq!(cpu.hl() as i16, exp, "clamp_i16({inp})");
-    }
-}
-
-#[test]
-fn z80_e2e_issue138_disjoint_if_else_bools_not_bitpacked_and_keep_u8_in_reg() {
-    let src = r#"
-        struct Capsule {
-            active: u8,
-            cat: u8,
-            sub_id: u8,
-        }
-        static mut CAPS: [Capsule; 4];
-        static mut HAND_ID: [u8; 4] = [0xFFu8; 4];
-        static mut HAND_TIER: [u8; 4] = [0u8; 4];
-        static mut SCORE: u16 = 0u16;
-        static mut LOG: u8 = 0u8;
-
-        #[inline(never)]
-        fn fx_a(x: u8) { LOG = LOG +% x; }
-        #[inline(never)]
-        fn fx_b(x: u8) { LOG = LOG ^ x; }
-
-        #[inline(never)]
-        pub fn collect_capsule(slot: u8) {
-            let cat: u8 = CAPS[slot as u16].cat;
-            let sub_id: u8 = CAPS[slot as u16].sub_id;
-            CAPS[slot as u16].active = 0u8;
-            fx_a(1u8);
-            fx_b(2u8);
-            if cat == 0u8 {
-                let mut applied: bool = false;
-                if sub_id == 1u8 {
-                    SCORE = SCORE +% 10u16;
-                    applied = true;
-                } else if sub_id == 2u8 {
-                    SCORE = SCORE +% 20u16;
-                    applied = true;
-                }
-                if !applied {
-                    SCORE = SCORE +% 50u16;
-                }
-            } else {
-                let mut done: bool = false;
-                for k in 0u8..4u8 {
-                    let ki: u16 = k as u16;
-                    if HAND_ID[ki] == sub_id && HAND_TIER[ki] < 3u8 {
-                        HAND_TIER[ki] = HAND_TIER[ki] +% 1u8;
-                        done = true;
-                        break;
-                    }
-                }
-                if !done {
-                    for k in 0u8..4u8 {
-                        let ki: u16 = k as u16;
-                        if HAND_ID[ki] == 0xFFu8 {
-                            HAND_ID[ki] = sub_id;
-                            HAND_TIER[ki] = 1u8;
-                            done = true;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        pub fn main() -> u16 {
-            CAPS[0] = Capsule { active: 1u8, cat: 0u8, sub_id: 2u8 };
-            CAPS[1] = Capsule { active: 1u8, cat: 1u8, sub_id: 7u8 };
-            CAPS[2] = Capsule { active: 1u8, cat: 1u8, sub_id: 7u8 };
-            collect_capsule(0u8);
-            collect_capsule(1u8);
-            collect_capsule(2u8);
-            // SCORE = 20, HAND_ID[0] = 7, HAND_TIER[0] = 2 -> 20 + 7 + 2 = 29 (0x001D)
-            SCORE +% (HAND_ID[0] as u16) +% (HAND_TIER[0] as u16)
-        }
-    "#;
-    let mut prog = aun_front::compile_str(0, src).expect("front");
-    aun_ir::opt::optimize_program(&mut prog);
-    let cc = prog
-        .functions
-        .iter()
-        .find(|f| f.name == "collect_capsule")
-        .unwrap();
-    assert!(
-        !cc.locals
-            .iter()
-            .any(|l| l.name.starts_with("__aun_bool_pack_")),
-        "disjoint `applied` and `done` bools in `collect_capsule` must not be bit-packed"
-    );
-
-    let prog2 = aun_front::compile_str(0, src).expect("front");
-    let out = aun_z80::compile_z80_with_options(
-        &prog2,
-        &[],
-        CompileOptions {
-            code_origin: 0x0100,
-            ram_base: 0x9000,
-            ..CompileOptions::release()
-        },
-    )
-    .expect("z80");
-    let mut cpu = Z80::new();
-    let mut hal = MockHal::default();
-    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
-        .copy_from_slice(&out.resident_bin);
-    cpu.sp = 0xBFFF;
-    cpu.write8(0xFFFF, 0x76);
-    cpu.push16(0xFFFF);
-    cpu.pc = out.code_origin;
-    cpu.halted = false;
-    while !cpu.halted {
-        assert!(
-            cpu.steps < 50_000,
-            "Z80 timeout on #138:\n{}",
-            out.asm_listing
-        );
-        cpu.step(&mut hal);
-    }
-    assert_eq!(
-        cpu.hl(),
-        0x001D,
-        "Z80 mismatch on #138:\n{}",
-        out.asm_listing
-    );
-}
-
-#[test]
 fn z80_e2e_issue120_bcd_small_const_updates_and_checked_direct_dest() {
     // 1. Small constant updates: in-place (+% 1, -% 1, += 1) and out-of-place (R = A +% 1)
     //    across odd (3) and even (8) digit widths.
@@ -1763,336 +931,6 @@ fn z80_e2e_issue120_bcd_small_const_updates_and_checked_direct_dest() {
         Some(9999),
         "debug overflow trap must preserve original destination A"
     );
-}
-
-#[test]
-fn z80_e2e_issue198_abs_i16_leaf_preserves_bc_and_uses_hl_directly() {
-    let src = r#"
-        static mut OUT: [i16; 4] = [0i16, 0i16, 0i16, 0i16];
-
-        #[inline(never)]
-        fn abs_i16(v: i16) -> i16 {
-            if v < 0i16 { 0i16 -% v } else { v }
-        }
-
-        #[inline(never)]
-        pub fn dists(ax: i16, ay: i16, n: u8) {
-            for i in 0u8..n {
-                OUT[i] = abs_i16(ax -% (i as i16)) +% abs_i16(ay);
-            }
-        }
-
-        pub fn main() -> u8 {
-            dists(1i16, -10i16, 4u8);
-            // i=0: |1|+|-10|=11, i=1: |0|+10=10, i=2: |-1|+10=11, i=3: |-2|+10=12
-            if OUT[0] != 11i16 { return 1u8; }
-            if OUT[1] != 10i16 { return 2u8; }
-            if OUT[2] != 11i16 { return 3u8; }
-            if OUT[3] != 12i16 { return 4u8; }
-            0u8
-        }
-    "#;
-    let prog = aun_front::compile_str(0, src).expect("front #198");
-    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
-        .expect("z80 release compile #198");
-
-    let extract_fn = |name: &str| -> String {
-        let mut body = Vec::new();
-        let mut in_fn = false;
-        let label = format!("{name}:");
-        let prefix = format!("{name}_");
-        for line in out.asm_listing.lines() {
-            if line == label {
-                in_fn = true;
-                continue;
-            }
-            if in_fn {
-                if !line.is_empty()
-                    && !line.starts_with(' ')
-                    && !line.starts_with(&prefix)
-                    && line.ends_with(':')
-                {
-                    break;
-                }
-                body.push(line);
-            }
-        }
-        body.join("\n")
-    };
-
-    let abs_asm = extract_fn("abs_i16");
-    assert!(
-        abs_asm.contains("bit 7, h")
-            && abs_asm.contains("ret z")
-            && !abs_asm.contains("ld b, h")
-            && !abs_asm.contains("ld c, l"),
-        "issue #198: abs_i16 must operate directly on HL without copying through BC:\n{abs_asm}"
-    );
-    let dists_asm = extract_fn("dists");
-    assert!(
-        !dists_asm.contains("push bc"),
-        "issue #198: caller dists must not push/pop BC around abs_i16:\n{dists_asm}"
-    );
-
-    let mut cpu = Z80::new();
-    let mut hal = MockHal::default();
-    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
-        .copy_from_slice(&out.resident_bin);
-    cpu.pc = out.code_origin;
-    cpu.sp = 0xBFFF;
-    cpu.write8(0xFFFF, 0x76);
-    cpu.push16(0xFFFF);
-    cpu.halted = false;
-    while !cpu.halted {
-        assert!(cpu.steps < 50_000, "Z80 timeout on #198");
-        cpu.step(&mut hal);
-    }
-    assert_eq!(cpu.a, 0, "issue #198 runtime failed at step {}", cpu.a);
-}
-
-#[test]
-fn z80_e2e_issue205_u16_byte_boundary_bool_comparisons() {
-    let src = r#"
-        #[inline(never)] fn lt256(x: u16) -> bool { x < 256u16 }
-        #[inline(never)] fn le255(x: u16) -> bool { x <= 255u16 }
-        #[inline(never)] fn ge256(x: u16) -> bool { x >= 256u16 }
-        #[inline(never)] fn gt255(x: u16) -> bool { x > 255u16 }
-        #[inline(never)] fn lt512(x: u16) -> bool { x < 512u16 }
-        #[inline(never)] fn ge512(x: u16) -> bool { x >= 512u16 }
-        #[inline(never)] fn flipped_le(x: u16) -> bool { 256u16 <= x }
-
-        pub fn main() -> u8 {
-            if !lt256(0u16) { return 1u8; }
-            if !lt256(255u16) { return 2u8; }
-            if lt256(256u16) { return 3u8; }
-            if lt256(65535u16) { return 4u8; }
-
-            if !le255(255u16) { return 5u8; }
-            if le255(256u16) { return 6u8; }
-
-            if ge256(0u16) { return 7u8; }
-            if ge256(255u16) { return 8u8; }
-            if !ge256(256u16) { return 9u8; }
-            if !ge256(65535u16) { return 10u8; }
-
-            if gt255(255u16) { return 11u8; }
-            if !gt255(256u16) { return 12u8; }
-
-            if !lt512(511u16) { return 13u8; }
-            if lt512(512u16) { return 14u8; }
-
-            if ge512(511u16) { return 15u8; }
-            if !ge512(512u16) { return 16u8; }
-            if !ge512(65535u16) { return 17u8; }
-
-            if flipped_le(255u16) { return 18u8; }
-            if !flipped_le(256u16) { return 19u8; }
-            0u8
-        }
-    "#;
-    let prog = aun_front::compile_str(0, src).unwrap();
-    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).unwrap();
-    assert!(
-        !out.asm_listing.contains("sbc hl, de"),
-        "issue #205: u16 byte-boundary bool comparisons must not emit 16-bit sbc hl, de:\n{}",
-        out.asm_listing
-    );
-
-    let mut cpu = Z80::new();
-    let mut hal = MockHal::default();
-    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
-        .copy_from_slice(&out.resident_bin);
-    cpu.pc = out.code_origin;
-    cpu.sp = 0xBFFF;
-    cpu.write8(0xFFFF, 0x76);
-    cpu.push16(0xFFFF);
-    cpu.halted = false;
-    while !cpu.halted {
-        assert!(cpu.steps < 50_000, "Z80 timeout on #205");
-        cpu.step(&mut hal);
-    }
-    assert_eq!(cpu.a, 0, "issue #205 runtime failed at step {}", cpu.a);
-}
-
-#[test]
-fn z80_e2e_issue206_signed_pow2_div_and_rem() {
-    let src = r#"
-        #[inline(never)] fn q2(n: i16) -> i16 { n / 2i16 }
-        #[inline(never)] fn r2(n: i16) -> i16 { n % 2i16 }
-        #[inline(never)] fn q8(n: i16) -> i16 { n / 8i16 }
-        #[inline(never)] fn r8(n: i16) -> i16 { n % 8i16 }
-        #[inline(never)] fn q256(n: i16) -> i16 { n / 256i16 }
-        #[inline(never)] fn r256(n: i16) -> i16 { n % 256i16 }
-        #[inline(never)] fn q512(n: i16) -> i16 { n / 512i16 }
-        #[inline(never)] fn r512(n: i16) -> i16 { n % 512i16 }
-        #[inline(never)] fn q16384(n: i16) -> i16 { n / 16384i16 }
-        #[inline(never)] fn r16384(n: i16) -> i16 { n % 16384i16 }
-
-        pub fn main() -> u8 {
-            let min_i16: i16 = -32767i16 -% 1i16;
-            if q2(min_i16) != -16384i16 || r2(min_i16) != 0i16 { return 1u8; }
-            if q2(-3i16) != -1i16 || r2(-3i16) != -1i16 { return 2u8; }
-            if q2(-1i16) != 0i16 || r2(-1i16) != -1i16 { return 3u8; }
-            if q2(3i16) != 1i16 || r2(3i16) != 1i16 { return 4u8; }
-
-            if q8(min_i16) != -4096i16 || r8(min_i16) != 0i16 { return 5u8; }
-            if q8(-9i16) != -1i16 || r8(-9i16) != -1i16 { return 6u8; }
-            if q8(-8i16) != -1i16 || r8(-8i16) != 0i16 { return 7u8; }
-            if q8(-7i16) != 0i16 || r8(-7i16) != -7i16 { return 8u8; }
-            if q8(-1i16) != 0i16 || r8(-1i16) != -1i16 { return 9u8; }
-            if q8(0i16) != 0i16 || r8(0i16) != 0i16 { return 10u8; }
-            if q8(9i16) != 1i16 || r8(9i16) != 1i16 { return 11u8; }
-            if q8(32767i16) != 4095i16 || r8(32767i16) != 7i16 { return 12u8; }
-
-            if q256(min_i16) != -128i16 || r256(min_i16) != 0i16 { return 13u8; }
-            if q256(-257i16) != -1i16 || r256(-257i16) != -1i16 { return 14u8; }
-            if q256(-256i16) != -1i16 || r256(-256i16) != 0i16 { return 15u8; }
-            if q256(-1i16) != 0i16 || r256(-1i16) != -1i16 { return 16u8; }
-            if q256(257i16) != 1i16 || r256(257i16) != 1i16 { return 17u8; }
-
-            if q512(min_i16) != -64i16 || r512(min_i16) != 0i16 { return 18u8; }
-            if q512(-513i16) != -1i16 || r512(-513i16) != -1i16 { return 19u8; }
-            if q512(-512i16) != -1i16 || r512(-512i16) != 0i16 { return 20u8; }
-            if q512(-1i16) != 0i16 || r512(-1i16) != -1i16 { return 21u8; }
-            if q512(513i16) != 1i16 || r512(513i16) != 1i16 { return 22u8; }
-
-            if q16384(min_i16) != -2i16 || r16384(min_i16) != 0i16 { return 23u8; }
-            if q16384(-16385i16) != -1i16 || r16384(-16385i16) != -1i16 { return 24u8; }
-            if q16384(-16384i16) != -1i16 || r16384(-16384i16) != 0i16 { return 25u8; }
-            if q16384(-1i16) != 0i16 || r16384(-1i16) != -1i16 { return 26u8; }
-            if q16384(32767i16) != 1i16 || r16384(32767i16) != 16383i16 { return 27u8; }
-            0u8
-        }
-    "#;
-    let mut prog = aun_front::compile_str(0, src).unwrap();
-    prog.opt_goal = aun_ir::OptGoal::Speed;
-    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).unwrap();
-    assert!(
-        !out.asm_listing.contains("__aun_sdiv16") && !out.asm_listing.contains("__aun_srem16"),
-        "issue #206: speed mode must not call generic divider for signed pow2:\n{}",
-        out.asm_listing
-    );
-
-    let mut cpu = Z80::new();
-    let mut hal = MockHal::default();
-    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
-        .copy_from_slice(&out.resident_bin);
-    cpu.pc = out.code_origin;
-    cpu.sp = 0xBFFF;
-    cpu.write8(0xFFFF, 0x76);
-    cpu.push16(0xFFFF);
-    cpu.halted = false;
-    while !cpu.halted {
-        assert!(cpu.steps < 50_000, "Z80 timeout on #206");
-        cpu.step(&mut hal);
-    }
-    assert_eq!(cpu.a, 0, "issue #206 runtime failed at step {}", cpu.a);
-
-    // Size mode: small pow2-only program avoids pulling in __aun_sdiv16 runtime.
-    let small_src = r#"
-        #[inline(never)] pub fn quotient(n: i16) -> i16 { n / 8i16 }
-        #[inline(never)] pub fn remainder(n: i16) -> i16 { n % 8i16 }
-    "#;
-    let mut small_prog = aun_front::compile_str(0, small_src).unwrap();
-    small_prog.opt_goal = aun_ir::OptGoal::Size;
-    let (small_sdas, _, _) =
-        aun_z80::compile_z80_sdasz80("divpow", &small_prog, CompileOptions::release()).unwrap();
-    assert!(
-        !small_sdas.contains("__aun_sdiv16") && !small_sdas.contains("__aun_srem16"),
-        "issue #206: size mode without general sdiv16 should omit divider runtime:\n{small_sdas}"
-    );
-
-    // Size mode: when a general signed divider is already required, reuse the 6 B call.
-    let mixed_src = r#"
-        #[inline(never)] pub fn general(n: i16, d: i16) -> i16 { n / d }
-        #[inline(never)] pub fn quotient(n: i16) -> i16 { n / 8i16 }
-    "#;
-    let mut mixed_prog = aun_front::compile_str(0, mixed_src).unwrap();
-    mixed_prog.opt_goal = aun_ir::OptGoal::Size;
-    let (mixed_sdas, _, _) =
-        aun_z80::compile_z80_sdasz80("divmix", &mixed_prog, CompileOptions::release()).unwrap();
-    assert!(
-        mixed_sdas.contains("jp __aun_sdiv16") || mixed_sdas.contains("call __aun_sdiv16"),
-        "issue #206: size mode with general sdiv16 should share runtime:\n{mixed_sdas}"
-    );
-}
-
-#[test]
-fn z80_e2e_issue202_narrow_byte_product_multiplies() {
-    let src = r#"
-        #[inline(never)] fn mul8wide(a: u8, b: u8) -> u16 { (a as u16) *% (b as u16) }
-        #[inline(never)] fn mul16x8_r(a: u16, b: u8) -> u16 { a *% (b as u16) }
-        #[inline(never)] fn mul16x8_l(a: u8, b: u16) -> u16 { (a as u16) *% b }
-        #[inline(never)] fn lowmul(a: u16, b: u16) -> u8 { (a *% b) as u8 }
-        #[inline(never)] fn sat_lowmul(a: u16, b: u16) -> u8 { (a *| b) as u8 }
-
-        pub fn main() -> u8 {
-            if mul8wide(0u8, 255u8) != 0u16 { return 1u8; }
-            if mul8wide(255u8, 255u8) != 65025u16 { return 2u8; }
-            if mul8wide(17u8, 19u8) != 323u16 { return 3u8; }
-
-            if mul16x8_r(0x1234u16, 0x56u8) != (0x1234u16 *% 0x0056u16) { return 4u8; }
-            if mul16x8_l(0x56u8, 0x1234u16) != (0x0056u16 *% 0x1234u16) { return 5u8; }
-            if mul16x8_r(0xFFFFu16, 0xFFu8) != 0xFF01u16 { return 6u8; }
-            if mul16x8_l(0xFFu8, 0xFFFFu16) != 0xFF01u16 { return 7u8; }
-
-            if lowmul(0xA503u16, 0x5A07u16) != 21u8 { return 8u8; }
-            if lowmul(0xA5FFu16, 0x5AFFu16) != 1u8 { return 9u8; }
-            if lowmul(0x1234u16, 0x5678u16) != ((0x34u8) *% (0x78u8)) { return 10u8; }
-
-            // Saturating multiply must NOT be narrowed to u8: 300 *| 300 = 65535, low byte 0xFF
-            // (whereas (300 as u8) *% (300 as u8) = 44 * 44 = 1936 -> 0x90).
-            if sat_lowmul(300u16, 300u16) != 0xFFu8 { return 11u8; }
-            0u8
-        }
-    "#;
-    // #429 shares __aun_mul16 even in speed mode for cold functions.
-    // Exercise both the original cold calls and the hot inline path.
-    let hot_src = src.replace("#[inline(never)]", "#[hot] #[inline(never)]");
-    for (source, hot) in [(src, false), (hot_src.as_str(), true)] {
-        let mut prog = aun_front::compile_str(0, source).unwrap();
-        prog.opt_goal = aun_ir::OptGoal::Speed;
-        let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).unwrap();
-        if hot {
-            assert!(
-                out.asm_listing.contains("mul16x8_lp"),
-                "issue #202: mul8wide/mul16x8 must use 8-iteration mul16x8 loop:\n{}",
-                out.asm_listing
-            );
-            assert!(
-                !out.asm_listing.contains("mul8wide_mul16_lp")
-                    && !out.asm_listing.contains("mul16x8_r_mul16_lp")
-                    && !out.asm_listing.contains("mul16x8_l_mul16_lp")
-                    && !out.asm_listing.contains("lowmul_mul16_lp"),
-                "issue #202: byte-product multiplies must not emit 16-iteration mul16_lp:\n{}",
-                out.asm_listing
-            );
-        } else {
-            assert!(
-                out.asm_listing.contains("__aun_mul16x8:"),
-                "issue #429 / #933: cold narrow multiplies should share __aun_mul16x8:\n{}",
-                out.asm_listing
-            );
-        }
-        let mut cpu = Z80::new();
-        let mut hal = MockHal::default();
-        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
-            .copy_from_slice(&out.resident_bin);
-        cpu.pc = out.code_origin;
-        cpu.sp = 0xBFFF;
-        cpu.write8(0xFFFF, 0x76);
-        cpu.push16(0xFFFF);
-        cpu.halted = false;
-        while !cpu.halted {
-            assert!(cpu.steps < 50_000, "Z80 timeout on #202");
-            cpu.step(&mut hal);
-        }
-        assert_eq!(
-            cpu.a, 0,
-            "issue #202 runtime failed (hot={hot}) at step {}",
-            cpu.a
-        );
-    }
 }
 
 #[test]
@@ -2486,4 +1324,169 @@ pub fn main() -> u8 {
         .copy_from_slice(&out.resident_bin);
     cpu.call(&mut hal, out.symbols["main"], 0, 200_000);
     assert_eq!(cpu.a, 0, "issue #587 Z80 runtime failed at check {}", cpu.a);
+}
+
+#[test]
+fn z80_e2e_issue147_bcd_const_digit_loop_cmp_and_single_ldir_copy() {
+    // #147:
+    // 1. `m.digit(const k)` reads the nibble in place (no snapshot, no `__aun_bcd_digit_*` helper).
+    // 2. BCD `!=` on multi-byte BCD uses a compact `djnz` loop instead of unrolling 5x.
+    // 3. `PREV = SC` between non-overlapping statics emits a single `ldir` (no temp snapshot).
+    let src = r#"
+        static mut SC: bcd<10> = 1234567890u32 as bcd<10>;
+        static mut PREV: bcd<10> = 0u32 as bcd<10>;
+        static mut LINE: [u8; 4] = [0u8; 4];
+
+        pub fn show_mult(raw: u16) -> u16 {
+            let m: bcd<4> = raw as bcd<4>;
+            LINE[0u8] = b'0' +% m.digit(3u8);
+            LINE[1u8] = b'0' +% m.digit(2u8);
+            LINE[2u8] = b'0' +% m.digit(1u8);
+            LINE[3u8] = b'0' +% m.digit(0u8);
+            ((LINE[0u8] as u16) << 8u16) | (LINE[3u8] as u16)
+        }
+
+        pub fn score_changed() -> u8 {
+            if SC != PREV {
+                PREV = SC;
+                return 1u8;
+            }
+            0u8
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile_z80");
+
+    let mult_body = out
+        .asm_listing
+        .split("show_mult:\n")
+        .nth(1)
+        .expect("show_mult")
+        .split("\n\n")
+        .next()
+        .unwrap();
+    assert!(
+        !mult_body.contains("__aun_bcd_digit_"),
+        "constant m.digit(k) must not call __aun_bcd_digit_*:\n{mult_body}"
+    );
+
+    let sc_body = out
+        .asm_listing
+        .split("score_changed:\n")
+        .nth(1)
+        .expect("score_changed")
+        .split("\n\n")
+        .next()
+        .unwrap();
+    assert!(
+        sc_body.contains("djnz"),
+        "bcd<10> != should use compact djnz loop:\n{sc_body}"
+    );
+    assert_eq!(
+        sc_body.matches("ldir").count(),
+        1,
+        "PREV = SC between disjoint statics should use a single ldir:\n{sc_body}"
+    );
+
+    // Runtime verification
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    if let Some(&init) = out.symbols.get("__aun_startup_init") {
+        cpu.call(&mut hal, init, 0, 50_000);
+    }
+    cpu.call(&mut hal, out.symbols["show_mult"], 4729, 100_000);
+    assert_eq!(cpu.hl(), ((b'4' as u16) << 8) | (b'9' as u16));
+
+    cpu.call(&mut hal, out.symbols["score_changed"], 0, 100_000);
+    assert_eq!(cpu.a, 1);
+    cpu.call(&mut hal, out.symbols["score_changed"], 0, 100_000);
+    assert_eq!(cpu.a, 0);
+}
+
+#[test]
+fn z80_e2e_issue566_bcd_dead_site_store_and_static_msb_fold() {
+    let src = r#"
+        struct Campaign {
+            score: bcd<10>,
+            pad: [u8; 13],
+            peak_score: bcd<10>,
+        }
+        static mut G_CAMPAIGN: Campaign @ 0xF050 = Campaign {
+            score: 0,
+            pad: [0u8; 13],
+            peak_score: 0,
+        };
+
+        #[inline(never)]
+        pub fn add_score_raw(pts: u16) -> u8 {
+            let mut delta: bcd<10> = pts as bcd<10>;
+            delta = delta << 1u8;
+            G_CAMPAIGN.score = G_CAMPAIGN.score +| delta;
+            if G_CAMPAIGN.score > G_CAMPAIGN.peak_score {
+                G_CAMPAIGN.peak_score = G_CAMPAIGN.score;
+                return 1u8;
+            }
+            0u8
+        }
+
+        pub fn main() -> u8 {
+            G_CAMPAIGN.score = 100;
+            G_CAMPAIGN.peak_score = 250;
+            // 100 + (50 << 1) = 100 + 500 = 600 > 250 -> returns 1, peak = 600
+            if add_score_raw(50u16) != 1u8 { return 1; }
+            if G_CAMPAIGN.score != (600u16 as bcd<10>) { return 2; }
+            if G_CAMPAIGN.peak_score != (600u16 as bcd<10>) { return 3; }
+            // Reset score below peak, add small delta -> no new peak
+            G_CAMPAIGN.score = 10;
+            if add_score_raw(5u16) != 0u8 { return 4; }
+            if G_CAMPAIGN.score != (60u16 as bcd<10>) { return 5; }
+            if G_CAMPAIGN.peak_score != (600u16 as bcd<10>) { return 6; }
+            0u8
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #566");
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 #566");
+
+    let fn_asm: String = out
+        .asm_listing
+        .lines()
+        .skip_while(|l| l.trim() != "add_score_raw:")
+        .skip(1)
+        .take_while(|l| {
+            let t = l.trim();
+            !t.ends_with(':') || t.starts_with("add_score_raw_")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    // Static bcd<10> MSB comparison must fold 0xF050 + 4 = 0xF054 and 0xF062 + 4 = 0xF066
+    // directly into immediate loads (no runtime `ld bc, 0x0004; add hl, bc`).
+    assert!(
+        fn_asm.contains("0xF054") && fn_asm.contains("0xF066") && !fn_asm.contains("ld bc, 0x0004"),
+        "issue #566: expected folded static BCD MSB addresses 0xF054 and 0xF066:\n{fn_asm}"
+    );
+    // Dead `site: u16` stores into callee param slot before `__aun_bcd_add_10_sat` /
+    // `__aun_bcd_shl_10_1` must be elided (no `ld hl, 0x00..; ld (__aun_ram + ...), hl` right before call).
+    let lines: Vec<&str> = fn_asm.lines().map(|l| l.trim()).collect();
+    for (idx, &line) in lines.iter().enumerate() {
+        if line.starts_with("call __aun_bcd_add_10_sat")
+            || line.starts_with("call __aun_bcd_shl_10_1")
+        {
+            let window = &lines[idx.saturating_sub(6)..idx];
+            assert!(
+                !window.iter().any(|l| l.starts_with("ld (__aun_ram +")),
+                "issue #566: unexpected dead RAM param store before {line}:\n{fn_asm}"
+            );
+        }
+    }
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 200_000);
+    assert_eq!(cpu.a, 0, "issue #566 Z80 runtime failed at check {}", cpu.a);
 }
