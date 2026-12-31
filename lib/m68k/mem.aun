@@ -1,0 +1,146 @@
+// Motorola 68000 thin wrappers for reading and writing arbitrary runtime 32-bit addresses.
+// Big-endian byte order; 16-bit and 32-bit accesses require an even address on MC68000.
+
+pub fn read_u8(addr: u32) -> u8 {
+    let mut val: u32 = 0u32;
+    unsafe {
+        asm!(
+            "moveq #0, d0\nmove.b (a0), d0",
+            in("a0") addr,
+            out("d0") val,
+            clobbers()
+        );
+    }
+    val as u8
+}
+
+pub fn read_i8(addr: u32) -> i8 {
+    let mut val: i32 = 0i32;
+    unsafe {
+        asm!(
+            "move.b (a0), d0\next.w d0\next.l d0",
+            in("a0") addr,
+            out("d0") val,
+            clobbers()
+        );
+    }
+    val as i8
+}
+
+pub fn read_u16(addr: u32) -> u16 {
+    let mut val: u32 = 0u32;
+    unsafe {
+        asm!(
+            "moveq #0, d0\nmove.w (a0), d0",
+            in("a0") addr,
+            out("d0") val,
+            clobbers()
+        );
+    }
+    val as u16
+}
+
+pub fn read_i16(addr: u32) -> i16 {
+    let mut val: i32 = 0i32;
+    unsafe {
+        asm!(
+            "move.w (a0), d0\next.l d0",
+            in("a0") addr,
+            out("d0") val,
+            clobbers()
+        );
+    }
+    val as i16
+}
+
+pub fn read_u32(addr: u32) -> u32 {
+    let mut val: u32 = 0u32;
+    unsafe {
+        asm!(
+            "move.l (a0), d0",
+            in("a0") addr,
+            out("d0") val,
+            clobbers()
+        );
+    }
+    val
+}
+
+pub fn read_i32(addr: u32) -> i32 {
+    let mut val: i32 = 0i32;
+    unsafe {
+        asm!(
+            "move.l (a0), d0",
+            in("a0") addr,
+            out("d0") val,
+            clobbers()
+        );
+    }
+    val
+}
+
+pub fn write_u8(addr: u32, val: u8) {
+    unsafe {
+        asm!(
+            "move.b d0, (a0)",
+            in("a0") addr,
+            in("d0") val,
+            clobbers()
+        );
+    }
+}
+
+pub fn write_i8(addr: u32, val: i8) {
+    unsafe {
+        asm!(
+            "move.b d0, (a0)",
+            in("a0") addr,
+            in("d0") val,
+            clobbers()
+        );
+    }
+}
+
+pub fn write_u16(addr: u32, val: u16) {
+    unsafe {
+        asm!(
+            "move.w d0, (a0)",
+            in("a0") addr,
+            in("d0") val,
+            clobbers()
+        );
+    }
+}
+
+pub fn write_i16(addr: u32, val: i16) {
+    unsafe {
+        asm!(
+            "move.w d0, (a0)",
+            in("a0") addr,
+            in("d0") val,
+            clobbers()
+        );
+    }
+}
+
+pub fn write_u32(addr: u32, val: u32) {
+    unsafe {
+        asm!(
+            "move.l d0, (a0)",
+            in("a0") addr,
+            in("d0") val,
+            clobbers()
+        );
+    }
+}
+
+pub fn write_i32(addr: u32, val: i32) {
+    unsafe {
+        asm!(
+            "move.l d0, (a0)",
+            in("a0") addr,
+            in("d0") val,
+            clobbers()
+        );
+    }
+}

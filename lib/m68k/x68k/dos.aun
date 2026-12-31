@@ -1,0 +1,237 @@
+// Sharp X68000 Human68k DOS call thin wrappers (F-Line $FFxx).
+
+// _EXIT ($FF00): terminate process with exit code 0.
+pub fn exit() {
+    unsafe {
+        asm!(".word $FF00");
+    }
+}
+
+// _PUTCHAR ($FF02): output a single byte to stdout.
+pub fn putchar(ch: u8) {
+    let w: u16 = ch as u16;
+    unsafe {
+        asm!(
+            "move.w d1, -(sp)\n.word $FF02\naddq.l #2, sp",
+            in("d1") w,
+            clobbers(d0, d1)
+        );
+    }
+}
+
+// _PRINT ($FF09): print NUL-terminated string at `ptr`.
+pub fn print(ptr: u32) {
+    unsafe {
+        asm!(
+            "move.l d1, -(sp)\n.word $FF09\naddq.l #4, sp",
+            in("d1") ptr,
+            clobbers(d0, d1)
+        );
+    }
+}
+
+// _SUPER ($FF20): pass 0 to enter supervisor mode (returns old SSP),
+// or pass the saved SSP to return to user mode.
+pub fn super_mode(ssp: u32) -> i32 {
+    let mut ret: i32 = 0i32;
+    unsafe {
+        asm!(
+            "move.l d1, -(sp)\n.word $FF20\naddq.l #4, sp",
+            in("d1") ssp,
+            out("d0") ret,
+            clobbers(d1)
+        );
+    }
+    ret
+}
+
+// _INTVCS ($FF25): set interrupt vector `vec` to `handler`, returning previous handler.
+pub fn intvcs(vec: u16, handler: u32) -> u32 {
+    let mut old: u32 = 0u32;
+    unsafe {
+        asm!(
+            "move.l d2, -(sp)\nmove.w d1, -(sp)\n.word $FF25\naddq.l #6, sp",
+            in("d1") vec,
+            in("d2") handler,
+            out("d0") old,
+            clobbers(d1, d2)
+        );
+    }
+    old
+}
+
+// _INTVCG ($FF35): get current interrupt vector handler address.
+pub fn intvcg(vec: u16) -> u32 {
+    let mut old: u32 = 0u32;
+    unsafe {
+        asm!(
+            "move.w d1, -(sp)\n.word $FF35\naddq.l #2, sp",
+            in("d1") vec,
+            out("d0") old,
+            clobbers(d1)
+        );
+    }
+    old
+}
+
+// _CHDIR ($FF3B): change current directory to NUL-terminated path at `path_ptr`.
+pub fn chdir(path_ptr: u32) -> i32 {
+    let mut ret: i32 = 0i32;
+    unsafe {
+        asm!(
+            "move.l d1, -(sp)\n.word $FF3B\naddq.l #4, sp",
+            in("d1") path_ptr,
+            out("d0") ret,
+            clobbers(d1)
+        );
+    }
+    ret
+}
+
+// _OPEN ($FF3D): open file (mode: 0=read, 1=write, 2=r/w). Returns handle or negative error.
+pub fn open(path_ptr: u32, mode: u16) -> i32 {
+    let mut ret: i32 = 0i32;
+    unsafe {
+        asm!(
+            "move.w d2, -(sp)\nmove.l d1, -(sp)\n.word $FF3D\naddq.l #6, sp",
+            in("d1") path_ptr,
+            in("d2") mode,
+            out("d0") ret,
+            clobbers(d1, d2)
+        );
+    }
+    ret
+}
+
+// _CLOSE ($FF3E): close file handle.
+pub fn close(handle: u16) -> i32 {
+    let mut ret: i32 = 0i32;
+    unsafe {
+        asm!(
+            "move.w d1, -(sp)\n.word $FF3E\naddq.l #2, sp",
+            in("d1") handle,
+            out("d0") ret,
+            clobbers(d1)
+        );
+    }
+    ret
+}
+
+// _READ ($FF3F): read up to `len` bytes into `buf_ptr` (uses caller-saved a1 to avoid d3 spills).
+pub fn read(handle: u16, buf_ptr: u32, len: u32) -> i32 {
+    let mut ret: i32 = 0i32;
+    unsafe {
+        asm!(
+            "move.l a1, -(sp)\nmove.l d2, -(sp)\nmove.w d1, -(sp)\n.word $FF3F\nlea 10(sp), sp",
+            in("d1") handle,
+            in("d2") buf_ptr,
+            in("a1") len,
+            out("d0") ret,
+            clobbers(d1, d2, a1)
+        );
+    }
+    ret
+}
+
+// _WRITE ($FF40): write `len` bytes from `buf_ptr` (uses caller-saved a1 to avoid d3 spills).
+pub fn write(handle: u16, buf_ptr: u32, len: u32) -> i32 {
+    let mut ret: i32 = 0i32;
+    unsafe {
+        asm!(
+            "move.l a1, -(sp)\nmove.l d2, -(sp)\nmove.w d1, -(sp)\n.word $FF40\nlea 10(sp), sp",
+            in("d1") handle,
+            in("d2") buf_ptr,
+            in("a1") len,
+            out("d0") ret,
+            clobbers(d1, d2, a1)
+        );
+    }
+    ret
+}
+
+// _SEEK ($FF42): seek file handle (mode: 0=SET, 1=CUR, 2=END). Returns new offset or negative error.
+pub fn seek(handle: u16, offset: i32, mode: u16) -> i32 {
+    let mut ret: i32 = 0i32;
+    unsafe {
+        asm!(
+            "move.w a1, -(sp)\nmove.l d2, -(sp)\nmove.w d1, -(sp)\n.word $FF42\nlea 8(sp), sp",
+            in("d1") handle,
+            in("d2") offset,
+            in("a1") mode,
+            out("d0") ret,
+            clobbers(d1, d2, a1)
+        );
+    }
+    ret
+}
+
+// _CURDIR ($FF47): get current directory path for `drive` (0=current, 1=A:, ...) into `buf_ptr` (64B+).
+pub fn curdir(drive: u16, buf_ptr: u32) -> i32 {
+    let mut ret: i32 = 0i32;
+    unsafe {
+        asm!(
+            "move.l d2, -(sp)\nmove.w d1, -(sp)\n.word $FF47\naddq.l #6, sp",
+            in("d1") drive,
+            in("d2") buf_ptr,
+            out("d0") ret,
+            clobbers(d1, d2)
+        );
+    }
+    ret
+}
+
+// _EXIT2 ($FF4C): terminate process with return `code`.
+pub fn exit2(code: u16) {
+    unsafe {
+        asm!(
+            "move.w d1, -(sp)\n.word $FF4C",
+            in("d1") code,
+            clobbers(d0, d1)
+        );
+    }
+}
+
+// _FILES ($FF4E): find first matching file/dir entry into 53-byte `filbuf_ptr`.
+// Returns 0 on match, negative on no match / error.
+pub fn files(filbuf_ptr: u32, pattern_ptr: u32, attr: u16) -> i32 {
+    let mut ret: i32 = 0i32;
+    unsafe {
+        asm!(
+            "move.w a1, -(sp)\nmove.l d2, -(sp)\nmove.l d1, -(sp)\n.word $FF4E\nlea 10(sp), sp",
+            in("d1") filbuf_ptr,
+            in("d2") pattern_ptr,
+            in("a1") attr,
+            out("d0") ret,
+            clobbers(d1, d2, a1)
+        );
+    }
+    ret
+}
+
+// _NFILES ($FF4F): find next matching file/dir entry using `filbuf_ptr` from _FILES.
+pub fn nfiles(filbuf_ptr: u32) -> i32 {
+    let mut ret: i32 = 0i32;
+    unsafe {
+        asm!(
+            "move.l d1, -(sp)\n.word $FF4F\naddq.l #4, sp",
+            in("d1") filbuf_ptr,
+            out("d0") ret,
+            clobbers(d1)
+        );
+    }
+    ret
+}
+
+// _GETPDB ($FF51): return address of current Process Descriptor Block (PDB = MCB + 0x10).
+// Command line buffer pointer is stored at (pdb + 0x10): [len: u8, chars..., 0].
+pub fn get_pdb() -> u32 {
+    let mut pdb: u32 = 0u32;
+    unsafe {
+        asm!(
+            ".word $FF51",
+            out("d0") pdb,
+            clobbers()
+        );
+    }
+    pdb
+}

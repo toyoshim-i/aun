@@ -1,0 +1,142 @@
+// Sharp X68000 IOCS call thin wrappers (TRAP #15).
+
+// _B_KEYINP ($00): wait and read key (high byte: scan code, low byte: ASCII).
+pub fn b_keyinp() -> u16 {
+    let mut ret: u32 = 0u32;
+    unsafe {
+        asm!(
+            "trap #15",
+            in("d0") 0x00u32,
+            out("d0") ret,
+            clobbers(a0)
+        );
+    }
+    (ret & 0xFFFFu32) as u16
+}
+
+// _B_KEYSNS ($01): check keyboard buffer (0 if empty).
+pub fn b_keysns() -> u32 {
+    let mut ret: u32 = 0u32;
+    unsafe {
+        asm!(
+            "trap #15",
+            in("d0") 0x01u32,
+            out("d0") ret,
+            clobbers(a0)
+        );
+    }
+    ret
+}
+
+// _BITSNS ($04): read key matrix group `group` (0..14).
+pub fn bitsns(group: u8) -> u8 {
+    let g: u32 = group as u32;
+    let mut ret: u32 = 0u32;
+    unsafe {
+        asm!(
+            "trap #15",
+            in("d0") 0x04u32,
+            in("d1") g,
+            out("d0") ret,
+            clobbers(a0, d1)
+        );
+    }
+    (ret & 0xFFu32) as u8
+}
+
+// _CRTMOD ($10): set/get CRT screen mode (-1 to query current mode).
+pub fn crtmod(mode: i32) -> i32 {
+    let mut ret: i32 = 0i32;
+    unsafe {
+        asm!(
+            "trap #15",
+            in("d0") 0x10i32,
+            in("d1") mode,
+            out("d0") ret,
+            clobbers(a0, d1)
+        );
+    }
+    ret
+}
+
+// _B_CURON ($1E): show text cursor.
+pub fn b_curon() {
+    unsafe {
+        asm!(
+            "trap #15",
+            in("d0") 0x1Eu32,
+            clobbers(a0, d0)
+        );
+    }
+}
+
+// _B_CUROFF ($1F): hide text cursor.
+pub fn b_curoff() {
+    unsafe {
+        asm!(
+            "trap #15",
+            in("d0") 0x1Fu32,
+            clobbers(a0, d0)
+        );
+    }
+}
+
+// _JOYGET ($3B): read joystick port `port` (0 or 1).
+pub fn joyget(port: u8) -> u8 {
+    let p: u32 = port as u32;
+    let mut ret: u32 = 0u32;
+    unsafe {
+        asm!(
+            "trap #15",
+            in("d0") 0x3Bu32,
+            in("d1") p,
+            out("d0") ret,
+            clobbers(a0, d1)
+        );
+    }
+    (ret & 0xFFu32) as u8
+}
+
+// _VDISPST ($6C): register/unregister V-DISP (MFP Timer-A event count) interrupt handler.
+// `handler_addr != 0` registers (`mode_count`: high byte 0=VBLANK start, 1=V-DISP start; low byte=count).
+// `handler_addr == 0` unregisters. Returns 0 on success, non-zero if Timer-A is already in use.
+pub fn vdispst(handler_addr: u32, mode_count: u16) -> i32 {
+    let mc: u32 = mode_count as u32;
+    let mut ret: i32 = 0i32;
+    unsafe {
+        asm!(
+            "movea.l d2, a1\ntrap #15",
+            in("d0") 0x6Cu32,
+            in("d1") mc,
+            in("d2") handler_addr,
+            out("d0") ret,
+            clobbers(a0, a1, d1, d2)
+        );
+    }
+    ret
+}
+
+// _ONTIME ($7F): get elapsed time since midnight in 1/100 sec ticks (D0).
+pub fn ontime() -> u32 {
+    let mut ret: u32 = 0u32;
+    unsafe {
+        asm!(
+            "trap #15",
+            in("d0") 0x7Fu32,
+            out("d0") ret,
+            clobbers(a0, d1)
+        );
+    }
+    ret
+}
+
+// _G_CLR_ON ($90): clear graphic VRAM and turn graphic display ON.
+pub fn g_clr_on() {
+    unsafe {
+        asm!(
+            "trap #15",
+            in("d0") 0x90u32,
+            clobbers(a0, d0)
+        );
+    }
+}
