@@ -2368,3 +2368,54 @@ fn issue918_do_not_duplicate_calls_across_invariant_branches() {
         "{asm}"
     );
 }
+
+#[test]
+fn issue1042_element_address_keeps_the_index_for_every_element_size() {
+    for size in [12u32, 16, 32, 64, 128, 256] {
+        let pad = size - 8;
+        let src = format!(
+            r#"
+struct Item {{ active: u32, pos: u32, pad: [u8; {pad}] }}
+static mut ITEMS: [Item; 4];
+#[inline(never)]
+pub fn fill(v: u32, active: u32, pos: u32) {{
+    ITEMS[v].active = active;
+    ITEMS[v].pos = pos;
+}}
+#[inline(never)]
+pub fn stop(sel: &const [u8; 4], i: u32) {{ ITEMS[sel[i]].active = 0u32; }}
+#[inline(never)]
+pub fn stop_and_read(sel: &const [u8; 4], i: u32) -> u32 {{
+    let v: u8 = sel[i];
+    ITEMS[v].active = 0u32;
+    ITEMS[v].pos +% (v as u32)
+}}
+pub fn active(v: u32) -> u32 {{ ITEMS[v].active }}
+"#
+        );
+        let out = compile(&src, StateModel::Context, true);
+        let mut vm = Pi32v2Vm::load(&out.asm_listing);
+        let ctx = vm.alloc_host_buf(&vec![0; out.state_size_bytes as usize]);
+        let sel = vm.alloc_host_buf(&[2, 0, 3, 1]);
+        for (i, v) in [2u32, 0, 3, 1].into_iter().enumerate() {
+            for entry in ["stop", "stop_and_read"] {
+                for k in 0..4 {
+                    vm.call("fill", &[ctx, k, 1, 100 + k]);
+                }
+                let ret = vm.call(entry, &[ctx, sel, i as u32]);
+                if entry == "stop_and_read" {
+                    assert_eq!(ret, 100 + 2 * v, "size={size}, v={v}");
+                }
+                for k in 0..4 {
+                    let active = vm.call("active", &[ctx, k]);
+                    assert_eq!(
+                        active,
+                        u32::from(k != v),
+                        "{entry}: size={size}, v={v}, k={k}\n{}",
+                        out.asm_listing
+                    );
+                }
+            }
+        }
+    }
+}

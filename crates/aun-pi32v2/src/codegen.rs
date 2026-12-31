@@ -1581,15 +1581,11 @@ impl<'a> CodegenPi32v2<'a> {
                     self.load_val_or_reg(1, fid, *index, idx_sz, false)
                 } else {
                     let raw_ir = self.load_val_or_reg(1, fid, *index, idx_sz, false);
+                    // `inst_clobbers_r2` relies on powers of two needing no scratch register.
                     match *elem_size {
-                        2 => {
-                            let _ = writeln!(self.asm, "\tr1 = r{raw_ir} << 1");
-                        }
-                        4 => {
-                            let _ = writeln!(self.asm, "\tr1 = r{raw_ir} << 2");
-                        }
-                        8 => {
-                            let _ = writeln!(self.asm, "\tr1 = r{raw_ir} << 3");
+                        n if n.is_power_of_two() => {
+                            let shift = n.trailing_zeros();
+                            let _ = writeln!(self.asm, "\tr1 = r{raw_ir} << {shift}");
                         }
                         n => {
                             let sz_scratch = if br == 2 { 14 } else { 2 };
