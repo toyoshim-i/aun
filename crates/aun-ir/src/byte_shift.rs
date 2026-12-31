@@ -12,8 +12,18 @@ pub struct ByteShift {
     pub low_result: Option<ValueId>,
 }
 
+#[derive(Clone, Copy)]
+pub enum ByteOp {
+    Shift(ByteShift),
+    Join {
+        hi: ValueId,
+        lo: ValueId,
+        dst: ValueId,
+    },
+}
+
 /// Keys are instruction positions. None marks a private intermediate covered by a shift.
-pub fn plan(f: &IrFunction, max_count: u8) -> HashMap<(usize, usize), Option<ByteShift>> {
+pub fn plan(f: &IrFunction, max_count: u8) -> HashMap<(usize, usize), Option<ByteOp>> {
     let mut plan = HashMap::new();
     let mut uses = HashMap::<ValueId, usize>::new();
     for b in &f.blocks {
@@ -65,6 +75,12 @@ pub fn plan(f: &IrFunction, max_count: u8) -> HashMap<(usize, usize), Option<Byt
             }) => Some(*val),
             _ => None,
         };
+        let unpack = |a, b| {
+            let (upper, 8) = shift(a, IrBinOp::Shl)? else {
+                return None;
+            };
+            Some((upper, byte(upper)?, byte(b)?))
+        };
         for (i, inst) in b.insts.iter().enumerate() {
             let IrInst::Cast {
                 dst,
@@ -94,12 +110,6 @@ pub fn plan(f: &IrFunction, max_count: u8) -> HashMap<(usize, usize), Option<Byt
             else {
                 continue;
             };
-            let unpack = |a, b| {
-                let (upper, 8) = shift(a, IrBinOp::Shl)? else {
-                    return None;
-                };
-                Some((upper, byte(upper)?, byte(b)?))
-            };
             let Some((upper, hi, lo)) = unpack(lhs, rhs).or_else(|| unpack(rhs, lhs)) else {
                 continue;
             };
@@ -119,14 +129,51 @@ pub fn plan(f: &IrFunction, max_count: u8) -> HashMap<(usize, usize), Option<Byt
             }
             plan.insert(
                 (bi, defs[&word]),
-                Some(ByteShift {
+                Some(ByteOp::Shift(ByteShift {
                     hi,
                     lo,
                     count,
                     high_result: dst,
                     low_result: lower.map(|p| p.0),
-                }),
+                })),
             );
+        }
+        // A word consumer still needs a register pair, but not two separate
+        // zero extensions. Prefer the split result above when both apply.
+        for inst in &b.insts {
+            let IrInst::BinOp {
+                op: IrBinOp::Shl,
+                ty: WORD,
+                lhs: pair,
+                ..
+            } = *inst
+            else {
+                continue;
+            };
+            let Some(&IrInst::BinOp {
+                op: IrBinOp::BitOr,
+                ty: WORD,
+                lhs,
+                rhs,
+                ..
+            }) = def(pair)
+            else {
+                continue;
+            };
+            let at = (bi, defs[&pair]);
+            if plan.contains_key(&at) || uses[&pair] != 1 {
+                continue;
+            }
+            let Some((upper, hi, lo)) = unpack(lhs, rhs).or_else(|| unpack(rhs, lhs)) else {
+                continue;
+            };
+            if [lhs, rhs, upper].iter().any(|v| uses.get(v) != Some(&1)) {
+                continue;
+            }
+            for v in [lhs, rhs, upper] {
+                plan.insert((bi, defs[&v]), None);
+            }
+            plan.insert(at, Some(ByteOp::Join { hi, lo, dst: pair }));
         }
     }
     plan

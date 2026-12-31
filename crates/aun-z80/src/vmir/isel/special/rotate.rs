@@ -40,9 +40,19 @@ impl IselCtx<'_> {
 impl IselCtx<'_> {
     pub(in crate::vmir::isel) fn lower_byte_shift(
         &mut self,
-        s: aun_ir::byte_shift::ByteShift,
+        step: aun_ir::byte_shift::ByteOp,
         insts: &mut Vec<VmirInst>,
     ) -> Option<()> {
+        let s = match step {
+            aun_ir::byte_shift::ByteOp::Shift(s) => s,
+            aun_ir::byte_shift::ByteOp::Join { hi, lo, dst } => {
+                let h = self.materialize_vreg(hi, insts)?;
+                let l = self.materialize_vreg(lo, insts)?;
+                let pair = self.emit_pair_join(h, l, insts);
+                self.sp_bind(dst, VRegWidth::W16, pair);
+                return Some(());
+            }
+        };
         let hi = self.materialize_vreg(s.hi, insts)?;
         let lo = self.materialize_vreg(s.lo, insts)?;
         let h = self.emit_mov8(RegClass::Gpr8, hi, insts);
