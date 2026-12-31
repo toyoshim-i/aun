@@ -407,7 +407,20 @@ pub struct Block {
 }
 
 #[derive(Debug, Clone)]
+pub struct ConcatBinding {
+    pub name: String,
+    pub ty: TypeExpr,
+    pub mutable: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
 pub enum Stmt {
+    LetConcat {
+        bindings: Vec<ConcatBinding>,
+        init: Expr,
+        span: Span,
+    },
     Let {
         mutable: bool,
         name: String,

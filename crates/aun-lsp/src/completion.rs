@@ -881,6 +881,13 @@ fn collect_fn_locals(
 fn collect_block_locals(block: &ast::Block, byte_offset: usize, out: &mut Vec<(String, String)>) {
     for stmt in &block.stmts {
         match stmt {
+            ast::Stmt::LetConcat { bindings, span, .. } if (span.end as usize) <= byte_offset => {
+                out.extend(
+                    bindings
+                        .iter()
+                        .map(|b| (b.name.clone(), format_type(&b.ty))),
+                );
+            }
             ast::Stmt::Let { name, ty, span, .. } if (span.start as usize) <= byte_offset => {
                 let ty_s = ty
                     .as_ref()

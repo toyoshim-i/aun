@@ -1654,7 +1654,7 @@ fn should_unroll_for_bcd(digits: u8, body: &Block) -> bool {
     let mut cost = 0usize;
     for stmt in &body.stmts {
         match stmt {
-            Stmt::Let { init, .. } => {
+            Stmt::Let { init, .. } | Stmt::LetConcat { init, .. } => {
                 if expr_has_control_flow(init) {
                     return false;
                 }
@@ -1772,7 +1772,7 @@ fn block_may_mutate_bcd(block: &Block, target_name: Option<&str>) -> bool {
 
     for stmt in &block.stmts {
         match stmt {
-            Stmt::Let { init, .. } => {
+            Stmt::Let { init, .. } | Stmt::LetConcat { init, .. } => {
                 if expr_may_mutate(init, target_name) {
                     return true;
                 }

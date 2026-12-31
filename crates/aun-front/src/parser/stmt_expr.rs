@@ -415,6 +415,49 @@ impl Parser {
 
     fn parse_let(&mut self, space: Option<String>) -> Option<Stmt> {
         let start = self.bump().span; // let
+        if self.eat(&TokenKind::LBrace) {
+            if space.is_some() {
+                self.diagnostics.push(Diagnostic::error(
+                    "space attributes require a single binding",
+                    start,
+                ));
+            }
+            let mut bindings = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            while !self.check(&TokenKind::RBrace) {
+                let mutable = self.eat(&TokenKind::Mut);
+                let (name, span) = self.expect_ident("expected binding name")?;
+                if !seen.insert(name.clone()) {
+                    self.diagnostics
+                        .push(Diagnostic::error("duplicate concatenation binding", span));
+                }
+                self.expect(
+                    &TokenKind::Colon,
+                    "expected explicit type for concatenation binding",
+                )?;
+                let ty = self.parse_type()?;
+                bindings.push(ConcatBinding {
+                    name,
+                    span,
+                    ty,
+                    mutable,
+                });
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RBrace, "expected closing brace in binding")?;
+            self.expect(&TokenKind::Eq, "expected assignment in binding")?;
+            let init = self.parse_expr(0)?;
+            let end = self
+                .expect(&TokenKind::Semi, "expected semicolon after binding")?
+                .span;
+            return Some(Stmt::LetConcat {
+                bindings,
+                init,
+                span: Span::new(start.file_id, start.start, end.end),
+            });
+        }
         let mutable = self.eat(&TokenKind::Mut);
         let (name, _) = self.expect_ident("expected variable name")?;
         let ty = if self.eat(&TokenKind::Colon) {

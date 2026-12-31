@@ -354,7 +354,7 @@ fn collect_hints_in_block(
                 }
                 collect_hints_in_expr(init, semantic, file_id, src, range, extern_params, out);
             }
-            ast::Stmt::Let { init, .. } => {
+            ast::Stmt::Let { init, .. } | ast::Stmt::LetConcat { init, .. } => {
                 collect_hints_in_expr(init, semantic, file_id, src, range, extern_params, out);
             }
             ast::Stmt::Assign { target, value, .. } => {

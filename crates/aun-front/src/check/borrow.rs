@@ -397,7 +397,7 @@ fn block_mentions_ident(b: &Block, name: &str) -> bool {
 
 fn stmt_mentions_ident(stmt: &Stmt, name: &str) -> bool {
     match stmt {
-        Stmt::Let { init, .. } => expr_mentions_ident(init, name),
+        Stmt::Let { init, .. } | Stmt::LetConcat { init, .. } => expr_mentions_ident(init, name),
         Stmt::Assign { target, value, .. } => {
             expr_mentions_ident(target, name) || expr_mentions_ident(value, name)
         }

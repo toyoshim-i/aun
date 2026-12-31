@@ -1013,6 +1013,15 @@ impl Resolver {
         locals.push(HashSet::new());
         for stmt in &mut blk.stmts {
             match stmt {
+                Stmt::LetConcat { bindings, init, .. } => {
+                    self.rewrite_expr(mod_id, init, locals);
+                    for b in bindings {
+                        self.rewrite_type(mod_id, &mut b.ty, b.span);
+                        if let Some(top) = locals.last_mut() {
+                            top.insert(b.name.clone());
+                        }
+                    }
+                }
                 Stmt::Let {
                     name,
                     ty,

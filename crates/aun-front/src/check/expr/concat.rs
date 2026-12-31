@@ -938,25 +938,54 @@ impl<'a> FnLowerer<'a> {
     }
 
     /// Splits `val` and assigns every part, after the whole value has been computed.
-    fn store_concat(
+    pub(in crate::check) fn lower_concat_binding(
         &mut self,
-        targets: &[Expr],
-        tys: &[IrType],
-        shape: Shape,
-        val: Wide,
+        bindings: &[ConcatBinding],
+        init: &Expr,
         span: Span,
     ) {
+        let (tys, ranges): (Vec<_>, Vec<_>) = bindings
+            .iter()
+            .map(|b| self.checker.resolve_type_with_range(&b.ty, b.span, false))
+            .unzip();
+        let Some(shape) = self.concat_shape(&tys, span) else {
+            return;
+        };
+        // Evaluate before introducing any of the names, including shadowing bindings.
+        let Some(value) = self.lower_wide_value(init, shape, span) else {
+            return;
+        };
+        let parts = self.split_concat(&tys, shape, value);
+        for (((b, ty), part), range) in bindings.iter().zip(tys).zip(parts).zip(ranges) {
+            self.check_range_assign(part, &ty, range, b.span);
+            let slot =
+                self.alloc_local_semantic(b.name.clone(), ty.clone(), b.mutable, b.span, false);
+            if let Some(r) = range.or_else(|| {
+                (!b.mutable)
+                    .then(|| self.val_ranges.get(&part).copied())
+                    .flatten()
+            }) {
+                self.local_ranges.insert(slot, r);
+                if let Some(loc) = self.func_mut().local_slot_mut(slot) {
+                    loc.range = Some((r.min, r.max));
+                }
+            }
+            self.store_slot(slot, part, ty);
+        }
+    }
+
+    fn split_concat(&mut self, tys: &[IrType], shape: Shape, val: Wide) -> Vec<ValueId> {
         let (it, bit_index) = match shape {
             Shape::Plain(it) => (it, None),
             Shape::WithBit {
                 body,
                 bit_on_top: true,
             } => (body, Some(0)),
-            Shape::WithBit { body, .. } => (body, Some(targets.len() - 1)),
+            Shape::WithBit { body, .. } => (body, Some(tys.len() - 1)),
         };
         let width = i64::from(it.bit_width());
         let mut offset = width;
-        let mut parts = Vec::with_capacity(targets.len());
+        let mut parts = Vec::with_capacity(tys.len());
         for (i, ty) in tys.iter().enumerate() {
             if bit_index == Some(i) {
                 parts.push(val.bit);
@@ -974,6 +1003,17 @@ impl<'a> FnLowerer<'a> {
                 self.cast_val(low, IrType::Int(it), ty.clone())
             });
         }
+        parts
+    }
+    fn store_concat(
+        &mut self,
+        targets: &[Expr],
+        tys: &[IrType],
+        shape: Shape,
+        val: Wide,
+        span: Span,
+    ) {
+        let parts = self.split_concat(tys, shape, val);
         // Each part goes through an ordinary assignment, which handles fields, bit fields,
         // volatile places, borrow checks and mutability.
         self.scopes.push(HashMap::new());

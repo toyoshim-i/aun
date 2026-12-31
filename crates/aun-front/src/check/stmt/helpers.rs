@@ -100,7 +100,7 @@ pub(in crate::check) fn expr_has_fn_call(expr: &Expr) -> bool {
 
 pub(super) fn block_has_fn_call(block: &Block) -> bool {
     block.stmts.iter().any(|s| match s {
-        Stmt::Let { init, .. } => expr_has_fn_call(init),
+        Stmt::Let { init, .. } | Stmt::LetConcat { init, .. } => expr_has_fn_call(init),
         Stmt::Assign { target, value, .. } => expr_has_fn_call(target) || expr_has_fn_call(value),
         Stmt::Return(e, _) => e.as_ref().is_some_and(expr_has_fn_call),
         Stmt::Expr(e) => expr_has_fn_call(e),
@@ -157,6 +157,7 @@ pub(super) fn stmt_span(stmt: &Stmt) -> Span {
         Stmt::Return(_, span)
         | Stmt::Break(span)
         | Stmt::Continue(span)
+        | Stmt::LetConcat { span, .. }
         | Stmt::Let { span, .. }
         | Stmt::Assign { span, .. }
         | Stmt::While { span, .. }

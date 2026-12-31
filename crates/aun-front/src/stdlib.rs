@@ -223,6 +223,12 @@ fn collect_block_refs(b: &Block, out: &mut HashSet<String>) {
 
 fn collect_stmt_refs(s: &Stmt, out: &mut HashSet<String>) {
     match s {
+        Stmt::LetConcat { bindings, init, .. } => {
+            for b in bindings {
+                collect_type_refs(&b.ty, out);
+            }
+            collect_expr_refs(init, out);
+        }
         Stmt::Let { ty, init, .. } => {
             if let Some(t) = ty {
                 collect_type_refs(t, out);

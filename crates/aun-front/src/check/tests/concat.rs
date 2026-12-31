@@ -21,6 +21,9 @@ fn errors(body: &str) -> Vec<String> {
 #[test]
 fn concatenations_and_rotates_accept_the_documented_forms() {
     for body in [
+        "let {hi: u8, mut lo: u8} = w; lo = hi;",
+        "let {borrow: u1, mut e: u8} = a - b; if borrow == 1 { e += 1; }",
+        "let {a: u8, b: u8} = {b, a}; r = a; q = b;",
         "{c, r} = a + b;",
         "{c, r} = a + b + c;",
         "{c, r} = a - b - c;",
@@ -47,6 +50,10 @@ fn concatenations_and_rotates_accept_the_documented_forms() {
 #[test]
 fn concatenations_and_rotates_reject_ambiguous_forms() {
     for (body, expected) in [
+        ("let {hi, lo} = w;", "explicit type"),
+        ("let {hi: u8, hi: u8} = w;", "duplicate"),
+        ("let {hi: u8, mut lo: u8} = w; hi = lo;", "immutable"),
+        ("let {hi: u8, lo: u8} = a;", "type mismatch"),
         ("if c { r = 0u8; }", "bool"),
         ("c = c + c;", "`u1` supports only"),
         ("c = 2;", "out of range for `u1`"),

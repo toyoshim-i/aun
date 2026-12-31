@@ -758,6 +758,13 @@ impl Monomorphizer {
         local_tys: &mut HashMap<String, TypeExpr>,
     ) {
         match stmt {
+            Stmt::LetConcat { bindings, init, .. } => {
+                self.rewrite_expr(init, type_subst, const_subst, local_tys);
+                for b in bindings {
+                    self.rewrite_type(&mut b.ty, type_subst, const_subst, b.span);
+                    local_tys.insert(b.name.clone(), b.ty.clone());
+                }
+            }
             Stmt::Let {
                 name,
                 ty,

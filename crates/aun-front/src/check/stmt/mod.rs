@@ -579,6 +579,11 @@ impl<'a> FnLowerer<'a> {
 
     pub(in crate::check) fn lower_stmt(&mut self, stmt: &Stmt) {
         match stmt {
+            Stmt::LetConcat {
+                bindings,
+                init,
+                span,
+            } => self.lower_concat_binding(bindings, init, *span),
             Stmt::Let {
                 mutable,
                 name,

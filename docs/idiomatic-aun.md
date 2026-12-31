@@ -219,6 +219,7 @@ and [ROM budgeting](memory-optimization.md).
   - `+|` / `-|` / `*|` / `<<|`: saturating arithmetic (clamping HP, timers, velocities, palette fade).
 - Prefer fixed-point (`q8_8`, `q10_6`, or `fixed<Base, Frac>`) for sub-pixel kinematics and sound envelopes so host `aun test` and hardware execution match bit-for-bit.
 - Use `const TABLE: [u8; N] = [ ... ];` for read-only lookup tables and `&const [T]` for table parameters so constant data stays out of RAM.
+- Split a returned word with `let {hi: u8, lo: u8} = read_pair();` to call the function once and avoid dummy initializers. Mark only the parts you update, as in `let {borrow: u1, mut e: u8} = x - y;`.
 - Write `{c, x} = x + y + c`, `{hi, lo} = w` and `x <|< 3` for carries, split words and rotates instead of masks, shifts and wrap comparisons. The [optimization guide](optimization-guide.md#3-3-carry-sums-and-rotates) lists their cost per target.
 
 ---

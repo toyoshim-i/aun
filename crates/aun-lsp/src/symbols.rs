@@ -1080,6 +1080,17 @@ fn search_block_local(
 ) {
     for stmt in &block.stmts {
         match stmt {
+            ast::Stmt::LetConcat { bindings, span, .. } if (span.end as usize) <= byte_offset => {
+                if let Some(b) = bindings.iter().find(|b| b.name == ident) {
+                    let m = if b.mutable { "mut " } else { "" };
+                    *found = Some(LocalBinding {
+                        name: b.name.clone(),
+                        kind_label: "local variable",
+                        signature: format!("let {m}{}: {}", b.name, format_type(&b.ty)),
+                        span: b.span,
+                    });
+                }
+            }
             ast::Stmt::Let {
                 mutable,
                 name,

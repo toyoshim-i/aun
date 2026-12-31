@@ -151,7 +151,13 @@ p = {n, v, 1u1, b, d, i, z, c};    // u8 from eight u1
 - Literals inside a concatenation need a type suffix (`0u1`, `0u8`).
 - The whole right side is computed before anything is written, so `{x, y} = {y, x};` swaps. Elements are then written from left to right. The same place may not appear twice, and an element's index may not be assigned by an earlier element of the same target.
 - A compound assignment to a concatenation may not call a function in its target.
-- Variables must be declared before they are used as a target; there is no `let {c, a} = ...`.
+- Assignment writes existing places. A `let` pattern introduces distinct local names, each with an explicit type. The initializer is evaluated once in the outer scope. Each name is immutable unless marked `mut`. The same width and carry rules apply to both forms.
+
+```aun
+let {hi: u8, lo: u8} = w;
+let {borrow: u1, mut e: u8} = hi - lo;
+if borrow == 1 { e = e +% 10u8; }
+```
 
 **Carry arithmetic.** When the first element of the target is the extra `u1`, it receives the carry of `+` or the borrow of `-`. Such a sum never overflows, so it never traps:
 
@@ -475,7 +481,7 @@ machine Ball {
 
 ## 6. Control Flow & Expressions
 
-- Local bindings: `let [mut] x: T = expr;` (or `#[space(Name)] let [mut] x: T = expr;` to pin a local variable into a target-declared memory `space` on targets that support per-local placement; see [Target & Memory Model](target-and-memory.md)).
+- Local bindings (see also [typed concatenation patterns](#2-3-arithmetic-operators-and-overflow-semantics)): `let [mut] x: T = expr;` (or `#[space(Name)] let [mut] x: T = expr;` to pin a local variable into a target-declared memory `space` on targets that support per-local placement; see [Target & Memory Model](target-and-memory.md)).
 - `if cond { ... } else if cond2 { ... } else { ... }` (usable as statement or expression).
 - `match expr { Pattern => expr, ... }` — exhaustive pattern matching over integers, `bool`, `enum`, and `machine` states. The scrutinee is evaluated once; patterns are single constant values, enum variants, `_`, or machine states such as `StateA(s)`. Arms must have compatible result types; duplicate/unreachable arms and missing cases are errors. Integer matches normally need `_` unless every value is covered. An explicit cast can construct an undeclared enum value; an exhaustive enum match traps with `InvalidEnum` (panic code 9) if it encounters such a value, including in release builds. An explicit `_` arm can handle undeclared values instead.
 - Enum typing alone does not establish a valid discriminant. The common IR optimizer removes the fallback only when finite-value analysis proves it unreachable (for example, selections between declared variants or an explicit value guard). It can also use the initializer and all proven writes of an unescaped private scalar global (single-byte globals remain provable when ISRs exist, while multi-byte globals do not). Volatile, fixed-address, exported, escaping or opaquely written globals are not assumed valid, and inline or linked external assembly invalidates only globals whose symbols it references (or all private globals if it references `__aun_ram`). Proof limits conservatively retain the trap.
