@@ -485,7 +485,14 @@ impl<'a> Lexer<'a> {
             match b {
                 b'"' => return Some(TokenKind::StrLit(out)),
                 b'\\' => out.push(self.lex_escape_byte(start, "string literal")? as char),
-                other => out.push(other as char),
+                _ => {
+                    // ASCII delimiters always fall on UTF-8 character boundaries.
+                    let begin = self.pos - 1;
+                    while !matches!(self.peek(), None | Some(b'"' | b'\\')) {
+                        self.pos += 1;
+                    }
+                    out.push_str(std::str::from_utf8(&self.src[begin..self.pos]).unwrap());
+                }
             }
         }
         self.diagnostics.push(Diagnostic::error(
@@ -702,6 +709,17 @@ impl<'a> Lexer<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn string_preserves_utf8_across_escapes() {
+        let src = r#""é┃\n日本語\"🦀\x21" b"┃\xff""#;
+        let tokens = Lexer::new(0, src).tokenize().unwrap();
+        assert_eq!(tokens[0].kind, TokenKind::StrLit("é┃\n日本語\"🦀!".into()));
+        assert_eq!(
+            tokens[1].kind,
+            TokenKind::ByteStrLit(vec![0xe2, 0x94, 0x83, 0xff])
+        );
+    }
 
     #[test]
     fn lex_operators_and_literals() {
