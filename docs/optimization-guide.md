@@ -174,4 +174,31 @@ if n != 0u16 {
 }
 ```
 
+### 3.3 Carry sums and rotates
+
+Write multi-byte sums, 9-bit shifts and rotates with the `u1`, concatenation and rotate syntax of the [language reference](language-reference.md#2-3-arithmetic-operators-and-overflow-semantics). The operation then reaches the backend whole. A carry recovered by hand, such as `s = a +% b; if s < a { ... }`, stays an addition and a comparison.
+
+```aun
+let mut c: u1 = 0;
+for i in 0u8..4 {
+    {c, X[i]} = X[i] + Y[i] + c;   // Z80: one `adc` per byte
+}
+{hi, lo} <<= 1;                    // 16-bit shift across two bytes
+crc = crc <|< 1;                   // rotate
+```
+
+- **Use a plain wide type where one fits**: a `u16` or `u32` sum is better than a byte chain of the same width. Use a chain for wider numbers, or when the carry itself is needed.
+- **Know where carry steps are native**: on the Z80, a `u8` step with a carry-in and a used carry-out selects `adc`/`sbc`. Other targets, and `u16`/`u32` steps, use additions and comparisons.
+- **Rotate by a constant where possible**: a run-time count needs a loop on the Z80, 6502 family, SPC700 and MCS-51.
+- **Choose a rotate width that the target supports**:
+
+| Target | Widths with a native rotate |
+|---|---|
+| Z80 | `u8`, and `u16` by a constant |
+| 6502, 65816, SPC700, MCS-51, 8086, m68k | `u8`, `u16`, `u32` |
+| ARM, AArch64, WASM | `u32` |
+| pi32v2 | none |
+
+Other widths give the same result with two shifts and an OR. `(x << 3) | (x >> 5)` on an unsigned `x` is recognized as a rotate, so existing code needs no rewrite.
+
 See also: [Compiler Internals](internals.md), [Z80 Backend](z80-backend.md), [E006: Code & Overlay Budget Overflow](rules/E006.md).
