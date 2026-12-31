@@ -388,7 +388,7 @@ pub struct MachineDef {
     pub initial_state: u8,
     /// Bitmask of permitted target states per source state ID.
     pub transitions: Vec<u32>,
-    /// Byte offset of the 2-byte state tag/dispatch pointer.
+    /// Byte offset of the 2-byte state tag field, whose first byte is the state ID.
     pub tag_offset: u16,
     /// Byte offset where mutually exclusive state-local fields are overlaid.
     pub payload_offset: u16,

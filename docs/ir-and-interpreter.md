@@ -12,97 +12,80 @@ This document specifies the target-independent middle-end IR (`aun-ir`), its opt
 
 ## 1. Design Goals of `aun-ir`
 
-1. **Target-independent**: Represents programs across all supported architectures (Z80, MCS-51, MOS 6502 / HuC6280, WDC 65C816, Sony SPC700, Motorola 68000, and future targets) without hard-coding CPU registers (except inside `ExternCall` / `InlineAsm` nodes).
-2. **Typed SSA with Explicit Memory Places**: Uses SSA virtual registers for values and explicit static memory places (`GlobalId`, `LocalSlotId`, `StateField`) so *Uchiguri* RAM overlay allocation and SoA lowering operate cleanly before instruction selection.
-3. **First-Class Domain Ops**: Retains high-level semantics for state transitions, bank scopes, and dynamic checks through middle-end passes so they can be optimized or eliminated before lowering to machine code.
+1. **Target-independent**: Represents programs for all 11 architectures without naming CPU registers (except in `extern "asm"` declarations and `InlineAsm`).
+2. **SSA values plus explicit memory**: Values are SSA registers (`ValueId`). Locals (`SlotId`) and globals are memory places with their own instructions, so *Uchiguri* RAM allocation can work on them. SSA construction (`ssa.rs`) promotes locals to values and introduces `Phi`; its destruction returns to locals before code generation.
+3. **First-class domain operations**: State transitions, bank scopes, critical sections, pools, queues, and dynamic checks stay visible in the IR, so passes can optimize or remove them before they become machine code.
 
 ---
 
-## 2. IR Structure
+## 2. IR Structure (`crates/aun-ir/src/lib.rs`)
 
 ### 2.1 Program Module (`IrProgram`)
-- `types`: Lowered type table (`U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `Bool`, `Fixed(Base, Frac)`, `Struct`, `Array`, `Pool`, `Machine`, `ConstSlice`).
-- `globals`: Static variables with placement (`SpaceId` / `BankId`, alignment, initial constant bytes).
-- `machines`: State machine metadata (shared fields, state layouts, transition bitmasks, handler dispatch tables, overlay slot bindings).
-- `functions`: Control-flow graphs of basic blocks (`BasicBlock`) with SSA values (`ValueId`), local slots (`SlotId`), calling attributes (`#[reentrant]`, `#[interrupt]`, `requires bank/di`), and source spans (`SpanId` -> `site_id`).
-- `externs`: Register-explicit FFI declarations (`ExternFn`).
-- `target`: Parsed target memory spaces, bank groups, interrupt controllers, and overlay slots.
+- `target`: Parsed memory spaces, bank groups, interrupt controllers, stacks, and overlay slots.
+- `structs`, `enums`, `machines`: Type layouts. A `MachineDef` has the shared fields, the state tree, the transition bitmask per source state, and the offsets of the state tag and of the overlaid state payload.
+- `globals` (`IrGlobal`): Static variables with type, placement (`space`, `fixed_addr`, `align`, `in_rom`, `soa`), owning state, and initial bytes.
+- `functions` (`IrFunction`): A CFG of `BasicBlock`s with local slots and function attributes (`#[reentrant]`, `#[interrupt]`, `requires`, space, inline hint, per-function `opt_goal`, loop bounds, ...).
+- `externs`, `fn_ptr_sigs`: Register-explicit FFI declarations and function-pointer signatures. `naked_*` fields hold `#[naked]` bodies and their dispatch entries.
+- `sites`, `source_files`: Source spans. A `site_id` is an index into `sites`.
+- `opt_goal`, `entry_fn`, `pre_init_fn`: Default optimization goal, and the pinned entry and pre-initialization functions.
 
-### 2.2 Core Instructions (`IrInst`)
+`IrType` covers `Unit`, `Never`, `Bool`, `Int`, `Enum`, `Fixed`, `Bcd`, `Struct`, `Machine`, `Array`, `Pool`, `Queue`, `Handle`, `Ref`, `VolatileRef`, `FnPtr`, `Slice`, and `ConstSlice`.
 
-#### Value & Arithmetic Ops
-- `Const(Literal)`
-- `BinOp { op, mode, lhs, rhs }`
-  - `op`: `Add`, `Sub`, `Mul`, `Div`, `Mod`, `And`, `Or`, `Xor`, `Shl`, `Shr`, `Eq`, `Ne`, `Lt`, `Le`, `Gt`, `Ge`
-  - `mode`: `Checked` (default), `Wrapping`, `Saturating`
-- `UnOp { op: Neg | Not | BitNot, mode, val }`
-- `Cast { val, from_ty, to_ty }` (covers integer width casts and fixed-point scaling)
-- `FixedInt { val, frac_bits }` / `FixedFrac { val, frac_bits }`
+### 2.2 Instructions (`IrInst`)
 
-#### Memory & Pool Ops
-- `Load { addr: Place }` / `Store { addr: Place, val }`
-- `FieldAddr { base, field_idx }` / `IndexAddr { base, index, elem_ty }`
-- `PoolAlloc { pool, init }` / `PoolFree { pool, handle }` / `PoolFieldAddr { pool, handle, field_idx }`
+| Group | Instructions |
+| --- | --- |
+| Constants and arithmetic | `ConstInt`, `ConstBool`, `BinOp`, `UnOp`, `BitCount`, `Cast`, `FixedInt`, `Select` |
+| Packed decimal | `BcdCompare`, `BcdRight`, `BcdFromInt`, `BcdChain`, `BcdChainConst`, `BcdByte`, `BcdShiftByte` |
+| Locals and memory | `LoadLocal`, `StoreLocal`, `AddrLocal`, `AddrGlobal`, `FieldAddr` (constant byte offset), `IndexAddr`, `LoadPtr`, `StorePtr`, `MemSet`, `MemCopy`, `MemFill` |
+| Slices | `MakeSlice`, `SlicePtr`, `SliceLen` |
+| Calls | `Call`, `ExternCall`, `AddrFn`, `CallIndirect`, `InlineAsm` |
+| State machines | `StateTransition`, `StateDispatch`, `StateTag` |
+| Pools and queues | `PoolAlloc`, `PoolFree`, `PoolElemAddr`, `QueuePush`, `QueuePop`, `QueueIsEmpty`, `QueueLen` |
+| Hardware | `PortIn`, `PortOut`, `PortBitIn`, `PortBitOut`, `BankEnter`, `BankExit`, `CriticalEnter`, `CriticalExit`, `DelayCycles` |
+| Checks | `Check`, `Assert`, `Panic` |
+| SSA | `Phi` |
 
-#### State Machine Ops (Before Dispatch Lowering)
-- `StateDispatch { machine_ptr, method_id, args }`
-- `StateTransition { machine_ptr, from_state: Option<StateId>, to_state: StateId, payload, overlay_slot: Option<OverlaySlotId> }`
-  - `from_state: Some(s)` = statically verified (no runtime check).
-  - `from_state: None` = dynamic transition (paired with `CheckTransition` in Debug).
+- `BinOp` has an `ArithMode`: `Checked` (default), `Wrapping`, or `Saturating`.
+- `StateTransition { from_state, to_state, field_vals, .. }`: `from_state` is `Some` when the source state is known statically, which needs no runtime check.
+- A `#[layout(soa)]` pool or array has no instruction of its own. The front end lowers it to one global array per field (`__soa_<NAME>_<field>`).
 
-#### Hardware Effect & FFI Ops
-- `BankEnter { group, target_banks, needs_di }` / `BankExit { group, restore_banks, restore_ei }`
-- `PortOut { port, val }` / `PortIn { port }`
-- `Call { func, args }`
-- `ExternCall { extern_fn, args }`
-- `InlineAsm { template, clobbers }`
+#### Dynamic checks
+Every check carries a `site_id` that maps to `file:line:col` in `.sym`.
+- `Check { cond, code, kind, .. }` traps with a `PanicCode` when the condition is false. `kind` is a `CheckKind` (`Bounds`, `Transition`, `Overflow`, `Bank`), or none for checks that are never disabled.
+- `Assert` has an `AssertKind`: `User` (`assert!`), `Range` (range annotations), or `Bounds` (sub-slices).
+- Checked arithmetic, indexing, and pool access are checked by their own instructions, from the operation's mode, array length, or pool capacity.
 
-#### Dynamic Check Ops (Zero-Cost Removable)
-Every check carries a `CheckKind` (`Bounds`, `Transition`, `Overflow`, `Bank`, `Handle`) and a unique `site_id: u16` mapped to `file:line:col` in `.sym`:
-- `CheckBounds { index, len, site_id }`
-- `CheckHandle { pool, handle, site_id }`
-- `CheckTransition { machine_ptr, target_state, site_id }`
-- `CheckOverflow { cond_ok, site_id }` (or lowered from `BinOp(mode: Checked)`)
-- `CheckBank { group, expected_banks, site_id }`
-- `Panic { code: PanicCode, site_id }`
-
-#### Basic Block Terminators (`Terminator`)
-- `Goto(BlockId, args)` (block parameters instead of Phi nodes)
-- `Branch { cond, then_bb, else_bb }`
-- `Switch { val, cases, default_bb }`
-- `Return(Option<ValueId>)`
-- `Unreachable` (after `Panic`)
+#### Terminators (`Terminator`)
+`Goto(BlockId)`, `Branch { cond, then_bb, else_bb }`, `Switch`, `Return(Option<ValueId>)`, and `Unreachable`.
 
 ---
 
-## 3. Middle-End Pass Pipeline (`aun-ir`)
+## 3. Middle-End Pipeline (`crates/aun-ir/src/pipeline.rs`)
 
-Passes execute in a deterministic order:
+Every backend calls the same preparation function. A `TargetOptProfile` states what the target can do natively; anything it cannot do is lowered to portable IR. The passes run in this order:
 
-1. **Check Filtering (`strip_checks`)**:
-   - Removes `Check*` nodes whose category is disabled by CLI flags (`--release`, `--checks=...`) or function/module `#[checks(...)]` attributes, and downgrades `BinOp(Checked)` to `BinOp(Wrapping)` when `overflow` checks are disabled.
-2. **Pool SoA Lowering (`lower_pool_soa`)** *(planned; not implemented, issue `#103`)*:
-   - Rewrites `Pool<T, N>` annotated with `#[layout(soa, align(256))]` into separate 256B-aligned static field arrays and replaces `PoolFieldAddr` with direct base+handle indexing.
-   - Emits debug `alive_bits` side-table checks only when `bounds` checks are active.
-3. **State Machine Lowering (`lower_machines`)**:
-   - Lays out shared fields, dispatch pointer tag, and mutually exclusive state-local overlay slots.
-   - Lowers `StateTransition` into payload evaluation -> `on_exit` (bottom-up HSM) -> overlay load (if `#[overlay]`) -> state init & tag write -> `on_enter` (top-down HSM).
-4. **Bank & Interrupt Optimization (`opt_banks`)**:
-   - Hoists `BankEnter`/`BankExit` out of loops when no conflicting memory accesses occur inside the loop.
-   - Coalesces adjacent identical bank scopes and removes redundant switches when `BankState` already matches.
-5. **Scalar Optimizations (`opt_scalar`)**:
-   - Constant folding (including fixed-point literals and shifts), strength reduction (multiply/divide by power-of-two -> shifts), dead code elimination, copy propagation, and small-function inlining.
-6. **Whole-Program Call Graph & *Uchiguri* Allocation (`uchiguri_alloc`)**:
-   - Computes static reachability from `main` and each `#[interrupt]` ISR.
-   - Partitions code/data into resident vs. `#[overlay]` regions.
-   - Builds the interference graph across call-tree locals, state trees, and ISRs, assigning concrete relative offsets within each RAM space.
-   - Verifies worst-case stack depth against `stack` budgets.
+1. **State-transition expansion** (`transition.rs`): exit hooks, tag write, payload copies, and entry hooks (skipped on Z80, which lowers transitions itself).
+2. **Critical sections** (`critical_context.rs`): removes nested ones.
+3. **Check selection** (`checks.rs`): drops the check categories that the build disables and turns enabled overflow checks into guards.
+4. **Portable lowering** of saturating (`saturating.rs`) and decimal (`bcd.rs`) operations that the target lacks.
+5. **Main optimizer** (`opt/`, `ssa.rs`, `sccp.rs`, `gvn.rs`, `licm.rs`, `osr.rs`, `vrp.rs`, `inline/`, `finite.rs`, `specialize.rs`, `tabulate.rs`).
+6. **Assertion stripping**: disabled `Assert`s are removed only now, so that the optimizer can use the ranges they state.
+7. **Portable bit counting** (`bitcount.rs`), then **parameter splitting** (`slice_params.rs`): slices become a pointer and a length.
+8. **Overlay helper cloning** (`overlay.rs`): copies helpers that several overlays need into each of them.
+9. **Loop optimization** (`loop_opt/`), and in release builds merging of adjacent bank scopes and `Select` formation (`select.rs`).
+10. **Target hook and scheduling** (`schedule.rs`, `loop_shadow.rs`).
+11. **ISR splitting** (`call_graph.rs`): gives an ISR its own copy of reentrant functions it shares with the main thread.
+12. **Switch lowering**: `Switch` becomes branches on targets without a native lowering. The others also get dense compare chains promoted to `Switch`.
+13. **Whole-program dead code elimination**.
+
+RAM layout and stack verification are not part of this pipeline. Each backend does them in its own layout pass. See [Compiler Internals](internals.md) for details of the passes and of the backends.
 
 ---
 
 ## 4. Host Interpreter (`aun-interp`) & `aun test`
 
-`aun-interp` executes `aun-ir` directly on the host machine (before target-specific backend lowering, or optionally after `lower_machines` / `lower_pool_soa` to test lowered semantics) with zero external dependencies.
+`aun-interp` executes `aun-ir` directly on the host machine (before target-specific lowering) with zero external dependencies.
 
 ### 4.1 Test Syntax
 ```aun

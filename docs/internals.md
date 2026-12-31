@@ -20,29 +20,29 @@ flowchart LR
     IR --> L2["Layer 2: aun-ir::pipeline\nSSA (SCCP/GVN/LICM/OSR/VRP),\nAuto-Clustering & Cluster-Local Inline,\nParallel Finite/Specialize/Loop Opts"]
     L2 --> L3["Layer 3: ISA Backends (11 Targets)\nAnalysis + Uchiguri / Frame Layout +\nWPO-ABI + Parallel RegAlloc & Codegen"]
     L3 --> L4["Layer 4: Parallel LIR / Peephole\nO(1) IndexedView, Per-Function Peephole,\nL2 Disk Cache, Outliner / Superopt"]
-    L4 --> L5["Layer 5: aun-link & Target Assemblers\n.bin / .elf / .ihx / .nes / .pce / .sfc /\n.spc / .md / .com / .uf2 / .s / .wasm"]
+    L4 --> L5["Layer 5: aun-link & Target Assemblers\n.bin / .elf / .ihx / .nes / .pce / .sfc /\n.spc / .md / .x / .com / .uf2 / .s / .wasm"]
 ```
 
 | Layer | Crate / Module | Input -> Output | Core Responsibilities |
 |---|---|---|---|
-| **1. Frontend** | `crates/aun-front/src/{lexer,parser,ast,diag}.rs`, `check/{mod,items,stmt,expr,tests}.rs` | `.aun` -> `IrProgram` | Parallel file reading, lexing, and parsing; recursive-descent AST; strict-width typing; second-class borrow/aliasing checks; bank/DI safety; state machine transition verification; direct short-circuit `&&`/`||`/`!` CFG lowering (`lower_cond`). |
+| **1. Frontend** | `crates/aun-front/src/{lexer,ast,diag}.rs`, `parser/`, `check/` | `.aun` -> `IrProgram` | Parallel file reading, lexing, and parsing; recursive-descent AST; strict-width typing; second-class borrow/aliasing checks; bank/DI safety; state machine transition verification; direct short-circuit `&&`/`||`/`!` CFG lowering (`lower_cond`). |
 | **2. Middle-End MIR** | `crates/aun-ir/src/{lib,pipeline,cfg,verify,ssa,sccp,gvn,licm,osr,vrp,finite,specialize,cluster,inline/,opt/,loop_opt/}` | `IrProgram` -> `PreparedIr` | Shared target-profiled preparation (`aun-ir::pipeline`), Dominator Tree + Natural Loops (`cfg.rs`), MIR Verifier (`verify.rs`), Pruned SSA (`ssa.rs`), SCCP, GVN, LICM, OSR, VRP, call-graph auto-clustering (`cluster.rs`), cluster-local + cross-cluster inlining (`inline/`), parallel finite value-set proofs (`finite.rs`), call-context specialization (`specialize.rs`), and target-configured loop/select/BCD passes. |
 | **3. Backend Synthesis** | `aun-{z80,mcs51,6502,65816,spc700,m68k,i8086,arm,aarch64,pi32v2,wasm}` | `PreparedIr` -> LIR / ASM + `RamLayout` | Whole-program analysis, *Uchiguri* call-graph static RAM overlay (or stack-frame allocation), ISR isolation, static stack depth verification, WPO-ABI, parallel per-function regalloc & codegen, and HSM overlay depth-wave synthesis (`aun-ir::blob_synth`). |
 | **4. Peephole & Compression** | `aun-ir::lir_opt` + per-backend peephole/LIR passes | LIR / ASM -> Optimized LIR / ASM | Shared $O(1)$ `LabelIndex`/`IndexedView`, parallel per-function peephole (`run_parallel_fn_peephole` / `run_parallel_text_peephole_cached_with_key`), target idioms, `RegCache`, dead-store DCE, jump tables, LIR machine outliner, verified superoptimizer (Z80), and exact fixed-point branch relaxation. |
-| **5. Linking & Packaging** | `crates/aun-link` + built-in target assemblers | Optimized LIR / ASM -> Artifacts | Shared ELF32 (`ET_REL`/`ET_EXEC`) linker and image converters (`.bin`, `.ihx`, `.nes`, `.pce`, `.sfc`, `.spc`, `.md`, `.com`, `.uf2`, `.sym`), plus relocatable SDASZ80 (`.s`), Darwin/ELF AArch64 `.s`, JieLi `pi32v2` `.s` + `.h`, and `.wasm` / `.o`. |
-| **Tooling & Verification** | `aun-interp`, `aun-lsp`, `aun-cli` | `IrProgram` / `.aun` -> Tests / IDE / CLI | Host IR interpreter (`aun test`, translation validation), Language Server Protocol (`aun lsp`), CLI driver (`aun build`, `aun test`, `aun inspect`, `aun cache`, `aun doc`, `--timings`, `--memory-report`). |
+| **5. Linking & Packaging** | `crates/aun-link` + built-in target assemblers | Optimized LIR / ASM -> Artifacts | Shared ELF32 (`ET_REL`/`ET_EXEC`) linker and image converters (`.bin`, `.ihx`, `.nes`, `.pce`, `.sfc`, `.spc`, `.md`, `.x`, `.com`, `.uf2`, `.sym`), plus relocatable SDASZ80 (`.s`), Darwin/ELF AArch64 `.s`, JieLi `pi32v2` `.s` + `.h`, and `.wasm` / `.o`. |
+| **Tooling & Verification** | `aun-interp`, `aun-lsp`, `aun-cli` | `IrProgram` / `.aun` -> Tests / IDE / CLI | Host IR interpreter (`aun test`, translation validation), Language Server Protocol (`aun lsp`), CLI driver (`aun build`, `aun test`, `aun inspect`, `aun cache`, `aun guide`, `aun explain`, `--timings`, `--memory-report`). |
 
 ---
 
 ## 2. Layer 1: Frontend (`crates/aun-front`)
 
-- **Parallel Multi-File Front-End (`lexer.rs`, `parser.rs`, `ast.rs`)**:
+- **Parallel Multi-File Front-End (`lexer.rs`, `parser/`, `ast.rs`)**:
   - Multi-file projects read, lex, and parse `.aun` source files in parallel via `aun-ir::parallel`, then merge ASTs in canonical file order so diagnostics and symbol IDs remain strictly deterministic.
-  - Parses Aun's Rust-like syntax plus hardware-first declarations: `target`, `machine` (with `on <State>` methods, `#[swap_boundary]`, `#[dispatch(patchable)]`), `extern "asm"` with explicit register bindings (`in A`, `in HL`, `clobbers(...)`), `with bank(...)`, `#[interrupt(...)]`, `#[overlay(...)]`, `#[layout(align(N))]`, `const`, and `static mut`.
-- **3-Pass Semantic Analysis & Lowering (`check/{mod,items,stmt,expr,tests}.rs`)**:
+  - Parses Aun's Rust-like syntax plus hardware-first declarations: `target`, `machine` (with `on <State>` methods, `#[swap_boundary]`, `#[dispatch(patchable)]`), `extern "asm"` with explicit register bindings (`in A`, `in HL`, `clobbers(...)`), `with bank(...)`, `#[interrupt(...)]`, `#[overlay(...)]`, `#[align(N)]`, `const`, and `static mut`.
+- **3-Pass Semantic Analysis & Lowering (`check/`)**:
   - **Declarations**: Resolves `target` memory/bank/stack/interrupt specs, structs/enums, state machines, `extern "asm"` signatures, scalar `const`s vs. ROM `const` aggregates (`[T; N]` / structs lowered to `IrGlobal { in_rom: true }` with 0 RAM), `static` RAM globals, and functions.
   - **Strict Typing & Coercion**: Rejects implicit integer widening/narrowing (`as` required); allows implicit `&mut T -> &T` coercion and `if`/`match` arm slice coercion.
-  - **Second-Class Borrow & Aliasing Checker**: Ensures `&T` / `&mut T` cannot escape into structs, globals, or return values, and rejects overlapping mutable borrows while permitting disjoint struct fields.
+  - **Second-Class Borrow & Aliasing Checker**: Ensures `&T` / `&mut T` cannot escape into structs or globals, allows them as return values only in the Level-1 form, and rejects overlapping mutable borrows while permitting disjoint struct fields.
   - **Bank & Interrupt Safety**: Verifies `requires(bank(...))` and `requires(di)` across `with bank(...)` scopes and `#[interrupt]` ISRs.
   - **Direct Short-Circuit Lowering (`lower_cond`)**: Lowers `&&`, `||`, and `!` inside `if` and `while` conditions directly into `Terminator::Branch` edges, avoiding temporary boolean locals.
 
@@ -51,13 +51,13 @@ flowchart LR
 ## 3. Layer 2: Middle-End IR & Shared MIR Pipeline (`crates/aun-ir`)
 
 ### IR Representation (`crates/aun-ir/src/lib.rs`)
-- `IrProgram` holds `target`, `structs`, `machines`, `globals` (`in_rom`, `soa`, `align`, `space`, `init`), `externs`, `functions`, `local_ranges`, `opt_goal` / `fn_opt_goals`, and interned source `sites: Vec<Span>`.
+- `IrProgram` holds `target`, `structs`, `enums`, `machines`, `globals` (`in_rom`, `soa`, `align`, `space`, `init`), `externs`, `functions` (with an optional per-function `opt_goal`), the default `opt_goal`, and interned source `sites: Vec<Span>`.
 - Target architecture and CPU variant resolution (`TargetCpu::parse` / `TargetDef::resolved_cpu`) and target `DataLayout` (`pointer_bytes`, `slice_bytes`) are centralized across all 11 ISAs in `aun-ir`.
-- `IrFunction` is a CFG of `BasicBlock`s (`Vec<IrInst>` + `Terminator::{Unreachable, Return, Goto, Branch}`).
+- `IrFunction` is a CFG of `BasicBlock`s (`Vec<IrInst>` + `Terminator::{Unreachable, Return, Goto, Branch, Switch}`).
 - Safety metadata (`ArithMode::{Checked, Wrapping, Saturating}`, `AssertKind::{User, Range, Bounds}`, `site_id`, array `len`, pool `capacity`) is embedded directly on instructions so debug/release check elimination is a clean switch.
 
 ### Unified Staged Preparation (`crates/aun-ir/src/pipeline.rs`)
-All 11 backends invoke `aun_ir::pipeline::prepare_with_cost_model_and_hook` with a target `ArchProfile` and `TargetCostModel`, producing a `PreparedIr` (`program`, `arch`, `clusters: ClusterPlan`):
+All 11 backends invoke `aun_ir::pipeline::prepare_with_cost_model_and_hook` with the target's `TargetOptProfile` and `TargetCostModel`, producing a `PreparedIr` (`program`, `arch`). [IR and Host Interpreter](ir-and-interpreter.md) lists all steps in order; the main ones are:
 
 *Before the pipeline*, the front end runs **State Exit (`state_exit.rs`)** on the lowered program. It decides for every transition which callers are handlers of a left state. A transition that ends only its own handler stays in place. Otherwise it is recorded (payload, object, and a pending byte in private globals), each ending caller returns after its scopes are restored, and the first caller that goes on performs it. Programs without such transitions are unchanged. Undecidable cases and values that would leave an ended state are reported here.
 
@@ -67,9 +67,8 @@ All 11 backends invoke `aun_ir::pipeline::prepare_with_cost_model_and_hook` with
    - **Stage A — Cluster-Local Parallel Inlining** (`inline/cluster_inline.rs`): When `--cluster-opt` is active (`auto` for `>= 2` clusters and `>= 32` functions, or `on`), partitions the program via `cluster::partition_program` and runs intra-cluster inlining + per-caller cleanup in parallel across disjoint clusters, cloning only each cluster's member functions and allocating proportional local duplication budgets. Results merge in canonical cluster-ID order.
    - **Stage B — Cross-Cluster Inlining** (`inline/mod.rs`): Runs the remaining duplication budget across cross-cluster call sites (or runs globally when `--cluster-opt=off`).
    - **Call-Context Specialization & Pure Tabulation**: Builds and optimizes specialized clones in parallel (`specialize.rs`) and tabulates small pure functions into ROM LUTs (`tabulate.rs`).
-3. **Finite Value-Set Proofs (`finite.rs`)**: Computes bounded value sets for private globals and parameters (`param_values` reuses `ssa_fns` and runs per-caller analysis in parallel per fixed-point iteration) to fold proven `InvalidEnum` / `StateTag` branches.
+3. **Finite Value-Set Proofs (`finite.rs`)**: Computes bounded value sets for private globals and parameters (in parallel per fixed-point iteration) to fold proven `InvalidEnum` / `StateTag` branches.
 4. **Assert Stripping, Loop Optimizations, Select Formation & Scheduling**: Strips disabled `--checks=...` assertions after VRP/finite proofs, runs slice-param splitting, MIR loop optimizations, native `Select` formation, scalar scheduling, ISR reentrant splitting (`split_isr_shared_reentrant_fns`), and whole-program binary DCE.
-5. **Auto-Clustering (`cluster.rs`)**: Produces the final `ClusterPlan` (`OverlayState`, `Isr`, and bounded Tarjan-SCC `Resident` clusters + compact parallel `FnSummary` records) exposed via `PreparedIr::clusters()`.
 
 ---
 
@@ -97,7 +96,7 @@ Aun is designed for **near-linear scaling** on multi-core hosts while preserving
 
 ### 4.5 2-Level Content-Addressed Disk Cache (`crates/aun-ir/src/disk_cache.rs`)
 - Keyed by SHA-256 over the compiler binary fingerprint (`compiler_fingerprint()`) plus canonical inputs — safe across `git bisect` and compiler upgrades without manual invalidation.
-- **Level 1 (`builds/<2hex>/<sha256>/`)**: Whole-build artifact cache in `aun-cli` (`compute_level1_build_key` hashes compiler fingerprint, all `.aun`/`.s` sources, target arch, `CompileOptions`, `opt_goal` / `fn_opt_goals`, and resolved `ClusterOptMode`). Restores outputs atomically on exact hit.
+- **Level 1 (`builds/<2hex>/<sha256>/`)**: Whole-build artifact cache in `aun-cli` (`compute_level1_build_key` hashes compiler fingerprint, all `.aun`/`.s` sources, target arch, `CompileOptions`, the default and per-function `opt_goal`, and resolved `ClusterOptMode`). Restores outputs atomically on exact hit.
 - **Level 2 (`blobs/` & `fns/`)**:
   - `blobs/`: Z80 Stage 1 per-blob LIR cache (`BlobSynthCache`).
   - `fns/`: Per-function peephole cache for Z80 (`aun-z80::peephole::fn_cache`, hashing chunk LIR + referenced callee summaries + private ranges), ARM, AArch64, and Pi32v2 (`run_parallel_text_peephole_cached_with_key`, hashing chunk text + sorted `fn_ssa_offs`).
@@ -124,10 +123,10 @@ All eleven ISA backends share the same whole-program Layer 3 structure—single-
 Below is the deepest reference implementation in `crates/aun-z80`:
 
 ### Reference Implementation: Single-Pass Whole-Program Analysis (`crates/aun-z80/src/analysis/`)
-- `ProgramAnalysis::analyze` computes per-function `FnAnalysis` (`is_leaf`, `has_inline_asm`, `uses_reg_param1`, `ix_param_slot`, `reg_c_slot`, `escaped_locals`, `val_sizes`, `fused_cmp_dsts`) plus whole-program `fn_clobbers` and `any_nonleaf_uses_ix` once after Layer 2, breaking any circular dependency between `uchiguri` and `codegen`.
+- `ProgramAnalysis::analyze` computes per-function `FnAnalysis` (`is_leaf`, `has_inline_asm`, `uses_reg_param1`, `ix_param_slot`, `reg_alloc`, `escaped_locals`, `val_sizes`, `fused_cmp_dsts`) plus whole-program `fn_clobbers` once after Layer 2, breaking any circular dependency between `uchiguri` and `codegen`.
 - Multi-local interval coloring (`B`/`C`/`BC`/`D`/`E`/`DE`) and bottom-up dirty-callee `RegMask` IPRA (`regalloc/`) run in parallel across functions.
 
-### Reference Implementation: *Uchiguri* Static RAM Overlay (`crates/aun-z80/src/uchiguri.rs`)
+### Reference Implementation: *Uchiguri* Static RAM Overlay (`crates/aun-z80/src/uchiguri/`)
 Because 8/16-bit CPUs like the Z80 have no cheap stack-frame addressing (`(ix+d)` is 3 bytes / 19 T-states), Aun places non-reentrant function frames in static RAM overlaid by the static call graph:
 
 - **Global Placement**: ROM `const` aggregates (`in_rom: true`) occupy 0 RAM; banked globals are placed within their declared `bank_group` bounds; unbanked globals are packed sequentially from `ram_base` (automatically shifted out of switchable bank windows if needed).
@@ -145,7 +144,8 @@ Because 8/16-bit CPUs like the Z80 have no cheap stack-frame addressing (`(ix+d)
   - Return value: `A` (1 B) or `HL` (2 B).
 - **Register Promotion**:
   - **`IX` Reference-Parameter Promotion** (`detect_ix_param`): Promotes `&T`/`&mut T` params to `IX`, lowering struct field accesses to `(ix + d)` and lazy same-block `ix_val_loads`.
-  - **`C` Hot-Local Allocator** + **WPO `clobbers_c`**: Promotes hot 1-byte non-escaping locals to `C` and skips `push bc`/`pop bc` around calls that preserve `C`.
+  - **Hot-local registers** (`regalloc/`): Colors non-escaping locals into `B`/`C`/`D`/`E` and their pairs, and skips saves around calls whose clobber mask leaves them alone.
+- **Virtual-register path (`vmir/`)**: A function is first selected into a machine IR with virtual registers, which is allocated over the main and, where allowed, the shadow registers. Functions that it does not support, or where it costs more, use the direct MIR-to-LIR code generator. Both emit the same typed LIR.
 - **Typed LIR Emission (`lir/builder.rs`, `lir/effects.rs`)**:
   - Codegen constructs typed `LirInst` / `LirLine` streams directly (carrying `@uses`/`@live` register sets and inline-asm/volatile region markers); generated instructions are never formatted and reparsed.
   - `LirInst::effects()` (`lir/effects.rs`) is the single source of truth for peephole liveness, stack/memory barriers, superoptimizer liveness, outliner footprints, jump-table checks, WCET invalidation, and final stack analysis.
@@ -154,7 +154,7 @@ Because 8/16-bit CPUs like the Z80 have no cheap stack-frame addressing (`(ix+d)
 
 ## 6. Layer 4: Parallel Peephole Optimization, Outlining & Branch Relaxation
 
-Backends run per-function peephole passes in parallel over `aun-ir::lir_opt`'s shared $O(1)$ `LabelIndex` / `IndexedView` and content-addressed L2 cache (`run_parallel_fn_peephole` / `run_parallel_text_peephole_cached_with_key`). As the deepest example, `crates/aun-z80/src/peephole/` precomputes whole-module callee summaries (`compute_module_callee_summaries` and `compute_callee_entry_dead_regs`) once in linear time before dispatching per-function peephole (with `fn_cache` disk caching) across worker threads. Each Z80 function runs up to 10 fixed-point iterations over modular typed passes:
+Backends run per-function peephole passes in parallel over `aun-ir::lir_opt`'s shared $O(1)$ `LabelIndex` / `IndexedView` and content-addressed L2 cache (`run_parallel_fn_peephole` / `run_parallel_text_peephole_cached_with_key`). As the deepest example, `crates/aun-z80/src/peephole/` precomputes whole-module callee summaries (`compute_module_callee_summaries` and `compute_callee_entry_dead_regs`) once in linear time before dispatching per-function peephole (with `fn_cache` disk caching) across worker threads. Each Z80 function runs up to 24 fixed-point iterations over modular typed passes:
 
 1. **`local::run_pass`**: Z80 local idioms (`ld r, r`, `cp 0` -> `or a`, `ld a, 0` -> `xor a`, `inc/dec (ix+d)`, `inc/dec (hl)`, `call f; ret` -> `jp f`).
 2. **`reg_cache::eliminate_redundant_reg_reloads`**: CFG-aware `RegCache` tracking `(0xXXXX)` and `(ix + d)` across forward-DAG edges via predecessor intersection.
@@ -173,8 +173,8 @@ After per-function peephole, whole-blob LIR passes run in order:
 
 ## 7. Layer 5: Linker, Target Assemblers & Tooling
 
-- **Shared ELF32 Linker & Image Converters (`crates/aun-link`)**: Handles post-WPO `ET_REL`/`ET_EXEC` linking and target packaging (`.bin`, `.ihx`, `.nes`, `.pce`, `.sfc`, `.spc`, `.md`, `.com`, `.uf2`, `.sym`).
+- **Shared ELF32 Linker & Image Converters (`crates/aun-link`)**: Handles post-WPO `ET_REL`/`ET_EXEC` linking and target packaging (`.bin`, `.ihx`, `.nes`, `.pce`, `.sfc`, `.spc`, `.md`, `.x`, `.com`, `.uf2`, `.sym`).
 - **Relocatable SDASZ80 Emitter (`crates/aun-z80/src/sdasz80.rs`, `--format sdasz80`)**: Emits SDCC `--sdcccall(1)`-compatible `.s` modules directly from relaxed typed `LirItem`s.
-- **Built-in Assemblers**: Self-contained two-pass assemblers for Z80, MCS-51, 6502, 65C816, SPC700, M68K, i8086, Thumb-2 ARM (`aun-arm`, including `.balign 4` 32-bit hot-loop alignment with 16-bit `0xBF00` NOP padding), and direct binary emission for WebAssembly (`aun-wasm`).
+- **Built-in Assemblers**: Self-contained two-pass assemblers (sharing lexing, expressions, and segments through `aun-asm-core`) for Z80, MCS-51, 6502, 65C816, SPC700, M68K, i8086, Thumb-2 ARM (`aun-arm`, including `.balign 4` 32-bit hot-loop alignment with 16-bit `0xBF00` NOP padding), and direct binary emission for WebAssembly (`aun-wasm`).
 - **Host IR Interpreter (`crates/aun-interp`)**: Executes `IrProgram` in a flat virtual byte address space for `aun test` and translation validation.
-- **LSP & CLI (`crates/aun-lsp`, `crates/aun-cli`)**: Provides IDE diagnostics/navigation (`aun lsp`) and CLI subcommands (`aun build`, `aun test`, `aun inspect`, `aun cache`, `aun doc`, with per-command `--help`).
+- **LSP & CLI (`crates/aun-lsp`, `crates/aun-cli`)**: Provides IDE diagnostics/navigation (`aun lsp`) and CLI subcommands (`aun build`, `aun test`, `aun inspect`, `aun cache`, `aun guide`, `aun explain`, with per-command `--help`).

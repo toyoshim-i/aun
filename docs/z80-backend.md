@@ -68,34 +68,43 @@ hardware measurements. The separately reported WCET is the CFG-based bound.
 Debug builds and `--checks=overflow` lower checked arithmetic into MIR guards before register allocation. Overflow, zero-divisor and full-width shift-count checks call `__aun_panic` with the original operation's panic code and site. Integer multiplication checks operand magnitudes against the representable range without overflowing the check itself; small fixed-point operations use widened integer intermediates. These checks can add runtime calls, RAM and cycles, all included in the normal analyses. Release builds without the overflow check retain wrapping behavior, and explicit wrapping/saturating arithmetic keeps its selected mode.
 
 ### 2.2 State Machine Dispatch
-- **Standard (`JP (HL)`)**:
-  - The state tag field stores a 16-bit pointer to the current state's handler (if 1 dispatched method) or state vtable (if multiple dispatched methods).
-  - Dispatch sequence:
+- **Standard (handler table)**:
+  - The state tag field stores the state ID in its first byte (2 bytes are reserved for it).
+  - Each dispatched method has one table of handler addresses and one shared dispatch entry, which the call sites call:
     ```z80
-    LD HL, (ball_state)   ; 16T, 3B (single-method machine)
-    JP (HL)               ;  4T, 1B
+    Ball_disp_step:            ; HL = &machine
+        PUSH HL
+        LD A, (HL)             ; state ID (at the tag's offset)
+        ADD A, A
+        LD E, A
+        LD D, 0
+        LD HL, Ball_vtbl_step
+        ADD HL, DE
+        LD E, (HL)
+        INC HL
+        LD D, (HL)
+        POP HL                 ; the handler gets the machine in HL
+        PUSH DE
+        RET                    ; jump to the handler
     ```
 - **Self-Modifying Code (`#[dispatch(patchable)]` in RAM)**:
   - When a `machine` is marked `#[dispatch(patchable)]` and resides in writable RAM, the transition updates the 2-byte immediate target of a `JP xxxx` instruction directly:
     ```z80
-    ball_step_dispatch:
-        JP state_in_shooter_step  ; 10T, 3B (overwritten on transition)
+    Ball_disp_step:
+        JP Ball__InShooter__step  ; 10T, 3B (overwritten on transition)
     ```
-  - Saves 10 T-states and frees `HL` at every dispatch site.
+  - Dispatch needs no table lookup.
 
-### 2.3 `Pool<T, N>` SoA Indexing (`#[layout(soa, align(256))]`)
-*(Planned; not implemented. The front-end rejects `soa`: issue `#103`.)*
+### 2.3 SoA Indexing (`#[layout(soa)]` + `#[align(256)]`)
 
-- Each field array is placed at a 256-byte boundary `0xXX00`.
-- Element access with 1-byte `Handle<T>` in `A` (or `L`):
+- Each field of the pool or array has its own array (`__soa_<NAME>_<field>`), placed at a 256-byte boundary `0xXX00`.
+- A 1-byte field with the index or `Handle<T>` in `A` needs no address arithmetic:
   ```z80
-  LD H, hi(BALLS_X_LO)
   LD L, A
-  LD E, (HL)              ; low byte of q10_6
-  INC H                   ; next 256B page if packed, or LD H, hi(BALLS_X_HI)
-  LD D, (HL)              ; high byte of q10_6
+  LD H, hi(__soa_BALLS_ttl)
+  LD (HL), 3
   ```
-- Iteration over contiguous SoA arrays uses `INC L` (4T) instead of 16-bit pointer addition (`ADD HL, DE`), matching hand-tuned Z80 assembly.
+- The bytes of a 2-byte field are adjacent, so its access scales the index by two.
 
 ### 2.4 Peephole Optimizer
 Post-selection Z80 peephole pass optimizes common sequences:
@@ -155,7 +164,7 @@ To assemble existing `.s` files directly without manual conversion, the assemble
 
 For incremental migration into existing SDCC / `sdldz80` Z80 projects, `aun build --format sdasz80 [--release] [-o <dir>] <file.aun>` emits relocatable SDASZ80 `.s` assembly (`crates/aun-z80/src/sdasz80.rs`):
 
-- **Budget checks**: `#[budget(...)]` is verified against the final relaxed, outlined code, and declared stack limits include outliner overhead. External ASM callees reachable from a cycle-budgeted function require `#[wcet(...)]`; `#[max_iters(...)]` alone cannot bound an unavailable body. A declared stack budget with external ASM calls is rejected because external stack-depth contracts are not implemented and the body is unavailable until linking.
+- **Budget checks**: `#[budget(...)]` is verified against the final relaxed, outlined code, and declared stack limits include outliner overhead. External ASM callees reachable from a cycle-budgeted function require `#[wcet(...)]`; `#[max_iters(...)]` alone cannot bound an unavailable body. The stack need of an external ASM callee comes from its `#[stack(N)]` contract or `aun.toml [stack]`; without one the build reports the stack budget as unverified, because the body is unavailable until linking.
 - **Areas**: `.area _DATA` with a single `__aun_ram: .ds N` reservation (all fixed *Uchiguri* RAM references rewritten to `(__aun_ram + off)`), and `.area _CODE` containing ROM `const` tables, functions, and `.globl` exports.
 - **SDCC `--sdcccall(1)` C ABI Wrappers**: Each `pub fn` exports `_name::` with automatic `ex de, hl` for 2-byte returns and a general `iy`/`bc` stack-arg unpacker for functions with >2 parameters, preserving callee-saved `IX`.
 - **Register Promotion & WPO**:
@@ -165,13 +174,13 @@ For incremental migration into existing SDCC / `sdldz80` Z80 projects, `aun buil
 - **Arithmetic, Comparisons & Copy Lowering**:
   - Native Z80 signed `i16` comparisons via `or a; sbc hl, de` overflow/sign (`S`/`P/V`) flags and zero-compare idioms (`add hl, hl` / `bit 7, h`), plus direct 16-bit half-word `u32`/`i32` equality without `__aun_ram` scratch copies.
   - Dynamic 8×16 `djnz` fast path in `__aun_mulu16_32` / `__aun_muls16_32`.
-  - Loop `IndexAddr` & slice `LoadPtr` pointer-stride OSR, counted-loop rotation, `u8`/`u16` countdown conversion (`djnz` / `dec r` / `dec bc`), `mem_write_u8` / `mem_read_u8` copy-loop `LDIR` lowering (`crates/aun-z80/src/loop_opt.rs`), and 256B-aligned load/store folding (`ld h, 0xXX; ld l, reg` in flat `--format bin`).
+  - Loop `IndexAddr` & slice `LoadPtr` pointer-stride OSR, counted-loop rotation, `u8`/`u16` countdown conversion (`djnz` / `dec r` / `dec bc`), `mem_write_u8` / `mem_read_u8` copy-loop `LDIR` lowering (`crates/aun-z80/src/loop_opt/`), and 256B-aligned load/store folding (`ld h, 0xXX; ld l, reg` in flat `--format bin`).
 - **MIR Inliner & Call-Graph `outline_lir`**:
-  - Hot-loop / multi-caller small-helper MIR inlining (`crates/aun-ir/src/inline.rs`), `__aun_udivrem32` 32-bit `Div`/`Rem` fusion, and inline 16×8→32-bit `u16 * u8` multiplication.
-  - Call-graph `loop_hot` propagation (CFG-based loop bodies, including out-of-line loop stubs) and tiny (`<= 9 B`) fragment suppression in `outline_lir` (`crates/aun-z80/src/outliner.rs`).
+  - Hot-loop / multi-caller small-helper MIR inlining (`crates/aun-ir/src/inline/`), `__aun_udivrem32` 32-bit `Div`/`Rem` fusion, and inline 16×8→32-bit `u16 * u8` multiplication.
+  - Call-graph `loop_hot` propagation (CFG-based loop bodies, including out-of-line loop stubs) and tiny (`<= 9 B`) fragment suppression in `outline_lir` (`crates/aun-z80/src/outliner/`).
   - Parameterized outlining: sequences that differ only in hoistable immediate loads share one helper, with each call site keeping its own `ld r, imm`.
   - Cross-function tail sharing (`merge_shared_tails`): identical `ret` / `jp` tails outside loops and loop-hot functions become a `jp` into one shared copy; WCET follows the jump into the shared tail.
-- **Peephole Convergence Loop**: 7-stage fixed-point optimizer (`crates/aun-z80/src/peephole/`) including CFG-aware `RegCache`, dead private/single-block scratch store elimination, `inc/dec (ix+d)` / `inc/dec (hl)` / `inc/dec c` / `inc/dec bc`, `BC` spill promotion, `ret`-tail merging, and `jp`->`jr` relaxation.
+- **Peephole Convergence Loop**: fixed-point optimizer (`crates/aun-z80/src/peephole/`, at most 24 iterations) including CFG-aware `RegCache`, dead private/single-block scratch store elimination, `inc/dec (ix+d)` / `inc/dec (hl)` / `inc/dec c` / `inc/dec bc`, `BC` spill promotion, `ret`-tail merging, and `jp`->`jr` relaxation.
 
 For full implementation details across all 5 compiler layers, see [Compiler Internals](internals.md).
 

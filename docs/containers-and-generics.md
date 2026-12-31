@@ -23,8 +23,8 @@ These containers rely on compiler-level analyses and remain built into the langu
 
 | Container | Role | Compiler Guarantees |
 | :--- | :--- | :--- |
-| `[T; N]` | Fixed-size array | Core primitive; supports `#[layout(soa, align(256))]` on `static mut [Struct; N]` |
-| `Pool<T, N>` + `Handle<T>` | Dynamic spawn/free entity pool | 1-byte `Handle<T>`, external Debug UAF side-table with 0-byte Release layout (AD-12), `#[layout(soa, align(256))]`, recursive `machine` `on_exit` on `free`, `for` iteration |
+| `[T; N]` | Fixed-size array | Core primitive; supports `#[layout(soa)]` + `#[align(256)]` on `static mut [Struct; N]` |
+| `Pool<T, N>` + `Handle<T>` | Dynamic spawn/free entity pool | 1-byte `Handle<T>`, external Debug UAF side-table with 0-byte Release layout (AD-12), `#[layout(soa)]` + `#[align(256)]`, recursive `machine` `on_exit` on `free`, `for` iteration |
 | `Queue<T, N>` | ISR ↔ main SPSC ring buffer | Compile-time SPSC producer/consumer ownership checks and lock-free ordering |
 | `Cursor` / `CursorMut` | Sequential byte-stream cursor | Holds a second-class slice view with Release dead-length elimination and direct pointer stepping |
 
@@ -65,7 +65,7 @@ All primitives used by bundled containers are available to user code (no stdlib-
   - Extraction (`pop_into`) copies out without running `on_exit`; discard (`pop_discard`, `clear`, `Ring::push_overwrite` on a full ring, `HashMap::remove`) exits each discarded live element once before reuse.
 - **8-bit page alignment & SoA**:
   - Field-level `#[align(N)]` (e.g. `#[align(256)] buf: [u8; 16]`) pads the field offset to `N` and propagates alignment to enclosing `static`, `const`, and state-scoped `static` globals.
-  - `#[layout(soa, align(256))]` applies to both `Pool<Struct, N>` and `static mut ARR: [Struct; N]`, splitting struct fields into 256-byte-aligned per-field arrays (`__soa_<NAME>_<field>`) accessed via `ARR[i].field` for zero-add Z80 indexing.
+  - `#[layout(soa)]` with `#[align(256)]` applies to both `Pool<Struct, N>` and `static mut ARR: [Struct; N]`, splitting struct fields into 256-byte-aligned per-field arrays (`__soa_<NAME>_<field>`) accessed via `ARR[i].field` for zero-add Z80 indexing.
 
 ---
 

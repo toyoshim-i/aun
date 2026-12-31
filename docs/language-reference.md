@@ -218,7 +218,7 @@ pub fn update_vram(addr: u16, cb_addr: u16) -> u8 {
 ```
 
 - **Operations requiring `unsafe`** (see [E009](rules/E009.md) / `aun explain E009`):
-  - Raw untyped memory reads/writes: `mem_read_u8`, `mem_read_u8_volatile`, `mem_read_u16`, `mem_read_u16_volatile`, `mem_write_u8`, `mem_write_u8_volatile`, `mem_write_u16`, `mem_write_u16_volatile`.
+  - Raw untyped memory reads/writes: `mem_read_u8`, `mem_read_u8_volatile`, `mem_read_u16`, `mem_read_u16_volatile`, `mem_read_u32`, `mem_read_u32_volatile`, `mem_write_u8`, `mem_write_u8_volatile`, `mem_write_u16`, `mem_write_u16_volatile`, `mem_write_u32`, `mem_write_u32_volatile`.
   - Constructing a typed function pointer (`extern "asm" fn(...)`) or storable volatile pointer (`&volatile T` / `&mut volatile T`) from a raw `u16` address via `Alias::from_raw(addr)`.
   - Calling any user-defined `unsafe fn` or `unsafe` method.
 - **Operations that remain safe**:
@@ -360,7 +360,7 @@ machine Ball {
   4. Replace the code of `#[swap_boundary]` states, write `TargetState` fields into the overlaid state memory, and update the state tag/dispatch pointer.
   5. Call `on_enter` of the newly entered target states top-down (`LCA .. TargetState`). Child `machine` fields do not run `on_enter` again here (`Child::new()` handles child initialization in step 1).
   6. Continue in the first caller that does not end.
-- **State-Union Overlap Safety**: Because step 1 materializes every initializer expression (e.g., `transit InPlay { vx: f(self.power) }`) into temporary SSA slots *before* `on_exit` or step 4 runs, reading fields of the outgoing state while initializing overlaid fields of `TargetState` never aliases or overwrites live data. *(Note: Z80 payload writeback for `>2`-byte fields is tracked in issue `#20`.)*
+- **State-Union Overlap Safety**: Because step 1 materializes every initializer expression (e.g., `transit InPlay { vx: f(self.power) }`) into temporary SSA slots *before* `on_exit` or step 4 runs, reading fields of the outgoing state while initializing overlaid fields of `TargetState` never aliases or overwrites live data.
 - **What ends**: with `state P { state X; state Y; }`, `P::X -> P::Y` ends the handlers of `P::X`, and a handler `on P` that called them goes on. `P::X -> A` ends the handlers of `P` as well. A self-transition ends the handlers of that state. A shared `fn` in the machine body belongs to no state and ends only when it runs for a handler that ends.
 - **`m.transit(...)` follows the same rule.** It ends the callers that are handlers of the states `m` leaves. If there are none, as in `main` or an event dispatcher, execution continues with the next statement.
 - In a handler that ends, `transit` has type `!`. It can be a branch of `if` or `match`, and **code after it is a compile-time error**. This includes code after an `if`/`else` or `match` whose branches all transit.

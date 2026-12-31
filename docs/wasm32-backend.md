@@ -1,3 +1,9 @@
+---
+id: wasm32-backend
+title: WebAssembly (wasm32) Backend
+summary: WebAssembly 1.0 MVP codegen, standalone .wasm and relocatable .o output, linear-memory Uchiguri state frames (StaticBss and --context), and C header generation.
+category: guide
+---
 # WebAssembly (`wasm32`) Backend
 
 The `aun-wasm` backend compiles Aun programs directly into self-contained WebAssembly 1.0 MVP binaries (`.wasm`) and relocatable object files (`.o`) with zero external C/Emscripten toolchain dependencies.

@@ -189,6 +189,3 @@ all-nine scores or add per-byte early-exit branches. Small-constant dispatch
 and further removal of checked-syntax temporaries are separate optimization
 opportunities. Runtime binary-to-BCD conversion still has its own cost;
 keep accumulated values in BCD across updates when that suits the workload.
-
-Further constant-update and checked-destination work is tracked in
-[issue #120](https://github.com/toyoshim-i/aun/issues/120).

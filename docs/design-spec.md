@@ -19,7 +19,7 @@ category: guide
 | :-: | :--- | :--- |
 | **AD-1** | Language Name, CLI, Extension | **`Aun`** / CLI: `aun` / File extension: `.aun` |
 | **AD-2** | Compiler Implementation Language | **Rust** (multi-crate workspace) |
-| **AD-3** | Static Memory Safety (Borrow Model) | **Second-Class References** (`&T` / `&mut T` allowed only in function parameters and local scopes; prohibited in `struct` or `state` fields) + **static constant slices (`&const [T]`)** + **1-byte `Handle<T>` for `Pool`**. Statically prevents dangling references and aliasing with zero lifetime annotations |
+| **AD-3** | Static Memory Safety (Borrow Model) | **Second-Class References** (`&T` / `&mut T` allowed in function parameters, local scopes, and [Level-1 returns](language-reference.md); prohibited in `struct` or `state` fields) + **static constant slices (`&const [T]`)** + **1-byte `Handle<T>` for `Pool`**. Statically prevents dangling references and aliasing with zero lifetime annotations |
 | **AD-4** | FFI with Existing Assets | **Register-explicit FFI** (declaring arguments, return registers, and `clobbers`) supported from the start to allow incremental migration alongside existing assembly such as `bbb88`'s `hal_pc88.s` and `mdxnt` |
 | **AD-5** | Code Generation & Linking | **Built-in per-ISA assemblers and shared ELF32 linker (`aun-link`)** (full control over WPO, static RAM overlays, multi-overlay binaries, and target image packaging). Emits `.asm` dumps, `.elf`, symbol tables, and manifests for inspection |
 | **AD-6** | Dynamic Check Traps & Granularity | **User-defined panic handler** (defaults to emulator trap port output / `RST` + halt loop). Checks can be toggled **build-wide as well as per module or function** |
@@ -62,7 +62,7 @@ flowchart TD
     end
     IR --> Interp["aun-interp (Host Test Execution)"]
     IR --> Backends["ISA Backends (11 Targets: WPO-ABI, Uchiguri / Frame Layout, RegAlloc, Peephole)\naun-{z80, mcs51, 6502, 65816, spc700, m68k, i8086, arm, aarch64, pi32v2, wasm}"]
-    Backends --> Link["aun-link & Target Packagers\n(.bin / .elf / .ihx / .nes / .pce / .sfc / .spc / .md / .com / .uf2 / .s / .wasm / .h / manifest.json)"]
+    Backends --> Link["aun-link & Target Packagers\n(.bin / .elf / .ihx / .nes / .pce / .sfc / .spc / .md / .x / .com / .uf2 / .s / .wasm / .h / manifest.json)"]
 ```
 
 ---
@@ -75,9 +75,9 @@ flowchart TD
 * **First-class fixed-point types**: `q8_8` (signed 16-bit, 8 fractional bits), `q10_6` (signed 16-bit, 6 fractional bits), and generic `fixed<Base, FracBits>`.
   - Byte-aligned fractional widths such as `q8_8::int()` lower to a zero-shift high-byte extraction on 8-bit targets (and a single arithmetic right shift on 16/32/64-bit targets); `q10_6::int()` lowers to minimal target-specific shift sequences.
 * **References and handles (AD-3)**:
-  - `&T` / `&mut T`: Permitted only for function parameters and local variables (storing them in `struct` or `state` fields is a compile-time error). `&mut T` is exclusive within its scope (aliasing is forbidden).
+  - `&T` / `&mut T`: Permitted for function parameters, local variables, and Level-1 returns (storing them in `struct` or `state` fields is a compile-time error). `&mut T` is exclusive within its scope (aliasing is forbidden).
   - `&const [T]`: Read-only slice pointing to ROM / static constant data. May be stored in `struct` and `state` fields.
-  - `Pool<T, N>` and `Handle<T>`: Static object pool holding up to `N` elements (`Handle<T>` is a 1-byte `u8` when `N <= 255`). Annotating with `#[layout(soa, align(256))]` is designed to expand fields into separate 256-byte-aligned arrays (not implemented yet and currently rejected, issue `#103`).
+  - `Pool<T, N>` and `Handle<T>`: Static object pool holding up to `N` elements (`Handle<T>` is a 1-byte `u8` when `N <= 255`). `#[layout(soa)]` stores each field in its own array; add `#[align(256)]` to align the arrays to 256 bytes.
 
 ### 3.2 First-Class State Machines (`machine` / `state` / `transitions`)
 
@@ -138,11 +138,11 @@ machine Ball {
 2. **Dynamic transitions (checked in Debug builds, 0 bytes in Release builds)**
    - When calling `ball.transit(StateB { ... })` from an external event or generic function where the current state is not statically known:
      - **Debug builds**: Dynamically checks whether `(cur, StateB)` is permitted by the transition bitmask, invoking the panic handler (`PanicCode::InvalidTransition`) on violation.
-     - **Release builds**: Eliminates the check completely, emitting only the fastest `on_exit` -> state pointer update -> `on_enter` sequence.
+     - **Release builds**: Eliminates the check completely, emitting only the `on_exit` -> state update -> `on_enter` sequence.
    - Adding `#[strict_transitions]` to a module or `machine` forbids dynamic transitions altogether, requiring every transition to occur in a statically narrowed (`on` / `match`) context.
 
 #### Target Code Generation Example (Z80)
-* Instead of an integer tag ID, the state tag directly stores the **dispatch table or handler address** for that state and dispatches via `JP (HL)` (when running from RAM with `#[dispatch(patchable)]` enabled, self-modifying `JP xxxx` dispatch is also selectable).
+* The state tag stores the **state ID**, which indexes a table of handler addresses. When running from RAM with `#[dispatch(patchable)]`, a transition instead patches the target of a `JP xxxx` instruction.
 
 ---
 
@@ -299,8 +299,9 @@ The compiler is organized as a multi-crate Rust workspace:
   * 16-bit: `crates/aun-65816`, `crates/aun-i8086`
   * 32/64-bit & WebAssembly: `crates/aun-m68k`, `crates/aun-arm`, `crates/aun-aarch64`, `crates/aun-pi32v2`, `crates/aun-wasm`
 * **Linking & Tooling**:
-  * `crates/aun-link` — Shared ELF32 (`ET_REL`/`ET_EXEC`) linker and target image converters (`.bin`, `.ihx`, `.nes`, `.pce`, `.sfc`, `.spc`, `.md`, `.com`, `.uf2`, `.sym`)
+  * `crates/aun-link` — Shared ELF32 (`ET_REL`/`ET_EXEC`) linker and target image converters (`.bin`, `.ihx`, `.nes`, `.pce`, `.sfc`, `.spc`, `.md`, `.x`, `.com`, `.uf2`, `.sym`)
+  * `crates/aun-asm-core` — Shared parts of the built-in assemblers (lexing, expressions, segments)
   * `crates/aun-lsp` — Language Server Protocol implementation (`aun lsp`)
-  * `crates/aun-cli` — CLI driver (`aun build`, `aun test`, `aun inspect`, `aun cache`, `aun guide`, `aun doc`)
+  * `crates/aun-cli` — CLI driver (`aun build`, `aun test`, `aun inspect`, `aun cache`, `aun guide`, `aun explain`)
 
 For detailed implementation notes on each layer, see [Compiler Internals](internals.md).

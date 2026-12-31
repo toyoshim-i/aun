@@ -23,7 +23,7 @@ target pc88sr  : z80 {
 }
 
 // Optional CPU variant syntax: target <name> : <arch>(<variant>)
-// Supported ISAs & variants: z80 / z80(sm83), mcs51 / mcs51(ch559), mos6502 / mos6502(rp2a03) / mos6502(huc6280), wdc65816 / wdc65816(5a22), spc700, m68k, i8086, arm(cortex_m33), aarch64, pi32v2 / pi32v2(r3)
+// Supported ISAs & variants: z80 / z80(sm83), mcs51 / mcs51(ch559), mos6502 / mos6502(rp2a03) / mos6502(huc6280), wdc65816 / wdc65816(5a22), spc700, m68k, i8086, arm(cortex_m33), aarch64, pi32v2 / pi32v2(r3), wasm32 / wasm32(simd128)
 target famicom : mos6502(rp2a03) {
     space ZeroPage @ 0x0000..0x00FF;
     stack HwStack  @ 0x0100..0x01FF;
@@ -173,9 +173,9 @@ The *Uchiguri* allocator constructs a weighted interference graph $G = (V, E)$:
   - Recursion without `#[reentrant]` is detected as a cycle in the call graph and reported as a compile-time error.
 
 ### 2.2.1 Call-Graph Boundaries: ISRs, Indirect Calls, External Callbacks, and `#[reentrant]`
-- **ISR Isolation**: Functions reachable from `#[interrupt(...)]` ISRs are placed in an isolated RAM region strictly above `main_end`; sharing any non-`#[reentrant]` function across main-thread code and an ISR is a compile-time error (`E004`). Library-mode (`--format sdasz80`) C-called ISR roots (`#[isr_entry]`) and multi-priority nested ISR overlay groups are tracked in issue `#21`.
+- **ISR Isolation**: Functions reachable from `#[interrupt(...)]` ISRs are placed in an isolated RAM region strictly above `main_end`; sharing any non-`#[reentrant]` function across main-thread code and an ISR is a compile-time error (`E004`). C-called ISR roots marked `#[isr_entry]` / `#[isr_entry(prio = N)]` are isolated the same way.
 - **Indirect Calls & State Dispatch**: Taking a function pointer via `addr_of(fn)` conservatively adds call-graph edges from every `CallIndirect` site to all address-taken functions; dispatched `machine` methods add edges to every implementing state's handler.
-- **External C Callbacks (`--format sdasz80`)**: Functions that transitively invoke external `extern "asm"` / C routines conservatively avoid overlapping any `pub fn` callback frame so C-to-Aun re-entry cannot corrupt caller locals (leaf extern opt-out is tracked in `#18`).
+- **External C Callbacks (`--format sdasz80`)**: Functions that transitively invoke external `extern "asm"` / C routines conservatively avoid overlapping any `pub fn` callback frame so C-to-Aun re-entry cannot corrupt caller locals. Mark an `extern "asm"` function that never calls back into Aun `#[no_callback]` to opt out.
 - **`#[reentrant]` Status**: Non-`#[reentrant]` recursion and main/ISR function sharing are rejected at compile time. Bounded recursion uses `#[reentrant(max_depth = N)]` (guarded by `recursion_budget_ok()`).
 
 ### 2.3 Static Stack Depth Verification

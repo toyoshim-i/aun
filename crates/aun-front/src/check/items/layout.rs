@@ -424,7 +424,7 @@ impl Checker {
             offset = offset.saturating_add(fsize);
         }
         let tag_offset_u32 = offset;
-        let payload_offset_u32 = tag_offset_u32.saturating_add(2); // 2-byte tag/dispatch pointer
+        let payload_offset_u32 = tag_offset_u32.saturating_add(2); // 2-byte tag field
         let tag_offset = tag_offset_u32.min(u32::from(u16::MAX)) as u16;
         let payload_offset = payload_offset_u32.min(u32::from(u16::MAX)) as u16;
 

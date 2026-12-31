@@ -161,12 +161,12 @@ Running `aun build` emits `<stem>.bin`, `ovl_<sanitized_state>.bin`, and `<stem>
 Aun forbids storing `&T` / `&mut T` inside structs or long-lived state fields, and rejects mutable aliasing. Use references purely as short-lived **borrow views**, and store persistent entity links using `Handle<T>` backed by a fixed-capacity `Pool<T, N>`:
 
 ```aun
-#[layout(soa, align(256))]
+#[layout(soa)]
+#[align(256)]
 static mut ACTORS: Pool<Actor, 16>;
 
 fn tick_actor(h: Handle<Actor>, world_tick: u8) {
-    let a: &mut Actor = ACTORS.get_mut(h);
-    a.age = world_tick;
+    ACTORS.get_mut(h).age = world_tick; // SoA elements are accessed by field
 }
 ```
 
@@ -182,7 +182,7 @@ Aun combines compiler built-ins with on-demand bundled `.aun` containers (all he
 - **Flag sets & enum tables**: `BitSet<N>` (`#[iterable]` fast `ctz` traversal), `EnumMap<E, V>`, and `EnumSet<E>` (`#[iterable]`, dense zero-based enums).
 - **Key-value lookups & sets**: `LinearMap<K, V, N>` (small `N <= 16`), `SortedMap<K, V, N>` ($O(\log N)$ binary search), or `HashMap<K, V, N>` / `HashSet<K, N>` (power-of-two open addressing with backward-shift deletion; supports scalar and `[u8; M]` keys via `hash_u32`).
 - **Priority queues & algorithmic structures**: `BinaryHeap<K, V, N>`, `IndexedHeap<K, N>` ($O(\log N)$ `decrease_key` & removal), `FenwickTree<T, N>` ($O(\log N)$ prefix sums), and `DisjointSet<N>` (Union-Find).
-- **Page-aligned 8-bit buffers & SoA arrays**: Annotate hot byte-array fields inside custom structs/containers with `#[align(256)]`, or annotate `static mut ARR: [Struct; N]` with `#[layout(soa, align(256))]`, to enable zero-add page-aligned indexing on Z80.
+- **Page-aligned 8-bit buffers & SoA arrays**: Annotate hot byte-array fields inside custom structs/containers with `#[align(256)]`, or annotate `static mut ARR: [Struct; N]` with `#[layout(soa)]` and `#[align(256)]`, to enable zero-add page-aligned indexing on Z80.
 
 For the full container catalog, `on_exit` rules, generics, and OOP abstraction patterns (composition, `fn(...)` callbacks, static duck typing), see [Static Containers, Generics, and Abstraction Guide](containers-and-generics.md).
 

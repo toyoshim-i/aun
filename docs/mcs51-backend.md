@@ -73,7 +73,7 @@ While `aun-z80` targets a flat 64 KB Von Neumann address space (optionally with 
 
 ## 5. Implementation Status & Verification
 
-All three planned bring-up phases are implemented in `aun-mcs51`:
+`aun-mcs51` implements the following:
 
 ### Frontend & Core Correctness
 - **Resident `XData` non-zero `static mut` initializers**: Non-zero globals in `Data` and `XData` are packed into ROM init tables and copied during `__aun_start`.

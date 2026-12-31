@@ -1,12 +1,12 @@
 ---
 id: mos6502-backend
-title: MOS 6502 and Famicom (RP2A03) Backend Design
-summary: MOS 6502 / RP2A03 codegen, unified Zero Page and RAM Uchiguri model, built-in assembler, lightweight 6502 VM, and Famicom NROM/mapper support.
+title: MOS 6502, Famicom (RP2A03) and PC Engine (HuC6280) Backend
+summary: MOS 6502 / RP2A03 codegen, unified Zero Page and RAM Uchiguri model, built-in assembler, lightweight 6502 VM, and Famicom NROM / PC Engine HuCard packaging.
 category: guide
 ---
 # Aun MOS 6502 / Famicom (RP2A03) / PC Engine (HuC6280) Backend (`aun-6502`)
 
-This document specifies `aun-6502`, the third backend built on top of the unified CPU variant syntax and `aun-link` ELF32 linker foundation (see [Common Linker & ELF32 Design](linker-and-elf.md)).
+This document describes `aun-6502`, which links through `aun-link` (see [Common Linker & ELF32 Design](linker-and-elf.md)).
 
 ---
 
@@ -59,11 +59,9 @@ target famicom : mos6502(rp2a03) {
 ### 2.2 Automatic Clustering & *Uchiguri* Placement
 
 1. **Zero Page (`$0000–$00FF`) Priority Tiers**:
-   - **Tier 0 (Reserved Compiler Scratch)**: A small set of ZP scratch bytes (`__aun_zp_ptr0`, `__aun_zp_ptr1`, `__aun_zp_tmp0..3`) required for 6502 indirect indexed addressing `(zp),Y`, 16-bit/32-bit helpers, and mul/div routines.
+   - **Tier 0 (Reserved Compiler Scratch)**: The first 16 bytes of the Zero Page: two pointers for indirect indexed addressing `(zp),Y` (`$00..$03`), 8 scratch bytes for 16/32-bit arithmetic and the mul/div helpers (`$04..$0B`), and the return value (`$0C..$0F`).
    - **Tier 1 (Explicitly Pinned)**: Globals and locals marked `#[space(ZeroPage)]`.
-   - **Tier 2 (Auto-Promoted Hot Locals & Pointers)**: Call-graph *Uchiguri* coloring packs non-concurrent function frames into `ZeroPage`, prioritizing:
-     1. Pointer/slice locals (which require ZP for `(zp),Y` indirection without extra copies).
-     2. Loop induction variables and frequently accessed 1–2 byte scalars.
+   - **Tier 2 (Scalars & Pointers)**: Call-graph *Uchiguri* coloring packs scalar and pointer locals and temporaries of non-concurrent function frames into `ZeroPage`, up to a limit per function.
    - **Tier 3 (Spill / Demotion to `Ram`)**: Arrays, structs, `Pool<T, N>`, `machine` states, and any call-frame locals that exceed the `ZeroPage` budget are placed in `Ram` (`$0200–$07FF`) using the same *Uchiguri* coloring.
 2. **Fixed Hardware Stack (`$0100–$01FF`)**:
    - Because Aun has no stack frames (except `#[reentrant]`), the 6502 hardware stack only holds return addresses (`JSR`/`RTS` = 2B), occasional `PHA`/`PLA` spills, and NMI/IRQ frames (3B hardware push + saved `A`/`X`/`Y` + ISR ZP scratch saves).
@@ -77,20 +75,16 @@ target famicom : mos6502(rp2a03) {
 
 ### 3.1 Registers & Internal WPO-ABI
 
-The 6502 has only three 8-bit registers (`A`, `X`, `Y`), so Zero Page acts as an extended register file:
+The 6502 has only three 8-bit registers (`A`, `X`, `Y`), so Zero Page acts as an extended register file and calls pass values in memory:
 
 - **Parameters & Returns**:
-  - 1st `u8`/`i8`/`bool` arg -> `A`; 2nd -> `X`; 3rd -> `Y` (when call-site analysis benefits).
-  - 1st `u16`/`i16` arg -> `A` (lo), `X` (hi).
-  - Remaining args and aggregates -> callee's *Uchiguri* ZP (or RAM) parameter slots.
-  - Return values: 8-bit -> `A`; 16-bit -> `A:X` (`lo:hi`); 32-bit -> ZP return slots (`__aun_ret0..3`).
-- **Clobber Propagation**: Bottom-up IPRA tracks modified registers (`A`, `X`, `Y`) and ZP scratch slots to minimize saves across calls.
-- **Indexing Idioms**:
-  - Constant-stride / small array indexing (`len <= 256`) uses `LDA base,X` / `LDA base,Y` (4 cycles, no pointer math).
-  - Slice / dynamic pointer indexing uses `LDA (zp_ptr),Y`.
-  - Countdown loops lower cleanly to `DEX; BNE loop` / `DEY; BNE loop`.
-- **Peephole & LIR**:
-  - Typed 6502 LIR with redundant load/transfer elimination (`TAX; TXA`, dead `LDA`, `CMP #0` elimination when `N`/`Z` flags are already set by preceding `LDA`/`DEX`/`INY`), tail-call `JSR foo; RTS -> JMP foo`, and branch-range handling (inverting out-of-range `Bcc` into `B!cc +3; JMP target`).
+  - Arguments -> the callee's *Uchiguri* ZP (or RAM) parameter slots.
+  - Return values: up to 4 bytes -> ZP return slots `$0C..$0F`; larger ones -> a shared RAM buffer.
+- **Clobbers**: No value stays in `A`, `X`, or `Y` across a call, so callers save nothing.
+- **Indexing**:
+  - Byte loads and stores indexed by a loop counter that stays in `X` use `LDA base,X`; other dynamic addresses go through a ZP pointer and `LDA (zp),Y`.
+  - Such counted loops keep the counter in `X`.
+- **Peephole (`peephole.rs`)**: Removes repeated `LDY #imm`, reloads of a private slot that was just stored, and `CMP #0` after an instruction that already set the flags, and shortens inverted branches over `JMP` when the target is in range. Functions with inline assembly are left alone.
 
 ### 3.2 Interrupts & Startup (`RESET`, `NMI`, `IRQ`)
 
@@ -98,16 +92,16 @@ The 6502 has only three 8-bit registers (`A`, `X`, `Y`), so Zero Page acts as an
   - `$FFFA`: `NMI` handler (or default `RTI` stub)
   - `$FFFC`: `__aun_reset` startup routine (`SEI`, `CLD` for safety on clones/generic 6502, `LDX #$FF; TXS`, RAM/BSS init, copy initialized `.data` from PRG-ROM, jump to `main`)
   - `$FFFE`: `IRQ/BRK` handler (or default `RTI` stub)
-- `#[interrupt(Nmi)]` / `#[interrupt(Irq)]` handlers save only the registers and ZP scratch bytes actually clobbered by their call tree (via WPO), and exit with `RTI`. ISR call trees get disjoint *Uchiguri* ZP/RAM partitions from `main`.
+- `#[interrupt(Nmi)]` / `#[interrupt(Irq)]` handlers save `A`, `X`, `Y` and the ZP scratch bytes that their call tree uses, and exit with `RTI`. ISR call trees get disjoint *Uchiguri* ZP/RAM partitions from `main`.
 
 ---
 
-## 4. Built-in 6502 Assembler & Built-in Lightweight VM (Phase 3)
+## 4. Built-in 6502 Assembler & Built-in Lightweight VM
 
 ### 4.1 Built-in Assembler (`crates/aun-6502/src/asm.rs`)
 
 - Supports all official NMOS 6502 mnemonics and addressing modes (`#imm`, `zp`, `zp,X`, `zp,Y`, `abs`, `abs,X`, `abs,Y`, `(abs)`, `(zp,X)`, `(zp),Y`, accumulator `A`, relative branches).
-- Supports `<expr` (low byte) and `>expr` (high byte), local labels, `.byte`/`.word`/`.res`, inline `asm!()`, and external `.s` files.
+- Supports `<expr` (low byte) and `>expr` (high byte), local labels, `.byte`/`.word`/`.res`, and inline `asm!()`.
 - Emits `aun_link::RelocObject` directly into `aun-link` (no separate bespoke linker inside `aun-6502`).
 
 ### 4.2 Built-in Lightweight 6502 / RP2A03 VM (`crates/aun-6502/tests/support/mos6502_vm.rs`)
@@ -120,21 +114,17 @@ Aligned with `crates/aun-z80/tests/support/z80_vm.rs` and `crates/aun-mcs51/test
 
 ---
 
-## 5. Famicom / NES Packaging & Bank-Switching Mappers (Phase 4)
+## 5. Famicom / NES Packaging
 
-### 5.1 Phase 4a: NROM (Mapper 0) & `.nes` Output
+### 5.1 NROM (Mapper 0) & `.nes` Output
 
-- `aun-link::format::nes` packages the linked ELF32 into an **iNES / NES 2.0 `.nes`** file:
-  - 16-byte header (mapper number, PRG-ROM 16 KB bank count, CHR-ROM 8 KB bank count, mirroring flags, battery/WRAM flags configured via `aun.toml` / target attributes).
-  - Contiguous PRG-ROM banks (`$8000–$FFFF` for 32 KB or `$C000–$FFFF` for 16 KB, with `$FFFA–$FFFF` vectors at the end of the last PRG bank).
-  - Optional CHR-ROM data linked from `.chr` binary asset files (or CHR-RAM when `chr_banks = 0`).
+- `aun_link::to_nes_rom` packages the linked image into an **iNES / NES 2.0 `.nes`** file:
+  - `aun build` emits a 32 KB PRG-ROM (`$8000–$FFFF`, vectors at the end) with CHR-RAM.
+  - `aun_link::NesHeaderConfig` also describes 16 KB PRG-ROM, CHR-ROM banks, and other mapper numbers for library users.
 
-### 5.2 Phase 4b: Bank-Switching Mappers via Existing `bank_group` & `on_swap`
+### 5.2 Bank Switching
 
-Aun's existing `bank_group` and hierarchical state-machine swap mechanism (`#[swap_boundary]` / `on_swap`) map naturally onto NES hardware mappers — replacing disk/RAM overlay loads with mapper register writes:
-
-- **UxROM (Mapper 2)**: Fixed upper bank (`$C000–$FFFF`) + switchable 16 KB lower bank (`$8000–$BFFF`), switched in `bank_group::switch(to)` or `on_swap` via a PRG-ROM bus-conflict-safe write.
-- **MMC1 (Mapper 1) / MMC3 (Mapper 4)**: Multiple PRG/CHR bank windows with `requires di` safety checks if an NMI handler accesses a bankable window, and automatic bank-ID assignment by `aun-link` into the `.nes` PRG-ROM image.
+Bank switching is not implemented for this backend: no mapper code is generated for `with bank(...)`, and all code and data must fit the 32 KB PRG-ROM and the RAM.
 
 ---
 

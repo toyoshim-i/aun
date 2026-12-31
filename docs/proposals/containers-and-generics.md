@@ -7,7 +7,7 @@ category: guide
 # Static Container & Generic Extensions (Future Work)
 
 > [!NOTE]
-> The core static container, generic, Level-1 reference return, `#[iterable]`, `#[track_caller]`, `hash_u32`, field-level `#[align(N)]`, and generalized `#[layout(soa, align(256))]` design (Steps 1–5) is **implemented as of v0.9.9**.
+> The core static container, generic, Level-1 reference return, `#[iterable]`, `#[track_caller]`, `hash_u32`, field-level `#[align(N)]`, and generalized `#[layout(soa)]` + `#[align(N)]` design (Steps 1–5) is **implemented as of v0.9.9**.
 > See [Static Containers, Generics, and Abstraction Guide](../containers-and-generics.md) and [Language Reference](../language-reference.md) for current normative documentation.
 
 This file tracks deferred future extensions that were intentionally kept outside the v0.9.9 core scope.
