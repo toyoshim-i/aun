@@ -109,11 +109,14 @@ pub fn main() -> u16 {{
     let _vd: i32 = iocs::vdispst(h_isr.addr(), 0x0001u16);
     let _ot: u32 = iocs::ontime();
     iocs::g_clr_on();
+    let _ssp_iocs = iocs::b_super(0x12345678u32);
 
     // 3. Human68k DOS thin wrappers (F-Line $FFxx)
     let msg_ptr: u32 = addr_of(MSG[0u16]) as u32;
     let _pdb: u32 = dos::get_pdb();
     dos::putchar(b'A');
+    dos::kflush(0u16);
+    dos::kflush(10u16); // no buffer argument, so no second DOS call
     dos::print(msg_ptr);
     let _ssp: i32 = dos::super_mode(0u32);
     let _oldv: u32 = dos::intvcs(0x0046u16, h_isr.addr());
@@ -162,19 +165,23 @@ pub fn main() -> u16 {{
         let iocs_fns: Vec<u32> = vm.x68k_iocs_calls.iter().map(|&(f, _)| f).collect();
         assert_eq!(
             iocs_fns,
-            vec![0x00, 0x01, 0x04, 0x10, 0x1E, 0x1F, 0x3B, 0x6C, 0x7F, 0x90]
+            vec![
+                0x00, 0x01, 0x04, 0x10, 0x1E, 0x1F, 0x3B, 0x6C, 0x7F, 0x90, 0x81
+            ]
         );
         assert_eq!(vm.x68k_iocs_calls[2], (0x04, 5));
         assert_eq!(vm.x68k_iocs_calls[3], (0x10, 0x000C));
         assert_eq!(vm.x68k_iocs_calls[6], (0x3B, 1));
         assert_eq!(vm.x68k_iocs_calls[7], (0x6C, 0x0001));
 
+        assert_eq!(vm.x68k_iocs_calls[10], (0x81, 0x12345678));
+        assert_eq!(vm.x68k_dos_calls[2].1, 0);
         let dos_ops: Vec<u16> = vm.x68k_dos_calls.iter().map(|&(op, _, _)| op).collect();
         assert_eq!(
             dos_ops,
             vec![
-                0xFF51, 0xFF02, 0xFF09, 0xFF20, 0xFF25, 0xFF35, 0xFF3B, 0xFF3D, 0xFF3F, 0xFF40,
-                0xFF42, 0xFF3E, 0xFF47, 0xFF4E, 0xFF4F,
+                0xFF51, 0xFF02, 0xFF0C, 0xFF09, 0xFF20, 0xFF25, 0xFF35, 0xFF3B, 0xFF3D, 0xFF3F,
+                0xFF40, 0xFF42, 0xFF3E, 0xFF47, 0xFF4E, 0xFF4F,
             ]
         );
         let expected_isr = load_base + out.symbols["__fn_dummy_isr"];

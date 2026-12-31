@@ -140,3 +140,18 @@ pub fn g_clr_on() {
         );
     }
 }
+
+// _B_SUPER ($81): pass zero to enter supervisor mode, or the saved SSP to leave.
+pub fn b_super(ssp: u32) -> i32 {
+    let mut ret: i32 = 0i32;
+    unsafe {
+        asm!(
+            "trap #15",
+            in("d0") 0x81u32,
+            in("a1") ssp,
+            out("d0") ret,
+            clobbers(a0, a1)
+        );
+    }
+    ret
+}

@@ -235,3 +235,17 @@ pub fn get_pdb() -> u32 {
     }
     pdb
 }
+
+// _KFLUSH ($FF0C): use mode 0 to discard buffered keystrokes.
+// Only use modes that take no additional arguments. Input results are discarded.
+pub fn kflush(mode: u16) {
+    // _KFLUSHGS needs a buffer pointer on the stack, which this API lacks.
+    if mode == 0x000Au16 { return; }
+    unsafe {
+        asm!(
+            "move.w d1, -(sp)\n.word $FF0C\naddq.l #2, sp",
+            in("d1") mode,
+            clobbers(d0, d1)
+        );
+    }
+}

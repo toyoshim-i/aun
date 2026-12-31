@@ -732,7 +732,11 @@ impl M68kVm {
                     let vec = op & 0xF;
                     if vec == 15 && self.x68k_base != 0 {
                         let func_no = self.d[0];
-                        let arg1 = self.d[1];
+                        let arg1 = if func_no == 0x81 {
+                            self.a[1]
+                        } else {
+                            self.d[1]
+                        };
                         self.x68k_iocs_calls.push((func_no, arg1));
                         self.d[0] = ((func_no & 0xFFFF) << 16) | (arg1 & 0xFFFF);
                         continue;
