@@ -364,6 +364,8 @@ fn is_plain_step(t: &str) -> bool {
             | "lsr"
             | "asr"
             | "asl"
+            | "rol"
+            | "ror"
             | "mulu"
             | "muls"
             | "lea"
@@ -514,7 +516,7 @@ fn parse_step(t: &str) -> Option<Step<'_>> {
         (
             "move" | "movea" | "moveq" | "lea" | "add" | "adda" | "addi" | "addq" | "sub" | "suba"
             | "subi" | "subq" | "and" | "andi" | "or" | "ori" | "eor" | "eori" | "mulu" | "muls"
-            | "lsl" | "lsr" | "asl" | "asr",
+            | "lsl" | "lsr" | "asl" | "asr" | "rol" | "ror",
             Some(_),
         )
         | ("ext" | "swap" | "neg" | "not" | "clr", None) => (src, dst),
@@ -638,7 +640,8 @@ fn ccr_overwriter(rest: &[String]) -> Option<&str> {
             "lea" | "movea" | "movem" | "pea" | "adda" | "suba" => {}
             "move" | "moveq" | "add" | "addi" | "sub" | "subi" | "and" | "andi" | "or" | "ori"
             | "eor" | "eori" | "cmp" | "cmpi" | "cmpa" | "tst" | "clr" | "not" | "neg" | "ext"
-            | "swap" | "lsl" | "lsr" | "asl" | "asr" | "mulu" | "muls" | "bsr" | "jsr" | "rts" => {
+            | "swap" | "lsl" | "lsr" | "asl" | "asr" | "rol" | "ror" | "mulu" | "muls" | "bsr"
+            | "jsr" | "rts" => {
                 return (!line.contains("ccr") && !line.contains("sr")).then_some(base);
             }
             _ => return None,
@@ -868,7 +871,7 @@ fn ccr_effect_for_tst(prev: &str, tst_sz: &str, tst_op: &str) -> CcrTstMatch {
 
     // Arithmetic / shift ops into `Dn` (never `An`): set N/Z at width `sz`, but may set V or C.
     for base in [
-        "add", "addi", "addq", "sub", "subi", "subq", "lsl", "lsr", "asr",
+        "add", "addi", "addq", "sub", "subi", "subq", "lsl", "lsr", "asr", "rol", "ror",
     ] {
         if let Some((sz, _, dst)) = parse_two_op_sized(prev, base)
             && sz == tst_sz

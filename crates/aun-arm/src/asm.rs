@@ -729,15 +729,16 @@ fn encode_inst(
                 emit_mod_imm_dp(&mut out, hw1, rn, rd, imm12);
             }
         }
-        "LSL" | "LSLS" | "LSR" | "LSRS" | "ASR" | "ASRS" => {
+        "LSL" | "LSLS" | "LSR" | "LSRS" | "ASR" | "ASRS" | "ROR" | "RORS" => {
             let rd = parse_reg(o0).ok_or_else(|| format!("{base} expects Rd, got `{o0}`"))?;
             let rn = parse_reg(o1).ok_or_else(|| format!("{base} expects Rn, got `{o1}`"))?;
-            let set_flags = matches!(base, "LSLS" | "LSRS" | "ASRS");
+            let set_flags = matches!(base, "LSLS" | "LSRS" | "ASRS" | "RORS");
             if let Some(rm) = parse_reg(o2) {
                 if set_flags && !force_wide && rd < 8 && rn == rd && rm < 8 {
                     let op16 = match base {
                         "LSLS" => 0x4080,
                         "LSRS" => 0x40C0,
+                        "RORS" => 0x41C0,
                         _ => 0x4100,
                     };
                     emit_hw(&mut out, op16 | (rm << 3) | rd);
@@ -748,7 +749,9 @@ fn encode_inst(
                         "LSR" => 0xFA20,
                         "LSRS" => 0xFA30,
                         "ASR" => 0xFA40,
-                        _ => 0xFA50,
+                        "ASRS" => 0xFA50,
+                        "ROR" => 0xFA60,
+                        _ => 0xFA70,
                     } | rn;
                     emit_t32(&mut out, hw1, 0xF000 | (rd << 8) | rm);
                 }
@@ -756,6 +759,10 @@ fn encode_inst(
                 let sh_raw = eval_expr_opt(o2, pc, syms)
                     .ok_or_else(|| format!("cannot resolve {base} shift `{o2}`"))?;
                 let sh = (sh_raw as u16) & 0x1F;
+                if base.starts_with("ROR") && sh == 0 {
+                    // The all-zero count encodes `RRX`.
+                    return Err(format!("{base} shift `{o2}` must be in 1..=31"));
+                }
                 if set_flags && !force_wide && rd < 8 && rn < 8 {
                     match base {
                         "LSLS" if (1..=31).contains(&sh_raw) => {
@@ -776,7 +783,8 @@ fn encode_inst(
                 let stype = match base {
                     "LSL" | "LSLS" => 0x0000,
                     "LSR" | "LSRS" => 0x0010,
-                    _ => 0x0020,
+                    "ASR" | "ASRS" => 0x0020,
+                    _ => 0x0030,
                 };
                 let imm3 = (sh >> 2) & 0x7;
                 let imm2 = sh & 0x3;

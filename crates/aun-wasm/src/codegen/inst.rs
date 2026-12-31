@@ -1064,6 +1064,12 @@ fn emit_binop(
             }
             emit_val_write(ctx, fb, f, locs, dst, sz);
         }
+        IrBinOp::RotL => {
+            emit_val_read(ctx, fb, f, locs, lhs, sz, false);
+            emit_val_read_trunc(ctx, fb, f, locs, rhs, val_size(ctx, f.id, rhs));
+            fb.i32_rotl();
+            emit_val_write(ctx, fb, f, locs, dst, sz);
+        }
         IrBinOp::Shl | IrBinOp::Shr => {
             let r_sz = val_size(ctx, f.id, rhs);
             let mask = match sz {

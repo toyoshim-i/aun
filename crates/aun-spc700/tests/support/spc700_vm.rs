@@ -461,6 +461,17 @@ impl Spc700Vm {
                     self.set_flag(PSW_C, (self.a & 1) != 0);
                     self.a = self.set_zn(self.a >> 1);
                 }
+                0x3C | 0x7C => {
+                    let c = u8::from((self.psw & PSW_C) != 0);
+                    let (out, r) = if op == 0x3C {
+                        (self.a & 0x80, (self.a << 1) | c)
+                    } else {
+                        (self.a & 1, (self.a >> 1) | (c << 7))
+                    };
+                    self.set_flag(PSW_C, out != 0);
+                    self.a = self.set_zn(r);
+                }
+                0x9F => self.a = self.set_zn(self.a.rotate_left(4)),
                 0x4B | 0x4C => {
                     let a = if op == 0x4B {
                         self.dp_base() | (self.fetch8() as u16)

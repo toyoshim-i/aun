@@ -3,6 +3,7 @@
 mod arith;
 mod func;
 mod inst;
+mod rotate;
 
 use crate::asm::assemble_mcs51;
 use crate::layout::{Mcs51Layout, PtrSpace, SlotRegion, compute_layout};

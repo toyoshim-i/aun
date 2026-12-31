@@ -856,6 +856,7 @@ impl<'a> IselCtx<'a> {
                             IrBinOp::Mul => self.lower_mul8(a, insts)?,
                             IrBinOp::Div | IrBinOp::Rem => self.lower_divrem(a, insts)?,
                             IrBinOp::Shl | IrBinOp::Shr => self.lower_shift8(a, insts)?,
+                            IrBinOp::RotL => self.lower_rotl8(a, insts)?,
                             IrBinOp::Add
                             | IrBinOp::Sub
                             | IrBinOp::BitAnd
@@ -876,6 +877,7 @@ impl<'a> IselCtx<'a> {
                         IrBinOp::Mul => self.lower_mul16(a, insts)?,
                         IrBinOp::Div | IrBinOp::Rem => self.lower_divrem(a, insts)?,
                         IrBinOp::Shl | IrBinOp::Shr => self.lower_shift16(a, insts)?,
+                        IrBinOp::RotL => self.lower_rotl16_const(a.lhs, a.rhs, insts)?,
                         IrBinOp::Add => {
                             if let (Some(cl), Some(cr)) =
                                 (self.const_val(a.lhs, w), self.const_val(a.rhs, w))
@@ -1239,6 +1241,30 @@ impl<'a> IselCtx<'a> {
         )))
     }
 
+    fn push_rot_acc8(&mut self, a: VReg, right: bool, insts: &mut Vec<VmirInst>) -> VReg {
+        let dst = self.vmir.new_vreg(RegClass::Acc8);
+        insts.push(if right {
+            VmirInst::Rrca { dst, src: a }
+        } else {
+            VmirInst::Rlca { dst, src: a }
+        });
+        dst
+    }
+
+    /// `rlca`/`rrca` the shorter way round; a run-time count goes through [`Self::lower_shift8`].
+    fn lower_rotl8(&mut self, a: BinArgs, insts: &mut Vec<VmirInst>) -> Option<ValBinding> {
+        let Some(k) = self.const_val(a.rhs, VRegWidth::W8) else {
+            return self.lower_shift8(a, insts);
+        };
+        let k = k % 8;
+        let (right, steps) = if k > 4 { (true, 8 - k) } else { (false, k) };
+        let mut v = self.materialize_acc8(a.lhs, insts)?;
+        for _ in 0..steps {
+            v = self.push_rot_acc8(v, right, insts);
+        }
+        Some(ValBinding::VReg(self.emit_mov8(RegClass::Any8, v, insts)))
+    }
+
     fn lower_shift8(&mut self, a: BinArgs, insts: &mut Vec<VmirInst>) -> Option<ValBinding> {
         let const_amt = match self.vals.get(&a.rhs) {
             Some(ValBinding::Const8(b)) => Some(*b),
@@ -1284,6 +1310,11 @@ impl<'a> IselCtx<'a> {
         self.emit_cond_split(insts, Cond::Z, done_bb, lp_bb, lp_bb);
         if a.op == IrBinOp::Shl {
             Self::emit_alu8_in(AluOp8::Add, cnt_a, VOp8::VReg(cnt_a), insts);
+        } else if a.op == IrBinOp::RotL {
+            insts.push(VmirInst::Rlca {
+                dst: cnt_a,
+                src: cnt_a,
+            });
         } else {
             insts.push(VmirInst::Shift8 {
                 op: sop,

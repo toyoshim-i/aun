@@ -19,81 +19,18 @@ pub(crate) fn detect_rot1_fusions(
     let mut rot1_u8: HashMap<ValueId, (ValueId, bool)> = HashMap::new();
     let mut carry_branch: HashMap<ValueId, bool> = HashMap::new();
 
-    for (bi, bb) in func.blocks.iter().enumerate() {
-        let mut blk_u8_shift: HashMap<ValueId, (usize, ValueId, bool, u8)> = HashMap::new();
-        let mut blk_load_slot: HashMap<ValueId, (usize, SlotId)> = HashMap::new();
-        let mut blk_slot_gen: HashMap<SlotId, usize> = HashMap::new();
-        let mut blk_load_gen: HashMap<ValueId, usize> = HashMap::new();
-        for (ii, inst) in bb.insts.iter().enumerate() {
-            if fused_skip_insts.contains(&(bi, ii)) {
-                continue;
-            }
-            match inst {
-                IrInst::LoadLocal { dst, slot, .. } => {
-                    blk_load_slot.insert(*dst, (ii, *slot));
-                    let g = blk_slot_gen.get(slot).copied().unwrap_or(0);
-                    blk_load_gen.insert(*dst, g);
-                }
-                IrInst::StoreLocal { slot, .. } => {
-                    *blk_slot_gen.entry(*slot).or_insert(0) += 1;
-                }
-                IrInst::BinOp {
-                    dst,
-                    op: op @ (IrBinOp::Shr | IrBinOp::Shl),
-                    ty: IrType::Int(IntType::U8),
-                    lhs,
-                    rhs,
-                    ..
-                } if count_val_uses(func, *dst) == 1 => {
-                    if let Some(&k) = fn_consts.get(rhs)
-                        && (k == 1 || k == 7)
-                    {
-                        blk_u8_shift.insert(*dst, (ii, *lhs, *op == IrBinOp::Shr, k as u8));
-                    }
-                }
-                IrInst::BinOp {
-                    dst,
-                    op: IrBinOp::BitOr,
-                    ty: IrType::Int(IntType::U8),
-                    lhs,
-                    rhs,
-                    ..
-                } => {
-                    if let (Some(&(li, lsrc, lshr, lk)), Some(&(ri, rsrc, rshr, rk))) =
-                        (blk_u8_shift.get(lhs), blk_u8_shift.get(rhs))
-                        && lshr != rshr
-                        && ((lk == 1 && rk == 7) || (lk == 7 && rk == 1))
-                    {
-                        let same_src = lsrc == rsrc
-                            || (blk_load_slot.get(&lsrc).map(|&(_, s)| s)
-                                == blk_load_slot.get(&rsrc).map(|&(_, s)| s)
-                                && blk_load_slot.contains_key(&lsrc)
-                                && blk_load_gen.get(&lsrc) == blk_load_gen.get(&rsrc));
-                        if same_src {
-                            let is_right = (lshr && lk == 1) || (rshr && rk == 1);
-                            fused_skip_insts.insert((bi, li));
-                            fused_skip_insts.insert((bi, ri));
-                            let chosen_src = if lsrc == rsrc {
-                                lsrc
-                            } else {
-                                let (l_load_i, _) = blk_load_slot[&lsrc];
-                                let (r_load_i, _) = blk_load_slot[&rsrc];
-                                let (keep, drop_v, drop_i) = if l_load_i <= r_load_i {
-                                    (lsrc, rsrc, r_load_i)
-                                } else {
-                                    (rsrc, lsrc, l_load_i)
-                                };
-                                if count_val_uses(func, drop_v) == 1 {
-                                    fused_skip_insts.insert((bi, drop_i));
-                                }
-                                keep
-                            };
-                            rot1_u8.insert(*dst, (chosen_src, is_right));
-                        }
-                    }
-                }
-                _ => {}
-            }
+    for inst in func.blocks.iter().flat_map(|bb| &bb.insts) {
+        if let IrInst::BinOp {
+            dst,
+            op: IrBinOp::RotL,
+            ty: IrType::Int(IntType::U8),
+            lhs,
+            rhs,
+            ..
+        } = inst
+            && let Some(&k @ (1 | 7)) = fn_consts.get(rhs)
+        {
+            rot1_u8.insert(*dst, (*lhs, k == 7));
         }
     }
 

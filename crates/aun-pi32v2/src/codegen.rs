@@ -2092,6 +2092,7 @@ impl<'a> CodegenPi32v2<'a> {
                 }
                 self.finish_dst(dr, fid, dst, sz);
             }
+            IrBinOp::RotL => unreachable!("not in `native_rotate` for this target"),
             IrBinOp::Mul | IrBinOp::MulFixedTrunc => {
                 let frac_bits = match ty {
                     IrType::Fixed { frac_bits, .. } => *frac_bits,

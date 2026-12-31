@@ -870,6 +870,7 @@ impl<'a> Codegen<'a> {
                     _ => return Err(format!("unsupported div width {sz}")),
                 }
             }
+            IrBinOp::RotL => self.emit_rotl(dloc, lloc, rloc, rconst, sz),
             IrBinOp::Shl | IrBinOp::Shr => {
                 if let Some(rc) = rconst {
                     let amt = (rc as u8) & 0x1F;

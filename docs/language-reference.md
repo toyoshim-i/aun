@@ -106,7 +106,7 @@ Cast to use the other right shift: `((x as i8) >> 1i8) as u8`.
 
 Rotates have the precedence of shifts, the compound forms `<|<=` and `>|>=`, and accept only unsigned operands. The count is taken modulo the bit width, so it never traps. Their `|` is in the middle of the operator; a trailing `|`, as in `+|`, means saturation.
 
-A CPU without a multi-bit rotate, such as the Z80 or 6502, repeats one-bit instructions, so prefer small constant counts there.
+A rotate written by hand as `(x << 3) | (x >> 5)` compiles to the same instructions. The Z80, 6502 family and MCS-51 repeat one-bit rotates, the shorter way round for a constant count. A run-time count needs a loop there, and a `u32` rotate is slow on the Z80.
 
 #### 2.3.2 `u1` and Bit Concatenation
 `u1` is a one-bit unsigned integer. It supports `==`, `!=`, `&`, `|`, `^`, `!`, `match` and `as` casts. It is not a `bool`: write `if c == 1 { ... }`. `flag as u1` converts a `bool`, `x as u1` takes bit 0 of an integer, and `c as u8` gives `0` or `1`. As a `#[bits]` field it takes one bit.

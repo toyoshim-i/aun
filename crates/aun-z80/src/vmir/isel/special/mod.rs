@@ -10,6 +10,7 @@
 
 mod bcd;
 mod pool_queue;
+mod rotate;
 
 use super::*;
 

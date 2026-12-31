@@ -1473,6 +1473,9 @@ impl Interpreter {
                 }
                 return Ok(truncate_int(a >> (b & 31), it));
             }
+            IrBinOp::RotL => {
+                return Ok(truncate_int(aun_ir::rotate::eval_rotl(it, a, b), it));
+            }
             _ => unreachable!(),
         };
 

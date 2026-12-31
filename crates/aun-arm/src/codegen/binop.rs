@@ -118,6 +118,22 @@ impl<'a> Codegen<'a> {
                     self.commit_dst_reg(dst_t, fid, dst, sz, ext);
                 }
             }
+            // Formed only for `u32`; there is no left rotate, so negate the count.
+            IrBinOp::RotL => {
+                let lr = self.read_val_reg("r0", fid, lhs, sz, false);
+                let dst_t = if let Some(&(n, _)) = self.fn_consts.get(&rhs) {
+                    let dst_t = self.alloc_dst_reg(dst, sz, "r0");
+                    let _ = writeln!(self.asm, "    ror {}, {lr}, #{}", dst_t.reg, 32 - n % 32);
+                    dst_t
+                } else {
+                    let rr = self.read_val_reg("r1", fid, rhs, sz, false);
+                    let _ = writeln!(self.asm, "    rsb r1, {rr}, #0");
+                    let dst_t = self.alloc_dst_reg(dst, sz, "r0");
+                    let _ = writeln!(self.asm, "    ror {}, {lr}, r1", dst_t.reg);
+                    dst_t
+                };
+                self.commit_dst_reg(dst_t, fid, dst, sz, ValExt::Full);
+            }
             IrBinOp::Shl | IrBinOp::Shr => {
                 let r_sz = self.val_size(fid, rhs);
                 let mask: u32 = match sz {

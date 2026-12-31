@@ -120,6 +120,8 @@ pub struct TargetOptProfile {
     /// Per-op maximum integer width natively lowered from [`IrInst::BitCount`] (#963).
     /// Unsupported operations are lowered to portable MIR loops in [`prepare`].
     pub native_bitcount: NativeBitCountSupport,
+    /// Operand sizes for which [`crate::rotate::form_rotates`] may form `IrBinOp::RotL`.
+    pub native_rotate: crate::rotate::NativeRotateSupport,
     /// Optional default target variant synthesized when preparing a target-less program.
     pub default_target_variant: Option<&'static str>,
 }
@@ -153,6 +155,10 @@ impl TargetArch {
                     clz_max_bytes: 2,
                     popcnt_max_bytes: 0,
                 },
+                native_rotate: crate::rotate::NativeRotateSupport {
+                    constant: &[1, 2],
+                    variable: &[1],
+                },
                 default_target_variant: None,
             },
             TargetArch::Mcs51 => TargetOptProfile {
@@ -173,6 +179,10 @@ impl TargetArch {
                 scalar_schedule_mode: ScalarScheduleMode::None,
                 has_native_switch: false,
                 native_bitcount: NativeBitCountSupport::NONE,
+                native_rotate: crate::rotate::NativeRotateSupport {
+                    constant: &[1, 2, 4],
+                    variable: &[1, 2, 4],
+                },
                 default_target_variant: None,
             },
             TargetArch::Mos6502 => TargetOptProfile {
@@ -197,6 +207,10 @@ impl TargetArch {
                 scalar_schedule_mode: ScalarScheduleMode::None,
                 has_native_switch: false,
                 native_bitcount: NativeBitCountSupport::NONE,
+                native_rotate: crate::rotate::NativeRotateSupport {
+                    constant: &[1, 2, 4],
+                    variable: &[1, 2, 4],
+                },
                 default_target_variant: None,
             },
             TargetArch::Wdc65816 => TargetOptProfile {
@@ -217,6 +231,10 @@ impl TargetArch {
                 scalar_schedule_mode: ScalarScheduleMode::None,
                 has_native_switch: false,
                 native_bitcount: NativeBitCountSupport::NONE,
+                native_rotate: crate::rotate::NativeRotateSupport {
+                    constant: &[1, 2, 4],
+                    variable: &[1, 2, 4],
+                },
                 default_target_variant: None,
             },
             TargetArch::Spc700 => TargetOptProfile {
@@ -237,6 +255,10 @@ impl TargetArch {
                 scalar_schedule_mode: ScalarScheduleMode::None,
                 has_native_switch: false,
                 native_bitcount: NativeBitCountSupport::NONE,
+                native_rotate: crate::rotate::NativeRotateSupport {
+                    constant: &[1, 2, 4],
+                    variable: &[1, 2, 4],
+                },
                 default_target_variant: None,
             },
             TargetArch::M68k => TargetOptProfile {
@@ -260,6 +282,10 @@ impl TargetArch {
                     ctz_max_bytes: 4,
                     ..NativeBitCountSupport::NONE
                 },
+                native_rotate: crate::rotate::NativeRotateSupport {
+                    constant: &[1, 2, 4],
+                    variable: &[1, 2, 4],
+                },
                 default_target_variant: None,
             },
             TargetArch::I8086 => TargetOptProfile {
@@ -281,6 +307,10 @@ impl TargetArch {
                 scalar_schedule_mode: ScalarScheduleMode::None,
                 has_native_switch: false,
                 native_bitcount: NativeBitCountSupport::NONE,
+                native_rotate: crate::rotate::NativeRotateSupport {
+                    constant: &[1, 2, 4],
+                    variable: &[1, 2, 4],
+                },
                 default_target_variant: None,
             },
             TargetArch::Arm => TargetOptProfile {
@@ -304,6 +334,10 @@ impl TargetArch {
                 scalar_schedule_mode: ScalarScheduleMode::ProductAndButterfly,
                 has_native_switch: false,
                 native_bitcount: NativeBitCountSupport::NONE,
+                native_rotate: crate::rotate::NativeRotateSupport {
+                    constant: &[4],
+                    variable: &[4],
+                },
                 default_target_variant: None,
             },
             TargetArch::Aarch64 => TargetOptProfile {
@@ -325,6 +359,10 @@ impl TargetArch {
                 scalar_schedule_mode: ScalarScheduleMode::None,
                 has_native_switch: false,
                 native_bitcount: NativeBitCountSupport::NONE,
+                native_rotate: crate::rotate::NativeRotateSupport {
+                    constant: &[4],
+                    variable: &[4],
+                },
                 default_target_variant: None,
             },
             TargetArch::Pi32v2 => TargetOptProfile {
@@ -349,6 +387,7 @@ impl TargetArch {
                 scalar_schedule_mode: ScalarScheduleMode::LoopShadowAndSink,
                 has_native_switch: false,
                 native_bitcount: NativeBitCountSupport::NONE,
+                native_rotate: crate::rotate::NativeRotateSupport::NONE,
                 default_target_variant: Some("r3"),
             },
             TargetArch::Wasm32 => TargetOptProfile {
@@ -374,6 +413,10 @@ impl TargetArch {
                     ctz_max_bytes: 4,
                     clz_max_bytes: 4,
                     popcnt_max_bytes: 4,
+                },
+                native_rotate: crate::rotate::NativeRotateSupport {
+                    constant: &[4],
+                    variable: &[4],
                 },
                 default_target_variant: None,
             },
@@ -742,6 +785,10 @@ where
             }
         });
     }
+
+    crate::parallel::par_for_each_mut_vec(&mut prog.functions, |_, func| {
+        crate::rotate::form_rotates(func, profile.native_rotate);
+    });
 
     if profile.uses_uchiguri_static_frames {
         let _t = crate::timings::phase("ir::split_isr");

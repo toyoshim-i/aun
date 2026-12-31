@@ -396,7 +396,7 @@ impl Aarch64Vm {
                     };
                     self.write_reg(&inst.ops[0], if is_w { u64::from(r as u32) } else { r });
                 }
-                "lsl" | "lsr" | "asr" => {
+                "lsl" | "lsr" | "asr" | "ror" => {
                     let a = self.read_reg(&inst.ops[1]);
                     let sh = self.eval_rhs(&inst.ops[2]) as u32;
                     let is_w = inst.ops[0].starts_with('w');
@@ -406,6 +406,7 @@ impl Aarch64Vm {
                         u64::from(match inst.mnem.as_str() {
                             "lsl" => aw.wrapping_shl(s),
                             "lsr" => aw.wrapping_shr(s),
+                            "ror" => aw.rotate_right(s),
                             _ => ((aw as i32).wrapping_shr(s)) as u32,
                         })
                     } else {
@@ -413,6 +414,7 @@ impl Aarch64Vm {
                         match inst.mnem.as_str() {
                             "lsl" => a.wrapping_shl(s),
                             "lsr" => a.wrapping_shr(s),
+                            "ror" => a.rotate_right(s),
                             _ => ((a as i64).wrapping_shr(s)) as u64,
                         }
                     };

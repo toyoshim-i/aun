@@ -43,6 +43,7 @@ fn carry_sums_match_the_interpreter() {
 #[test]
 fn rotates_match_the_interpreter() {
     check("run_rotates", 26995);
+    check("run_rotate_counts", 11932);
 }
 
 #[test]

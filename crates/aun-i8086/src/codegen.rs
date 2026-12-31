@@ -8,6 +8,8 @@ use aun_ir::*;
 use std::collections::HashMap;
 use std::fmt::Write;
 
+mod rotate;
+
 fn sanitize_sym(name: &str) -> String {
     name.replace("::", "__")
 }
@@ -1126,6 +1128,10 @@ impl<'a> Codegen<'a> {
                         );
                     }
                 }
+            }
+            IrBinOp::RotL => {
+                let count = self.fn_consts.get(&rhs).map(|&(c, _)| c);
+                self.emit_rotl(d, l, r, count, sz);
             }
             IrBinOp::Shl | IrBinOp::Shr => {
                 let mn = if op == IrBinOp::Shl {

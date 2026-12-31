@@ -302,8 +302,12 @@ fn encode_inst(
                 return Err(format!("unsupported `{mnem} {o0}`"));
             }
         }
-        "SHL" | "SAL" | "SHR" | "SAR" => {
+        "ROL" | "ROR" | "RCL" | "RCR" | "SHL" | "SAL" | "SHR" | "SAR" => {
             let sub = match mnem {
+                "ROL" => 0u8,
+                "ROR" => 1u8,
+                "RCL" => 2u8,
+                "RCR" => 3u8,
                 "SHL" | "SAL" => 4u8,
                 "SHR" => 5u8,
                 _ => 7u8,

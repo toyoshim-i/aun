@@ -10,6 +10,8 @@ use aun_ir::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
+mod rotate;
+
 fn sanitize_sym(name: &str) -> String {
     name.replace("::", "__")
 }
@@ -242,6 +244,15 @@ fn select_operands(
             *needed.get_mut(&rhs).unwrap() -= 1;
         }
         for inst in &bb.insts {
+            if let IrInst::BinOp {
+                op: IrBinOp::RotL,
+                rhs,
+                ..
+            } = inst
+                && fn_consts.contains_key(rhs)
+            {
+                *needed.get_mut(rhs).unwrap() -= 1;
+            }
             if let IrInst::BinOp {
                 op: op @ (IrBinOp::Shl | IrBinOp::Shr),
                 ty,
@@ -1794,6 +1805,7 @@ impl<'a> Codegen<'a> {
                     let _ = writeln!(self.asm, "    sta {}", self.addr_fmt(d + i));
                 }
             }
+            IrBinOp::RotL => self.emit_rotl(d, l, r, fid, sz)?,
             IrBinOp::Shl => {
                 self.emit_copy_bytes(d, l, sz);
                 if let Some(cnt) = rhs_c.filter(|&c| (0..=3).contains(&c) && (c == 0 || sz <= 2)) {

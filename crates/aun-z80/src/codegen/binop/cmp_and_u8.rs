@@ -476,7 +476,13 @@ impl<'a> EmitCtx<'a> {
             self.emit_bool_from_cc(if want_diff { "c" } else { "nc" }, dst);
             return;
         }
-        if matches!(op, IrBinOp::Shl | IrBinOp::Shr) {
+        if op == IrBinOp::RotL
+            && let Some(&k) = self.const_vals.get(&rhs)
+        {
+            self.emit_rotl8_const(dst, lhs, k);
+            return;
+        }
+        if matches!(op, IrBinOp::Shl | IrBinOp::Shr | IrBinOp::RotL) {
             if let Some(&k_raw) = self.const_vals.get(&rhs) {
                 let k = k_raw.clamp(0, 8) as u8;
                 if let Some(&cl) = self.const_vals.get(&lhs) {
@@ -580,6 +586,9 @@ impl<'a> EmitCtx<'a> {
             match op {
                 IrBinOp::Shl => {
                     emit_inst!(self.asm, Add, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
+                }
+                IrBinOp::RotL => {
+                    emit_inst!(self.asm, Rlca).unwrap();
                 }
                 IrBinOp::Shr if signed => {
                     emit_inst!(self.asm, Sra, b::r8(Reg8::A)).unwrap();

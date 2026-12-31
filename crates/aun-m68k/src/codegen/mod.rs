@@ -9,6 +9,7 @@ mod jump_table;
 mod mem;
 mod pointer_slots;
 mod regalloc;
+mod rotate;
 mod runtime;
 mod shrink_wrap;
 mod static_addr;

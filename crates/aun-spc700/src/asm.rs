@@ -110,6 +110,7 @@ fn encode_inst(
     Ok(match mnem {
         // Implied
         "NOP" => vec![0x00],
+        "XCN" => vec![0x9F],
         "CLRP" => vec![0x20],
         "SETP" => vec![0x40],
         "CLRC" => vec![0x60],

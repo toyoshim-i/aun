@@ -563,6 +563,10 @@ impl FuncBuilder {
         self.code.push(0x76);
         self.wat_line("i32.shr_u");
     }
+    pub fn i32_rotl(&mut self) {
+        self.code.push(0x77);
+        self.wat_line("i32.rotl");
+    }
 
     pub fn i64_lt_s(&mut self) {
         self.code.push(0x53);

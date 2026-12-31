@@ -711,7 +711,7 @@ impl WasmVm {
                     };
                     stack.push(Val::I32(r as i32));
                 }
-                0x6A..=0x76 => {
+                0x6A..=0x77 => {
                     let b = stack.pop().unwrap().as_i32();
                     let a = stack.pop().unwrap().as_i32();
                     let r = match op {
@@ -727,6 +727,7 @@ impl WasmVm {
                         0x73 => a ^ b,
                         0x74 => a.wrapping_shl((b as u32) & 31),
                         0x75 => a.wrapping_shr((b as u32) & 31),
+                        0x77 => a.rotate_left((b as u32) & 31),
                         _ => ((a as u32).wrapping_shr((b as u32) & 31)) as i32,
                     };
                     stack.push(Val::I32(r));

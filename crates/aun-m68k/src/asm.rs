@@ -1031,9 +1031,13 @@ fn encode_inst(
             w.push(op | (dn << 9) | src.bits());
             src.emit_ext(Size::W, &mut w, pc, relocs)?;
         }
-        "LSL" | "LSR" | "ASL" | "ASR" => {
+        "LSL" | "LSR" | "ASL" | "ASR" | "ROL" | "ROR" => {
             let dir = if base.ends_with('L') { 1u16 } else { 0u16 };
-            let kind = if base.starts_with('L') { 1u16 } else { 0u16 };
+            let kind = match base.as_bytes()[0] {
+                b'A' => 0u16,
+                b'L' => 1,
+                _ => 3,
+            };
             let dn = parse_dreg(o1).ok_or_else(|| format!("{base} dest must be Dn, got `{o1}`"))?;
             if let Some(dm) = parse_dreg(o0) {
                 w.push(0xE020 | (dm << 9) | (dir << 8) | (sz.std_bits() << 6) | (kind << 3) | dn);

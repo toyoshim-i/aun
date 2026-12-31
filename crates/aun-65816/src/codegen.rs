@@ -10,6 +10,8 @@ use aun_ir::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
+mod rotate;
+
 fn sanitize_sym(name: &str) -> String {
     name.replace("::", "__")
 }
@@ -1152,6 +1154,7 @@ impl<'a> Codegen<'a> {
                     );
                 }
             }
+            IrBinOp::RotL => self.emit_rotl(d, l, rhs, fid, sz)?,
             IrBinOp::Shl => {
                 self.emit_copy_bytes(d, l, sz);
                 if let Some(cnt) = rhs_c.filter(|&c| (0..=3).contains(&c) && (c == 0 || sz <= 2)) {

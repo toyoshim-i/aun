@@ -1923,6 +1923,7 @@ impl Codegen<'_> {
                 }
                 let _ = writeln!(self.asm, "    move.{sf} d0, {d_ea}");
             }
+            IrBinOp::RotL => self.emit_rotl(fid, dst, lhs, rhs, sz),
             IrBinOp::Shl | IrBinOp::Shr => {
                 let mn = if op == IrBinOp::Shl {
                     "lsl"

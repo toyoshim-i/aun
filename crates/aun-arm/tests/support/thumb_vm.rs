@@ -1063,7 +1063,8 @@ impl ThumbVm {
                 match stype {
                     0 => self.r[rm].wrapping_shl(sh),
                     1 => self.r[rm].wrapping_shr(sh),
-                    _ => ((self.r[rm] as i32).wrapping_shr(sh)) as u32,
+                    2 => ((self.r[rm] as i32).wrapping_shr(sh)) as u32,
+                    _ => self.r[rm].rotate_right(sh),
                 }
             };
             match hw1 & 0xFFF0 {
@@ -1160,6 +1161,7 @@ impl ThumbVm {
                         ((self.r[rn] as i32) >> sh) as u32
                     }
                 }
+                0x6 => self.r[rn].rotate_right(sh & 31),
                 _ => panic!("ThumbVm: unimplemented shift 0x{hw1:04X} 0x{hw2:04X}"),
             };
             return None;

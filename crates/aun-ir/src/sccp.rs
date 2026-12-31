@@ -218,6 +218,10 @@ pub fn eval_binop(
                         None
                     }
                 }
+                IrBinOp::RotL => {
+                    let v = crate::rotate::eval_rotl(it, a, b);
+                    Some(ConstVal::Int(it, truncate_int(v, it)))
+                }
                 IrBinOp::Add => apply_arith_const((a as i128) + (b as i128), it, mode),
                 IrBinOp::Sub => apply_arith_const((a as i128) - (b as i128), it, mode),
                 IrBinOp::Mul => apply_arith_const((a as i128) * (b as i128), it, mode),

@@ -1984,7 +1984,7 @@ pub(crate) fn analyze_materialization(
                                 const_mem_needed.insert(*rhs);
                             }
                         }
-                        IrBinOp::Sub | IrBinOp::Shl | IrBinOp::Shr => {
+                        IrBinOp::Sub | IrBinOp::Shl | IrBinOp::Shr | IrBinOp::RotL => {
                             const_mem_needed.insert(*lhs);
                             if !const_vals.contains(rhs) {
                                 const_mem_needed.insert(*rhs);

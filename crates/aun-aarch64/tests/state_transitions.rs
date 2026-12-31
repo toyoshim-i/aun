@@ -53,5 +53,6 @@ fn self_transitions_leave_the_state_and_enter_it_again() {
 fn concatenation_carry_sums_and_rotates_match_the_interpreter() {
     check(CONCAT, "run_carry_sums", 57550);
     check(CONCAT, "run_rotates", 26995);
+    check(CONCAT, "run_rotate_counts", 11932);
     check(CONCAT, "run_concat_places", 26625);
 }

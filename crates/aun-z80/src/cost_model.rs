@@ -61,7 +61,7 @@ impl TargetCostModel for Z80CostModel {
                     0
                 };
                 match op {
-                    IrBinOp::Shl | IrBinOp::Shr => {
+                    IrBinOp::Shl | IrBinOp::Shr | IrBinOp::RotL => {
                         let shift_amt = const_ints
                             .get(rhs)
                             .copied()

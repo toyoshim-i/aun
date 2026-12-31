@@ -216,7 +216,8 @@ impl<'a> BankTransparencyCtx<'a> {
                 | IrBinOp::BitOr
                 | IrBinOp::BitXor
                 | IrBinOp::Shl
-                | IrBinOp::Shr => true,
+                | IrBinOp::Shr
+                | IrBinOp::RotL => true,
                 IrBinOp::Div | IrBinOp::Rem => false,
                 _ => matches!(mode, ArithMode::Wrapping | ArithMode::Saturating),
             },

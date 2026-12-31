@@ -139,7 +139,7 @@ fn inst_de_clobber_mask(
                         RegMask::DE
                     }
                 }
-                IrBinOp::Shl | IrBinOp::Shr => {
+                IrBinOp::Shl | IrBinOp::Shr | IrBinOp::RotL => {
                     if const_ints.contains_key(rhs) {
                         RegMask::NONE
                     } else {
@@ -324,7 +324,7 @@ pub(crate) fn inst_internal_clobber_mask(
             }
         }
         IrInst::BinOp {
-            op: op @ (IrBinOp::Shl | IrBinOp::Shr),
+            op: op @ (IrBinOp::Shl | IrBinOp::Shr | IrBinOp::RotL),
             ty,
             rhs,
             ..
@@ -332,13 +332,13 @@ pub(crate) fn inst_internal_clobber_mask(
             let sz = program.type_size(ty);
             let unrolled = if let Some(&k_raw) = const_ints.get(rhs) {
                 match (sz, *op, k_raw) {
-                    (1, IrBinOp::Shl, _) => true,
+                    (1, IrBinOp::Shl | IrBinOp::RotL, _) => true,
                     (1, IrBinOp::Shr, k) => {
                         let kc = k.clamp(0, 8);
                         matches!(kc, 0..=3 | 8)
                             || (matches!(kc, 4..=7) && !crate::analysis::is_signed_ty(ty))
                     }
-                    (2, IrBinOp::Shl | IrBinOp::Shr, _) => true,
+                    (2, IrBinOp::Shl | IrBinOp::Shr | IrBinOp::RotL, _) => true,
                     (4, IrBinOp::Shl, k) => k <= 3 || (8..=11).contains(&k) || k >= 16,
                     (4, IrBinOp::Shr, k) => k <= 2 || (8..=10).contains(&k) || k >= 16,
                     _ => false,

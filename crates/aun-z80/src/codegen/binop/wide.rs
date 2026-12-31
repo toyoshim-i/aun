@@ -64,6 +64,11 @@ impl<'a> EmitCtx<'a> {
         lhs: ValueId,
         rhs: ValueId,
     ) {
+        if op == IrBinOp::RotL {
+            // Only constant counts are formed for `u16`.
+            self.emit_rotl16_const(dst, lhs, self.const_vals[&rhs]);
+            return;
+        }
         // Fused 16-bit `x ^ (x << k)` / `x ^ (x >> k)` idioms (e.g. xorshift16)
         if op == IrBinOp::BitXor
             && let Some(&(src_v, sop, k)) = self.fused_xor_shift.get(&dst)

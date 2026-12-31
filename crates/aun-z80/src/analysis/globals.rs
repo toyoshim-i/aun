@@ -1282,7 +1282,7 @@ pub(crate) fn is_const_always_folded(
                 } => {
                     let sz = program.type_size(ty);
                     match op {
-                        IrBinOp::Shl | IrBinOp::Shr => {
+                        IrBinOp::Shl | IrBinOp::Shr | IrBinOp::RotL => {
                             sz == 4 || sz == 2 || (sz == 1 && (*rhs == val || *lhs == val))
                         }
                         IrBinOp::Add

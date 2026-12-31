@@ -644,6 +644,17 @@ impl Wdc65816Vm {
                     self.set_flag(FLAG_C, (a & 1) != 0);
                     self.a = (self.a & 0xFF00) | (self.set_zn8(a >> 1) as u16);
                 }
+                0x2A | 0x6A => {
+                    let a = self.a as u8;
+                    let c = u8::from((self.p & FLAG_C) != 0);
+                    let (out, r) = if op == 0x2A {
+                        (a & 0x80, (a << 1) | c)
+                    } else {
+                        (a & 1, (a >> 1) | (c << 7))
+                    };
+                    self.set_flag(FLAG_C, out != 0);
+                    self.a = (self.a & 0xFF00) | (self.set_zn8(r) as u16);
+                }
                 0x46 | 0x4E => {
                     let a = if op == 0x46 {
                         self.dp_addr()

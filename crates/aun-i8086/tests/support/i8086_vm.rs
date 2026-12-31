@@ -652,6 +652,17 @@ impl I8086Vm {
                 let mut v = self.get_r8(rm);
                 for _ in 0..cnt {
                     match sub {
+                        0..=3 => {
+                            let left = sub & 1 == 0;
+                            let out = v & if left { 0x80 } else { 1 } != 0;
+                            let fill = if sub < 2 { out } else { self.cf };
+                            v = if left {
+                                (v << 1) | u8::from(fill)
+                            } else {
+                                (v >> 1) | (u8::from(fill) << 7)
+                            };
+                            self.cf = out;
+                        }
                         4 => {
                             self.cf = (v & 0x80) != 0;
                             v <<= 1;
@@ -668,7 +679,7 @@ impl I8086Vm {
                     }
                 }
                 self.set_r8(rm, v);
-                if cnt > 0 {
+                if cnt > 0 && sub >= 4 {
                     self.set_sz8(v);
                 }
             }
@@ -680,6 +691,17 @@ impl I8086Vm {
                 let mut v = self.regs[rm];
                 for _ in 0..cnt {
                     match sub {
+                        0..=3 => {
+                            let left = sub & 1 == 0;
+                            let out = v & if left { 0x8000 } else { 1 } != 0;
+                            let fill = if sub < 2 { out } else { self.cf };
+                            v = if left {
+                                (v << 1) | u16::from(fill)
+                            } else {
+                                (v >> 1) | (u16::from(fill) << 15)
+                            };
+                            self.cf = out;
+                        }
                         4 => {
                             self.cf = (v & 0x8000) != 0;
                             v <<= 1;
@@ -696,7 +718,7 @@ impl I8086Vm {
                     }
                 }
                 self.regs[rm] = v;
-                if cnt > 0 {
+                if cnt > 0 && sub >= 4 {
                     self.set_sz16(v);
                 }
             }

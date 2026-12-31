@@ -35,7 +35,7 @@ This document specifies the target-independent middle-end IR (`aun-ir`), its opt
 
 | Group | Instructions |
 | --- | --- |
-| Constants and arithmetic | `ConstInt`, `ConstBool`, `BinOp`, `UnOp`, `BitCount`, `Cast`, `FixedInt`, `Select` |
+| Constants and arithmetic | `ConstInt`, `ConstBool`, `BinOp`, `UnOp`, `AddCarry`, `BitCount`, `Cast`, `FixedInt`, `Select` |
 | Packed decimal | `BcdCompare`, `BcdRight`, `BcdFromInt`, `BcdChain`, `BcdChainConst`, `BcdByte`, `BcdShiftByte` |
 | Locals and memory | `LoadLocal`, `StoreLocal`, `AddrLocal`, `AddrGlobal`, `FieldAddr` (constant byte offset), `IndexAddr`, `LoadPtr`, `StorePtr`, `MemSet`, `MemCopy`, `MemFill` |
 | Slices | `MakeSlice`, `SlicePtr`, `SliceLen` |
@@ -47,6 +47,8 @@ This document specifies the target-independent middle-end IR (`aun-ir`), its opt
 | SSA | `Phi` |
 
 - `BinOp` has an `ArithMode`: `Checked` (default), `Wrapping`, or `Saturating`.
+- `AddCarry` yields either the sum or the outgoing carry of `lhs + rhs + carry` (or the difference and borrow).
+- `IrBinOp::RotL` appears only after the rotate pass below. Before it, a rotate is a pair of shifts.
 - `StateTransition { from_state, to_state, field_vals, .. }`: `from_state` is `Some` when the source state is known statically, which needs no runtime check.
 - A `#[layout(soa)]` pool or array has no instruction of its own. The front end lowers it to one global array per field (`__soa_<NAME>_<field>`).
 
@@ -68,13 +70,13 @@ Every backend calls the same preparation function. A `TargetOptProfile` states w
 1. **State-transition expansion** (`transition.rs`): exit hooks, tag write, payload copies, and entry hooks (skipped on Z80, which lowers transitions itself).
 2. **Critical sections** (`critical_context.rs`): removes nested ones.
 3. **Check selection** (`checks.rs`): drops the check categories that the build disables and turns enabled overflow checks into guards.
-4. **Portable lowering** of saturating (`saturating.rs`) and decimal (`bcd.rs`) operations that the target lacks.
+4. **Portable lowering** of saturating (`saturating.rs`), carry (`add_carry.rs`) and decimal (`bcd.rs`) operations that the target lacks.
 5. **Main optimizer** (`opt/`, `ssa.rs`, `sccp.rs`, `gvn.rs`, `licm.rs`, `osr.rs`, `vrp.rs`, `inline/`, `finite.rs`, `specialize.rs`, `tabulate.rs`).
 6. **Assertion stripping**: disabled `Assert`s are removed only now, so that the optimizer can use the ranges they state.
 7. **Portable bit counting** (`bitcount.rs`), then **parameter splitting** (`slice_params.rs`): slices become a pointer and a length.
 8. **Overlay helper cloning** (`overlay.rs`): copies helpers that several overlays need into each of them.
 9. **Loop optimization** (`loop_opt/`), and in release builds merging of adjacent bank scopes and `Select` formation (`select.rs`).
-10. **Target hook and scheduling** (`schedule.rs`, `loop_shadow.rs`).
+10. **Target hook and scheduling** (`schedule.rs`, `loop_shadow.rs`), then **rotate formation** (`rotate.rs`): `(x << a) | (x >> b)` becomes `RotL` for the widths the target supports.
 11. **ISR splitting** (`call_graph.rs`): gives an ISR its own copy of reentrant functions it shares with the main thread.
 12. **Switch lowering**: `Switch` becomes branches on targets without a native lowering. The others also get dense compare chains promoted to `Switch`.
 13. **Whole-program dead code elimination**.

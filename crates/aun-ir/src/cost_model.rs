@@ -325,7 +325,7 @@ impl TargetCostModel for DefaultCostModel {
                     return base + sat_extra;
                 }
                 match op {
-                    IrBinOp::Shl | IrBinOp::Shr => {
+                    IrBinOp::Shl | IrBinOp::Shr | IrBinOp::RotL => {
                         let shift_amt = const_ints
                             .get(rhs)
                             .copied()

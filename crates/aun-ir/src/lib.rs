@@ -38,6 +38,7 @@ pub mod overlay;
 pub mod parallel;
 pub mod pipeline;
 pub mod regalloc;
+pub mod rotate;
 pub mod saturating;
 pub mod sccp;
 pub mod schedule;
@@ -1123,6 +1124,12 @@ pub enum IrBinOp {
     BitXor,
     Shl,
     Shr,
+    /// Rotate an unsigned value left. The count has its own integer type and is taken modulo
+    /// the bit width.
+    ///
+    /// Formed late by [`rotate::form_rotates`] and only for the widths and counts the target's
+    /// [`pipeline::TargetOptProfile::native_rotate`] declares.
+    RotL,
     Eq,
     Ne,
     Lt,

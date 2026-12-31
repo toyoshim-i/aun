@@ -158,6 +158,10 @@ fn eval_binop(op: IrBinOp, mode: ArithMode, ty: &IrType, l: i64, r: i64) -> Opti
     let r = norm(r);
 
     match op {
+        IrBinOp::RotL => match ty {
+            IrType::Int(it) => Some(norm(crate::rotate::eval_rotl(*it, l, r))),
+            _ => None,
+        },
         IrBinOp::Add => {
             let sum = l.checked_add(r)?;
             match mode {

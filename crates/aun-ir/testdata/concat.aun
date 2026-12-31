@@ -208,3 +208,100 @@ pub fn run_concat_places() -> u16 {
     mix(i as u16);
     SUM
 }
+
+// Every constant count, so that each backend's byte moves and short ways round are run.
+#[inline(never)]
+fn rotate_u8_by_each(x: u8) {
+    mix((x <|< 1) as u16);
+    mix((x <|< 2) as u16);
+    mix((x <|< 3) as u16);
+    mix((x <|< 4) as u16);
+    mix((x <|< 5) as u16);
+    mix((x <|< 6) as u16);
+    mix((x <|< 7) as u16);
+    // Written by hand, and with a second use of one half.
+    mix(((x << 3u8) | (x >> 5u8)) as u16);
+    let hi: u8 = x << 2u8;
+    mix((hi | (x >> 6u8)) as u16);
+    mix(hi as u16);
+}
+
+#[inline(never)]
+fn rotate_u16_by_each(x: u16) {
+    mix(x <|< 1);
+    mix(x <|< 2);
+    mix(x <|< 3);
+    mix(x <|< 4);
+    mix(x <|< 5);
+    mix(x <|< 6);
+    mix(x <|< 7);
+    mix(x <|< 8);
+    mix(x <|< 9);
+    mix(x <|< 10);
+    mix(x <|< 11);
+    mix(x <|< 12);
+    mix(x <|< 13);
+    mix(x <|< 14);
+    mix(x <|< 15);
+}
+
+#[inline(never)]
+fn rotate_u32_by_each(x: u32) {
+    let mut y: u32 = x;
+    y = (y ^ x) >|> 1;
+    y = (y ^ x) >|> 2;
+    y = (y ^ x) >|> 3;
+    y = y ^ (x <|< 4);
+    mix(y as u16);
+    mix((y >> 16u32) as u16);
+    y = (y ^ x) >|> 5;
+    y = (y ^ x) >|> 6;
+    y = (y ^ x) >|> 7;
+    y = y ^ (x <|< 8);
+    mix(y as u16);
+    mix((y >> 16u32) as u16);
+    y = (y ^ x) >|> 9;
+    y = (y ^ x) >|> 10;
+    y = (y ^ x) >|> 11;
+    y = y ^ (x <|< 12);
+    mix(y as u16);
+    mix((y >> 16u32) as u16);
+    y = (y ^ x) >|> 13;
+    y = (y ^ x) >|> 14;
+    y = (y ^ x) >|> 15;
+    y = y ^ (x <|< 16);
+    mix(y as u16);
+    mix((y >> 16u32) as u16);
+    y = (y ^ x) >|> 17;
+    y = (y ^ x) >|> 18;
+    y = (y ^ x) >|> 19;
+    y = y ^ (x <|< 20);
+    mix(y as u16);
+    mix((y >> 16u32) as u16);
+    y = (y ^ x) >|> 21;
+    y = (y ^ x) >|> 22;
+    y = (y ^ x) >|> 23;
+    y = y ^ (x <|< 24);
+    mix(y as u16);
+    mix((y >> 16u32) as u16);
+    y = (y ^ x) >|> 25;
+    y = (y ^ x) >|> 26;
+    y = (y ^ x) >|> 27;
+    y = y ^ (x <|< 28);
+    mix(y as u16);
+    mix((y >> 16u32) as u16);
+    y = (y ^ x) >|> 29;
+    y = (y ^ x) >|> 30;
+    y = (y ^ x) >|> 31;
+    mix(y as u16);
+    mix((y >> 16u32) as u16);
+}
+
+#[export]
+pub fn run_rotate_counts() -> u16 {
+    SUM = 0u16;
+    rotate_u8_by_each(CB[3]);
+    rotate_u16_by_each(CW[1] ^ 0x5A34u16);
+    rotate_u32_by_each(CL[1] ^ 0x1234_5678u32);
+    SUM
+}

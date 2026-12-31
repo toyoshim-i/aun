@@ -1020,7 +1020,11 @@ impl M68kVm {
                     _ => 0xFFFF_FFFFu32,
                 };
                 let cur = self.d[dn] & mask;
-                let res = if cnt >= (sz as u32 * 8) {
+                let width = u32::from(sz) * 8;
+                let res = if kind == 3 {
+                    let left = if dir_left { cnt } else { width - cnt % width } % width;
+                    ((u64::from(cur) << left | u64::from(cur) >> (width - left)) as u32) & mask
+                } else if cnt >= (sz as u32 * 8) {
                     if !dir_left && kind == 0 {
                         let sign = 1u32 << (sz as u32 * 8 - 1);
                         if (cur & sign) != 0 { mask } else { 0 }
