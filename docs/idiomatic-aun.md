@@ -186,6 +186,30 @@ Aun combines compiler built-ins with on-demand bundled `.aun` containers (all he
 
 For the full container catalog, `on_exit` rules, generics, and OOP abstraction patterns (composition, `fn(...)` callbacks, static duck typing), see [Static Containers, Generics, and Abstraction Guide](containers-and-generics.md).
 
+### Sharing text between targets
+
+Keep the source file in UTF-8. Choose the board's display encoding for
+user-facing messages, and spell out the encoding of data exchanged with
+other programs. For example, put `encoding sjis;` in the X68000 target
+and leave the WebAssembly target at its UTF-8 default. Both builds can
+use these functions unchanged.
+
+```aun
+fn menu_label() -> &const [u8] { "設定" }
+fn json_label() -> &const [u8] { utf8"設定" }
+```
+
+The menu label takes four bytes on the X68000 and six on the web.
+The JSON label always takes six. Keep translated messages in source
+text so an unrepresentable character is caught at compile time. Use
+`b"\x93\xfa"` when the exact bytes are the contract. In particular,
+`b"日"` preserves the source UTF-8 bytes even on an SJIS target.
+
+When migrating old code, check each `b"..."` workaround for mojibake.
+Remove the `b` for board-dependent text or replace it with `utf8` for
+a fixed UTF-8 format. See [literal syntax](language-reference.md#1-3-literals)
+and [ROM budgeting](memory-optimization.md).
+
 ### Explicit Widths, Overflow Semantics, and Fixed Point
 
 - **Always state integer widths explicitly** (`u8`, `i8`, `u16`, `i16`, `u32`, `i32`); widen deliberately with `as` rather than relying on hidden C promotion rules (see [E001](rules/E001.md)).

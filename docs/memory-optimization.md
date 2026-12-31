@@ -55,6 +55,22 @@ On MCS-51, the report instead lists `Data`, `IData`, stack, and `XData` usage wi
 - Look for large `const` tables or debug/demo helpers in `--memory-report` that are still reachable only from a single demo/test branch and remove or gate them behind `#[cfg(test)]`.
 - Use `pub(crate)` for helpers shared across Aun modules, and reserve `pub` (or `#[export]` / `#[export("...")]`) strictly for entry points called from `.s` files or separately built units. On explicit-export targets like `wasm32`, only `#[export]` items are exported externally while plain `pub` stays internal to the Aun module tree.
 
+### Budget text by encoded byte length
+
+Count the bytes the consumer reads. For example, `"日本語"` occupies
+nine bytes in UTF-8 and six in Shift_JIS. An explicit `\0` adds one byte
+in either encoding. These are payload sizes before placement and alignment.
+The compiler converts literals on the host, so the target needs no conversion
+table or scratch buffer.
+
+- Size a fixed `[u8; N]` initializer for its encoded length. For shared UI
+  code, prefer a slice and use its `.len()` so the same source works with
+  both lengths.
+- Check that truncation falls on a character boundary. A byte limit can
+  split a multibyte character in either encoding.
+- If the display and a file use different encodings, budget for both
+  representations of non-ASCII labels. See [target defaults](target-and-memory.md#choosing-the-default-text-encoding).
+
 ## Step 3: Fix Resident & Parent FSM Bloat
 
 Every byte in `Resident` (or a parent `#[swap_boundary]` such as `InGame`) shrinks the remaining window for **every** child overlay sharing that `space`.

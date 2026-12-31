@@ -202,4 +202,27 @@ crc = crc <|< 1;                   // rotate
 
 A rotate of another width gives the same result with two shifts and an OR. `(x << 3) | (x >> 5)` on an unsigned `x` is recognized as a rotate, so existing code needs no rewrite.
 
+### 3.4 Shifting bits between bytes on Z80
+
+Use a concatenated shift when bits should move from one byte to another.
+For example, to append successive two-bit fields of a six-bit value to
+three byte accumulators, start with the first field in bits 7 and 6.
+
+```aun
+let mut t: u8 = line[k] << 2u8;
+{x, t} <<= 2;
+{y, t} <<= 2;
+{z, t} <<= 2;
+```
+
+Here `x`, `y` and `z` are mutable `u8` values. They receive original bits
+5–4, 3–2 and 1–0 respectively. Each step also advances `t`. A rotate
+would feed discarded bits back into the low end.
+
+For constant shifts of one or two bits, the Z80 selector can use
+`add a, a` and `rl r` per bit. This leaves HL available to walk the input.
+Keep a `u16` if the next operation needs the whole word. When tuning a
+loop, inspect the release assembly for repeated pair setup and RAM
+loads or stores inside the loop. See [Z80 instruction selection](z80-backend.md#shifting-two-bytes-through-carry).
+
 See also: [Compiler Internals](internals.md), [Z80 Backend](z80-backend.md), [E006: Code & Overlay Budget Overflow](rules/E006.md).

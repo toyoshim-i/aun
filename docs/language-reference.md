@@ -36,6 +36,10 @@ This document specifies the lexical structure, grammar, type system, borrow rule
 - **Fixed-point**: decimal with fractional part (`0.0`, `1.5`, `-0.25`). Type is inferred from context (`q8_8`, `q10_6`, or `fixed<Base, FracBits>`) or suffixed (`1.5q8_8`, `0.25q10_6`). Rounded to nearest representable value at compile time; out-of-range literals are compile-time errors.
 - **Boolean**: `true`, `false`.
 - **Byte / String**: `b'A'` (`u8`), `"hello"` (`&const [u8]`, not null-terminated unless explicitly written `"hello\0"`).
+- **Byte strings**: `b"ABC"` preserves source bytes after escape processing.
+  A target encoding only affects text literals. For example, `sjis"表"`
+  emits `95 5C` in hex. The trailing byte is produced after lexing and
+  cannot start an escape.
 
 #### String encoding
 

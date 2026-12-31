@@ -58,6 +58,14 @@ Reusable low-level `.aun` thin wrappers live under `lib/m68k/`:
 - `lib/m68k/x68k/dos.aun`: Thin F-Line (`$FFxx`) wrappers for Sharp X68000 Human68k DOS calls (`_EXIT`, `_EXIT2`, `_PUTCHAR`, `_PRINT`, `_SUPER`, `_INTVCS`, `_INTVCG`, `_CHDIR`, `_OPEN`, `_CLOSE`, `_READ`, `_WRITE`, `_SEEK`, `_CURDIR`, `_FILES`, `_NFILES`, `_GETPDB`).
 - `lib/m68k/x68k/iocs.aun`: Thin `TRAP #15` wrappers for X68000 IOCS calls (`_B_KEYINP`, `_B_KEYSNS`, `_BITSNS`, `_CRTMOD`, `_B_CURON`, `_B_CUROFF`, `_JOYGET`, `_VDISPST`, `_ONTIME`, `_G_CLR_ON`).
 
+For Human68k console text, set `encoding sjis;` in the target or use
+an explicit literal such as `sjis"設定\r\n\0"`. The DOS `print(ptr: u32)`
+wrapper takes the address of a NUL-terminated buffer. Supply the final
+`\0` yourself and avoid embedded NULs. For `write(handle, buf_ptr, len)`,
+omit the terminator and pass the encoded byte count. For example,
+`sjis"設定\r\n"` is six bytes including CR and LF. Verify that the intended
+machine has glyphs for any CP932 extension characters you use.
+
 Projects can pull the tree into a local module with `include!`:
 
 ```rust

@@ -14,6 +14,15 @@ This document specifies how hardware targets are described in Aun, how the compi
 
 A target file defines the physical address map, banking hardware, interrupt controller, and code overlay slots for a specific machine (e.g., `board/pc88sr.aun`).
 
+### Choosing the default text encoding
+
+Set `encoding sjis;` inside a board's `target` block if its display API
+expects Shift_JIS. Use `encoding utf8;` or omit the setting for UTF-8.
+The choice applies to ordinary string expressions throughout the build,
+including shared modules. Selecting `m68k` or `--format x` alone leaves
+the UTF-8 default intact. See [sharing text between targets](idiomatic-aun.md#sharing-text-between-targets)
+for per-literal overrides.
+
 ### 1.1 Address Spaces, CPU Variants, and Stack Budget
 ```aun
 target pc88sr  : z80 {
