@@ -534,3 +534,240 @@ fn operand_clone_shared_by_two_sunk_instructions_precedes_both() {
     }
     crate::verify::verify_function(&IrProgram::default(), &func).expect("valid MIR");
 }
+
+#[test]
+fn schedule_loads_keeps_load_ptr_before_base_slot_increment() {
+    let u8t = IrType::Int(IntType::U8);
+    let u16t = IrType::Int(IntType::U16);
+    let mut func = IrFunction {
+        param_count: 1,
+        locals: vec![LocalSlot::new(0, "p".into(), u16t.clone(), true)],
+        ret_ty: u8t.clone(),
+        blocks: vec![BasicBlock {
+            id: 0,
+            insts: vec![
+                IrInst::LoadLocal {
+                    dst: 0,
+                    slot: 0,
+                    ty: u16t.clone(),
+                },
+                IrInst::LoadPtr {
+                    dst: 1,
+                    addr: 0,
+                    ty: u8t.clone(),
+                    volatile: false,
+                },
+                IrInst::LoadLocal {
+                    dst: 2,
+                    slot: 0,
+                    ty: u16t.clone(),
+                },
+                IrInst::ConstInt {
+                    dst: 3,
+                    ty: u16t.clone(),
+                    val: 1,
+                },
+                IrInst::BinOp {
+                    dst: 4,
+                    op: IrBinOp::Add,
+                    mode: ArithMode::Wrapping,
+                    ty: u16t.clone(),
+                    lhs: 2,
+                    rhs: 3,
+                    site_id: 0,
+                },
+                IrInst::StoreLocal {
+                    slot: 0,
+                    val: 4,
+                    ty: u16t.clone(),
+                },
+                IrInst::ConstInt {
+                    dst: 5,
+                    ty: u8t.clone(),
+                    val: 2,
+                },
+                IrInst::BinOp {
+                    dst: 6,
+                    op: IrBinOp::Shl,
+                    mode: ArithMode::Wrapping,
+                    ty: u8t.clone(),
+                    lhs: 1,
+                    rhs: 5,
+                    site_id: 0,
+                },
+            ],
+            term: Terminator::Return(Some(6)),
+        }],
+        next_val: 7,
+        ..Default::default()
+    };
+    schedule_loads_near_use(&mut func);
+    let insts = &func.blocks[0].insts;
+    let load_ptr_pos = insts
+        .iter()
+        .position(|i| matches!(i, IrInst::LoadPtr { dst: 1, .. }))
+        .unwrap();
+    let inc_load_pos = insts
+        .iter()
+        .position(|i| matches!(i, IrInst::LoadLocal { dst: 2, .. }))
+        .unwrap();
+    let store_pos = insts
+        .iter()
+        .position(|i| matches!(i, IrInst::StoreLocal { slot: 0, .. }))
+        .unwrap();
+    assert!(
+        load_ptr_pos < inc_load_pos && inc_load_pos < store_pos,
+        "LoadPtr must not sink across its base slot's increment: {insts:?}"
+    );
+}
+
+#[test]
+fn hoist_local_stores_near_def_shrinks_live_ranges_and_respects_same_slot_reads() {
+    let u8t = IrType::Int(IntType::U8);
+    let mut func = IrFunction {
+        name: "hoist_stores".to_string(),
+        locals: vec![
+            LocalSlot {
+                id: 0,
+                name: "acc".to_string(),
+                ty: u8t.clone(),
+                mutable: true,
+                space: None,
+                range: None,
+            },
+            LocalSlot {
+                id: 1,
+                name: "other".to_string(),
+                ty: u8t.clone(),
+                mutable: true,
+                space: None,
+                range: None,
+            },
+            LocalSlot {
+                id: 2,
+                name: "out".to_string(),
+                ty: u8t.clone(),
+                mutable: true,
+                space: None,
+                range: None,
+            },
+        ],
+        blocks: vec![BasicBlock {
+            id: 0,
+            insts: vec![
+                IrInst::LoadLocal {
+                    dst: 0,
+                    slot: 0,
+                    ty: u8t.clone(),
+                },
+                IrInst::ConstInt {
+                    dst: 1,
+                    ty: u8t.clone(),
+                    val: 1,
+                },
+                IrInst::BinOp {
+                    dst: 2,
+                    op: IrBinOp::Add,
+                    mode: ArithMode::Wrapping,
+                    ty: u8t.clone(),
+                    lhs: 0,
+                    rhs: 1,
+                    site_id: 0,
+                },
+                IrInst::LoadLocal {
+                    dst: 3,
+                    slot: 1,
+                    ty: u8t.clone(),
+                },
+                IrInst::BinOp {
+                    dst: 4,
+                    op: IrBinOp::Add,
+                    mode: ArithMode::Wrapping,
+                    ty: u8t.clone(),
+                    lhs: 3,
+                    rhs: 1,
+                    site_id: 0,
+                },
+                // Reads old `other` (slot 1) before overwriting it: `StoreLocal(1, 4)` must NOT move above.
+                IrInst::LoadLocal {
+                    dst: 5,
+                    slot: 1,
+                    ty: u8t.clone(),
+                },
+                IrInst::StoreLocal {
+                    slot: 2,
+                    val: 5,
+                    ty: u8t.clone(),
+                },
+                // `slot 0` is untouched after `BinOp(2)`: must hoist right after `BinOp(2)`.
+                IrInst::StoreLocal {
+                    slot: 0,
+                    val: 2,
+                    ty: u8t.clone(),
+                },
+                IrInst::StoreLocal {
+                    slot: 1,
+                    val: 4,
+                    ty: u8t.clone(),
+                },
+            ],
+            term: Terminator::Return(None),
+        }],
+        next_val: 6,
+        ..Default::default()
+    };
+    schedule_loads_near_use(&mut func);
+    let insts = &func.blocks[0].insts;
+    let def_acc = insts
+        .iter()
+        .position(|i| matches!(i, IrInst::BinOp { dst: 2, .. }))
+        .unwrap();
+    let store_acc = insts
+        .iter()
+        .position(|i| {
+            matches!(
+                i,
+                IrInst::StoreLocal {
+                    slot: 0,
+                    val: 2,
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    let read_other = insts
+        .iter()
+        .position(|i| {
+            matches!(
+                i,
+                IrInst::LoadLocal {
+                    dst: 5,
+                    slot: 1,
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    let store_other = insts
+        .iter()
+        .position(|i| {
+            matches!(
+                i,
+                IrInst::StoreLocal {
+                    slot: 1,
+                    val: 4,
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        store_acc,
+        def_acc + 1,
+        "independent StoreLocal must hoist right after def: {insts:?}"
+    );
+    assert!(
+        store_other > read_other,
+        "StoreLocal must not hoist above an intervening LoadLocal of the same slot: {insts:?}"
+    );
+}

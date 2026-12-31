@@ -1196,6 +1196,11 @@ pub fn schedule_loads_near_use_with_layout(
                             }
                             false
                         };
+                    let self_slot_overwritten_before_limit = self_slot.is_some_and(|ss| {
+                        insts[ii + 1..limit]
+                            .iter()
+                            .any(|m| matches!(m, IrInst::StoreLocal { slot, .. } if *slot == ss))
+                    });
                     let mut hit_call_barrier = false;
                     for (j, mid) in insts.iter().enumerate().take(limit).skip(ii + 1) {
                         let blocked = if is_hard_mem_barrier_for_load_sink(mid)
@@ -1247,8 +1252,16 @@ pub fn schedule_loads_near_use_with_layout(
                                         &origins, addr, load_sz, *sa, store_sz, globals, machines,
                                     )
                                 }
+                                IrInst::LoadLocal { slot: s, .. }
+                                    if self_slot_overwritten_before_limit
+                                        && self_slot == Some(*s) =>
+                                {
+                                    true
+                                }
                                 IrInst::StoreLocal { slot: s, .. } => {
-                                    is_escaped(*s) && escaped_slot_may_alias(&origins, addr, *s)
+                                    (self_slot_overwritten_before_limit && self_slot == Some(*s))
+                                        || (is_escaped(*s)
+                                            && escaped_slot_may_alias(&origins, addr, *s))
                                 }
                                 _ => false,
                             }
@@ -1357,6 +1370,92 @@ pub fn schedule_loads_near_use_with_layout(
                 func.blocks[bi].insts.insert(target_pos - 1, moved);
                 any_changed = true;
             }
+        }
+    }
+    if hoist_local_stores_near_def(func) {
+        any_changed = true;
+    }
+    any_changed
+}
+
+/// Dual of load sinking: hoists non-escaped `StoreLocal { slot, val }` immediately after the
+/// same-block instruction defining `val` when `val` has a single use (`StoreLocal` itself),
+/// `slot` is untouched in between, and no hard barrier intervenes.
+///
+/// This eliminates artificial live-range overlap left by SSA destruction placing parallel
+/// backedge `StoreLocal`s at block end after unrelated loop updates (such as pointer OSR
+/// increments), allowing in-place register updates across all backends.
+fn hoist_local_stores_near_def(func: &mut IrFunction) -> bool {
+    let mut escaped: HashSet<SlotId> = HashSet::new();
+    let mut val_uses: HashMap<ValueId, u32> = HashMap::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let IrInst::AddrLocal { slot, .. } = inst {
+                escaped.insert(*slot);
+            }
+            inst.for_each_use(|v| {
+                *val_uses.entry(v).or_insert(0) += 1;
+            });
+        }
+        match &bb.term {
+            Terminator::Branch { cond, .. } | Terminator::Return(Some(cond)) => {
+                *val_uses.entry(*cond).or_insert(0) += 1;
+            }
+            Terminator::Switch(sw) => {
+                *val_uses.entry(sw.discr).or_insert(0) += 1;
+            }
+            _ => {}
+        }
+    }
+
+    let mut any_changed = false;
+    for bb in &mut func.blocks {
+        let mut si = 0usize;
+        while si < bb.insts.len() {
+            let IrInst::StoreLocal { slot, val, .. } = bb.insts[si] else {
+                si += 1;
+                continue;
+            };
+            if escaped.contains(&slot) || val_uses.get(&val).copied().unwrap_or(0) != 1 {
+                si += 1;
+                continue;
+            }
+            let Some(def_ii) = bb.insts[..si]
+                .iter()
+                .rposition(|inst| inst.dst() == Some(val))
+            else {
+                si += 1;
+                continue;
+            };
+            if def_ii + 1 >= si
+                || matches!(
+                    bb.insts[def_ii],
+                    IrInst::Phi { .. }
+                        | IrInst::ConstInt { .. }
+                        | IrInst::ConstBool { .. }
+                        | IrInst::AddrLocal { .. }
+                        | IrInst::AddrGlobal { .. }
+                        | IrInst::AddrFn { .. }
+                )
+            {
+                si += 1;
+                continue;
+            }
+            let safe = bb.insts[(def_ii + 1)..si].iter().all(|mid| {
+                !is_hard_mem_barrier_for_load_sink(mid)
+                    && !matches!(mid, IrInst::Phi { .. })
+                    && !matches!(
+                        mid,
+                        IrInst::LoadLocal { slot: s, .. } | IrInst::StoreLocal { slot: s, .. }
+                            if *s == slot
+                    )
+            });
+            if safe {
+                let moved = bb.insts.remove(si);
+                bb.insts.insert(def_ii + 1, moved);
+                any_changed = true;
+            }
+            si += 1;
         }
     }
     any_changed
