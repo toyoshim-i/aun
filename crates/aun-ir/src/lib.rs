@@ -22,6 +22,7 @@ pub mod disk_cache;
 pub mod finite;
 
 pub use cost_model::{DefaultCostModel, TargetCostModel};
+pub mod byte_shift;
 pub mod frame_alloc;
 pub mod gvn;
 pub mod inline;

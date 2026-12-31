@@ -1523,6 +1523,7 @@ impl<'a> IselCtx<'a> {
     }
 
     fn lower_all_blocks(&mut self) -> Option<()> {
+        let byte_shifts = aun_ir::byte_shift::plan(self.func, 2);
         // Initialize any escaped register entry parameters into their pinned frame slots and load
         // any Uchiguri memory-passed parameters into their persistent VRegs at bb0 start.
         let mut entry_prefix: Vec<VmirInst> = Vec::new();
@@ -1958,6 +1959,12 @@ impl<'a> IselCtx<'a> {
                     continue;
                 }
                 self.cur_mir_inst_idx = ii;
+                if let Some(step) = byte_shifts.get(&(bi, ii)) {
+                    if let Some(step) = step {
+                        self.lower_byte_shift(*step, &mut insts)?;
+                    }
+                    continue;
+                }
                 if let Some((target, store)) = self.fa.bank_calls.get(&(bb.id, ii)) {
                     if let Some(index) = store {
                         skip_indices.insert(*index);

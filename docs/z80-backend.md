@@ -184,6 +184,15 @@ For incremental migration into existing SDCC / `sdldz80` Z80 projects, `aun buil
 
 For full implementation details across all 5 compiler layers, see [Compiler Internals](internals.md).
 
+## Shifting two bytes through carry
+
+For a one- or two-bit left shift such as `{hi, lo} <<= 2`, the VMIR
+selector can keep the low byte in A and the high byte in a general
+register. Each step uses `add a, a` followed by `rl r`. This frees HL
+for a pointer when several destinations consume successive bits from
+one source. The MIR analysis requires the packed intermediates to be
+private to the shift and its byte extractions within one block.
+
 ## Carry sums
 
 A `u8` step such as `{c, x} = x + y + c` selects `adc`/`sbc`. The `u1` carry is an ordinary value

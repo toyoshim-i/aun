@@ -36,3 +36,29 @@ impl IselCtx<'_> {
         Some(ValBinding::VReg(dst))
     }
 }
+
+impl IselCtx<'_> {
+    pub(in crate::vmir::isel) fn lower_byte_shift(
+        &mut self,
+        s: aun_ir::byte_shift::ByteShift,
+        insts: &mut Vec<VmirInst>,
+    ) -> Option<()> {
+        let hi = self.materialize_vreg(s.hi, insts)?;
+        let lo = self.materialize_vreg(s.lo, insts)?;
+        let h = self.emit_mov8(RegClass::Gpr8, hi, insts);
+        let l = self.emit_mov8(RegClass::Acc8, lo, insts);
+        for _ in 0..s.count {
+            Self::emit_alu8_in(AluOp8::Add, l, VOp8::VReg(l), insts);
+            insts.push(VmirInst::Shift8 {
+                op: ShiftOp::Rl,
+                dst: h,
+                src: h,
+            });
+        }
+        self.sp_bind(s.high_result, VRegWidth::W8, h);
+        if let Some(dst) = s.low_result {
+            self.sp_bind(dst, VRegWidth::W8, l);
+        }
+        Some(())
+    }
+}

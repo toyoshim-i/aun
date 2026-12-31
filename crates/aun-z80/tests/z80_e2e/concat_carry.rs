@@ -105,3 +105,38 @@ pub fn main() -> u16 {{
         assert_eq!(cpu.hl(), expected, "release: {release}");
     }
 }
+
+#[test]
+fn chained_byte_shifts_feed_carry_into_independent_registers() {
+    let src = [
+        TARGET,
+        r#"
+ #[export]
+ pub fn pack(line: &[u8; 4], rows: &mut [u8; 3]) {
+     let mut x=0u8; let mut y=0u8; let mut z=0u8;
+     for k in 0u8..4u8 {
+         let mut t: u8 = line[k] << 2u8;
+         {x,t} <<= 2; {y,t} <<= 2; {z,t} <<= 2;
+     }
+     rows[0]=x; rows[1]=y; rows[2]=z;
+ }
+ fn main() {}
+ "#,
+    ]
+    .concat();
+    let mut prog = aun_front::compile_str(0, &src).unwrap();
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).unwrap();
+    let mut cpu = Z80::new();
+    let start = out.code_origin as usize;
+    cpu.ram[start..start + out.resident_bin.len()].copy_from_slice(&out.resident_bin);
+    for seed in 0u8..=255 {
+        let input = [seed, !seed, seed.rotate_left(3), seed.wrapping_add(1)];
+        cpu.ram[0xa000..0xa004].copy_from_slice(&input);
+        cpu.set_de(0xa100);
+        cpu.call(&mut MockHal::default(), out.symbols["pack"], 0xa000, 5000);
+        let expected = [4, 2, 0].map(|n| input.iter().fold(0u8, |x, t| (x << 2) | ((t >> n) & 3)));
+        assert_eq!(cpu.ram[0xa100..0xa103], expected);
+    }
+    assert!(out.asm_listing.contains("    rl "), "{}", out.asm_listing);
+}
