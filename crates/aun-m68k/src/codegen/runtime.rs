@@ -660,10 +660,15 @@ impl Codegen<'_> {
             let sz = type_size(self.program, &ty);
             self.emit_load_val_reg("a5", fid, val, sz, is_signed_ty(&ty));
         }
-        for line in template.lines() {
+        let expanded = self.expand_asm_template(template);
+        for line in expanded.lines() {
             let t = line.trim();
             if !t.is_empty() {
-                let _ = writeln!(self.asm, "    {t}");
+                if t.ends_with(':') {
+                    let _ = writeln!(self.asm, "{t}");
+                } else {
+                    let _ = writeln!(self.asm, "    {t}");
+                }
             }
         }
         let touched_regs: Vec<String> = inputs
@@ -984,9 +989,164 @@ impl Codegen<'_> {
         }
     }
 
+    fn resolve_asm_sym(&self, name: &str) -> String {
+        for (idx, g) in self.program.globals.iter().enumerate() {
+            if g.name == name {
+                return match self.layout.global_locs[&idx] {
+                    crate::layout::GlobalLoc::Rom(gid) => format!("__aun_rom_g{gid}"),
+                    crate::layout::GlobalLoc::Ram(a) => format!("${a:08X}"),
+                    crate::layout::GlobalLoc::Data(0) => "__aun_data_base".to_string(),
+                    crate::layout::GlobalLoc::Data(off) => format!("__aun_data_base+${off:08X}"),
+                    crate::layout::GlobalLoc::Bss(0) => "__aun_bss_base".to_string(),
+                    crate::layout::GlobalLoc::Bss(off) => format!("__aun_bss_base+${off:08X}"),
+                };
+            }
+        }
+        for (fid, f) in self.program.functions.iter().enumerate() {
+            if f.name == name {
+                return fn_label(self.program, fid as u32);
+            }
+        }
+        for ef in &self.program.externs {
+            if ef.name == name {
+                return ef
+                    .fixed_addr
+                    .map_or_else(|| ef.name.clone(), |a| format!("${a:08X}"));
+            }
+        }
+        name.to_string()
+    }
+
+    pub(super) fn expand_asm_template(&self, template: &str) -> String {
+        let mut out = String::with_capacity(template.len());
+        let mut rest = template;
+        while let Some(pos) = rest.find("@aun_sym(") {
+            out.push_str(&rest[..pos]);
+            let after = &rest[pos + "@aun_sym(".len()..];
+            if let Some(end) = after.find(')') {
+                let sym = after[..end].trim();
+                out.push_str(&self.resolve_asm_sym(sym));
+                rest = &after[end + 1..];
+            } else {
+                out.push_str("@aun_sym(");
+                rest = after;
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+
+    /// Place the optional .X header before startup and all executable
+    /// naked bodies alongside the ordinary functions in stable ID order.
+    pub(super) fn emit_naked_bodies(&mut self, header: bool) {
+        let mut ids: Vec<u32> = self.program.naked_bodies.keys().copied().collect();
+        ids.sort_unstable();
+        for eid in ids {
+            let ef = &self.program.externs[eid as usize];
+            if (self.layout.x68k_exec && ef.name == "__aun_x68k_header") != header {
+                continue;
+            }
+            let _ = writeln!(self.asm, "    .align 2\n{}:", ef.name);
+            let body = &self.program.naked_bodies[&eid];
+            let expanded = self.expand_asm_template(&body.template);
+            for t in expanded.lines().map(str::trim).filter(|t| !t.is_empty()) {
+                let indent = if t.ends_with(':') { "" } else { "    " };
+                let _ = writeln!(self.asm, "{indent}{t}");
+            }
+            if header {
+                self.asm.push_str("    .align 2\n");
+            }
+        }
+    }
+
+    pub(super) fn render_entry_a5_init(
+        &mut self,
+        fid: u32,
+        mode: &super::shrink_wrap::EntryMode,
+    ) -> String {
+        if !mode.is_ext() {
+            return String::new();
+        }
+        let f = &self.program.functions[fid as usize];
+        let saved = std::mem::take(&mut self.asm);
+        if f.is_fixed_abi
+            && f.ret_reg
+                .as_deref()
+                .is_some_and(|r| r.eq_ignore_ascii_case("a5"))
+            && f.param_regs
+                .iter()
+                .any(|p| p.as_deref().is_some_and(|r| r.eq_ignore_ascii_case("a5")))
+        {
+            let _ = writeln!(self.asm, "    move.l a5, d0");
+        }
+        self.emit_load_a5_base();
+        std::mem::replace(&mut self.asm, saved)
+    }
+
+    pub(super) fn emit_fixed_abi_entry_params(&mut self, fid: u32, ret_reg: Option<&str>) {
+        let f = &self.program.functions[fid as usize];
+        let saved = super::shrink_wrap::entry_save_regs(ret_reg);
+        let store_param = |cg: &mut Self, i: usize, src_ea: &str, sz: u16| {
+            let sid = i as SlotId;
+            if let Some(&slot_r) = cg.cur_slot_regs.get(&sid) {
+                if slot_r.starts_with('a') {
+                    let _ = writeln!(cg.asm, "    movea.l {src_ea}, {slot_r}");
+                } else {
+                    let sf = sz_suf(sz);
+                    let _ = writeln!(cg.asm, "    move.{sf} {src_ea}, {slot_r}");
+                }
+            } else {
+                let dst_ea = cg.fmt_bss_ea(cg.slot_addr(fid, sid));
+                let sf = sz_suf(sz);
+                let _ = writeln!(cg.asm, "    move.{sf} {src_ea}, {dst_ea}");
+            }
+        };
+        // 1. Copy any parameter whose input register is excluded from `movem.l` (i.e. matches
+        //    `ret_reg`) first while it still holds the caller's live value.
+        for (i, reg_opt) in f.param_regs.iter().enumerate() {
+            let Some(reg) = reg_opt.as_deref() else {
+                continue;
+            };
+            if saved.iter().any(|&s| s.eq_ignore_ascii_case(reg)) {
+                continue;
+            }
+            let sz = super::type_size(self.program, &f.locals[i].ty);
+            let src_reg = if reg.eq_ignore_ascii_case("a5") {
+                "d0"
+            } else {
+                reg
+            };
+            store_param(self, i, src_reg, sz);
+        }
+        // 2. Load all remaining parameters from their `movem.l` stack slots (big-endian 32-bit
+        //    slots ordered `d0..d7, a0..a6`), guaranteeing zero register collisions even for `in a5`.
+        for (i, reg_opt) in f.param_regs.iter().enumerate() {
+            let Some(reg) = reg_opt.as_deref() else {
+                continue;
+            };
+            let Some(pos) = saved.iter().position(|&s| s.eq_ignore_ascii_case(reg)) else {
+                continue;
+            };
+            let sz = super::type_size(self.program, &f.locals[i].ty);
+            let sub_off = match sz {
+                1 => 3usize,
+                2 => 2usize,
+                _ => 0usize,
+            };
+            let sp_off = pos * 4 + sub_off;
+            let src_ea = if sp_off == 0 {
+                "(sp)".to_string()
+            } else {
+                format!("{sp_off}(sp)")
+            };
+            store_param(self, i, &src_ea, sz);
+        }
+    }
+
     /// Emits shared on-demand 32-bit arithmetic runtime helpers referenced by any function.
     /// Every helper preserves callee-saved registers `d3-d7/a0-a6`.
     pub(super) fn emit_runtime_helpers(&mut self) {
+        self.emit_naked_bodies(false);
         if self.runtime_needs.mul32 {
             // __aun_mul32: d0 = (d0 * d1) as u32; clobbers d0-d2, preserves d3-d7/a0-a6.
             let _ = writeln!(
@@ -1031,11 +1191,16 @@ impl Codegen<'_> {
         fid: u32,
         param_locs: &[IndirectArgLoc],
         zext_param_bits: &std::collections::HashMap<SlotId, u8>,
+        ret_reg: Option<&str>,
     ) -> String {
         let f = &self.program.functions[fid as usize];
         // Pre-render entry parameter reception in reverse order (`d2`, `d1`, `d0`) so moving
         // `d0`/`d1` into caller-saved `d2` never clobbers an unread 3rd parameter in `d2` (#1010).
-        {
+        if f.is_fixed_abi && !f.param_regs.is_empty() {
+            let saved = std::mem::take(&mut self.asm);
+            self.emit_fixed_abi_entry_params(fid, ret_reg);
+            std::mem::replace(&mut self.asm, saved)
+        } else {
             let saved = std::mem::take(&mut self.asm);
             // A stack argument may itself be allocated to d2. Consume all
             // incoming registers before loading any frame-backed arguments.

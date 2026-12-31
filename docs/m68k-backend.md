@@ -34,9 +34,11 @@ category: guide
 - **Bare-Metal (`--format bin`, `--format md`)**:
   - Emits the standard 256-byte 68000 vector table at `$000000..=$0000FF` (initial SSP, initial PC `__aun_start`, autovector IRQs Level 1..7 at `$000064..=$00007C`).
   - `#[interrupt(VBlank)]` (Level 6, `$000078`), `#[interrupt(HBlank)]` (Level 4, `$000070`), and `#[interrupt(Ext)]` (Level 2, `$000068`) save and restore `D0-D7/A0-A6` via `MOVEM.L`, run in disjoint *Uchiguri* RAM partitions, and return via `RTE`.
-- **Dynamic OS-Hosted ISRs (`--format x`, or bare `#[interrupt]`)**:
+- **Dynamic OS-Hosted ISRs, Register-Bound Traps & External Entries (`--format x`, bare `#[interrupt]`, `#[isr_entry]`, `#[naked]`)**:
   - No static `$000000` vector table is emitted under `--format x`.
-  - Any `#[interrupt(Source)]` or bare `#[interrupt]` function emits `movem.l d0-d7/a0-a6, -(sp)` at its own entry symbol and `movem.l (sp)+, d0-d7/a0-a6; rte` on return, while retaining full *Uchiguri* ISR RAM isolation (and `#[owned_by]` / `critical` checking for named sources).
+  - Any `#[interrupt(Source)]` or bare `#[interrupt]` function emits `movem.l <mask>, -(sp)` at its own entry symbol, reloads `a5`, and returns via `movem.l (sp)+, <mask>; rte` while retaining full *Uchiguri* ISR RAM isolation (and `#[owned_by]` / `critical` checking for named sources).
+  - Non-naked `#[interrupt]`, `#[isr_entry]`, and `#[export]` functions on `m68k` may bind custom register ABIs (`in d0..d7` / `in a0..a6`, `-> T in REG`): all registers except the declared return register are automatically saved/restored, `a5` is reloaded on entry, and `rte` (for `#[interrupt]`) or `rts` (for external entries) is emitted.
+  - `#[naked]` functions emit raw `asm!` bodies with `@aun_sym(...)` symbol expansion as a low-level ABI escape hatch.
   - Its runtime 32-bit relocated address can be taken via a function pointer (`let h: fn() = on_vdisp; let addr: u32 = h.addr();`) and installed at runtime (e.g. via Human68k DOS `_INTVCS` `$FF25` or direct vector table update in supervisor mode).
 - Worst-case stack depth (4 bytes per `JSR` + 66 bytes per IRQ) is statically checked against the declared `stack` budget.
 
@@ -47,6 +49,7 @@ category: guide
 - **`--format x` (Sharp X68000 / Human68k `.X`)**:
   - Emits a standard 64-byte big-endian `HU` (`0x4855`) header, contiguous relocatable `.text` + `.data`, Human68k delta relocation table (16-bit even deltas and `0x0001` + 32-bit long-delta escapes), and `.bss` size header field without storing zero-filled BSS bytes in the `.X` file.
   - Enters in Human68k user mode (no `$000000` vector table, no privileged `ori.w #$0700, sr`, preserves Human68k's stack pointer), zeroes `.bss`, calls `main`, and exits via DOS `_EXIT` (`$FF00`, or `_EXIT2` `$FF4C` when `main` returns an integer or on panic/assert failure).
+  - Dual-mode `CONFIG.SYS` (`DEVICE=`) / command-line `.X` device drivers: defining `#[naked] #[export("__aun_x68k_header")]` places the device driver header at `.text` offset `0` before `__aun_start` (with `HU` `entry_addr` automatically pointing to `__aun_start`, and `.long {fn}` pointers relocated). Inline `asm!` may also reference `__aun_bss_base` and `__aun_bss_end` to compute resident sizes or clear `.bss` during `CONFIG.SYS` `INIT`.
   - Fixed MMIO addresses (`@ 0xE80000`, `@ 0xC00000`, etc.) are never added to the relocation table.
 - Built-in lightweight 68000 VM (`crates/aun-m68k/tests/support/m68k_vm.rs`) enforces even alignment on every 16/32-bit memory access and verifies both Mega Drive ROM execution and relocated Human68k `.X` execution under `cargo test -p aun-m68k`.
 
@@ -84,3 +87,33 @@ mod m68k {
     include!("../third_party/aun/lib/m68k/mod.aun");
 }
 ```
+
+### Human68k device drivers
+
+For a dual-mode driver, put the header in a naked export. Use symbol
+references so the loader relocates both pointers at the actual load base.
+
+```aun
+#[naked]
+#[export("__aun_x68k_header")]
+pub fn header() clobbers() {
+    asm!(
+        ".long $FFFFFFFF\n.word $8000\n",
+        ".long {strategy}\n.long {dispatch}\n",
+        ".byte $41,$55,$4E,$20,$20,$20,$20,$20\n",
+    );
+}
+```
+
+Declare the strategy callback as `#[export] fn strategy(req: u32 in a5)`
+and the dispatch callback as `#[isr_entry] fn dispatch()`. Both return
+with `rts`. Use `#[interrupt]` for a trap handler that returns with `rte`.
+
+Command-line launch enters `__aun_start` after the header. Under
+`CONFIG.SYS DEVICE=`, startup is skipped. Preserve the request pointer
+before clearing `[__aun_bss_base, __aun_bss_end)` in INIT. Keep that
+pointer and the clear loop in registers because static local frames are
+also inside BSS. Report the relocated `__aun_bss_end` to the OS. For
+`dos::keeppr`, subtract the loaded image base to obtain a byte count.
+The executable test in `crates/aun-m68k/tests/m68k_driver.rs` exercises
+both paths at two load addresses.

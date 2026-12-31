@@ -492,15 +492,12 @@ pub(super) enum EmittedTerm {
     },
     Return {
         ret_val_asm: String,
-        is_rte_isr: bool,
     },
     TailCall {
         args_asm: String,
         target_lbl: String,
     },
-    Unreachable {
-        is_rte_isr: bool,
-    },
+    Unreachable,
     Switch {
         raw_asm: String,
     },
@@ -534,7 +531,7 @@ impl EmittedBlock {
             }
             EmittedTerm::Return { ret_val_asm, .. } => asm_mentions_reg(ret_val_asm, reg),
             EmittedTerm::TailCall { args_asm, .. } => asm_mentions_reg(args_asm, reg),
-            EmittedTerm::Unreachable { .. } => false,
+            EmittedTerm::Unreachable => false,
             EmittedTerm::Switch { raw_asm } => asm_mentions_reg(raw_asm, reg),
         }
     }
@@ -543,12 +540,60 @@ impl EmittedBlock {
 /// Computes exact per-block callee-saved register touches, runs shrink-wrapping (unless
 /// `is_rte_isr`), and stitches prologue, entry parameter reception, blocks, edge transitions,
 /// and epilogues into `out_asm`.
+const ALL_ENTRY_REGS: [&str; 15] = [
+    "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "a0", "a1", "a2", "a3", "a4", "a5", "a6",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum EntryMode {
+    Normal,
+    ExternalRts { ret_reg: Option<String> },
+    InterruptRte { ret_reg: Option<String> },
+}
+
+impl EntryMode {
+    pub(super) fn from_fn(f: &IrFunction, is_rte_isr: bool) -> Self {
+        if is_rte_isr {
+            Self::InterruptRte {
+                ret_reg: f.ret_reg.clone(),
+            }
+        } else if f.isr_entry.is_some() || f.is_fixed_abi {
+            Self::ExternalRts {
+                ret_reg: f.ret_reg.clone(),
+            }
+        } else {
+            Self::Normal
+        }
+    }
+
+    pub(super) fn is_ext(&self) -> bool {
+        !matches!(self, Self::Normal)
+    }
+
+    pub(super) fn ret_reg(&self) -> Option<&str> {
+        match self {
+            Self::Normal => None,
+            Self::ExternalRts { ret_reg } | Self::InterruptRte { ret_reg } => ret_reg.as_deref(),
+        }
+    }
+}
+
+/// Registers pushed by `movem.l <mask>, -(sp)` at an external/interrupt entry (all `d0-d7/a0-a6`
+/// except the declared return register, if any), in ascending `d0..d7, a0..a6` stack order.
+pub(super) fn entry_save_regs(ret_reg: Option<&str>) -> Vec<&'static str> {
+    ALL_ENTRY_REGS
+        .iter()
+        .copied()
+        .filter(|&r| ret_reg.is_none_or(|rr| !rr.eq_ignore_ascii_case(r)))
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn stitch_function(
     out_asm: &mut String,
     f: &IrFunction,
     fn_lbl: &str,
-    is_rte_isr: bool,
+    entry_mode: &EntryMode,
     a5_init_asm: &str,
     saved_regs: &[&'static str],
     mut touched_by_reg: HashMap<&'static str, HashSet<usize>>,
@@ -556,7 +601,8 @@ pub(super) fn stitch_function(
     emitted: &[EmittedBlock],
     mut fresh_lbl: impl FnMut(&str) -> String,
 ) {
-    let plan = if is_rte_isr || saved_regs.is_empty() {
+    let is_ext_entry = entry_mode.is_ext();
+    let plan = if is_ext_entry || saved_regs.is_empty() {
         ShrinkWrapPlan::prologue_only(f.blocks.len(), saved_regs)
     } else {
         for &r in saved_regs {
@@ -601,8 +647,12 @@ pub(super) fn stitch_function(
         }
     };
 
-    if is_rte_isr {
-        let _ = writeln!(out_asm, "    movem.l d0-d7/a0-a6, -(sp)");
+    let entry_movem = is_ext_entry.then(|| {
+        let regs = entry_save_regs(entry_mode.ret_reg());
+        format_movem_reglist(&regs)
+    });
+    if let Some(ref mask) = entry_movem {
+        let _ = writeln!(out_asm, "    movem.l {mask}, -(sp)");
         out_asm.push_str(a5_init_asm);
     } else {
         emit_save_regs(out_asm, &plan.prologue_regs);
@@ -686,13 +736,23 @@ pub(super) fn stitch_function(
                     }
                 }
             }
-            EmittedTerm::Return {
-                ret_val_asm,
-                is_rte_isr: rte,
-            } => {
+            EmittedTerm::Return { ret_val_asm } => {
                 out_asm.push_str(ret_val_asm);
-                if *rte {
-                    let _ = writeln!(out_asm, "    movem.l (sp)+, d0-d7/a0-a6\n    rte");
+                if let Some(ref mask) = entry_movem {
+                    if let Some(rr) = entry_mode.ret_reg()
+                        && !rr.eq_ignore_ascii_case("d0")
+                    {
+                        if rr.starts_with('a') {
+                            let _ = writeln!(out_asm, "    movea.l d0, {rr}");
+                        } else {
+                            let _ = writeln!(out_asm, "    move.l d0, {rr}");
+                        }
+                    }
+                    let ret_inst = match entry_mode {
+                        EntryMode::InterruptRte { .. } => "rte",
+                        _ => "rts",
+                    };
+                    let _ = writeln!(out_asm, "    movem.l (sp)+, {mask}\n    {ret_inst}");
                 } else {
                     plan.emit_exit_restore(out_asm, eb.bi);
                     let _ = writeln!(out_asm, "    rts");
@@ -706,9 +766,13 @@ pub(super) fn stitch_function(
                 plan.emit_exit_restore(out_asm, eb.bi);
                 let _ = writeln!(out_asm, "    bra {target_lbl}");
             }
-            EmittedTerm::Unreachable { is_rte_isr: rte } => {
-                if *rte {
-                    let _ = writeln!(out_asm, "    movem.l (sp)+, d0-d7/a0-a6\n    rte");
+            EmittedTerm::Unreachable => {
+                if let Some(ref mask) = entry_movem {
+                    let ret_inst = match entry_mode {
+                        EntryMode::InterruptRte { .. } => "rte",
+                        _ => "rts",
+                    };
+                    let _ = writeln!(out_asm, "    movem.l (sp)+, {mask}\n    {ret_inst}");
                 } else {
                     plan.emit_exit_restore(out_asm, eb.bi);
                     let _ = writeln!(out_asm, "    rts");

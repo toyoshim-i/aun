@@ -288,6 +288,9 @@ pub fn compute_layout(
                 } else {
                     1usize
                 };
+                if f.is_fixed_abi {
+                    rte_isrs.insert(idx);
+                }
                 irq_levels[lvl - 1] = Some(idx);
                 isr_roots.push(idx);
             }

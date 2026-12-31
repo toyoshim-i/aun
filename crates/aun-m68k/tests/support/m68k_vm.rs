@@ -314,7 +314,7 @@ impl M68kVm {
         self.write16(self.a[7], v);
     }
 
-    fn push32(&mut self, v: u32) {
+    pub fn push32(&mut self, v: u32) {
         self.a[7] = self.a[7].wrapping_sub(4);
         self.write32(self.a[7], v);
     }

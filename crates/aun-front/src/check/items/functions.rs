@@ -230,6 +230,144 @@ impl Checker {
         ret_ty: &IrType,
     ) -> (bool, Vec<usize>) {
         let mut ok = true;
+        let target_arch = self
+            .program
+            .target
+            .as_ref()
+            .and_then(|t| t.resolved_arch().ok());
+        if target_arch == Some(TargetArch::M68k) {
+            if !f
+                .attrs
+                .iter()
+                .any(|a| matches!(a.name.as_str(), "interrupt" | "isr_entry" | "export"))
+            {
+                self.error(format!("m68k register bindings on `{sig_name}` require #[interrupt], #[isr_entry] or #[export]"),f.span);
+                ok = false;
+            }
+            if f.params.iter().any(|p| p.name == "self") {
+                self.error(
+                    format!(
+                        "explicit register ABI (`in REG`) on `{sig_name}` cannot take a `self` receiver"
+                    ),
+                    f.span,
+                );
+                ok = false;
+            }
+            if f.attrs.iter().any(|a| a.name == "specialize") {
+                self.error(
+                    format!(
+                        "explicit register ABI (`in REG`) on `{sig_name}` cannot be combined with `#[specialize(...)]`"
+                    ),
+                    f.span,
+                );
+                ok = false;
+            }
+            let is_reg_scalar = |ty: &IrType| {
+                ty.is_scalar() && !matches!(ty, IrType::Slice { .. } | IrType::ConstSlice(_))
+            };
+            let is_valid_m68k_reg = |reg: &str, sz: u16| -> bool {
+                let r = reg.to_ascii_lowercase();
+                if matches!(
+                    r.as_str(),
+                    "d0" | "d1" | "d2" | "d3" | "d4" | "d5" | "d6" | "d7"
+                ) {
+                    matches!(sz, 1 | 2 | 4)
+                } else if matches!(r.as_str(), "a0" | "a1" | "a2" | "a3" | "a4" | "a5" | "a6") {
+                    matches!(sz, 2 | 4)
+                } else {
+                    false
+                }
+            };
+            let mut used_regs: Vec<String> = Vec::new();
+            for (p, pty) in f.params.iter().zip(sig_params.iter()) {
+                let Some(reg) = p.reg.as_deref() else {
+                    self.error(
+                        format!(
+                            "parameter `{}` of explicit-ABI function `{sig_name}` must specify `in REG`",
+                            p.name
+                        ),
+                        p.span,
+                    );
+                    ok = false;
+                    continue;
+                };
+                if !is_reg_scalar(pty) {
+                    self.error(
+                        format!(
+                            "parameter `{}` of `{sig_name}` has non-register type `{pty:?}`",
+                            p.name
+                        ),
+                        p.span,
+                    );
+                    ok = false;
+                    continue;
+                }
+                let sz = self.program.type_size(pty);
+                if !is_valid_m68k_reg(reg, sz) {
+                    self.error(
+                        format!(
+                            "invalid m68k register `in {reg}` for parameter `{}` ({sz}B) on `{sig_name}`",
+                            p.name
+                        ),
+                        p.span,
+                    );
+                    ok = false;
+                    continue;
+                }
+                let rl = reg.to_ascii_lowercase();
+                if used_regs.contains(&rl) {
+                    self.error(
+                        format!("duplicate m68k parameter register `in {reg}` on `{sig_name}`"),
+                        p.span,
+                    );
+                    ok = false;
+                } else {
+                    used_regs.push(rl);
+                }
+            }
+            if *ret_ty == IrType::Unit {
+                if let Some(ref rreg) = f.ret_reg {
+                    self.error(
+                        format!(
+                            "unit-returning function `{sig_name}` cannot specify return register `in {rreg}`"
+                        ),
+                        f.span,
+                    );
+                    ok = false;
+                }
+            } else {
+                let Some(rreg) = f.ret_reg.as_deref() else {
+                    self.error(
+                        format!(
+                            "explicit-ABI function `{sig_name}` with non-unit return type must specify `-> T in REG`"
+                        ),
+                        f.span,
+                    );
+                    return (false, Vec::new());
+                };
+                if !is_reg_scalar(ret_ty) {
+                    self.error(
+                        format!(
+                            "explicit-ABI function `{sig_name}` return type `{ret_ty:?}` is not register-returned"
+                        ),
+                        f.span,
+                    );
+                    ok = false;
+                } else {
+                    let rsz = self.program.type_size(ret_ty);
+                    if !is_valid_m68k_reg(rreg, rsz) {
+                        self.error(
+                            format!(
+                                "invalid m68k return register `in {rreg}` ({rsz}B) on `{sig_name}`"
+                            ),
+                            f.span,
+                        );
+                        ok = false;
+                    }
+                }
+            }
+            return (ok, Vec::new());
+        }
         if self
             .program
             .target
@@ -238,7 +376,7 @@ impl Checker {
         {
             self.error(
                 format!(
-                    "explicit register ABI (`in REG`) on non-naked function `{sig_name}` is only supported on `z80` targets"
+                    "explicit register ABI (`in REG`) on non-naked function `{sig_name}` is only supported on `z80` and `m68k` targets"
                 ),
                 f.span,
             );
@@ -654,6 +792,12 @@ impl Checker {
             _ => String::new(),
         });
         let isr_priority = interrupt_attr.and_then(|attr| parse_prio(&attr.args));
+        let m68k_entry = is_fixed_abi
+            && self
+                .program
+                .target
+                .as_ref()
+                .is_some_and(|t| t.resolved_arch() == Ok(TargetArch::M68k));
         let isr_entry = f
             .attrs
             .iter()
@@ -834,7 +978,7 @@ impl Checker {
             }
         }
         if let Some(ref src_name) = interrupt_source {
-            if !sig_params.is_empty() || ret_ty != IrType::Unit {
+            if (!sig_params.is_empty() || ret_ty != IrType::Unit) && !m68k_entry {
                 let attr_disp = if src_name.is_empty() {
                     "#[interrupt]".to_string()
                 } else {
@@ -1288,6 +1432,19 @@ impl Checker {
             space_recursive: fn_space_recursive,
             is_fixed_abi,
             fixed_abi_stack_params,
+            param_regs: if is_fixed_abi {
+                f.params
+                    .iter()
+                    .map(|p| p.reg.as_ref().map(|r| r.to_ascii_lowercase()))
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            ret_reg: if is_fixed_abi {
+                f.ret_reg.as_ref().map(|r| r.to_ascii_lowercase())
+            } else {
+                None
+            },
             has_enum_match: false,
             track_caller,
             loop_bounds: HashMap::new(),

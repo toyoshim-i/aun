@@ -247,7 +247,7 @@ fn issue543_non_naked_register_abi_rejections() {
         // 12. Non-Z80 target rejected.
         (
             "target t : mos6502 { space Ram @ 0x0200..0x07FF; stack S @ 0x0100..0x01FF; } fn f(x: u8 in A) {}",
-            "only supported on `z80` targets",
+            "only supported on `z80` and `m68k` targets",
         ),
         // 13. Non-patchable machine state method rejected.
         (
@@ -542,4 +542,30 @@ fn z80_shadow_regs_using_shadow_and_sm83_validation() {
         wdiags.is_empty(),
         "valid shadow #[allow_regs]/reserved_regs must emit zero warnings: {wdiags:?}"
     );
+}
+
+#[test]
+fn m68k_custom_register_entries_validate_bindings() {
+    for (decl, msg) in [
+        ("fn f(a:u32 in d0) {}", "require #[interrupt]"),
+        ("#[export] fn f(a:u8 in a0) {}", "invalid m68k register"),
+        ("#[interrupt] fn f(a:u32 in a7) {}", "invalid m68k register"),
+        (
+            "#[isr_entry] fn f(a:u16 in d1,b:u32 in D1) {}",
+            "duplicate m68k",
+        ),
+        ("#[export] fn f(a:u16 in d0,b:u16) {}", "must specify"),
+        ("#[interrupt] fn f(a:u32 in d0)->u32 {a}", "must specify"),
+        (
+            "#[export] fn f(a:u32 in d0)->u8 in a0 {0}",
+            "invalid m68k return",
+        ),
+    ] {
+        let src = format!("target t : m68k {{}} {decl} fn main() {{}}");
+        let errs = crate::compile_str(0, &src).unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.message.contains(msg)),
+            "{decl} {errs:?}"
+        );
+    }
 }

@@ -1043,6 +1043,10 @@ pub struct IrFunction {
     pub is_fixed_abi: bool,
     /// Explicit `in stack` (callee-pop) parameter indices for non-naked `is_fixed_abi` functions (#699).
     pub fixed_abi_stack_params: Vec<usize>,
+    /// Explicit register bindings (`in REG`) for non-naked `is_fixed_abi` parameters (#1055).
+    pub param_regs: Vec<Option<String>>,
+    /// Explicit return register binding (`-> T in REG`) for non-naked `is_fixed_abi` functions (#1055).
+    pub ret_reg: Option<String>,
     /// `true` if this function contains a `match` over an `IrType::Enum` scrutinee,
     /// preserved across enum erasure so `finite::fold_proven_branches` can prune dead arms (#754).
     pub has_enum_match: bool,
@@ -1093,6 +1097,8 @@ impl Default for IrFunction {
             space_recursive: false,
             is_fixed_abi: false,
             fixed_abi_stack_params: Vec::new(),
+            param_regs: Vec::new(),
+            ret_reg: None,
             has_enum_match: false,
             track_caller: false,
             loop_bounds: HashMap::new(),

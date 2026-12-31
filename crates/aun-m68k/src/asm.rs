@@ -1210,6 +1210,16 @@ pub fn assemble_m68k(
     code_limit: u32,
     md_header: Option<&aun_link::MdHeaderConfig>,
 ) -> Result<AssembledOutput, String> {
+    assemble_with_bss(src, code_origin, code_limit, md_header, None)
+}
+
+pub(crate) fn assemble_with_bss(
+    src: &str,
+    code_origin: u32,
+    code_limit: u32,
+    md_header: Option<&aun_link::MdHeaderConfig>,
+    bss_size: Option<u32>,
+) -> Result<AssembledOutput, String> {
     let mut stmts: Vec<Stmt> = Vec::new();
     let mut syms: HashMap<String, u32> = HashMap::new();
 
@@ -1268,6 +1278,9 @@ pub fn assemble_m68k(
     // (Short 2B -> Word 4B -> Long 6B/8B/12B).
     const MAX_RELAX_PASSES: usize = 64;
     let mut reloc_syms: HashSet<String> = HashSet::new();
+    if bss_size.is_some() {
+        reloc_syms.insert("__aun_bss_end".to_string());
+    }
     for st in &stmts {
         if let Stmt::Label(name) = st
             && !reloc_syms.insert(name.clone())
@@ -1292,6 +1305,15 @@ pub fn assemble_m68k(
             match st {
                 Stmt::Label(name) => {
                     syms.insert(name.clone(), pc);
+                    // Recompute after each relaxation without emitting BSS bytes.
+                    if name == "__aun_bss_base"
+                        && let Some(size) = bss_size
+                    {
+                        syms.insert(
+                            "__aun_bss_end".into(),
+                            pc.checked_add(size).ok_or("m68k BSS end overflow")?,
+                        );
+                    }
                 }
                 Stmt::Org(addr) => pc = *addr,
                 Stmt::Align(a) => pc += align_pad(pc, *a),
