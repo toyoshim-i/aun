@@ -970,7 +970,7 @@ impl<'a> FnLowerer<'a> {
                             }
                         }
                         if mdef.initial_state != 0 {
-                            // Write initial state tag
+                            // The state ID is the first byte of the tag on every target.
                             let tag_addr = self.fresh_val();
                             self.emit(IrInst::FieldAddr {
                                 dst: tag_addr,
@@ -980,13 +980,13 @@ impl<'a> FnLowerer<'a> {
                             let init_tag = self.fresh_val();
                             self.emit(IrInst::ConstInt {
                                 dst: init_tag,
-                                ty: IrType::Int(IntType::U16),
+                                ty: IrType::Int(IntType::U8),
                                 val: mdef.initial_state as i64,
                             });
                             self.emit(IrInst::StorePtr {
                                 addr: tag_addr,
                                 val: init_tag,
-                                ty: IrType::Int(IntType::U16),
+                                ty: IrType::Int(IntType::U8),
                                 volatile: false,
                             });
                         }
