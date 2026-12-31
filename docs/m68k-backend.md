@@ -27,7 +27,7 @@ category: guide
   - Full lowering for 16-bit and 32-bit `fixed<T, N>` arithmetic/casts/integer extraction, `Pool<T, N>` (with debug bounds/UAF/double-free traps), lock-free SPSC `Queue<T, N>`, `delay_cycles`, and `bcd<N>` (via portable IR lowering).
 - **Dense Jump Tables (`Terminator::Switch` & HSM `StateDispatch`)**: `aun-ir` promotes dense `u8` equality chains (`>= 4` arms and `>= 50%` density) into `Terminator::Switch`, and `>= 4`-state HSM dispatch tables lower identically to $O(1)$ tables of 16-bit offsets from the table (`lea tbl(pc), a0; move.w (a0, d0.w), d0; jmp (a0, d0.w)`), which need no relocation. A function too large for 16-bit offsets uses 32-bit `.long` addresses instead, relocated under `--format x`.
 - **3-Tier Branch Sizing & Automatic Relaxation**: Unsized `BRA`, `BSR`, and `Bcc` start at 2-byte `Short` (`disp8`), monotonically promote to 4-byte `Word` (`disp16`), and automatically relax to 32-bit `JMP`/`JSR` (recording `.X` relocations and emitting a compiler warning) only when a target exceeds ±32 KiB. Explicit `.s`/`.w` suffixes in inline `asm!` are preserved verbatim.
-- **Inline Assembly (`asm!`)**: Supports register-bound inputs and outputs on `d0`..`d7` (1, 2, or 4 bytes) and `a0`..`a6` (2 or 4 bytes), plus `TRAP #0..#15` (e.g. Human68k IOCS `trap #15`), `.word $FFxx` (Human68k DOS calls), `Scc`, general `MOVEM.{W,L}` register lists, `PEA`, `MOVE SR/CCR/USP`, `BTST`/`BCHG`/`BCLR`/`BSET`, `LINK`/`UNLK`, `EXG`, `label(pc)` PC-relative addressing, and `d8(An, Xn.W|L)` indexed addressing.
+- **Inline Assembly (`asm!`)**: Supports register-bound inputs and outputs on `d0`..`d7` (1, 2, or 4 bytes) and `a0`..`a6` (2 or 4 bytes), plus `TRAP #0..#15` (e.g. Human68k IOCS `trap #15`), `.word $FFxx` (Human68k DOS calls), `Scc`, all 16 `DBcc` conditions (including the `DBRA`, `DBHS` and `DBLO` aliases), general `MOVEM.{W,L}` register lists, `PEA`, `MOVE SR/CCR/USP`, `BTST`/`BCHG`/`BCLR`/`BSET`, `LINK`/`UNLK`, `EXG`, `label(pc)` PC-relative addressing, and `d8(An, Xn.W|L)` indexed addressing.
 
 ## 2. Vector Table, Interrupts, and Static Stack Proof
 
@@ -55,8 +55,8 @@ category: guide
 Reusable low-level `.aun` thin wrappers live under `lib/m68k/`:
 
 - `lib/m68k/mem.aun`: Direct 68000 raw-address reads and writes (`read_{u,i}{8,16,32}`, `write_{u,i}{8,16,32}`) for runtime 32-bit pointers (e.g., OS-provided buffers or dynamically discovered structures).
-- `lib/m68k/x68k/dos.aun`: Thin F-Line (`$FFxx`) wrappers for Sharp X68000 Human68k DOS calls (`_EXIT`, `_EXIT2`, `_PUTCHAR`, `_PRINT`, `_SUPER`, `_INTVCS`, `_INTVCG`, `_CHDIR`, `_OPEN`, `_CLOSE`, `_READ`, `_WRITE`, `_SEEK`, `_CURDIR`, `_FILES`, `_NFILES`, `_GETPDB`).
-- `lib/m68k/x68k/iocs.aun`: Thin `TRAP #15` wrappers for X68000 IOCS calls (`_B_KEYINP`, `_B_KEYSNS`, `_BITSNS`, `_CRTMOD`, `_B_CURON`, `_B_CUROFF`, `_JOYGET`, `_VDISPST`, `_ONTIME`, `_G_CLR_ON`).
+- `lib/m68k/x68k/dos.aun`: Thin F-Line (`$FFxx`) wrappers for Sharp X68000 Human68k DOS calls (`_EXIT`, `_EXIT2`, `_KFLUSH`, `_PUTCHAR`, `_PRINT`, `_SUPER`, `_INTVCS`, `_INTVCG`, `_CHDIR`, `_OPEN`, `_CLOSE`, `_READ`, `_WRITE`, `_SEEK`, `_CURDIR`, `_FILES`, `_NFILES`, `_GETPDB`).
+- `lib/m68k/x68k/iocs.aun`: Thin `TRAP #15` wrappers for X68000 IOCS calls (`_B_SUPER`, `_B_KEYINP`, `_B_KEYSNS`, `_BITSNS`, `_CRTMOD`, `_B_CURON`, `_B_CUROFF`, `_JOYGET`, `_VDISPST`, `_ONTIME`, `_G_CLR_ON`).
 
 For Human68k console text, set `encoding sjis;` in the target or use
 an explicit literal such as `sjis"設定\r\n\0"`. The DOS `print(ptr: u32)`
@@ -65,6 +65,17 @@ wrapper takes the address of a NUL-terminated buffer. Supply the final
 omit the terminator and pass the encoded byte count. For example,
 `sjis"設定\r\n"` is six bytes including CR and LF. Verify that the intended
 machine has glyphs for any CP932 extension characters you use.
+
+Use `dos::kflush(0u16)` to discard queued input after polling the key
+matrix. The one-word wrapper ignores mode 10 because it requires a line buffer.
+For IOCS supervisor switching, `iocs::b_super(0u32)` passes zero in A1.
+Save the returned SSP and pass it back to leave supervisor mode only
+if the call actually entered it (a return value of -1 means already privileged).
+
+When polling one byte, branch directly on a mask such as
+`(PORT & 0x20u8) != 0u8`. A single-use volatile byte read can become
+a memory `btst` without an intermediate RAM store. A wider volatile
+read must retain its original access width.
 
 Projects can pull the tree into a local module with `include!`:
 

@@ -464,17 +464,20 @@ impl<'a> Codegen<'a> {
         if dst == src || n == 0 {
             return;
         }
-        if (n == 1 || n == 2 || n == 4) && (n == 1 || (dst & 1 == 0 && src & 1 == 0)) {
-            let s = sz_suf(n);
-            let s_ea = self.fmt_bss_ea(src);
-            let d_ea = self.fmt_bss_ea(dst);
-            let _ = writeln!(self.asm, "    move.{s} {s_ea}, {d_ea}");
-            return;
-        }
-        for i in 0..n as u32 {
+        // Only widen disjoint frame copies. Preserve forward byte order on overlap.
+        let wide = dst.abs_diff(src) >= u32::from(n);
+        let mut i = 0;
+        while i < u32::from(n) {
+            let left = u32::from(n) - i;
+            let width = if wide && ((src + i) | (dst + i)) & 1 == 0 && left >= 2 {
+                if left >= 4 { 4 } else { 2 }
+            } else {
+                1
+            };
             let s_ea = self.fmt_bss_ea(src + i);
             let d_ea = self.fmt_bss_ea(dst + i);
-            let _ = writeln!(self.asm, "    move.b {s_ea}, {d_ea}");
+            let _ = writeln!(self.asm, "    move.{} {s_ea}, {d_ea}", sz_suf(width));
+            i += u32::from(width);
         }
     }
 

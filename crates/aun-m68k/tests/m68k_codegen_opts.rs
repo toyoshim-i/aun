@@ -1819,3 +1819,36 @@ fn large_function_uses_wide_jump_table() {
         assert_eq!(vm.run(1_000_000), StopReason::DosExit(0));
     }
 }
+
+#[test]
+fn forward_slice_and_poll_volatile_byte() {
+    let src = r#"
+ target x68000 : m68k { space Ram @ 0x000000..0x1FFFFF; stack UserStack @ 0x000000..0x003FFF; }
+ volatile static mut PORT: u8 @ 0xE80000;
+ #[inline(never)] fn get(i:u16,s:&[u8])->u8 { s[i] }
+ #[export] #[inline(never)] pub fn forward(s:&[u8])->u8 { get(1u16,s) }
+ #[export] pub fn poll(n:u16)->bool {
+ let mut rem=n;
+ while (PORT & 0x20u8)!=0u8 { if rem==0u16 {return false;} rem=rem -% 1u16; }
+ true
+ }
+ pub fn main()->u16 { if poll(2u16) { return forward("ab") as u16; } 0u16 }
+ "#;
+    let prog = aun_front::compile_str(0, src).unwrap();
+    let mut opts = CompileOptions::release();
+    opts.x68k_exec = true;
+    opts.code_origin = 0;
+    let out = compile_m68k(&prog, opts).unwrap();
+    let asm = &out.asm_listing;
+
+    let forward = asm
+        .split_once("forward_bb0:")
+        .unwrap()
+        .1
+        .split_once("bra ")
+        .unwrap()
+        .0;
+    assert_eq!(forward.matches("move.l ").count(), 2, "{forward}");
+    assert!(!forward.contains("move.b"), "{forward}");
+    assert_eq!(asm.matches("btst #5, (a").count(), 1, "{asm}");
+}

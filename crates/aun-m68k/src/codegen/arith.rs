@@ -429,7 +429,8 @@ pub(super) fn detect_fused_bit_branch(
             dst: ld_dst,
             addr,
             ty: ld_ty,
-            volatile: false,
+            // Memory BTST and TST.B perform exactly one byte read at this point.
+            ..
         } = &bb.insts[ld_idx]
         && *ld_dst == val
         && type_size(program, ld_ty) == 1
