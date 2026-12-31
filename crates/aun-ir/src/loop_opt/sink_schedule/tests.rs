@@ -470,3 +470,67 @@ fn memory_operand_moves_past_loads_but_not_past_writes() {
     assert_eq!(order(with(vec![compare(3)])), [1, 2, 4]);
     assert_eq!(order(with(vec![store, compare(1)])), [1, 2, 4]);
 }
+
+#[test]
+fn operand_clone_shared_by_two_sunk_instructions_precedes_both() {
+    let u8t = IrType::Int(IntType::U8);
+    let bin = |dst, op, lhs, rhs| IrInst::BinOp {
+        dst,
+        op,
+        mode: ArithMode::Wrapping,
+        ty: u8t.clone(),
+        lhs,
+        rhs,
+        site_id: 0,
+    };
+    let konst = |dst, val| IrInst::ConstInt {
+        dst,
+        ty: u8t.clone(),
+        val,
+    };
+    // `v1 = 7` stays live in bb2, while v3 and v4 are only needed in bb1.
+    let mut func = IrFunction {
+        param_count: 1,
+        locals: vec![LocalSlot::new(0, "p".to_string(), u8t.clone(), false)],
+        ret_ty: u8t.clone(),
+        blocks: vec![
+            BasicBlock {
+                id: 0,
+                insts: vec![
+                    IrInst::LoadLocal {
+                        dst: 0,
+                        slot: 0,
+                        ty: u8t.clone(),
+                    },
+                    konst(1, 7),
+                    bin(2, IrBinOp::Lt, 0, 1),
+                    bin(3, IrBinOp::Add, 0, 1),
+                    bin(4, IrBinOp::BitXor, 3, 1),
+                ],
+                term: Terminator::Branch {
+                    cond: 2,
+                    then_bb: 1,
+                    else_bb: 2,
+                },
+            },
+            BasicBlock {
+                id: 1,
+                insts: vec![],
+                term: Terminator::Return(Some(4)),
+            },
+            BasicBlock {
+                id: 2,
+                insts: vec![],
+                term: Terminator::Return(Some(1)),
+            },
+        ],
+        next_val: 5,
+        ..Default::default()
+    };
+    assert!(sink_cold_guard_spills(&mut func));
+    let sunk = &func.blocks[1].insts;
+    for dst in [3, 4] {
+        assert!(sunk.iter().any(|i| i.dst() == Some(dst)), "{sunk:?}");
+    }
+    crate::verify::verify_function(&IrProgram::default(), &func).expect("valid MIR");
+}

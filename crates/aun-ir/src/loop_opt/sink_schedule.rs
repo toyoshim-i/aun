@@ -314,8 +314,10 @@ pub fn sink_cold_guard_spills_with_layout(
                         // Localize cheap cross-block operands (`ConstInt`/`ConstBool` or unmodified
                         // non-escaped `LoadLocal`) when those operands stay live outside `target_id`.
                         let mut op_clones: Vec<IrInst> = Vec::new();
+                        let mut reused_clones: Vec<ValueId> = Vec::new();
                         moved.for_each_use_mut(|v| {
                             if let Some(&c_v) = cloned_val_map.get(v) {
+                                reused_clones.push(c_v);
                                 *v = c_v;
                                 return;
                             }
@@ -365,6 +367,14 @@ pub fn sink_cold_guard_spills_with_layout(
                                 }
                             }
                         });
+                        // This scan runs backwards, so an operand cloned for a later instruction
+                        // must move up to stay ahead of this earlier use.
+                        reused_clones.dedup();
+                        for c_v in reused_clones {
+                            if let Some(pos) = sunk_rev.iter().position(|i| i.dst() == Some(c_v)) {
+                                op_clones.push(sunk_rev.remove(pos));
+                            }
+                        }
                         // Push `moved` first, then `op_clones` so reversing `sunk_rev` places clones BEFORE `moved`.
                         sunk_rev.push(moved);
                         for cl in op_clones.into_iter().rev() {
