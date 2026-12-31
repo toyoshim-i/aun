@@ -1640,7 +1640,12 @@ impl<'a> Codegen<'a> {
             IrInst::Panic { .. } => {
                 writeln!(self.asm, "    sjmp $").unwrap();
             }
-            IrInst::BankEnter { .. } | IrInst::BankExit { .. } | IrInst::Phi { .. } => {}
+            IrInst::BankEnter { group, .. } | IrInst::BankExit { group, .. } => {
+                return Err(format!(
+                    "aun-mcs51: switching banks (bank group `{group}`) is not supported"
+                ));
+            }
+            IrInst::Phi { .. } => {}
             other => {
                 return Err(format!("unsupported IR instruction on MCS-51: {other:?}"));
             }

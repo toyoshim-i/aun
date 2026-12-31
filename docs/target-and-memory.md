@@ -87,6 +87,7 @@ bank_group HighWindow @ 0xC000..0xFFFF {
 }
 ```
 - **Bank combinations**: Non-overlapping banks within the same `bank_group` may be active simultaneously (written `BankA + BankB`). Overlapping banks (e.g., `VramAlu` covering `0xC000..0xFFFF`) mutually exclude any bank whose range intersects theirs.
+- **Target support**: Only the Z80 backend generates bank switches. On other targets `with bank(...)` is a compile-time error.
 - **`requires di`**: Declares that interrupts must be disabled whenever this bank is mapped (e.g., because an ISR accesses `HighMainRam` or `HighSpeedRam` that would be shadowed).
 - **Shadow registers**: Hardware write-only I/O port shadow variables (like `shadow_32`) are normal resident `static mut` variables declared in the target or HAL module and referenced directly by `switch(to)` arms.
 

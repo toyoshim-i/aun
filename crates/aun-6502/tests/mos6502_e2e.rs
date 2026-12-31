@@ -629,3 +629,33 @@ fn issue907_inline_isr_saves_sparse_scratch_and_falls_back_for_indirect_writes()
         }
     }
 }
+
+#[test]
+fn bank_switches_are_rejected() {
+    let src = r#"
+        target board : mos6502 {
+            space ZeroPage @ 0x0000..0x00FF;
+            stack HwStack  @ 0x0100..0x01FF;
+            space Ram      @ 0x0300..0x07FF;
+            space PrgRom   @ 0x8000..0xFFFF;
+            bank_group W @ 0x4000..0x5FFF {
+                bank B0 @ 0x4000..0x5FFF;
+                bank B1 @ 0x4000..0x5FFF;
+                switch(to) {
+                    B0 => io_out(0x20, 0x00);
+                    B1 => io_out(0x20, 0x01);
+                }
+            }
+        }
+        #[space(B1)] static mut V: u8;
+        fn main() {
+            with bank(B1) { V = 5u8; }
+            loop {}
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile");
+    for opts in [CompileOptions::debug(), CompileOptions::release()] {
+        let err = compile_mos6502(&prog, opts).expect_err("must be rejected");
+        assert!(err.contains("bank group `W`"), "{err}");
+    }
+}

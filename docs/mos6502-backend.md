@@ -124,7 +124,7 @@ Aligned with `crates/aun-z80/tests/support/z80_vm.rs` and `crates/aun-mcs51/test
 
 ### 5.2 Bank Switching
 
-Bank switching is not implemented for this backend: no mapper code is generated for `with bank(...)`, and all code and data must fit the 32 KB PRG-ROM and the RAM.
+Bank switching is not implemented for this backend: `with bank(...)` is a compile-time error, and all code and data must fit the 32 KB PRG-ROM and the RAM.
 
 ---
 

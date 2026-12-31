@@ -224,3 +224,32 @@ fn mcs51_vm_e2e_frames_survive_data_and_idata_pressure() {
         }
     }
 }
+
+#[test]
+fn bank_switches_are_rejected() {
+    let src = r#"
+        target board : mcs51(ch559) {
+            space Data  : data  @ 0x08..0x7F;
+            space XData : xdata @ 0x0000..0x17FF;
+            stack IStack @ 0x80..0xFF;
+            bank_group W @ 0x4000..0x5FFF {
+                bank B0 @ 0x4000..0x5FFF;
+                bank B1 @ 0x4000..0x5FFF;
+                switch(to) {
+                    B0 => io_out(0x20, 0x00);
+                    B1 => io_out(0x20, 0x01);
+                }
+            }
+        }
+        #[space(B1)] static mut V: u8;
+        fn main() {
+            with bank(B1) { V = 5u8; }
+            loop {}
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile");
+    for opts in [CompileOptions::debug(), CompileOptions::release()] {
+        let err = compile_mcs51(&prog, opts).expect_err("must be rejected");
+        assert!(err.contains("bank group `W`"), "{err}");
+    }
+}

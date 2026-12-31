@@ -1521,25 +1521,10 @@ impl<'a> Codegen<'a> {
             IrInst::CriticalExit => {
                 let _ = writeln!(self.asm, "    cli");
             }
-            IrInst::BankEnter {
-                group,
-                banks,
-                needs_di,
-            } => {
-                if *needs_di {
-                    let _ = writeln!(self.asm, "    sei");
-                }
-                self.emit_bank_switch(group, banks)?;
-            }
-            IrInst::BankExit {
-                group,
-                restore_banks,
-                restore_ei,
-            } => {
-                self.emit_bank_switch(group, restore_banks)?;
-                if *restore_ei {
-                    let _ = writeln!(self.asm, "    cli");
-                }
+            IrInst::BankEnter { group, .. } | IrInst::BankExit { group, .. } => {
+                return Err(format!(
+                    "aun-6502: switching banks (bank group `{group}`) is not supported"
+                ));
             }
             IrInst::InlineAsm(asm) => {
                 let InlineAsmInst {
@@ -1585,28 +1570,6 @@ impl<'a> Codegen<'a> {
             other => {
                 return Err(format!("aun-6502: unsupported IR instruction `{other:?}`"));
             }
-        }
-        Ok(())
-    }
-
-    fn emit_bank_switch(&mut self, group_name: &str, banks: &[String]) -> Result<(), String> {
-        let Some(target) = &self.program.target else {
-            return Ok(());
-        };
-        let Some(bg) = target.bank_groups.iter().find(|g| g.name == group_name) else {
-            return Ok(());
-        };
-        let Some((_, ops)) = bg.switches.iter().find(|(combo, _)| combo == banks) else {
-            return Ok(());
-        };
-        // On 6502/NES mappers, bank switch specs can write constant values to mapper addresses
-        // (encoded via inline asm or fixed-address writes).
-        for op in ops {
-            let _ = writeln!(
-                self.asm,
-                "    ; bank switch {group_name} -> {banks:?} (0x{:02X}: {})",
-                op.port, op.val_expr
-            );
         }
         Ok(())
     }
