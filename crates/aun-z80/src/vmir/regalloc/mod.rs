@@ -1089,7 +1089,7 @@ fn try_offload_ptr_to_index_for_spill(
 }
 
 /// Computes the effective `(save_bytes, save_tstates)` for caller-saving `pair` around every
-/// `(bi, ii)` in `selected_calls`, modeling `size_peep_ext2::coalesce_pop_push_pairs` merging
+/// `(bi, ii)` in `selected_calls`, modeling `size_rules::coalesce_pop_push_pairs` merging
 /// consecutive `pop rr; ...; push rr` pairs in the same basic block when nothing between them
 /// references `pair`, any `chosen` vreg, or stack/control/bank barriers.
 fn compute_caller_save_cost(

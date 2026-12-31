@@ -13,12 +13,23 @@
 use std::collections::{HashMap, HashSet};
 
 use super::buffer::LineBuffer;
+use super::context::{ChunkFeatures, PeepholeFnContext};
 use super::index_copy::{collect_fn_spans, is_dead_at};
 use super::{RuleKind, rule_view};
 use crate::lir::{
     AluOp8, Cond, ControlFlow, FlagSet, IndexReg, LirInst, LirItem, LirLine, Op8, Reg8, Reg16,
     RegSet, SymExpr,
 };
+
+mod callee_facts;
+mod index_cursor;
+mod leaf_word_spill;
+mod loop_ram_hoist;
+mod register_shuffle;
+mod sat16_store;
+
+use callee_facts::CalleeFacts;
+pub(super) use sat16_store::sink_sat16_store_above_zero_join;
 
 fn overlaps_sym(line: &LirLine, sym: &SymExpr, width: i16, uchiguri_base: Option<u16>) -> bool {
     super::line_overlaps_ram_span(line, sym, i32::from(width), uchiguri_base)
@@ -217,9 +228,8 @@ pub(super) fn cleanup_hal_leftovers(
     lines: &[LirLine],
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
     no_bc_fns: &HashSet<String>,
-    size_mode: bool,
 ) -> LineBuffer {
-    let feat = super::context::ChunkFeatures::scan(lines);
+    let feat = ChunkFeatures::scan(lines);
     let mut lines: LineBuffer = if feat.has_index_reg {
         strip_dead_ix_iy_saves(lines)
     } else {
@@ -232,13 +242,42 @@ pub(super) fn cleanup_hal_leftovers(
         lines = promote_invariant_u8_ram_slot(&lines, fn_private_ranges);
     }
     lines = fold_u16_hi_lo_build_and_hl_push_pop(&lines);
-    lines = super::hal_cleanups_ext::cleanup_hal_714_patterns(
-        &lines,
-        fn_private_ranges,
-        no_bc_fns,
-        size_mode,
-    );
+    lines = cleanup_across_calls(&lines, fn_private_ranges, no_bc_fns);
     reuse_known_zero_a_after_nz_branch(&lines)
+}
+
+/// Cleanups that need the callee summaries of the chunk.
+fn cleanup_across_calls(
+    lines: &[LirLine],
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+    no_bc_fns: &HashSet<String>,
+) -> LineBuffer {
+    let ctx = PeepholeFnContext::build(lines);
+    let facts = CalleeFacts::collect(&ctx, fn_private_ranges);
+    let mut out = register_shuffle::simplify_register_shuffles(&ctx, &facts, fn_private_ranges);
+    let feat = ChunkFeatures::scan(&out);
+    if feat.has_index_reg {
+        out = index_cursor::demote_sequential_ix_reads_to_hl(&out, &facts);
+    }
+    if fn_private_ranges.is_empty() {
+        return out;
+    }
+    if feat.has_backedge {
+        out = loop_ram_hoist::hoist_invariant_ram_byte_in_call_loop(
+            &out,
+            fn_private_ranges,
+            no_bc_fns,
+            &facts,
+        );
+        if ChunkFeatures::scan(&out).has_index_reg {
+            out = index_cursor::keep_outer_loop_idx_cursor_via_push_pop(
+                &out,
+                fn_private_ranges,
+                &facts,
+            );
+        }
+    }
+    leaf_word_spill::eliminate_leaf_ram_word_spills(&out, fn_private_ranges, no_bc_fns)
 }
 
 /// After `or a` / `and a` followed by `jr/jp nz, L`, register `A` is provably `0x00` on

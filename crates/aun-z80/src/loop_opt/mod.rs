@@ -252,7 +252,7 @@ pub(crate) fn lower_volatile_copies(program: &mut IrProgram) {
             continue;
         }
         for copy in volatile_copies(f) {
-            // Preserve the zero-spill `pair_copy` + `size_peep_ext` lowering for standalone
+            // Preserve the zero-spill `pair_copy` + `size_rules` lowering for standalone
             // (non-nested) non-volatile runtime-count leaf copy loops like `hud_put_str` (#422).
             let in_outer_loop = {
                 let mut seen = std::collections::HashSet::new();

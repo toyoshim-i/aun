@@ -158,7 +158,7 @@ Backends run per-function peephole passes in parallel over `aun-ir::lir_opt`'s s
 
 1. **`local::run_pass`**: Z80 local idioms (`ld r, r`, `cp 0` -> `or a`, `ld a, 0` -> `xor a`, `inc/dec (ix+d)`, `inc/dec (hl)`, `call f; ret` -> `jp f`).
 2. **`reg_cache::eliminate_redundant_reg_reloads`**: CFG-aware `RegCache` tracking `(0xXXXX)` and `(ix + d)` across forward-DAG edges via predecessor intersection.
-3. **`spill` & `hal_cleanups` / `hal_cleanups_ext` / `hal_cleanups_742`**: Dead private/single-block scratch DCE, `BC` & LIFO `PUSH/POP` spill promotion, `IY`/`IX` cursor demotion to `HL` (including `push hl; call; pop hl` when smaller), loop-invariant private-RAM byte hoisting, and outer-loop `IX`/`IY` cursor preservation.
+3. **`spill` & `hal_cleanups`**: Dead private/single-block scratch DCE, `BC` & LIFO `PUSH/POP` spill promotion, `IY`/`IX` cursor demotion to `HL` (including `push hl; call; pop hl` when smaller), loop-invariant private-RAM byte hoisting, and outer-loop `IX`/`IY` cursor preservation.
 4. **`loop_hl` / `loop_ldir` / `pair_copy`**: Keeps `ldir`/`ldi` row cursors in `HL`, hoists invariant counts, and eliminates redundant unbias/rebias joins.
 5. **`cfg::optimize_cfg`**: Typed tail merging, pure-return branch rewriting, unreachable-block removal, identical-block deduplication, label stripping, branch inversion, and JP threading.
 

@@ -486,8 +486,6 @@ impl VmirCostProbe {
     ) -> Option<ProbeComparison> {
         let func = &program.functions[fi];
         let sym = z80_sym(&func.name);
-        let size_mode =
-            program.fn_opt_goal(func.id) == OptGoal::Size && func.cycle_budget.is_none();
 
         // 1. Emit & peephole-optimize Legacy LIR (single function only, zero callee stubs).
         let (fn_layout, legacy_frame_bytes, legacy_priv, legacy_sb, legacy_no_bc) =
@@ -508,7 +506,6 @@ impl VmirCostProbe {
             &legacy_sb,
             &legacy_no_bc,
             Some(&self.remat_info),
-            size_mode,
             Arc::clone(&full_summaries),
             need_summary,
         );
@@ -526,7 +523,6 @@ impl VmirCostProbe {
             fi,
             func,
             &sym,
-            size_mode,
             compiled,
             full_summaries,
             need_summary,
@@ -571,8 +567,6 @@ impl VmirCostProbe {
     ) -> Option<VmirProbeResult> {
         let func = &program.functions[fi];
         let sym = z80_sym(&func.name);
-        let size_mode =
-            program.fn_opt_goal(func.id) == OptGoal::Size && func.cycle_budget.is_none();
         self.emit_and_measure_vmir(
             program,
             analysis,
@@ -580,7 +574,6 @@ impl VmirCostProbe {
             fi,
             func,
             &sym,
-            size_mode,
             compiled,
             full_summaries,
             need_summary,
@@ -596,7 +589,6 @@ impl VmirCostProbe {
         fn_idx: usize,
         func: &aun_ir::IrFunction,
         sym: &str,
-        size_mode: bool,
         compiled: &VmirCompiledFn,
         full_summaries: Arc<ModuleCalleeSummaries>,
         need_summary: bool,
@@ -675,7 +667,6 @@ impl VmirCostProbe {
             &empty_sb,
             &vmir_no_bc,
             Some(&self.remat_info),
-            size_mode,
             full_summaries,
             need_summary,
         );

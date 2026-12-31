@@ -1,7 +1,7 @@
 //! Shared inter-procedural callee summaries and per-chunk analysis context for Z80 peepholes.
 //!
 //! Consolidates the whole-module callee summaries (previously split across `size_peep.rs` and
-//! `hal_cleanups_ext.rs`) and caches per-chunk `RuleKind` views, function spans, and Uchiguri
+//! `hal_cleanups`) and caches per-chunk `RuleKind` views, function spans, and Uchiguri
 //! base resolution in [`PeepholeFnContext`] so passes avoid repeated `rule_view` / span scans.
 
 use std::cell::RefCell;

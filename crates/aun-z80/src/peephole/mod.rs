@@ -18,10 +18,9 @@ mod fn_cache;
 pub(crate) use fn_cache::Stage1FnCache;
 mod global_reload;
 mod hal_cleanups;
-mod hal_cleanups_742;
-mod hal_cleanups_ext;
 mod isr_dedup;
 mod late_peep;
+mod ldir_stride;
 pub(crate) use isr_dedup::{fold_identical_isr_clones, prune_unused_isr_main_saves};
 mod view;
 pub(crate) use view::instruction_view;
@@ -41,16 +40,18 @@ mod loop_hl;
 mod loop_ldir;
 mod loop_shift_ptr;
 mod loop_u8_spill;
+mod mem_rmw;
 mod opt_wave;
-mod opt_wave_ext;
 mod pair_copy;
+mod param_spill_sink;
+mod push_af_elim;
 mod ram_roundtrip;
 mod reg_cache;
 mod shrink_wrap;
 mod size_peep;
-mod size_peep_ext;
-mod size_peep_ext2;
+mod size_rules;
 mod spill;
+mod static_copy;
 #[cfg(test)]
 mod tests;
 
@@ -351,7 +352,6 @@ pub(crate) fn optimize_single_fn_for_probe(
     fn_sb_ranges: &HashMap<String, (u16, u16)>,
     no_bc_fns: &HashSet<String>,
     remat_info: Option<&crate::analysis::RematProgramInfo>,
-    size_mode: bool,
     full_summaries: std::sync::Arc<ModuleCalleeSummaries>,
     need_summary: bool,
 ) -> (LirEmission, Option<SingleFnSummary>) {
@@ -373,9 +373,9 @@ pub(crate) fn optimize_single_fn_for_probe(
         let summary = need_summary
             .then(|| context::summarize_single_fn(&stage1, fn_private_ranges, &full_summaries));
         let mut out = context::with_module_callee_summaries(full_summaries, || {
-            optimize_chunk_inter(stage1.into(), fn_private_ranges, no_bc_fns, size_mode)
+            optimize_chunk_inter(stage1.into(), fn_private_ranges, no_bc_fns)
         });
-        size_peep_ext2::forward_spilled_reg_reloads(&mut out);
+        size_rules::forward_spilled_reg_reloads(&mut out);
         for line in &mut out {
             line.strip_asm_begin_annotations();
         }
@@ -569,8 +569,8 @@ fn optimize_lines(
                 None,
             )
         };
-        let mut out = optimize_chunk_inter(stage1.into(), fn_private_ranges, no_bc_fns, size_mode);
-        size_peep_ext2::forward_spilled_reg_reloads(&mut out);
+        let mut out = optimize_chunk_inter(stage1.into(), fn_private_ranges, no_bc_fns);
+        size_rules::forward_spilled_reg_reloads(&mut out);
         for line in &mut out {
             line.strip_asm_begin_annotations();
         }
@@ -729,7 +729,7 @@ fn optimize_lines(
             };
             let mut opt =
                 context::with_module_callee_summaries(hal_callee_summaries.clone(), || {
-                    optimize_chunk_inter(chunk.into(), fn_private_ranges, no_bc_fns, size_mode)
+                    optimize_chunk_inter(chunk.into(), fn_private_ranges, no_bc_fns)
                 });
             if prepended_equ
                 && opt.first().is_some_and(
@@ -748,7 +748,7 @@ fn optimize_lines(
         fn_sb_ranges,
         no_bc_fns,
     );
-    size_peep_ext2::forward_spilled_reg_reloads(&mut out);
+    size_rules::forward_spilled_reg_reloads(&mut out);
     for line in &mut out {
         line.strip_asm_begin_annotations();
     }
@@ -1035,7 +1035,7 @@ fn optimize_chunk_intra(
         };
         let (next3b, changed3b2) = opt_wave::sink_a_past_push_pop_af(&next3b);
         let (next3b, changed3b4) =
-            opt_wave_ext::sink_entry_param_spills_past_early_return(&next3b, fn_private_ranges);
+            param_spill_sink::sink_entry_param_spills_past_early_return(&next3b, fn_private_ranges);
         let (next3c, changed3c) = if fn_private_ranges.is_empty() {
             (next3b, false)
         } else {
@@ -1048,10 +1048,9 @@ fn optimize_chunk_intra(
         };
         let (next4, changed4) = size_peep::optimize_bcd_direct_branch(&next3d);
         let (next4b, changed4b) = size_peep::optimize_z80_size_peepholes(&next4);
-        let (next4c, changed4c) = size_peep_ext::optimize_z80_size_peepholes_ext(&next4b);
-        let (next4d, changed4d) =
-            size_peep_ext2::optimize_z80_size_peepholes_ext2(&next4c, multi_fn_ram_syms);
-        let (next4d2, changed4d2) = size_peep_ext2::coalesce_pop_push_pairs(&next4d);
+        let (next4c, changed4c) = size_rules::run_slot_rules(&next4b);
+        let (next4d, changed4d) = size_rules::run_line_rules(&next4c, multi_fn_ram_syms);
+        let (next4d2, changed4d2) = size_rules::coalesce_pop_push_pairs(&next4d);
         let (next4e, changed4e) = optimize_pair_copies(&next4d2);
         let next4e = if changed2c || changed4b || changed4c || changed4d {
             hal_cleanups::elide_redundant_reg_copies(&next4e)
@@ -1060,7 +1059,7 @@ fn optimize_chunk_intra(
         };
         let (next4f, changed4f) = global_reload::cache_duplicate_ld_a_mem(&next4e, no_bc_fns);
         let (next4g, changed4g) = shrink_wrap::shrink_wrap_cold_push_pop_ix(&next4f);
-        let (next4h, changed4h) = hal_cleanups_ext::sink_sat16_store_above_zero_join(&next4g);
+        let (next4h, changed4h) = hal_cleanups::sink_sat16_store_above_zero_join(&next4g);
         let (next5, changed5) = optimize_cfg(&next4h);
         lines = next5;
         if !changed1
@@ -1117,12 +1116,12 @@ fn optimize_chunk_intra(
     if intra_feat.has_backedge {
         lines = hoist_loop_invariant_ix_iy_stride_de(&lines, fn_private_ranges);
     }
-    let (lines, _) = opt_wave_ext::fold_mem_inc_dec_to_hl(&lines);
-    let (lines, _) = opt_wave_ext::coalesce_adjacent_static_copies(&lines);
-    let lines = size_peep_ext2::fold_adjacent_hl_sym_addrs_final(&lines);
+    let (lines, _) = mem_rmw::fold_mem_inc_dec_to_hl(&lines);
+    let (lines, _) = static_copy::coalesce_adjacent_static_copies(&lines);
+    let lines = size_rules::fold_adjacent_hl_sym_addrs_final(&lines);
     let (lines, _) = size_peep::share_hl_static_base(&lines);
-    let (lines, _) = opt_wave_ext::fold_mem_inc_dec_to_hl(&lines);
-    let (lines, _) = opt_wave_ext::eliminate_push_pop_af_via_hl_or_reg(&lines, no_bc_fns);
+    let (lines, _) = mem_rmw::fold_mem_inc_dec_to_hl(&lines);
+    let (lines, _) = push_af_elim::eliminate_push_pop_af_via_hl_or_reg(&lines, no_bc_fns);
     let (lines, _) = opt_wave::walk_ram_arg_loads_via_hl(&lines);
     let (lines, _) = opt_wave::reorder_u8_table_idx_de_first(&lines);
     lines.into_vec()
@@ -1132,7 +1131,6 @@ fn optimize_chunk_inter(
     mut lines: LineBuffer,
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
     no_bc_fns: &HashSet<String>,
-    size_mode: bool,
 ) -> Vec<LirLine> {
     let feat = context::ChunkFeatures::scan(&lines);
     if feat.has_backedge {
@@ -1173,7 +1171,7 @@ fn optimize_chunk_inter(
     if feat.has_backedge {
         lines = loop_djnz::continue_hl_across_djnz_loops(&lines, fn_private_ranges);
     }
-    lines = hal_cleanups::cleanup_hal_leftovers(&lines, fn_private_ranges, no_bc_fns, size_mode);
+    lines = hal_cleanups::cleanup_hal_leftovers(&lines, fn_private_ranges, no_bc_fns);
     lines = hal_cleanups::fuse_zero_tests_and_const_sub16(&lines);
     if feat.has_backedge {
         lines = loop_u8_spill::promote_djnz_u8_spills_to_regs(&lines, fn_private_ranges, no_bc_fns);

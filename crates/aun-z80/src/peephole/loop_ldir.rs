@@ -5,11 +5,11 @@
 
 use super::buffer::LineBuffer;
 use super::context::sym_overlaps_word;
-use super::hal_cleanups_ext::{
+use super::index_copy::{collect_fn_spans, is_dead_at};
+use super::ldir_stride::{
     emit_ldir_const_adj_inline, emit_ldir_hoisted_const_adj_preheader,
     emit_ldir_hoisted_u8_adj_preheader, is_ldir_stride_slot_eq_u8_w, u8_adj_fits_in_byte,
 };
-use super::index_copy::{collect_fn_spans, is_dead_at};
 use super::loop_djnz::{
     PostLdirSink, find_a_u8_mem_before_ldir, find_pushed_dst_before_ldir,
     is_de_and_flags_dead_after_ldir, match_shared_post_ldir_sinks,

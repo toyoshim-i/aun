@@ -6,7 +6,7 @@ use super::{RuleKind, is_intra_fn_label};
 use crate::lir::{ControlFlow, FlagSet, LirInst, LirItem, LirLine, LirRegion, Reg8, Reg16, RegSet};
 
 /// Optional interprocedural callee summaries supplied by passes that scan whole-module
-/// call targets (`hal_cleanups_ext`, `hal_cleanups_742`).
+/// call targets (`hal_cleanups`).
 #[derive(Clone, Copy, Default)]
 pub(super) struct CalleeLiveness<'a> {
     pub fn_clobbers: Option<&'a HashMap<&'a str, RegSet>>,
