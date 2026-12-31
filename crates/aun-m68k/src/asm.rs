@@ -617,23 +617,34 @@ fn branch_cond(base: &str) -> Option<u16> {
 }
 
 fn scc_cond(base: &str) -> Option<u16> {
+    condition(base.strip_prefix('S')?)
+}
+
+fn dbcc_cond(base: &str) -> Option<u16> {
+    if base == "DBRA" {
+        return Some(1);
+    }
+    condition(base.strip_prefix("DB")?)
+}
+
+fn condition(base: &str) -> Option<u16> {
     Some(match base {
-        "ST" => 0x0,
-        "SF" => 0x1,
-        "SHI" => 0x2,
-        "SLS" => 0x3,
-        "SCC" | "SHS" => 0x4,
-        "SCS" | "SLO" => 0x5,
-        "SNE" => 0x6,
-        "SEQ" => 0x7,
-        "SVC" => 0x8,
-        "SVS" => 0x9,
-        "SPL" => 0xA,
-        "SMI" => 0xB,
-        "SGE" => 0xC,
-        "SLT" => 0xD,
-        "SGT" => 0xE,
-        "SLE" => 0xF,
+        "T" => 0x0,
+        "F" => 0x1,
+        "HI" => 0x2,
+        "LS" => 0x3,
+        "CC" | "HS" => 0x4,
+        "CS" | "LO" => 0x5,
+        "NE" => 0x6,
+        "EQ" => 0x7,
+        "VC" => 0x8,
+        "VS" => 0x9,
+        "PL" => 0xA,
+        "MI" => 0xB,
+        "GE" => 0xC,
+        "LT" => 0xD,
+        "GT" => 0xE,
+        "LE" => 0xF,
         _ => return None,
     })
 }
@@ -657,7 +668,7 @@ fn pc_lea_target<'a>(
 
 fn branch_target_operand<'a>(mnem: &str, ops: &'a [String]) -> Option<&'a str> {
     let (base, _) = split_branch_mnem(mnem);
-    if matches!(base, "DBRA" | "DBF") {
+    if dbcc_cond(base).is_some() {
         ops.get(1).map(String::as_str)
     } else if branch_cond(base).is_some() {
         ops.first().map(String::as_str)
@@ -668,7 +679,7 @@ fn branch_target_operand<'a>(mnem: &str, ops: &'a [String]) -> Option<&'a str> {
 
 fn initial_branch_size(mnem: &str) -> BranchSize {
     let (base, explicit) = split_branch_mnem(mnem);
-    if matches!(base, "DBRA" | "DBF") {
+    if dbcc_cond(base).is_some() {
         return BranchSize::Word;
     }
     if branch_cond(base).is_some() {
@@ -1064,20 +1075,21 @@ fn encode_inst(
                 return Err(format!("unsupported {base} count `{o0}`"));
             }
         }
-        "DBRA" | "DBF" => {
-            let dn = parse_dreg(o0).ok_or_else(|| format!("DBRA requires Dn, got `{o0}`"))?;
+        _ if dbcc_cond(base).is_some() => {
+            let opcode = 0x50C8 | (dbcc_cond(base).unwrap() << 8);
+            let dn = parse_dreg(o0).ok_or_else(|| format!("{base} requires Dn, got `{o0}`"))?;
             if branch_sz == BranchSize::Long {
                 // dbra dn, +4 ; bra.s +6 ; jmp target.L (12 bytes, relocatable in .X)
                 let (addr, is_reloc) = if pass2 {
                     let target = eval_expr_opt(o1, pc, syms)
-                        .ok_or_else(|| format!("cannot resolve DBRA target `{o1}`"))?
+                        .ok_or_else(|| format!("cannot resolve {base} target `{o1}`"))?
                         as u32;
                     let r = expr_is_relocatable(o1, reloc_syms)?;
                     (target, r)
                 } else {
                     (0, false)
                 };
-                w.push(0x51C8 | dn);
+                w.push(opcode | dn);
                 w.push(0x0004);
                 w.push(0x6006);
                 w.push(0x4EF9);
@@ -1092,16 +1104,18 @@ fn encode_inst(
             } else {
                 let disp = if pass2 {
                     let target = eval_expr_opt(o1, pc, syms)
-                        .ok_or_else(|| format!("cannot resolve DBRA target `{o1}`"))?;
+                        .ok_or_else(|| format!("cannot resolve {base} target `{o1}`"))?;
                     let d = target - (pc as i64 + 2);
                     if !(-32768..=32767).contains(&d) {
-                        return Err(format!("DBRA target `{o1}` out of 16-bit range (disp={d})"));
+                        return Err(format!(
+                            "{base} target `{o1}` out of 16-bit range (disp={d})"
+                        ));
                     }
                     d as i16 as u16
                 } else {
                     0
                 };
-                w.push(0x51C8 | dn);
+                w.push(opcode | dn);
                 w.push(disp);
             }
         }
@@ -1574,6 +1588,27 @@ mod tests {
             target_addr
         );
         assert!(out.warnings.is_empty());
+    }
+
+    #[test]
+    fn dbcc_encodes_all_conditions_and_aliases() {
+        for (cc, name) in "t f hi ls cc cs ne eq vc vs pl mi ge lt gt le"
+            .split_whitespace()
+            .enumerate()
+            .chain([(1, "ra"), (4, "hs"), (5, "lo")])
+        {
+            let src = format!("again:\n    db{name} d2, again\n");
+            let out = assemble_m68k(&src, 0, 0xffff, None).unwrap();
+            assert_eq!(out.bin, [0x50 | cc as u8, 0xca, 0xff, 0xfe], "{name}");
+        }
+        let out = assemble_m68k(
+            "    dbeq d3, far\n    .res 36000\nfar:\n    rts",
+            0,
+            0xffff,
+            None,
+        )
+        .unwrap();
+        assert_eq!(&out.bin[..4], &[0x57, 0xcb, 0, 4]);
     }
 
     #[test]
