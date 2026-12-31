@@ -210,7 +210,8 @@ pub fn compute_region_top_symbols(
         };
         match by_addr.get(&addr) {
             Some((prev_name, prev_kind)) => {
-                if (prio(kind), name.len()) < (prio(prev_kind), prev_name.len()) {
+                // The name last: `syms` has no fixed order.
+                if (prio(kind), name.len(), name) < (prio(prev_kind), prev_name.len(), prev_name) {
                     by_addr.insert(addr, (name.clone(), kind));
                 }
             }
@@ -792,6 +793,19 @@ pub fn format_memory_report_full(report: &MemoryReport, full: bool) -> String {
 mod tests {
     use super::*;
     use crate::{CompileOptions, compile_z80_with_options};
+
+    #[test]
+    fn region_symbols_choose_the_same_alias_in_any_map_order() {
+        let none = HashSet::new();
+        for _ in 0..32 {
+            let syms: HashMap<String, u16> = (0..8)
+                .map(|i| (format!("__aun_tr_m0_f{i}"), 0x0100))
+                .collect();
+            let got = compute_region_top_symbols(0x0100, 16, &syms, &none, &none, &[], 8);
+            assert_eq!(got.len(), 1);
+            assert_eq!(got[0].name, "__aun_tr_m0_f0");
+        }
+    }
 
     #[test]
     fn overlay_overflow_emits_facts_only_summary_and_memory_report_completes() {
