@@ -49,3 +49,19 @@ category: guide
   - Enters in Human68k user mode (no `$000000` vector table, no privileged `ori.w #$0700, sr`, preserves Human68k's stack pointer), zeroes `.bss`, calls `main`, and exits via DOS `_EXIT` (`$FF00`, or `_EXIT2` `$FF4C` when `main` returns an integer or on panic/assert failure).
   - Fixed MMIO addresses (`@ 0xE80000`, `@ 0xC00000`, etc.) are never added to the relocation table.
 - Built-in lightweight 68000 VM (`crates/aun-m68k/tests/support/m68k_vm.rs`) enforces even alignment on every 16/32-bit memory access and verifies both Mega Drive ROM execution and relocated Human68k `.X` execution under `cargo test -p aun-m68k`.
+
+## 4. Bundled m68k / X68000 Thin Wrapper Libraries (`lib/m68k/`)
+
+Reusable low-level `.aun` thin wrappers live under `lib/m68k/`:
+
+- `lib/m68k/mem.aun`: Direct 68000 raw-address reads and writes (`read_{u,i}{8,16,32}`, `write_{u,i}{8,16,32}`) for runtime 32-bit pointers (e.g., OS-provided buffers or dynamically discovered structures).
+- `lib/m68k/x68k/dos.aun`: Thin F-Line (`$FFxx`) wrappers for Sharp X68000 Human68k DOS calls (`_EXIT`, `_EXIT2`, `_PUTCHAR`, `_PRINT`, `_SUPER`, `_INTVCS`, `_INTVCG`, `_CHDIR`, `_OPEN`, `_CLOSE`, `_READ`, `_WRITE`, `_SEEK`, `_CURDIR`, `_FILES`, `_NFILES`, `_GETPDB`).
+- `lib/m68k/x68k/iocs.aun`: Thin `TRAP #15` wrappers for X68000 IOCS calls (`_B_KEYINP`, `_B_KEYSNS`, `_BITSNS`, `_CRTMOD`, `_B_CURON`, `_B_CUROFF`, `_JOYGET`, `_VDISPST`, `_ONTIME`, `_G_CLR_ON`).
+
+Projects can pull the tree into a local module with `include!`:
+
+```rust
+mod m68k {
+    include!("../third_party/aun/lib/m68k/mod.aun");
+}
+```
