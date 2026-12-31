@@ -109,7 +109,18 @@ pub fn main() -> u16 {{
     let _vd: i32 = iocs::vdispst(h_isr.addr(), 0x0001u16);
     let _ot: u32 = iocs::ontime();
     iocs::g_clr_on();
+    let _old_iocs_v: u32 = iocs::b_intvcs(0x0045u16, h_isr.addr());
     let _ssp_iocs = iocs::b_super(0x12345678u32);
+    iocs::s_reset();
+    let _s1: i32 = iocs::s_select(4u32);
+    let _s3: i32 = iocs::s_cmdout(6u32, base);
+    let _s4: i32 = iocs::s_datain(64u32, base);
+    let _s5: i32 = iocs::s_dataout(64u32, base);
+    let _s6: i32 = iocs::s_stsin(base);
+    let _s7: i32 = iocs::s_msgin(base);
+    let _s9: i32 = iocs::s_phase();
+    let _s11: i32 = iocs::s_dataini(18u32, base);
+    let _s32: i32 = iocs::s_inquiry(36u32, 4u32, base);
 
     // 3. Human68k DOS thin wrappers (F-Line $FFxx)
     let msg_ptr: u32 = addr_of(MSG[0u16]) as u32;
@@ -130,6 +141,7 @@ pub fn main() -> u16 {{
     let _gd: i32 = dos::curdir(0u16, base);
     let _fl: i32 = dos::files(base, msg_ptr, 0x30u16);
     let _nf: i32 = dos::nfiles(base);
+    let _mf: i32 = dos::mfree(base);
 
     dos::exit2(42u16);
     0u16
@@ -166,25 +178,29 @@ pub fn main() -> u16 {{
         assert_eq!(
             iocs_fns,
             vec![
-                0x00, 0x01, 0x04, 0x10, 0x1E, 0x1F, 0x3B, 0x6C, 0x7F, 0x90, 0x81
+                0x00, 0x01, 0x04, 0x10, 0x1E, 0x1F, 0x3B, 0x6C, 0x7F, 0x90, 0x80, 0x81, 0xF5, 0xF5,
+                0xF5, 0xF5, 0xF5, 0xF5, 0xF5, 0xF5, 0xF5, 0xF5,
             ]
         );
         assert_eq!(vm.x68k_iocs_calls[2], (0x04, 5));
         assert_eq!(vm.x68k_iocs_calls[3], (0x10, 0x000C));
         assert_eq!(vm.x68k_iocs_calls[6], (0x3B, 1));
         assert_eq!(vm.x68k_iocs_calls[7], (0x6C, 0x0001));
-
-        assert_eq!(vm.x68k_iocs_calls[10], (0x81, 0x12345678));
+        assert_eq!(vm.x68k_iocs_calls[10], (0x80, 0x0045));
+        assert_eq!(vm.x68k_iocs_calls[11], (0x81, 0x12345678));
+        let scsi_subs: Vec<u32> = vm.x68k_iocs_calls[12..].iter().map(|&(_, s)| s).collect();
+        assert_eq!(scsi_subs, vec![0, 1, 3, 4, 5, 6, 7, 9, 11, 32]);
         assert_eq!(vm.x68k_dos_calls[2].1, 0);
         let dos_ops: Vec<u16> = vm.x68k_dos_calls.iter().map(|&(op, _, _)| op).collect();
         assert_eq!(
             dos_ops,
             vec![
                 0xFF51, 0xFF02, 0xFF0C, 0xFF09, 0xFF20, 0xFF25, 0xFF35, 0xFF3B, 0xFF3D, 0xFF3F,
-                0xFF40, 0xFF42, 0xFF3E, 0xFF47, 0xFF4E, 0xFF4F,
+                0xFF40, 0xFF42, 0xFF3E, 0xFF47, 0xFF4E, 0xFF4F, 0xFF49,
             ]
         );
         let expected_isr = load_base + out.symbols["__fn_dummy_isr"];
+        assert_eq!(vm.x68k_vectors.get(&0x45), Some(&expected_isr));
         assert_eq!(vm.x68k_vectors.get(&0x46), Some(&expected_isr));
     }
 }
@@ -223,4 +239,40 @@ pub fn main() {{
     let mut vm = M68kVm::new();
     vm.load_x68k_x(x, 0x0004_2000).expect("load .X");
     assert_eq!(vm.run(100_000), StopReason::DosExit(0));
+}
+
+#[test]
+fn m68k_lib_dos_keeppr() {
+    let lib_mod = lib_m68k_mod_path();
+    let src = format!(
+        r#"
+target x68000 : m68k {{
+    space Ram @ 0x000000..0x1FFFFF;
+    stack UserStack @ 0x000000..0x003FFF;
+}}
+
+mod m68k {{
+    include!("{lib_mod}");
+}}
+
+pub fn main() {{
+    m68k::x68k::dos::keeppr(0x0000_1234u32, 0u16);
+}}
+"#
+    );
+    let tmp_path =
+        std::env::temp_dir().join(format!("aun_m68k_lib_keeppr_{}.aun", std::process::id()));
+    std::fs::write(&tmp_path, src).expect("write temp keeppr .aun file");
+    let _cleanup = TempFile(tmp_path.clone());
+
+    let (_src, prog) = aun_front::compile_file(&tmp_path).expect("front-end compile dos::keeppr");
+    let mut opts = CompileOptions::release();
+    opts.x68k_exec = true;
+    opts.code_origin = 0;
+    let out = compile_m68k(&prog, opts).expect("compile dos::keeppr");
+    let x = out.x68k_x.as_ref().expect("x68k_x output");
+
+    let mut vm = M68kVm::new();
+    vm.load_x68k_x(x, 0x0004_2000).expect("load .X");
+    assert_eq!(vm.run(100_000), StopReason::DosKeeppr(0x1234, 0));
 }

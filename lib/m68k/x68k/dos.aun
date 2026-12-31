@@ -249,3 +249,29 @@ pub fn kflush(mode: u16) {
         );
     }
 }
+
+// _KEEPPR ($FF31): terminate and stay resident with `size` bytes and exit `code`.
+pub fn keeppr(size: u32, code: u16) {
+    unsafe {
+        asm!(
+            "move.w d2, -(sp)\nmove.l d1, -(sp)\n.word $FF31",
+            in("d1") size,
+            in("d2") code,
+            clobbers(d0, d1, d2)
+        );
+    }
+}
+
+// _MFREE ($FF49): release an allocated or resident memory block at `mem_ptr`.
+pub fn mfree(mem_ptr: u32) -> i32 {
+    let mut ret: i32 = 0i32;
+    unsafe {
+        asm!(
+            "move.l d1, -(sp)\n.word $FF49\naddq.l #4, sp",
+            in("d1") mem_ptr,
+            out("d0") ret,
+            clobbers(d1)
+        );
+    }
+    ret
+}

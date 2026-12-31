@@ -141,6 +141,23 @@ pub fn g_clr_on() {
     }
 }
 
+// _B_INTVCS ($80): set interrupt vector `vec` to `handler`, returning previous handler.
+pub fn b_intvcs(vec: u16, handler: u32) -> u32 {
+    let v: u32 = vec as u32;
+    let mut old: u32 = 0u32;
+    unsafe {
+        asm!(
+            "trap #15",
+            in("d0") 0x80u32,
+            in("d1") v,
+            in("a1") handler,
+            out("d0") old,
+            clobbers(a0, a1, d1)
+        );
+    }
+    old
+}
+
 // _B_SUPER ($81): pass zero to enter supervisor mode, or the saved SSP to leave.
 pub fn b_super(ssp: u32) -> i32 {
     let mut ret: i32 = 0i32;
@@ -151,6 +168,169 @@ pub fn b_super(ssp: u32) -> i32 {
             in("a1") ssp,
             out("d0") ret,
             clobbers(a0, a1)
+        );
+    }
+    ret
+}
+
+// _SCSIDRV ($F5) subfunctions: X68000 SCSI BIOS IOCS wrappers.
+
+// _S_RESET ($F5, d1=0): reset the SCSI bus.
+pub fn s_reset() {
+    unsafe {
+        asm!(
+            "trap #15",
+            in("d0") 0xF5u32,
+            in("d1") 0u32,
+            clobbers(a0, d0, d1)
+        );
+    }
+}
+
+// _S_SELECT ($F5, d1=1): arbitrate and select SCSI target ID (0..7).
+pub fn s_select(scsi_id: u32) -> i32 {
+    let mut ret: i32 = 0i32;
+    unsafe {
+        asm!(
+            "trap #15",
+            in("d0") 0xF5u32,
+            in("d1") 1u32,
+            in("d4") scsi_id,
+            out("d0") ret,
+            clobbers(a0, d1, d4)
+        );
+    }
+    ret
+}
+
+// _S_CMDOUT ($F5, d1=3): send `size`-byte SCSI CDB at `cmd_ptr`.
+pub fn s_cmdout(size: u32, cmd_ptr: u32) -> i32 {
+    let mut ret: i32 = 0i32;
+    unsafe {
+        asm!(
+            "trap #15",
+            in("d0") 0xF5u32,
+            in("d1") 3u32,
+            in("d3") size,
+            in("a1") cmd_ptr,
+            out("d0") ret,
+            clobbers(a0, a1, d1, d3)
+        );
+    }
+    ret
+}
+
+// _S_DATAIN ($F5, d1=4): receive `size` bytes into `buf_ptr` (DMA).
+pub fn s_datain(size: u32, buf_ptr: u32) -> i32 {
+    let mut ret: i32 = 0i32;
+    unsafe {
+        asm!(
+            "trap #15",
+            in("d0") 0xF5u32,
+            in("d1") 4u32,
+            in("d3") size,
+            in("a1") buf_ptr,
+            out("d0") ret,
+            clobbers(a0, a1, d1, d3)
+        );
+    }
+    ret
+}
+
+// _S_DATAOUT ($F5, d1=5): send `size` bytes from `buf_ptr` (DMA).
+pub fn s_dataout(size: u32, buf_ptr: u32) -> i32 {
+    let mut ret: i32 = 0i32;
+    unsafe {
+        asm!(
+            "trap #15",
+            in("d0") 0xF5u32,
+            in("d1") 5u32,
+            in("d3") size,
+            in("a1") buf_ptr,
+            out("d0") ret,
+            clobbers(a0, a1, d1, d3)
+        );
+    }
+    ret
+}
+
+// _S_STSIN ($F5, d1=6): read status byte into `sts_ptr`.
+pub fn s_stsin(sts_ptr: u32) -> i32 {
+    let mut ret: i32 = 0i32;
+    unsafe {
+        asm!(
+            "trap #15",
+            in("d0") 0xF5u32,
+            in("d1") 6u32,
+            in("a1") sts_ptr,
+            out("d0") ret,
+            clobbers(a0, a1, d1)
+        );
+    }
+    ret
+}
+
+// _S_MSGIN ($F5, d1=7): read message byte into `msg_ptr`.
+pub fn s_msgin(msg_ptr: u32) -> i32 {
+    let mut ret: i32 = 0i32;
+    unsafe {
+        asm!(
+            "trap #15",
+            in("d0") 0xF5u32,
+            in("d1") 7u32,
+            in("a1") msg_ptr,
+            out("d0") ret,
+            clobbers(a0, a1, d1)
+        );
+    }
+    ret
+}
+
+// _S_PHASE ($F5, d1=9): query current SCSI bus phase (0 = bus free).
+pub fn s_phase() -> i32 {
+    let mut ret: i32 = 0i32;
+    unsafe {
+        asm!(
+            "trap #15",
+            in("d0") 0xF5u32,
+            in("d1") 9u32,
+            out("d0") ret,
+            clobbers(a0, d1)
+        );
+    }
+    ret
+}
+
+// _S_DATAINI ($F5, d1=11): receive `size` bytes into `buf_ptr` (non-DMA / PIO).
+pub fn s_dataini(size: u32, buf_ptr: u32) -> i32 {
+    let mut ret: i32 = 0i32;
+    unsafe {
+        asm!(
+            "trap #15",
+            in("d0") 0xF5u32,
+            in("d1") 11u32,
+            in("d3") size,
+            in("a1") buf_ptr,
+            out("d0") ret,
+            clobbers(a0, a1, d1, d3)
+        );
+    }
+    ret
+}
+
+// _S_INQUIRY ($F5, d1=32): issue SCSI INQUIRY for `scsi_id` into `buf_ptr` (`size` bytes).
+pub fn s_inquiry(size: u32, scsi_id: u32, buf_ptr: u32) -> i32 {
+    let mut ret: i32 = 0i32;
+    unsafe {
+        asm!(
+            "trap #15",
+            in("d0") 0xF5u32,
+            in("d1") 32u32,
+            in("d3") size,
+            in("d4") scsi_id,
+            in("a1") buf_ptr,
+            out("d0") ret,
+            clobbers(a0, a1, d1, d3, d4)
         );
     }
     ret

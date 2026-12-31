@@ -14,6 +14,7 @@ const FLAG_X: u16 = 0x0010;
 pub enum StopReason {
     HaltLoop(u32),
     DosExit(u16),
+    DosKeeppr(u32, u16),
     CycleLimit,
 }
 
@@ -738,7 +739,26 @@ impl M68kVm {
                             self.d[1]
                         };
                         self.x68k_iocs_calls.push((func_no, arg1));
-                        self.d[0] = ((func_no & 0xFFFF) << 16) | (arg1 & 0xFFFF);
+                        if func_no == 0x80 {
+                            let old = self
+                                .x68k_vectors
+                                .insert((self.d[1] & 0xFFFF) as u16, self.a[1])
+                                .unwrap_or(0);
+                            self.d[0] = old;
+                        } else {
+                            self.d[0] = ((func_no & 0xFFFF) << 16) | (arg1 & 0xFFFF);
+                        }
+                        continue;
+                    }
+                    if self.x68k_base != 0
+                        && let Some(&handler) = self.x68k_vectors.get(&(0x20 + vec))
+                    {
+                        let ret_pc = self.pc;
+                        let ret_sr = self.sr;
+                        self.push32(ret_pc);
+                        self.push16(ret_sr);
+                        self.sr |= 0x2000;
+                        self.pc = handler;
                         continue;
                     }
                     panic!("unhandled TRAP #{vec} at 0x{start_pc:06X}");
@@ -1103,6 +1123,12 @@ impl M68kVm {
             if top4 == 0xF && (op & 0xFF00) == 0xFF00 && self.x68k_base != 0 {
                 match op {
                     0xFF00 => return StopReason::DosExit(0),
+                    0xFF31 => {
+                        // _KEEPPR: -(sp) = code.W, -(sp) = size.L
+                        let size = self.read32(self.a[7]);
+                        let code = self.read16(self.a[7] + 4);
+                        return StopReason::DosKeeppr(size, code);
+                    }
                     0xFF4C => {
                         let code = self.read16(self.a[7]);
                         return StopReason::DosExit(code);

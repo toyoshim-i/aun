@@ -55,8 +55,8 @@ category: guide
 Reusable low-level `.aun` thin wrappers live under `lib/m68k/`:
 
 - `lib/m68k/mem.aun`: Direct 68000 raw-address reads and writes (`read_{u,i}{8,16,32}`, `write_{u,i}{8,16,32}`) for runtime 32-bit pointers (e.g., OS-provided buffers or dynamically discovered structures).
-- `lib/m68k/x68k/dos.aun`: Thin F-Line (`$FFxx`) wrappers for Sharp X68000 Human68k DOS calls (`_EXIT`, `_EXIT2`, `_KFLUSH`, `_PUTCHAR`, `_PRINT`, `_SUPER`, `_INTVCS`, `_INTVCG`, `_CHDIR`, `_OPEN`, `_CLOSE`, `_READ`, `_WRITE`, `_SEEK`, `_CURDIR`, `_FILES`, `_NFILES`, `_GETPDB`).
-- `lib/m68k/x68k/iocs.aun`: Thin `TRAP #15` wrappers for X68000 IOCS calls (`_B_SUPER`, `_B_KEYINP`, `_B_KEYSNS`, `_BITSNS`, `_CRTMOD`, `_B_CURON`, `_B_CUROFF`, `_JOYGET`, `_VDISPST`, `_ONTIME`, `_G_CLR_ON`).
+- `lib/m68k/x68k/dos.aun`: Thin F-Line (`$FFxx`) wrappers for Sharp X68000 Human68k DOS calls (`_EXIT`, `_EXIT2`, `_KFLUSH`, `_PUTCHAR`, `_PRINT`, `_SUPER`, `_INTVCS`, `_KEEPPR`, `_INTVCG`, `_CHDIR`, `_OPEN`, `_CLOSE`, `_READ`, `_WRITE`, `_SEEK`, `_CURDIR`, `_MFREE`, `_FILES`, `_NFILES`, `_GETPDB`).
+- `lib/m68k/x68k/iocs.aun`: Thin `TRAP #15` wrappers for X68000 IOCS calls (`_B_INTVCS`, `_B_SUPER`, `_B_KEYINP`, `_B_KEYSNS`, `_BITSNS`, `_CRTMOD`, `_B_CURON`, `_B_CUROFF`, `_JOYGET`, `_VDISPST`, `_ONTIME`, `_G_CLR_ON`, and `_SCSIDRV` `$F5` subfunctions `s_reset`/`s_select`/`s_cmdout`/`s_datain`/`s_dataini`/`s_dataout`/`s_stsin`/`s_msgin`/`s_phase`/`s_inquiry`).
 
 For Human68k console text, set `encoding sjis;` in the target or use
 an explicit literal such as `sjis"設定\r\n\0"`. The DOS `print(ptr: u32)`
