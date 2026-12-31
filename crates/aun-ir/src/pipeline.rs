@@ -82,8 +82,8 @@ pub struct TargetOptProfile {
     /// `true` if the backend natively lowers `ArithMode::Saturating` ops in codegen.
     /// When `false`, [`prepare`] runs `saturating::lower_saturating_ops` before MIR opt.
     pub has_native_saturating: bool,
-    /// `true` if the backend natively lowers [`IrInst::AddCarry`]. When `false`, [`prepare`]
-    /// runs `add_carry::lower_portable` before MIR opt.
+    /// `true` if the backend natively lowers `u8` [`IrInst::AddCarry`] steps with a carry-in.
+    /// [`prepare`] runs `add_carry::lower_portable` on all others before MIR opt.
     pub has_native_add_carry: bool,
     /// `true` if the backend lowers `StateTransition` with its hooks, payload, and state statics.
     /// When `false`, [`prepare`] expands all but the tag write (and overlay loads) in MIR.
@@ -138,7 +138,7 @@ impl TargetArch {
                 loop_opt: LoopOptPolicy::full_8bit(),
                 has_hw_bcd: true,
                 has_native_saturating: true,
-                has_native_add_carry: false,
+                has_native_add_carry: true,
                 has_native_transitions: true,
                 lower_bcd_before_opt: false,
                 split_slice_params: true,
@@ -612,10 +612,11 @@ where
         crate::saturating::lower_saturating_ops(&mut prog);
     }
 
-    if !profile.has_native_add_carry {
-        let wide_registers = arch.data_layout().pointer_bytes >= 4;
-        crate::add_carry::lower_portable(&mut prog, wide_registers);
-    }
+    crate::add_carry::lower_portable(
+        &mut prog,
+        arch.data_layout().pointer_bytes >= 4,
+        profile.has_native_add_carry,
+    );
 
     if !profile.has_hw_bcd && profile.lower_bcd_before_opt {
         crate::bcd::lower_portable(&mut prog);
@@ -787,6 +788,9 @@ where
     }
 
     crate::parallel::par_for_each_mut_vec(&mut prog.functions, |_, func| {
+        if profile.has_native_add_carry {
+            crate::add_carry::settle_native(func);
+        }
         crate::rotate::form_rotates(func, profile.native_rotate);
     });
 

@@ -458,6 +458,7 @@ impl<'a> IselCtx<'a> {
                 carry,
                 subtract,
             } => self.lower_bcd_byte(*dst, *lhs, *rhs, *carry, *subtract, insts),
+            IrInst::AddCarry { .. } => self.lower_add_carry(inst, insts),
             IrInst::BcdShiftByte {
                 dst,
                 addr,

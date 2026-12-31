@@ -249,25 +249,7 @@ impl<'a> EmitCtx<'a> {
                 carry,
                 subtract,
             } => {
-                self.emit_load_a_from(*lhs);
-                emit_inst!(self.asm, Push, b::r16(Reg16::AF)).unwrap();
-                self.emit_load_a_from(*rhs);
-                emit_inst!(self.asm, Push, b::r16(Reg16::AF)).unwrap();
-                self.emit_load_a_from(*carry);
-                emit_inst!(self.asm, Rra).unwrap();
-                emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
-                emit_inst!(self.asm, Pop, b::r16(Reg16::DE)).unwrap();
-                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::D)).unwrap();
-                self.asm
-                    .emit_instruction(b::build(
-                        if *subtract {
-                            b::Opcode::Sbc
-                        } else {
-                            b::Opcode::Adc
-                        },
-                        vec![b::r8(Reg8::A), b::r8(Reg8::H)],
-                    ))
-                    .unwrap();
+                self.emit_byte_with_carry(*lhs, *rhs, *carry, *subtract);
                 emit_inst!(self.asm, Daa).unwrap();
                 emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
                 emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(0)).unwrap();
@@ -277,6 +259,25 @@ impl<'a> EmitCtx<'a> {
                 self.val_in_reg
                     .retain(|_, r| !crate::regalloc::RegMask::DE.intersects(r.mask()));
                 self.emit_store_dst_hl(*dst);
+            }
+            IrInst::AddCarry {
+                dst,
+                part,
+                lhs,
+                rhs,
+                carry,
+                subtract,
+                ..
+            } => {
+                self.emit_byte_with_carry(*lhs, *rhs, *carry, *subtract);
+                if *part == CarryPart::Carry {
+                    emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(0)).unwrap();
+                    emit_inst!(self.asm, Rla).unwrap();
+                }
+                self.clear_hl_tracking();
+                self.val_in_reg
+                    .retain(|_, r| !crate::regalloc::RegMask::DE.intersects(r.mask()));
+                self.emit_store_dst_a(*dst);
             }
             IrInst::BcdShiftByte {
                 dst,

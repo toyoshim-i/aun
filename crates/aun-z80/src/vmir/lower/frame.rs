@@ -714,6 +714,7 @@ fn caller_may_hold_iy_across_call_to(
                 IrInst::Cast { to_ty, .. } => program.type_size(to_ty) <= 1,
                 IrInst::FixedInt { base, .. } => program.type_size(&IrType::Int(*base)) <= 1,
                 IrInst::BitCount { .. } => true,
+                IrInst::AddCarry { ty, .. } => ty.byte_size() <= 1,
                 IrInst::Call { func: cid, .. } => program
                     .func(*cid)
                     .is_some_and(|cf| program.type_size(&cf.ret_ty) <= 1),

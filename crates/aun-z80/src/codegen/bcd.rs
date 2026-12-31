@@ -377,6 +377,34 @@ pub(super) fn emit_bcd_from_int_helpers<F>(
 }
 
 impl EmitCtx<'_> {
+    /// Leaves `lhs + rhs + carry` (or `lhs - rhs - carry`) in `A` and its carry in the flag.
+    /// Clobbers `DE` and `HL`; the caller drops their tracking.
+    pub(super) fn emit_byte_with_carry(
+        &mut self,
+        lhs: ValueId,
+        rhs: ValueId,
+        carry: ValueId,
+        subtract: bool,
+    ) {
+        self.emit_load_a_from(lhs);
+        emit_inst!(self.asm, Push, b::r16(Reg16::AF)).unwrap();
+        self.emit_load_a_from(rhs);
+        emit_inst!(self.asm, Push, b::r16(Reg16::AF)).unwrap();
+        self.emit_load_a_from(carry);
+        emit_inst!(self.asm, Rra).unwrap();
+        emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+        emit_inst!(self.asm, Pop, b::r16(Reg16::DE)).unwrap();
+        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::D)).unwrap();
+        let op = if subtract {
+            b::Opcode::Sbc
+        } else {
+            b::Opcode::Adc
+        };
+        self.asm
+            .emit_instruction(b::build(op, vec![b::r8(Reg8::A), b::r8(Reg8::H)]))
+            .unwrap();
+    }
+
     pub(super) fn emit_bcd_from_int(
         &mut self,
         out: ValueId,

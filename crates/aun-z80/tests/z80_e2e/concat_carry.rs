@@ -50,3 +50,57 @@ fn rotates_match_the_interpreter() {
 fn concatenated_places_match_the_interpreter() {
     check("run_concat_places", 26625);
 }
+
+/// A carry passed along array bytes uses one `adc`/`sbc` per byte, not two wrapped additions.
+#[test]
+fn byte_chains_use_the_carry_flag() {
+    let src = format!(
+        r#"{TARGET}
+static mut X: [u8; 4] = [0xF0u8, 0xFFu8, 0x34u8, 0x12u8];
+static mut Y: [u8; 4] = [0x20u8, 0x00u8, 0xF0u8, 0x01u8];
+#[inline(never)] fn add_all() -> u1 {{
+    let mut c: u1 = 0;
+    let mut i: u8 = 0;
+    while i < 4 {{ {{c, X[i]}} = X[i] + Y[i] + c; i += 1; }}
+    c
+}}
+#[inline(never)] fn sub_all() -> u1 {{
+    let mut c: u1 = 0;
+    let mut i: u8 = 0;
+    while i < 4 {{ {{c, X[i]}} = Y[i] - X[i] - c; i += 1; }}
+    c
+}}
+pub fn main() -> u16 {{
+    let a: u1 = add_all();
+    let mut r: u16 = (X[0] as u16) ^ ((X[1] as u16) << 4) ^ ((X[2] as u16) << 6) ^ ((X[3] as u16) << 8) ^ ((a as u16) << 15);
+    let b: u1 = sub_all();
+    r = r ^ (X[0] as u16) ^ ((X[1] as u16) << 4) ^ ((X[2] as u16) << 6) ^ ((X[3] as u16) << 8);
+    r ^ ((b as u16) << 14)
+}}
+"#
+    );
+    // 0x1234FFF0 + 0x01F00020 = 0x14250010; 0x01F00020 - 0x14250010 = 0xEDCB0010 with a borrow.
+    let mix = |v: u32| {
+        let b = v.to_le_bytes().map(u16::from);
+        b[0] ^ (b[1] << 4) ^ (b[2] << 6) ^ (b[3] << 8)
+    };
+    let expected = mix(0x1425_0010) ^ mix(0xEDCB_0010) ^ (1 << 14);
+    let prog = aun_front::compile_str(0, &src).expect("front compile");
+    for opts in [CompileOptions::debug(), CompileOptions::release()] {
+        let release = opts.release;
+        let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("z80 compile");
+        if release {
+            assert!(out.asm_listing.contains("adc a,"), "{}", out.asm_listing);
+            assert!(out.asm_listing.contains("sbc a, d"), "{}", out.asm_listing);
+        }
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        let start = out.code_origin as usize;
+        cpu.ram[start..start + out.resident_bin.len()].copy_from_slice(&out.resident_bin);
+        if let Some(&init) = out.symbols.get("__aun_startup_init") {
+            cpu.call(&mut hal, init, 0, 500_000);
+        }
+        cpu.call(&mut hal, out.symbols["main"], 0, 4_000_000);
+        assert_eq!(cpu.hl(), expected, "release: {release}");
+    }
+}

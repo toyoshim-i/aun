@@ -184,6 +184,12 @@ For incremental migration into existing SDCC / `sdldz80` Z80 projects, `aun buil
 
 For full implementation details across all 5 compiler layers, see [Compiler Internals](internals.md).
 
+## Carry sums
+
+A `u8` step such as `{c, x} = x + y + c` selects `adc`/`sbc`. The `u1` carry is an ordinary value
+between steps: `rra` moves it into the flag, and `ld a, 0` / `rla` takes it out. Steps without a
+carry-in, or with an unused carry-out, use plain `add`/`sub`.
+
 ## Packed decimal instructions
 
 [BCD values](bcd.md) use shared whole-value IR helpers. Decimal byte addition

@@ -2,7 +2,7 @@
 //! add-with-carry selection.
 
 use crate::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Exact result half of `lhs + rhs + carry` (or `lhs - rhs - carry`) on unsigned `ty` operands.
 pub fn eval(part: CarryPart, ty: IntType, lhs: i64, rhs: i64, carry: bool, subtract: bool) -> i64 {
@@ -74,82 +74,144 @@ impl Builder<'_> {
     }
 }
 
-/// Lowers every [`IrInst::AddCarry`] to wrapping arithmetic and comparisons.
+/// Lowers [`IrInst::AddCarry`] to wrapping arithmetic and comparisons.
+///
+/// `keep_native` leaves the byte steps with a carry-in to [`settle_native`] and the backend. The
+/// others gain nothing from an add-with-carry instruction, and lowering them here lets the rest of
+/// the pipeline simplify them.
 ///
 /// `wide_registers` marks targets with 32-bit registers: there an 8- or 16-bit sum is computed
 /// exactly in `u32`. Elsewhere, and for `u32`, the carry comes from comparing a wrapped partial
 /// sum with its operand, which never needs a wider type.
-pub fn lower_portable(program: &mut IrProgram, wide_registers: bool) {
+pub fn lower_portable(program: &mut IrProgram, wide_registers: bool, keep_native: bool) {
     for f in &mut program.functions {
-        let mut false_vals = std::collections::HashSet::new();
-        let mut found = false;
-        for inst in f.blocks.iter().flat_map(|b| &b.insts) {
-            match inst {
-                IrInst::ConstBool { dst, val: false } => {
-                    false_vals.insert(*dst);
-                }
-                IrInst::AddCarry { .. } => found = true,
-                _ => {}
+        lower_fn(f, wide_registers, |key, has_carry| {
+            keep_native && key.0 == IntType::U8 && has_carry
+        });
+    }
+}
+
+/// Late counterpart of [`lower_portable`] for targets with native steps. Puts the `Carry` of each
+/// step right after its `Sum`, where a backend computes both at once, and lowers the steps whose
+/// carry-in or carry-out turned out to be unused. Returns `true` if `func` changed.
+pub fn settle_native(func: &mut IrFunction) -> bool {
+    let steps = |f: &IrFunction| {
+        let insts = f.blocks.iter().flat_map(|b| &b.insts);
+        insts.filter_map(step_key).collect::<Vec<_>>()
+    };
+    if steps(func).is_empty() {
+        return false;
+    }
+    crate::opt::dce(func);
+    for bb in &mut func.blocks {
+        let mut first: HashMap<_, usize> = HashMap::new();
+        let mut out: Vec<Vec<IrInst>> = Vec::with_capacity(bb.insts.len());
+        for inst in std::mem::take(&mut bb.insts) {
+            let Some((key, part)) = step_key(&inst) else {
+                out.push(vec![inst]);
+                continue;
+            };
+            // Both halves have the same operands, so the later one may move up to the earlier.
+            if let Some(&at) = first.get(&key)
+                && out[at].len() == 1
+            {
+                let before = usize::from(part == CarryPart::Carry);
+                out[at].insert(before, inst);
+            } else {
+                first.insert(key, out.len());
+                out.push(vec![inst]);
             }
         }
-        if !found {
+        bb.insts = out.into_iter().flatten().collect();
+    }
+    let with_carry: HashSet<StepKey> = steps(func)
+        .into_iter()
+        .filter_map(|(key, part)| (part == CarryPart::Carry).then_some(key))
+        .collect();
+    lower_fn(func, false, |key, has_carry| {
+        has_carry && with_carry.contains(key)
+    });
+    // Lowering computes both halves, whichever was used.
+    for _ in 0..4 {
+        if !crate::opt::dce(func) {
+            break;
+        }
+    }
+    true
+}
+
+type StepKey = (IntType, ValueId, ValueId, ValueId, bool);
+
+fn step_key(inst: &IrInst) -> Option<(StepKey, CarryPart)> {
+    match *inst {
+        IrInst::AddCarry {
+            part,
+            ty,
+            lhs,
+            rhs,
+            carry,
+            subtract,
+            ..
+        } => Some(((ty, lhs, rhs, carry, subtract), part)),
+        _ => None,
+    }
+}
+
+fn lower_fn(f: &mut IrFunction, wide_registers: bool, keep: impl Fn(&StepKey, bool) -> bool) {
+    let mut false_vals = HashSet::new();
+    let mut found = false;
+    for inst in f.blocks.iter().flat_map(|b| &b.insts) {
+        match inst {
+            IrInst::ConstBool { dst, val: false } => {
+                false_vals.insert(*dst);
+            }
+            IrInst::AddCarry { .. } => found = true,
+            _ => {}
+        }
+    }
+    if !found {
+        return;
+    }
+    let mut next = f.next_val;
+    let mut remap = HashMap::new();
+    for bb in &mut f.blocks {
+        if !bb.insts.iter().any(|i| step_key(i).is_some()) {
             continue;
         }
-        let mut next = f.next_val;
-        let mut remap = HashMap::new();
-        for bb in &mut f.blocks {
-            if !bb
-                .insts
-                .iter()
-                .any(|i| matches!(i, IrInst::AddCarry { .. }))
-            {
+        let old = std::mem::take(&mut bb.insts);
+        let mut b = Builder {
+            insts: Vec::with_capacity(old.len() + 8),
+            next: &mut next,
+        };
+        // `(sum, carry)` of the operands already lowered in this block.
+        let mut done: HashMap<StepKey, (ValueId, ValueId)> = HashMap::new();
+        for inst in old {
+            let step = step_key(&inst).filter(|(k, _)| !keep(k, !false_vals.contains(&k.3)));
+            let (Some((key, part)), Some(dst)) = (step, inst.dst()) else {
+                b.insts.push(inst);
                 continue;
-            }
-            let old = std::mem::take(&mut bb.insts);
-            let mut b = Builder {
-                insts: Vec::with_capacity(old.len() + 8),
-                next: &mut next,
             };
-            // `(sum, carry)` of the operands already lowered in this block.
-            let mut done: HashMap<_, (ValueId, ValueId)> = HashMap::new();
-            for inst in old {
-                let IrInst::AddCarry {
-                    dst,
-                    part,
-                    ty,
-                    lhs,
-                    rhs,
-                    carry,
-                    subtract,
-                } = inst
-                else {
-                    b.insts.push(inst);
-                    continue;
-                };
-                let (sum, out) =
-                    *done
-                        .entry((ty, lhs, rhs, carry, subtract))
-                        .or_insert_with(|| {
-                            let carry = (!false_vals.contains(&carry)).then_some(carry);
-                            if wide_registers && ty.byte_size() < 4 {
-                                exact_in_u32(&mut b, ty, lhs, rhs, carry, subtract)
-                            } else {
-                                by_comparison(&mut b, ty, lhs, rhs, carry, subtract)
-                            }
-                        });
-                remap.insert(
-                    dst,
-                    match part {
-                        CarryPart::Sum => sum,
-                        CarryPart::Carry => out,
-                    },
-                );
-            }
-            bb.insts = b.insts;
+            let (sum, out) = *done.entry(key).or_insert_with(|| {
+                let (ty, lhs, rhs, carry, subtract) = key;
+                let carry = (!false_vals.contains(&carry)).then_some(carry);
+                if wide_registers && ty.byte_size() < 4 {
+                    exact_in_u32(&mut b, ty, lhs, rhs, carry, subtract)
+                } else {
+                    by_comparison(&mut b, ty, lhs, rhs, carry, subtract)
+                }
+            });
+            remap.insert(
+                dst,
+                match part {
+                    CarryPart::Sum => sum,
+                    CarryPart::Carry => out,
+                },
+            );
         }
-        f.next_val = next;
-        crate::opt::apply_val_remap(f, &remap);
+        bb.insts = b.insts;
     }
+    f.next_val = next;
+    crate::opt::apply_val_remap(f, &remap);
 }
 
 fn exact_in_u32(
@@ -210,4 +272,94 @@ fn by_comparison(
     };
     // At most one of the two steps wraps.
     (sum, b.bin_ty(IrBinOp::BitOr, IrType::Bool, first, second))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `x + y + (c != 0)` with both halves apart, returning the halves listed in `used`.
+    fn step_fn(used: &[ValueId]) -> IrFunction {
+        let u8_ty = IrType::Int(IntType::U8);
+        let load = |dst, slot, ty: &IrType| IrInst::LoadLocal {
+            dst,
+            slot,
+            ty: ty.clone(),
+        };
+        let half = |dst, part| IrInst::AddCarry {
+            dst,
+            part,
+            ty: IntType::U8,
+            lhs: 0,
+            rhs: 1,
+            carry: 2,
+            subtract: false,
+        };
+        let mut insts = vec![
+            load(0, 0, &u8_ty),
+            load(1, 1, &u8_ty),
+            load(2, 2, &IrType::Bool),
+            half(3, CarryPart::Carry),
+            load(4, 0, &u8_ty),
+            half(5, CarryPart::Sum),
+        ];
+        for &val in used {
+            let (slot, ty) = if val == 3 {
+                (2, IrType::Bool)
+            } else {
+                (0, u8_ty.clone())
+            };
+            insts.push(IrInst::StoreLocal { slot, val, ty });
+        }
+        IrFunction {
+            param_count: 3,
+            locals: vec![
+                LocalSlot::new(0, "x".into(), u8_ty.clone(), false),
+                LocalSlot::new(1, "y".into(), u8_ty.clone(), false),
+                LocalSlot::new(2, "c".into(), IrType::Bool, false),
+            ],
+            ret_ty: IrType::Unit,
+            blocks: vec![BasicBlock {
+                id: 0,
+                insts,
+                term: Terminator::Return(None),
+            }],
+            next_val: 6,
+            ..Default::default()
+        }
+    }
+
+    fn halves(f: &IrFunction) -> Vec<(usize, CarryPart)> {
+        let insts = f.blocks[0].insts.iter().enumerate();
+        insts
+            .filter_map(|(i, inst)| Some((i, step_key(inst)?.1)))
+            .collect()
+    }
+
+    #[test]
+    fn settle_puts_the_carry_after_its_sum() {
+        let mut f = step_fn(&[3, 5]);
+        assert!(settle_native(&mut f));
+        let h = halves(&f);
+        assert_eq!(h.len(), 2, "{:?}", f.blocks[0].insts);
+        assert_eq!((h[0].1, h[1].1), (CarryPart::Sum, CarryPart::Carry));
+        assert_eq!(h[0].0 + 1, h[1].0);
+    }
+
+    #[test]
+    fn settle_lowers_a_step_without_a_used_carry() {
+        let mut f = step_fn(&[5]);
+        assert!(settle_native(&mut f));
+        assert!(halves(&f).is_empty());
+        let compares = |i: &&IrInst| {
+            matches!(
+                i,
+                IrInst::BinOp {
+                    op: IrBinOp::Lt,
+                    ..
+                }
+            )
+        };
+        assert_eq!(f.blocks[0].insts.iter().filter(compares).count(), 0);
+    }
 }

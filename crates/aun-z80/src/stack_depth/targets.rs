@@ -310,6 +310,7 @@ fn stored_callbacks(
                 | Check { .. }
                 | BcdCompare { .. }
                 | BcdByte { .. }
+                | AddCarry { .. }
                 | LoadLocal { .. }
                 | LoadPtr {
                     volatile: false, ..

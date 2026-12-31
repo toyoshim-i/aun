@@ -9,6 +9,7 @@
 //! - `Pool*` & `Queue*` container ops (in submodule [`pool_queue`])
 
 mod bcd;
+mod carry;
 mod pool_queue;
 mod rotate;
 

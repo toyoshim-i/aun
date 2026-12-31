@@ -783,6 +783,9 @@ pub(super) fn collect_val_sizes(program: &IrProgram, func: &IrFunction) -> HashM
                 IrInst::UnOp { dst, ty, .. } => {
                     sizes.insert(*dst, program.type_size(ty));
                 }
+                IrInst::AddCarry { dst, ty, .. } => {
+                    sizes.insert(*dst, ty.byte_size());
+                }
                 IrInst::BitCount { dst, .. } => {
                     sizes.insert(*dst, 1);
                 }

@@ -869,7 +869,14 @@ pub(crate) fn run_vmir_wave_probing(
                         .map(|(_, l)| program.type_size(&l.ty))
                         .sum()
                 };
-                if !has_loop && func.blocks.len() < 3 && legacy_spilled_bytes < 4 {
+                // Only VMIR keeps the operands of a carry step in registers.
+                let has_carry_step = func.blocks.iter().any(|b| {
+                    b.insts
+                        .iter()
+                        .any(|i| matches!(i, aun_ir::IrInst::AddCarry { .. }))
+                });
+                if !has_loop && !has_carry_step && func.blocks.len() < 3 && legacy_spilled_bytes < 4
+                {
                     skip = true;
                 }
             }
