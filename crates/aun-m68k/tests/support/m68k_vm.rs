@@ -1079,6 +1079,20 @@ impl M68kVm {
                 };
                 let cur = self.d[dn] & mask;
                 let width = u32::from(sz) * 8;
+                if kind == 2 && !dir_left {
+                    let mut x = u32::from(self.sr & FLAG_X != 0);
+                    let mut v = cur;
+                    for _ in 0..cnt {
+                        (x, v) = (v & 1, (v >> 1) | (x << (width - 1)));
+                    }
+                    self.write_dreg(dn, sz, v);
+                    self.set_nz(v, sz);
+                    self.sr &= !(FLAG_X | FLAG_C);
+                    if x != 0 {
+                        self.sr |= FLAG_X | FLAG_C;
+                    }
+                    continue;
+                }
                 let res = if kind == 3 {
                     let left = if dir_left { cnt } else { width - cnt % width } % width;
                     ((u64::from(cur) << left | u64::from(cur) >> (width - left)) as u32) & mask

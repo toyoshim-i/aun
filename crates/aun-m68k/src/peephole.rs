@@ -35,6 +35,9 @@ fn opt_chunk(chunk: &str) -> String {
     let mut lines: Vec<String> = chunk.lines().map(ToString::to_string).collect();
     for _pass in 0..3 {
         let mut changed = forward_frame_stores(&mut lines);
+        let before = lines.len();
+        drop_unread_frame_stores(&mut lines);
+        changed |= lines.len() != before;
         let mut out: Vec<String> = Vec::with_capacity(lines.len());
         let mut i = 0usize;
         while i < lines.len() {
@@ -579,10 +582,37 @@ fn mark_unread_frame_stores(lines: &[String], dead: &mut [bool]) {
             read[b as usize] = true;
         }
     }
+    // A later read elsewhere in the function need not keep a store
+    // alive if a straight-line overwrite covers it first. Stop at every
+    // unknown operation, label, or memory access that might observe it.
     for (i, disp, len) in stores {
+        let overwritten = || {
+            for line in lines.iter().skip(i + 1).take(FORWARD_WINDOW) {
+                let t = line.trim();
+                if let Some((sz, src, ea)) = parse_two_op_sized(t, "move")
+                    && is_a5_ea(ea)
+                    && (is_dreg(src) || src.starts_with('#'))
+                {
+                    let d = a5_disp(ea);
+                    if d <= disp && d + size_bytes(sz) >= disp + len {
+                        return true;
+                    }
+                    continue;
+                }
+                let Some(step) = parse_step(t) else {
+                    return false;
+                };
+                if !(is_dreg(step.dst) && step.src.is_none_or(|s| is_dreg(s) || s.starts_with('#')))
+                {
+                    return false;
+                }
+            }
+            false
+        };
         dead[i] = disp >= lo
             && disp + len - 1 <= hi
-            && !read[(disp - lo) as usize..(disp - lo + len) as usize].contains(&true)
+            && (!read[(disp - lo) as usize..(disp - lo + len) as usize].contains(&true)
+                || overwritten())
             && ccr_overwritten_after(&lines[i + 1..]);
     }
 }
@@ -1140,6 +1170,24 @@ __fn_peephole_opts:
         let opt = |body: &str| super::optimize_asm(&format!("__fn_f:\n{marker}\n{body}    rts\n"));
         let dead = "    move.l d0, -80(a5)\n";
         assert!(!opt(dead).contains("-80(a5)"));
+        let read = "    move.l -80(a5), d3\n";
+        let replace = "    move.l d2, -80(a5)\n";
+        assert!(!opt(&format!("{read}{dead}    move.l d0, d7\n{replace}")).contains("d0, -80(a5)"));
+        for barrier in [
+            "    move.w d2, -80(a5)\n",
+            "    bra next\nnext:\n",
+            "    jsr other\n",
+        ] {
+            let tail = if barrier.contains("move.w") {
+                ""
+            } else {
+                replace
+            };
+            assert!(
+                opt(&format!("{read}{dead}    move.l d0, d7\n{barrier}{tail}"))
+                    .contains("d0, -80(a5)")
+            );
+        }
         // Partly read, through an address, by a wider access, or with `a5` escaping.
         for read in [
             "    move.b -77(a5), d1\n",

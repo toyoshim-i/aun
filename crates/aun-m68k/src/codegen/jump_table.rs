@@ -71,7 +71,20 @@ fn fits_word_offsets(asm: &str) -> bool {
             return false;
         }
         let operands: usize = t[head.len()..].split(',').map(operand_bytes).sum();
-        bytes += if head.starts_with('.') {
+        let args = &t[head.len()..];
+        bytes += if matches!(
+            lower.as_str(),
+            ".word" | ".long" | ".byte" | ".db" | ".dw" | ".dl" | "dc.b" | "dc.w" | "dc.l"
+        ) && !args.contains(['"', '\''])
+        {
+            // Symbol lengths have no bearing on numeric data encodings.
+            let width = match lower.as_str() {
+                ".byte" | ".db" | "dc.b" => 1,
+                ".word" | ".dw" | "dc.w" => 2,
+                _ => 4,
+            };
+            width * args.split(',').count()
+        } else if head.starts_with('.') {
             // Data: up to 4 bytes per item, or the text of a string.
             operands + t.len()
         } else if !head.ends_with(':') {
@@ -125,6 +138,10 @@ mod tests {
     #[test]
     fn large_or_opaque_bodies_need_wide_tables() {
         assert!(fits_word_offsets("f:\n    moveq #0, d0\n    rts\n"));
+        let entry = "    .word __long_qualified_function_name_bb123 - __swtbl_f63_0\n";
+        assert!(fits_word_offsets(&entry.repeat(16383)));
+        assert!(!fits_word_offsets(&entry.repeat(16384)));
+        assert!(!fits_word_offsets(&".long a,b\n".repeat(4096)));
         let copy = "    move.l $12345678, $12345678\n";
         assert!(!fits_word_offsets(&copy.repeat((1 << 15) / 10 + 1)));
         let load = "    move.w 8(a0), d0\n    tst.w d0\n    move.b (a1)+, -(sp)\n";

@@ -1024,3 +1024,62 @@ impl Codegen<'_> {
         }
     }
 }
+
+impl Codegen<'_> {
+    pub(super) fn render_params(
+        &mut self,
+        fid: u32,
+        param_locs: &[IndirectArgLoc],
+        zext_param_bits: &std::collections::HashMap<SlotId, u8>,
+    ) -> String {
+        let f = &self.program.functions[fid as usize];
+        // Pre-render entry parameter reception in reverse order (`d2`, `d1`, `d0`) so moving
+        // `d0`/`d1` into caller-saved `d2` never clobbers an unread 3rd parameter in `d2` (#1010).
+        {
+            let saved = std::mem::take(&mut self.asm);
+            // A stack argument may itself be allocated to d2. Consume all
+            // incoming registers before loading any frame-backed arguments.
+            let params = param_locs.iter().enumerate().rev();
+            for (i, loc) in params
+                .clone()
+                .filter(|(_, l)| matches!(l, IndirectArgLoc::Reg(_)))
+                .chain(params.filter(|(_, l)| matches!(l, IndirectArgLoc::Stack { .. })))
+            {
+                let sid = i as SlotId;
+                let sz = type_size(self.program, &f.locals[i].ty);
+                match *loc {
+                    IndirectArgLoc::Reg(arg_r) => {
+                        if let Some(&slot_r) = self.cur_slot_regs.get(&sid) {
+                            if slot_r == arg_r {
+                                // Already in the assigned register (`d2` -> `d2`).
+                            } else if slot_r.starts_with('a') {
+                                let _ = writeln!(self.asm, "    movea.l {arg_r}, {slot_r}");
+                            } else if sz == 4 || zext_param_bits.contains_key(&sid) {
+                                // Internal ABI callers already 32-bit zero-extended unsigned 1/2B args (#997/#998).
+                                let _ = writeln!(self.asm, "    move.l {arg_r}, {slot_r}");
+                            } else {
+                                let sf = sz_suf(sz);
+                                let _ = writeln!(self.asm, "    move.{sf} {arg_r}, {slot_r}");
+                            }
+                        } else {
+                            let addr = self.slot_addr(fid, sid);
+                            self.emit_store_reg(arg_r, addr, sz);
+                        }
+                    }
+                    IndirectArgLoc::Stack { .. } => {
+                        if let Some(&slot_r) = self.cur_slot_regs.get(&sid) {
+                            let ea = self.fmt_bss_ea(self.slot_addr(fid, sid));
+                            if slot_r.starts_with('a') {
+                                let _ = writeln!(self.asm, "    movea.l {ea}, {slot_r}");
+                            } else {
+                                let sf = sz_suf(sz);
+                                let _ = writeln!(self.asm, "    move.{sf} {ea}, {slot_r}");
+                            }
+                        }
+                    }
+                }
+            }
+            std::mem::replace(&mut self.asm, saved)
+        }
+    }
+}

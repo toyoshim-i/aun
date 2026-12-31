@@ -1702,9 +1702,16 @@ pub(super) fn compute_block_dreg_usage(
             .enumerate()
             .filter(|&(_, &r)| r != "d2")
             .fold(0u16, |m, (i, _)| m | (1 << i));
-        let entry_movem = (busy[0] & callee_bits).count_ones() >= 2;
+        let entry_save = busy[0] & callee_bits != 0;
         for (bi, free) in free_saved.iter_mut().enumerate() {
-            if is_rte_isr || entry_movem || loops.is_in_loop(bi) {
+            // A block with carry chains can keep both results live. Once a
+            // register is already saved, extending MOVEM avoids repeated spills.
+            let carry = !saved_regs.is_empty()
+                && f.blocks[bi]
+                    .insts
+                    .iter()
+                    .any(|x| matches!(x, IrInst::AddCarry { .. }));
+            if is_rte_isr || entry_save || loops.is_in_loop(bi) || carry {
                 free.extend(&unused);
             }
         }
@@ -1859,7 +1866,9 @@ pub(super) fn plan_bb_regs(
 
         // 2. Try `d2`, then a saved register that is free here, for 1/2/4-byte scalar values.
         // Only `d2` is lost across calls and the helper sequences.
-        if can_def_in_d2(program, even_ptrs, inst)
+        // Both AddCarry outputs are written at the first half. Reserve their
+        // destinations here, before emission, never via late store fusion.
+        if (can_def_in_d2(program, even_ptrs, inst) || matches!(inst, IrInst::AddCarry { .. }))
             && uses
                 .iter()
                 .all(|&u| u >= n || !inst_forbids_d2_input(program, &bb.insts[u]))

@@ -220,6 +220,121 @@ fn same_slot_loads(bb: &BasicBlock) -> HashMap<ValueId, (SlotId, usize)> {
     loads
 }
 
+/// Group single-use logical shifts forming a one-bit funnel shift before
+/// register allocation. Both inputs must remain live until the combined
+/// instruction. The original operations remain a valid portable fallback.
+pub fn schedule_funnel_shifts(f: &mut IrFunction) {
+    let mut uses = HashMap::new();
+    for b in &f.blocks {
+        let mut count = |v| *uses.entry(v).or_insert(0usize) += 1;
+        for x in &b.insts {
+            x.for_each_use(&mut count);
+        }
+        b.term.for_each_use(count);
+    }
+    for b in &mut f.blocks {
+        let mut defs = HashMap::new();
+        let mut groups = HashMap::new();
+        let mut skip = HashSet::new();
+        for (i, x) in b.insts.iter().enumerate() {
+            if let Some(d) = x.dst() {
+                defs.insert(d, i);
+            }
+            let IrInst::BinOp {
+                op: IrBinOp::BitOr,
+                ty: IrType::Int(IntType::U8),
+                lhs,
+                rhs,
+                ..
+            } = *x
+            else {
+                continue;
+            };
+            let shift = |v, kind, n| {
+                let j = *defs.get(&v)?;
+                let IrInst::BinOp {
+                    op,
+                    mode: ArithMode::Wrapping,
+                    ty: IrType::Int(IntType::U8),
+                    lhs,
+                    rhs,
+                    ..
+                } = b.insts[j]
+                else {
+                    return None;
+                };
+                (op == kind
+                    && uses.get(&v) == Some(&1)
+                    && matches!(b.insts[*defs.get(&rhs)?],IrInst::ConstInt{val,..} if val==n))
+                .then_some((j, lhs))
+            };
+            for (a, c) in [(lhs, rhs), (rhs, lhs)] {
+                if let Some((r, _)) = shift(a, IrBinOp::Shr, 1)
+                    && let Some((l, input)) = shift(c, IrBinOp::Shl, 7)
+                {
+                    let mut left = b.insts[l].clone();
+                    // Only bit zero reaches the result.
+                    if let Some(&k) = defs.get(&input)
+                        && let IrInst::BinOp {
+                            op: IrBinOp::BitAnd,
+                            lhs: raw,
+                            rhs: mask,
+                            ..
+                        } = b.insts[k]
+                        && uses.get(&input) == Some(&1)
+                        && defs
+                            .get(&mask)
+                            .is_some_and(|&m| matches!(b.insts[m], IrInst::ConstInt { val: 1, .. }))
+                        && let IrInst::BinOp { lhs, .. } = &mut left
+                    {
+                        *lhs = raw;
+                        skip.insert(k);
+                    }
+                    groups.insert(i, [b.insts[r].clone(), left]);
+                    skip.extend([r, l]);
+                }
+            }
+        }
+        if groups.is_empty() {
+            continue;
+        }
+        // Place the outgoing bit beside its shift if defined later.
+        // Only move a pure extraction whose operands are already available.
+        let mut pending = HashMap::new();
+        let mut outgoing = HashMap::new();
+        for (i, x) in b.insts.iter().enumerate() {
+            if let Some([IrInst::BinOp { lhs, rhs, .. }, _]) = groups.get(&i) {
+                pending.insert((*lhs, *rhs), i);
+            }
+            if let IrInst::BinOp {
+                op: IrBinOp::BitAnd,
+                ty: IrType::Int(IntType::U8),
+                lhs,
+                rhs,
+                ..
+            } = *x
+                && !skip.contains(&i)
+                && let Some(group) = pending.remove(&(lhs, rhs))
+            {
+                outgoing.insert(group, x.clone());
+                skip.insert(i);
+            }
+        }
+        let old = std::mem::take(&mut b.insts);
+        for (i, x) in old.into_iter().enumerate() {
+            if let Some(pair) = groups.remove(&i) {
+                b.insts.extend(pair);
+            }
+            if !skip.contains(&i) {
+                b.insts.push(x);
+                if let Some(bit) = outgoing.remove(&i) {
+                    b.insts.push(bit);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

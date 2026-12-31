@@ -200,6 +200,13 @@ crc = crc <|< 1;                   // rotate
 | WASM | `u32` | none |
 | pi32v2 | none | none |
 
+On m68k, use `let mut c: u1 = flags as u1;` to take bit zero of a status byte.
+When only a carry step consumes it, the compiler can seed X with `lsr.b #1`.
+For a one-bit right rotation of a byte through carry, write `{c, value} >|>= 1u8;`.
+This can use `roxr.b`. If you also need the outgoing bit, consume it after the
+rotation so the compiler can capture X with `addx.b`. A general Boolean
+comparison such as `flags != 0` tests all bits and has different semantics.
+
 A rotate of another width gives the same result with two shifts and an OR. `(x << 3) | (x >> 5)` on an unsigned `x` is recognized as a rotate, so existing code needs no rewrite.
 
 ### 3.4 Shifting bits between bytes on Z80

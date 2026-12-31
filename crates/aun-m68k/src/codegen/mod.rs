@@ -1356,47 +1356,7 @@ impl<'a> Codegen<'a> {
             String::new()
         };
 
-        // Pre-render entry parameter reception in reverse order (`d2`, `d1`, `d0`) so moving
-        // `d0`/`d1` into caller-saved `d2` never clobbers an unread 3rd parameter in `d2` (#1010).
-        let entry_param_asm = {
-            let saved = std::mem::take(&mut self.asm);
-            for (i, loc) in param_locs.iter().enumerate().rev() {
-                let sid = i as SlotId;
-                let sz = type_size(self.program, &f.locals[i].ty);
-                match *loc {
-                    IndirectArgLoc::Reg(arg_r) => {
-                        if let Some(&slot_r) = self.cur_slot_regs.get(&sid) {
-                            if slot_r == arg_r {
-                                // Already in the assigned register (`d2` -> `d2`).
-                            } else if slot_r.starts_with('a') {
-                                let _ = writeln!(self.asm, "    movea.l {arg_r}, {slot_r}");
-                            } else if sz == 4 || zext_param_bits.contains_key(&sid) {
-                                // Internal ABI callers already 32-bit zero-extended unsigned 1/2B args (#997/#998).
-                                let _ = writeln!(self.asm, "    move.l {arg_r}, {slot_r}");
-                            } else {
-                                let sf = sz_suf(sz);
-                                let _ = writeln!(self.asm, "    move.{sf} {arg_r}, {slot_r}");
-                            }
-                        } else {
-                            let addr = self.slot_addr(fid, sid);
-                            self.emit_store_reg(arg_r, addr, sz);
-                        }
-                    }
-                    IndirectArgLoc::Stack { .. } => {
-                        if let Some(&slot_r) = self.cur_slot_regs.get(&sid) {
-                            let ea = self.fmt_bss_ea(self.slot_addr(fid, sid));
-                            if slot_r.starts_with('a') {
-                                let _ = writeln!(self.asm, "    movea.l {ea}, {slot_r}");
-                            } else {
-                                let sf = sz_suf(sz);
-                                let _ = writeln!(self.asm, "    move.{sf} {ea}, {slot_r}");
-                            }
-                        }
-                    }
-                }
-            }
-            std::mem::replace(&mut self.asm, saved)
-        };
+        let entry_param_asm = self.render_params(fid, &param_locs, &zext_param_bits);
 
         let fn_folded_fields = regalloc::compute_fn_folded_fields(
             f,
@@ -1616,8 +1576,21 @@ impl<'a> Codegen<'a> {
             );
             let saved_fn_asm = std::mem::take(&mut self.asm);
             let jt_start = self.fn_jump_tables.len();
+            let low_bits = add_carry::low_bit_inputs(bb, total_uses);
             let mut ii = 0usize;
             while ii < emit_end {
+                if let Some((dst, bit, n)) =
+                    self.try_emit_extend(fid, &bb.insts[ii..emit_end], total_uses, &low_bits)
+                {
+                    for result in std::iter::once(dst).chain(bit) {
+                        if let Some(reg) = self.dst_reg(result) {
+                            self.bb_val_regs.retain(|_, r| *r != reg);
+                            self.bb_val_regs.insert(result, reg);
+                        }
+                    }
+                    ii += n;
+                    continue;
+                }
                 if div_rem_plan.skip_insts.contains(&ii) {
                     ii += 1;
                     continue;
@@ -2426,6 +2399,11 @@ fn prepare_m68k_mir(program: &IrProgram, opts: &CompileOptions) -> aun_ir::pipel
 
 pub fn compile(program: &IrProgram, opts: CompileOptions) -> Result<M68kOutput, String> {
     let mut prog = prepare_m68k_mir(program, &opts);
+    if opts.release {
+        for f in &mut prog.as_program_mut().functions {
+            aun_ir::rotate::schedule_funnel_shifts(f);
+        }
+    }
     inline_labels::scope_copies(prog.as_program_mut());
     let layout = compute_layout(&prog, opts.code_origin, opts.x68k_exec)?;
     let even_params = mem::compute_program_even_params(&prog, &layout);
