@@ -176,7 +176,7 @@ if n != 0u16 {
 
 ### 3.3 Carry sums and rotates
 
-Write multi-byte sums, 9-bit shifts and rotates with the `u1`, concatenation and rotate syntax of the [language reference](language-reference.md#2-3-arithmetic-operators-and-overflow-semantics). The operation then reaches the backend whole. A carry recovered by hand, such as `s = a +% b; if s < a { ... }`, stays an addition and a comparison.
+Write multi-byte sums, 9-bit shifts and rotates with the `u1`, concatenation and rotate syntax of the [language reference](language-reference.md#2-3-arithmetic-operators-and-overflow-semantics). The operation then reaches the backend whole. For a single step, write `let {carry: u1, mut sum: u8} = a + b;`. On Z80, branch on the carry immediately so the selector can reuse the flags from `add` or `sub`. Intervening flag changes may require another comparison.
 
 ```aun
 let mut c: u1 = 0;

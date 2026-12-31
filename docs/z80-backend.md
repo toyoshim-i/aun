@@ -197,7 +197,7 @@ private to the shift and its byte extractions within one block.
 
 A `u8` step such as `{c, x} = x + y + c` selects `adc`/`sbc`. The `u1` carry is an ordinary value
 between steps: `rra` moves it into the flag, and `ld a, 0` / `rla` takes it out. Steps without a
-carry-in, or with an unused carry-out, use plain `add`/`sub`.
+carry-in, or with an unused carry-out, use plain `add`/`sub`. A subsequent unsigned branch can reuse C for a borrow or for a sum smaller than either operand when only register copies intervene.
 
 ## Packed decimal instructions
 

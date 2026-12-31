@@ -140,3 +140,54 @@ fn chained_byte_shifts_feed_carry_into_independent_registers() {
     }
     assert!(out.asm_listing.contains("    rl "), "{}", out.asm_listing);
 }
+
+#[test]
+fn branch_on_unsigned_carry_and_borrow_reuses_flags() {
+    let src = [
+        TARGET,
+        r#"
+#[export] #[inline(never)]
+pub fn borrow(x:u8, dx:u8, y:u8)->u8 {
+    let {b:u1, mut e:u8} = x - y;
+    if b == 1 { e = e +% dx; }
+    e
+}
+#[export] #[inline(never)]
+pub fn carry(x:u8, dx:u8, y:u8)->u8 {
+    let {c:u1, mut e:u8} = x + y;
+    if c == 1 { e = e +% dx; }
+    e
+}
+#[export] #[inline(never)]
+pub fn pair(w:u16)->u16 {
+    let {hi:u8,lo:u8} = w;
+    {lo,hi} << 4u16
+}
+pub fn main()->u16 {
+    if borrow(0,5,1)!=4 || borrow(7,5,1)!=6 {return 1;}
+    if carry(255,5,1)!=5 || carry(7,5,1)!=8 {return 2;}
+    pair(0x3412u16)
+}
+"#,
+    ]
+    .concat();
+    let mut prog = aun_front::compile_str(0, &src).unwrap();
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).unwrap();
+    let mut cpu = Z80::new();
+    let start = out.code_origin as usize;
+    cpu.ram[start..start + out.resident_bin.len()].copy_from_slice(&out.resident_bin);
+    cpu.call(&mut MockHal::default(), out.symbols["main"], 0, 50000);
+    assert_eq!(cpu.hl(), 0x2340, "{}", out.asm_listing);
+    for name in ["borrow", "carry"] {
+        let body = out
+            .asm_listing
+            .split_once(&format!("\n{name}:"))
+            .unwrap()
+            .1
+            .split("\n\n")
+            .next()
+            .unwrap();
+        assert!(!body.contains("    cp "), "{body}");
+    }
+}

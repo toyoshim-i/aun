@@ -83,3 +83,84 @@ impl IselCtx<'_> {
         Some(())
     }
 }
+
+/// An unsigned branch reads only C. SUB x,y already sets C for x<y,
+/// and ADD sets it for sum<x or sum<y. Track copy identities through
+/// the final register moves, before allocation pins CP's input to A.
+pub(in crate::vmir::isel) fn reuse_carry(insts: &mut Vec<VmirInst>, term: &VmirTerm) {
+    if !matches!(
+        term,
+        VmirTerm::CondJump {
+            cond: Cond::C | Cond::NC,
+            ..
+        }
+    ) {
+        return;
+    }
+    let Some((
+        &VmirInst::Alu8 {
+            op: AluOp8::Cp,
+            dst: None,
+            lhs,
+            rhs,
+        },
+        prefix,
+    )) = insts.split_last()
+    else {
+        return;
+    };
+    if matches!(rhs, VOp8::Ind { .. }) {
+        return;
+    }
+    let Some(idx) = prefix
+        .iter()
+        .rposition(|i| !matches!(i, VmirInst::Mov8 { .. }))
+    else {
+        return;
+    };
+    let VmirInst::Alu8 {
+        op: op @ (AluOp8::Sub | AluOp8::Add),
+        dst: Some(dst),
+        lhs: left,
+        rhs: right,
+    } = prefix[idx]
+    else {
+        return;
+    };
+    if matches!(right, VOp8::Ind { .. }) {
+        return;
+    }
+    let start = prefix[..idx]
+        .iter()
+        .rposition(|i| !matches!(i, VmirInst::Mov8 { .. }))
+        .map_or(0, |i| i + 1);
+    // None denotes the arithmetic result, even for a destructive update.
+    let mut aliases = HashMap::new();
+    let resolve =
+        |map: &HashMap<VReg, Option<VOp8>>, v| map.get(&v).copied().unwrap_or(Some(VOp8::VReg(v)));
+    let operand = |map: &HashMap<VReg, Option<VOp8>>, op| match op {
+        VOp8::VReg(v) => resolve(map, v),
+        _ => Some(op),
+    };
+    let copy = |map: &mut HashMap<_, _>, inst: &VmirInst| {
+        if let VmirInst::Mov8 { dst, src } = *inst {
+            map.insert(dst, resolve(map, src));
+        }
+    };
+    for inst in &prefix[start..idx] {
+        copy(&mut aliases, inst);
+    }
+    let x = resolve(&aliases, left);
+    let y = operand(&aliases, right);
+    aliases.insert(dst, None);
+    for inst in &prefix[idx + 1..] {
+        copy(&mut aliases, inst);
+    }
+    let a = resolve(&aliases, lhs);
+    let b = operand(&aliases, rhs);
+    if (op == AluOp8::Sub && a == x && b == y)
+        || (op == AluOp8::Add && a.is_none() && (b == x || b == y))
+    {
+        insts.pop();
+    }
+}

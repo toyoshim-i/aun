@@ -2050,6 +2050,7 @@ impl<'a> IselCtx<'a> {
                 self.lower_terminator(&bb.term, &mut insts)?
             };
 
+            special::reuse_carry(&mut insts, &term);
             let tail_blk = VmirBlock {
                 id: self.cur_vbid,
                 label: None,

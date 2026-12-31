@@ -10,6 +10,7 @@
 
 mod bcd;
 mod carry;
+pub(super) use carry::reuse_carry;
 mod pool_queue;
 mod rotate;
 
