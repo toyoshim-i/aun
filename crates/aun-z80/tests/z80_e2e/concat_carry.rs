@@ -191,3 +191,175 @@ pub fn main()->u16 {
         assert!(!body.contains("    cp "), "{body}");
     }
 }
+
+#[test]
+fn nested_shift_loop_keeps_cursor_and_accumulators_in_registers() {
+    let src = r#"
+target demo : z80 {}
+#[export]
+#[inline(never)]
+pub fn unpack_concat(src: &[u8; 176], dst: &mut [u8; 132], cols: u8) {
+    let mut k: u8 = 0u8;
+    for c in 0u8..cols {
+        let mut b: u8 = 0u8;
+        let mut r: u8 = 0u8;
+        let mut g: u8 = 0u8;
+        for _q in 0u8..4u8 {
+            let mut t: u8 = src[k] << 2u8;
+            {b, t} <<= 2;
+            {r, t} <<= 2;
+            {g, t} <<= 2;
+            k = k +% 1u8;
+        }
+        dst[c] = b;
+        dst[c +% 44u8] = r;
+        dst[c +% 88u8] = g;
+    }
+}
+fn main() {}
+"#;
+    let mut prog = aun_front::compile_str(0, src).unwrap();
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    for no_shadow_regs in [false, true] {
+        let out = aun_z80::compile_z80_with_options(
+            &prog,
+            &[],
+            CompileOptions {
+                no_shadow_regs,
+                ..CompileOptions::release()
+            },
+        )
+        .unwrap();
+        let mut cpu = Z80::new();
+        let start = out.code_origin as usize;
+        cpu.ram[start..start + out.resident_bin.len()].copy_from_slice(&out.resident_bin);
+        for cols in [0u8, 1, 17, 44] {
+            let input: [u8; 176] = std::array::from_fn(|i| (i as u8).wrapping_mul(79));
+            cpu.ram[0xa000..0xa0b0].copy_from_slice(&input);
+            cpu.ram[0xa100..0xa184].fill(0xaa);
+            // The first two pointer arguments use HL and DE. The byte argument
+            // occupies the first static parameter slot in this single-function case.
+            cpu.ram[0xc000] = cols;
+            cpu.set_de(0xa100);
+            cpu.call(
+                &mut MockHal::default(),
+                out.symbols["unpack_concat"],
+                0xa000,
+                500000,
+            );
+            for c in 0..44 {
+                for (plane, n) in [4, 2, 0].into_iter().enumerate() {
+                    let expected = if c < cols as usize {
+                        input[c * 4..c * 4 + 4]
+                            .iter()
+                            .fold(0u8, |x, t| (x << 2) | ((t >> n) & 3))
+                    } else {
+                        0xaa
+                    };
+                    assert_eq!(
+                        cpu.ram[0xa100 + plane * 44 + c],
+                        expected,
+                        "no_shadow={no_shadow_regs} {cols} {c} {plane}"
+                    );
+                }
+            }
+        }
+        let body = out
+            .asm_listing
+            .split("    djnz ")
+            .next()
+            .unwrap()
+            .rsplit_once(":\n")
+            .unwrap()
+            .1;
+        assert!(
+            body.contains("    rl ") && !body.contains("__aun_ram") && !body.contains("    exx"),
+            "no_shadow={no_shadow_regs}\n{}",
+            out.asm_listing
+        );
+    }
+}
+
+#[test]
+fn borrow_loop_keeps_mask_and_stride_in_registers() {
+    let src = r#"
+target demo : z80 {}
+static mut BUF: [u8; 4096];
+
+#[export]
+#[inline(never)]
+#[hot]
+pub fn line_borrow(off0: u16, mask0: u8, dx: u8, dy: u8, sy: u16) {
+    let mut off: u16 = off0;
+    let mut mask: u8 = mask0;
+    let mut err: u8 = dy >> 1u8;
+    let mut rem: u8 = dy;
+    loop {
+        BUF[off] = mask;
+        off = off +% sy;
+        let {borrow: u1, e: u8} = err - dx;
+        err = e;
+        if borrow == 1 {
+            err = err +% dy;
+            mask >|>= 1u8;
+            if (mask & 0x80u8) != 0u8 { off = off +% 1u16; }
+        }
+        if rem == 0u8 { break; }
+        rem = rem -% 1u8;
+    }
+}
+fn main() {}
+"#;
+    let mut prog = aun_front::compile_str(0, src).unwrap();
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    for no_shadow_regs in [false, true] {
+        let out = aun_z80::compile_z80_with_options(
+            &prog,
+            &[],
+            CompileOptions {
+                no_shadow_regs,
+                ..CompileOptions::release()
+            },
+        )
+        .unwrap();
+        let mut cpu = Z80::new();
+        let start = out.code_origin as usize;
+        cpu.ram[start..start + out.resident_bin.len()].copy_from_slice(&out.resident_bin);
+        for (dx, dy) in [(0u8, 0u8), (5, 13), (17, 19), (240, 255)] {
+            cpu.ram[0xc000..0xd000].fill(0);
+            cpu.ram[0xd000..0xd005].copy_from_slice(&[1, dx, dy, 12, 0]);
+            cpu.call(
+                &mut MockHal::default(),
+                out.symbols["line_borrow"],
+                0,
+                500000,
+            );
+            let mut expected = [0u8; 4096];
+            let (mut off, mut mask, mut err) = (0usize, 1u8, dy >> 1);
+            for _ in 0..=dy {
+                expected[off] = mask;
+                off += 12;
+                let (e, b) = err.overflowing_sub(dx);
+                err = e;
+                if b {
+                    err = err.wrapping_add(dy);
+                    mask = mask.rotate_right(1);
+                    off += usize::from(mask & 128 != 0);
+                }
+            }
+            assert_eq!(cpu.ram[0xc000..0xd000], expected, "{dx} {dy}");
+        }
+        let body = out
+            .asm_listing
+            .split_once("line_borrow_bb")
+            .unwrap()
+            .1
+            .split_once("    djnz ")
+            .unwrap()
+            .0;
+        assert!(
+            body.contains("    sub ") && !body.contains("__aun_ram") && !body.contains("    cp "),
+            "{body}"
+        );
+    }
+}

@@ -381,9 +381,10 @@ pub fn main() {
         let mut prog = aun_front::compile_str(0, src).unwrap();
         prog.opt_goal = aun_ir::OptGoal::Size;
         let out = crate::compile_z80_with_options(&prog, &[], CompileOptions::release()).unwrap();
+        let has_rot = out.asm_listing.contains("rrca") || out.asm_listing.contains("rrc ");
         assert!(
-            out.asm_listing.contains("rrca") && out.asm_listing.contains("jr nc,"),
-            "expected rrca + jr nc:\n{}",
+            has_rot && out.asm_listing.contains("jr nc,") && !out.asm_listing.contains("cp 0x80"),
+            "expected fused rotate + jr nc without cp 0x80:\n{}",
             out.asm_listing
         );
     }

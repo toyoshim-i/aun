@@ -1517,3 +1517,94 @@ fn branch_hints_keep_hot_joins_contiguous_without_losing_size_fallthrough() {
     f.size_mode = true;
     assert_eq!(&compute_vmir_emit_order(&f, &cfg)[..4], &[0, 2, 3, 4]);
 }
+
+#[test]
+fn hoist_loop_index_frame_base_and_rrc_lowering() {
+    let mut f = VmirFunction::new(0, "ix_hoist", "ix_hoist");
+    let s0 = f.new_frame_slot(1, FrameSlotKind::Local(0), "dx", false);
+    let s1 = f.new_frame_slot(1, FrameSlotKind::Local(1), "dy", false);
+    let a = f.new_vreg(RegClass::Fixed8(PhysReg8::A));
+    let b = f.new_vreg(RegClass::Fixed8(PhysReg8::B));
+    let c = f.new_vreg(RegClass::Fixed8(PhysReg8::C));
+    let p0 = f.new_vreg(RegClass::Fixed16(PhysReg16::IX));
+    let p1 = f.new_vreg(RegClass::Fixed16(PhysReg16::IX));
+    f.allocated.insert(a, PhysLoc::Reg8(PhysReg8::A));
+    f.allocated.insert(b, PhysLoc::Reg8(PhysReg8::B));
+    f.allocated.insert(c, PhysLoc::Reg8(PhysReg8::C));
+    f.allocated.insert(p0, PhysLoc::Reg16(PhysReg16::IX));
+    f.allocated.insert(p1, PhysLoc::Reg16(PhysReg16::IX));
+    f.save_ix = true;
+    f.blocks = vec![
+        VmirBlock {
+            id: VBlockId(0),
+            label: None,
+            insts: vec![VmirInst::Const8 { dst: b, val: 4 }],
+            term: VmirTerm::Jump(VBlockId(1)),
+        },
+        VmirBlock {
+            id: VBlockId(1),
+            label: None,
+            insts: vec![
+                VmirInst::FrameAddr {
+                    dst: p0,
+                    slot: s0,
+                    offset: 0,
+                },
+                VmirInst::Alu8 {
+                    op: AluOp8::Sub,
+                    dst: Some(a),
+                    lhs: a,
+                    rhs: VOp8::Ind { base: p0, disp: 0 },
+                },
+                VmirInst::FrameAddr {
+                    dst: p1,
+                    slot: s1,
+                    offset: 0,
+                },
+                VmirInst::Alu8 {
+                    op: AluOp8::Add,
+                    dst: Some(a),
+                    lhs: a,
+                    rhs: VOp8::Ind { base: p1, disp: 0 },
+                },
+                VmirInst::Shift8 {
+                    op: ShiftOp::Rrc,
+                    dst: c,
+                    src: c,
+                },
+                VmirInst::Shift8 {
+                    op: ShiftOp::Rrc,
+                    dst: a,
+                    src: a,
+                },
+            ],
+            term: VmirTerm::Djnz {
+                counter_in: b,
+                counter_out: b,
+                target: VBlockId(1),
+                fallthrough: VBlockId(2),
+            },
+        },
+        VmirBlock {
+            id: VBlockId(2),
+            label: None,
+            insts: vec![],
+            term: VmirTerm::Ret {
+                cond: None,
+                vals: vec![(a, PhysLoc::Reg8(PhysReg8::A))],
+            },
+        },
+    ];
+    let mut frame_addrs = HashMap::new();
+    frame_addrs.insert(s0, SymExpr::SymOffset("__aun_ram".into(), 10));
+    frame_addrs.insert(s1, SymExpr::SymOffset("__aun_ram".into(), 11));
+    super::frame_base::hoist_loop_index_frame_base(&mut f, &frame_addrs);
+    let mut asm = LirEmission::new();
+    lower_vmir_to_lir(&f, &frame_addrs, &mut asm).expect("lower hoisted IX loop");
+    let text = asm.into_text();
+    assert_eq!(text.matches("ld ix, ").count(), 1, "{text}");
+    assert!(text.contains("sub (ix + 0)"), "{text}");
+    assert!(text.contains("add a, (ix + 1)"), "{text}");
+    assert!(text.contains("rrc c"), "{text}");
+    assert!(text.contains("rrca"), "{text}");
+}

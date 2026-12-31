@@ -729,20 +729,14 @@ impl<'a> IselCtx<'a> {
         insts: &mut Vec<VmirInst>,
     ) -> Option<()> {
         if let Some(&(src_v, is_right)) = self.rot1_u8.get(&dst) {
-            let a_in = self.materialize_acc8(src_v, insts)?;
-            let a_out = self.vmir.new_vreg(RegClass::Acc8);
-            insts.push(if is_right {
-                VmirInst::Rrca {
-                    dst: a_out,
-                    src: a_in,
-                }
-            } else {
-                VmirInst::Rlca {
-                    dst: a_out,
-                    src: a_in,
-                }
+            let s_in = self.materialize_vreg(src_v, insts)?;
+            let s_out = self.vmir.new_vreg(RegClass::Any8);
+            insts.push(VmirInst::Shift8 {
+                op: if is_right { ShiftOp::Rrc } else { ShiftOp::Rlc },
+                dst: s_out,
+                src: s_in,
             });
-            self.vals.insert(dst, ValBinding::VReg(a_out));
+            self.vals.insert(dst, ValBinding::VReg(s_out));
             self.val_width.insert(dst, VRegWidth::W8);
             return Some(());
         }

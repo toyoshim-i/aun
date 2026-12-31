@@ -1173,3 +1173,100 @@ fn fold_mem_bit_ops_respects_volatile_barriers_and_bc_de_bases() {
         "DE-base and barrier-separated Bit tests must not fold: {insts:#?}"
     );
 }
+
+#[test]
+fn inplace_rmw_brackets_ptr_store_copy_and_preheader_const_sink() {
+    let mut f = VmirFunction::new(0, "rmw_sched", "rmw_sched");
+    let b = f.new_vreg(RegClass::Any8);
+    let b_tmp = f.new_vreg(RegClass::Gpr8);
+    let acc = f.new_vreg(RegClass::Acc8);
+    let ptr = f.new_vreg(RegClass::Any16);
+    let ptr_tmp = f.new_vreg(RegClass::Hl16);
+    let step = f.new_vreg(RegClass::BcDe16);
+    let st_copy = f.new_vreg(RegClass::Acc8);
+    let cnt = f.new_vreg(RegClass::B8);
+
+    f.blocks = vec![
+        mk_bb(
+            0,
+            vec![c8(b, 0), c16(ptr, 0xC000), c16(step, 40), c8(cnt, 4)],
+            VmirTerm::Jump(VBlockId(1)),
+        ),
+        mk_bb(
+            1,
+            vec![
+                m8(st_copy, b),
+                VmirInst::StoreInd8 {
+                    base: ptr,
+                    disp: 0,
+                    src: VOp8::VReg(st_copy),
+                },
+                m16(ptr_tmp, ptr),
+                VmirInst::Add16 {
+                    dst: ptr_tmp,
+                    lhs: ptr_tmp,
+                    rhs: step,
+                },
+                m16(ptr, ptr_tmp),
+                m8(b_tmp, b),
+                VmirInst::Alu8 {
+                    op: AluOp8::Add,
+                    dst: Some(acc),
+                    lhs: acc,
+                    rhs: VOp8::VReg(acc),
+                },
+                VmirInst::Shift8 {
+                    op: ShiftOp::Rl,
+                    dst: b_tmp,
+                    src: b_tmp,
+                },
+                m8(b, b_tmp),
+            ],
+            VmirTerm::Djnz {
+                counter_in: cnt,
+                counter_out: cnt,
+                target: VBlockId(1),
+                fallthrough: VBlockId(2),
+            },
+        ),
+        mk_bb(2, vec![], ret_void()),
+    ];
+
+    optimize_vmir_pre_alloc(&mut f, false);
+
+    // 1. Both the 16-bit pointer `Add16` bracket and 8-bit `Shift8` bracket collapse in place.
+    assert_eq!(f.vregs[ptr.0 as usize].class, RegClass::Ptr16);
+    assert_eq!(f.vregs[b.0 as usize].class, RegClass::Gpr8);
+    assert!(
+        f.blocks[1].insts.iter().any(|i| matches!(
+            i,
+            VmirInst::StoreInd8 {
+                base,
+                disp: 0,
+                src: VOp8::VReg(src),
+            } if *base == ptr && *src == b
+        )),
+        "StoreInd8 must use `b` directly through `Ptr16`: {:?}",
+        f.blocks[1].insts
+    );
+    assert!(
+        f.blocks[1].insts.iter().any(|i| matches!(
+            i,
+            VmirInst::Shift8 {
+                op: ShiftOp::Rl,
+                dst,
+                src,
+            } if *dst == b && *src == b
+        )),
+        "Shift8 must operate in-place on `b`: {:?}",
+        f.blocks[1].insts
+    );
+    assert!(
+        !f.blocks[1]
+            .insts
+            .iter()
+            .any(|i| matches!(i, VmirInst::Mov8 { .. } | VmirInst::Mov16 { .. })),
+        "no copy brackets should remain in loop body: {:?}",
+        f.blocks[1].insts
+    );
+}

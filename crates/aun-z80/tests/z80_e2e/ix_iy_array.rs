@@ -1909,10 +1909,12 @@ fn z80_e2e_issue63_physics_ball_loop_chain_ptr_in_ix() {
                 "collide_walls must promote inner WALL_SEGS loop to IY while keeping outer IX live without RAM spills:\n{cw_body}"
             );
             let psf_body = slice_body("physics_step_frame");
+            let has_stride_step = (psf_body.contains("ld de, 0x0021")
+                && psf_body.contains("add ix, de"))
+                || (psf_body.contains("ld bc, 0x0021") && psf_body.contains("add ix, bc"));
             assert!(
                 psf_body.contains("ld ix, __aun_ram + 64")
-                    && psf_body.contains("ld de, 0x0021")
-                    && psf_body.contains("add ix, de")
+                    && has_stride_step
                     && psf_body.contains("call step_ball_substep"),
                 "physics_step_frame must walk G_STATE.balls in IX and call step_ball_substep:\n{psf_body}"
             );

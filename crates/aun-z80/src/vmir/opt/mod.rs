@@ -13,6 +13,7 @@
 
 mod byte_chain;
 mod cfg;
+mod schedule;
 
 use super::*;
 use std::collections::HashMap;
@@ -25,9 +26,14 @@ pub fn optimize_vmir_pre_alloc(func: &mut VmirFunction, size_mode: bool) {
     fold_pair_join_split(func);
     propagate_single_def_copies(func);
     collapse_local_single_use_moves(func);
+    schedule::collapse_local_inplace_rmw_brackets(func);
+    schedule::fold_ptr_store_ind8_copy(func);
     cfg::fold_cmp_sub_carry_branch(func);
     forward_local_mem_and_kill_dead_stores(func);
     collapse_local_single_use_moves(func);
+    schedule::collapse_local_inplace_rmw_brackets(func);
+    schedule::fold_ptr_store_ind8_copy(func);
+    schedule::schedule_jump_preheader_defs(func);
     fold_mem_bit_ops(func);
     canonicalize_add16_const_rhs(func);
     hoist_loop_invariant_const16(func);

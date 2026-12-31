@@ -758,18 +758,18 @@ pub fn main() {
     let right_loop = right_asm.split("step_line_right_bb2:").nth(1).unwrap();
     let left_loop = left_asm.split("step_line_left_bb2:").nth(1).unwrap();
     assert!(
-        right_loop.contains("rrca")
+        (right_loop.contains("rrca") || right_loop.contains("rrc "))
             && right_loop.contains("jr nc,")
             && !right_loop.contains("srl ")
             && !right_loop.contains("cp 0x80"),
-        "issue #827 P2: step_line_right loop must lower rotate+wrap to rrca + jr nc:\n{right_asm}"
+        "issue #827 P2: step_line_right loop must lower rotate+wrap to rrca/rrc + jr nc:\n{right_asm}"
     );
     assert!(
-        left_loop.contains("rlca")
+        (left_loop.contains("rlca") || left_loop.contains("rlc "))
             && left_loop.contains("jr nc,")
             && !left_loop.contains("sla ")
             && !left_loop.contains("cp 0x01"),
-        "issue #827 P2: step_line_left loop must lower rotate+wrap to rlca + jr nc:\n{left_asm}"
+        "issue #827 P2: step_line_left loop must lower rotate+wrap to rlca/rlc + jr nc:\n{left_asm}"
     );
 
     let mut cpu = Z80::new();

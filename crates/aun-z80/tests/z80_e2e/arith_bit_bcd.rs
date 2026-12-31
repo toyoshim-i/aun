@@ -1682,8 +1682,8 @@ fn z80_e2e_issue69_multi_space_swap_boundary_bidirectional_and_bank_safe() {
             if k == 19u8 { acc = acc +% (STAGE3_LUT[19u16] as u16); }
             if k == 20u8 { acc = acc +% (STAGE3_LUT[20u16] as u16); }
             if k == 21u8 { acc = acc +% (STAGE3_LUT[21u16] as u16); }
-            if k == 22u8 { acc = acc +% (STAGE3_LUT[22u16] as u16); }
-            if k == 23u8 { acc = acc +% (STAGE3_LUT[23u16] as u16); }
+            if k == 22u8 { acc = acc +% (STAGE3_LUT[22u16] as u16); } if k == 23u8 { acc = acc +% (STAGE3_LUT[23u16] as u16); } if k == 24u8 { acc = acc +% (STAGE3_LUT[24u16] as u16); } if k == 25u8 { acc = acc +% (STAGE3_LUT[25u16] as u16); } if k == 26u8 { acc = acc +% (STAGE3_LUT[26u16] as u16); }
+            if k == 27u8 { acc = acc +% (STAGE3_LUT[27u16] as u16); } if k == 28u8 { acc = acc +% (STAGE3_LUT[28u16] as u16); } if k == 29u8 { acc = acc +% (STAGE3_LUT[29u16] as u16); } if k == 30u8 { acc = acc +% (STAGE3_LUT[30u16] as u16); } if k == 31u8 { acc = acc +% (STAGE3_LUT[31u16] as u16); }
             let lut_v: u8 = STAGE3_LUT[k as u16];
             let blitted: u8 = stage3_blit_bridge(lut_v);
             acc +% (blitted as u16)

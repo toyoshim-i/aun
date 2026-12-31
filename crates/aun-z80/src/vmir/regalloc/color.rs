@@ -1366,9 +1366,16 @@ pub(super) fn color_graph(
                     if b_class[u].width() == VRegWidth::W16 {
                         uncolored_has_16 = true;
                         uncolored_blocked_16 = uncolored_blocked_16.union(expand_to_pair_mask(f));
+                        let hl_is_last_main_gpr16 = !f.intersects(RegMask::HL)
+                            && f.intersects(RegMask::BC)
+                            && f.intersects(RegMask::DE)
+                            && candidates_for_class(b_class[u], cfg, false)
+                                .iter()
+                                .any(|c| *c == PhysLoc::Reg16(PhysReg16::HL));
                         if b_class[r].width() == VRegWidth::W8
                             && (matches!(b_class[u], RegClass::Hl16 | RegClass::Ptr16)
-                                || hl_mem16_w[u] > 0)
+                                || hl_mem16_w[u] > 0
+                                || hl_is_last_main_gpr16)
                         {
                             uncolored_hl_pressure_w =
                                 uncolored_hl_pressure_w.saturating_add(b_weight[u].max(1));
@@ -1408,7 +1415,7 @@ pub(super) fn color_graph(
             for &u in &b_neighbors[r] {
                 if root_color[u].is_none() && (b_max_depth[u] > 0 || ix_used || iy_used) {
                     match b_class[u] {
-                        RegClass::Hl16 => {
+                        RegClass::Hl16 | RegClass::Ptr16 => {
                             fatal_for_uncolored_16 =
                                 fatal_for_uncolored_16.union(RegMask::HL.union(RegMask::HL_ALT));
                         }

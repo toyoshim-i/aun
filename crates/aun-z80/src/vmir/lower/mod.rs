@@ -3,10 +3,11 @@
 
 mod analysis;
 mod frame;
+mod frame_base;
 
 use self::analysis::{
     compute_block_entry_banks, compute_block_live_across_masks, compute_phys_reg_liveness,
-    compute_vmir_emit_order, flags_dead_after, vmir_call_uses_annot,
+    compute_vmir_emit_order, flags_dead_after, szp_flags_dead_after, vmir_call_uses_annot,
 };
 use self::frame::{
     emit_fixed_stack_prologue, emit_ix_fast_entry_wrapper, fn_must_preserve_iy,
@@ -303,6 +304,7 @@ pub(crate) fn emit_vmir_compiled_fn_with_ctx(
         };
         frame_addrs.insert(sid, uchiguri_addr_to_sym(addr));
     }
+    frame_base::hoist_loop_index_frame_base(&mut resolved, &frame_addrs);
     lower_vmir_to_lir_full(
         Some(program),
         Some(layout),
@@ -318,6 +320,7 @@ struct InstLowerCtx {
     cur_af: RegBank,
     cur_gpr: RegBank,
     flags_dead: bool,
+    szp_flags_dead: bool,
     call_has_stack_args: bool,
 }
 
@@ -515,6 +518,17 @@ fn lower_vmir_to_lir_full(
                 }
                 _ => false,
             };
+            let szp_flags_dead = match inst {
+                VmirInst::Shift8 {
+                    op: ShiftOp::Rrc | ShiftOp::Rlc,
+                    dst,
+                    ..
+                } => {
+                    reg8_of(func, *dst).ok() == Some(Reg8::A)
+                        && szp_flags_dead_after(func, &vcfg, bi, ii)
+                }
+                _ => false,
+            };
             let call_has_stack_args =
                 matches!(inst, VmirInst::Call { .. } | VmirInst::CallInd { .. })
                     && pending_stack_args > 0;
@@ -523,6 +537,7 @@ fn lower_vmir_to_lir_full(
                 cur_af,
                 cur_gpr,
                 flags_dead,
+                szp_flags_dead,
                 call_has_stack_args,
             };
             lower_inst(program, func, frame_addrs, inst, ictx, &mut asm_uid, asm)?;
@@ -1236,11 +1251,20 @@ fn lower_inst(
                 })
                 .unwrap();
             }
-            asm.emit_instruction(LirInst::Shift8 {
-                op: *op,
-                target: Op8::Reg(d),
-            })
-            .unwrap();
+            if d == Reg8::A && matches!(op, ShiftOp::Rrc | ShiftOp::Rlc) && ictx.szp_flags_dead {
+                asm.emit_instruction(if *op == ShiftOp::Rrc {
+                    LirInst::Rrca
+                } else {
+                    LirInst::Rlca
+                })
+                .unwrap();
+            } else {
+                asm.emit_instruction(LirInst::Shift8 {
+                    op: *op,
+                    target: Op8::Reg(d),
+                })
+                .unwrap();
+            }
         }
         VmirInst::Bit { bit, target } => {
             let t = op8_of(func, *target)?;

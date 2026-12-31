@@ -121,11 +121,8 @@ pub(super) fn rewrite_spills(
             }
             let info = &func.vregs[vi];
             class_occupies_hl(info.class)
-                || (info.unspillable
-                    && matches!(
-                        info.class,
-                        RegClass::Ptr16 | RegClass::Gpr16 | RegClass::Any16
-                    ))
+                || info.class == RegClass::Ptr16
+                || (info.unspillable && matches!(info.class, RegClass::Gpr16 | RegClass::Any16))
         };
         let mut live = liveness.live_out[bi].clone();
         func.blocks[bi].term.for_each_def(|v| {

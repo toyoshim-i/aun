@@ -137,136 +137,174 @@ pub(super) fn compute_vmir_emit_order(func: &VmirFunction, vcfg: &VmirCfg) -> Ve
     order
 }
 
+const FLAG_MAX_SCAN: usize = 32;
+const FLAG_C: u8 = 1;
+const FLAG_SZP: u8 = 2;
+
+fn scan_flags_dead(
+    func: &VmirFunction,
+    vcfg: &VmirCfg,
+    bi: usize,
+    start_ii: usize,
+    mut need: u8,
+    follow_depth: u8,
+    budget: &mut usize,
+) -> bool {
+    let bb = &func.blocks[bi];
+    for inst in &bb.insts[start_ii..] {
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        match inst {
+            // Full-flag killers (S, Z, H, P/V, N, C) that read no flags.
+            VmirInst::Alu8 {
+                op: AluOp8::Add | AluOp8::Sub | AluOp8::And | AluOp8::Or | AluOp8::Xor | AluOp8::Cp,
+                ..
+            }
+            | VmirInst::Neg { .. }
+            | VmirInst::Shift8 {
+                op: ShiftOp::Sla | ShiftOp::Sra | ShiftOp::Srl | ShiftOp::Rlc | ShiftOp::Rrc,
+                ..
+            }
+            | VmirInst::ClearCarry
+            | VmirInst::PopAf(_)
+            | VmirInst::Call { .. }
+            | VmirInst::CallInd { .. } => return true,
+            // Carry-only writers (read no flags): `add hl/ix/iy, rr`, `rlca`, `rrca`.
+            VmirInst::Add16 { .. } | VmirInst::Rlca { .. } | VmirInst::Rrca { .. } => {
+                need &= !FLAG_C;
+                if need == 0 {
+                    return true;
+                }
+            }
+            // S/Z/P writers (preserve Carry, read no flags): `inc r`, `dec r`, `bit b, r`.
+            VmirInst::Inc8 { .. } | VmirInst::Dec8 { .. } | VmirInst::Bit { .. } => {
+                need &= !FLAG_SZP;
+                if need == 0 {
+                    return true;
+                }
+            }
+            // Carry readers that overwrite Carry only: `rla`, `rra`.
+            VmirInst::Rla { .. } | VmirInst::Rra { .. } => {
+                if (need & FLAG_C) != 0 {
+                    return false;
+                }
+            }
+            // Carry readers that overwrite all flags: `adc`/`sbc`, `rl`/`rr`, `adc/sbc hl, rr`.
+            VmirInst::Alu8 {
+                op: AluOp8::Adc | AluOp8::Sbc,
+                ..
+            }
+            | VmirInst::Shift8 {
+                op: ShiftOp::Rl | ShiftOp::Rr,
+                ..
+            }
+            | VmirInst::AdcHl { .. }
+            | VmirInst::SbcHl { .. } => {
+                if (need & FLAG_C) != 0 {
+                    return false;
+                }
+                return true;
+            }
+            // Flag-transparent instructions (neither read nor write observable S/Z/P/C flags).
+            VmirInst::Mov8 { .. }
+            | VmirInst::Mov16 { .. }
+            | VmirInst::Const8 { .. }
+            | VmirInst::Const16 { .. }
+            | VmirInst::FrameAddr { .. }
+            | VmirInst::LoadFrame8 { .. }
+            | VmirInst::StoreFrame8 { .. }
+            | VmirInst::LoadFrame16 { .. }
+            | VmirInst::StoreFrame16 { .. }
+            | VmirInst::LoadMem8 { .. }
+            | VmirInst::StoreMem8 { .. }
+            | VmirInst::LoadMem16 { .. }
+            | VmirInst::StoreMem16 { .. }
+            | VmirInst::LoadInd8 { .. }
+            | VmirInst::StoreInd8 { .. }
+            | VmirInst::LoadInd16 { .. }
+            | VmirInst::StoreInd16 { .. }
+            | VmirInst::Inc16 { .. }
+            | VmirInst::Dec16 { .. }
+            | VmirInst::Cpl { .. }
+            | VmirInst::Set { .. }
+            | VmirInst::Res { .. }
+            | VmirInst::BitRmwInd { .. }
+            | VmirInst::PairSplit { .. }
+            | VmirInst::PairJoin { .. }
+            | VmirInst::Push16(_)
+            | VmirInst::PushByte8(_)
+            | VmirInst::Pop16(_)
+            | VmirInst::Exx
+            | VmirInst::ExDeHl
+            | VmirInst::Di
+            | VmirInst::Ei
+            | VmirInst::Nop
+            | VmirInst::PortIn { .. }
+            | VmirInst::PortOut { .. }
+            | VmirInst::PortOutReg { .. } => continue,
+            // AF-bank switches, inline asm, or barriers: stay conservative.
+            _ => return false,
+        }
+    }
+    match bb.term {
+        VmirTerm::Ret { cond: None, .. }
+        | VmirTerm::Reti
+        | VmirTerm::JpInd(_)
+        | VmirTerm::Unreachable => true,
+        VmirTerm::Jump(target) if follow_depth > 0 => {
+            vcfg.block_idx.get(&target).copied().is_some_and(|ti| {
+                scan_flags_dead(func, vcfg, ti, 0, need, follow_depth - 1, budget)
+            })
+        }
+        VmirTerm::CondJump {
+            cond: Cond::C | Cond::NC,
+            then_bb,
+            else_bb,
+        } if (need & FLAG_C) == 0 && follow_depth > 0 => {
+            let mut ok = |t| {
+                vcfg.block_idx.get(&t).copied().is_some_and(|ti| {
+                    scan_flags_dead(func, vcfg, ti, 0, need, follow_depth - 1, budget)
+                })
+            };
+            ok(then_bb) && ok(else_bb)
+        }
+        VmirTerm::Djnz {
+            target,
+            fallthrough,
+            ..
+        } if follow_depth > 0 => {
+            let mut ok = |t| {
+                vcfg.block_idx.get(&t).copied().is_some_and(|ti| {
+                    scan_flags_dead(func, vcfg, ti, 0, need, follow_depth - 1, budget)
+                })
+            };
+            ok(target) && ok(fallthrough)
+        }
+        _ => false,
+    }
+}
+
 /// Returns `true` when CPU flags are provably dead immediately after `bb.insts[ii]` (bounded
 /// $O(1)$ local scan tracking Carry vs S/Z/P independently, allowing `Const8(A, 0)` to lower to
 /// 1-byte/4T `xor a` across partial-flag sequences like `Add16; Rla; Sla`).
 pub(super) fn flags_dead_after(func: &VmirFunction, vcfg: &VmirCfg, bi: usize, ii: usize) -> bool {
-    const MAX_SCAN: usize = 32;
-    const F_C: u8 = 1;
-    const F_SZP: u8 = 2;
-    fn scan_block(
-        func: &VmirFunction,
-        vcfg: &VmirCfg,
-        bi: usize,
-        start_ii: usize,
-        mut need: u8,
-        allow_jump_follow: bool,
-        budget: &mut usize,
-    ) -> bool {
-        let bb = &func.blocks[bi];
-        for inst in &bb.insts[start_ii..] {
-            if *budget == 0 {
-                return false;
-            }
-            *budget -= 1;
-            match inst {
-                // Full-flag killers (S, Z, H, P/V, N, C) that read no flags.
-                VmirInst::Alu8 {
-                    op:
-                        AluOp8::Add | AluOp8::Sub | AluOp8::And | AluOp8::Or | AluOp8::Xor | AluOp8::Cp,
-                    ..
-                }
-                | VmirInst::Neg { .. }
-                | VmirInst::Shift8 {
-                    op: ShiftOp::Sla | ShiftOp::Sra | ShiftOp::Srl | ShiftOp::Rlc | ShiftOp::Rrc,
-                    ..
-                }
-                | VmirInst::ClearCarry
-                | VmirInst::PopAf(_)
-                | VmirInst::Call { .. }
-                | VmirInst::CallInd { .. } => return true,
-                // Carry-only writers (read no flags): `add hl/ix/iy, rr`, `rlca`, `rrca`.
-                VmirInst::Add16 { .. } | VmirInst::Rlca { .. } | VmirInst::Rrca { .. } => {
-                    need &= !F_C;
-                    if need == 0 {
-                        return true;
-                    }
-                }
-                // S/Z/P writers (preserve Carry, read no flags): `inc r`, `dec r`, `bit b, r`.
-                VmirInst::Inc8 { .. } | VmirInst::Dec8 { .. } | VmirInst::Bit { .. } => {
-                    need &= !F_SZP;
-                    if need == 0 {
-                        return true;
-                    }
-                }
-                // Carry readers that overwrite Carry only: `rla`, `rra`.
-                VmirInst::Rla { .. } | VmirInst::Rra { .. } => {
-                    if (need & F_C) != 0 {
-                        return false;
-                    }
-                }
-                // Carry readers that overwrite all flags: `adc`/`sbc`, `rl`/`rr`, `adc/sbc hl, rr`.
-                VmirInst::Alu8 {
-                    op: AluOp8::Adc | AluOp8::Sbc,
-                    ..
-                }
-                | VmirInst::Shift8 {
-                    op: ShiftOp::Rl | ShiftOp::Rr,
-                    ..
-                }
-                | VmirInst::AdcHl { .. }
-                | VmirInst::SbcHl { .. } => {
-                    if (need & F_C) != 0 {
-                        return false;
-                    }
-                    return true;
-                }
-                // Flag-transparent instructions (neither read nor write observable S/Z/P/C flags).
-                VmirInst::Mov8 { .. }
-                | VmirInst::Mov16 { .. }
-                | VmirInst::Const8 { .. }
-                | VmirInst::Const16 { .. }
-                | VmirInst::FrameAddr { .. }
-                | VmirInst::LoadFrame8 { .. }
-                | VmirInst::StoreFrame8 { .. }
-                | VmirInst::LoadFrame16 { .. }
-                | VmirInst::StoreFrame16 { .. }
-                | VmirInst::LoadMem8 { .. }
-                | VmirInst::StoreMem8 { .. }
-                | VmirInst::LoadMem16 { .. }
-                | VmirInst::StoreMem16 { .. }
-                | VmirInst::LoadInd8 { .. }
-                | VmirInst::StoreInd8 { .. }
-                | VmirInst::LoadInd16 { .. }
-                | VmirInst::StoreInd16 { .. }
-                | VmirInst::Inc16 { .. }
-                | VmirInst::Dec16 { .. }
-                | VmirInst::Cpl { .. }
-                | VmirInst::Set { .. }
-                | VmirInst::Res { .. }
-                | VmirInst::BitRmwInd { .. }
-                | VmirInst::PairSplit { .. }
-                | VmirInst::PairJoin { .. }
-                | VmirInst::Push16(_)
-                | VmirInst::PushByte8(_)
-                | VmirInst::Pop16(_)
-                | VmirInst::Exx
-                | VmirInst::ExDeHl
-                | VmirInst::Di
-                | VmirInst::Ei
-                | VmirInst::Nop
-                | VmirInst::PortIn { .. }
-                | VmirInst::PortOut { .. }
-                | VmirInst::PortOutReg { .. } => continue,
-                // AF-bank switches, inline asm, or barriers: stay conservative.
-                _ => return false,
-            }
-        }
-        match bb.term {
-            VmirTerm::Ret { cond: None, .. }
-            | VmirTerm::Reti
-            | VmirTerm::JpInd(_)
-            | VmirTerm::Unreachable => true,
-            VmirTerm::Jump(target) if allow_jump_follow => vcfg
-                .block_idx
-                .get(&target)
-                .copied()
-                .is_some_and(|ti| scan_block(func, vcfg, ti, 0, need, false, budget)),
-            _ => false,
-        }
-    }
-    let mut budget = MAX_SCAN;
-    scan_block(func, vcfg, bi, ii + 1, F_C | F_SZP, true, &mut budget)
+    let mut budget = FLAG_MAX_SCAN;
+    scan_flags_dead(func, vcfg, bi, ii + 1, FLAG_C | FLAG_SZP, 1, &mut budget)
+}
+
+/// Returns `true` when S/Z/P flags are provably dead immediately after `bb.insts[ii]` (even if
+/// Carry is still consumed by a `jr c`/`jr nc` branch), allowing `Shift8(Rrc|Rlc, A, A)` to lower
+/// to 1-byte/4T `rrca`/`rlca`.
+pub(super) fn szp_flags_dead_after(
+    func: &VmirFunction,
+    vcfg: &VmirCfg,
+    bi: usize,
+    ii: usize,
+) -> bool {
+    let mut budget = FLAG_MAX_SCAN;
+    scan_flags_dead(func, vcfg, bi, ii + 1, FLAG_SZP, 3, &mut budget)
 }
 
 pub(super) fn compute_block_entry_banks(

@@ -337,8 +337,10 @@ pub fn main() -> u16 {
         .next()
         .unwrap();
     assert!(
-        rot_asm.contains("rrca") && !rot_asm.contains("and 0x80") && rot_asm.contains("jr nc"),
-        "issue #834: expected rrca + jr nc without `and 0x80`:\n{rot_asm}"
+        (rot_asm.contains("rrca") || rot_asm.contains("rrc "))
+            && !rot_asm.contains("and 0x80")
+            && rot_asm.contains("jr nc"),
+        "issue #834: expected rrca/rrc + jr nc without `and 0x80`:\n{rot_asm}"
     );
 
     let mut cpu = Z80::new();
