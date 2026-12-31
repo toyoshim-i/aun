@@ -125,7 +125,7 @@
       "patterns": [
         {
           "name": "storage.type.primitive.aun",
-          "match": "\\b(?:u8|i8|u16|i16|u32|i32|bool|q8_8|q10_6|fixed|bcd)\\b"
+          "match": "\\b(?:u1|u8|i8|u16|i16|u32|i32|bool|q8_8|q10_6|fixed|bcd)\\b"
         },
         {
           "name": "support.type.builtin.aun",
@@ -181,11 +181,11 @@
         },
         {
           "name": "keyword.operator.assignment.aun",
-          "match": "<<=|>>=|\\+=|-=|\\*=|/=|&=|\\|=|\\^=|="
+          "match": "<\\|<=|>\\|>=|<<=|>>=|\\+=|-=|\\*=|/=|&=|\\|=|\\^=|="
         },
         {
           "name": "keyword.operator.arithmetic.aun",
-          "match": "<<|>>|[+\\-*/%&|^!<>@]"
+          "match": "<\\|<|>\\|>|<<|>>|[+\\-*/%&|^!<>@]"
         }
       ]
     }

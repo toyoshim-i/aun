@@ -48,6 +48,7 @@ This document specifies the lexical structure, grammar, type system, borrow rule
 | `u16` / `i16` | 2 B | Little-endian 16-bit | Register pair (`HL`, `DE`, `BC`) |
 | `u32` / `i32` | 4 B | Little-endian 32-bit | Software / paired ops |
 | `bool` | 1 B | `0` (`false`) or `1` (`true`) | |
+| `u1` | 1 B | `0` or `1` | One-bit integer for carries and flags; see 2.3.2 in [Arithmetic Operators](#2-3-arithmetic-operators-and-overflow-semantics) |
 | `()` | 0 B | Unit type | Zero-sized |
 | `!` | 0 B | Never type (diverging) | Produced by `return`, `break`, `continue`, `transit`, panic |
 
@@ -90,6 +91,64 @@ All integer and fixed-point arithmetic operators follow three explicit modes:
 | **Saturating** | `+|`, `-|`, `*|` | Clamps to `[MIN, MAX]` | Clamps to `[MIN, MAX]` |
 
 Bitwise operators (`&`, `|`, `^`, `!`, `<<`, `>>`) operate on integers. Shift amounts `>= bit_width` trap in Debug (`PanicCode::Overflow`).
+
+#### 2.3.1 Shifts and Rotates
+The operand type selects the kind of right shift, so there is no separate operator for it:
+
+| Operation | Syntax | Bits shifted in |
+| :--- | :--- | :--- |
+| Logical right shift | `x >> n` with an unsigned `x` | `0` |
+| Arithmetic right shift | `x >> n` with a signed `x` | Copies of the sign bit |
+| Left shift | `x << n` | `0` |
+| Rotate left / right | `x <\|< n` / `x >\|> n` | The bits that leave at the other end |
+
+Cast to use the other right shift: `((x as i8) >> 1i8) as u8`.
+
+Rotates have the precedence of shifts, the compound forms `<|<=` and `>|>=`, and accept only unsigned operands. The count is taken modulo the bit width, so it never traps. Their `|` is in the middle of the operator; a trailing `|`, as in `+|`, means saturation.
+
+A CPU without a multi-bit rotate, such as the Z80 or 6502, repeats one-bit instructions, so prefer small constant counts there.
+
+#### 2.3.2 `u1` and Bit Concatenation
+`u1` is a one-bit unsigned integer. It supports `==`, `!=`, `&`, `|`, `^`, `!`, `match` and `as` casts. It is not a `bool`: write `if c == 1 { ... }`. `flag as u1` converts a `bool`, `x as u1` takes bit 0 of an integer, and `c as u8` gives `0` or `1`. As a `#[bits]` field it takes one bit.
+
+`{high, ..., low}` joins unsigned integers (`u1`, `u8`, `u16`, `u32`), high bits first. It is both a value and an assignment target:
+
+```aun
+w = {hi, lo};                      // u16 from two u8
+{hi, lo} = w;                      // split
+{hi, lo} <<= 1;                    // 16-bit shift across two u8
+{hi, lo} += 1;                     // 16-bit addition
+p = {n, v, 1u1, b, d, i, z, c};    // u8 from eight u1
+```
+
+- A concatenation of 8, 16 or 32 bits is an ordinary `u8`, `u16` or `u32`, with the usual overflow checks.
+- One of 9, 17 or 33 bits has a `u1` as its first or last element. It can only be assigned to, shifted into or rotated into another concatenation of the same width. Other widths are errors.
+- Literals inside a concatenation need a type suffix (`0u1`, `0u8`).
+- The whole right side is computed before anything is written, so `{x, y} = {y, x};` swaps. Elements are then written from left to right. The same place may not appear twice, and an element's index may not be assigned by an earlier element of the same target.
+- A compound assignment to a concatenation may not call a function in its target.
+- Variables must be declared before they are used as a target; there is no `let {c, a} = ...`.
+
+**Carry arithmetic.** When the first element of the target is the extra `u1`, it receives the carry of `+` or the borrow of `-`. Such a sum never overflows, so it never traps:
+
+```aun
+{c, a} = a + v;                    // add
+{c, a} = a + v + c;                // add with carry
+{c, a} = a - v - c;                // subtract with borrow (c is the borrow)
+{c, a} = a + !v + c;               // 6502/ARM subtract (c is "no borrow")
+{c, lo} = lo + x;                  // a wide sum in steps
+{c, hi} = hi + y + c;
+```
+
+The right side is `x + y`, `x + c` or `x + y + c`, or the same with `-`. `x` and `y` have the type of the elements below the `u1`, and at most one `u1` comes last. Each operand is computed at its own width first, so `!v` inverts only the bits of `v`.
+
+**Shifts and rotates through the extra bit.** `<<`, `>>`, `<|<` and `>|>` treat the `u1` as part of the value. The count is a `u8`:
+
+```aun
+{c, a} <|<= 1;                     // rotate left through carry (Z80 RL)
+{c, a} >|>= 1;                     // rotate right through carry (Z80 RR)
+{c, a} <<= 1;                      // shift left; the bit that leaves goes to c
+{a, c} >>= 1;                      // shift right; the bit that leaves goes to c
+```
 
 ### 2.4 Compound Types
 - **Structs**: `struct Vec2 { x: q8_8, y: q8_8 }`. Layout is packed in declaration order by default (no hidden padding unless `#[align(N)]` is specified; note that word-aligned targets such as `m68k` require even addresses for multi-byte accesses).

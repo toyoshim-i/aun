@@ -1738,7 +1738,9 @@ fn block_may_mutate_bcd(block: &Block, target_name: Option<&str>) -> bool {
                         .is_some_and(|eb| expr_may_mutate(eb, target))
             }
             ExprKind::Block(b) => block_may_mutate_bcd(b, target),
-            ExprKind::ArrayLit(elems) => elems.iter().any(|x| expr_may_mutate(x, target)),
+            ExprKind::ArrayLit(elems) | ExprKind::Concat(elems) => {
+                elems.iter().any(|x| expr_may_mutate(x, target))
+            }
             ExprKind::ArrayRepeat { val, .. } => expr_may_mutate(val, target),
             ExprKind::StructLit { fields, .. } => {
                 fields.iter().any(|(_, v)| expr_may_mutate(v, target))

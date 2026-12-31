@@ -8,6 +8,7 @@ target web : wasm32 {}
 "#;
 const PROGRAM: &str = include_str!("../../aun-ir/testdata/state_transitions.aun");
 const STATE_EXIT: &str = include_str!("../../aun-ir/testdata/state_exit.aun");
+const CONCAT: &str = include_str!("../../aun-ir/testdata/concat.aun");
 const SELF_TRANSITION: &str = include_str!("../../aun-ir/testdata/self_transition.aun");
 
 fn check(program: &str, entry: &str, expected: i32) {
@@ -42,4 +43,11 @@ fn transitions_end_the_handlers_of_the_states_they_leave() {
 #[test]
 fn self_transitions_leave_the_state_and_enter_it_again() {
     check(SELF_TRANSITION, "run_self_transition", 53408);
+}
+
+#[test]
+fn concatenation_carry_sums_and_rotates_match_the_interpreter() {
+    check(CONCAT, "run_carry_sums", 57550);
+    check(CONCAT, "run_rotates", 26995);
+    check(CONCAT, "run_concat_places", 26625);
 }

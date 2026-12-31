@@ -1,0 +1,210 @@
+// `u1`, bit concatenation, carry sums and rotates, run by every backend on its CPU model.
+// Each entry folds its results into one checksum; the cross-target conformance suite checks the
+// same operations against wider arithmetic.
+
+static mut CB: [u8; 5] = [0u8, 1u8, 0x80u8, 0xA5u8, 0xFFu8];
+static mut CW: [u16; 4] = [1u16, 0x7FFFu16, 0x8001u16, 0xFFFFu16];
+static mut CL: [u32; 3] = [1u32, 0x8000_0001u32, 0xFFFF_FFFFu32];
+static mut SUM: u16 = 0u16;
+
+#[bits]
+struct CFlags { c: u1, z: u1, pad: u8 in 0..=63 }
+
+struct CRegs { a: u8, p: CFlags, buf: [u8; 4] }
+
+static mut CR: CRegs = CRegs { a: 0x90u8, p: CFlags { c: 1, z: 0, pad: 5u8 }, buf: [1u8, 0x82u8, 3u8, 4u8] };
+
+#[inline(never)]
+fn mix(v: u16) {
+    SUM = ((SUM << 1u16) | (SUM >> 15u16)) ^ v;
+}
+
+#[inline(never)]
+fn mix9(c: u1, a: u8) {
+    mix({a, 0u1, 0u1, 0u1, 0u1, 0u1, 0u1, 0u1, c});
+}
+
+#[inline(never)]
+fn mix17(c: u1, w: u16) {
+    mix(w);
+    mix(c as u16);
+}
+
+#[inline(never)]
+fn mix33(c: u1, l: u32) {
+    mix17(c, l as u16);
+    mix((l >> 16u32) as u16);
+}
+
+#[inline(never)]
+fn byte_sum(x: u8, y: u8, cin: u1) {
+    let mut c: u1 = 0;
+    let mut r: u8 = 0u8;
+    {c, r} = x + y + cin;
+    mix9(c, r);
+    {c, r} = x - y - cin;
+    mix9(c, r);
+    {c, r} = x + !y + cin;
+    mix9(c, r);
+    {c, r} = x + 0x81u8;
+    mix9(c, r);
+    {c, r} = x - cin;
+    mix9(c, r);
+}
+
+#[inline(never)]
+fn word_sum(x: u16, y: u16, cin: u1) {
+    let mut c: u1 = 0;
+    let mut hi: u8 = 0u8;
+    let mut lo: u8 = 0u8;
+    {c, hi, lo} = x + y + cin;
+    mix17(c, {hi, lo});
+    {c, lo} = (x as u8) - (y as u8) - cin;
+    {c, hi} = ((x >> 8u16) as u8) - ((y >> 8u16) as u8) - c;
+    mix17(c, {hi, lo});
+}
+
+#[inline(never)]
+fn long_sum(x: u32, y: u32, cin: u1) {
+    let mut c: u1 = 0;
+    let mut r: u32 = 0u32;
+    {c, r} = x + y + cin;
+    mix33(c, r);
+    {c, r} = x - y - cin;
+    mix33(c, r);
+}
+
+#[export]
+pub fn run_carry_sums() -> u16 {
+    SUM = 0u16;
+    for i in 0u8..5u8 {
+        for j in 0u8..5u8 {
+            byte_sum(CB[i], CB[j], (j & 1u8) as u1);
+        }
+    }
+    for i in 0u8..4u8 {
+        for j in 0u8..4u8 {
+            word_sum(CW[i], CW[j], (j & 1u8) as u1);
+        }
+    }
+    for i in 0u8..3u8 {
+        for j in 0u8..3u8 {
+            long_sum(CL[i], CL[j], (j & 1u8) as u1);
+        }
+    }
+    SUM
+}
+
+#[inline(never)]
+fn rotate_byte(x: u8, n: u8) {
+    mix({x <|< n, x >|> n});
+    let mut c: u1 = (n & 1u8) as u1;
+    let mut a: u8 = x;
+    {c, a} <|<= n;
+    mix9(c, a);
+    {a, c} >|>= n;
+    mix9(c, a);
+    if n < 9u8 {
+        {c, a} <<= n;
+        mix9(c, a);
+        {a, c} = {x, 1u1} >> n;
+        mix9(c, a);
+    }
+}
+
+#[inline(never)]
+fn rotate_byte_by_constants(x: u8, cin: u1) {
+    let mut c: u1 = cin;
+    let mut a: u8 = x;
+    {c, a} <|<= 1;
+    mix9(c, a);
+    {c, a} >|>= 1;
+    mix9(c, a);
+    {c, a} <|<= 3;
+    mix9(c, a);
+    {c, a} <<= 1;
+    mix9(c, a);
+    a = a ^ x;
+    {a, c} >>= 1;
+    mix9(c, a);
+    a <|<= 3;
+    mix9(c, a);
+    a >|>= 1;
+    mix9(c, a);
+}
+
+#[inline(never)]
+fn rotate_wide(w0: u16, l0: u32, n: u8) {
+    let mut w: u16 = w0;
+    let mut l: u32 = l0;
+    let mut c: u1 = 1;
+    w <|<= n as u16;
+    mix(w);
+    w >|>= 5;
+    mix(w);
+    {c, w} >|>= n;
+    mix17(c, w);
+    {c, w} <<= 1;
+    mix17(c, w);
+    l <|<= n as u32;
+    mix33(c, l);
+    l >|>= 8;
+    mix33(c, l);
+    {c, l} <|<= n;
+    mix33(c, l);
+    {l, c} >>= 1;
+    mix33(c, l);
+}
+
+#[export]
+pub fn run_rotates() -> u16 {
+    SUM = 0u16;
+    for i in 1u8..5u8 {
+        rotate_byte_by_constants(CB[i], (i & 1u8) as u1);
+        for n in 0u8..11u8 {
+            rotate_byte(CB[i], n);
+        }
+    }
+    for i in 0u8..3u8 {
+        rotate_wide(CW[i], CL[i], 0u8);
+        rotate_wide(CW[i], CL[i], 9u8);
+        rotate_wide(CW[i], CL[i], 35u8);
+    }
+    SUM
+}
+
+#[export]
+pub fn run_concat_places() -> u16 {
+    SUM = 0u16;
+    {CR.p.c, CR.a} = CR.a + 0x80u8 + CR.p.c;
+    mix9(CR.p.c, CR.a);
+    CR.p.z = CR.p.c & ((CR.a != 0u8) as u1);
+    mix9(CR.p.z, CR.p.pad);
+    {CR.buf[1], CR.buf[0]} <<= 7;
+    mix({CR.buf[1], CR.buf[0]});
+    let mut i: u8 = CB[1] + 1u8;
+    {CR.buf[i], CR.a} = 0x1234u16;
+    mix({CR.buf[2], CR.a});
+    let mut x: u8 = CB[3];
+    let mut y: u8 = CB[1];
+    {x, y} = {y, x};
+    mix({x, y});
+    {x, y} += 0x5Bu16;
+    mix({x, y});
+    let mut b7: u1 = 0;
+    let mut b6: u1 = 0;
+    let mut b5: u1 = 0;
+    let mut b4: u1 = 0;
+    let mut b3: u1 = 0;
+    let mut b2: u1 = 0;
+    let mut b1: u1 = 0;
+    let mut b0: u1 = 1;
+    {b7, b6, b5, b4, b3, b2, b1, b0} = {1u1, 0u1, 1u1, (x == 2u8) as u1, 0u1, 0u1, 1u1, (y == 1u8) as u1};
+    mix9(b7, {b0, b1, b2, b3, b4, b5, b6, b7});
+    mix33(b4, {x, CW[2], y});
+    if b4 == 1 && b0 != 1 {
+        i += match b7 { 0 => 10u8, 1 => 20u8 };
+    }
+    mix(i as u16);
+    SUM
+}

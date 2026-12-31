@@ -1,4 +1,5 @@
 mod asm_and_registers;
+mod concat;
 mod enums_and_match;
 mod items_and_attributes;
 mod machine_blocks;

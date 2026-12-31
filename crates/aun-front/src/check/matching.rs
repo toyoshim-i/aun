@@ -119,7 +119,10 @@ impl FnLowerer<'_> {
         } else {
             (input, input_ty.clone())
         };
-        if !matches!(ty, IrType::Int(_) | IrType::Bool | IrType::Enum { .. }) {
+        if !matches!(
+            ty,
+            IrType::Int(_) | IrType::Bool | IrType::U1 | IrType::Enum { .. }
+        ) {
             self.checker.error(
                 "match requires an integer, bool, enum or machine scrutinee",
                 span,
@@ -232,7 +235,10 @@ impl FnLowerer<'_> {
                         IrType::Int(i) | IrType::Enum { repr: i, .. } => *i,
                         _ => IntType::U8,
                     };
-                    if v < repr.min_i64() || v > repr.max_i64() || (ty == IrType::Bool && v > 1) {
+                    if v < repr.min_i64()
+                        || v > repr.max_i64()
+                        || (matches!(ty, IrType::Bool | IrType::U1) && v > 1)
+                    {
                         self.checker
                             .error("match pattern is out of range", alt.span);
                         return None;
@@ -278,7 +284,7 @@ impl FnLowerer<'_> {
                     .1
                     .values()
                     .all(|v| covered.contains(v)),
-                IrType::Bool => covered.contains(&0) && covered.contains(&1),
+                IrType::Bool | IrType::U1 => covered.contains(&0) && covered.contains(&1),
                 IrType::Int(it) => covered.len() as u64 == (it.max_i64() - it.min_i64()) as u64 + 1,
                 _ => false,
             }
@@ -301,7 +307,7 @@ impl FnLowerer<'_> {
             if let Some(ranges) = case.ranges {
                 for (r_idx, &(lo, hi)) in ranges.iter().enumerate() {
                     let low = self.fresh_val();
-                    if ty == IrType::Bool {
+                    if matches!(ty, IrType::Bool | IrType::U1) {
                         self.emit(IrInst::ConstBool {
                             dst: low,
                             val: lo != 0,

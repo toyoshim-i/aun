@@ -1216,6 +1216,7 @@ pub(in crate::check) fn fmt_ir_type(ty: &IrType) -> String {
     match ty {
         IrType::Int(it) => format!("{it:?}").to_ascii_lowercase(),
         IrType::Bool => "bool".to_string(),
+        IrType::U1 => "u1".to_string(),
         IrType::Unit => "()".to_string(),
         IrType::Never => "!".to_string(),
         IrType::Array { elem, len } => format!("[{}; {len}]", fmt_ir_type(elem)),

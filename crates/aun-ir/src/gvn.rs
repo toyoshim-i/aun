@@ -31,6 +31,14 @@ enum ExprKey {
         src_ty: IntType,
         val: ValueId,
     },
+    AddCarry {
+        part: crate::CarryPart,
+        ty: IntType,
+        lhs: ValueId,
+        rhs: ValueId,
+        carry: ValueId,
+        subtract: bool,
+    },
     Cast {
         bb_id: BlockId,
         val: ValueId,
@@ -766,6 +774,31 @@ pub(crate) fn gvn_with_shifted_operands(func: &mut IrFunction, shifted_operands:
                             },
                         ));
                     }
+                }
+                IrInst::AddCarry {
+                    dst,
+                    part,
+                    ty,
+                    lhs,
+                    rhs,
+                    carry,
+                    subtract,
+                } => {
+                    // Both halves order commutative operands alike, so they stay a pair.
+                    if !*subtract && *lhs > *rhs {
+                        std::mem::swap(lhs, rhs);
+                    }
+                    maybe_key = Some((
+                        *dst,
+                        ExprKey::AddCarry {
+                            part: *part,
+                            ty: *ty,
+                            lhs: *lhs,
+                            rhs: *rhs,
+                            carry: *carry,
+                            subtract: *subtract,
+                        },
+                    ));
                 }
                 IrInst::BitCount {
                     dst,

@@ -90,6 +90,8 @@ pub enum TokenKind {
     CaretEq,      // ^=
     ShlEq,        // <<=
     ShrEq,        // >>=
+    RotLEq,       // <|<=
+    RotREq,       // >|>=
     EqEq,         // ==
     BangEq,       // !=
     Lt,           // <
@@ -104,6 +106,8 @@ pub enum TokenKind {
     Caret,        // ^
     Shl,          // <<
     Shr,          // >>
+    RotL,         // <|<
+    RotR,         // >|>
 
     // Punctuation
     LParen,     // (
@@ -572,6 +576,15 @@ impl<'a> Lexer<'a> {
                 }
             }
             b'<' => match self.peek() {
+                Some(b'|') if self.peek_at(1) == Some(b'<') => {
+                    self.pos += 2;
+                    if self.peek() == Some(b'=') {
+                        self.pos += 1;
+                        TokenKind::RotLEq
+                    } else {
+                        TokenKind::RotL
+                    }
+                }
                 Some(b'=') => {
                     self.pos += 1;
                     TokenKind::LtEq
@@ -588,6 +601,15 @@ impl<'a> Lexer<'a> {
                 _ => TokenKind::Lt,
             },
             b'>' => match self.peek() {
+                Some(b'|') if self.peek_at(1) == Some(b'>') => {
+                    self.pos += 2;
+                    if self.peek() == Some(b'=') {
+                        self.pos += 1;
+                        TokenKind::RotREq
+                    } else {
+                        TokenKind::RotR
+                    }
+                }
                 Some(b'=') => {
                     self.pos += 1;
                     TokenKind::GtEq

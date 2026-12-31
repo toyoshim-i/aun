@@ -1,5 +1,6 @@
 //! Target-independent intermediate representation (`aun-ir`) and middle-end passes.
 
+pub mod add_carry;
 pub mod analysis;
 pub mod backend;
 pub mod bcd;
@@ -200,6 +201,8 @@ pub enum IrType {
     Unit,
     Never,
     Bool,
+    /// Front-end 1-bit integer (`u1`); erased to [`IrType::Bool`] after type checking.
+    U1,
     Int(IntType),
     /// Nominal front-end enum; erased to its representation after type checking.
     Enum {
@@ -264,7 +267,7 @@ impl IrType {
     ) -> u32 {
         match self {
             IrType::Unit | IrType::Never => 0,
-            IrType::Bool => 1,
+            IrType::Bool | IrType::U1 => 1,
             IrType::Int(i) | IrType::Enum { repr: i, .. } => u32::from(i.byte_size()),
             IrType::Fixed { base, .. } => u32::from(base.byte_size()),
             IrType::Bcd { digits } => u32::from(*digits).div_ceil(2),
@@ -320,6 +323,7 @@ impl IrType {
         matches!(
             self,
             IrType::Bool
+                | IrType::U1
                 | IrType::Int(_)
                 | IrType::Enum { .. }
                 | IrType::Fixed { .. }
@@ -869,6 +873,13 @@ impl IrProgram {
             | IrInst::BcdChainConst { dst: Some(dst), .. }
             | IrInst::BcdShiftByte { dst, .. } => Some((*dst, 1)),
             IrInst::BcdByte { dst, .. } => Some((*dst, 2)),
+            IrInst::AddCarry { dst, part, ty, .. } => Some((
+                *dst,
+                match part {
+                    CarryPart::Sum => ty.byte_size(),
+                    CarryPart::Carry => 1,
+                },
+            )),
             _ => None,
         }
     }
@@ -1126,6 +1137,15 @@ pub enum IrUnOp {
     Not,
 }
 
+/// Which half of an [`IrInst::AddCarry`] result an instruction yields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CarryPart {
+    /// Low `ty.bit_width()` bits, of type `ty`.
+    Sum,
+    /// Outgoing carry (or borrow), of type `Bool`.
+    Carry,
+}
+
 /// Category of an [`IrInst::Assert`] instruction for selective `--checks=<list>` retention.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AssertKind {
@@ -1202,6 +1222,21 @@ pub enum IrInst {
     /// carry/borrow 0 or 1. Result is `(carry_or_borrow << 8) | packed_byte`.
     BcdByte {
         dst: ValueId,
+        lhs: ValueId,
+        rhs: ValueId,
+        carry: ValueId,
+        subtract: bool,
+    },
+    /// One half of the exact `ty.bit_width() + 1`-bit result of `lhs + rhs + carry`
+    /// (or `lhs - rhs - carry`) on unsigned operands. `carry` is a `Bool`.
+    ///
+    /// A carry chain step is a `Sum` and a `Carry` with the same operands; either half may be
+    /// absent when unused. Pure, so the two halves move and deduplicate like any other
+    /// expression, and backends with an add-with-carry instruction may compute both at once.
+    AddCarry {
+        dst: ValueId,
+        part: CarryPart,
+        ty: IntType,
         lhs: ValueId,
         rhs: ValueId,
         carry: ValueId,
@@ -1597,6 +1632,7 @@ impl IrInst {
             IrInst::BcdCompare { dst, .. }
             | IrInst::BcdChain { dst, .. }
             | IrInst::BcdByte { dst, .. }
+            | IrInst::AddCarry { dst, .. }
             | IrInst::BcdShiftByte { dst, .. }
             | IrInst::ConstInt { dst, .. }
             | IrInst::ConstBool { dst, .. }
@@ -1642,6 +1678,7 @@ impl IrInst {
             IrInst::BcdCompare { dst, .. }
             | IrInst::BcdChain { dst, .. }
             | IrInst::BcdByte { dst, .. }
+            | IrInst::AddCarry { dst, .. }
             | IrInst::BcdShiftByte { dst, .. }
             | IrInst::ConstInt { dst, .. }
             | IrInst::ConstBool { dst, .. }
@@ -1702,6 +1739,9 @@ impl IrInst {
                 f(*lhs);
             }
             IrInst::BcdByte {
+                lhs, rhs, carry, ..
+            }
+            | IrInst::AddCarry {
                 lhs, rhs, carry, ..
             } => {
                 f(*lhs);
@@ -1880,6 +1920,9 @@ impl IrInst {
                 f(lhs);
             }
             IrInst::BcdByte {
+                lhs, rhs, carry, ..
+            }
+            | IrInst::AddCarry {
                 lhs, rhs, carry, ..
             } => {
                 f(lhs);

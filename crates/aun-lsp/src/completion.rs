@@ -1213,6 +1213,7 @@ const BUILTIN_COMPLETIONS: &[(&str, CompletionItemKind, &str)] = &[
     ),
     ("i32", CompletionItemKind::KEYWORD, "32-bit signed integer"),
     ("bool", CompletionItemKind::KEYWORD, "Boolean type"),
+    ("u1", CompletionItemKind::KEYWORD, "1-bit unsigned integer"),
     ("q8_8", CompletionItemKind::STRUCT, "fixed<i16, 8>"),
     ("q10_6", CompletionItemKind::STRUCT, "fixed<i16, 6>"),
     ("fixed", CompletionItemKind::STRUCT, "fixed<Base, FracBits>"),

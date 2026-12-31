@@ -31,6 +31,7 @@ fn is_pure_cheap_select_inst(inst: &IrInst) -> bool {
         | IrInst::ConstBool { .. }
         | IrInst::Cast { .. }
         | IrInst::BitCount { .. }
+        | IrInst::AddCarry { .. }
         | IrInst::FixedInt { .. }
         | IrInst::LoadLocal { .. }
         | IrInst::Select { .. } => true,
@@ -798,6 +799,7 @@ fn is_pure_hoistable_mid_inst(inst: &IrInst, allow_ro_load: bool) -> bool {
         | IrInst::FieldAddr { .. }
         | IrInst::Cast { .. }
         | IrInst::BitCount { .. }
+        | IrInst::AddCarry { .. }
         | IrInst::FixedInt { .. }
         | IrInst::Select { .. }
         | IrInst::MakeSlice { .. }

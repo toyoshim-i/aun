@@ -76,7 +76,7 @@ impl Checker {
             ExprKind::Cast { ty, .. } => Some(self.resolve_type(ty, expr.span, false)),
             ExprKind::IntLit { suffix, .. } => Some(if let Some(suffix) = suffix {
                 self.resolve_type(&TypeExpr::Named(suffix.clone()), expr.span, false)
-            } else if matches!(expected, IrType::Int(_)) {
+            } else if matches!(expected, IrType::Int(_) | IrType::U1) {
                 expected.clone()
             } else {
                 IrType::Int(IntType::U8)
@@ -120,6 +120,16 @@ impl Checker {
             && actual != expected_ty
         {
             self.error(format!("enum initializer type mismatch: `{actual:?}` vs `{expected_ty:?}` (use explicit `as` cast)"), expr.span);
+            return None;
+        }
+        if let Some(actual) = &actual
+            && (*actual == IrType::U1 || *expected_ty == IrType::U1)
+            && actual != expected_ty
+        {
+            self.error(
+                format!("`u1` initializer type mismatch: `{actual:?}` vs `{expected_ty:?}` (use explicit `as` cast)"),
+                expr.span,
+            );
             return None;
         }
         if actual.is_none() && matches!(expected_ty, IrType::Enum { .. }) {
@@ -190,6 +200,7 @@ impl Checker {
                     self.eval_const_expr(inner, &source)?
                 };
                 match target {
+                    IrType::U1 => Some(value & 1),
                     IrType::Int(it) | IrType::Enum { repr: it, .. } => Some(if it.is_signed() {
                         (value << (64 - it.bit_width())) >> (64 - it.bit_width())
                     } else {
@@ -203,6 +214,12 @@ impl Checker {
                 if matches!(expected_ty, IrType::Enum { .. }) {
                     self.error(
                         "integer literals require an explicit `as Enum` cast",
+                        expr.span,
+                    );
+                    None
+                } else if *expected_ty == IrType::U1 && *value > 1 {
+                    self.error(
+                        format!("integer literal `{value}` out of range for `u1`"),
                         expr.span,
                     );
                     None
@@ -278,8 +295,8 @@ impl Checker {
                 op: UnaryOp::Not,
                 expr: inner,
             } => {
-                if *expected_ty == IrType::Bool {
-                    self.eval_const_expr(inner, &IrType::Bool)
+                if matches!(expected_ty, IrType::Bool | IrType::U1) {
+                    self.eval_const_expr(inner, expected_ty)
                         .map(|v| if v == 0 { 1 } else { 0 })
                 } else {
                     self.eval_const_expr(inner, expected_ty).map(|v| !v)
@@ -344,6 +361,16 @@ impl Checker {
                     BinOp::BitOr => Some(l | r),
                     BinOp::BitXor => Some(l ^ r),
                     BinOp::Shl => u32::try_from(r).ok().and_then(|s| l.checked_shl(s)),
+                    BinOp::RotL | BinOp::RotR => {
+                        let IrType::Int(it) = expected_ty else {
+                            return None;
+                        };
+                        if it.is_signed() {
+                            self.error("rotation requires an unsigned integer", expr.span);
+                            return None;
+                        }
+                        Some(rotate_const(l, r, *it, *op == BinOp::RotL))
+                    }
                     BinOp::Shr => u32::try_from(r).ok().and_then(|s| l.checked_shr(s)),
                     BinOp::Eq => Some(i64::from(l == r)),
                     BinOp::Ne => Some(i64::from(l != r)),
@@ -421,7 +448,8 @@ impl Checker {
             | IrType::Enum { .. }
             | IrType::Handle(_)
             | IrType::Fixed { .. }
-            | IrType::Bool => {
+            | IrType::Bool
+            | IrType::U1 => {
                 let val = self.eval_const_expr(expr, expected_ty)?;
                 let mut out = vec![0u8; total_size];
                 let le = val.to_le_bytes();
@@ -545,7 +573,7 @@ impl Checker {
         let total_size = self.program.type_size_u32(ty) as usize;
         match ty {
             IrType::Unit => Some(Vec::new()),
-            IrType::Bool => Some(vec![0u8]),
+            IrType::Bool | IrType::U1 => Some(vec![0u8]),
             IrType::Int(it) | IrType::Fixed { base: it, .. } => {
                 let v = match range {
                     Some(r) if 0 < r.min || 0 > r.max => r.min,
@@ -702,4 +730,14 @@ fn encode_int_le(val: i64, it: IntType) -> Vec<u8> {
         4 => (val as u32).to_le_bytes().to_vec(),
         _ => Vec::new(),
     }
+}
+
+/// `value` rotated by `count` (taken modulo the width) within the unsigned type `it`.
+fn rotate_const(value: i64, count: i64, it: IntType, left: bool) -> i64 {
+    let width = i64::from(it.bit_width());
+    let count = count.rem_euclid(width);
+    let left = if left { count } else { (width - count) % width };
+    let mask = (1u64 << width) - 1;
+    let value = value as u64 & mask;
+    (((value << left) | (value >> (width - left))) & mask) as i64
 }

@@ -903,6 +903,9 @@ pub fn format_type(ty: &ast::TypeExpr) -> String {
 
 fn builtin_hover_doc(ident: &str) -> Option<&'static str> {
     Some(match ident {
+        "u1" => {
+            "```aun\nu1\n```\n1-bit unsigned integer (`0` or `1`), used for carries and flags in concatenations such as `{c, a} = a + b + c;`."
+        }
         "u8" => {
             "```aun\nu8\n```\n8-bit unsigned integer (`0..=255`). Aun never implicitly promotes `u8` to `u16`."
         }

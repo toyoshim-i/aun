@@ -522,6 +522,28 @@ impl Interpreter {
                             })? as i64,
                         );
                     }
+                    IrInst::AddCarry {
+                        dst,
+                        part,
+                        ty,
+                        lhs,
+                        rhs,
+                        carry,
+                        subtract,
+                    } => {
+                        let res = aun_ir::add_carry::eval(
+                            *part,
+                            *ty,
+                            vals[*lhs as usize].as_i64(),
+                            vals[*rhs as usize].as_i64(),
+                            vals[*carry as usize].as_i64() != 0,
+                            *subtract,
+                        );
+                        vals[*dst as usize] = match part {
+                            CarryPart::Sum => Val::Int(res),
+                            CarryPart::Carry => Val::Int(res),
+                        };
+                    }
                     IrInst::BcdShiftByte {
                         dst,
                         addr,

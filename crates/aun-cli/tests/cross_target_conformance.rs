@@ -473,3 +473,300 @@ fn conformance_state_machine_and_loops_all_targets() {
     "#;
     verify_workload_all_targets("fsm_and_loops", body);
 }
+
+/// Shared inputs of the concatenation workloads. Each result is compared with the same bits
+/// computed in a wider ordinary integer.
+const CONCAT_PRELUDE: &str = r#"
+static mut BYTES: [u8; 6] = [0u8, 1u8, 0x7Fu8, 0x80u8, 0xA5u8, 0xFFu8];
+static mut WORDS: [u16; 5] = [0u16, 1u16, 0x7FFFu16, 0x8001u16, 0xFFFFu16];
+static mut LONGS: [u32; 4] = [0u32, 1u32, 0x8000_0001u32, 0xFFFF_FFFFu32];
+
+#[inline(never)]
+fn wide9(c: u1, a: u8) -> u16 { ((c as u16) << 8u16) | (a as u16) }
+
+#[inline(never)]
+fn rot9(v: u16, n: u8) -> u16 {
+    let k: u16 = (n % 9u8) as u16;
+    ((v << k) | (v >> (9u16 - k))) & 0x1FFu16
+}
+"#;
+
+/// Runs `check` both as an interpreter test and as the program each backend compiles.
+fn verify_concat_workload(name: &str, check: &str) {
+    let body = format!(
+        "{CONCAT_PRELUDE}{check}\n#[test]\nfn run_check() {{ check(); }}\nfn main() {{ check(); }}\n"
+    );
+    verify_workload_all_targets(name, &body);
+}
+
+#[test]
+fn conformance_concat_byte_sums_all_targets() {
+    verify_concat_workload(
+        "concat_byte_sums",
+        r#"
+#[inline(never)]
+fn check() {
+    let mut i: u8 = 0u8;
+    while i < 6u8 {
+        let mut j: u8 = 0u8;
+        while j < 6u8 {
+            let mut k: u8 = 0u8;
+            while k < 2u8 {
+                let x: u8 = BYTES[i];
+                let y: u8 = BYTES[j];
+                let cin: u1 = k as u1;
+                let mut c: u1 = 0;
+                let mut r: u8 = 0u8;
+                {c, r} = x + y + cin;
+                assert!(wide9(c, r) == (x as u16) + (y as u16) + (k as u16));
+                {c, r} = x - y - cin;
+                assert!(wide9(c, r) == ((x as u16) -% (y as u16) -% (k as u16)) & 0x1FFu16);
+                {c, r} = x + !y + cin;
+                assert!(wide9(c, r) == (x as u16) + ((!y) as u16) + (k as u16));
+                {c, r} = x + y;
+                assert!(wide9(c, r) == (x as u16) + (y as u16));
+                {c, r} = x - cin;
+                assert!(r == x -% k);
+                assert!((c == 1) == (x == 0u8 && k == 1u8));
+                k = k + 1u8;
+            }
+            j = j + 1u8;
+        }
+        i = i + 1u8;
+    }
+}
+"#,
+    );
+}
+
+#[test]
+fn conformance_concat_word_and_long_sums_all_targets() {
+    verify_concat_workload(
+        "concat_word_and_long_sums",
+        r#"
+#[inline(never)]
+fn check() {
+    let mut i: u8 = 0u8;
+    while i < 5u8 {
+        let mut j: u8 = 0u8;
+        while j < 5u8 {
+            let x: u16 = WORDS[i];
+            let y: u16 = WORDS[j];
+            let mut c: u1 = 1;
+            let mut hi: u8 = 0u8;
+            let mut lo: u8 = 0u8;
+            {c, hi, lo} = x + y + c;
+            let sum: u32 = (x as u32) + (y as u32) + 1u32;
+            assert!({hi, lo} == sum as u16);
+            assert!((c as u32) == sum >> 16u32);
+            // The same sum, one byte at a time.
+            c = 1;
+            {c, lo} = (x as u8) + (y as u8) + c;
+            {c, hi} = ((x >> 8u16) as u8) + ((y >> 8u16) as u8) + c;
+            assert!(((hi as u32) << 8u32 | (lo as u32) | ((c as u32) << 16u32)) == sum);
+            let mut w: u16 = 0u16;
+            {c, w} = x - y;
+            assert!(w == x -% y);
+            assert!((c == 1) == (x < y));
+            j = j + 1u8;
+        }
+        i = i + 1u8;
+    }
+    i = 0u8;
+    while i < 4u8 {
+        let mut j: u8 = 0u8;
+        while j < 4u8 {
+            let x: u32 = LONGS[i];
+            let y: u32 = LONGS[j];
+            let mut c: u1 = 1;
+            let mut r: u32 = 0u32;
+            {c, r} = x + y + c;
+            assert!(r == x +% y +% 1u32);
+            assert!((c == 1) == (r < x || (r == x)));
+            c = 1;
+            {c, r} = x - y - c;
+            assert!(r == x -% y -% 1u32);
+            assert!((c == 1) == (x <= y));
+            j = j + 1u8;
+        }
+        i = i + 1u8;
+    }
+}
+"#,
+    );
+}
+
+#[test]
+fn conformance_concat_rotate_plain_all_targets() {
+    verify_concat_workload(
+        "concat_rotate_plain",
+        r#"
+#[inline(never)]
+fn check() {
+    let mut n: u8 = 0u8;
+    while n < 20u8 {
+        let mut i: u8 = 0u8;
+        while i < 6u8 {
+            let x: u8 = BYTES[i];
+            let k: u8 = n & 7u8;
+            let twice: u16 = {x, x};
+            assert!((x <|< n) == ((twice << (k as u16)) >> 8u16) as u8);
+            assert!((x >|> n) == (twice >> (k as u16)) as u8);
+            i = i + 1u8;
+        }
+        n = n + 1u8;
+    }
+    let mut w: u16 = WORDS[3];
+    w <|<= 4u16;
+    assert!(w == 0x0018u16);
+    w >|>= 5u16;
+    assert!(w == 0xC000u16);
+    let mut l: u32 = LONGS[2];
+    l = l >|> 1u32;
+    assert!(l == 0xC000_0000u32);
+    l <|<= 33u32;
+    assert!(l == 0x8000_0001u32);
+}
+"#,
+    );
+}
+
+#[test]
+fn conformance_concat_rotate_and_shift_through_carry_all_targets() {
+    verify_concat_workload(
+        "concat_rotate_and_shift_through_carry",
+        r#"
+#[inline(never)]
+fn check() {
+    let mut i: u8 = 0u8;
+    while i < 6u8 {
+        let mut k: u8 = 0u8;
+        while k < 2u8 {
+            let x: u8 = BYTES[i];
+            let v: u16 = wide9(k as u1, x);
+            let mut n: u8 = 0u8;
+            while n < 20u8 {
+                let mut c: u1 = k as u1;
+                let mut a: u8 = x;
+                {c, a} <|<= n;
+                assert!(wide9(c, a) == rot9(v, n));
+                {c, a} >|>= n;
+                assert!(wide9(c, a) == v);
+                {a, c} = {a, c} <|< n;
+                assert!(wide9(c, a) == rot9(v, n));
+                if n < 9u8 {
+                    c = k as u1;
+                    a = x;
+                    {c, a} <<= n;
+                    assert!(wide9(c, a) == (v << (n as u16)) & 0x1FFu16);
+                    c = k as u1;
+                    a = x;
+                    {c, a} >>= n;
+                    assert!(wide9(c, a) == v >> (n as u16));
+                    c = k as u1;
+                    a = x;
+                    let low: u16 = ((x as u16) << 1u16) | (k as u16);
+                    {a, c} <<= n;
+                    assert!((((a as u16) << 1u16) | (c as u16)) == (low << (n as u16)) & 0x1FFu16);
+                    c = k as u1;
+                    a = x;
+                    {a, c} >>= n;
+                    assert!((((a as u16) << 1u16) | (c as u16)) == low >> (n as u16));
+                }
+                n = n + 1u8;
+            }
+            let mut c: u1 = k as u1;
+            let mut a: u8 = x;
+            {c, a} <|<= 1;
+            assert!(wide9(c, a) == rot9(v, 1u8));
+            {c, a} >|>= 1;
+            assert!(wide9(c, a) == v);
+            {c, a} <|<= 3;
+            assert!(wide9(c, a) == rot9(v, 3u8));
+            {c, a} <|<= 8;
+            assert!(wide9(c, a) == rot9(v, 2u8));
+            c = k as u1;
+            a = x;
+            {c, a} = {a, c};
+            assert!(wide9(c, a) == rot9(v, 1u8));
+            {a, c} = {c, a};
+            assert!(wide9(c, a) == v);
+            {c, a} <<= 1;
+            assert!(wide9(c, a) == (v << 1u16) & 0x1FFu16);
+            a = x;
+            {a, c} >>= 1;
+            assert!(a == x >> 1u8 && (c as u8) == x & 1u8);
+            a = x;
+            {a, c} >>= 5;
+            assert!(a == x >> 5u8 && (c as u8) == (x >> 4u8) & 1u8);
+            c = 1;
+            {c, a} >>= 8;
+            assert!(a == 1u8 && c == 0);
+            k = k + 1u8;
+        }
+        i = i + 1u8;
+    }
+    let mut c: u1 = 1;
+    let mut l: u32 = LONGS[2];
+    let mut n: u8 = BYTES[1];
+    {c, l} <|<= n;
+    assert!(l == 3u32 && c == 1);
+    n = n + 31u8;
+    {c, l} <|<= n;
+    assert!(l == 0x8000_0001u32 && c == 1);
+    {c, l} >|>= 33;
+    assert!(l == 0x8000_0001u32 && c == 1);
+}
+"#,
+    );
+}
+
+#[test]
+fn conformance_concat_places_and_plain_concat_all_targets() {
+    verify_concat_workload(
+        "concat_places_and_plain_concat",
+        r#"
+struct Regs { a: u8, p: Flags, buf: [u8; 4], sp: u8 in 0..=3 }
+
+#[bits]
+struct Flags { c: u1, z: u1, pad: u8 in 0..=63 }
+
+static mut R: Regs = Regs { a: 0x90u8, p: Flags { c: 1, z: 0, pad: 5u8 }, buf: [1u8, 2u8, 3u8, 4u8], sp: 2u8 };
+
+#[inline(never)]
+fn check() {
+    {R.p.c, R.a} = R.a + 0x80u8 + R.p.c;
+    assert!(R.a == 0x11u8 && R.p.c == 1 && R.p.pad == 5u8);
+    R.p.z = R.p.c & ((R.a != 0u8) as u1);
+    assert!(R.p.z == 1);
+    {R.buf[1], R.buf[0]} <<= 7;
+    assert!(R.buf[1] == 0u8 && R.buf[0] == 0x80u8 || R.buf[1] == 1u8);
+    {R.buf[R.sp], R.a} = 0x1234u16;
+    assert!(R.buf[2] == 0x12u8 && R.a == 0x34u8);
+
+    let mut x: u8 = BYTES[4];
+    let mut y: u8 = BYTES[1];
+    {x, y} = {y, x};
+    assert!(x == 1u8 && y == 0xA5u8);
+    {x, y} += 0x5Bu16;
+    assert!(x == 2u8 && y == 0u8);
+    let flags: u8 = {1u1, 0u1, 1u1, (x == 2u8) as u1, 0u1, 0u1, 1u1, (y == 1u8) as u1};
+    assert!(flags == 0xB2u8);
+    let mut b7: u1 = 0;
+    let mut b6: u1 = 0;
+    let mut b5: u1 = 0;
+    let mut b4: u1 = 0;
+    let mut b3: u1 = 0;
+    let mut b2: u1 = 0;
+    let mut b1: u1 = 0;
+    let mut b0: u1 = 1;
+    {b7, b6, b5, b4, b3, b2, b1, b0} = flags;
+    assert!(b7 == 1 && b6 == 0 && b5 == 1 && b4 == 1 && b3 == 0 && b2 == 0 && b1 == 1 && b0 == 0);
+    assert!(match b7 { 0 => 10u8, 1 => 20u8 } == 20u8);
+    let l: u32 = {x, WORDS[3], y};
+    assert!(l == 0x0280_0100u32);
+    assert!((l as u1) == 0 && !b7 == 0);
+}
+"#,
+    );
+}

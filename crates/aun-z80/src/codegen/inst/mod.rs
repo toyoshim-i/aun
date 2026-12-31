@@ -329,6 +329,9 @@ impl<'a> EmitCtx<'a> {
             | IrInst::AddrFn { .. }
             | IrInst::FieldAddr { .. }
             | IrInst::IndexAddr { .. } => self.emit_inst_local_addr(bb_idx, inst_idx, inst)?,
+            IrInst::AddCarry { .. } => {
+                unreachable!("lowered by aun_ir::add_carry before codegen")
+            }
             IrInst::BitCount {
                 dst,
                 op,

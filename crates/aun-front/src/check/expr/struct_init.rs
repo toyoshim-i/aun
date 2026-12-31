@@ -180,7 +180,7 @@ impl<'a> FnLowerer<'a> {
                 Self::expr_mentions_any_ident(receiver, names)
                     || args.iter().any(|a| Self::expr_mentions_any_ident(a, names))
             }
-            ExprKind::ArrayLit(elems) => elems
+            ExprKind::ArrayLit(elems) | ExprKind::Concat(elems) => elems
                 .iter()
                 .any(|e| Self::expr_mentions_any_ident(e, names)),
             ExprKind::ArrayRepeat { val, .. } => Self::expr_mentions_any_ident(val, names),
@@ -221,7 +221,9 @@ impl<'a> FnLowerer<'a> {
                     || start.as_deref().is_some_and(Self::expr_has_call_or_deref)
                     || end.as_deref().is_some_and(Self::expr_has_call_or_deref)
             }
-            ExprKind::ArrayLit(elems) => elems.iter().any(Self::expr_has_call_or_deref),
+            ExprKind::ArrayLit(elems) | ExprKind::Concat(elems) => {
+                elems.iter().any(Self::expr_has_call_or_deref)
+            }
             ExprKind::ArrayRepeat { val, .. } => Self::expr_has_call_or_deref(val),
             ExprKind::StructLit { fields, rest, .. } => {
                 fields.iter().any(|(_, e)| Self::expr_has_call_or_deref(e))

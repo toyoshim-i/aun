@@ -171,6 +171,7 @@ impl Parser {
         } else {
             (None, None)
         };
+        let at_concat = self.at_concat();
         match self.peek_kind() {
             TokenKind::Let => self
                 .parse_let(let_space)
@@ -358,7 +359,9 @@ impl Parser {
             | TokenKind::Match
             | TokenKind::LBrace
             | TokenKind::With
-            | TokenKind::Unsafe => {
+            | TokenKind::Unsafe
+                if !at_concat =>
+            {
                 // Block-like expression statements end at their closing `}` (as in Rust)
                 // so a following `*x = v;` is not parsed as binary multiplication (#210).
                 let expr = self.parse_primary(true)?;
@@ -446,6 +449,8 @@ impl Parser {
             TokenKind::CaretEq => AssignOp::BitXorAssign,
             TokenKind::ShlEq => AssignOp::ShlAssign,
             TokenKind::ShrEq => AssignOp::ShrAssign,
+            TokenKind::RotLEq => AssignOp::RotLAssign,
+            TokenKind::RotREq => AssignOp::RotRAssign,
             _ => return None,
         };
         self.bump();
@@ -1143,6 +1148,7 @@ impl Parser {
                 })
             }
             TokenKind::Match => self.parse_match(),
+            TokenKind::LBrace if self.at_concat() => self.parse_concat(),
             TokenKind::LBrace => {
                 let block = self.parse_block()?;
                 let span = block.span;
@@ -1354,6 +1360,107 @@ impl Parser {
         Some(expr)
     }
 
+    /// `true` when the `{` at the cursor opens a concatenation `{high, .., low}` rather than a
+    /// block. A block never has a `,` right after its first expression, so the comma decides.
+    fn at_concat(&mut self) -> bool {
+        if !self.check(&TokenKind::LBrace) || !self.has_comma_before_semi() {
+            return false;
+        }
+        // Statements and block-like expressions never start an element; ruling them out here
+        // also keeps nested blocks from being parsed speculatively at every level.
+        if matches!(
+            self.peek_at(1),
+            TokenKind::LBrace
+                | TokenKind::Hash
+                | TokenKind::Let
+                | TokenKind::If
+                | TokenKind::Match
+                | TokenKind::With
+                | TokenKind::Unsafe
+                | TokenKind::While
+                | TokenKind::Loop
+                | TokenKind::For
+                | TokenKind::Return
+                | TokenKind::Break
+                | TokenKind::Continue
+                | TokenKind::Transit
+                | TokenKind::Goto
+        ) {
+            return false;
+        }
+        let (pos, diags) = (self.pos, self.diagnostics.len());
+        self.bump();
+        // Parsing can split a `>>` that closes nested generics, so restore those tokens too.
+        let saved = self
+            .tokens
+            .get(pos..self.concat_scan_end(pos))
+            .map(<[_]>::to_vec);
+        let found = self.parse_expr(0).is_some() && self.check(&TokenKind::Comma);
+        if let Some(saved) = saved {
+            self.tokens[pos..pos + saved.len()].clone_from_slice(&saved);
+        }
+        self.pos = pos;
+        self.diagnostics.truncate(diags);
+        found
+    }
+
+    /// End (exclusive) of the bracketed token group opening at `open`.
+    fn concat_scan_end(&self, open: usize) -> usize {
+        let mut depth = 0usize;
+        for (i, tok) in self.tokens.iter().enumerate().skip(open) {
+            match tok.kind {
+                TokenKind::LBrace | TokenKind::LParen | TokenKind::LBracket => depth += 1,
+                TokenKind::RBrace | TokenKind::RParen | TokenKind::RBracket => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return i + 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.tokens.len()
+    }
+
+    /// Cheap filter for [`Self::at_concat`]: a `,` directly inside the braces before any `;`.
+    fn has_comma_before_semi(&self) -> bool {
+        let mut depth = 0usize;
+        for tok in &self.tokens[self.pos..] {
+            match tok.kind {
+                TokenKind::LBrace | TokenKind::LParen | TokenKind::LBracket => depth += 1,
+                TokenKind::RBrace | TokenKind::RParen | TokenKind::RBracket => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return false;
+                    }
+                }
+                TokenKind::Comma if depth == 1 => return true,
+                TokenKind::Semi if depth == 1 => return false,
+                TokenKind::Eof => return false,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn parse_concat(&mut self) -> Option<Expr> {
+        let start = self.bump().span; // {
+        let mut elems = Vec::new();
+        while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+            elems.push(self.parse_expr(0)?);
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        let end = self
+            .expect(&TokenKind::RBrace, "expected `}` after concatenation")?
+            .span;
+        Some(Expr {
+            kind: ExprKind::Concat(elems),
+            span: Span::new(start.file_id, start.start, end.end),
+        })
+    }
+
     fn parse_call_args(&mut self) -> Option<Vec<Expr>> {
         let mut args = Vec::new();
         while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
@@ -1383,6 +1490,8 @@ fn infix_bp(kind: &TokenKind) -> Option<(u8, u8, BinOp, ArithMode)> {
         TokenKind::Amp => (11, 12, BitAnd, Checked),
         TokenKind::Shl => (13, 14, Shl, Checked),
         TokenKind::Shr => (13, 14, Shr, Checked),
+        TokenKind::RotL => (13, 14, RotL, Wrapping),
+        TokenKind::RotR => (13, 14, RotR, Wrapping),
         TokenKind::Plus => (15, 16, Add, Checked),
         TokenKind::Minus => (15, 16, Sub, Checked),
         TokenKind::PlusPipe => (15, 16, Add, Saturating),

@@ -577,6 +577,7 @@ impl Resolver {
                     || matches!(
                         name.as_str(),
                         "bool"
+                            | "u1"
                             | "u8"
                             | "i8"
                             | "u16"
@@ -788,7 +789,7 @@ impl Resolver {
                     self.rewrite_expr(mod_id, base, locals);
                 }
             }
-            ExprKind::ArrayLit(elems) => {
+            ExprKind::ArrayLit(elems) | ExprKind::Concat(elems) => {
                 for e in elems {
                     self.rewrite_expr(mod_id, e, locals);
                 }

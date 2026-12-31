@@ -500,6 +500,8 @@ pub enum AssignOp {
     BitXorAssign,
     ShlAssign,
     ShrAssign,
+    RotLAssign,
+    RotRAssign,
 }
 
 #[derive(Debug, Clone)]
@@ -599,6 +601,8 @@ pub enum ExprKind {
         rest: StructLitRest,
     },
     ArrayLit(Vec<Expr>),
+    /// `{high, .., low}`: bit concatenation of unsigned integers, as a value or an assignment target.
+    Concat(Vec<Expr>),
     ArrayRepeat {
         val: Box<Expr>,
         len: u32,
@@ -685,6 +689,10 @@ pub enum BinOp {
     BitXor,
     Shl,
     Shr,
+    /// `<|<`: rotate left within the operand width.
+    RotL,
+    /// `>|>`: rotate right within the operand width.
+    RotR,
     Eq,
     Ne,
     Lt,

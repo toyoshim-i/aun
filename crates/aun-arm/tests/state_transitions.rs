@@ -21,6 +21,7 @@ pub fn main() { OUT = run_transitions() as u32; }
 "#;
 const PROGRAM: &str = include_str!("../../aun-ir/testdata/state_transitions.aun");
 const STATE_EXIT: &str = include_str!("../../aun-ir/testdata/state_exit.aun");
+const CONCAT: &str = include_str!("../../aun-ir/testdata/concat.aun");
 const SELF_TRANSITION: &str = include_str!("../../aun-ir/testdata/self_transition.aun");
 
 fn check(program: &str, entry: &str, expected: u32) {
@@ -96,4 +97,11 @@ fn unlisted_dynamic_transition_traps_in_debug_builds() {
         assert!(matches!(vm.run(400_000), StopReason::HaltLoop(_)));
         assert_eq!(vm.read32(0x2004_0200), last);
     }
+}
+
+#[test]
+fn concatenation_carry_sums_and_rotates_match_the_interpreter() {
+    check(CONCAT, "run_carry_sums", 57550);
+    check(CONCAT, "run_rotates", 26995);
+    check(CONCAT, "run_concat_places", 26625);
 }

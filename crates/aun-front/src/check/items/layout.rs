@@ -154,7 +154,7 @@ impl Checker {
                     ));
                 }
                 let (bit_width, value_range) = match &ir_ty {
-                    IrType::Bool => (1u8, Some(IntRange::new(0, 1))),
+                    IrType::Bool | IrType::U1 => (1u8, Some(IntRange::new(0, 1))),
                     IrType::Int(IntType::U8) => {
                         if let Some(r) = frange {
                             if r.min < 0 || r.max > 255 {

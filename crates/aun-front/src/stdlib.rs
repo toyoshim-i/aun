@@ -326,7 +326,7 @@ fn collect_expr_refs(e: &Expr, out: &mut HashSet<String>) {
                 collect_expr_refs(b, out);
             }
         }
-        ExprKind::ArrayLit(es) => {
+        ExprKind::ArrayLit(es) | ExprKind::Concat(es) => {
             for v in es {
                 collect_expr_refs(v, out);
             }

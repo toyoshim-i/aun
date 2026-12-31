@@ -1,7 +1,7 @@
 mod bitfield;
 mod condition;
 mod for_bank;
-mod helpers;
+pub(in crate::check) mod helpers;
 mod iterable;
 
 use super::*;
@@ -577,7 +577,7 @@ impl<'a> FnLowerer<'a> {
         true
     }
 
-    fn lower_stmt(&mut self, stmt: &Stmt) {
+    pub(in crate::check) fn lower_stmt(&mut self, stmt: &Stmt) {
         match stmt {
             Stmt::Let {
                 mutable,
@@ -926,6 +926,10 @@ impl<'a> FnLowerer<'a> {
                 value,
                 span,
             } => {
+                if let ExprKind::Concat(targets) = &target.kind {
+                    self.lower_concat_assign(targets, *op, value, target.span, *span);
+                    return;
+                }
                 let exclude_slot = self.direct_ref_var_slot(target);
                 for mut p in self.extract_place_paths(target) {
                     p.mutable = true;
@@ -978,30 +982,11 @@ impl<'a> FnLowerer<'a> {
                             slot: v.slot,
                             ty: v.ty.clone(),
                         });
-                        let bin_op = match op {
-                            AssignOp::AddAssign => IrBinOp::Add,
-                            AssignOp::SubAssign => IrBinOp::Sub,
-                            AssignOp::MulAssign => IrBinOp::Mul,
-                            AssignOp::DivAssign => IrBinOp::Div,
-                            AssignOp::BitAndAssign => IrBinOp::BitAnd,
-                            AssignOp::BitOrAssign => IrBinOp::BitOr,
-                            AssignOp::BitXorAssign => IrBinOp::BitXor,
-                            AssignOp::ShlAssign => IrBinOp::Shl,
-                            AssignOp::ShrAssign => IrBinOp::Shr,
-                            AssignOp::Assign => unreachable!(),
+                        let Some(val) = self.emit_compound_op(*op, cur, rhs_val, &v.ty, *span)
+                        else {
+                            return;
                         };
-                        let dst = self.fresh_val();
-                        let site_id = self.checker.program.intern_site(*span);
-                        self.emit(IrInst::BinOp {
-                            dst,
-                            op: bin_op,
-                            mode: ArithMode::Checked,
-                            ty: v.ty.clone(),
-                            lhs: cur,
-                            rhs: rhs_val,
-                            site_id,
-                        });
-                        dst
+                        val
                     };
                     self.check_range_assign(final_val, &v.ty, target_range, *span);
                     self.narrowed_locals.remove(&v.slot);
@@ -1199,30 +1184,11 @@ impl<'a> FnLowerer<'a> {
                         ty: target_ty.clone(),
                         volatile: is_volatile,
                     });
-                    let bin_op = match op {
-                        AssignOp::AddAssign => IrBinOp::Add,
-                        AssignOp::SubAssign => IrBinOp::Sub,
-                        AssignOp::MulAssign => IrBinOp::Mul,
-                        AssignOp::DivAssign => IrBinOp::Div,
-                        AssignOp::BitAndAssign => IrBinOp::BitAnd,
-                        AssignOp::BitOrAssign => IrBinOp::BitOr,
-                        AssignOp::BitXorAssign => IrBinOp::BitXor,
-                        AssignOp::ShlAssign => IrBinOp::Shl,
-                        AssignOp::ShrAssign => IrBinOp::Shr,
-                        AssignOp::Assign => unreachable!(),
+                    let Some(val) = self.emit_compound_op(*op, cur, rhs_val, &target_ty, *span)
+                    else {
+                        return;
                     };
-                    let dst = self.fresh_val();
-                    let site_id = self.checker.program.intern_site(*span);
-                    self.emit(IrInst::BinOp {
-                        dst,
-                        op: bin_op,
-                        mode: ArithMode::Checked,
-                        ty: target_ty.clone(),
-                        lhs: cur,
-                        rhs: rhs_val,
-                        site_id,
-                    });
-                    dst
+                    val
                 };
                 if !target_ty.is_scalar() && *op == AssignOp::Assign {
                     self.emit_aggregate_copy_to_addr(addr, rhs_val, &target_ty);

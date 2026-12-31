@@ -47,7 +47,11 @@ impl<'a> FnLowerer<'a> {
                         .fields
                         .iter()
                         .find(|(f, _, _)| f == field)
-                        .map(|(_, ty, _)| ty.clone()),
+                        .map(|(_, ty, _)| ty.clone())
+                        .or_else(|| {
+                            let bits = self.checker.bit_structs.get(&sid)?;
+                            bits.iter().find(|b| &b.name == field).map(|b| b.ty.clone())
+                        }),
                     IrType::Machine(mid) => self
                         .checker
                         .program
@@ -424,7 +428,7 @@ fn stmt_mentions_ident(stmt: &Stmt, name: &str) -> bool {
     }
 }
 
-fn expr_mentions_ident(expr: &Expr, name: &str) -> bool {
+pub(in crate::check) fn expr_mentions_ident(expr: &Expr, name: &str) -> bool {
     match &expr.kind {
         ExprKind::Ident(n) => n == name,
         ExprKind::Unary { expr, .. }
@@ -459,7 +463,9 @@ fn expr_mentions_ident(expr: &Expr, name: &str) -> bool {
                     _ => false,
                 }
         }
-        ExprKind::ArrayLit(es) => es.iter().any(|e| expr_mentions_ident(e, name)),
+        ExprKind::ArrayLit(es) | ExprKind::Concat(es) => {
+            es.iter().any(|e| expr_mentions_ident(e, name))
+        }
         ExprKind::ArrayRepeat { val, .. } => expr_mentions_ident(val, name),
         ExprKind::Match { scrutinee, arms } => {
             expr_mentions_ident(scrutinee, name)

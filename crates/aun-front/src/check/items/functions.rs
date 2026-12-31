@@ -1052,7 +1052,7 @@ impl Checker {
                         }
                         if !matches!(
                             locals[slot_idx].ty,
-                            IrType::Bool | IrType::Int(_) | IrType::Enum { .. }
+                            IrType::Bool | IrType::U1 | IrType::Int(_) | IrType::Enum { .. }
                         ) {
                             self.error(
                                 format!(

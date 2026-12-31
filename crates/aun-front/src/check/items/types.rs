@@ -412,6 +412,7 @@ impl Checker {
             TypeExpr::Never => IrType::Never,
             TypeExpr::Named(name) => match name.as_str() {
                 "bool" => IrType::Bool,
+                "u1" => IrType::U1,
                 "u8" => IrType::Int(IntType::U8),
                 "i8" => IrType::Int(IntType::I8),
                 "u16" => IrType::Int(IntType::U16),
@@ -501,6 +502,7 @@ impl Checker {
                 if !matches!(
                     inner_ty,
                     IrType::Bool
+                        | IrType::U1
                         | IrType::Int(_)
                         | IrType::Enum { .. }
                         | IrType::Fixed { .. }

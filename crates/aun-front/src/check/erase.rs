@@ -1,9 +1,10 @@
-//! Enum identity is needed for checking, but does not change the target ABI.
+//! Enum and `u1` identity is needed for checking, but does not change the target ABI.
 use aun_ir::*;
 
 fn erase(ty: &mut IrType) {
     match ty {
         IrType::Enum { repr, .. } => *ty = IrType::Int(*repr),
+        IrType::U1 => *ty = IrType::Bool,
         IrType::Array { elem, .. }
         | IrType::Pool { elem, .. }
         | IrType::Queue { elem, .. }

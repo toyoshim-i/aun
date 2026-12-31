@@ -197,6 +197,7 @@ pub fn format_ir_type(program: &IrProgram, ty: &IrType) -> String {
         IrType::Unit => "()".to_string(),
         IrType::Never => "!".to_string(),
         IrType::Bool => "bool".to_string(),
+        IrType::U1 => "u1".to_string(),
         IrType::Int(it) => it.to_string(),
         IrType::Fixed { base, frac_bits } => {
             if *base == aun_ir::IntType::I16 && *frac_bits == 8 {

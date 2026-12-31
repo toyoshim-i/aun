@@ -1,4 +1,5 @@
 mod call;
+mod concat;
 pub(super) mod control;
 mod intrinsics;
 mod method_call;
@@ -434,7 +435,7 @@ impl<'a> FnLowerer<'a> {
                 let ty = if let Some(suf) = suffix {
                     self.checker
                         .resolve_type(&TypeExpr::Named(suf.clone()), expr.span, false)
-                } else if let Some(exp @ IrType::Int(_)) = expected {
+                } else if let Some(exp @ (IrType::Int(_) | IrType::U1)) = expected {
                     exp.clone()
                 } else {
                     IrType::Int(IntType::U8)
@@ -445,6 +446,20 @@ impl<'a> FnLowerer<'a> {
                         expr.span,
                     );
                     return None;
+                }
+                if ty == IrType::U1 {
+                    if *value > 1 {
+                        self.checker.error(
+                            format!("integer literal `{value}` out of range for `u1`"),
+                            expr.span,
+                        );
+                    }
+                    let dst = self.fresh_val();
+                    self.emit(IrInst::ConstBool {
+                        dst,
+                        val: *value != 0,
+                    });
+                    return Some((dst, ty));
                 }
                 if let IrType::Int(it) = ty {
                     let v = *value as i64;
@@ -848,6 +863,11 @@ impl<'a> FnLowerer<'a> {
                         .error("BCD does not support unary operators", expr.span);
                     return None;
                 }
+                if ty == IrType::U1 && *op == UnaryOp::Neg {
+                    self.checker
+                        .error("`u1` does not support unary `-`", expr.span);
+                    return None;
+                }
                 let ir_op = match op {
                     UnaryOp::Neg => IrUnOp::Neg,
                     UnaryOp::Not => IrUnOp::Not,
@@ -1012,6 +1032,9 @@ impl<'a> FnLowerer<'a> {
                         .error("enum casts require integer or enum types", expr.span);
                     return None;
                 }
+                if from_ty == IrType::U1 || to_ty == IrType::U1 {
+                    return self.lower_u1_cast(val, from_ty, to_ty, to_range, expr.span);
+                }
                 if from_ty.is_aggregate() || to_ty.is_aggregate() {
                     self.checker.error(
                         format!("cannot cast between `{from_ty:?}` and `{to_ty:?}`"),
@@ -1039,6 +1062,7 @@ impl<'a> FnLowerer<'a> {
                 }
                 Some((dst, to_ty))
             }
+            ExprKind::Concat(elems) => self.lower_concat_expr(elems, expr.span),
             ExprKind::Call { .. } => self.lower_call_expr(expr, expected),
             ExprKind::MethodCall { .. } => self.lower_method_call_expr(expr),
             ExprKind::GenericPath { base, .. } => {

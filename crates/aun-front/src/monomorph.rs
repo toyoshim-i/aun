@@ -946,7 +946,7 @@ impl Monomorphizer {
                     self.rewrite_expr(b, type_subst, const_subst, local_tys);
                 }
             }
-            ExprKind::ArrayLit(es) => {
+            ExprKind::ArrayLit(es) | ExprKind::Concat(es) => {
                 for e in es {
                     self.rewrite_expr(e, type_subst, const_subst, local_tys);
                 }

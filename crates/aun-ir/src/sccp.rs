@@ -488,6 +488,33 @@ pub fn sccp(func: &mut IrFunction) -> bool {
                 };
                 set_lat(*dst, new_lat, val_state, ssa_wl);
             }
+            IrInst::AddCarry {
+                dst,
+                part,
+                ty,
+                lhs,
+                rhs,
+                carry,
+                subtract,
+            } => {
+                let lat = |v: &ValueId| val_state.get(*v as usize).copied().unwrap_or(Lat::Bottom);
+                let new_lat = match (lat(lhs), lat(rhs), lat(carry)) {
+                    (
+                        Lat::Const(ConstVal::Int(_, l)),
+                        Lat::Const(ConstVal::Int(_, r)),
+                        Lat::Const(ConstVal::Bool(c)),
+                    ) => {
+                        let res = crate::add_carry::eval(*part, *ty, l, r, c, *subtract);
+                        Lat::Const(match part {
+                            crate::CarryPart::Sum => ConstVal::Int(*ty, truncate_int(res, *ty)),
+                            crate::CarryPart::Carry => ConstVal::Bool(res != 0),
+                        })
+                    }
+                    (Lat::Top, _, _) | (_, Lat::Top, _) | (_, _, Lat::Top) => Lat::Top,
+                    _ => Lat::Bottom,
+                };
+                set_lat(*dst, new_lat, val_state, ssa_wl);
+            }
             IrInst::Cast {
                 dst,
                 val,
@@ -683,6 +710,7 @@ pub fn sccp(func: &mut IrFunction) -> bool {
                 IrInst::BinOp { .. }
                     | IrInst::UnOp { .. }
                     | IrInst::BitCount { .. }
+                    | IrInst::AddCarry { .. }
                     | IrInst::Cast { .. }
                     | IrInst::FixedInt { .. }
             );

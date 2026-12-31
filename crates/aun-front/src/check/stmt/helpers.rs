@@ -52,7 +52,7 @@ pub(super) fn is_recursion_budget_ok_call(expr: &Expr) -> bool {
     )
 }
 
-pub(super) fn expr_has_fn_call(expr: &Expr) -> bool {
+pub(in crate::check) fn expr_has_fn_call(expr: &Expr) -> bool {
     match &expr.kind {
         ExprKind::Call { .. } | ExprKind::MethodCall { .. } => true,
         ExprKind::Unary { expr: inner, .. }
@@ -75,7 +75,7 @@ pub(super) fn expr_has_fn_call(expr: &Expr) -> bool {
             fields.iter().any(|(_, e)| expr_has_fn_call(e))
                 || matches!(rest, StructLitRest::Base(b) if expr_has_fn_call(b))
         }
-        ExprKind::ArrayLit(es) => es.iter().any(expr_has_fn_call),
+        ExprKind::ArrayLit(es) | ExprKind::Concat(es) => es.iter().any(expr_has_fn_call),
         ExprKind::ArrayRepeat { val, .. } => expr_has_fn_call(val),
         ExprKind::Match { scrutinee, arms } => {
             expr_has_fn_call(scrutinee) || arms.iter().any(|(_, b)| expr_has_fn_call(b))

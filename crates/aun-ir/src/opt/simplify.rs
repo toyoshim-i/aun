@@ -1434,6 +1434,7 @@ pub(super) fn is_pure_inst(inst: &IrInst) -> bool {
         }
         | IrInst::Cast { .. }
         | IrInst::BitCount { .. }
+        | IrInst::AddCarry { .. }
         | IrInst::FixedInt { .. }
         | IrInst::Select { .. }
         | IrInst::MakeSlice { .. }

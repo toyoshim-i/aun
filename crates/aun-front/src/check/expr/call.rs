@@ -1731,6 +1731,7 @@ impl<'a> FnLowerer<'a> {
         matches!(
             ty,
             IrType::Bool
+                | IrType::U1
                 | IrType::Int(_)
                 | IrType::Enum { .. }
                 | IrType::Fixed { .. }
@@ -1803,6 +1804,25 @@ impl<'a> FnLowerer<'a> {
                 .error("enum arithmetic requires an explicit integer cast", span);
             return None;
         }
+        if lty == IrType::U1 {
+            return self.lower_u1_binary(lval, rval, op, span);
+        }
+        if matches!(op, BinOp::RotL | BinOp::RotR) {
+            let IrType::Int(it) = lty else {
+                self.checker
+                    .error("rotation requires an unsigned integer", span);
+                return None;
+            };
+            if it.is_signed() {
+                self.checker.error(
+                    format!("rotation requires an unsigned integer, found `{it}`"),
+                    span,
+                );
+                return None;
+            }
+            let val = self.emit_rotate(lval, rval, it, op == BinOp::RotL);
+            return Some((val, lty));
+        }
         if op == BinOp::Mul
             && matches!(mode, ArithMode::Checked | ArithMode::Wrapping)
             && let IrType::Fixed { base, frac_bits } = lty
@@ -1858,7 +1878,7 @@ impl<'a> FnLowerer<'a> {
             BinOp::Le => IrBinOp::Le,
             BinOp::Gt => IrBinOp::Gt,
             BinOp::Ge => IrBinOp::Ge,
-            BinOp::And | BinOp::Or => unreachable!(),
+            BinOp::And | BinOp::Or | BinOp::RotL | BinOp::RotR => unreachable!(),
         };
         let res_ty = if is_cmp { IrType::Bool } else { lty.clone() };
         let dst = self.fresh_val();

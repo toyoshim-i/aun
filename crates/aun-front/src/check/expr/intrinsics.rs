@@ -20,7 +20,7 @@ impl<'a> FnLowerer<'a> {
         if ty.is_scalar() {
             let dst = self.fresh_val();
             match ty {
-                IrType::Bool => {
+                IrType::Bool | IrType::U1 => {
                     self.emit(IrInst::ConstBool {
                         dst,
                         val: bytes.first().copied().unwrap_or(0) != 0,
@@ -200,6 +200,7 @@ impl<'a> FnLowerer<'a> {
             eff_ty,
             IrType::Int(_)
                 | IrType::Bool
+                | IrType::U1
                 | IrType::Enum { .. }
                 | IrType::Fixed { .. }
                 | IrType::Handle(_)

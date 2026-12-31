@@ -1,5 +1,18 @@
 use super::*;
 
+fn is_one_bit(ty: &IrType) -> bool {
+    matches!(ty, IrType::Bool | IrType::U1)
+}
+
+/// Value of a literal already checked against a one-bit field type.
+fn one_bit_literal(value: &Expr) -> Option<bool> {
+    match &value.kind {
+        ExprKind::BoolLit(b) => Some(*b),
+        ExprKind::IntLit { value, .. } => Some(*value != 0),
+        _ => None,
+    }
+}
+
 impl<'a> FnLowerer<'a> {
     pub(in crate::check) fn extract_receiver_global_id(&self, expr: &Expr) -> Option<u32> {
         let mut cur = expr;
@@ -234,6 +247,7 @@ impl<'a> FnLowerer<'a> {
     pub(in crate::check) fn eval_const_bitfield_val(&self, expr: &Expr, ty: &IrType) -> Option<u8> {
         match &expr.kind {
             ExprKind::BoolLit(b) if *ty == IrType::Bool => Some(u8::from(*b)),
+            ExprKind::IntLit { value, .. } if *ty == IrType::U1 => Some(u8::from(*value != 0)),
             ExprKind::IntLit { value, .. } => Some(*value as u8),
             ExprKind::Path(segs) if segs.len() == 2 => {
                 let head = self.checker.resolve_self_name(&segs[0]);
@@ -255,7 +269,7 @@ impl<'a> FnLowerer<'a> {
     ) -> ValueId {
         let u8_ty = IrType::Int(IntType::U8);
         let mut v = match &bf.ty {
-            IrType::Bool => {
+            IrType::Bool | IrType::U1 => {
                 let c = self.fresh_val();
                 self.emit(IrInst::Cast {
                     dst: c,
@@ -292,7 +306,7 @@ impl<'a> FnLowerer<'a> {
             }
             _ => val,
         };
-        if bf.bit_width < 8 && bf.ty != IrType::Bool {
+        if bf.bit_width < 8 && !is_one_bit(&bf.ty) {
             let mask_val = ((1u16 << bf.bit_width) - 1) as i64;
             let m = self.fresh_val();
             self.emit(IrInst::ConstInt {
@@ -361,7 +375,7 @@ impl<'a> FnLowerer<'a> {
             ty: u8_ty.clone(),
             volatile: is_vol,
         });
-        if bf.ty == IrType::Bool {
+        if is_one_bit(&bf.ty) {
             let mask_c = self.fresh_val();
             self.emit(IrInst::ConstInt {
                 dst: mask_c,
@@ -394,7 +408,7 @@ impl<'a> FnLowerer<'a> {
                 rhs: zero,
                 site_id,
             });
-            return (dst, IrType::Bool);
+            return (dst, bf.ty.clone());
         }
         let mut v = raw_byte;
         if bf.bit_offset > 0 {
@@ -511,29 +525,10 @@ impl<'a> FnLowerer<'a> {
             coerced_rhs
         } else {
             let (cur, _) = self.emit_bitfield_read(base_addr, bf, is_vol, span);
-            let bin_op = match op {
-                AssignOp::AddAssign => IrBinOp::Add,
-                AssignOp::SubAssign => IrBinOp::Sub,
-                AssignOp::MulAssign => IrBinOp::Mul,
-                AssignOp::DivAssign => IrBinOp::Div,
-                AssignOp::BitAndAssign => IrBinOp::BitAnd,
-                AssignOp::BitOrAssign => IrBinOp::BitOr,
-                AssignOp::BitXorAssign => IrBinOp::BitXor,
-                AssignOp::ShlAssign => IrBinOp::Shl,
-                AssignOp::ShrAssign => IrBinOp::Shr,
-                AssignOp::Assign => unreachable!(),
+            let Some(val) = self.emit_compound_op(op, cur, coerced_rhs, &bf.ty, span) else {
+                return;
             };
-            let dst = self.fresh_val();
-            self.emit(IrInst::BinOp {
-                dst,
-                op: bin_op,
-                mode: ArithMode::Checked,
-                ty: bf.ty.clone(),
-                lhs: cur,
-                rhs: coerced_rhs,
-                site_id,
-            });
-            dst
+            val
         };
         self.check_range_assign(final_val, &bf.ty, bf.declared_range, span);
         let baddr = if bf.byte_offset == 0 {
@@ -564,11 +559,11 @@ impl<'a> FnLowerer<'a> {
             ty: u8_ty.clone(),
             volatile: is_vol,
         });
-        let new_byte = if bf.ty == IrType::Bool
+        let new_byte = if is_one_bit(&bf.ty)
             && op == AssignOp::Assign
-            && let ExprKind::BoolLit(b) = &value.kind
+            && let Some(b) = one_bit_literal(value)
         {
-            if *b {
+            if b {
                 let mask_c = self.fresh_val();
                 self.emit(IrInst::ConstInt {
                     dst: mask_c,

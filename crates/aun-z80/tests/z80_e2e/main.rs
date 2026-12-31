@@ -60,6 +60,7 @@ mod bresenham_loops;
 mod call_args;
 mod checks_and_budgets;
 mod compare;
+mod concat_carry;
 mod countdown_loops;
 mod enums_and_structs;
 mod fixed_point;
