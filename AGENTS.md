@@ -4,7 +4,7 @@ This file is the single source of truth for architectural judgment, language-spe
 
 ## Workspace Map
 
-- **Frontend & Tooling**: `crates/aun-front` (lexer, parser, type/bank/borrow/HSM checker, MIR lowering), `crates/aun-lsp`, `crates/aun-cli`, `crates/aun-interp`, `crates/aun-link`.
+- **Frontend & Tooling**: `crates/aun-front` (lexer, parser, type/bank/borrow/HSM checker, MIR lowering), `crates/aun-lsp`, `crates/aun-cli`, `crates/aun-interp`, `crates/aun-link`, `crates/aun-asm-core` (shared parts of the built-in assemblers).
 - **Middle-End**: `crates/aun-ir` (shared MIR, SSA passes, loop optimizations, inlining, call graph, *Uchiguri* primitives, `PreparedIr` pipeline).
 - **Backends**: `aun-z80`, `aun-mcs51`, `aun-6502`, `aun-65816`, `aun-spc700`, `aun-m68k`, `aun-i8086`, `aun-arm`, `aun-aarch64`, `aun-pi32v2`, `aun-wasm`.
 - **Key Docs**: [docs/internals.md](docs/internals.md) (5-layer pipeline), [docs/language-reference.md](docs/language-reference.md), [docs/target-and-memory.md](docs/target-and-memory.md), [docs/design-spec.md](docs/design-spec.md), and per-ISA `docs/*-backend.md`.
@@ -48,7 +48,7 @@ Even when a performance or code-size issue is reported for a specific target ISA
 
 | Layer | What belongs here | Examples |
 | --- | --- | --- |
-| **`aun-ir` (Middle-End MIR)** | Any transformation expressible on SSA/CFG/IR values, types, ranges, loops, memory addresses, or call graphs — even if only one target originally reported the need. | Constant folding, VRP / known-bits narrowing, shift-pair folding, LICM, GVN, OSR / cluster OSR, loop rotation & countdown conversion, BB emit ordering, cross-block register allocation (`aun_ir::regalloc`), inlining, `Select`/`Clamp`/`AddCarry` recognition. |
+| **`aun-ir` (Middle-End MIR)** | Any transformation expressible on SSA/CFG/IR values, types, ranges, loops, memory addresses, or call graphs — even if only one target originally reported the need. | Constant folding, VRP / known-bits narrowing, shift-pair folding, LICM, GVN, OSR / cluster OSR, loop rotation & countdown conversion, BB emit ordering, cross-block register allocation (`aun_ir::regalloc`), inlining, `Select`/`Clamp` recognition. |
 | **Backend `codegen` (`aun-<isa>`)** | Instruction selection, calling convention / ABI lowering, target-specific register file constraints, addressing-mode selection, and lowering of optional MIR intrinsics. | Thumb-2 `movw`/`movt` CSE, `r12` global base caching, `it`/`ite` predication, Z80 IX/IY vs HL trade-offs, ARM `smulwb`/`smlawb` selection. |
 | **Backend `peephole*.rs`** | **Strictly local**, ISA-encoding-level cleanups that cannot be expressed cleanly in MIR or during instruction selection. | Eliminating back-to-back `mov` ping-pong, fusing adjacent instructions into an ISA-specific encoding (`lsl`+`add`, `asr`+`ssat`, `pkhbt`), immediate store-to-reload cleanup. |
 
