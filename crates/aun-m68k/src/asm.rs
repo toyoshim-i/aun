@@ -988,6 +988,13 @@ fn encode_inst(
             w.push(base_op | (an << 9) | (opmode << 6) | src.bits());
             src.emit_ext(sz, &mut w, pc, relocs)?;
         }
+        "ADDX" | "SUBX" => {
+            let op = if base == "ADDX" { 0xD100u16 } else { 0x9100 };
+            let (Some(dy), Some(dx)) = (parse_dreg(o0), parse_dreg(o1)) else {
+                return Err(format!("{base} requires two Dn operands: `{o0}, {o1}`"));
+            };
+            w.push(op | (dx << 9) | (sz.std_bits() << 6) | dy);
+        }
         "ADD" | "SUB" | "AND" | "OR" => {
             let base_op = match base {
                 "ADD" => 0xD000u16,

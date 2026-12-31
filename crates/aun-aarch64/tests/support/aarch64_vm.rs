@@ -477,6 +477,23 @@ impl Aarch64Vm {
                     let a = self.read_reg(&inst.ops[1]) as u32 as i32 as i64 as u64;
                     self.write_reg(&inst.ops[0], a);
                 }
+                op @ ("adds" | "adcs" | "subs" | "sbcs") => {
+                    let a = self.read_reg(&inst.ops[1]) as u32;
+                    let b = self.eval_rhs(&inst.ops[2]) as u32;
+                    let b = if op.starts_with('a') { b } else { !b };
+                    let c = match op {
+                        "adds" => 0,
+                        "subs" => 1,
+                        _ => u64::from(self.c),
+                    };
+                    let sum = u64::from(a) + u64::from(b) + c;
+                    let res = sum as u32;
+                    self.n = res >> 31 != 0;
+                    self.z = res == 0;
+                    self.c = sum >> 32 != 0;
+                    self.v = ((a ^ res) & (b ^ res)) >> 31 != 0;
+                    self.write_reg(&inst.ops[0], u64::from(res));
+                }
                 "cmp" => {
                     let is_w = inst.ops[0].starts_with('w');
                     let a = self.read_reg(&inst.ops[0]);

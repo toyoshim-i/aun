@@ -346,6 +346,16 @@ impl M68kVm {
         }
     }
 
+    /// `sub` and `neg`, which copy the borrow to `X`; `cmp` does not.
+    fn subtract(&mut self, lhs: u32, rhs: u32, sz: u8) -> u32 {
+        let res = self.set_sub_flags(lhs, rhs, sz);
+        self.sr &= !FLAG_X;
+        if self.sr & FLAG_C != 0 {
+            self.sr |= FLAG_X;
+        }
+        res
+    }
+
     fn set_sub_flags(&mut self, lhs: u32, rhs: u32, sz: u8) -> u32 {
         let (mask, sign) = match sz {
             1 => (0xFFu32, 0x80u32),
@@ -687,7 +697,7 @@ impl M68kVm {
                         vm.set_nz(res, sz);
                         res
                     }),
-                    2 => self.rmw_ea(m, r, sz, |vm, cur| vm.set_sub_flags(cur, imm, sz)),
+                    2 => self.rmw_ea(m, r, sz, |vm, cur| vm.subtract(cur, imm, sz)),
                     3 => self.rmw_ea(m, r, sz, |vm, cur| vm.set_add_flags(cur, imm, sz)),
                     5 => self.rmw_ea(m, r, sz, |vm, cur| {
                         let res = cur ^ imm;
@@ -821,7 +831,7 @@ impl M68kVm {
                         self.write_ea(m, r, sz, 0);
                         self.set_nz(0, sz);
                     }
-                    0x4 => self.rmw_ea(m, r, sz, |vm, v| vm.set_sub_flags(0, v, sz)),
+                    0x4 => self.rmw_ea(m, r, sz, |vm, v| vm.subtract(0, v, sz)),
                     0x6 => self.rmw_ea(m, r, sz, |vm, v| {
                         let res = !v;
                         vm.set_nz(res, sz);
@@ -871,7 +881,7 @@ impl M68kVm {
                 let r = op & 7;
                 self.rmw_ea(m, r, sz, |vm, cur| {
                     if is_sub {
-                        vm.set_sub_flags(cur, q, sz)
+                        vm.subtract(cur, q, sz)
                     } else {
                         vm.set_add_flags(cur, q, sz)
                     }
@@ -961,11 +971,35 @@ impl M68kVm {
                     });
                     continue;
                 }
+                if ea_is_dst && m == 0 && matches!(top4, 0x9 | 0xD) {
+                    // ADDX / SUBX Dy, Dx
+                    let (lhs, rhs) = (self.d[dn], self.d[r as usize]);
+                    let x = u32::from(self.sr & FLAG_X != 0);
+                    let mask = u32::MAX >> (32 - 8 * u32::from(sz));
+                    let (a, b) = (u64::from(lhs & mask), u64::from(rhs & mask) + u64::from(x));
+                    let z = self.sr & FLAG_Z;
+                    let (res, carry) = if top4 == 0xD {
+                        (a + b, a + b > u64::from(mask))
+                    } else {
+                        (a.wrapping_sub(b), a < b)
+                    };
+                    let res = res as u32 & mask;
+                    self.set_nz(res, sz);
+                    self.sr &= !(FLAG_C | FLAG_X);
+                    if res == 0 {
+                        self.sr = (self.sr & !FLAG_Z) | z;
+                    }
+                    if carry {
+                        self.sr |= FLAG_C | FLAG_X;
+                    }
+                    self.write_dreg(dn, sz, res);
+                    continue;
+                }
                 if ea_is_dst {
                     let rhs = self.d[dn];
                     self.rmw_ea(m, r, sz, |vm, lhs| match top4 {
                         0xD => vm.set_add_flags(lhs, rhs, sz),
-                        0x9 => vm.set_sub_flags(lhs, rhs, sz),
+                        0x9 => vm.subtract(lhs, rhs, sz),
                         0xC => {
                             let v = lhs & rhs;
                             vm.set_nz(v, sz);
@@ -983,7 +1017,7 @@ impl M68kVm {
                     let rhs = self.read_ea(m, r, sz);
                     let res = match top4 {
                         0xD => self.set_add_flags(lhs, rhs, sz),
-                        0x9 => self.set_sub_flags(lhs, rhs, sz),
+                        0x9 => self.subtract(lhs, rhs, sz),
                         0xC => {
                             let v = lhs & rhs;
                             self.set_nz(v, sz);

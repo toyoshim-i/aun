@@ -1,5 +1,6 @@
 //! MCS-51 / WCH CH559 code generation lowering from `aun-ir`.
 
+mod add_carry;
 mod arith;
 mod func;
 mod inst;
@@ -51,6 +52,7 @@ pub(super) struct Codegen<'a> {
     pub(super) used_helpers: BTreeSet<&'static str>,
     pub(super) outlined_qpush: BTreeSet<(bool, u16, u16)>,
     pub(super) outlined_qpop: BTreeSet<(u16, u16)>,
+    carry_steps: aun_ir::add_carry::Steps,
 }
 
 impl<'a> Codegen<'a> {
@@ -68,6 +70,7 @@ impl<'a> Codegen<'a> {
             used_helpers: BTreeSet::new(),
             outlined_qpush: BTreeSet::new(),
             outlined_qpop: BTreeSet::new(),
+            carry_steps: Default::default(),
         }
     }
 

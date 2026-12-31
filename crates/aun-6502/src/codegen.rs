@@ -10,6 +10,7 @@ use aun_ir::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
+mod add_carry;
 mod rotate;
 
 fn sanitize_sym(name: &str) -> String {
@@ -244,6 +245,13 @@ fn select_operands(
             *needed.get_mut(&rhs).unwrap() -= 1;
         }
         for inst in &bb.insts {
+            if let IrInst::AddCarry { rhs, carry, .. } = inst {
+                for v in [rhs, carry] {
+                    if fn_consts.contains_key(v) {
+                        *needed.get_mut(v).unwrap() -= 1;
+                    }
+                }
+            }
             if let IrInst::BinOp {
                 op: IrBinOp::RotL,
                 rhs,
@@ -320,6 +328,7 @@ struct Codegen<'a> {
     lbl_counter: u32,
     lbl_scope: Option<u32>,
     used_helpers: BTreeSet<&'static str>,
+    carry_steps: aun_ir::add_carry::Steps,
     fn_consts: HashMap<ValueId, (u64, u16)>,
     addresses: HashMap<ValueId, Address>,
 }
@@ -341,6 +350,7 @@ impl<'a> Codegen<'a> {
             lbl_counter: 0,
             lbl_scope,
             used_helpers: BTreeSet::new(),
+            carry_steps: Default::default(),
             fn_consts: HashMap::new(),
             addresses: HashMap::new(),
         }
@@ -699,6 +709,7 @@ impl<'a> Codegen<'a> {
             &self.layout.global_locs,
             &self.layout.slot_addrs[fid as usize],
         );
+        self.carry_steps = aun_ir::add_carry::Steps::collect(f);
         self.fn_consts = fn_consts;
         self.addresses = addresses;
         let headers: HashMap<_, _> = counters.iter().map(|c| (c.header, c)).collect();
@@ -1052,6 +1063,11 @@ impl<'a> Codegen<'a> {
 
     fn emit_inst(&mut self, fid: u32, inst: &IrInst) -> Result<(), String> {
         match inst {
+            IrInst::AddCarry { dst, .. } => {
+                if let Some(step) = self.carry_steps.at(*dst) {
+                    self.emit_add_carry(fid, &step);
+                }
+            }
             IrInst::ConstInt { dst, ty, val } => {
                 let d = self.val_addr(fid, *dst);
                 let sz = type_size(self.program, ty);

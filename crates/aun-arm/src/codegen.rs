@@ -11,6 +11,7 @@ use aun_ir::{BlockId, IrBinOp, IrInst, IrProgram, IrType, IrUnOp, SlotId, Termin
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
+mod add_carry;
 mod binop;
 mod branch;
 mod frame;
@@ -46,6 +47,7 @@ struct Codegen<'a> {
     /// Function-wide callee-saved register per promoted cross-block SSA `ValueId` (#270).
     fn_val_regs: HashMap<ValueId, &'static str>,
     /// Function-wide scalar integer/bool constants (`dst -> (masked_u32, sz)`) folded on demand (#276).
+    carry_steps: aun_ir::add_carry::Steps,
     fn_consts: HashMap<ValueId, (u32, u16)>,
     /// Intra-block `r12` global base address cache for nearby `AddrGlobal(Ram)` sharing (#275).
     r12_global_base: Option<u32>,
@@ -73,6 +75,7 @@ impl<'a> Codegen<'a> {
             reg: BlockRegState::default(),
             fn_slot_regs: HashMap::new(),
             fn_val_regs: HashMap::new(),
+            carry_steps: Default::default(),
             fn_consts: HashMap::new(),
             r12_global_base: None,
             r12_reserved_for_cb: false,
@@ -654,6 +657,7 @@ impl<'a> Codegen<'a> {
                 self.fn_val_regs.insert(vid, ARM_REG_POOL[pool_idx]);
             }
         }
+        self.carry_steps = aun_ir::add_carry::Steps::collect(func);
         self.fn_consts.clear();
         let mut fn_val_global: HashMap<ValueId, u32> = HashMap::new();
         for blk in &func.blocks {
@@ -1510,6 +1514,11 @@ impl<'a> Codegen<'a> {
     fn emit_inst(&mut self, fid: u32, inst: &IrInst) -> Result<(), String> {
         let caller_space = self.layout.fn_code_space[fid as usize];
         match inst {
+            IrInst::AddCarry { dst, .. } => {
+                if let Some(step) = self.carry_steps.at(*dst) {
+                    self.emit_add_carry(fid, &step);
+                }
+            }
             IrInst::Phi { .. } => {}
             IrInst::ConstInt { dst, val, ty } => {
                 if self.fn_consts.contains_key(dst) {

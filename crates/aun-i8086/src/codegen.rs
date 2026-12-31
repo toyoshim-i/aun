@@ -8,6 +8,7 @@ use aun_ir::*;
 use std::collections::HashMap;
 use std::fmt::Write;
 
+mod add_carry;
 mod rotate;
 
 fn sanitize_sym(name: &str) -> String {
@@ -35,6 +36,7 @@ struct Codegen<'a> {
     asm: String,
     lbl_counter: u32,
     lbl_scope: Option<u32>,
+    carry_steps: aun_ir::add_carry::Steps,
     fn_consts: std::collections::HashMap<ValueId, (u64, u16)>,
     cur_slot_regs: std::collections::HashMap<SlotId, &'static str>,
     cur_saved_bp: bool,
@@ -56,6 +58,7 @@ impl<'a> Codegen<'a> {
             asm: String::new(),
             lbl_counter: 0,
             lbl_scope,
+            carry_steps: Default::default(),
             fn_consts: std::collections::HashMap::new(),
             cur_slot_regs: std::collections::HashMap::new(),
             cur_saved_bp: false,
@@ -334,6 +337,7 @@ impl<'a> Codegen<'a> {
                 self.val_addr(fid, v)
             });
 
+        self.carry_steps = aun_ir::add_carry::Steps::collect(func);
         self.fn_consts = aun_ir::regalloc::collect_fn_consts(
             self.program,
             func,
@@ -502,6 +506,11 @@ impl<'a> Codegen<'a> {
 
     fn emit_inst(&mut self, fid: u32, inst: &IrInst) -> Result<(), String> {
         match inst {
+            IrInst::AddCarry { dst, .. } => {
+                if let Some(step) = self.carry_steps.at(*dst) {
+                    self.emit_add_carry(fid, &step);
+                }
+            }
             IrInst::Phi { .. } => {}
             IrInst::ConstInt { dst, val, ty } => {
                 let sz = type_size(self.program, ty);

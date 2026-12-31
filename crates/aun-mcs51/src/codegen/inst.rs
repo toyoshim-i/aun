@@ -23,6 +23,11 @@ impl<'a> Codegen<'a> {
     ) -> Result<(), String> {
         let fid = func.id;
         match inst {
+            IrInst::AddCarry { dst, .. } => {
+                if let Some(step) = self.carry_steps.at(*dst) {
+                    self.emit_add_carry(fid, &step, const_vals);
+                }
+            }
             IrInst::ConstInt { dst, ty, val } => {
                 if !const_mem_needed.contains(dst) {
                     return Ok(());

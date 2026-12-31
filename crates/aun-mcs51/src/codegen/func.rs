@@ -30,6 +30,7 @@ impl<'a> Codegen<'a> {
             None
         };
 
+        self.carry_steps = aun_ir::add_carry::Steps::collect(func);
         // Map constants observed per-function for immediate folding and direct Sfr/Bit access.
         let mut const_vals: HashMap<ValueId, i64> = HashMap::new();
         let mut const_global: HashMap<ValueId, u32> = HashMap::new();

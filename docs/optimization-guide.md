@@ -181,24 +181,25 @@ Write multi-byte sums, 9-bit shifts and rotates with the `u1`, concatenation and
 ```aun
 let mut c: u1 = 0;
 for i in 0u8..4 {
-    {c, X[i]} = X[i] + Y[i] + c;   // Z80: one `adc` per byte
+    {c, X[i]} = X[i] + Y[i] + c;   // one add-with-carry per step
 }
 {hi, lo} <<= 1;                    // 16-bit shift across two bytes
 crc = crc <|< 1;                   // rotate
 ```
 
 - **Use a plain wide type where one fits**: a `u16` or `u32` sum is better than a byte chain of the same width. Use a chain for wider numbers, or when the carry itself is needed.
-- **Know where carry steps are native**: on the Z80, a `u8` step with a carry-in and a used carry-out selects `adc`/`sbc`. Other targets, and `u16`/`u32` steps, use additions and comparisons.
+- **Choose a step width that the target supports** (see the table). Such a step uses the CPU's add-with-carry instruction. The Z80 does so only for steps with a carry-in. Other widths, and steps with an unused carry-out, use additions and comparisons.
 - **Rotate by a constant where possible**: a run-time count needs a loop on the Z80, 6502 family, SPC700 and MCS-51.
 - **Choose a rotate width that the target supports**:
 
-| Target | Widths with a native rotate |
-|---|---|
-| Z80 | `u8`, and `u16` by a constant |
-| 6502, 65816, SPC700, MCS-51, 8086, m68k | `u8`, `u16`, `u32` |
-| ARM, AArch64, WASM | `u32` |
-| pi32v2 | none |
+| Target | Native rotate | Native carry step |
+|---|---|---|
+| Z80 | `u8`, and `u16` by a constant | `u8` |
+| 6502, 65816, SPC700, MCS-51, 8086, m68k | `u8`, `u16`, `u32` | `u8`, `u16`, `u32` |
+| ARM, AArch64 | `u32` | `u32` |
+| WASM | `u32` | none |
+| pi32v2 | none | none |
 
-Other widths give the same result with two shifts and an OR. `(x << 3) | (x >> 5)` on an unsigned `x` is recognized as a rotate, so existing code needs no rewrite.
+A rotate of another width gives the same result with two shifts and an OR. `(x << 3) | (x >> 5)` on an unsigned `x` is recognized as a rotate, so existing code needs no rewrite.
 
 See also: [Compiler Internals](internals.md), [Z80 Backend](z80-backend.md), [E006: Code & Overlay Budget Overflow](rules/E006.md).

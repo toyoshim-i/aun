@@ -1,6 +1,7 @@
 //! Motorola 68000 (`m68k`) code generator lowering `aun-ir` to big-endian 68000 assembly
 //! and linking via `aun-m68k::asm` + `aun-link`.
 
+mod add_carry;
 mod arith;
 mod bit_mask;
 mod index_fold;
@@ -120,6 +121,7 @@ pub(super) struct Codegen<'a> {
     fn_tables: Vec<jump_table::JumpTable>,
     pub(super) lbl_counter: u32,
     pub(super) lbl_scope: Option<u32>,
+    carry_steps: aun_ir::add_carry::Steps,
     pub(super) fn_consts: std::collections::HashMap<ValueId, (u64, u16)>,
     pub(super) elided_consts: std::collections::HashSet<ValueId>,
     pub(super) fn_val_signed: std::collections::HashMap<ValueId, bool>,
@@ -167,6 +169,7 @@ impl<'a> Codegen<'a> {
             fn_tables: Vec::new(),
             lbl_counter: 0,
             lbl_scope,
+            carry_steps: Default::default(),
             fn_consts: std::collections::HashMap::new(),
             elided_consts: std::collections::HashSet::new(),
             fn_val_signed: std::collections::HashMap::new(),
@@ -943,6 +946,7 @@ impl<'a> Codegen<'a> {
         // before cross-block register allocation so callee-saved `a6`/`a4` can pin hot base
         // pointers (e.g. `&mut self`) and exclude those slots from `d3..d7` (#993).
         let phi_copies: PhiCopyMap = aun_ir::codegen_util::collect_phi_copies(self.program, f);
+        self.carry_steps = aun_ir::add_carry::Steps::collect(f);
         self.fn_consts = mem::collect_m68k_fn_consts(self.program, f);
         self.fn_bit_numbers = bit_mask::bit_numbers(f, &self.fn_consts);
         self.elided_consts.clear();
@@ -2032,6 +2036,11 @@ impl<'a> Codegen<'a> {
 
     fn emit_inst(&mut self, fid: u32, inst: &IrInst) -> Result<(), String> {
         match inst {
+            IrInst::AddCarry { dst, .. } => {
+                if let Some(step) = self.carry_steps.at(*dst) {
+                    self.emit_add_carry(fid, &step);
+                }
+            }
             IrInst::BitCount {
                 op: aun_ir::BitCountOp::Ctz,
                 dst,

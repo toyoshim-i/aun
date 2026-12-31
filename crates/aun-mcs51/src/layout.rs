@@ -691,6 +691,13 @@ pub fn val_byte_sizes(program: &IrProgram, func: &IrFunction) -> Vec<u16> {
             match inst {
                 IrInst::ConstInt { dst, ty, .. } => set(*dst, program.type_size(ty)),
                 IrInst::ConstBool { dst, .. } => set(*dst, 1),
+                IrInst::AddCarry { dst, part, ty, .. } => set(
+                    *dst,
+                    match part {
+                        aun_ir::CarryPart::Sum => ty.byte_size(),
+                        aun_ir::CarryPart::Carry => 1,
+                    },
+                ),
                 IrInst::BinOp { dst, op, ty, .. } => {
                     let sz = match op {
                         IrBinOp::Eq
@@ -1962,6 +1969,11 @@ pub(crate) fn analyze_materialization(
                         }
                     }
                 }
+                IrInst::AddCarry { .. } => inst.for_each_use(|u| {
+                    if !const_vals.contains(&u) {
+                        const_mem_needed.insert(u);
+                    }
+                }),
                 IrInst::BinOp { op, lhs, rhs, .. } => {
                     addr_mem_needed.insert(*lhs);
                     addr_mem_needed.insert(*rhs);

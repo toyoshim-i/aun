@@ -289,6 +289,17 @@ impl ThumbVm {
         StopReason::StepLimit
     }
 
+    /// `a + b + C`, setting all four flags.
+    fn add_with_carry(&mut self, a: u32, b: u32) -> u32 {
+        let sum = u64::from(a) + u64::from(b) + u64::from(self.c);
+        let res = sum as u32;
+        self.n = res >> 31 != 0;
+        self.z = res == 0;
+        self.c = sum >> 32 != 0;
+        self.v = ((a ^ res) & (b ^ res)) >> 31 != 0;
+        res
+    }
+
     fn exec_t16(&mut self, hw: u16, pc: u32, in_it: bool) -> Option<StopReason> {
         let set_add_flags = |vm: &mut Self, a: u32, b: u32, carry_in: u32| -> u32 {
             let sum64 = u64::from(a) + u64::from(b) + u64::from(carry_in);
@@ -305,6 +316,13 @@ impl ThumbVm {
             _ if (hw & 0xFF00) == 0xBF00 && (hw & 0x000F) != 0 => {
                 // T1 IT{x{y{z}}} firstcond
                 self.it_state = (hw & 0xFF) as u8;
+            }
+            _ if matches!(hw & 0xFFC0, 0x4140 | 0x4180) => {
+                // T1 ADCS / SBCS Rdn, Rm
+                let (rm, rd) = (((hw >> 3) & 7) as usize, (hw & 7) as usize);
+                let b = self.r[rm];
+                let b = if hw & 0xFFC0 == 0x4140 { b } else { !b };
+                self.r[rd] = self.add_with_carry(self.r[rd], b);
             }
             0xB672 => self.primask = true,  // CPSID i
             0xB662 => self.primask = false, // CPSIE i
@@ -1017,6 +1035,7 @@ impl ThumbVm {
             || (hw1 & 0xFBF0) == 0xF1A0
             || (hw1 & 0xFBF0) == 0xF1B0
             || (hw1 & 0xFBF0) == 0xF1C0
+            || (hw1 & 0xFBF0) == 0xF1D0
         {
             let rn = (hw1 & 0xF) as usize;
             let rd = ((hw2 >> 8) & 0xF) as usize;
@@ -1042,6 +1061,11 @@ impl ThumbVm {
                     if rd != 15 {
                         self.r[rd] = lhs.wrapping_sub(imm);
                     }
+                }
+                0xF1D0 => {
+                    let rhs = self.r[rn];
+                    self.set_cmp_flags(imm, rhs);
+                    self.r[rd] = imm.wrapping_sub(rhs);
                 }
                 0xF1C0 => self.r[rd] = imm.wrapping_sub(self.r[rn]),
                 _ => panic!("ThumbVm: unimplemented DP-imm 0x{hw1:04X} 0x{hw2:04X}"),
@@ -1084,6 +1108,14 @@ impl ThumbVm {
                 0xEB40 => {
                     let carry = u32::from(self.c);
                     self.r[rd] = self.r[rn].wrapping_add(shifted_rm).wrapping_add(carry);
+                }
+                0xEB50 | 0xEB70 => {
+                    let rhs = if hw1 & 0xFFF0 == 0xEB50 {
+                        shifted_rm
+                    } else {
+                        !shifted_rm
+                    };
+                    self.r[rd] = self.add_with_carry(self.r[rn], rhs);
                 }
                 0xEBA0 => self.r[rd] = self.r[rn].wrapping_sub(shifted_rm),
                 0xEBB0 => {

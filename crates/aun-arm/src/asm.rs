@@ -588,7 +588,7 @@ fn encode_inst(
                 }
             }
         }
-        "ADD" | "ADDS" | "ADC" | "ADCS" | "SUB" | "SUBS" => {
+        "ADD" | "ADDS" | "ADC" | "ADCS" | "SUB" | "SUBS" | "SBCS" => {
             let rd = parse_reg(o0).ok_or_else(|| format!("{base} expects Rd, got `{o0}`"))?;
             let rn = parse_reg(o1).ok_or_else(|| format!("{base} expects Rn, got `{o1}`"))?;
             if let Some(rm) = parse_reg(o2) {
@@ -622,8 +622,13 @@ fn encode_inst(
                             return Ok(out);
                         }
                     }
+                    if base == "SBCS" && rd == rn && rd < 8 && rm < 8 {
+                        emit_hw(&mut out, 0x4180 | (rm << 3) | rd);
+                        return Ok(out);
+                    }
                 }
                 let hw1 = match base {
+                    "SBCS" => 0xEB70,
                     "ADD" => 0xEB00,
                     "ADDS" => 0xEB10,
                     "ADC" => 0xEB40,

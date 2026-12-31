@@ -10,10 +10,10 @@ const TARGET: &str = r#"
 target snes_apu : spc700 {
     space DirectPage @ 0x0000..0x00EF;
     stack HwStack    @ 0x0100..0x01FF;
-    space Code       @ 0x0200..0x3FFF;
-    space ARam       @ 0x4000..0xFFBF;
+    space Code       @ 0x0200..0x7FFF;
+    space ARam       @ 0x8000..0xFFBF;
 }
-static mut OUT: u16 @ 0x5000;
+static mut OUT: u16 @ 0x9000;
 pub fn main() { OUT = run_transitions(); }
 "#;
 const PROGRAM: &str = include_str!("../../aun-ir/testdata/state_transitions.aun");
@@ -36,7 +36,7 @@ fn check(program: &str, entry: &str, expected: u16) {
         vm.load_spc(out.spc_file.as_ref().unwrap()).expect("load");
         assert!(matches!(vm.run(400_000), StopReason::HaltLoop(_)));
         assert_eq!(
-            u16::from_le_bytes([vm.aram[0x5000], vm.aram[0x5001]]),
+            u16::from_le_bytes([vm.aram[0x9000], vm.aram[0x9001]]),
             expected,
             "release={release}"
         );
@@ -63,5 +63,6 @@ fn concatenation_carry_sums_and_rotates_match_the_interpreter() {
     check(CONCAT, "run_carry_sums", 57550);
     check(CONCAT, "run_rotates", 26995);
     check(CONCAT, "run_rotate_counts", 11932);
+    check(CONCAT, "run_carry_chains", 63554);
     check(CONCAT, "run_concat_places", 26625);
 }

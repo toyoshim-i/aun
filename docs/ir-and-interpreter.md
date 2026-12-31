@@ -47,7 +47,7 @@ This document specifies the target-independent middle-end IR (`aun-ir`), its opt
 | SSA | `Phi` |
 
 - `BinOp` has an `ArithMode`: `Checked` (default), `Wrapping`, or `Saturating`.
-- `AddCarry` yields either the sum or the outgoing carry of `lhs + rhs + carry` (or the difference and borrow). Backends with `has_native_add_carry` (Z80) receive the `u8` steps that have both a carry-in and a used carry-out, with the two halves adjacent. All others become wrapping additions and comparisons.
+- `AddCarry` yields either the sum or the outgoing carry of `lhs + rhs + carry` (or the difference and borrow). A backend declares the widths it selects itself in `TargetOptProfile::native_add_carry`. It receives those steps when their carry-out is used, with the two halves adjacent, and emits both at once (`add_carry::Steps`). All others become wrapping additions and comparisons in MIR.
 - `IrBinOp::RotL` appears only after the rotate pass below. Before it, a rotate is a pair of shifts.
 - `StateTransition { from_state, to_state, field_vals, .. }`: `from_state` is `Some` when the source state is known statically, which needs no runtime check.
 - A `#[layout(soa)]` pool or array has no instruction of its own. The front end lowers it to one global array per field (`__soa_<NAME>_<field>`).

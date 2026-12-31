@@ -82,9 +82,9 @@ pub struct TargetOptProfile {
     /// `true` if the backend natively lowers `ArithMode::Saturating` ops in codegen.
     /// When `false`, [`prepare`] runs `saturating::lower_saturating_ops` before MIR opt.
     pub has_native_saturating: bool,
-    /// `true` if the backend natively lowers `u8` [`IrInst::AddCarry`] steps with a carry-in.
-    /// [`prepare`] runs `add_carry::lower_portable` on all others before MIR opt.
-    pub has_native_add_carry: bool,
+    /// The [`IrInst::AddCarry`] steps the backend lowers natively. [`prepare`] runs
+    /// `add_carry::lower_portable` on all others before MIR opt.
+    pub native_add_carry: crate::add_carry::NativeAddCarry,
     /// `true` if the backend lowers `StateTransition` with its hooks, payload, and state statics.
     /// When `false`, [`prepare`] expands all but the tag write (and overlay loads) in MIR.
     pub has_native_transitions: bool,
@@ -138,7 +138,10 @@ impl TargetArch {
                 loop_opt: LoopOptPolicy::full_8bit(),
                 has_hw_bcd: true,
                 has_native_saturating: true,
-                has_native_add_carry: true,
+                native_add_carry: crate::add_carry::NativeAddCarry {
+                    widths: &[1],
+                    without_carry_in: false,
+                },
                 has_native_transitions: true,
                 lower_bcd_before_opt: false,
                 split_slice_params: true,
@@ -166,7 +169,10 @@ impl TargetArch {
                 loop_opt: LoopOptPolicy::mcs51(),
                 has_hw_bcd: false,
                 has_native_saturating: true,
-                has_native_add_carry: false,
+                native_add_carry: crate::add_carry::NativeAddCarry {
+                    widths: &[1, 2, 4],
+                    without_carry_in: true,
+                },
                 has_native_transitions: false,
                 lower_bcd_before_opt: false,
                 split_slice_params: false,
@@ -194,7 +200,10 @@ impl TargetArch {
                 },
                 has_hw_bcd: false,
                 has_native_saturating: false,
-                has_native_add_carry: false,
+                native_add_carry: crate::add_carry::NativeAddCarry {
+                    widths: &[1, 2, 4],
+                    without_carry_in: true,
+                },
                 has_native_transitions: false,
                 lower_bcd_before_opt: false,
                 split_slice_params: false,
@@ -218,7 +227,10 @@ impl TargetArch {
                 loop_opt: LoopOptPolicy::accumulator_8bit(),
                 has_hw_bcd: false,
                 has_native_saturating: false,
-                has_native_add_carry: false,
+                native_add_carry: crate::add_carry::NativeAddCarry {
+                    widths: &[1, 2, 4],
+                    without_carry_in: true,
+                },
                 has_native_transitions: false,
                 lower_bcd_before_opt: false,
                 split_slice_params: false,
@@ -242,7 +254,10 @@ impl TargetArch {
                 loop_opt: LoopOptPolicy::accumulator_8bit(),
                 has_hw_bcd: false,
                 has_native_saturating: false,
-                has_native_add_carry: false,
+                native_add_carry: crate::add_carry::NativeAddCarry {
+                    widths: &[1, 2, 4],
+                    without_carry_in: true,
+                },
                 has_native_transitions: false,
                 lower_bcd_before_opt: false,
                 split_slice_params: false,
@@ -266,7 +281,10 @@ impl TargetArch {
                 loop_opt: LoopOptPolicy::m68k(),
                 has_hw_bcd: false,
                 has_native_saturating: false,
-                has_native_add_carry: false,
+                native_add_carry: crate::add_carry::NativeAddCarry {
+                    widths: &[1, 2, 4],
+                    without_carry_in: true,
+                },
                 has_native_transitions: false,
                 lower_bcd_before_opt: false,
                 split_slice_params: false,
@@ -294,7 +312,10 @@ impl TargetArch {
                 loop_opt: LoopOptPolicy::wide_16_32bit(false),
                 has_hw_bcd: false,
                 has_native_saturating: false,
-                has_native_add_carry: false,
+                native_add_carry: crate::add_carry::NativeAddCarry {
+                    widths: &[1, 2, 4],
+                    without_carry_in: true,
+                },
                 has_native_transitions: false,
                 lower_bcd_before_opt: false,
                 split_slice_params: false,
@@ -318,7 +339,10 @@ impl TargetArch {
                 loop_opt: LoopOptPolicy::wide_16_32bit(true),
                 has_hw_bcd: false,
                 has_native_saturating: false,
-                has_native_add_carry: false,
+                native_add_carry: crate::add_carry::NativeAddCarry {
+                    widths: &[4],
+                    without_carry_in: true,
+                },
                 has_native_transitions: false,
                 lower_bcd_before_opt: false,
                 split_slice_params: false,
@@ -345,7 +369,10 @@ impl TargetArch {
                 loop_opt: LoopOptPolicy::wide_16_32bit(false),
                 has_hw_bcd: false,
                 has_native_saturating: false,
-                has_native_add_carry: false,
+                native_add_carry: crate::add_carry::NativeAddCarry {
+                    widths: &[4],
+                    without_carry_in: true,
+                },
                 has_native_transitions: false,
                 lower_bcd_before_opt: false,
                 split_slice_params: false,
@@ -370,7 +397,7 @@ impl TargetArch {
                 loop_opt: LoopOptPolicy::pi32v2(),
                 has_hw_bcd: false,
                 has_native_saturating: false,
-                has_native_add_carry: false,
+                native_add_carry: crate::add_carry::NativeAddCarry::NONE,
                 has_native_transitions: false,
                 lower_bcd_before_opt: false,
                 split_slice_params: false,
@@ -395,7 +422,7 @@ impl TargetArch {
                 loop_opt: LoopOptPolicy::wide_16_32bit(false),
                 has_hw_bcd: false,
                 has_native_saturating: false,
-                has_native_add_carry: false,
+                native_add_carry: crate::add_carry::NativeAddCarry::NONE,
                 has_native_transitions: false,
                 lower_bcd_before_opt: false,
                 split_slice_params: false,
@@ -615,7 +642,7 @@ where
     crate::add_carry::lower_portable(
         &mut prog,
         arch.data_layout().pointer_bytes >= 4,
-        profile.has_native_add_carry,
+        profile.native_add_carry,
     );
 
     if !profile.has_hw_bcd && profile.lower_bcd_before_opt {
@@ -788,9 +815,7 @@ where
     }
 
     crate::parallel::par_for_each_mut_vec(&mut prog.functions, |_, func| {
-        if profile.has_native_add_carry {
-            crate::add_carry::settle_native(func);
-        }
+        crate::add_carry::settle_native(func, profile.native_add_carry);
         crate::rotate::form_rotates(func, profile.native_rotate);
     });
 

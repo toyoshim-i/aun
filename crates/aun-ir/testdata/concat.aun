@@ -305,3 +305,102 @@ pub fn run_rotate_counts() -> u16 {
     rotate_u32_by_each(CL[1] ^ 0x1234_5678u32);
     SUM
 }
+
+static mut XB: [u8; 6] = [0xFFu8, 0x01u8, 0x80u8, 0x7Fu8, 0x00u8, 0xFEu8];
+static mut XW: [u16; 4] = [0xFFFFu16, 0x0001u16, 0x8000u16, 0x7FFEu16];
+static mut XL: [u32; 4] = [0xFFFF_FFFFu32, 0u32, 0x8000_0000u32, 0x7FFF_FFFEu32];
+
+#[inline(never)]
+fn chain_bytes(seed: u8, cin: u1) -> u1 {
+    let mut c: u1 = cin;
+    let mut b: u1 = !cin;
+    let mut y: u8 = seed;
+    for i in 0u8..6u8 {
+        {c, XB[i]} = XB[i] + y + c;
+        {b, y} = y - XB[i] - b;
+    }
+    mix9(b, y);
+    c
+}
+
+#[inline(never)]
+fn chain_words(seed: u16, cin: u1) -> u1 {
+    let mut c: u1 = cin;
+    let mut b: u1 = !cin;
+    let mut y: u16 = seed;
+    for i in 0u8..4u8 {
+        {c, XW[i]} = XW[i] + y + c;
+        {b, y} = y - XW[i] - b;
+    }
+    mix17(b, y);
+    c
+}
+
+#[inline(never)]
+fn chain_longs(seed: u32, cin: u1) -> u1 {
+    let mut c: u1 = cin;
+    let mut b: u1 = !cin;
+    let mut y: u32 = seed;
+    for i in 0u8..4u8 {
+        {c, XL[i]} = XL[i] + y + c;
+        {b, y} = y - XL[i] - b;
+    }
+    mix33(b, y);
+    c
+}
+
+// Constant operands and carries, steps without a carry-in, and halves used alone.
+#[inline(never)]
+fn carry_constants(x: u8, w: u16, l: u32, cin: u1) {
+    let mut c: u1 = 0;
+    let mut b: u8 = 0u8;
+    let mut h: u16 = 0u16;
+    let mut r: u32 = 0u32;
+    {c, b} = x + 0x7Fu8 + cin;
+    mix9(c, b);
+    {c, b} = 0x80u8 - x - cin;
+    mix9(c, b);
+    {c, b} = x + x + 1u1;
+    mix9(c, b);
+    {c, b} = x - 0x80u8;
+    mix9(c, b);
+    {c, h} = w + 0x8001u16 + cin;
+    mix17(c, h);
+    {c, h} = 0x1234u16 - w - cin;
+    mix17(c, h);
+    {c, h} = w - 0x8000u16;
+    mix17(c, h);
+    {c, r} = l + 0x8000_0001u32 + cin;
+    mix33(c, r);
+    {c, r} = 0x1234_5678u32 - l - cin;
+    mix33(c, r);
+    {c, r} = l + l;
+    mix33(c, r);
+    {c, r} = l - 0x8000_0000u32;
+    mix33(c, r);
+    {c, b} = x + b + cin;
+    if c == 1 { mix(0x55AAu16); }
+    {c, h} = w - h - cin;
+    if c == 1 { mix(0xAA55u16); }
+    {c, r} = l + r + cin;
+    mix(r as u16);
+}
+
+#[export]
+pub fn run_carry_chains() -> u16 {
+    SUM = 0u16;
+    for i in 0u8..5u8 {
+        let c: u1 = (i & 1u8) as u1;
+        mix(chain_bytes(CB[i], c) as u16);
+        mix(chain_words(CW[i & 3u8], c) as u16);
+        mix(chain_longs(CL[i % 3u8], c) as u16);
+        carry_constants(CB[i], CW[i & 3u8], CL[i % 3u8], c);
+    }
+    for i in 0u8..6u8 { mix(XB[i] as u16); }
+    for i in 0u8..4u8 {
+        mix(XW[i]);
+        mix(XL[i] as u16);
+        mix((XL[i] >> 16u32) as u16);
+    }
+    SUM
+}

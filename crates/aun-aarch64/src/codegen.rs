@@ -13,6 +13,7 @@ use aun_ir::{
 use std::collections::HashMap;
 use std::fmt::Write;
 
+mod add_carry;
 mod binop;
 
 /// Target assembly dialect (OS / object format — independent of the CPU ISA).
@@ -189,6 +190,7 @@ struct Codegen<'a> {
     /// Function-wide callee-saved register (`20..=28`) per promoted cross-block SSA `ValueId` (#270).
     fn_val_regs: HashMap<ValueId, u8>,
     /// Function-wide scalar integer/bool constants (`dst -> (masked_u64, sz)`) folded on demand (#276).
+    carry_steps: aun_ir::add_carry::Steps,
     fn_consts: HashMap<ValueId, (u64, u16)>,
     /// Number of callee-saved registers (`0..=9`) saved/restored in the current function.
     fn_callee_saved_count: u8,
@@ -212,6 +214,7 @@ impl<'a> Codegen<'a> {
             reg: BlockRegState::default(),
             fn_slot_regs: HashMap::new(),
             fn_val_regs: HashMap::new(),
+            carry_steps: Default::default(),
             fn_consts: HashMap::new(),
             fn_callee_saved_count: 0,
         }
@@ -1062,6 +1065,7 @@ impl<'a> Codegen<'a> {
                     .insert(vid, AARCH64_CALLEE_POOL[c as usize]);
             }
         }
+        self.carry_steps = aun_ir::add_carry::Steps::collect(f);
         self.fn_consts = aun_ir::regalloc::collect_fn_consts(self.program, f, 8, &must_be_in_ram);
         self.fn_callee_saved_count = cb_alloc.num_used;
 
@@ -1644,6 +1648,11 @@ impl<'a> Codegen<'a> {
 
     fn emit_inst(&mut self, fid: u32, inst: &IrInst) -> Result<(), String> {
         match inst {
+            IrInst::AddCarry { dst, .. } => {
+                if let Some(step) = self.carry_steps.at(*dst) {
+                    self.emit_add_carry(fid, &step);
+                }
+            }
             IrInst::Phi { .. } => {}
             IrInst::ConstInt { dst, val, ty } => {
                 if self.fn_consts.contains_key(dst) {

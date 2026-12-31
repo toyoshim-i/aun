@@ -19,6 +19,102 @@ pub fn eval(part: CarryPart, ty: IntType, lhs: i64, rhs: i64, carry: bool, subtr
     }
 }
 
+/// The [`IrInst::AddCarry`] steps a backend selects itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeAddCarry {
+    /// Operand sizes in bytes.
+    pub widths: &'static [u16],
+    /// Whether that includes steps without a carry-in. If not, their carry-out is a comparison.
+    pub without_carry_in: bool,
+}
+
+impl NativeAddCarry {
+    pub const NONE: Self = Self {
+        widths: &[],
+        without_carry_in: false,
+    };
+
+    fn selects(self, ty: IntType, has_carry_in: bool) -> bool {
+        self.widths.contains(&ty.byte_size()) && (has_carry_in || self.without_carry_in)
+    }
+}
+
+/// One add-with-carry operation as a backend emits it: both halves of the result at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Step {
+    pub ty: IntType,
+    pub lhs: ValueId,
+    pub rhs: ValueId,
+    /// `None` when the incoming carry is known to be clear.
+    pub carry_in: Option<ValueId>,
+    pub subtract: bool,
+    pub sum: Option<ValueId>,
+    pub carry_out: Option<ValueId>,
+}
+
+/// The steps of a function after [`settle_native`], for per-instruction code generation.
+#[derive(Clone, Debug, Default)]
+pub struct Steps {
+    by_first_half: HashMap<ValueId, Step>,
+}
+
+impl Steps {
+    pub fn collect(func: &IrFunction) -> Self {
+        let clear = false_values(func);
+        let mut by_first_half = HashMap::new();
+        for bb in &func.blocks {
+            let mut open: Option<(ValueId, StepKey)> = None;
+            for inst in &bb.insts {
+                let (Some((key, part)), Some(dst)) = (step_key(inst), inst.dst()) else {
+                    open = None;
+                    continue;
+                };
+                if let (CarryPart::Carry, Some((first, k))) = (part, open)
+                    && k == key
+                    && let Some(step) = by_first_half.get_mut(&first)
+                {
+                    let step: &mut Step = step;
+                    step.carry_out = Some(dst);
+                    open = None;
+                    continue;
+                }
+                let (ty, lhs, rhs, carry, subtract) = key;
+                let is_sum = part == CarryPart::Sum;
+                by_first_half.insert(
+                    dst,
+                    Step {
+                        ty,
+                        lhs,
+                        rhs,
+                        carry_in: (!clear.contains(&carry)).then_some(carry),
+                        subtract,
+                        sum: is_sum.then_some(dst),
+                        carry_out: (!is_sum).then_some(dst),
+                    },
+                );
+                open = is_sum.then_some((dst, key));
+            }
+        }
+        Self { by_first_half }
+    }
+
+    /// The step to emit at the instruction defining `dst`; `None` for a `Carry` that belongs to
+    /// the `Sum` before it.
+    pub fn at(&self, dst: ValueId) -> Option<Step> {
+        self.by_first_half.get(&dst).copied()
+    }
+}
+
+fn false_values(f: &IrFunction) -> HashSet<ValueId> {
+    let insts = f.blocks.iter().flat_map(|b| &b.insts);
+    insts
+        .filter_map(|inst| match inst {
+            IrInst::ConstBool { dst, val: false } => Some(*dst),
+            _ => None,
+        })
+        .collect()
+}
+
 struct Builder<'a> {
     insts: Vec<IrInst>,
     next: &'a mut ValueId,
@@ -76,25 +172,26 @@ impl Builder<'_> {
 
 /// Lowers [`IrInst::AddCarry`] to wrapping arithmetic and comparisons.
 ///
-/// `keep_native` leaves the byte steps with a carry-in to [`settle_native`] and the backend. The
-/// others gain nothing from an add-with-carry instruction, and lowering them here lets the rest of
-/// the pipeline simplify them.
+/// The steps `native` selects stay for [`settle_native`] and the backend. The others gain nothing
+/// from an add-with-carry instruction, and lowering them here lets the rest of the pipeline
+/// simplify them.
 ///
 /// `wide_registers` marks targets with 32-bit registers: there an 8- or 16-bit sum is computed
 /// exactly in `u32`. Elsewhere, and for `u32`, the carry comes from comparing a wrapped partial
 /// sum with its operand, which never needs a wider type.
-pub fn lower_portable(program: &mut IrProgram, wide_registers: bool, keep_native: bool) {
+pub fn lower_portable(program: &mut IrProgram, wide_registers: bool, native: NativeAddCarry) {
     for f in &mut program.functions {
         lower_fn(f, wide_registers, |key, has_carry| {
-            keep_native && key.0 == IntType::U8 && has_carry
+            native.selects(key.0, has_carry)
         });
     }
 }
 
 /// Late counterpart of [`lower_portable`] for targets with native steps. Puts the `Carry` of each
 /// step right after its `Sum`, where a backend computes both at once, and lowers the steps whose
-/// carry-in or carry-out turned out to be unused. Returns `true` if `func` changed.
-pub fn settle_native(func: &mut IrFunction) -> bool {
+/// carry-out turned out to be unused, or that `native` no longer selects because the carry-in
+/// became a constant. Returns `true` if `func` changed.
+pub fn settle_native(func: &mut IrFunction, native: NativeAddCarry) -> bool {
     let steps = |f: &IrFunction| {
         let insts = f.blocks.iter().flat_map(|b| &b.insts);
         insts.filter_map(step_key).collect::<Vec<_>>()
@@ -129,7 +226,7 @@ pub fn settle_native(func: &mut IrFunction) -> bool {
         .filter_map(|(key, part)| (part == CarryPart::Carry).then_some(key))
         .collect();
     lower_fn(func, false, |key, has_carry| {
-        has_carry && with_carry.contains(key)
+        native.selects(key.0, has_carry) && with_carry.contains(key)
     });
     // Lowering computes both halves, whichever was used.
     for _ in 0..4 {
@@ -158,20 +255,11 @@ fn step_key(inst: &IrInst) -> Option<(StepKey, CarryPart)> {
 }
 
 fn lower_fn(f: &mut IrFunction, wide_registers: bool, keep: impl Fn(&StepKey, bool) -> bool) {
-    let mut false_vals = HashSet::new();
-    let mut found = false;
-    for inst in f.blocks.iter().flat_map(|b| &b.insts) {
-        match inst {
-            IrInst::ConstBool { dst, val: false } => {
-                false_vals.insert(*dst);
-            }
-            IrInst::AddCarry { .. } => found = true,
-            _ => {}
-        }
-    }
-    if !found {
+    let mut insts = f.blocks.iter().flat_map(|b| &b.insts);
+    if !insts.any(|i| step_key(i).is_some()) {
         return;
     }
+    let false_vals = false_values(f);
     let mut next = f.next_val;
     let mut remap = HashMap::new();
     for bb in &mut f.blocks {
@@ -278,6 +366,11 @@ fn by_comparison(
 mod tests {
     use super::*;
 
+    const U8_CHAIN: NativeAddCarry = NativeAddCarry {
+        widths: &[1],
+        without_carry_in: false,
+    };
+
     /// `x + y + (c != 0)` with both halves apart, returning the halves listed in `used`.
     fn step_fn(used: &[ValueId]) -> IrFunction {
         let u8_ty = IrType::Int(IntType::U8);
@@ -339,17 +432,22 @@ mod tests {
     #[test]
     fn settle_puts_the_carry_after_its_sum() {
         let mut f = step_fn(&[3, 5]);
-        assert!(settle_native(&mut f));
+        assert!(settle_native(&mut f, U8_CHAIN));
         let h = halves(&f);
         assert_eq!(h.len(), 2, "{:?}", f.blocks[0].insts);
         assert_eq!((h[0].1, h[1].1), (CarryPart::Sum, CarryPart::Carry));
         assert_eq!(h[0].0 + 1, h[1].0);
+        let steps = Steps::collect(&f);
+        let step = steps.at(5).expect("emitted at the sum");
+        assert_eq!((step.sum, step.carry_out), (Some(5), Some(3)));
+        assert_eq!(step.carry_in, Some(2));
+        assert_eq!(steps.at(3), None);
     }
 
     #[test]
     fn settle_lowers_a_step_without_a_used_carry() {
         let mut f = step_fn(&[5]);
-        assert!(settle_native(&mut f));
+        assert!(settle_native(&mut f, U8_CHAIN));
         assert!(halves(&f).is_empty());
         let compares = |i: &&IrInst| {
             matches!(
