@@ -1145,6 +1145,10 @@ fn compute_caller_save_cost(
     for &(bi, ii) in selected_calls {
         let coalesced = if let Some((pbi, pii)) = prev
             && pbi == bi
+            // A register input to the next call needs the POP even if
+            // there are no intervening moves (see coalesce_pop_push_pairs).
+            && !matches!(&func.blocks[bi].insts[ii], VmirInst::Call { args, .. }
+                if args.iter().any(|(_, loc)| loc.mask().intersects(pair)))
         {
             !func.blocks[bi].insts[(pii + 1)..ii]
                 .iter()
@@ -1163,7 +1167,7 @@ fn compute_caller_save_cost(
 
 /// Cost-driven caller-save (`BC`/`DE` `push/pop`) around `VmirInst::Call` on spill:
 /// when one or more non-rematerializable spilled vregs are blocked from `BC` or `DE` solely by
-/// eligible `VmirInst::Call` clobbers (no stack arguments, no `args`/`rets` overlap), weighs the
+/// eligible `VmirInst::Call` clobbers (no stack arguments or result overlap), weighs the
 /// saved RAM-spill bytes/T-states (including `DJNZ` preservation) against the effective coalesced
 /// `push`/`pop` cost and marks the best profitable pair on the crossed calls.
 fn try_caller_save_pair_for_spill(
@@ -1213,7 +1217,7 @@ fn try_caller_save_pair_for_spill(
     let mut read_w = vec![0u64; nv];
     let mut write_w = vec![0u64; nv];
     let mut djnz_w = vec![0u64; nv];
-    let mut is_djnz = vec![false; nv];
+    let mut djnz_cnt = vec![0u64; nv];
 
     for (bi, bb) in func.blocks.iter().enumerate() {
         let w = vcfg.block_weight(bi);
@@ -1247,10 +1251,10 @@ fn try_caller_save_pair_for_spill(
         {
             let ci = counter_in.0 as usize;
             let co = counter_out.0 as usize;
-            is_djnz[ci] = true;
+            djnz_cnt[ci] += 1;
             djnz_w[ci] = djnz_w[ci].saturating_add(w);
             if co != ci {
-                is_djnz[co] = true;
+                djnz_cnt[co] += 1;
                 djnz_w[co] = djnz_w[co].saturating_add(w);
             }
         }
@@ -1420,7 +1424,6 @@ fn try_caller_save_pair_for_spill(
                     let call_ok = match inst {
                         VmirInst::Call {
                             target,
-                            args,
                             rets,
                             caller_save,
                             ..
@@ -1428,10 +1431,10 @@ fn try_caller_save_pair_for_spill(
                             !call_has_stack_args[bi][ii]
                                 && !crate::peephole::liveness::is_stack_arg_runtime_helper(target)
                                 && !caller_save.intersects(pair)
-                                && !args
-                                    .iter()
-                                    .chain(rets.iter())
-                                    .any(|(_, loc)| loc.mask().intersects(pair))
+                                // Fixed argument moves precede PUSH. Interference
+                                // already protects live-through values during setup.
+                                // POP must not overwrite a result, however.
+                                && !rets.iter().any(|(_, loc)| loc.mask().intersects(pair))
                         }
                         _ => false,
                     };
@@ -1463,12 +1466,15 @@ fn try_caller_save_pair_for_spill(
 
         let spill_cost = |vi: usize| -> (u64, u64) {
             let (sb, st) = match func.vregs[vi].width {
+                // Term uses and defs already charge the reload and writeback.
+                // Replacing DJNZ (2B, 13/8T) with DEC A + JR NZ (3B, 16/11T)
+                // adds only 1B and 3T beyond those accesses.
                 VRegWidth::W8 => (
                     3u64.saturating_mul(read_cnt[vi].saturating_add(write_cnt[vi]))
-                        .saturating_add(if is_djnz[vi] { 4 } else { 0 }),
+                        .saturating_add(djnz_cnt[vi]),
                     13u64
                         .saturating_mul(read_w[vi].saturating_add(write_w[vi]))
-                        .saturating_add(22u64.saturating_mul(djnz_w[vi])),
+                        .saturating_add(3u64.saturating_mul(djnz_w[vi])),
                 ),
                 VRegWidth::W16 => (
                     3u64.saturating_mul(read_cnt[vi].saturating_add(write_cnt[vi])),
@@ -1484,8 +1490,8 @@ fn try_caller_save_pair_for_spill(
         surviving.sort_unstable_by(|&a, &b| {
             let (sba, sta) = spill_cost(a);
             let (sbb, stb) = spill_cost(b);
-            let key_a = (is_djnz[a], sta.saturating_add(sba.saturating_mul(8)));
-            let key_b = (is_djnz[b], stb.saturating_add(sbb.saturating_mul(8)));
+            let key_a = (djnz_cnt[a] != 0, sta.saturating_add(sba.saturating_mul(8)));
+            let key_b = (djnz_cnt[b] != 0, stb.saturating_add(sbb.saturating_mul(8)));
             key_b.cmp(&key_a).then_with(|| Reverse(b).cmp(&Reverse(a)))
         });
 

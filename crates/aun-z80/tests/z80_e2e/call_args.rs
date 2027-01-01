@@ -1937,3 +1937,49 @@ pub fn main() -> u8 {
     cpu.call(&mut hal, out.symbols["__aun_start"], 0, 100_000);
     assert_eq!(cpu.a, 116u8, "issue #959 runtime mismatch");
 }
+
+#[test]
+fn repeated_register_input_survives_calls_that_destroy_its_pair() {
+    let src = r#"
+extern "asm" {
+    fn consume(x: u8 in C) @ 0x4000 clobbers(af, bc, de, hl);
+}
+
+#[inline(never)]
+pub fn repeat(n: u8, v: u8) {
+    for _i in 0u8..n {
+        consume(v);
+        consume(v);
+    }
+}
+
+pub fn main() {
+    repeat(5u8, 7u8);
+}
+"#;
+    let mut prog = aun_front::compile_str(0, src).unwrap();
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    for no_shadow_regs in [true, false] {
+        let opts = aun_z80::CompileOptions {
+            no_shadow_regs,
+            code_origin: 0x0100,
+            ram_base: 0x8000,
+            ..aun_z80::CompileOptions::release()
+        };
+        let out = aun_z80::compile_z80_with_options(&prog, &[], opts).unwrap();
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[0x100..0x100 + out.resident_bin.len()].copy_from_slice(&out.resident_bin);
+        let stub = [
+            0x3a, 0x00, 0xe0, // ld a, (0xe000)
+            0x81, // add a, c
+            0x32, 0x00, 0xe0, // ld (0xe000), a
+            0x01, 0xaa, 0x55, // ld bc, 0x55aa
+            0x11, 0x55, 0xaa, // ld de, 0xaa55
+            0xc9,
+        ];
+        cpu.ram[0x4000..0x4000 + stub.len()].copy_from_slice(&stub);
+        cpu.call(&mut hal, out.symbols["main"], 0, 100_000);
+        assert_eq!(cpu.ram[0xe000], 70, "{}", out.asm_listing);
+    }
+}

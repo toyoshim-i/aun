@@ -990,7 +990,7 @@ fn caller_save_bc_retains_loop_b8_and_gpr8_across_clobbering_call() {
 }
 
 #[test]
-fn caller_save_skips_stack_arg_and_bc_abi_calls() {
+fn caller_save_distinguishes_stack_arguments_register_inputs_and_results() {
     let cfg = RegAllocConfig::main_only(true, false);
 
     // Case 1: Call preceded by `Push16` stack argument must NOT caller-save `BC`.
@@ -1071,8 +1071,8 @@ fn caller_save_skips_stack_arg_and_bc_abi_calls() {
         }
     }
 
-    // Case 2: Call taking `C` in `args` must NOT caller-save `BC`.
-    let mut f_bc_arg = VmirFunction::new(112, "skip_bc_arg", "skip_bc_arg");
+    // Case 2: PUSH BC after setting C preserves the live DJNZ counter in B.
+    let mut f_bc_arg = VmirFunction::new(112, "save_bc_arg", "save_bc_arg");
     f_bc_arg.size_mode = true;
     let cnt2 = f_bc_arg.new_vreg(RegClass::B8);
     let c_arg = f_bc_arg.new_vreg(RegClass::Any8);
@@ -1121,15 +1121,35 @@ fn caller_save_skips_stack_arg_and_bc_abi_calls() {
             },
         },
     ];
-    allocate_vregs(&mut f_bc_arg, &cfg).expect("alloc skip_bc_arg");
-    for inst in &f_bc_arg.blocks[1].insts {
-        if let VmirInst::Call { caller_save, .. } = inst {
-            assert!(
-                !caller_save.intersects(RegMask::BC),
-                "Call with C in args must not caller-save BC, got {caller_save:?}"
-            );
-        }
-    }
+    // Consecutive calls reading C require a restore between calls even
+    // when no instructions separate the calls.
+    let mut adjacent = f_bc_arg.clone();
+    let second = adjacent.blocks[1].insts[1].clone();
+    adjacent.blocks[1].insts.push(second);
+    let vcfg = VmirCfg::build(&adjacent);
+    let sites = [(1, 1), (1, 2)].into_iter().collect();
+    assert_eq!(
+        super::super::compute_caller_save_cost(&adjacent, &vcfg, RegMask::BC, &[], &sites),
+        (4, 42 * vcfg.block_weight(1))
+    );
+
+    let mut f_ret = f_bc_arg.clone();
+    allocate_vregs(&mut f_bc_arg, &cfg).expect("alloc save_bc_arg");
+    assert!(f_bc_arg.blocks[1].insts.iter().any(|inst| matches!(
+        inst, VmirInst::Call { caller_save, .. } if caller_save.contains(RegMask::BC)
+    )));
+    assert_eq!(f_bc_arg.allocated[&cnt2], PhysLoc::Reg8(PhysReg8::B));
+
+    // Case 3: POP BC would destroy a result in C, even if B is live.
+    let result = f_ret.new_vreg(RegClass::Fixed8(PhysReg8::C));
+    let VmirInst::Call { rets, .. } = &mut f_ret.blocks[1].insts[1] else {
+        unreachable!()
+    };
+    rets.push((result, PhysLoc::Reg8(PhysReg8::C)));
+    allocate_vregs(&mut f_ret, &cfg).expect("alloc with C result");
+    assert!(f_ret.blocks[1].insts.iter().any(|inst| matches!(
+        inst, VmirInst::Call { caller_save, .. } if !caller_save.intersects(RegMask::BC)
+    )));
 }
 
 #[test]

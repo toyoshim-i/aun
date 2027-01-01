@@ -710,9 +710,11 @@ fn verify_inst(
             }
             for &pair in args.iter().chain(rets.iter()) {
                 check_abi_pair(func, check_allocated, pair, ctx, "call", errs);
+            }
+            for &pair in rets {
                 if pair.1.mask().intersects(*caller_save) {
                     errs.push(format!(
-                        "{}: {ctx}: Call arg/ret {:?} overlaps caller_save {:?}",
+                        "{}: {ctx}: Call return {:?} overlaps caller_save {:?}",
                         func.name, pair.1, caller_save
                     ));
                 }
