@@ -375,6 +375,13 @@ fn main() {}
                 .split_once("    djnz ")
                 .unwrap()
                 .0;
+            if dashed {
+                assert!(
+                    body.contains("    add a, ") && body.contains("    inc hl"),
+                    "{}",
+                    out.asm_listing
+                );
+            }
             assert!(
                 body.contains("    sub ")
                     && !body.contains("__aun_ram")

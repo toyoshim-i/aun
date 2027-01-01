@@ -1608,3 +1608,48 @@ fn hoist_loop_index_frame_base_and_rrc_lowering() {
     assert!(text.contains("rrc c"), "{text}");
     assert!(text.contains("rrca"), "{text}");
 }
+
+#[test]
+fn size_layout_defers_only_coalesced_copies_on_unhinted_edges() {
+    let mut f = VmirFunction::new(0, "edge", "edge");
+    let src = f.new_vreg(RegClass::Any8);
+    let dst = f.new_vreg(RegClass::Any8);
+    f.allocated.insert(src, PhysLoc::Reg8(PhysReg8::C));
+    f.allocated.insert(dst, PhysLoc::Reg8(PhysReg8::C));
+    f.blocks = [
+        VmirTerm::CondJump {
+            cond: Cond::C,
+            then_bb: VBlockId(1),
+            else_bb: VBlockId(2),
+        },
+        VmirTerm::Jump(VBlockId(3)),
+        VmirTerm::Jump(VBlockId(3)),
+        VmirTerm::Ret {
+            cond: None,
+            vals: vec![],
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(id, term)| VmirBlock {
+        id: VBlockId(id as u32),
+        label: None,
+        insts: vec![],
+        term,
+    })
+    .collect();
+    f.blocks[1].insts.push(VmirInst::Inc8 { dst: src, src });
+    f.blocks[2].insts.push(VmirInst::Mov8 { dst, src });
+    let cfg = VmirCfg::build(&f);
+    let next = |f: &VmirFunction| compute_vmir_emit_order(f, &cfg)[1];
+    assert_eq!(next(&f), 2);
+    f.size_mode = true;
+    assert_eq!(next(&f), 1);
+    f.hot_successors.insert(VBlockId(0), VBlockId(2));
+    assert_eq!(next(&f), 2);
+    f.hot_successors.clear();
+    f.allocated.insert(dst, PhysLoc::Reg8(PhysReg8::D));
+    assert_eq!(next(&f), 2);
+    f.allocated.insert(dst, PhysLoc::Reg8(PhysReg8::CAlt));
+    assert_eq!(next(&f), 2);
+}

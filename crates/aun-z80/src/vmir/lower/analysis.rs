@@ -47,6 +47,26 @@ pub(super) fn compute_vmir_emit_order(func: &VmirFunction, vcfg: &VmirCfg) -> Ve
         }
     }
 
+    // A split edge can become a zero-byte path only after coloring.
+    // Do not let a coalesced copy hide the join from the size heuristic.
+    // EXX, EX AF and copies between banks must still count as real work.
+    let mut forwards = vec![None; nb];
+    if func.size_mode {
+        for (i, bb) in func.blocks.iter().enumerate() {
+            if let VmirTerm::Jump(target) = bb.term
+                && bb.insts.iter().all(|inst| match inst {
+                    VmirInst::Mov8 { dst, src } | VmirInst::Mov16 { dst, src } => func
+                        .allocated
+                        .get(dst)
+                        .is_some_and(|loc| Some(loc) == func.allocated.get(src)),
+                    _ => false,
+                })
+            {
+                forwards[i] = vcfg.block_idx.get(&target).copied();
+            }
+        }
+    }
+
     let mut placed = vec![false; nb];
     let mut order = Vec::with_capacity(vcfg.rpo.len());
     // Ready queue of unplaced reachable blocks with >= 1 placed predecessor:
@@ -77,13 +97,15 @@ pub(super) fn compute_vmir_emit_order(func: &VmirFunction, vcfg: &VmirCfg) -> Ve
                 .copied()
                 .filter(|&ni| rpo_pos[ni] != usize::MAX && !placed[ni])
         };
-        let pick_pair = |first: usize, second: usize| -> usize {
+        let pick_pair = |first: usize, second: usize, through_copies: bool| -> usize {
             let key = |i: usize| {
                 (
                     vcfg.loop_depth[i],
                     !is_trap[i],
                     !is_ret[i],
                     rem_in_deg[i] == 0,
+                    !through_copies
+                        || !forwards[i].is_some_and(|join| !placed[join] && rem_in_deg[join] > 1),
                 )
             };
             if key(second) > key(first) {
@@ -108,7 +130,7 @@ pub(super) fn compute_vmir_emit_order(func: &VmirFunction, vcfg: &VmirCfg) -> Ve
                     {
                         Some(if hot == Some(&then_bb) { t } else { e })
                     } else {
-                        Some(pick_pair(e, t))
+                        Some(pick_pair(e, t, hot.is_none()))
                     }
                 }
                 (a, b) => a.or(b),
@@ -118,7 +140,7 @@ pub(super) fn compute_vmir_emit_order(func: &VmirFunction, vcfg: &VmirCfg) -> Ve
                 target,
                 ..
             } => match (next_avail(fallthrough), next_avail(target)) {
-                (Some(f), Some(t)) => Some(pick_pair(f, t)),
+                (Some(f), Some(t)) => Some(pick_pair(f, t, false)),
                 (a, b) => a.or(b),
             },
             VmirTerm::Ret { .. } | VmirTerm::Reti | VmirTerm::JpInd(_) | VmirTerm::Unreachable => {
