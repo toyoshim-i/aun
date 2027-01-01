@@ -2,7 +2,7 @@
 
 use super::super::liveness::{RematOp, VmirCfg, VmirLiveness};
 use super::super::*;
-use super::{RegAllocStats, fixed_class_for, is_acc_class, is_pure_flagless_inst};
+use super::{AllocStrategy, RegAllocStats, fixed_class_for, is_acc_class, is_pure_flagless_inst};
 use std::collections::{HashMap, HashSet};
 
 /// Rewrites every spilled virtual register via rematerialization or explicit abstract
@@ -13,6 +13,7 @@ pub(super) fn rewrite_spills(
     vcfg: &VmirCfg,
     liveness: &VmirLiveness,
     spilled: &[VReg],
+    strategy: AllocStrategy,
     stats: &mut RegAllocStats,
 ) -> Result<(), String> {
     let spill_set: HashSet<VReg> = spilled.iter().copied().collect();
@@ -103,6 +104,9 @@ pub(super) fn rewrite_spills(
 
     let nb = func.blocks.len();
     for bi in 0..nb {
+        if strategy.direct_spill_copies {
+            sink_accumulator_reloads(func, bi, &spill_set);
+        }
         // Compute exact `acc_live_before[ii]`, `acc_live_after[ii]`, `hl_pinned_before[ii]`,
         // `hl_pinned_after[ii]`, `term_*`, and `entry_*` in O(I) via incremental counts of live
         // unspilled `Acc8` and `HL`-pinned vregs, plus which spilled defs are live after their def.
@@ -267,6 +271,59 @@ pub(super) fn rewrite_spills(
                     loaded_from_slot.retain(|_, &mut (s, _)| s != sid);
                     loaded_from_slot.insert(src, (sid, VRegWidth::W16));
                     continue;
+                }
+            }
+
+            // A byte copy to or from a spilled home is the reload or the store itself: a temporary
+            // of the spilled value's own class would only occupy a second register beside the
+            // (often fixed) register the copy already names.
+            if strategy.direct_spill_copies
+                && in_volatile == 0
+                && let VmirInst::Mov8 { dst, src } = inst
+            {
+                if spill_set.contains(&src) && !spill_set.contains(&dst) {
+                    let to_acc = is_acc_class(func.vregs[dst.0 as usize].class);
+                    let (a_busy, hl_busy) = (acc_live_before[ii], hl_pinned_before[ii]);
+                    if let Some(op) = remat_map.get(&src) {
+                        emit_remat(func, &mut new_insts, dst, op, a_busy, hl_busy);
+                        loaded_from_slot.remove(&dst);
+                        continue;
+                    }
+                    let via_ptr = a_busy && !to_acc;
+                    if !(via_ptr && hl_busy)
+                        && let Some(&sid) = slot_map.get(&src)
+                    {
+                        let w = VRegWidth::W8;
+                        emit_spill_load_at(func, &mut new_insts, dst, sid, 0, w, via_ptr, hl_busy);
+                        loaded_from_slot.insert(dst, (sid, w));
+                        continue;
+                    }
+                }
+                if let Some(&sid) = slot_map.get(&dst)
+                    && !spill_set.contains(&src)
+                {
+                    if !spilled_defs_live[ii].contains(&dst)
+                        || loaded_from_slot.get(&src) == Some(&(sid, VRegWidth::W8))
+                    {
+                        continue;
+                    }
+                    let cls = func.vregs[src.0 as usize].class;
+                    let via_ptr = acc_live_after[ii] && !is_acc_class(cls);
+                    let hl_busy = hl_pinned_after[ii] || class_occupies_hl(cls);
+                    if !(via_ptr && hl_busy) {
+                        emit_spill_store(
+                            func,
+                            &mut new_insts,
+                            src,
+                            sid,
+                            VRegWidth::W8,
+                            via_ptr,
+                            hl_busy,
+                        );
+                        loaded_from_slot.retain(|_, &mut (s, _)| s != sid);
+                        loaded_from_slot.insert(src, (sid, VRegWidth::W8));
+                        continue;
+                    }
                 }
             }
 
@@ -749,6 +806,43 @@ pub(super) fn rewrite_spills(
 
     let _ = vcfg;
     Ok(())
+}
+
+/// Longest group of adjacent copies [`sink_accumulator_reloads`] reorders.
+const MAX_COPY_GROUP: usize = 16;
+
+/// Moves each spilled copy into `A` behind the independent copies that directly follow it, so the
+/// other spilled bytes of the group (typically call arguments) still reload through a free `A`.
+fn sink_accumulator_reloads(func: &mut VmirFunction, bi: usize, spill_set: &HashSet<VReg>) {
+    let mut insts = std::mem::take(&mut func.blocks[bi].insts);
+    let copy = |inst: &VmirInst| match *inst {
+        VmirInst::Mov8 { dst, src } | VmirInst::Mov16 { dst, src } => Some((dst, src)),
+        _ => None,
+    };
+    let is_acc = |v: VReg| is_acc_class(func.vregs[v.0 as usize].class);
+    for ii in (0..insts.len().saturating_sub(1)).rev() {
+        let Some((dst, src)) = copy(&insts[ii]) else {
+            continue;
+        };
+        if !is_acc(dst) || spill_set.contains(&dst) || !spill_set.contains(&src) {
+            continue;
+        }
+        let run = insts[ii + 1..]
+            .iter()
+            .take(MAX_COPY_GROUP)
+            .take_while(|next| {
+                copy(next).is_some_and(|(d, s)| d != src && d != dst && s != dst && !is_acc(d))
+            })
+            .count();
+        let helps = insts[ii + 1..][..run].iter().any(|next| {
+            matches!(*next, VmirInst::Mov8 { dst, src }
+                if spill_set.contains(&src) != spill_set.contains(&dst))
+        });
+        if helps {
+            insts[ii..=ii + run].rotate_left(1);
+        }
+    }
+    func.blocks[bi].insts = insts;
 }
 
 fn spill_def_dominates(vcfg: &VmirCfg, src_loc: (usize, usize), dst_loc: (usize, usize)) -> bool {
@@ -1378,7 +1472,15 @@ mod tests {
         let vcfg = VmirCfg::build(&f);
         let liveness = VmirLiveness::compute(&f, &vcfg);
         let mut stats = RegAllocStats::default();
-        rewrite_spills(&mut f, &vcfg, &liveness, &[v_w, v_b], &mut stats).expect("rewrite_spills");
+        rewrite_spills(
+            &mut f,
+            &vcfg,
+            &liveness,
+            &[v_w, v_b],
+            AllocStrategy::DEFAULT,
+            &mut stats,
+        )
+        .expect("rewrite_spills");
 
         let insts = &f.blocks[0].insts;
         assert!(
@@ -1458,7 +1560,15 @@ mod tests {
         let vcfg = VmirCfg::build(&f);
         let liveness = VmirLiveness::compute(&f, &vcfg);
         let mut stats = RegAllocStats::default();
-        rewrite_spills(&mut f, &vcfg, &liveness, &[v_sp], &mut stats).expect("rewrite_spills");
+        rewrite_spills(
+            &mut f,
+            &vcfg,
+            &liveness,
+            &[v_sp],
+            AllocStrategy::DEFAULT,
+            &mut stats,
+        )
+        .expect("rewrite_spills");
 
         let insts = &f.blocks[0].insts;
         assert!(
@@ -1526,8 +1636,15 @@ mod tests {
         let vcfg = VmirCfg::build(&f);
         let liveness = VmirLiveness::compute(&f, &vcfg);
         let mut stats = RegAllocStats::default();
-        rewrite_spills(&mut f, &vcfg, &liveness, &[v_live, v_dead], &mut stats)
-            .expect("rewrite_spills");
+        rewrite_spills(
+            &mut f,
+            &vcfg,
+            &liveness,
+            &[v_live, v_dead],
+            AllocStrategy::DEFAULT,
+            &mut stats,
+        )
+        .expect("rewrite_spills");
 
         let insts = &f.blocks[0].insts;
         // 1 load for the 3x Inc16 run + 1 load for Ret(v_live) = 2 loads of s_live (not 4).
@@ -1588,7 +1705,15 @@ mod tests {
         let vcfg = VmirCfg::build(&f);
         let liveness = VmirLiveness::compute(&f, &vcfg);
         let mut stats = RegAllocStats::default();
-        rewrite_spills(&mut f, &vcfg, &liveness, &[v1, v2], &mut stats).expect("rewrite_spills");
+        rewrite_spills(
+            &mut f,
+            &vcfg,
+            &liveness,
+            &[v1, v2],
+            AllocStrategy::DEFAULT,
+            &mut stats,
+        )
+        .expect("rewrite_spills");
         assert_eq!(
             f.frame_slots.len(),
             1,
@@ -1660,8 +1785,15 @@ mod tests {
         let vcfg2 = VmirCfg::build(&f2);
         let liv2 = VmirLiveness::compute(&f2, &vcfg2);
         let mut stats2 = RegAllocStats::default();
-        rewrite_spills(&mut f2, &vcfg2, &liv2, &[v_cur, v_prev], &mut stats2)
-            .expect("rewrite_spills");
+        rewrite_spills(
+            &mut f2,
+            &vcfg2,
+            &liv2,
+            &[v_cur, v_prev],
+            AllocStrategy::DEFAULT,
+            &mut stats2,
+        )
+        .expect("rewrite_spills");
         assert_eq!(
             f2.frame_slots.len(),
             2,
@@ -1707,7 +1839,15 @@ mod tests {
         let vcfg1 = VmirCfg::build(&f1);
         let liv1 = VmirLiveness::compute(&f1, &vcfg1);
         let mut stats1 = RegAllocStats::default();
-        rewrite_spills(&mut f1, &vcfg1, &liv1, &[cnt1], &mut stats1).expect("rewrite_spills f1");
+        rewrite_spills(
+            &mut f1,
+            &vcfg1,
+            &liv1,
+            &[cnt1],
+            AllocStrategy::DEFAULT,
+            &mut stats1,
+        )
+        .expect("rewrite_spills f1");
         verify::verify_vmir(&f1, false).expect("verify f1");
 
         let b0 = &f1.blocks[0].insts;
@@ -1778,8 +1918,15 @@ mod tests {
             let vcfg2 = VmirCfg::build(&f2);
             let liv2 = VmirLiveness::compute(&f2, &vcfg2);
             let mut stats2 = RegAllocStats::default();
-            rewrite_spills(&mut f2, &vcfg2, &liv2, &[cnt2], &mut stats2)
-                .expect("rewrite_spills f2");
+            rewrite_spills(
+                &mut f2,
+                &vcfg2,
+                &liv2,
+                &[cnt2],
+                AllocStrategy::DEFAULT,
+                &mut stats2,
+            )
+            .expect("rewrite_spills f2");
             verify::verify_vmir(&f2, false).expect("verify f2");
 
             let b0 = &f2.blocks[0].insts;

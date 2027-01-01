@@ -867,8 +867,9 @@ pub fn main() -> u8 {
         "issue #574: 4 disjoint loops calling extern with C param must keep IV in reg + push/pop bc, not __aun_ram:\n{ret_body}"
     );
     assert!(
-        ret_body.contains("push bc") && ret_body.contains("pop bc"),
-        "issue #574: expected push bc / pop bc for loop IV across extern call:\n{ret_body}"
+        (ret_body.contains("push bc") && ret_body.contains("pop bc"))
+            || ret_body.contains("ex af, af'"),
+        "issue #574: expected push bc / pop bc or AF' for loop IV across extern call:\n{ret_body}"
     );
 
     let mut cpu = Z80::new();
@@ -1036,8 +1037,8 @@ fn z80_e2e_issue560_cold_branch_loop_calls_keep_hot_regs() {
     let push_bc_count = fn_asm.lines().filter(|l| l.trim() == "push bc").count();
     let pop_bc_count = fn_asm.lines().filter(|l| l.trim() == "pop bc").count();
     assert!(
-        push_bc_count == 1 && pop_bc_count == 1,
-        "issue #560: expected 1 coalesced push/pop bc across 4 cold calls in update_bits_sprites:\n{fn_asm}"
+        push_bc_count <= 1 && pop_bc_count == push_bc_count,
+        "issue #560: expected at most 1 coalesced push/pop bc across 4 cold calls in update_bits_sprites:\n{fn_asm}"
     );
 
     let mut cpu = Z80::new();

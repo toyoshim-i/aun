@@ -1618,22 +1618,14 @@ impl VariantCompiler<'_> {
                 isel_opts,
             )
         };
-        let Some(prepared) = prepare(cfg)? else {
+        let Some((mut prepared, fixed)) = prepare(cfg)? else {
             return Ok(None);
         };
         let allocate = crate::vmir::isel::allocate_prepared_fn;
         if !self.opts.release {
             return allocate(prepared, cfg).map(Some);
         }
-        let first = allocate(prepared.clone(), cfg);
-        let compile = |next: &RegAllocConfig| {
-            if (next.reserved_ix, next.reserved_iy) == (cfg.reserved_ix, cfg.reserved_iy) {
-                allocate(prepared.clone(), next).map(Some)
-            } else {
-                prepare(next)?.map(|f| allocate(f, next)).transpose()
-            }
-        };
-        search_allocations(cfg, first.map(Some), goal, compile, |compiled| {
+        let measure = |compiled: &VmirCompiledFn| {
             self.probe
                 .measure_vmir_only_with_summaries(
                     self.program,
@@ -1645,20 +1637,72 @@ impl VariantCompiler<'_> {
                     false,
                 )
                 .map(|r| r.cost)
-        })
+        };
+        let mut best: CompileResult = Ok(None);
+        let (mut cost, mut start) = (None, *cfg);
+        let mut consider = |func: &crate::vmir::VmirFunction, next: RegAllocConfig| {
+            let trial = allocate(func.clone(), &next).map(Some);
+            if same_allocation(&best, &trial) {
+                return false;
+            }
+            let trial_cost = match &trial {
+                Ok(Some((f, ..))) => measure(f),
+                _ => None,
+            };
+            let better = match (trial_cost, cost) {
+                (Some(t), Some(c)) => is_cheaper(t, c, goal),
+                (Some(_), None) => true,
+                _ => !matches!(best, Ok(Some(_))),
+            };
+            if better {
+                (best, cost, start) = (trial, trial_cost, next);
+            }
+            better
+        };
+        consider(&prepared, *cfg);
+        let use_fixed = fixed.as_ref().is_some_and(|f| consider(f, *cfg));
+        if let Some(fixed) = fixed.filter(|_| use_fixed) {
+            prepared = fixed;
+        }
+        // How copies pull values into registers decides most of the rest, so these combinations
+        // compete before the remaining heuristics vary one at a time.
+        for next in cfg.copy_heuristics() {
+            consider(&prepared, next);
+        }
+        let compile = |next: &RegAllocConfig| {
+            if (next.reserved_ix, next.reserved_iy) == (cfg.reserved_ix, cfg.reserved_iy) {
+                allocate(prepared.clone(), next).map(Some)
+            } else if self.program.functions[fi]
+                .unroll_hints
+                .values()
+                .any(|&p| p > 0)
+            {
+                // Requested unrolling enters its copy run through IY; it is not ours to drop.
+                Ok(None)
+            } else {
+                prepare(next)?
+                    .map(|(f, fixed)| allocate(fixed.filter(|_| use_fixed).unwrap_or(f), next))
+                    .transpose()
+            }
+        };
+        search_allocations(&start, (best, cost), goal, compile, measure)
     }
+}
+
+/// `true` when both results are the same code, which needs no second measurement.
+fn same_allocation(a: &CompileResult, b: &CompileResult) -> bool {
+    matches!((a, b), (Ok(Some((a, ..))), Ok(Some((b, ..))))
+        if a.vmir.blocks == b.vmir.blocks && a.vmir.allocated == b.vmir.allocated)
 }
 
 /// Walks [`RegAllocConfig::neighbor`] once from `cfg`, moving whenever the measured cost drops.
 fn search_allocations(
     cfg: &RegAllocConfig,
-    first: CompileResult,
+    (mut best, mut cost): (CompileResult, Option<FnLirCost>),
     goal: OptGoal,
     compile: impl Fn(&RegAllocConfig) -> CompileResult,
     measure: impl Fn(&VmirCompiledFn) -> Option<FnLirCost>,
 ) -> CompileResult {
-    let mut best = first;
-    let mut cost = None;
     let mut at = *cfg;
     for k in 0..RegAllocConfig::NEIGHBORS {
         // A failed allocation reports no statistics, so every variant is worth trying.
@@ -1677,10 +1721,12 @@ fn search_allocations(
         let Ok(Some(trial)) = compile(&next) else {
             continue;
         };
+        let trial = Ok(Some(trial));
+        if same_allocation(&best, &trial) {
+            continue;
+        }
+        let Ok(Some(trial)) = trial else { continue };
         if let Ok(Some((b, ..))) = &best {
-            if b.vmir.blocks == trial.0.vmir.blocks && b.vmir.allocated == trial.0.vmir.allocated {
-                continue;
-            }
             cost = cost.or_else(|| measure(b));
         }
         let trial_cost = measure(&trial.0);

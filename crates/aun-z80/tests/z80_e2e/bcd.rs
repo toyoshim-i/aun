@@ -1477,7 +1477,9 @@ fn z80_e2e_issue566_bcd_dead_site_store_and_static_msb_fold() {
         {
             let window = &lines[idx.saturating_sub(6)..idx];
             assert!(
-                !window.iter().any(|l| l.starts_with("ld (__aun_ram +")),
+                !window
+                    .windows(2)
+                    .any(|w| w[0].starts_with("ld hl, 0x") && w[1].starts_with("ld (__aun_ram +")),
                 "issue #566: unexpected dead RAM param store before {line}:\n{fn_asm}"
             );
         }

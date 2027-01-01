@@ -5,18 +5,18 @@ mod analysis;
 mod frame;
 mod frame_base;
 
-pub(super) use self::analysis::{carry_dead_before, flags_dead_after};
 use self::analysis::{
-    compute_block_entry_banks, compute_block_live_across_masks, compute_phys_reg_liveness,
-    compute_vmir_emit_order, szp_flags_dead_after, vmir_call_uses_annot,
+    compute_block_entry_banks, compute_block_live_across_masks, compute_vmir_emit_order,
+    vmir_call_uses_annot,
 };
 use self::frame::{
     emit_fixed_stack_prologue, emit_ix_fast_entry_wrapper, fn_must_preserve_iy,
     push_phys_loc_reg8s, push_regmask_reg8s, vmir_ret_live_annot,
 };
-use super::liveness::VmirCfg;
+use super::liveness::{VmirCfg, compute_phys_reg_liveness};
 use super::*;
 use crate::lir::{LirEmission, LirInst, LirItem, LirRegion, Op8};
+use crate::vmir::flags::FlagLiveness;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 fn sym_with_offset(base: &SymExpr, delta: i16) -> SymExpr {
@@ -446,6 +446,7 @@ fn lower_vmir_to_lir_full(
     // Order reachable blocks with loop-depth awareness (entry block 0 always first) so hot loops
     // stay contiguous and `CondJump`/`Djnz` fall straight into their continuation without double-jumps.
     let vcfg = VmirCfg::build(func);
+    let flags = FlagLiveness::build(func, &vcfg);
     let emit_order = compute_vmir_emit_order(func, &vcfg);
 
     let has_hl_ind16 = func.blocks.iter().any(|bb| {
@@ -564,7 +565,7 @@ fn lower_vmir_to_lir_full(
                 | VmirInst::Set { dst, .. }
                 | VmirInst::Res { dst, .. } => {
                     reg8_of(func, *dst).ok() == Some(Reg8::A)
-                        && flags_dead_after(func, &vcfg, bi, ii)
+                        && flags.dead_after(func, &vcfg, bi, ii)
                 }
                 _ => false,
             };
@@ -575,7 +576,7 @@ fn lower_vmir_to_lir_full(
                     ..
                 } => {
                     reg8_of(func, *dst).ok() == Some(Reg8::A)
-                        && szp_flags_dead_after(func, &vcfg, bi, ii)
+                        && flags.szp_dead_after(func, &vcfg, bi, ii)
                 }
                 _ => false,
             };

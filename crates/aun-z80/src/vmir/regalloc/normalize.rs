@@ -544,11 +544,37 @@ fn emit_mov(width: VRegWidth, dst: VReg, src: VReg) -> VmirInst {
     }
 }
 
+/// Instructions in front of a call searched for the constants it takes.
+const MAX_CONSTANT_DIST: usize = 12;
+
+/// Removes the definition of the constant `v` from the end of `insts` and returns it for `dst`.
+fn take_constant(insts: &mut Vec<VmirInst>, v: VReg, dst: VReg) -> Option<VmirInst> {
+    let from = insts.len().saturating_sub(MAX_CONSTANT_DIST);
+    let at = from
+        + insts[from..].iter().position(|i| {
+            matches!(i, VmirInst::Const8 { dst, .. }
+                | VmirInst::ConstHi8 { dst, .. }
+                | VmirInst::Const16 { dst, .. } if *dst == v)
+        })?;
+    if insts[at..]
+        .iter()
+        .any(|i| matches!(i, VmirInst::VolatileBegin | VmirInst::VolatileEnd))
+    {
+        return None;
+    }
+    Some(match insts.remove(at) {
+        VmirInst::Const8 { val, .. } => VmirInst::Const8 { dst, val },
+        VmirInst::ConstHi8 { addr, .. } => VmirInst::ConstHi8 { dst, addr },
+        VmirInst::Const16 { val, .. } => VmirInst::Const16 { dst, val },
+        _ => return None,
+    })
+}
+
 /// Inserts decoupled fixed-class virtual registers at entry-param, `Call`, `CallInd`,
 /// `InlineAsm`, and `Ret` ABI boundaries (with hints on user vregs so coalescing removes
 /// zero-cost copies) so values crossing clobbering calls or multi-call sites never get trapped
 /// in contradictory fixed-class constraints.
-pub(super) fn normalize_abi_boundaries(func: &mut VmirFunction) {
+pub(super) fn normalize_abi_boundaries(func: &mut VmirFunction, constants_last: bool) {
     // Decouple entry parameters into fixed-class entry vregs + initial moves at `bb0` start.
     if !func.entry_params.is_empty() && !func.blocks.is_empty() {
         let mut entry_moves = Vec::new();
@@ -574,12 +600,16 @@ pub(super) fn normalize_abi_boundaries(func: &mut VmirFunction) {
         }
     }
 
+    let (uses, defs) = crate::vmir::opt::compute_vreg_use_def_counts(func);
     let nb = func.blocks.len();
     for bi in 0..nb {
         let old_insts = std::mem::take(&mut func.blocks[bi].insts);
         let mut new_insts = Vec::with_capacity(old_insts.len());
         for mut inst in old_insts {
             let mut post_moves = Vec::new();
+            // Constants go straight into their argument register, after the copies that may still
+            // read that register.
+            let mut constants: Vec<(PhysLoc, VmirInst)> = Vec::new();
             match &mut inst {
                 VmirInst::Call { args, rets, .. }
                 | VmirInst::CallInd { args, rets, .. }
@@ -597,8 +627,17 @@ pub(super) fn normalize_abi_boundaries(func: &mut VmirFunction) {
                                 func.vregs[orig.0 as usize].hint = Some(*loc);
                             }
                             let tmp = func.new_vreg(fcls);
-                            new_insts.push(emit_mov(fcls.width(), tmp, orig));
                             *v = tmp;
+                            let once = |c: &[u32]| c.get(orig.0 as usize) == Some(&1);
+                            if constants_last
+                                && once(&uses)
+                                && once(&defs)
+                                && let Some(c) = take_constant(&mut new_insts, orig, tmp)
+                            {
+                                constants.push((*loc, c));
+                                continue;
+                            }
+                            new_insts.push(emit_mov(fcls.width(), tmp, orig));
                         }
                     }
                     for (v, loc) in rets.iter_mut() {
@@ -617,6 +656,13 @@ pub(super) fn normalize_abi_boundaries(func: &mut VmirFunction) {
                 }
                 _ => {}
             }
+            // Halves of one pair stay together, and `A` comes last.
+            constants.sort_by_key(|(loc, _)| match loc {
+                PhysLoc::Reg8(PhysReg8::A) => usize::MAX,
+                PhysLoc::Reg8(r) => *r as usize,
+                _ => 0,
+            });
+            new_insts.extend(constants.into_iter().map(|c| c.1));
             new_insts.push(inst);
             new_insts.extend(post_moves);
         }

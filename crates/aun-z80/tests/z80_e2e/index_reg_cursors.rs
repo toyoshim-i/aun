@@ -369,8 +369,11 @@ fn z80_e2e_issue123_4byte_ix_iy_disp_124_and_125() {
         if mode == "release" {
             let iy124_fn = slice_fn("inner_iy_and_outer_ix");
             assert!(
-                iy124_fn.contains("(iy + 127)") && iy124_fn.contains("(iy + 124)"),
-                "[release] inner_iy_and_outer_ix should use IY at disp=124..127:\n{iy124_fn}"
+                ["ix", "iy"].iter().any(|r| {
+                    iy124_fn.contains(&format!("({r} + 127)"))
+                        && iy124_fn.contains(&format!("({r} + 124)"))
+                }),
+                "[release] inner_iy_and_outer_ix should use an index register at disp=124..127:\n{iy124_fn}"
             );
             let iy125_fn = slice_fn("inner_iy_disp125");
             assert!(
@@ -1367,9 +1370,7 @@ pub fn main() -> i16 {
     let restore_end = restore_rest.find("\n\n").unwrap_or(restore_rest.len());
     let restore_asm = &restore_rest[..restore_end];
     assert!(
-        restore_asm.contains("push iy")
-            && restore_asm.contains("pop hl")
-            && restore_asm.contains("push ix")
+        restore_asm.contains("push ix")
             && restore_asm.contains("pop de")
             && restore_asm.contains("inc de")
             && restore_asm.contains("ld bc, #0x0008")

@@ -733,3 +733,120 @@ fn values_survive_calls_and_scaling_helpers_are_shared() {
         "{frame}"
     );
 }
+
+/// Memory walks, zero tests of several words, bit tests, bit routing and copies that continue
+/// where the last one ended all keep their meaning in both register modes.
+#[test]
+fn memory_walks_bit_tests_and_chained_copies_keep_their_meaning() {
+    let src = r#"
+        static mut SRC: [u8; 32] = [0u8; 32];
+        static mut DST: [u8; 32] = [0u8; 32];
+        static mut WORDS: [u16; 4] = [0u16; 4];
+        static mut S0: u8 = 9u8;
+        static mut S1: u8 = 8u8;
+        static mut S2: u8 = 7u8;
+        static mut HASH: u16 = 1u16;
+
+        #[inline(never)]
+        fn mix(v: u8) { HASH = HASH *% 5u16 +% (v as u16); }
+
+        #[inline(never)]
+        fn idle(w: &[u16; 4]) -> u8 {
+            if (w[0] | w[1] | w[2] | w[3]) == 0u16 { 1u8 } else { 0u8 }
+        }
+
+        #[inline(never)]
+        fn spread(x: u8) -> u8 {
+            ((x & 1u8) << 3u8) | ((x & 2u8) << 1u8) | ((x & 4u8) >> 1u8) | ((x & 8u8) >> 3u8)
+        }
+
+        #[inline(never)]
+        fn classify(x: u8) -> u8 {
+            let mut r: u8 = 0u8;
+            if (x & 1u8) != 0u8 { r = r +% 1u8; }
+            if (x & 0x80u8) != 0u8 { r = r +% 2u8; }
+            if (x & 0x10u8) == 0u8 { r = r +% 4u8; }
+            r +% x
+        }
+
+        #[inline(never)]
+        fn globals(k: u8) -> u8 {
+            S0 = S0 +% k;
+            S1 = S1 ^ S0;
+            S2 = S2 +% S1;
+            S0 = S2 -% S0;
+            S1 +% S0
+        }
+
+        #[inline(never)]
+        fn rows(n: u8) {
+            let mut i: u8 = 0u8;
+            while i < n {
+                DST[i] = SRC[i] +% 1u8;
+                DST[i +% 8u8] = SRC[i +% 1u8] ^ i;
+                DST[i +% 16u8] = SRC[i +% 2u8] -% i;
+                i = i +% 1u8;
+            }
+        }
+
+        #[inline(never)]
+        fn copies() {
+            for i in 0u8..8u8 { DST[i] = SRC[i]; }
+            for i in 0u8..8u8 { DST[i +% 8u8] = SRC[i +% 8u8]; }
+        }
+
+        #[inline(never)]
+        fn digest() { for i in 0u8..32u8 { mix(DST[i]); } }
+
+        pub fn main() -> u16 {
+            for i in 0u8..32u8 { SRC[i] = i *% 37u8 +% 11u8; }
+            for i in 0u8..4u8 {
+                mix(idle(&WORDS));
+                WORDS[3u8 -% i] = (i as u16) << 8u16;
+            }
+            mix(idle(&WORDS));
+            for i in 0u8..32u8 {
+                mix(spread(i));
+                mix(classify(SRC[i]));
+                mix(globals(i));
+            }
+            rows(8u8);
+            digest();
+            copies();
+            digest();
+            HASH
+        }
+    "#;
+    let mut hash = 1u16;
+    let mut mix = |v: u8| hash = hash.wrapping_mul(5).wrapping_add(v.into());
+    let bytes: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(11));
+    for idle in [1, 1, 0, 0, 0] {
+        mix(idle);
+    }
+    let [mut s0, mut s1, mut s2] = [9u8, 8, 7];
+    for (i, &x) in (0u8..).zip(&bytes) {
+        mix((i & 1) << 3 | (i & 2) << 1 | (i & 4) >> 1 | (i & 8) >> 3);
+        mix(x
+            .wrapping_add(x & 1)
+            .wrapping_add((x >> 7) * 2)
+            .wrapping_add(if x & 0x10 == 0 { 4 } else { 0 }));
+        s0 = s0.wrapping_add(i);
+        s1 ^= s0;
+        s2 = s2.wrapping_add(s1);
+        s0 = s2.wrapping_sub(s0);
+        mix(s1.wrapping_add(s0));
+    }
+    let mut dst = [0u8; 32];
+    for i in 0..8 {
+        dst[i] = bytes[i].wrapping_add(1);
+        dst[i + 8] = bytes[i + 1] ^ i as u8;
+        dst[i + 16] = bytes[i + 2].wrapping_sub(i as u8);
+    }
+    dst.iter().for_each(|&v| mix(v));
+    dst[..16].copy_from_slice(&bytes[..16]);
+    dst.iter().for_each(|&v| mix(v));
+    let (def, no_shadow) = compile_both_modes(src, CompileOptions::release());
+    for out in [&def, &no_shadow] {
+        assert_eq!(run_main_u16(out).0, hash, "{}", out.asm_listing);
+    }
+}

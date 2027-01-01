@@ -75,9 +75,12 @@ pub fn main() -> u8 {
     assert!(
         fn_asm.contains("djnz xl_xmajor_solid_")
             && (fn_asm.contains("sub d\n    ld c, a\n    jr nc,")
-                || fn_asm.contains("sub (ix + 0)\n    jr nc,"))
+                || fn_asm.contains("sub (ix + 0)\n    jr nc,")
+                || fn_asm.contains("sub d\n    exx\n    jr nc,"))
             && !fn_asm.contains("cp d")
-            && (fn_asm.contains("rrca\n    ld e, a") || fn_asm.contains("rrc c\n    jr nc,"))
+            && (fn_asm.contains("rrca\n    ld e, a")
+                || fn_asm.contains("rrc c\n    jr nc,")
+                || fn_asm.contains("rrc e\n    ld c, e\n    jr nc,"))
             && !fn_asm.contains("ld hl, (__aun_ram + 895)"),
         "issue #838: xl_xmajor_solid must use djnz, single sub + jr nc, HL cursor, and no post-rrca mask spill:\n{fn_asm}"
     );
@@ -223,15 +226,14 @@ pub fn main() -> u8 {
         .unwrap();
 
     assert!(
-        xm_asm.contains("ld (hl), c")
-            && xm_asm.contains("rrc c\n    jr nc,")
-            && xm_asm.contains("sub (ix + 0)\n    jr nc,")
+        xm_asm.contains("rrc ")
+            && (xm_asm.contains("sub (ix + 0)\n    jr nc,")
+                || xm_asm.contains("sub d\n    exx\n    jr nc,"))
             && xm_asm.contains("add hl, de")
             && !xm_asm.contains("push de"),
-        "issue #839: xl_xmajor_solid must use HL=off, DE=sy, C=mask, A=err, IX=&params without push/pop de:\n{xm_asm}"
+        "issue #839: xl_xmajor_solid must use HL=off, DE=sy, A=err and a register mask without push/pop de:\n{xm_asm}"
     );
     let ym_loop = ym_asm.split("ld (hl), c").nth(1).unwrap_or_default();
-    let ym_loop = ym_loop.split("    ret").next().unwrap();
     assert!(
         ym_loop.contains("add hl, de")
             && ym_loop.contains("rrc c\n    jr nc,")
@@ -573,12 +575,14 @@ pub fn main() -> u8 {
         .unwrap();
 
     assert!(
-        xm_asm.contains("bit 2, b\n    jr nz,")
-            && xm_asm.contains("ld (hl), c")
-            && xm_asm.contains("rrc c\n    jr nc,")
-            && xm_asm.contains("djnz xl_xmajor_dash_b_")
+        ["b", "e"]
+            .iter()
+            .any(|r| xm_asm.contains(&format!("bit 2, {r}\n    jr nz,")))
+            && ["c", "d"]
+                .iter()
+                .any(|r| xm_asm.contains(&format!("rrc {r}\n    jr nc,")))
             && !xm_asm.contains("inc (ix"),
-        "issue #943: xl_xmajor_dash_b must use step-free bit 2, b in IX kernel:\n{xm_asm}"
+        "issue #943: xl_xmajor_dash_b must test bit 2 of its countdown register:\n{xm_asm}"
     );
     assert!(
         ym_asm.contains("bit 2, b\n    jr z,")

@@ -11,6 +11,8 @@
 //!    `ld (hl), imm`, `add a, (hl)`) gated on exact Z80 byte and T-state profitability so neither
 //!    `OptGoal::Speed` nor `OptGoal::Size` ever regresses.
 
+mod bit_route;
+mod block_copy;
 mod byte_chain;
 mod cfg;
 mod fields;
@@ -18,20 +20,28 @@ mod local;
 mod pointer;
 mod schedule;
 mod sink;
+mod stepping;
+mod zero_test;
 
+use super::flags::FlagLiveness;
 use super::shadow_bank::{inst_reads_flags, inst_writes_flags};
 use super::*;
 use std::collections::HashMap;
 
 /// Runs pre-allocation local and loop-level optimizations on `func` in $O(N)$ / $O(N \log N)$ time.
-pub fn optimize_vmir_pre_alloc(func: &mut VmirFunction, size_mode: bool) {
+///
+/// Returns the function without [`stepping::step_through_offsets`] when that pass changed
+/// something. Whether one moving pointer beats several short-lived ones depends on the registers
+/// left over, so callers that can measure both choose.
+pub fn optimize_vmir_pre_alloc(func: &mut VmirFunction, size_mode: bool) -> Option<VmirFunction> {
     if func.blocks.is_empty() {
-        return;
+        return None;
     }
     fields::promote_private_frame_fields(func);
     local::step_in_place(func);
     fold_pair_join_split(func);
     local::share_pair_splits(func);
+    zero_test::chain_zero_tests(func);
     propagate_single_def_copies(func);
     collapse_local_single_use_moves(func);
     local::drop_undemanded_masks(func);
@@ -43,6 +53,7 @@ pub fn optimize_vmir_pre_alloc(func: &mut VmirFunction, size_mode: bool) {
     schedule::collapse_local_inplace_rmw_brackets(func);
     schedule::fold_ptr_store_ind8_copy(func);
     schedule::schedule_jump_preheader_defs(func);
+    bit_route::route_bits_through_carry(func);
     fold_mem_ops(func);
     local::fold_static_rmw(func);
     local::hoist_common_arm_prefix(func);
@@ -53,6 +64,16 @@ pub fn optimize_vmir_pre_alloc(func: &mut VmirFunction, size_mode: bool) {
     pointer::fold_shared_disp_into_base(func);
     pointer::fold_shared_disp_into_global_bytes(func);
     pointer::walk_fields_with_cursor(func);
+    block_copy::continue_from_copy_ends(func);
+    let mut fixed = stepping::step_through_offsets(func);
+    for f in std::iter::once(func).chain(&mut fixed) {
+        optimize_operand_order(f, size_mode);
+    }
+    fixed
+}
+
+/// The passes that depend on where pointers ended up.
+fn optimize_operand_order(func: &mut VmirFunction, size_mode: bool) {
     pointer::share_static_pointer(func);
     byte_chain::chain_consecutive_static_byte_ops(func, size_mode);
     sink::sink_defs_to_first_use(func);
@@ -617,7 +638,7 @@ fn propagate_single_def_copies(func: &mut VmirFunction) {
     }
 }
 
-fn compute_vreg_use_def_counts(func: &VmirFunction) -> (Vec<u32>, Vec<u32>) {
+pub(super) fn compute_vreg_use_def_counts(func: &VmirFunction) -> (Vec<u32>, Vec<u32>) {
     let nv = func.vregs.len();
     let (mut uses, mut defs) = (vec![0u32; nv], vec![0u32; nv]);
     let inc = |arr: &mut [u32], v: VReg| {
@@ -832,7 +853,7 @@ fn split_sym_expr(expr: &SymExpr) -> (SymBase, i32) {
     }
 }
 
-fn sym_ranges_may_overlap(a: &SymExpr, aw: i32, b: &SymExpr, bw: i32) -> bool {
+pub(super) fn sym_ranges_may_overlap(a: &SymExpr, aw: i32, b: &SymExpr, bw: i32) -> bool {
     let (ba, oa) = split_sym_expr(a);
     let (bb, ob) = split_sym_expr(b);
     match (&ba, &bb) {
@@ -1034,6 +1055,7 @@ fn forward_local_mem_and_kill_dead_stores(func: &mut VmirFunction) {
 
 /// Folds intra-block indirect memory single-bit tests and RMW sequences (#608, #962):
 /// - `LoadInd8(v, base, disp) [-> Mov8] -> Bit(k, v)` => `Bit(k, Ind { base, disp })`
+/// - `LoadInd8(v, base, disp) [-> Mov8] -> Alu8(op, lhs, v)` => `Alu8(op, lhs, Ind { base, disp })`
 /// - `LoadInd8(v, base, disp) [-> Mov8] -> Set/Res/Inc8/Dec8(v2, v) [-> Mov8] -> StoreInd8(base, disp, v2)`
 ///   => `RmwInd { op, base, disp }`, as long as no other flag user separates an `Inc8`/`Dec8`
 ///   from its store
@@ -1042,6 +1064,8 @@ fn forward_local_mem_and_kill_dead_stores(func: &mut VmirFunction) {
 /// barriers, writes to `base`, single-use liveness, and pointer register class legality (never
 /// folding `BC`/`DE`-only indirect bases).
 fn fold_mem_ops(func: &mut VmirFunction) {
+    /// Instructions between a load and the operation that takes it as an operand.
+    const MAX_OPERAND_DIST: usize = 6;
     let nv = func.vregs.len();
     if nv == 0 || func.blocks.is_empty() {
         return;
@@ -1188,6 +1212,27 @@ fn fold_mem_ops(func: &mut VmirFunction) {
                                 },
                             }],
                         );
+                        tighten.push((pl.base, RegClass::Ptr16));
+                    }
+                }
+                VmirInst::Alu8 {
+                    op,
+                    dst,
+                    lhs,
+                    rhs: VOp8::VReg(r),
+                } if r != lhs => {
+                    // Keeping the pointer a little longer is free, a distant operand is not.
+                    if let Some(pl) = pending_load.remove(&r)
+                        && ii - pl.kills[0] <= MAX_OPERAND_DIST
+                    {
+                        for ki in pl.kills {
+                            dead[ki] = true;
+                        }
+                        let rhs = VOp8::Ind {
+                            base: pl.base,
+                            disp: pl.disp,
+                        };
+                        repl.insert(ii, vec![VmirInst::Alu8 { op, dst, lhs, rhs }]);
                         tighten.push((pl.base, RegClass::Ptr16));
                     }
                 }

@@ -13,6 +13,8 @@ mod bank_plan;
 mod color;
 mod normalize;
 mod promote;
+mod refine;
+mod reuse;
 mod spill;
 mod stack_split;
 
@@ -57,6 +59,13 @@ pub struct AllocStrategy {
     pub caller_save: bool,
     /// Park values on the stack from the argument setup to the end of the call.
     pub stack_split: bool,
+    /// Turn a byte copy from or to a spilled value into the reload or store itself, without a
+    /// temporary that may keep the byte in a register for a later reload.
+    pub direct_spill_copies: bool,
+    /// Keep a value out of the register that would save a neighbor's copy.
+    pub yield_to_copies: bool,
+    /// Load constant arguments after the copies into other argument registers.
+    pub constants_last: bool,
 }
 
 impl AllocStrategy {
@@ -65,6 +74,9 @@ impl AllocStrategy {
         favor_short_ranges: false,
         caller_save: true,
         stack_split: true,
+        direct_spill_copies: false,
+        yield_to_copies: true,
+        constants_last: true,
     };
 }
 
@@ -128,6 +140,18 @@ impl RegAllocConfig {
 }
 
 impl RegAllocConfig {
+    /// The other combinations of the heuristics that weigh copies.
+    pub(crate) fn copy_heuristics(&self) -> [Self; 3] {
+        [(true, false), (false, true), (false, false)].map(|(coalesce, yield_to_copies)| Self {
+            strategy: AllocStrategy {
+                coalesce,
+                yield_to_copies,
+                ..self.strategy
+            },
+            ..*self
+        })
+    }
+
     /// Configurations one heuristic away from `self`, for a search by measured cost. Leaves out
     /// those that the allocation described by `stats` shows to have nothing to change.
     pub(crate) fn neighbor(&self, k: usize, stats: &RegAllocStats) -> Option<Self> {
@@ -136,15 +160,15 @@ impl RegAllocConfig {
         let s = &mut c.strategy;
         let useful = match k {
             0 => {
+                s.constants_last = !s.constants_last;
+                true
+            }
+            1 => {
                 c.reserved_ix = true;
                 c.save_ix_if_used = false;
                 c.reserved_iy = true;
                 c.save_iy_if_used = false;
                 stats.uses_index_regs
-            }
-            1 => {
-                s.coalesce = !s.coalesce;
-                true
             }
             2 => {
                 s.stack_split = !s.stack_split;
@@ -154,6 +178,10 @@ impl RegAllocConfig {
                 s.caller_save = !s.caller_save;
                 stats.offloads > 0
             }
+            4 => {
+                s.direct_spill_copies = !s.direct_spill_copies;
+                pressure
+            }
             _ => {
                 s.favor_short_ranges = !s.favor_short_ranges;
                 pressure
@@ -162,7 +190,7 @@ impl RegAllocConfig {
         useful.then_some(c)
     }
 
-    pub(crate) const NEIGHBORS: usize = 5;
+    pub(crate) const NEIGHBORS: usize = 6;
 }
 
 /// Diagnostic counters reported by [`allocate_vregs`].
@@ -215,7 +243,7 @@ pub fn allocate_vregs(
         *cfg
     };
     let cfg = &eff_cfg;
-    normalize_abi_boundaries(func);
+    normalize_abi_boundaries(func, cfg.strategy.constants_last);
     let vcfg = VmirCfg::build(func);
     eliminate_dead_pure_defs(func, &vcfg);
 
@@ -253,6 +281,11 @@ pub fn allocate_vregs(
             trim_unused_call_caller_saves(func, &vcfg, &liveness, &coloring);
             func.allocated = coloring;
             stats.eliminated_moves = eliminate_redundant_moves(func);
+            reuse::reuse_held_values(func, &vcfg);
+            if refine::refine_allocated(func, &vcfg) {
+                reuse::reuse_held_values(func, &vcfg);
+            }
+            refine::drop_dead_writes(func, &vcfg);
             promote::promote_private_spills(func, cfg.allowed_shadow_mask);
             promote::stack_private_spills(func);
             stats.shadow_assigned = func
@@ -313,7 +346,7 @@ pub fn allocate_vregs(
         }
 
         last_spilled = spilled.clone();
-        rewrite_spills(func, &vcfg, &liveness, &spilled, &mut stats)?;
+        rewrite_spills(func, &vcfg, &liveness, &spilled, cfg.strategy, &mut stats)?;
         eliminate_dead_pure_defs(func, &vcfg);
     }
 

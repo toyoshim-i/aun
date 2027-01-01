@@ -1,7 +1,7 @@
 //! Recover registers left idle after constrained operands have been split.
 use super::*;
+use crate::vmir::flags::FlagLiveness;
 use crate::vmir::liveness::BitSet;
-use crate::vmir::lower::flags_dead_after;
 
 const MAX_STACK_SPILLS: usize = 64;
 
@@ -161,6 +161,7 @@ pub(super) fn stack_private_spills(f: &mut VmirFunction) {
         return;
     }
     let vcfg = VmirCfg::build(f);
+    let flags = FlagLiveness::build(f, &vcfg);
     let mut taken: Vec<(usize, usize, usize)> = Vec::new();
     for (_, bi, st, ld) in spans {
         let bb = &f.blocks[bi];
@@ -206,7 +207,7 @@ pub(super) fn stack_private_spills(f: &mut VmirFunction) {
                 (VmirInst::SaveWord(src), VmirInst::RestoreWord(dst))
             }
             (&VmirInst::StoreFrame8 { src, .. }, &VmirInst::LoadFrame8 { dst, .. })
-                if in_a(src) && in_a(dst) && flags_dead_after(f, &vcfg, bi, ld) =>
+                if in_a(src) && in_a(dst) && flags.dead_after(f, &vcfg, bi, ld) =>
             {
                 (VmirInst::SaveAcc(src), VmirInst::RestoreAcc(dst))
             }

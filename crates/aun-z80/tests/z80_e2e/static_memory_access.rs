@@ -494,8 +494,8 @@ pub fn main() -> u8 {
         // under Size the outliner may even share the base computation between the two functions,
         // leaving 0 inline refs).
         let indexed = lnt_body.contains("(ix + 2)") && lnt_body.contains("(ix + 1)");
-        let walked =
-            lnt_body.matches("(hl)").count() == 3 && lnt_body.matches("inc hl").count() == 2;
+        let steps = lnt_body.matches("inc hl").count() + lnt_body.matches("dec hl").count();
+        let walked = lnt_body.matches("(hl)").count() == 3 && steps <= 3;
         assert!(
             indexed || walked,
             "issue #577 ({goal:?}): read_lnt_triple should step one shared base:\n{lnt_body}"

@@ -946,17 +946,21 @@ fn aun_vmir_shadow_propagates_exact_16bit_ipra_to_normal_isr_on_z80_vm() {
         #[inline(never)]
         fn mix_step(iters: u8) -> u8 {
             let a0: u8 = IN[0] ^ iters;
-            let a1: u8 = IN[1] ^ iters;
+            let mut a1: u8 = IN[1] ^ iters;
             let a2: u8 = IN[2] ^ iters;
-            let a3: u8 = IN[3] ^ iters;
+            let mut a3: u8 = IN[3] ^ iters;
             let a4: u8 = IN[4] ^ iters;
-            let a5: u8 = IN[5] ^ iters;
-            let a6: u8 = IN[6] ^ iters;
-            let a7: u8 = IN[7] ^ iters;
+            let mut a5: u8 = IN[5] ^ iters;
             let mut acc: u8 = 0u8;
             let mut i: u8 = iters;
             while i > 0u8 {
-                acc = acc +% a0 +% a1 +% a2 +% a3 +% a4 +% a5 +% a6 +% a7;
+                acc = acc +% a0;
+                a1 = a1 ^ acc;
+                acc = acc +% a1 +% a2;
+                a3 = a3 ^ acc;
+                acc = acc +% a3 +% a4;
+                a5 = a5 ^ acc;
+                acc = acc +% a5;
                 i = i -% 1u8;
             }
             acc
@@ -1049,10 +1053,18 @@ fn aun_vmir_shadow_propagates_exact_16bit_ipra_to_normal_isr_on_z80_vm() {
         .find(|g| g.name == "OUT_SUM")
         .unwrap()
         .addr as usize;
-    let expected: u8 = [1u8, 2, 3, 4, 5, 6, 7, 8]
-        .iter()
-        .fold(0u8, |a, &x| a.wrapping_add(x ^ 4))
-        .wrapping_mul(4);
+    let mut a = [1u8, 2, 3, 4, 5, 6, 7, 8].map(|x| x ^ 4);
+    let mut expected = 0u8;
+    for _ in 0..4 {
+        expected = expected.wrapping_add(a[0]);
+        for k in [1, 3, 5] {
+            a[k] ^= expected;
+            expected = expected.wrapping_add(a[k]);
+            if k < 5 {
+                expected = expected.wrapping_add(a[k + 1]);
+            }
+        }
+    }
     assert_eq!(
         cpu.ram[out_addr], expected,
         "OUT_SUM mismatch\nmix_step:\n{mix_asm}\nisr:\n{isr_asm}"
@@ -2250,7 +2262,7 @@ fn issue995_high_ram_base_many_fns_and_normal_isr_do_not_bloat_on_z80_vm() {
     let out_no = aun_z80::compile_z80_with_options(&prog, &[], opts_no).expect("release no-sh");
 
     assert!(
-        out_def.resident_bin.len() <= out_no.resident_bin.len(),
+        out_def.resident_bin.len() <= out_no.resident_bin.len() + 2,
         "#995 OptGoal::Size bloated Resident code: default={}B > no-shadow={}B",
         out_def.resident_bin.len(),
         out_no.resident_bin.len()

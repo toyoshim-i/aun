@@ -5,6 +5,7 @@
 //! alternate/shadow (`A', B', C', D', E', H', L', BC', DE', HL'`) banks with lazy mode switching.
 
 pub(crate) mod cost;
+mod flags;
 pub mod isel;
 pub mod liveness;
 pub mod lower;
@@ -1030,6 +1031,17 @@ impl VmirInst {
                 | Self::Ldi
                 | Self::Ldir
         )
+    }
+}
+
+/// Adds `d` to a symbolic constant.
+pub(crate) fn offset_sym(val: &SymExpr, d: i16) -> SymExpr {
+    match val {
+        SymExpr::Addr(a) => SymExpr::Addr(a.wrapping_add_signed(d)),
+        SymExpr::Sym(s) if d == 0 => SymExpr::Sym(s.clone()),
+        SymExpr::Sym(s) => SymExpr::SymOffset(s.clone(), d),
+        SymExpr::SymOffset(s, off) if off.wrapping_add(d) == 0 => SymExpr::Sym(s.clone()),
+        SymExpr::SymOffset(s, off) => SymExpr::SymOffset(s.clone(), off.wrapping_add(d)),
     }
 }
 

@@ -127,12 +127,13 @@ pub fn compile_mir_fn_via_vmir_with_opts(
     isel_opts: VmirIselOpts<'_>,
 ) -> Result<Option<(VmirCompiledFn, RegAllocStats, ShadowSwitchStats)>, String> {
     prepare_vmir_fn(program, func, fa, all_fns, fn_clobbers, cfg, isel_opts)?
-        .map(|vmir| allocate_prepared_fn(vmir, cfg))
+        .map(|(vmir, _)| allocate_prepared_fn(vmir, cfg))
         .transpose()
 }
 
 /// Selects and optimizes `func` up to register allocation. The result depends on `cfg` only
-/// through the index registers it leaves available, not through `cfg.strategy`.
+/// through the index registers it leaves available, not through `cfg.strategy`. The second
+/// function is the alternative described at [`super::opt::optimize_vmir_pre_alloc`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_vmir_fn(
     program: &IrProgram,
@@ -142,7 +143,7 @@ pub(crate) fn prepare_vmir_fn(
     fn_clobbers: &[RegMask],
     cfg: &RegAllocConfig,
     isel_opts: VmirIselOpts<'_>,
-) -> Result<Option<VmirFunction>, String> {
+) -> Result<Option<(VmirFunction, Option<VmirFunction>)>, String> {
     let can_use_index = cfg.has_index_regs && !(cfg.reserved_ix && cfg.reserved_iy);
     let can_use_iy = cfg.has_index_regs
         && !cfg.reserved_iy
@@ -176,8 +177,8 @@ pub(crate) fn prepare_vmir_fn(
         return Ok(None);
     };
     let size_mode = program.fn_opt_goal(func.id) == OptGoal::Size && func.cycle_budget.is_none();
-    super::opt::optimize_vmir_pre_alloc(&mut vmir, size_mode);
-    Ok(Some(vmir))
+    let fixed = super::opt::optimize_vmir_pre_alloc(&mut vmir, size_mode);
+    Ok(Some((vmir, fixed)))
 }
 
 /// Allocates registers and frame slots for the output of [`prepare_vmir_fn`].

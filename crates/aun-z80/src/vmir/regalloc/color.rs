@@ -1341,6 +1341,8 @@ pub(super) fn color_graph(
 
     let mut root_color: Vec<Option<PhysLoc>> = vec![None; nv];
     let mut root_forbidden: Vec<RegMask> = b_clob.clone();
+    // Registers that would save each uncolored root a copy, because the other end has them.
+    let mut wanted: Vec<Vec<(RegMask, u64)>> = vec![Vec::new(); nv];
     let mut ix_used = false;
     let mut iy_used = false;
     let mut spilled_roots: Vec<usize> = Vec::new();
@@ -1440,6 +1442,17 @@ pub(super) fn color_graph(
             }
         }
 
+        let rivals: Vec<(RegMask, u64)> = b_neighbors[r]
+            .iter()
+            .filter(|_| cfg.strategy.yield_to_copies)
+            .filter(|&&u| root_color[u].is_none())
+            .flat_map(|&u| {
+                let taken = root_forbidden[u];
+                wanted[u].iter().filter(move |w| !w.0.intersects(taken))
+            })
+            .copied()
+            .collect();
+
         let mut best: Option<(i64, usize, PhysLoc)> = None;
         for (idx, &cand) in cands.iter().enumerate() {
             if cand.mask().intersects(forbidden) {
@@ -1465,6 +1478,12 @@ pub(super) fn color_graph(
                 // Strongly avoid causing a guaranteed spill of an uncolored 16-bit neighbor
                 // just to win a copy-affinity move.
                 score -= 200_000;
+            }
+            // Taking the register a neighbor would share with its copy source costs that copy.
+            for &(mask, w) in &rivals {
+                if mask.intersects(cand.mask()) {
+                    score -= w.min(1000) as i64 * 80;
+                }
             }
             // Protect `HL` when 8-bit bundles interfere with uncolored `Hl16`/`Ptr16`/direct-mem16
             // neighbors so loop-carried 8-bit scalars prefer free `C`/`B` over stealing `H`/`L`
@@ -1743,6 +1762,11 @@ pub(super) fn color_graph(
                 iy_used = true;
             }
             let cmask = chosen.mask();
+            for &(n, w) in &copy_aff[r] {
+                if root_color[n].is_none() {
+                    wanted[n].push((cmask, w));
+                }
+            }
             for &n in &b_neighbors[r] {
                 root_forbidden[n] = root_forbidden[n].union(cmask);
             }

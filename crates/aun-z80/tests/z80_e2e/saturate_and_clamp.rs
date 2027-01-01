@@ -534,7 +534,8 @@ pub fn main() { lift(); }
     let body = &asm[start..end];
     assert!(
         (body.contains("ld 7(ix), e") && body.contains("ld 8(ix), d"))
-            || (body.contains("ld 7(ix), #0xE4") && body.contains("ld 8(ix), #0xFC")),
+            || ((body.contains("ld 7(ix), #0xE4") || body.contains("ld 7(ix), e"))
+                && body.contains("ld 8(ix), #0xFC")),
         "issue #711: clamp store should reuse DE or emit immediate byte stores:\n{body}"
     );
     let bb13 = &body[body.find("call rand16").expect("call rand16")..];

@@ -6,8 +6,8 @@
 //! register is free in between.
 
 use super::*;
+use crate::vmir::flags::FlagLiveness;
 use crate::vmir::liveness::BitSet;
-use crate::vmir::lower::flags_dead_after;
 
 /// Most byte candidates combined into pairs in one round.
 const MAX_BYTE_CANDIDATES: usize = 6;
@@ -218,6 +218,7 @@ fn candidates(
         .iter()
         .map(|v| (VReg(v as u32), Some(Vec::new())))
         .collect();
+    let flags = FlagLiveness::build(func, vcfg);
     for &bi in &vcfg.rpo {
         let bb = &func.blocks[bi];
         let mut live = liveness.live_out[bi].clone();
@@ -235,7 +236,7 @@ fn candidates(
             if inst.extra_clobbers() != RegMask::NONE {
                 let crossing: Vec<usize> = live.iter().filter(|&v| wanted.contains(v)).collect();
                 if !crossing.is_empty() {
-                    let region = call_region(func, vcfg, bi, ii, &after);
+                    let region = call_region(func, vcfg, &flags, bi, ii, &after);
                     for v in crossing {
                         let v = VReg(v as u32);
                         let list = regions.get_mut(&v).unwrap();
@@ -284,6 +285,7 @@ fn candidates(
 fn call_region(
     func: &VmirFunction,
     vcfg: &VmirCfg,
+    flags: &FlagLiveness,
     bi: usize,
     end: usize,
     live_after: &BitSet,
@@ -367,7 +369,7 @@ fn call_region(
         start,
         end,
         skip,
-        returns_flags: !flags_dead_after(func, vcfg, bi, end),
+        returns_flags: !flags.dead_after(func, vcfg, bi, end),
     }))
 }
 

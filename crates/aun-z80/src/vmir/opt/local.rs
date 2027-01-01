@@ -1,8 +1,8 @@
 //! Small block-local rewrites that leave fewer live values for the register allocator.
 
 use super::*;
+use crate::vmir::flags::FlagLiveness;
 use crate::vmir::liveness::{VmirCfg, VmirLiveness};
-use crate::vmir::lower::flags_dead_after;
 
 /// Rewrites `t1 = v; t2 = t1 +- 1; v = t2` to step `v` in place and lets later reads of `t2` in
 /// the block use `v`, e.g. the zero test of a 16-bit countdown.
@@ -440,6 +440,8 @@ pub(super) fn reload_params_at_copies(func: &mut VmirFunction) {
 pub(super) fn drop_undemanded_masks(func: &mut VmirFunction) {
     let (uses, defs) = compute_vreg_use_def_counts(func);
     let vcfg = VmirCfg::build(func);
+    // Dropping a mask nobody tests leaves the liveness of the flags unchanged.
+    let flags = FlagLiveness::build(func, &vcfg);
     for bi in 0..func.blocks.len() {
         // Bits demanded so far and the number of uses seen, walking backward.
         let mut demand: HashMap<VReg, (u8, u32)> = HashMap::new();
@@ -500,7 +502,7 @@ pub(super) fn drop_undemanded_masks(func: &mut VmirFunction) {
             });
         }
         // Flags of a dropped mask must be dead; ascending order keeps every check valid.
-        redundant.retain(|&(ii, ..)| flags_dead_after(func, &vcfg, bi, ii));
+        redundant.retain(|&(ii, ..)| flags.dead_after(func, &vcfg, bi, ii));
         for (ii, dst, src) in redundant {
             func.blocks[bi].insts[ii] = VmirInst::Mov8 { dst, src };
         }

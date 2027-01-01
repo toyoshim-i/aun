@@ -4,11 +4,11 @@
 //! twelve T-states on every access, a transfer through the stack and usually a saved register.
 
 use super::*;
+use crate::vmir::flags::FlagLiveness;
 use crate::vmir::liveness::{BitSet, VmirCfg, VmirLiveness};
-use crate::vmir::lower::carry_dead_before;
 
 /// Returns `(base, disp)` when `inst` dereferences a pointer.
-fn mem_base(inst: &VmirInst) -> Option<(VReg, i8)> {
+pub(super) fn mem_base(inst: &VmirInst) -> Option<(VReg, i8)> {
     match inst {
         VmirInst::LoadInd8 { base, disp, .. }
         | VmirInst::StoreInd8 { base, disp, .. }
@@ -27,7 +27,7 @@ fn mem_base(inst: &VmirInst) -> Option<(VReg, i8)> {
     }
 }
 
-fn set_mem_base(inst: &mut VmirInst, new_base: VReg, new_disp: i8) {
+pub(super) fn set_mem_base(inst: &mut VmirInst, new_base: VReg, new_disp: i8) {
     match inst {
         VmirInst::LoadInd8 { base, disp, .. }
         | VmirInst::StoreInd8 { base, disp, .. }
@@ -50,7 +50,7 @@ fn set_mem_base(inst: &mut VmirInst, new_base: VReg, new_disp: i8) {
 }
 
 /// Counts how often `inst` reads `v`.
-fn use_count(inst: &VmirInst, v: VReg) -> u32 {
+pub(super) fn use_count(inst: &VmirInst, v: VReg) -> u32 {
     let mut n = 0;
     inst.for_each_use(|u| n += u32::from(u == v));
     n
@@ -310,10 +310,10 @@ fn in_place_copy_is_local(before: &[VmirInst], p: VReg) -> bool {
 const MAX_STEP: i32 = 3;
 
 /// Live bytes tolerated next to an `HL` cursor: `BC`, `DE`, `A` and one spilled word.
-const MAX_LIVE_BYTES: u32 = 7;
+pub(super) const MAX_LIVE_BYTES: u32 = 7;
 
 /// Largest number of bytes live next to the `own` pointers inside `range` of block `bi`.
-fn max_live_bytes_beside(
+pub(super) fn max_live_bytes_beside(
     func: &VmirFunction,
     live_out: &BitSet,
     bi: usize,
@@ -592,6 +592,7 @@ pub(super) fn walk_fields_with_cursor(func: &mut VmirFunction) {
     let (_, defs) = compute_vreg_use_def_counts(func);
     let vcfg = VmirCfg::build(func);
     let live = VmirLiveness::compute(func, &vcfg);
+    let flags = FlagLiveness::build(func, &vcfg);
     let mut roots: Vec<_> = family.into_iter().collect();
     roots.sort_unstable_by_key(|(p, _)| *p);
 
@@ -601,7 +602,7 @@ pub(super) fn walk_fields_with_cursor(func: &mut VmirFunction) {
         if defs[p.0 as usize] > 2 || copies_indexed_pointer(func, &ptr, p) {
             continue;
         }
-        if let Some(plan) = plan_walk(func, &vcfg, &live, &derived, p, &sites) {
+        if let Some(plan) = plan_walk(func, &vcfg, &live, &flags, &derived, p, &sites) {
             plans.push(plan);
         }
     }
@@ -628,6 +629,7 @@ fn plan_walk(
     func: &VmirFunction,
     vcfg: &VmirCfg,
     live: &VmirLiveness,
+    flags: &FlagLiveness,
     derived: &DerivedPtrs,
     p: VReg,
     sites: &[WalkSite],
@@ -674,7 +676,7 @@ fn plan_walk(
                 let (b, t) = step_cost(s.off - pos);
                 if b == 4 {
                     far = true;
-                    if !carry_dead_before(func, vcfg, bi, s.ii) {
+                    if !flags.carry_dead_before(func, vcfg, bi, s.ii) {
                         return None;
                     }
                 }
@@ -772,15 +774,6 @@ fn base_const_site(func: &VmirFunction, p: VReg) -> Option<(usize, usize)> {
         }
     }
     None
-}
-
-/// Adds `d` to a symbolic constant.
-fn offset_sym(val: &SymExpr, d: i16) -> SymExpr {
-    match val {
-        SymExpr::Addr(a) => SymExpr::Addr(a.wrapping_add_signed(d)),
-        SymExpr::Sym(s) => SymExpr::SymOffset(s.clone(), d),
-        SymExpr::SymOffset(s, off) => SymExpr::SymOffset(s.clone(), off.wrapping_add(d)),
-    }
 }
 
 fn apply_walks(func: &mut VmirFunction, derived: &DerivedPtrs, plans: Vec<WalkPlan>) {

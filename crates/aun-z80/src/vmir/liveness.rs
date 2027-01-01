@@ -926,3 +926,116 @@ pub fn pack_live_frame_slots(func: &VmirFunction) -> (HashMap<FrameSlotId, u16>,
 
     (offsets, total_end)
 }
+#[inline]
+pub(super) fn vreg_phys_mask(func: &VmirFunction, v: VReg) -> RegMask {
+    func.allocated.get(&v).map_or(RegMask::NONE, |l| l.mask())
+}
+
+/// Registers `inst` reads and overwrites.
+pub(super) fn inst_phys_rw(func: &VmirFunction, inst: &VmirInst) -> (RegMask, RegMask) {
+    let (mut r, mut w) = (RegMask::NONE, RegMask::NONE);
+    inst.for_each_use(|v| r = r.union(vreg_phys_mask(func, v)));
+    inst.for_each_def(|v| w = w.union(vreg_phys_mask(func, v)));
+    match inst {
+        VmirInst::Call {
+            args,
+            rets,
+            clobbers,
+            ..
+        }
+        | VmirInst::CallInd {
+            args,
+            rets,
+            clobbers,
+            ..
+        } => {
+            for &(_, loc) in args {
+                r = r.union(loc.mask());
+            }
+            for &(_, loc) in rets {
+                w = w.union(loc.mask());
+            }
+            w = w.union(*clobbers);
+        }
+        VmirInst::InlineAsm {
+            uses,
+            defs,
+            clobbers,
+            ..
+        } => {
+            for &(_, loc) in uses {
+                r = r.union(loc.mask());
+            }
+            for &(_, loc) in defs {
+                w = w.union(loc.mask());
+            }
+            w = w.union(*clobbers);
+        }
+        VmirInst::Ldi | VmirInst::Ldir => {
+            let m = RegMask::HL.union(RegMask::DE).union(RegMask::BC);
+            r = r.union(m);
+            w = w.union(m);
+        }
+        VmirInst::ExDeHl => {
+            let m = RegMask::DE.union(RegMask::HL);
+            r = r.union(m);
+            w = w.union(m);
+        }
+        _ => {}
+    }
+    (r, w)
+}
+
+/// Registers `term` reads and overwrites.
+pub(super) fn term_phys_rw(func: &VmirFunction, term: &VmirTerm) -> (RegMask, RegMask) {
+    let (mut r, mut w) = (RegMask::NONE, RegMask::NONE);
+    term.for_each_use(|v| r = r.union(vreg_phys_mask(func, v)));
+    term.for_each_def(|v| w = w.union(vreg_phys_mask(func, v)));
+    if let VmirTerm::Ret { vals, .. } = term {
+        for &(_, loc) in vals {
+            r = r.union(loc.mask());
+        }
+    }
+    (r, w)
+}
+
+/// Computes exact per-block physical `RegMask` `live_out` directly from `func.allocated`
+/// (immune to `eliminate_redundant_moves` removing same-register `Mov` definitions, in $O(B + I)$
+/// 16-bit bitops).
+pub(super) fn compute_phys_reg_liveness(func: &VmirFunction, vcfg: &VmirCfg) -> Vec<RegMask> {
+    let nb = func.blocks.len();
+    let mut bb_use = vec![RegMask::NONE; nb];
+    let mut bb_def = vec![RegMask::NONE; nb];
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        for inst in &bb.insts {
+            let (r, w) = inst_phys_rw(func, inst);
+            bb_use[bi] = bb_use[bi].union(RegMask(r.0 & !bb_def[bi].0));
+            bb_def[bi] = bb_def[bi].union(w);
+        }
+        let (tr, tw) = term_phys_rw(func, &bb.term);
+        bb_use[bi] = bb_use[bi].union(RegMask(tr.0 & !bb_def[bi].0));
+        bb_def[bi] = bb_def[bi].union(tw);
+    }
+    let mut live_in = vec![RegMask::NONE; nb];
+    let mut live_out = vec![RegMask::NONE; nb];
+    let max_iters = (vcfg.rpo.len() * 4).max(64);
+    for _ in 0..max_iters {
+        let mut changed = false;
+        for &bi in vcfg.rpo.iter().rev() {
+            let mut out = live_out[bi];
+            for &si in &vcfg.succs[bi] {
+                out = out.union(live_in[si]);
+            }
+            let next_in = bb_use[bi].union(RegMask(out.0 & !bb_def[bi].0));
+            if out != live_out[bi] || next_in != live_in[bi] {
+                live_out[bi] = out;
+                live_in[bi] = next_in;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    live_out
+}

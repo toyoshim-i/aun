@@ -530,7 +530,8 @@ pub fn main() {{
         let spill_stores = fn_asm.matches("ld (__aun_ram +").count();
         assert!(
             fn_asm.contains("ld b, h\n    ld c, l")
-                && fn_asm.contains("add hl, bc")
+                && (fn_asm.contains("add hl, bc")
+                    || fn_asm.contains("ld h, b\n    ld l, c\n    add hl, de"))
                 && spill_stores <= 1,
             "issue #806 (second_param={use_second_param}): paired IX/IY field sub should keep dx in BC (`add hl, bc`) with at most 1 spill (dy), got {spill_stores}:\n{fn_asm}"
         );

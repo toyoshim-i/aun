@@ -2185,16 +2185,16 @@ fn z80_e2e_issue67_3_bitor_zero_chain_and_ix_de_hl() {
     let end = rest.find("\nmain:").unwrap_or(rest.len());
     let body = &rest[..end];
 
-    // Verify 4-way i16 OR-zero check folds directly into `ld a, (ix+0); or (ix+1); ... or (ix+7)`!
+    // The 4-way i16 OR-zero check is one chain; a word used later may already be in registers.
     assert!(
-        body.contains("ld a, (ix + 0)")
-            && body.contains("or (ix + 1)")
-            && body.contains("or (ix + 7)"),
-        "expected direct 8-byte IX OR-chain in step_spring:\n{body}"
+        body.matches("\n    or ").count() == 7
+            && body.contains("or (ix + 7)")
+            && body.matches("jr z,").count() == 1,
+        "expected one 8-byte OR-chain in step_spring:\n{body}"
     );
     assert!(
-        !body.contains("ex de, hl"),
-        "expected zero redundant `ex de, hl` round-trips in step_spring:\n{body}"
+        body.matches("ex de, hl").count() <= 1,
+        "expected no `ex de, hl` round-trips in step_spring:\n{body}"
     );
 
     let mut cpu = Z80::new();
