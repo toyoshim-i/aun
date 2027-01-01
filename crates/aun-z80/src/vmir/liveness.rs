@@ -3,7 +3,7 @@
 
 use super::*;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 /// Compact dense bitset over `0..n` for deterministic $O(N/64)$ liveness and interference ops.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -868,7 +868,8 @@ impl InterferenceGraph {
 
 /// Computes compact byte offsets for all [`VmirFunction::live_frame_slots`] using post-regalloc
 /// instruction-range liveness so *Uchiguri* allocates RAM strictly for slots that actually survived
-/// register allocation, reusing byte offsets across non-overlapping spill/local slots.
+/// register allocation, reusing byte offsets across non-overlapping spill/local slots. A slot that
+/// is also reached through its address stays alone, because those accesses do not name it.
 pub fn pack_live_frame_slots(func: &VmirFunction) -> (HashMap<FrameSlotId, u16>, u16) {
     let live_slots = func.live_frame_slots();
     if live_slots.is_empty() {
@@ -878,12 +879,16 @@ pub fn pack_live_frame_slots(func: &VmirFunction) -> (HashMap<FrameSlotId, u16>,
     let mut min_pos: HashMap<FrameSlotId, usize> = HashMap::new();
     let mut max_pos: HashMap<FrameSlotId, usize> = HashMap::new();
     let mut bb_pos: HashMap<usize, (usize, usize)> = HashMap::new();
+    let mut pointed_to: HashSet<FrameSlotId> = HashSet::new();
 
     let mut pos = 0usize;
     for &bi in &cfg.rpo {
         let start = pos;
         for inst in &func.blocks[bi].insts {
             if let Some(sid) = inst.referenced_frame_slot() {
+                if matches!(inst, VmirInst::FrameAddr { .. }) {
+                    pointed_to.insert(sid);
+                }
                 min_pos
                     .entry(sid)
                     .and_modify(|m| *m = (*m).min(pos))
@@ -934,7 +939,7 @@ pub fn pack_live_frame_slots(func: &VmirFunction) -> (HashMap<FrameSlotId, u16>,
     for sid in live_slots {
         let info = &func.frame_slots[sid.0 as usize];
         let sz = info.size.max(1);
-        if info.addr_taken {
+        if info.addr_taken || pointed_to.contains(&sid) {
             offsets.insert(sid, dedicated_end);
             dedicated_end = dedicated_end.wrapping_add(sz);
         } else if let (Some(&lo), Some(&hi)) = (min_pos.get(&sid), max_pos.get(&sid)) {

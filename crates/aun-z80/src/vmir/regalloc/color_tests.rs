@@ -1261,3 +1261,38 @@ fn a_parked_value_can_get_a_ram_home_with_and_without_saved_pairs() {
     cfg.strategy.never_park.fill(Some(v));
     assert!(cfg.unparked(VReg(7)).is_empty());
 }
+
+#[test]
+fn a_stepped_pointer_is_copied_out_of_the_index_register_it_arrives_in() {
+    for steps in [0, 4] {
+        let mut f = VmirFunction::new(0, "arrive", "arrive");
+        let param = f.new_vreg(RegClass::Ptr16);
+        let ptr = f.new_vreg(RegClass::Ptr16);
+        let byte = f.new_vreg(RegClass::Acc8);
+        f.entry_params = vec![(param, PhysLoc::Reg16(PhysReg16::IX))];
+        let mut insts = vec![VmirInst::Mov16 {
+            dst: ptr,
+            src: param,
+        }];
+        for _ in 0..steps {
+            insts.push(VmirInst::StoreInd8 {
+                base: ptr,
+                disp: 0,
+                src: VOp8::VReg(byte),
+            });
+            insts.push(VmirInst::Inc16 { dst: ptr, src: ptr });
+        }
+        f.blocks = vec![VmirBlock {
+            id: VBlockId(0),
+            label: None,
+            insts,
+            term: VmirTerm::Ret {
+                cond: None,
+                vals: vec![],
+            },
+        }];
+        let vcfg = VmirCfg::build(&f);
+        let kept = copies_outside_ix(&f, &vcfg, &[(ptr, param, 1)], false);
+        assert_eq!(kept.is_empty(), steps > 0, "{steps} steps");
+    }
+}

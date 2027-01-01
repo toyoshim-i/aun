@@ -1741,7 +1741,16 @@ impl<'a> IselCtx<'a> {
                     IrBinOp::Le => (rhs, lhs, true),
                     _ => return None,
                 };
+                let in_loop = self.loop_bbs.contains(&self.cur_mir_bb_id);
                 let fa = match w {
+                    VRegWidth::W16 if signed && self.cmp_s16_mode.uses_helper(in_loop) => {
+                        // `__aun_cmp_s16` returns the carry and leaves `A` alone.
+                        self.emit_cmp_s16_call(a_val, b_val, insts)?;
+                        let dummy = self.vmir.new_vreg(RegClass::Acc8);
+                        let call = insts.len() - 1;
+                        insts.insert(call, VmirInst::Const8 { dst: dummy, val: 1 });
+                        dummy
+                    }
                     VRegWidth::W8 => {
                         let (a, b) = if signed {
                             let b_op = match self.vals.get(&b_val)?.clone() {

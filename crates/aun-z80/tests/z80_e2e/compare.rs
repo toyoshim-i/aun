@@ -431,10 +431,12 @@ fn z80_e2e_signed_i16_compares_exhaustive_no_xor80() {
         ("debug", &out_dbg.asm_listing),
         ("sdasz80", &sdas),
     ] {
-        // Branches test S^V or share the compare helper; only a materialized `bool` may bias the
-        // sign to get its result in carry.
+        // Branches test S^V or share the compare helper, which also serves a materialized `bool`;
+        // only the latter may bias the sign to get its result in carry.
         let branches = text.split("cmp_branches:").nth(1).unwrap();
         let branches = branches.split("cmp_bools:").next().unwrap();
+        let bools = text.split("cmp_bools:").nth(1).unwrap();
+        assert!(bools.contains("call __aun_cmp_s16"), "{label}:\n{text}");
         assert!(
             !branches.contains("xor 0x80") && !branches.contains("xor #0x80"),
             "no xor 0x80 should be emitted for branches in {label}:\n{text}"

@@ -358,6 +358,7 @@ pub fn allocate_vregs(
     let mut split_budget: u32 = 8;
     let mut split: Vec<VReg> = Vec::new();
     let mut banned: Vec<VReg> = cfg.strategy.never_park.into_iter().flatten().collect();
+    let mut delayed = false;
     for iter in 0..MAX_ITERS {
         stats.iterations = iter + 1;
         enforce_inst_operand_classes(func, cfg);
@@ -470,6 +471,13 @@ pub fn allocate_vregs(
                 stats.note_parked(&parked);
                 split.extend(parked);
                 stats.stack_splits += 1;
+                continue;
+            }
+        }
+
+        if !delayed && cfg.strategy.park_until_use && !split.is_empty() {
+            delayed = true;
+            if stack_split::delay_restores(func, &liveness, &spilled) {
                 continue;
             }
         }

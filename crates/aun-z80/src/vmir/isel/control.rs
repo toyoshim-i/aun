@@ -1550,19 +1550,7 @@ impl<'a> IselCtx<'a> {
             };
             let in_loop = self.loop_bbs.contains(&self.cur_mir_bb_id);
             if self.cmp_s16_mode.uses_helper(in_loop) {
-                let hl = self.ctl_materialize_reg16(a_val, RegClass::Hl16, insts)?;
-                let de =
-                    self.ctl_materialize_reg16(b_val, RegClass::Fixed16(PhysReg16::DE), insts)?;
-                insts.push(VmirInst::Call {
-                    target: "__aun_cmp_s16".to_string(),
-                    args: vec![
-                        (hl, PhysLoc::Reg16(PhysReg16::HL)),
-                        (de, PhysLoc::Reg16(PhysReg16::DE)),
-                    ],
-                    rets: vec![],
-                    clobbers: RegMask::HL,
-                    caller_save: RegMask::NONE,
-                });
+                self.emit_cmp_s16_call(a_val, b_val, insts)?;
                 return Some(VmirTerm::CondJump {
                     cond: if want_lt { Cond::C } else { Cond::NC },
                     then_bb: v_then,
@@ -1639,6 +1627,28 @@ impl<'a> IselCtx<'a> {
             then_bb: v_then,
             else_bb: v_else,
         })
+    }
+
+    /// Calls the shared compare, which sets the carry when `a < b` as signed words.
+    pub(super) fn emit_cmp_s16_call(
+        &mut self,
+        a: ValueId,
+        b: ValueId,
+        insts: &mut Vec<VmirInst>,
+    ) -> Option<()> {
+        let hl = self.ctl_materialize_reg16(a, RegClass::Hl16, insts)?;
+        let de = self.ctl_materialize_reg16(b, RegClass::Fixed16(PhysReg16::DE), insts)?;
+        insts.push(VmirInst::Call {
+            target: "__aun_cmp_s16".to_string(),
+            args: vec![
+                (hl, PhysLoc::Reg16(PhysReg16::HL)),
+                (de, PhysLoc::Reg16(PhysReg16::DE)),
+            ],
+            rets: vec![],
+            clobbers: RegMask::HL,
+            caller_save: RegMask::NONE,
+        });
+        Some(())
     }
 
     fn bias_signed16(&mut self, vid: ValueId, insts: &mut Vec<VmirInst>) -> Option<VReg> {

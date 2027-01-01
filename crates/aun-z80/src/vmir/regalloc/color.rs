@@ -7,6 +7,69 @@ use super::{PhysLocCandidates, RegAllocConfig, candidates_for_class};
 use std::cmp::{Ordering, Reverse};
 use std::collections::{HashMap, VecDeque};
 
+/// T-states of `push ix`/`pop ix`, and of a pair copied with `push`/`pop`.
+const SAVE_IX_T: u64 = 29;
+const COPY_IX_T: u64 = 25;
+
+/// The copies without those between `IX`, as an argument, and a pointer that is stepped so often
+/// that the prefix of each access and step costs more than the copy.
+fn copies_outside_ix(
+    func: &VmirFunction,
+    vcfg: &VmirCfg,
+    copies: &[(VReg, VReg, u64)],
+    save_ix: bool,
+) -> Vec<(VReg, VReg, u64)> {
+    let nv = func.vregs.len();
+    let mut stepped = vec![false; nv];
+    let mut source: Vec<Option<VReg>> = vec![None; nv];
+    let mut prefixes = vec![0u64; nv];
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        let w = vcfg.block_weight(bi);
+        for inst in &bb.insts {
+            match *inst {
+                VmirInst::Mov16 { dst, src } if source[dst.0 as usize].is_none() => {
+                    source[dst.0 as usize] = Some(src);
+                    continue;
+                }
+                VmirInst::Add16 { dst, .. }
+                | VmirInst::Inc16 { dst, .. }
+                | VmirInst::Dec16 { dst, .. } => prefixes[dst.0 as usize] += 4 * w,
+                _ => {
+                    if let Some((base, _)) = super::super::opt::pointer::mem_base(inst) {
+                        prefixes[base.0 as usize] += 12 * w;
+                    }
+                }
+            }
+            inst.for_each_def(|v| stepped[v.0 as usize] = true);
+        }
+    }
+    let ix = PhysLoc::Reg16(PhysReg16::IX);
+    let arrives = |v: VReg| {
+        let origin = source[v.0 as usize].unwrap_or(v);
+        !stepped[v.0 as usize]
+            && !stepped[origin.0 as usize]
+            && func.entry_params.contains(&(origin, ix))
+    };
+    let leaves = |v: VReg| func.vregs[v.0 as usize].class == RegClass::Fixed16(PhysReg16::IX);
+    let apart = |fixed: VReg, v: VReg, w: u64| {
+        let saving = if arrives(fixed) {
+            if save_ix { SAVE_IX_T } else { 0 }
+        } else if leaves(fixed) {
+            0
+        } else {
+            return false;
+        };
+        stepped[v.0 as usize]
+            && func.vregs[v.0 as usize].class == RegClass::Ptr16
+            && prefixes[v.0 as usize] + saving > COPY_IX_T * w
+    };
+    copies
+        .iter()
+        .copied()
+        .filter(|&(a, b, w)| !(apart(a, b, w) || apart(b, a, w)))
+        .collect()
+}
+
 #[inline]
 fn pair_half_role_and_partner(r: PhysReg8) -> Option<(bool, PhysReg8)> {
     match r {
@@ -598,7 +661,8 @@ pub(super) fn color_graph(
     }
 
     // 2. Soft-merge weighted copy edges (heaviest loops first).
-    let mut edges = graph.copy_edges.clone();
+    let copies = copies_outside_ix(func, vcfg, &graph.copy_edges, cfg.save_ix_if_used);
+    let mut edges = copies.clone();
     edges.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
     if !cfg.strategy.coalesce {
         edges.clear();
@@ -805,7 +869,7 @@ pub(super) fn color_graph(
     // `A`-dead cross-bank `Mov8` via `ld a, src; exx; ld dst, a; exx` = 16T/4B rather than
     // `push af; ...; pop af` = 41T/6B).
     let mut copy_aff: Vec<Vec<(usize, u64)>> = vec![Vec::new(); nv];
-    for &(u, v, w) in &graph.copy_edges {
+    for &(u, v, w) in &copies {
         let ru = uf.find(u.0 as usize);
         let rv = uf.find(v.0 as usize);
         if ru != rv {

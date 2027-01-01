@@ -18,6 +18,9 @@ const MAX_SETUP_REACH: usize = 12;
 /// Longest stretch searched for the copies into the fixed operands of an instruction.
 const MAX_OPERAND_SETUP: usize = 32;
 
+/// Instructions that a restore may move down over.
+const MAX_DELAY: usize = 24;
+
 /// Calls in a row that one bracket may span.
 const MAX_JOINED: usize = 8;
 
@@ -317,24 +320,6 @@ fn stays_parked(
             return false;
         }
     }
-    let moves_stack = |i: &VmirInst| match i {
-        VmirInst::SaveAcc(_)
-        | VmirInst::RestoreAcc(_)
-        | VmirInst::Push16(_)
-        | VmirInst::PushByte8(_)
-        | VmirInst::Pop16(_)
-        | VmirInst::PushAf(_)
-        | VmirInst::PopAf(_)
-        | VmirInst::Exx
-        | VmirInst::ExAf
-        | VmirInst::InlineAsm { .. }
-        | VmirInst::VolatileBegin
-        | VmirInst::VolatileEnd => true,
-        VmirInst::Call { target, .. } => {
-            crate::peephole::liveness::is_stack_arg_runtime_helper(target)
-        }
-        _ => false,
-    };
     let reads_parked = |i: &VmirInst| {
         let mut reads = false;
         i.for_each_use(|v| reads |= members.iter().any(|c| c.v == v));
@@ -362,6 +347,93 @@ fn stays_parked(
         i.for_each_def(|v| outlives |= after.contains(v.0 as usize));
         !outlives
     })
+}
+
+/// `true` for instructions that no value may stay parked over, because they use the stack
+/// themselves or may look at it.
+fn moves_stack(inst: &VmirInst) -> bool {
+    match inst {
+        VmirInst::SaveAcc(_)
+        | VmirInst::RestoreAcc(_)
+        | VmirInst::Push16(_)
+        | VmirInst::PushByte8(_)
+        | VmirInst::Pop16(_)
+        | VmirInst::PushAf(_)
+        | VmirInst::PopAf(_)
+        | VmirInst::Exx
+        | VmirInst::ExAf
+        | VmirInst::InlineAsm { .. }
+        | VmirInst::VolatileBegin
+        | VmirInst::VolatileEnd => true,
+        VmirInst::Call { target, .. } => {
+            crate::peephole::liveness::is_stack_arg_runtime_helper(target)
+        }
+        _ => false,
+    }
+}
+
+/// Moves restores down to the next use of their value if a spilled one is read or written on the
+/// way, where the register can serve it. Returns `true` on a change.
+pub(super) fn delay_restores(
+    func: &mut VmirFunction,
+    liveness: &VmirLiveness,
+    spilled: &[VReg],
+) -> bool {
+    let mentions = |i: &VmirInst, set: &[VReg]| {
+        let mut found = false;
+        i.for_each_use(|v| found |= set.contains(&v));
+        i.for_each_def(|v| found |= set.contains(&v));
+        found
+    };
+    let mut changed = false;
+    for (bi, bb) in func.blocks.iter_mut().enumerate() {
+        let mut leaving = liveness.live_out[bi].clone();
+        bb.term.for_each_use(|v| {
+            leaving.insert(v.0 as usize);
+        });
+        let insts = &mut bb.insts;
+        let mut end = insts.len();
+        while let Some(last) = insts[..end].iter().rposition(is_restore) {
+            let others = insts[..last].iter().rev().take_while(|i| is_restore(i));
+            let first = last - others.count();
+            end = first;
+            let group: Vec<VReg> = insts[first..=last]
+                .iter()
+                .filter_map(|i| match i {
+                    VmirInst::RestoreByte(v) | VmirInst::RestoreWord(v) => Some(*v),
+                    _ => None,
+                })
+                .collect();
+            let stops = |i: &VmirInst| {
+                is_restore(i)
+                    || matches!(i, VmirInst::SaveByte(_) | VmirInst::SaveWord(_))
+                    || moves_stack(i)
+                    || mentions(i, &group)
+            };
+            let mut to = insts[last + 1..]
+                .iter()
+                .take(MAX_DELAY)
+                .position(stops)
+                .map_or(insts.len().min(last + 1 + MAX_DELAY), |n| last + 1 + n);
+            // `pop` for a byte overwrites the other half of its pair.
+            while let Some(at) = (last + 1..to).find(|&at| {
+                let mut outlives = false;
+                insts[at].for_each_def(|d| {
+                    outlives |= func.vregs[d.0 as usize].width == VRegWidth::W8
+                        && (leaving.contains(d.0 as usize)
+                            || insts[to..].iter().any(|i| mentions(i, &[d])));
+                });
+                outlives
+            }) {
+                to = at;
+            }
+            if insts[last + 1..to].iter().any(|i| mentions(i, spilled)) {
+                insts[first..to].rotate_left(group.len());
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
 fn is_restore(inst: &VmirInst) -> bool {
@@ -766,5 +838,51 @@ mod tests {
         );
         // Ending between the other save and its restore would cut through that value.
         assert_eq!(join(&separate[..2]).len(), 2);
+    }
+
+    #[test]
+    fn a_restore_waits_while_a_spilled_value_needs_the_register() {
+        for (width_class, delayed) in [(RegClass::Any16, true), (RegClass::Gpr8, false)] {
+            let mut f = VmirFunction::new(0, "delay", "delay");
+            let parked = f.new_vreg(RegClass::Any16);
+            let spilled = f.new_vreg(width_class);
+            let step = if delayed {
+                VmirInst::Inc16 {
+                    dst: spilled,
+                    src: spilled,
+                }
+            } else {
+                // A byte written here and read later may sit in the pair that `pop` fills.
+                VmirInst::Const8 {
+                    dst: spilled,
+                    val: 1,
+                }
+            };
+            let vals = if delayed {
+                vec![]
+            } else {
+                vec![(spilled, PhysLoc::Reg8(PhysReg8::A))]
+            };
+            f.blocks = vec![VmirBlock {
+                id: VBlockId(0),
+                label: None,
+                insts: vec![
+                    VmirInst::SaveWord(parked),
+                    VmirInst::RestoreWord(parked),
+                    step,
+                    VmirInst::Inc16 {
+                        dst: parked,
+                        src: parked,
+                    },
+                ],
+                term: VmirTerm::Ret { cond: None, vals },
+            }];
+            let vcfg = VmirCfg::build(&f);
+            let live = VmirLiveness::compute(&f, &vcfg);
+            assert!(!delay_restores(&mut f, &live, &[]), "nothing to gain");
+            assert_eq!(delay_restores(&mut f, &live, &[spilled]), delayed);
+            let at = f.blocks[0].insts.iter().position(is_restore);
+            assert_eq!(at, Some(if delayed { 2 } else { 1 }));
+        }
     }
 }

@@ -308,7 +308,17 @@ pub(super) fn collapse_local_inplace_rmw_brackets(func: &mut VmirFunction) {
                 rewrite_vreg_uses_in_inst(inst, &repl);
                 rewrite_vreg_def_in_inst(inst, tmp, var);
             }
-            func.vregs[vi].class = merged;
+            // A register that only an argument asks for is the allocator's choice for pointers,
+            // and an index register always is.
+            let by_argument = is16
+                && is_single_reg_pinned(merged)
+                && (is_ind_base[vi]
+                    || matches!(
+                        merged,
+                        RegClass::Fixed16(PhysReg16::IX) | RegClass::Fixed16(PhysReg16::IY)
+                    ));
+            let wide = func.vregs[vi].class.intersect(tmp_eff);
+            func.vregs[vi].class = wide.filter(|_| by_argument).unwrap_or(merged);
             eff[vi] = merged;
             dead[i] = true;
             dead[end] = true;

@@ -76,18 +76,19 @@ pub fn compute_fn_clobbers_with_overrides(
         mask = mask
             .union(fns[i].reg_alloc.used_mask())
             .union(param_clobbers);
+        let unrolls = func.unroll_hints.values().any(|&p| p > 0);
         for bcl in &fns[i].byte_copy_loops {
             mask = mask.union(if bcl.is_u8_cnt {
                 RegMask::B.union(RegMask::DE)
             } else {
                 RegMask::BC.union(RegMask::DE)
             });
-            if !iy_reserved {
+            if !iy_reserved && (func.is_hot || unrolls) {
                 // Unrolled `ldi` Duff's device computes entry jump in `IY` (`jp (iy)`).
                 mask = mask.union(RegMask::IY);
             }
         }
-        if !iy_reserved && func.unroll_hints.values().any(|&p| p > 0) {
+        if !iy_reserved && unrolls {
             // `expand_hot_ldir_to_ldi8` may expand unrolled `ldir` loops using `IY`.
             mask = mask.union(RegMask::IY);
         }
@@ -387,5 +388,40 @@ mod tests {
             "StateDispatch must propagate implementing method's IY clobber: {:?}",
             dirty_clob[drive_i]
         );
+    }
+
+    #[test]
+    fn only_unrolled_byte_copies_clobber_iy() {
+        for (attr, clobbers_iy) in [("", false), ("#[hot]", true)] {
+            let src = format!(
+                r#"
+                {attr}
+                pub fn copy(col: u8, s: &const [u8]) -> u8 {{
+                    let mut c: u8 = col;
+                    let mut i: u16 = 0u16;
+                    while i < s.len() && c < 44u8 {{
+                        let ch: u8 = s[i];
+                        if ch == 0u8 {{ return c; }}
+                        unsafe {{ mem_write_u8(0xF100u16 +% (c as u16), ch) }};
+                        c = c +% 1u8;
+                        i = i +% 1u16;
+                    }}
+                    c
+                }}
+                "#
+            );
+            let mut prog = aun_front::compile_str(0, &src).expect("front");
+            aun_ir::opt::optimize_program(&mut prog);
+            crate::loop_opt::optimize_z80_program(&mut prog, true);
+            let pa = ProgramAnalysis::analyze(&prog);
+            let ci = prog
+                .functions
+                .iter()
+                .position(|f| f.name == "copy")
+                .unwrap();
+            assert!(!pa.fns[ci].byte_copy_loops.is_empty(), "not a copy loop");
+            let clob = compute_fn_clobbers_with_overrides(&prog, &pa.fns, &HashMap::new());
+            assert_eq!(clob[ci].contains(RegMask::IY), clobbers_iy, "{attr}");
+        }
     }
 }

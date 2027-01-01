@@ -1598,3 +1598,42 @@ fn a_zero_for_the_accumulator_stays_above_flags_that_are_still_read() {
         assert_eq!(first, flags_read, "{:#?}", f.blocks[0].insts);
     }
 }
+
+#[test]
+fn an_argument_in_an_index_register_does_not_pin_the_pointer_it_comes_from() {
+    let mut f = VmirFunction::new(0, "arg_ix", "arg_ix");
+    let p = f.new_vreg(RegClass::Ptr16);
+    let tmp = f.new_vreg(RegClass::Ptr16);
+    let byte = f.new_vreg(RegClass::Acc8);
+    f.blocks.push(mk_bb(
+        0,
+        vec![
+            c16(p, 0x8000),
+            VmirInst::Call {
+                target: "takes_ix".into(),
+                args: vec![(p, PhysLoc::Reg16(PhysReg16::IX))],
+                rets: Vec::new(),
+                clobbers: RegMask::A,
+                caller_save: RegMask::NONE,
+            },
+            m16(tmp, p),
+            VmirInst::Inc16 { dst: tmp, src: tmp },
+            m16(p, tmp),
+            VmirInst::LoadInd8 {
+                dst: byte,
+                base: p,
+                disp: 0,
+            },
+        ],
+        ret_void(),
+    ));
+    schedule::collapse_local_inplace_rmw_brackets(&mut f);
+    let insts = &f.blocks[0].insts;
+    assert!(
+        insts
+            .iter()
+            .any(|i| matches!(*i, VmirInst::Inc16 { dst, src } if dst == p && src == p)),
+        "{insts:#?}"
+    );
+    assert_eq!(f.vregs[p.0 as usize].class, RegClass::Ptr16);
+}

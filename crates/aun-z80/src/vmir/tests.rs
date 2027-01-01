@@ -1540,3 +1540,42 @@ fn an_escaping_slot_that_nothing_mentions_takes_no_ram() {
     assert_eq!((offsets[&slots[2]], bytes), (5, 10));
     assert!(!offsets.contains_key(&slots[1]));
 }
+
+#[test]
+fn a_slot_read_through_its_address_shares_no_ram() {
+    let mut f = VmirFunction::new(0, "pointed", "pointed");
+    let [early, late] =
+        ["early", "late"].map(|name| f.new_frame_slot(1, FrameSlotKind::Spill, name, false));
+    let byte = f.new_vreg(RegClass::Acc8);
+    let ptr = f.new_vreg(RegClass::Hl16);
+    let store = |slot| VmirInst::StoreFrame8 {
+        slot,
+        offset: 0,
+        src: byte,
+    };
+    f.blocks = vec![VmirBlock {
+        id: VBlockId(0),
+        label: None,
+        insts: vec![
+            store(early),
+            VmirInst::FrameAddr {
+                dst: ptr,
+                slot: early,
+                offset: 0,
+            },
+            store(late),
+            VmirInst::LoadInd8 {
+                dst: byte,
+                base: ptr,
+                disp: 0,
+            },
+        ],
+        term: VmirTerm::Ret {
+            cond: None,
+            vals: vec![],
+        },
+    }];
+    let (offsets, bytes) = liveness::pack_live_frame_slots(&f);
+    assert_ne!(offsets[&early], offsets[&late]);
+    assert_eq!(bytes, 2);
+}
