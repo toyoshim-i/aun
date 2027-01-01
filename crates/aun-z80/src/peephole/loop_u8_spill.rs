@@ -2009,8 +2009,8 @@ fn keep_outer_hl_cursor_across_columns(
     {
         return;
     }
-    // Find `ld a, (K); add a, inner_count; ld (K), a; ld hl, K` right after `inner_be`,
-    // followed later by `inc hl; dec (hl); jr/jp nz, outer_lbl`.
+    // Find `ld a, (K); add a, inner_count; ld (K), a` right after `inner_be`,
+    // followed later by countdown address setup and `dec (hl); jr/jp nz, outer_lbl`.
     let st0 = inner_be + 1;
     if st0 + 4 >= fn_lines.len()
         || fn_lines[st0].item
@@ -2028,14 +2028,25 @@ fn keep_outer_hl_cursor_across_columns(
                 addr: k_sym.clone(),
                 src: Reg8::A,
             })
-        || fn_lines[st0 + 3].item
-            != LirItem::Inst(LirInst::Ld16Imm {
-                dst: Reg16::HL,
-                val: k_sym.clone(),
-            })
     {
         return;
     }
+    // The countdown address may be materialized directly at the decrement
+    // or derived from the already loaded index address by incrementing HL.
+    let shared_base = fn_lines[st0 + 3].item
+        == LirItem::Inst(LirInst::Ld16Imm {
+            dst: Reg16::HL,
+            val: k_sym.clone(),
+        });
+    let update_end = st0 + 3 + usize::from(shared_base);
+    let counter_setup = if shared_base {
+        LirInst::Inc16(Reg16::HL)
+    } else {
+        LirInst::Ld16Imm {
+            dst: Reg16::HL,
+            val: cnt_sym.clone(),
+        }
+    };
     let Some(outer_be) = ((st0 + 4)..(st0 + 14).min(fn_lines.len())).find(|&k| {
         matches!(
             &fn_lines[k].item,
@@ -2052,13 +2063,13 @@ fn keep_outer_hl_cursor_across_columns(
     }) else {
         return;
     };
-    if outer_be < st0 + 6
-        || fn_lines[outer_be - 2].item != LirItem::Inst(LirInst::Inc16(Reg16::HL))
+    if outer_be < update_end + 2
+        || fn_lines[outer_be - 2].item != LirItem::Inst(counter_setup)
         || fn_lines[outer_be - 1].item != LirItem::Inst(LirInst::Dec8(Op8::HlInd))
     {
         return;
     }
-    // Ensure `K` has no other references in `fn_lines` (exact 5: init_st, rb0, st0, st0+2, st0+3).
+    // Ensure `K` has no other references in `fn_lines` (four direct references and an optional base load).
     let k_refs = fn_lines
         .iter()
         .filter(|l| match &l.item {
@@ -2070,11 +2081,11 @@ fn keep_outer_hl_cursor_across_columns(
             _ => false,
         })
         .count();
-    if k_refs != 5 {
+    if k_refs != 4 + usize::from(shared_base) {
         return;
     }
     // Ensure `HL` is not clobbered between `outer_hdr` and `rb0`, between `rb0 + 6` and `inner_hdr`,
-    // or between `st0 + 4` and `outer_be - 2`, and `LINE_PTR` is not written inside the outer loop.
+    // or between `update_end` and `outer_be - 2`, and `LINE_PTR` is not written inside the outer loop.
     let writes_hl = |k: usize| -> bool {
         matches!(
             &fn_lines[k].item,
@@ -2083,7 +2094,7 @@ fn keep_outer_hl_cursor_across_columns(
     };
     if ((outer_hdr + 1)..rb0).any(writes_hl)
         || ((rb0 + 6)..inner_hdr).any(writes_hl)
-        || ((st0 + 4)..(outer_be - 2)).any(writes_hl)
+        || (update_end..(outer_be - 2)).any(writes_hl)
     {
         return;
     }
@@ -2097,7 +2108,7 @@ fn keep_outer_hl_cursor_across_columns(
         return;
     }
     // Apply rewrite (from highest index to lowest so indices stay valid):
-    // 1. Replace `inc hl; dec (hl)` with `ld a, (K+1); dec a; ld (K+1), a`.
+    // 1. Replace the countdown setup and `dec (hl)` with `ld a, (K+1); dec a; ld (K+1), a`.
     fn_lines.splice(
         (outer_be - 2)..outer_be,
         [
@@ -2112,8 +2123,8 @@ fn keep_outer_hl_cursor_across_columns(
             }),
         ],
     );
-    // 2. Remove `ld a,(K); add a,N; ld (K),a; ld hl,K`.
-    fn_lines.drain(st0..(st0 + 4));
+    // 2. Remove the index update and optional base load.
+    fn_lines.drain(st0..update_end);
     // 3. Remove `ld a,(K); ld l,a; ld h,0; ex de,hl; ld hl,(LINE_PTR); add hl,de`.
     fn_lines.drain(rb0..(rb0 + 6));
     // 4. Insert `ld hl, (LINE_PTR)` right before `outer_hdr`.

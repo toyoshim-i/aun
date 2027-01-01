@@ -1152,7 +1152,7 @@ pub(crate) fn run_vmir_wave_probing(
                 );
                 let mut chosen: Option<VmirCompiledFn> = None;
                 let mut winning_summary: Option<SingleFnSummary> = None;
-                let mut rejected_shadow_legacy: Option<(FnLirCost, Option<SingleFnSummary>)> = None;
+                let mut main_trial = None;
                 match compiled_opt {
                     Ok(Some((compiled, _astats, _sstats))) => {
                         if let Some(cmp) = probe_ref.compare_fn_with_summaries(
@@ -1186,11 +1186,23 @@ pub(crate) fn run_vmir_wave_probing(
                             } else {
                                 should_adopt_vmir_main_only(cmp.legacy, cmp.vmir, goal)
                             };
+                            // A live arithmetic result and carry can force bank switches
+                            // around the ALU. Try keeping both in the main bank before
+                            // accepting that overhead under the default size policy.
+                            if uses_shadow
+                                && opts.release
+                                && (!adopt
+                                    || (goal == OptGoal::Size
+                                        && func.cycle_budget.is_none()
+                                        && scope == ShadowOptIn::Default
+                                        && cmp.vmir.shadow_switches > 0
+                                        && crate::loop_opt::has_arithmetic_carry_branch(func)))
+                            {
+                                main_trial = Some((cmp.legacy, adopt.then_some(cmp.vmir.bytes)));
+                            }
                             if adopt {
                                 chosen = Some(compiled);
                                 winning_summary = cmp.vmir_summary;
-                            } else if uses_shadow && opts.release {
-                                rejected_shadow_legacy = Some((cmp.legacy, cmp.legacy_summary));
                             } else {
                                 winning_summary = cmp.legacy_summary;
                             }
@@ -1229,12 +1241,9 @@ pub(crate) fn run_vmir_wave_probing(
                     }
                     _ => {}
                 }
-                if chosen.is_none()
-                    && let Some((legacy_cost, legacy_summary)) = rejected_shadow_legacy
-                {
+                if let Some((legacy_cost, shadow_bytes)) = main_trial {
                     let mut main_cfg = cfg;
                     main_cfg.allowed_shadow_mask = RegMask::NONE;
-                    winning_summary = legacy_summary;
                     if let Ok(Some((main_compiled, _, _))) =
                         crate::vmir::isel::compile_mir_fn_via_vmir_with_opts(
                             program,
@@ -1254,6 +1263,7 @@ pub(crate) fn run_vmir_wave_probing(
                             Arc::clone(&wave_summaries),
                             need_summary,
                         )
+                        && shadow_bytes.is_none_or(|bytes| main_res.cost.bytes < bytes)
                         && should_adopt_vmir_main_only(legacy_cost, main_res.cost, goal)
                     {
                         chosen = Some(main_compiled);

@@ -1165,7 +1165,8 @@ pub(super) fn simplify_insts_and_branches(func: &mut IrFunction, check_bounds: b
     changed
 }
 
-pub(crate) fn simplify_cfg(func: &mut IrFunction) -> bool {
+/// Fold redundant branches and remove empty or unreachable blocks after MIR rewrites.
+pub fn simplify_cfg(func: &mut IrFunction) -> bool {
     if func.blocks.is_empty() {
         return false;
     }

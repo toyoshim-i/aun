@@ -282,7 +282,21 @@ fn main() {}
 
 #[test]
 fn borrow_loop_keeps_mask_and_stride_in_registers() {
-    let src = r#"
+    for (dashed, init, plot, latch) in [
+        (
+            false,
+            "dy",
+            "BUF[off] = mask;",
+            "if rem == 0u8 { break; } rem = rem -% 1u8;",
+        ),
+        (
+            true,
+            "dy +% 1u8",
+            "if (rem & 4u8) == 0u8 { BUF[off] = mask; }",
+            "rem = rem -% 1u8; if rem == 0u8 { break; }",
+        ),
+    ] {
+        let src = r#"
 target demo : z80 {}
 static mut BUF: [u8; 4096];
 
@@ -293,9 +307,9 @@ pub fn line_borrow(off0: u16, mask0: u8, dx: u8, dy: u8, sy: u16) {
     let mut off: u16 = off0;
     let mut mask: u8 = mask0;
     let mut err: u8 = dy >> 1u8;
-    let mut rem: u8 = dy;
+    let mut rem: u8 = INIT;
     loop {
-        BUF[off] = mask;
+        PLOT
         off = off +% sy;
         let {borrow: u1, e: u8} = err - dx;
         err = e;
@@ -304,62 +318,69 @@ pub fn line_borrow(off0: u16, mask0: u8, dx: u8, dy: u8, sy: u16) {
             mask >|>= 1u8;
             if (mask & 0x80u8) != 0u8 { off = off +% 1u16; }
         }
-        if rem == 0u8 { break; }
-        rem = rem -% 1u8;
+        LATCH
     }
 }
 fn main() {}
-"#;
-    let mut prog = aun_front::compile_str(0, src).unwrap();
-    prog.opt_goal = aun_ir::OptGoal::Size;
-    for no_shadow_regs in [false, true] {
-        let out = aun_z80::compile_z80_with_options(
-            &prog,
-            &[],
-            CompileOptions {
-                no_shadow_regs,
-                ..CompileOptions::release()
-            },
-        )
-        .unwrap();
-        let mut cpu = Z80::new();
-        let start = out.code_origin as usize;
-        cpu.ram[start..start + out.resident_bin.len()].copy_from_slice(&out.resident_bin);
-        for (dx, dy) in [(0u8, 0u8), (5, 13), (17, 19), (240, 255)] {
-            cpu.ram[0xc000..0xd000].fill(0);
-            cpu.ram[0xd000..0xd005].copy_from_slice(&[1, dx, dy, 12, 0]);
-            cpu.call(
-                &mut MockHal::default(),
-                out.symbols["line_borrow"],
-                0,
-                500000,
-            );
-            let mut expected = [0u8; 4096];
-            let (mut off, mut mask, mut err) = (0usize, 1u8, dy >> 1);
-            for _ in 0..=dy {
-                expected[off] = mask;
-                off += 12;
-                let (e, b) = err.overflowing_sub(dx);
-                err = e;
-                if b {
-                    err = err.wrapping_add(dy);
-                    mask = mask.rotate_right(1);
-                    off += usize::from(mask & 128 != 0);
+"#
+        .replace("INIT", init)
+        .replace("PLOT", plot)
+        .replace("LATCH", latch);
+        let mut prog = aun_front::compile_str(0, &src).unwrap();
+        prog.opt_goal = aun_ir::OptGoal::Size;
+        for no_shadow_regs in [false, true] {
+            let out = aun_z80::compile_z80_with_options(
+                &prog,
+                &[],
+                CompileOptions {
+                    no_shadow_regs,
+                    ..CompileOptions::release()
+                },
+            )
+            .unwrap();
+            let mut cpu = Z80::new();
+            let start = out.code_origin as usize;
+            cpu.ram[start..start + out.resident_bin.len()].copy_from_slice(&out.resident_bin);
+            for (dx, dy) in [(0u8, 0u8), (5, 13), (17, 19), (240, 255)] {
+                cpu.ram[0xc000..0xd000].fill(0);
+                cpu.ram[0xd000..0xd005].copy_from_slice(&[1, dx, dy, 12, 0]);
+                cpu.call(
+                    &mut MockHal::default(),
+                    out.symbols["line_borrow"],
+                    0,
+                    500000,
+                );
+                let mut expected = [0u8; 4096];
+                let (mut off, mut mask, mut err) = (0usize, 1u8, dy >> 1);
+                for n in (0..=dy).rev() {
+                    if !dashed || n.wrapping_add(1) & 4 == 0 {
+                        expected[off] = mask;
+                    }
+                    off += 12;
+                    let (e, b) = err.overflowing_sub(dx);
+                    err = e;
+                    if b {
+                        err = err.wrapping_add(dy);
+                        mask = mask.rotate_right(1);
+                        off += usize::from(mask & 128 != 0);
+                    }
                 }
+                assert_eq!(cpu.ram[0xc000..0xd000], expected, "{dx} {dy}");
             }
-            assert_eq!(cpu.ram[0xc000..0xd000], expected, "{dx} {dy}");
+            let body = out
+                .asm_listing
+                .split_once("line_borrow_bb")
+                .unwrap()
+                .1
+                .split_once("    djnz ")
+                .unwrap()
+                .0;
+            assert!(
+                body.contains("    sub ")
+                    && !body.contains("__aun_ram")
+                    && !body.contains("    cp "),
+                "{body}"
+            );
         }
-        let body = out
-            .asm_listing
-            .split_once("line_borrow_bb")
-            .unwrap()
-            .1
-            .split_once("    djnz ")
-            .unwrap()
-            .0;
-        assert!(
-            body.contains("    sub ") && !body.contains("__aun_ram") && !body.contains("    cp "),
-            "{body}"
-        );
     }
 }

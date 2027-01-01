@@ -555,6 +555,58 @@ pub(super) fn schedule_jump_preheader_defs(func: &mut VmirFunction) {
     let (uses, defs) = compute_vreg_use_def_counts(func);
     let is_acc = |v: VReg| is_acc_class_opt(func.vregs[v.0 as usize].class);
 
+    // A predicated store can put a register-only bit test between the
+    // preheader and the accumulator use. Index preferences once per block.
+    let mut first_acc: Vec<_> = func
+        .blocks
+        .iter()
+        .map(|bb| {
+            // A result explicitly copied out to a GPR cannot stay in A
+            // across the carry branch, so do not propagate that preference.
+            if !matches!(
+                bb.term,
+                VmirTerm::CondJump {
+                    cond: Cond::C | Cond::NC,
+                    ..
+                }
+            ) {
+                return None;
+            }
+            if bb.insts.iter().any(|i| {
+                matches!(i, VmirInst::Mov8 { dst, src }
+                    if is_acc(*src) && func.vregs[dst.0 as usize].class == RegClass::Gpr8)
+            }) {
+                return None;
+            }
+            bb.insts.iter().find_map(|i| {
+                if let VmirInst::Mov8 { dst, src } = *i
+                    && is_acc(dst)
+                    && func.vregs[src.0 as usize].class == RegClass::Any8
+                {
+                    Some(src)
+                } else {
+                    None
+                }
+            })
+        })
+        .collect();
+    // Propagate the nearest preference backwards across control flow. This
+    // only ranks local scheduling candidates; no definition crosses an edge.
+    // Each block enters the queue at most once.
+    let cfg = crate::vmir::liveness::VmirCfg::build(func);
+    let mut queue: std::collections::VecDeque<_> = first_acc
+        .iter()
+        .enumerate()
+        .filter_map(|(i, v)| v.map(|_| i))
+        .collect();
+    while let Some(i) = queue.pop_front() {
+        for &pred in &cfg.preds[i] {
+            if first_acc[pred].is_none() {
+                first_acc[pred] = first_acc[i];
+                queue.push_back(pred);
+            }
+        }
+    }
     for bi in 0..func.blocks.len() {
         let VmirTerm::Jump(target_id) = func.blocks[bi].term else {
             continue;
@@ -581,6 +633,11 @@ pub(super) fn schedule_jump_preheader_defs(func: &mut VmirFunction) {
             {
                 acc_preferred.push(src);
             }
+        }
+        if acc_preferred.is_empty()
+            && let Some(v) = first_acc[tbi]
+        {
+            acc_preferred.push(v);
         }
         if acc_preferred.is_empty() {
             continue;

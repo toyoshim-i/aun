@@ -50,12 +50,55 @@ pub(crate) fn optimize_z80_specific_mir(program: &mut IrProgram, is_release: boo
             );
         }
         colocate_div_rem(func);
-        promote_multi_use_ssa_to_slots(func, &fn_ret_tys, &ext_ret_tys);
+        let promoted = promote_multi_use_ssa_to_slots(func, &fn_ret_tys, &ext_ret_tys);
         rematerialize_cross_block_local_loads(func);
+        // Slot promotion can reintroduce a copy on a loop backedge. Coalesce
+        // it before selecting DJNZ and thread the now-empty edge to the header.
+        if promoted && has_arithmetic_carry_branch(func) && coalesce_phi_copies(func) {
+            aun_ir::opt::simplify_cfg(func);
+        }
         // Re-colocate `(Div, Rem)` pairs separated by `StoreLocal`/`LoadLocal` inserted
         // during slot promotion or cross-block rematerialization (#562).
         colocate_div_rem(func);
     });
+}
+
+/// A reused arithmetic flag ties up A across the branch. Keep the loop
+/// counter eligible for B so its zero test does not need A as well.
+pub(crate) fn has_arithmetic_carry_branch(func: &IrFunction) -> bool {
+    func.blocks.iter().any(|bb| {
+        let Terminator::Branch { cond, .. } = bb.term else {
+            return false;
+        };
+        let Some(IrInst::BinOp {
+            dst,
+            op: IrBinOp::Lt | IrBinOp::Ge,
+            lhs,
+            rhs,
+            ty: IrType::Int(IntType::U8),
+            ..
+        }) = bb.insts.last()
+        else {
+            return false;
+        };
+        *dst == cond
+            && bb.insts.iter().any(|inst| match inst {
+                IrInst::BinOp {
+                    op: IrBinOp::Sub,
+                    lhs: x,
+                    rhs: y,
+                    ..
+                } => (lhs, rhs) == (x, y),
+                IrInst::BinOp {
+                    op: IrBinOp::Add,
+                    dst: sum,
+                    lhs: x,
+                    rhs: y,
+                    ..
+                } => lhs == sum && (rhs == x || rhs == y),
+                _ => false,
+            })
+    })
 }
 
 /// Entry point for all Z80 pre-codegen MIR optimizations: common group first, then Z80-configured.

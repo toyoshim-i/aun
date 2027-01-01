@@ -1119,7 +1119,14 @@ fn optimize_chunk_intra(
     let (lines, _) = mem_rmw::fold_mem_inc_dec_to_hl(&lines);
     let (lines, _) = static_copy::coalesce_adjacent_static_copies(&lines);
     let lines = size_rules::fold_adjacent_hl_sym_addrs_final(&lines);
-    let (lines, _) = size_peep::share_hl_static_base(&lines);
+    // In indexed loops HL can be used as a second cursor. Keep private
+    // spill addresses explicit until loop promotion has seen
+    // the loads on the exit edge. An HL walk hides store/reload pairs.
+    let lines = if intra_feat.has_index_reg && intra_feat.has_backedge {
+        lines
+    } else {
+        size_peep::share_hl_static_base(&lines).0
+    };
     let (lines, _) = mem_rmw::fold_mem_inc_dec_to_hl(&lines);
     let (lines, _) = push_af_elim::eliminate_push_pop_af_via_hl_or_reg(&lines, no_bc_fns);
     let (lines, _) = opt_wave::walk_ram_arg_loads_via_hl(&lines);
@@ -1183,6 +1190,9 @@ fn optimize_chunk_inter(
         lines = loop_cursor_cold::promote_djnz_cursor_with_cold_flush(&lines, fn_private_ranges);
         lines = loop_bresenham::keep_multiblock_djnz_cursor_in_hl(&lines, fn_private_ranges, true);
         lines = loop_cursor_cold::keep_djnz_scan_ptr_in_hl_with_cold_arm(&lines, fn_private_ranges);
+    }
+    if feat.has_index_reg && feat.has_backedge {
+        lines = size_peep::share_hl_static_base(&lines).0;
     }
     let (lines, _) = index_copy::fold_bc_to_de_hl_arith(&lines);
     let mut lines = late_peep::run_late_peep_folds_with_priv(&lines, fn_private_ranges);

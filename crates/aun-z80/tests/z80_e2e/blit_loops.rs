@@ -606,53 +606,56 @@ pub fn main() {
     r2p_put_line(0u16, &line, &mut rows, 1u8, false);
 }
 "#;
-    let prog = aun_front::compile_str(0, src).expect("front #786");
-    let out = aun_z80::compile_z80_with_options(
-        &prog,
-        &[],
-        CompileOptions {
-            code_origin: 0x0100,
-            ram_base: 0xC000,
-            ..CompileOptions::release()
-        },
-    )
-    .expect("z80 #786");
-    assert!(
+    let mut prog = aun_front::compile_str(0, src).expect("front #786");
+    for goal in [aun_ir::OptGoal::Speed, aun_ir::OptGoal::Size] {
+        prog.opt_goal = goal;
+        let out = aun_z80::compile_z80_with_options(
+            &prog,
+            &[],
+            CompileOptions {
+                code_origin: 0x0100,
+                ram_base: 0xC000,
+                ..CompileOptions::release()
+            },
+        )
+        .expect("z80 #786");
+        assert!(
         out.asm_listing.contains(
             "ld a, (hl)\n    inc hl\n    rrca\n    rl e\n    rrca\n    rl e\n    rrca\n    rl d\n    rrca\n    rl d\n    rrca\n    rl c\n    rrca\n    rl c"
         ),
         "issue #786: swap=true copy must use 98T hl-cursor rrca/rl deinterleave:\n{}",
         out.asm_listing
     );
-    assert!(
-        !out.asm_listing.contains("and 0x2A") && !out.asm_listing.contains("and 0x15"),
-        "issue #786: swap=true copy must not emit old mask/shift swap:\n{}",
-        out.asm_listing
-    );
-    assert!(
-        !out.asm_listing
-            .contains("r2p_put_line__spec_0_bb2:\n    ld c, 0x00\n    ld a, (")
-            && !out
-                .asm_listing
-                .contains("r2p_put_line__spec_1_bb2:\n    ld c, 0x00\n    ld a, ("),
-        "issue #786: outer column loop must keep hl cursor instead of rebuilding line + k:\n{}",
-        out.asm_listing
-    );
-    let mut cpu = Z80::new();
-    let mut hal = MockHal::default();
-    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
-        .copy_from_slice(&out.resident_bin);
-    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 500_000);
-    // Col 0 (overwritten by swap=false): tokens 0xE7, 0x9C, 0x72, 0x09 (unmasked b = (b<<2)|(t>>4))
-    // b: 0x0E -> 0x39 -> 0xE7 -> 0x9C (wait: let's compute exact: b0=0x0E, b1=(0x38|0x09)=0x39, b2=(0xE4|0x07)=0xE7, b3=(0x9C|0x00)=0x9C)
-    assert_eq!(cpu.ram[out.symbols["OUT_B"] as usize], 0x9C);
-    assert_eq!(cpu.ram[out.symbols["OUT_R"] as usize], 0x72);
-    assert_eq!(cpu.ram[out.symbols["OUT_G"] as usize], 0xC9);
-    // Col 1 (from swap=true): tokens 0x2A, 0x15, 0x3F, 0xC0 -> swapped 0x15, 0x2A, 0x3F, 0x00
-    // b = 01_10_11_00 = 0x6C, r = 01_10_11_00 = 0x6C, g = 01_10_11_00 = 0x6C
-    assert_eq!(cpu.ram[out.symbols["OUT_B"] as usize + 1], 0x6C);
-    assert_eq!(cpu.ram[out.symbols["OUT_R"] as usize + 1], 0x6C);
-    assert_eq!(cpu.ram[out.symbols["OUT_G"] as usize + 1], 0x6C);
+        assert!(
+            !out.asm_listing.contains("and 0x2A") && !out.asm_listing.contains("and 0x15"),
+            "issue #786: swap=true copy must not emit old mask/shift swap:\n{}",
+            out.asm_listing
+        );
+        assert!(
+            !out.asm_listing
+                .contains("r2p_put_line__spec_0_bb2:\n    ld c, 0x00\n    ld a, (")
+                && !out
+                    .asm_listing
+                    .contains("r2p_put_line__spec_1_bb2:\n    ld c, 0x00\n    ld a, ("),
+            "issue #786: outer column loop must keep hl cursor instead of rebuilding line + k:\n{}",
+            out.asm_listing
+        );
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        cpu.call(&mut hal, out.symbols["__aun_start"], 0, 500_000);
+        // Col 0 (overwritten by swap=false): tokens 0xE7, 0x9C, 0x72, 0x09 (unmasked b = (b<<2)|(t>>4))
+        // b: 0x0E -> 0x39 -> 0xE7 -> 0x9C (wait: let's compute exact: b0=0x0E, b1=(0x38|0x09)=0x39, b2=(0xE4|0x07)=0xE7, b3=(0x9C|0x00)=0x9C)
+        assert_eq!(cpu.ram[out.symbols["OUT_B"] as usize], 0x9C);
+        assert_eq!(cpu.ram[out.symbols["OUT_R"] as usize], 0x72);
+        assert_eq!(cpu.ram[out.symbols["OUT_G"] as usize], 0xC9);
+        // Col 1 (from swap=true): tokens 0x2A, 0x15, 0x3F, 0xC0 -> swapped 0x15, 0x2A, 0x3F, 0x00
+        // b = 01_10_11_00 = 0x6C, r = 01_10_11_00 = 0x6C, g = 01_10_11_00 = 0x6C
+        assert_eq!(cpu.ram[out.symbols["OUT_B"] as usize + 1], 0x6C);
+        assert_eq!(cpu.ram[out.symbols["OUT_R"] as usize + 1], 0x6C);
+        assert_eq!(cpu.ram[out.symbols["OUT_G"] as usize + 1], 0x6C);
+    }
 }
 
 #[test]
