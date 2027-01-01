@@ -1659,6 +1659,13 @@ pub(super) fn color_graph(
                     // When `rp` is not colored yet, align `rhi` to a high half (`B`/`D`/`H`) and
                     // `rlo` to the matching low half (`C`/`E`/`L`) so `pair_legality_ok` never
                     // rejects the natural 16-bit pair due to reversed `(E, D)` assignment.
+                    // A half also speaks for a pair that is cheaper to load or store in `HL`.
+                    if hl_mem16_w[rp] > 0
+                        && !root_forbidden[rp].intersects(RegMask::HL)
+                        && ((r == rhi && cr == PhysReg8::H) || (r == rlo && cr == PhysReg8::L))
+                    {
+                        score += (hl_mem16_w[rp].min(1000) as i64) * 25;
+                    }
                     if r == rhi {
                         if let Some(PhysLoc::Reg8(sib)) = root_color[rlo]
                             && let Some((sib_hi, partner)) = pair_half_role_and_partner(sib)

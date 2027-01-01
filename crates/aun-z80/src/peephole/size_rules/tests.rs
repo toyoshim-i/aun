@@ -1141,3 +1141,19 @@ caller:
         "Rule 5b must NOT strip push/pop around @stack_args call:\n{got_sa}"
     );
 }
+
+#[test]
+fn a_pair_restored_twice_is_saved_once() {
+    for (stack_args, pushes) in [("", 1), (" @stack_args", 2)] {
+        let asm = format!(
+            "foo:\npush bc\nld a, c\npush bc\ncall f1 ; @uses=a{stack_args}\npop bc\nld e, a\npop bc\nret ; @live=a,bc"
+        );
+        let buf = LineBuffer::from(LirLine::parse_legacy_lines(
+            &asm.lines().map(String::from).collect::<Vec<_>>(),
+        ));
+        let (out, _) = coalesce_pop_push_pairs(&buf);
+        let text = LirLine::into_legacy_lines(out.to_vec()).join("\n");
+        assert_eq!(text.matches("push bc").count(), pushes, "{text}");
+        assert_eq!(text.matches("pop bc").count(), pushes, "{text}");
+    }
+}

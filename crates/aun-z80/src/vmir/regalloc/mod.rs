@@ -11,6 +11,7 @@
 
 mod bank_plan;
 mod color;
+mod loop_hoist;
 mod near_fields;
 mod normalize;
 mod promote;
@@ -218,15 +219,21 @@ impl RegAllocConfig {
                 s.yield_to_pairs = !s.yield_to_pairs;
                 pressure
             }
-            _ => {
+            10 => {
                 s.keep_index_arguments = !s.keep_index_arguments;
                 stats.uses_index_regs
+            }
+            // `IX` may hold an argument or another pointer that is worth its cost.
+            _ => {
+                c.reserved_iy = true;
+                c.save_iy_if_used = false;
+                stats.saves_iy && !self.reserved_ix
             }
         };
         useful.then_some(c)
     }
 
-    pub(crate) const NEIGHBORS: usize = 11;
+    pub(crate) const NEIGHBORS: usize = 12;
 }
 
 /// Diagnostic counters reported by [`allocate_vregs`].
@@ -243,6 +250,7 @@ pub struct RegAllocStats {
     /// Rounds that parked values on the stack around calls.
     pub stack_splits: u32,
     pub uses_index_regs: bool,
+    pub saves_iy: bool,
 }
 
 /// Runs unified register allocation on `func`, mutating it in-place (two-address normalization,
@@ -317,6 +325,7 @@ pub fn allocate_vregs(
         if spilled.is_empty() {
             trim_unused_call_caller_saves(func, &vcfg, &liveness, &coloring);
             func.allocated = coloring;
+            stack_split::check_other_halves(func, &vcfg)?;
             stats.eliminated_moves = eliminate_redundant_moves(func);
             refine::read_copied_originals(func, &vcfg);
             refine::drop_dead_writes(func, &vcfg);
@@ -328,6 +337,7 @@ pub fn allocate_vregs(
             refine::drop_dead_writes(func, &vcfg);
             promote::promote_private_spills(func, cfg.allowed_shadow_mask);
             promote::stack_private_spills(func);
+            loop_hoist::hoist_reloads(func, &vcfg);
             stats.shadow_assigned = func
                 .allocated
                 .values()
@@ -349,6 +359,7 @@ pub fn allocate_vregs(
             } else {
                 func.save_iy = false;
             }
+            stats.saves_iy = func.save_iy;
             if let Err(errs) = verify::verify_vmir(func, true) {
                 return Err(format!(
                     "post-regalloc VMIR verification failed for `{}`:\n{}",

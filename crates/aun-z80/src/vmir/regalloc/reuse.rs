@@ -382,6 +382,28 @@ fn tracked_memory(func: &VmirFunction) -> Vec<SymExpr> {
     out
 }
 
+/// Frame slots that only the loads and stores of this activation touch.
+pub(super) fn private_slots(func: &VmirFunction) -> Vec<bool> {
+    // `addr_taken` also marks slots that merely have a fixed home, such as parameters in memory.
+    // Callers write those, possibly from within a call made here.
+    let mut calls = false;
+    let mut pinned = vec![false; func.frame_slots.len()];
+    for inst in func.blocks.iter().flat_map(|b| &b.insts) {
+        match inst {
+            VmirInst::Call { .. } | VmirInst::CallInd { .. } | VmirInst::InlineAsm { .. } => {
+                calls = true;
+            }
+            VmirInst::FrameAddr { slot, .. } => pinned[slot.0 as usize] = true,
+            _ => {}
+        }
+    }
+    func.frame_slots
+        .iter()
+        .zip(pinned)
+        .map(|(s, pinned)| !s.addr_taken || !calls && !pinned)
+        .collect()
+}
+
 /// Drops reloads, constants, copies and stores whose destination already has the value, and
 /// turns reloads into copies when another register has it.
 pub(super) fn reuse_held_values(func: &mut VmirFunction, vcfg: &VmirCfg) {
@@ -389,8 +411,9 @@ pub(super) fn reuse_held_values(func: &mut VmirFunction, vcfg: &VmirCfg) {
     let slots = func
         .frame_slots
         .iter()
-        .map(|s| {
-            let fits = !s.addr_taken && places + s.size as usize <= REG_BYTES + MAX_SLOT_BYTES;
+        .zip(private_slots(func))
+        .map(|(s, private)| {
+            let fits = private && places + s.size as usize <= REG_BYTES + MAX_SLOT_BYTES;
             fits.then(|| {
                 let first = places;
                 places += s.size as usize;
@@ -508,7 +531,7 @@ enum Edit {
     Copy(PhysLoc),
     /// Only this half of the pair differs.
     Half(PhysReg8, u8),
-    /// This register holds the immediate operand.
+    /// This register holds the operand.
     Operand(PhysReg8),
 }
 
@@ -554,6 +577,16 @@ impl Reuse<'_> {
                     .holder_of(k, at)
                     .filter(|&r| r != PhysReg8::A)
                     .map(Edit::Operand);
+            }
+            // `srl a` rather than `ld a,h; srl a` when `A` already equals `H`.
+            VmirInst::Shift8 { dst, src, .. }
+            | VmirInst::Inc8 { dst, src }
+            | VmirInst::Dec8 { dst, src } => {
+                let (d, s) = (self.bytes(dst)?.0, self.bytes(src)?.0);
+                let PhysLoc::Reg8(r) = *self.func.allocated.get(&dst)? else {
+                    return None;
+                };
+                return (d != s && at[d] == at[s]).then_some(Edit::Operand(r));
             }
             VmirInst::PairSplit { hi, lo, src } => {
                 let (l, h) = self.bytes(src)?;
@@ -639,6 +672,9 @@ fn apply(func: &mut VmirFunction, edits: Vec<(usize, usize, Edit)>) {
                     VmirInst::StoreInd8 { src: rhs, .. } | VmirInst::Alu8 { rhs, .. } => {
                         *rhs = VOp8::VReg(v);
                     }
+                    VmirInst::Shift8 { src, .. }
+                    | VmirInst::Inc8 { src, .. }
+                    | VmirInst::Dec8 { src, .. } => *src = v,
                     _ => {}
                 }
             }

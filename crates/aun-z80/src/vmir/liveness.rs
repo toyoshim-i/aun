@@ -2,7 +2,8 @@
 //! interference/affinity graph, and post-allocation frame-slot interval analysis for [`VmirFunction`].
 
 use super::*;
-use std::collections::{HashMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 /// Compact dense bitset over `0..n` for deterministic $O(N/64)$ liveness and interference ops.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +111,16 @@ impl Iterator for BitWordIter {
     }
 }
 
+/// Blocks of one natural loop.
+#[derive(Debug, Clone)]
+pub struct NatLoop {
+    pub header: usize,
+    /// Nesting depth of the header; outermost loops have depth 1.
+    pub depth: u32,
+    pub body: Vec<usize>,
+    pub in_loop: Vec<bool>,
+}
+
 /// Control-flow graph, dominator tree, and natural loop nesting depths of a [`VmirFunction`].
 #[derive(Debug, Clone)]
 pub struct VmirCfg {
@@ -122,6 +133,8 @@ pub struct VmirCfg {
     pub idom: Vec<Option<usize>>,
     /// Natural loop nesting depth per block index.
     pub loop_depth: Vec<u32>,
+    /// Natural loops, innermost first.
+    pub loops: Vec<NatLoop>,
 }
 
 impl VmirCfg {
@@ -229,7 +242,7 @@ impl VmirCfg {
         };
 
         // Group back-edges by header so multi-latch loops increment depth once per loop.
-        let mut header_latches: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut header_latches: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for &u in &rpo {
             for &h in &succs[u] {
                 if dominates(h, u) {
@@ -239,6 +252,7 @@ impl VmirCfg {
         }
 
         let mut loop_depth = vec![0u32; n];
+        let mut loops = Vec::with_capacity(header_latches.len());
         for (h, latches) in header_latches {
             let mut in_loop = vec![false; n];
             in_loop[h] = true;
@@ -257,12 +271,21 @@ impl VmirCfg {
                     }
                 }
             }
-            for (bi, &flag) in in_loop.iter().enumerate() {
-                if flag {
-                    loop_depth[bi] = loop_depth[bi].saturating_add(1);
-                }
+            let body: Vec<usize> = (0..n).filter(|&b| in_loop[b]).collect();
+            for &bi in &body {
+                loop_depth[bi] = loop_depth[bi].saturating_add(1);
             }
+            loops.push(NatLoop {
+                header: h,
+                depth: 0,
+                body,
+                in_loop,
+            });
         }
+        for lp in &mut loops {
+            lp.depth = loop_depth[lp.header];
+        }
+        loops.sort_by_key(|lp| (Reverse(lp.depth), lp.header));
 
         Self {
             block_idx,
@@ -271,7 +294,18 @@ impl VmirCfg {
             rpo,
             idom,
             loop_depth,
+            loops,
         }
+    }
+
+    /// The only reachable block outside `lp` that branches to its header.
+    pub fn outside_pred(&self, lp: &NatLoop) -> Option<usize> {
+        let mut outside = self.preds[lp.header]
+            .iter()
+            .copied()
+            .filter(|&p| !lp.in_loop[p] && self.idom[p].is_some());
+        let first = outside.next()?;
+        outside.next().is_none().then_some(first)
     }
 
     pub fn block_weight(&self, bi: usize) -> u64 {

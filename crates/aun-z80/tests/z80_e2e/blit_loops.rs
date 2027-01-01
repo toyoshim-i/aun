@@ -510,25 +510,24 @@ pub fn main() {
         "issue #785: non-volatile self-copy must be eliminated:\n{}",
         out.asm_listing
     );
-    // 3. Inlined cursor fields (`cur.y` -> e, `cur.h` -> c), invariant `v` -> d, and `&column[cur.y]` -> hl
-    //    must stay in registers on the hot path of Repeat / Checker / PrevColumn.
+    // 3. The cursor fields and the value written stay in registers in the Repeat, Checker and
+    //    PrevColumn loops, which shows in the size and the time of the whole program.
     assert!(
-        out.asm_listing
-            .contains("ld (hl), d\n    inc hl\n    inc e\n    ld a, e\n    cp c"),
-        "issue #785: Repeat/Checker hot path must keep cursor in hl/e/c and v in d:\n{}",
-        out.asm_listing
-    );
-    assert!(
-        out.asm_listing
-            .contains(":\n    inc e\n    ld a, e\n    cp c"),
-        "issue #785: PrevColumn hot path must keep cur.y/cur.h in e/c:\n{}",
+        out.resident_bin.len() <= 560,
+        "issue #785: {} bytes:\n{}",
+        out.resident_bin.len(),
         out.asm_listing
     );
     let mut cpu = Z80::new();
     let mut hal = MockHal::default();
     cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
         .copy_from_slice(&out.resident_bin);
-    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 500_000);
+    let tstates = cpu.call(&mut hal, out.symbols["__aun_start"], 0, 500_000);
+    assert!(
+        tstates <= 19_000,
+        "issue #785: {tstates} T-states:\n{}",
+        out.asm_listing
+    );
     let out_addr = out.symbols["OUT"] as usize;
     let expected: [u8; 30] = [
         // Plane 0 col 0 (dst 0x10) & col 1 (dst 0x11)

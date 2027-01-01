@@ -73,6 +73,14 @@ pub(in crate::peephole) fn coalesce_pop_push_pairs(buf: &LineBuffer) -> (LineBuf
                     continue;
                 }
             };
+            if let Some(push) = restored_twice(&lines, &deleted, i, reg) {
+                deleted[push] = true;
+                deleted[i] = true;
+                pass_changed = true;
+                any_changed = true;
+                i += 1;
+                continue;
+            }
             let reg_bits = RegSet::r16(reg);
             let sp_bits = RegSet::r16(Reg16::SP);
             let reads_popped_flags =
@@ -205,4 +213,59 @@ pub(in crate::peephole) fn coalesce_pop_push_pairs(buf: &LineBuffer) -> (LineBuf
     }
 
     (LineBuffer::from(lines), any_changed)
+}
+
+/// For `push rr; <call>; pop rr; ..; pop rr`, the push that belongs to the first `pop rr` at `pop`.
+/// When nothing reads `rr` before the second one, neither instruction does anything.
+fn restored_twice(lines: &[LirLine], deleted: &[bool], pop: usize, reg: Reg16) -> Option<usize> {
+    let plain =
+        |l: &LirLine| !l.inline_asm && !l.annotations.barrier && l.annotations.region.is_none();
+    let reg_bits = RegSet::r16(reg);
+    let overwritten = (pop + 1..lines.len())
+        .filter(|&k| !deleted[k])
+        .find_map(|k| match &lines[k].item {
+            LirItem::Comment(_) | LirItem::Blank => None,
+            LirItem::Inst(LirInst::Pop(r)) if plain(&lines[k]) && *r == reg => Some(true),
+            LirItem::Inst(inst) if plain(&lines[k]) => {
+                let eff = inst.effects();
+                let reads = eff.is_reg_opaque()
+                    || eff.flow != ControlFlow::Next
+                    || eff.reads.intersects(reg_bits)
+                    || (reg == Reg16::AF && eff.flags_read != FlagSet::NONE);
+                reads.then_some(false)
+            }
+            _ => Some(false),
+        });
+    if overwritten != Some(true) {
+        return None;
+    }
+    let sp_bits = RegSet::r16(Reg16::SP);
+    let mut depth = 0usize;
+    for k in (0..pop).rev().filter(|&k| !deleted[k]) {
+        if !plain(&lines[k]) {
+            return None;
+        }
+        match &lines[k].item {
+            LirItem::Comment(_) | LirItem::Blank => {}
+            LirItem::Inst(LirInst::Pop(_)) => depth += 1,
+            LirItem::Inst(LirInst::Push(r)) if depth == 0 => return (*r == reg).then_some(k),
+            LirItem::Inst(LirInst::Push(_)) => depth -= 1,
+            LirItem::Inst(LirInst::Call { target, cond: None })
+                if !lines[k].annotations.stack_args
+                    && !crate::peephole::liveness::is_stack_arg_runtime_helper(target) => {}
+            LirItem::Inst(inst) => {
+                let eff = inst.effects();
+                if eff.is_reg_opaque()
+                    || eff.flow != ControlFlow::Next
+                    || eff.stack != StackEffect::Adjust(0)
+                    || eff.reads.intersects(sp_bits)
+                    || eff.writes.intersects(sp_bits)
+                {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
 }

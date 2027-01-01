@@ -215,8 +215,8 @@ fn z80_e2e_issue74_second_struct_ptr_in_iy_loop_and_cross_block() {
 
     let hit_body = slice_fn("check_target_hit");
     assert!(
-        hit_body.contains("push iy") && hit_body.contains("(iy +"),
-        "check_target_hit must keep TARGETS[ti] in IY across branches:\n{hit_body}"
+        hit_body.matches(", TARGETS").count() == 1,
+        "check_target_hit must keep &TARGETS[ti] in a register across branches:\n{hit_body}"
     );
 
     // Execute both functions on Z80 emulator to verify exact semantics.

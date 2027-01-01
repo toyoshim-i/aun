@@ -326,6 +326,10 @@ fn stays_parked(
     })
 }
 
+fn is_restore(inst: &VmirInst) -> bool {
+    matches!(inst, VmirInst::RestoreByte(_) | VmirInst::RestoreWord(_))
+}
+
 fn candidates(
     func: &VmirFunction,
     vcfg: &VmirCfg,
@@ -349,13 +353,19 @@ fn candidates(
             live.insert(v.0 as usize);
         });
         for (ii, inst) in bb.insts.iter().enumerate().rev() {
-            let after = live.clone();
+            let mut after = live.clone();
             inst.for_each_def(|v| {
                 live.remove(v.0 as usize);
             });
             if inst.extra_clobbers() != RegMask::NONE {
                 let crossing: Vec<usize> = live.iter().filter(|&v| wanted.contains(v)).collect();
                 if !crossing.is_empty() {
+                    // Values that earlier rounds parked come back right behind the call.
+                    for i in bb.insts[ii + 1..].iter().take_while(|i| is_restore(i)) {
+                        i.for_each_def(|v| {
+                            after.insert(v.0 as usize);
+                        });
+                    }
                     let region = call_region(func, vcfg, &flags, bi, ii, &after);
                     if let Some(Some(r)) = &region {
                         live_after.insert((r.bi, r.end), after);
@@ -493,7 +503,7 @@ fn call_region(
     }
     let restores = insts[end + 1..]
         .iter()
-        .take_while(|i| matches!(i, VmirInst::RestoreByte(_) | VmirInst::RestoreWord(_)))
+        .take_while(|i| is_restore(i))
         .count();
     if restores < skip {
         return None;
@@ -553,4 +563,124 @@ fn bracketable(insts: &[VmirInst], start: usize, end: usize, live_after: &BitSet
         )
     });
     (!matches!(pushed, Some(VmirInst::Push16(_) | VmirInst::PushByte8(_)))).then_some(skip)
+}
+
+/// Rejects an allocation in which `pop` for a parked byte brings back an old value of the other
+/// half of its pair although a newer one is still needed.
+pub(super) fn check_other_halves(func: &VmirFunction, vcfg: &VmirCfg) -> Result<(), String> {
+    let parks = |i: &VmirInst| matches!(i, VmirInst::SaveByte(_));
+    if !func.blocks.iter().flat_map(|bb| &bb.insts).any(parks) {
+        return Ok(());
+    }
+    let live_out = crate::vmir::liveness::compute_phys_reg_liveness(func, vcfg);
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        if !bb.insts.iter().any(parks) {
+            continue;
+        }
+        let live = refine::live_after(func, bi, live_out[bi]);
+        // Which write produced the current content of each register of `HALVES`.
+        let mut content = [0usize; HALVES.len()];
+        let mut saved = Vec::new();
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            let (_, written) = crate::vmir::liveness::inst_phys_rw(func, inst);
+            let before = content;
+            // Coalesced copies leave the register as it is; other copies pass the content on.
+            let copied = |k: usize| {
+                let loc = |v: VReg| func.allocated.get(&v).copied();
+                let (d, s) = match *inst {
+                    VmirInst::Mov8 { dst, src } | VmirInst::Mov16 { dst, src } => {
+                        (loc(dst)?, loc(src)?)
+                    }
+                    _ => return None,
+                };
+                if d == s {
+                    return Some(before[k]);
+                }
+                let from = HALVES.iter().position(|&r| s == PhysLoc::Reg8(r))?;
+                (d == PhysLoc::Reg8(HALVES[k])).then_some(before[from])
+            };
+            for (k, r) in HALVES.iter().enumerate() {
+                if written.intersects(r.mask()) {
+                    content[k] = copied(k).unwrap_or(ii + 1);
+                }
+            }
+            match inst {
+                VmirInst::SaveByte(_) | VmirInst::SaveWord(_) | VmirInst::SaveAcc(_) => {
+                    saved.push(before);
+                }
+                VmirInst::RestoreByte(v) => {
+                    let Some(then) = saved.pop() else { continue };
+                    let Some(k) = HALVES
+                        .iter()
+                        .position(|&r| func.allocated.get(v) == Some(&PhysLoc::Reg8(r)))
+                    else {
+                        continue;
+                    };
+                    let other = k ^ 1;
+                    if before[other] != then[other] && live[ii].0.intersects(HALVES[other].mask()) {
+                        return Err(format!(
+                            "VMIR stack restore of {v:?} loses {:?} in `{}`",
+                            HALVES[other], func.name
+                        ));
+                    }
+                    (content[k], content[other]) = (then[k], then[other]);
+                }
+                VmirInst::RestoreWord(v) => {
+                    let Some(then) = saved.pop() else { continue };
+                    for (k, r) in HALVES.iter().enumerate() {
+                        if func
+                            .allocated
+                            .get(v)
+                            .is_some_and(|l| l.mask().intersects(r.mask()))
+                        {
+                            content[k] = then[k];
+                        }
+                    }
+                }
+                VmirInst::RestoreAcc(_) => {
+                    saved.pop();
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_restored_byte_must_not_bring_back_the_old_other_half() {
+        for (inside, ok) in [(false, true), (true, false)] {
+            let mut f = VmirFunction::new(0, "halves", "halves");
+            let d = f.new_vreg(RegClass::Gpr8);
+            let e = f.new_vreg(RegClass::Gpr8);
+            f.allocated.insert(d, PhysLoc::Reg8(PhysReg8::D));
+            f.allocated.insert(e, PhysLoc::Reg8(PhysReg8::E));
+            let mut insts = vec![
+                VmirInst::Const8 { dst: d, val: 1 },
+                VmirInst::SaveByte(d),
+                VmirInst::SaveByte(e),
+                VmirInst::RestoreByte(e),
+                VmirInst::RestoreByte(d),
+            ];
+            insts.insert(1 + usize::from(inside), VmirInst::Const8 { dst: e, val: 2 });
+            f.blocks = vec![VmirBlock {
+                id: VBlockId(0),
+                label: None,
+                insts,
+                term: VmirTerm::Ret {
+                    cond: None,
+                    vals: vec![
+                        (d, PhysLoc::Reg8(PhysReg8::D)),
+                        (e, PhysLoc::Reg8(PhysReg8::E)),
+                    ],
+                },
+            }];
+            let vcfg = VmirCfg::build(&f);
+            assert_eq!(check_other_halves(&f, &vcfg).is_ok(), ok);
+        }
+    }
 }

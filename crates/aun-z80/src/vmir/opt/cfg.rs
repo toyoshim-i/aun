@@ -327,8 +327,8 @@ pub(super) fn hoist_const_arm(func: &mut VmirFunction) {
 }
 
 /// Gives a value the variable it ends up in before the branch, when one arm of `q = p` and
-/// `.. p ..; q = p + 1` does nothing but the copy. The other arm then works on `q` itself, and the
-/// copying arm disappears.
+/// `.. p ..; q = p + 1` or `q = constant` does nothing but the copy. The other arm then works on
+/// `q` itself, and the copying arm disappears.
 pub(super) fn name_join_variable_early(func: &mut VmirFunction) {
     let vcfg = super::super::liveness::VmirCfg::build(func);
     let live = super::super::liveness::VmirLiveness::compute(func, &vcfg);
@@ -366,7 +366,9 @@ pub(super) fn name_join_variable_early(func: &mut VmirFunction) {
                 || live.live_out[ai].contains(p.0 as usize)
                 || live.live_out[oi].contains(p.0 as usize)
                 || live.live_in[oi].contains(q.0 as usize)
-                || !ends_in_variable(&func.blocks[oi].insts, p, q)
+                || !(ends_in_variable(&func.blocks[oi].insts, p, q)
+                    || matches!(func.blocks[oi].insts[..],
+                        [VmirInst::Const8 { dst, .. } | VmirInst::Const16 { dst, .. }] if dst == q))
             {
                 continue;
             }

@@ -6,6 +6,7 @@
 //! lengthening the range of any register it reads.
 
 use super::*;
+use crate::vmir::liveness::{VmirCfg, VmirLiveness};
 use std::collections::HashSet;
 
 /// Upper bound on the distance one definition moves, keeping the pass linear.
@@ -154,4 +155,69 @@ pub(super) fn sink_defs_to_first_use(func: &mut VmirFunction) {
         }
         func.blocks[bi].insts = insts;
     }
+}
+
+/// Moves a definition that only one arm of a branch needs into that arm, where the in-block pass
+/// then carries it to its first use. The other path no longer pays for it.
+pub(super) fn sink_defs_into_arms(func: &mut VmirFunction) {
+    let vcfg = VmirCfg::build(func);
+    let live = VmirLiveness::compute(func, &vcfg);
+    let (uses, defs) = compute_vreg_use_def_counts(func);
+    let single_def = |v: VReg| defs[v.0 as usize] == 1;
+    let once = |v: VReg| uses[v.0 as usize] == 1 && single_def(v);
+    let no_zero = HashSet::new();
+    for bi in 0..func.blocks.len() {
+        let VmirTerm::CondJump {
+            then_bb, else_bb, ..
+        } = func.blocks[bi].term
+        else {
+            continue;
+        };
+        let (Some(&ti), Some(&ei)) = (vcfg.block_idx.get(&then_bb), vcfg.block_idx.get(&else_bb))
+        else {
+            continue;
+        };
+        if ti == ei || ti == bi || ei == bi {
+            continue;
+        }
+        let end = func.blocks[bi].insts.len();
+        let mut i = end;
+        while i > end.saturating_sub(MAX_SINK_DIST) {
+            i -= 1;
+            let insts = &func.blocks[bi].insts;
+            let prev = i.checked_sub(1).map(|p| &insts[p]);
+            let Some((dst, reads)) = sinkable(prev, &insts[i], &once, &no_zero) else {
+                continue;
+            };
+            let alive = |b: usize| live.live_in[b].contains(dst.0 as usize);
+            // An accumulator temporary whose only reader already moved is in neither set.
+            let moved = |b: usize| {
+                let first = func.blocks[b].insts.first();
+                once(dst) && first.is_some_and(|f| inst_reads_vreg(f, dst))
+            };
+            let arm = match (alive(ti) || moved(ti), alive(ei) || moved(ei)) {
+                (true, false) => ti,
+                (false, true) => ei,
+                _ => continue,
+            };
+            if !single_def(dst)
+                || vcfg.preds[arm].len() != 1
+                || insts[i + 1..].iter().any(|later| {
+                    matches!(later, VmirInst::VolatileBegin | VmirInst::VolatileEnd)
+                        || inst_touches_vreg(later, dst)
+                        || blocks_read(&reads, later, &func.frame_slots)
+                })
+            {
+                continue;
+            }
+            let inst = func.blocks[bi].insts.remove(i);
+            func.blocks[arm].insts.insert(0, inst);
+        }
+    }
+}
+
+fn inst_reads_vreg(inst: &VmirInst, v: VReg) -> bool {
+    let mut found = false;
+    inst.for_each_use(|u| found |= u == v);
+    found
 }

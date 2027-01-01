@@ -1433,7 +1433,7 @@ fn word_steps_shrink_to_a_byte_when_nobody_reads_the_high_half() {
             ],
             ret_a(if high_read { hi } else { lo }),
         ));
-        local::step_only_low_byte(&mut f);
+        local::compute_only_low_byte(&mut f, false);
         let insts = &f.blocks[0].insts;
         let wide = insts.iter().any(|i| matches!(i, VmirInst::Dec16 { .. }));
         let narrow = insts.iter().any(|i| matches!(i, VmirInst::Dec8 { .. }));

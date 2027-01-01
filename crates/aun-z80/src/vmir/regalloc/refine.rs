@@ -55,7 +55,11 @@ pub(super) fn refine_allocated(func: &mut VmirFunction, vcfg: &VmirCfg) -> bool 
 }
 
 /// Registers read after each instruction of `bi`, and whether the instruction is volatile.
-fn live_after(func: &VmirFunction, bi: usize, live_out: RegMask) -> Vec<(RegMask, bool)> {
+pub(super) fn live_after(
+    func: &VmirFunction,
+    bi: usize,
+    live_out: RegMask,
+) -> Vec<(RegMask, bool)> {
     let bb = &func.blocks[bi];
     let (tr, tw) = term_phys_rw(func, &bb.term);
     let mut live = RegMask(live_out.0 & !tw.0).union(tr);
@@ -107,13 +111,27 @@ pub(super) fn read_copied_originals(func: &mut VmirFunction, vcfg: &VmirCfg) {
                     // A load into the copy itself needs no detour through `A`.
                     r != PhysReg8::A || reg(v).is_some_and(|c| !live_here.0.intersects(c.mask()))
                 }),
+                // Only `HL` and the index registers store something other than `A`.
+                VmirInst::StoreInd8 {
+                    base,
+                    disp,
+                    src: VOp8::VReg(v),
+                } => original_of(v).filter(|r| match func.allocated.get(&base) {
+                    Some(PhysLoc::Reg16(PhysReg16::HL)) => {
+                        disp == 0 || !matches!(r, PhysReg8::H | PhysReg8::L)
+                    }
+                    Some(PhysLoc::Reg16(PhysReg16::IX | PhysReg16::IY)) => true,
+                    _ => false,
+                }),
                 _ => None,
             };
             if let Some(original) = original {
                 let v = held_vreg(func, PhysLoc::Reg8(original));
                 match &mut func.blocks[bi].insts[ii] {
                     VmirInst::Mov8 { src, .. } => *src = v,
-                    VmirInst::Alu8 { rhs: read, .. } | VmirInst::Bit { target: read, .. } => {
+                    VmirInst::Alu8 { rhs: read, .. }
+                    | VmirInst::Bit { target: read, .. }
+                    | VmirInst::StoreInd8 { src: read, .. } => {
                         *read = VOp8::VReg(v);
                     }
                     _ => {}

@@ -45,12 +45,14 @@ pub fn optimize_vmir_pre_alloc(func: &mut VmirFunction, size_mode: bool) -> Opti
     fields::promote_private_frame_fields(func);
     local::step_in_place(func);
     fold_pair_join_split(func);
-    local::step_only_low_byte(func);
+    local::compute_only_low_byte(func, false);
     local::share_pair_splits(func);
     zero_test::chain_zero_tests(func);
     reload::reuse_recent_loads(func);
     near_values::derive_from_near_values(func);
+    local::compute_only_low_byte(func, true);
     propagate_single_def_copies(func);
+    local::share_shift_steps(func);
     unchanged_copies::read_unchanged_originals(func);
     collapse_local_single_use_moves(func);
     local::drop_undemanded_masks(func);
@@ -68,10 +70,12 @@ pub fn optimize_vmir_pre_alloc(func: &mut VmirFunction, size_mode: bool) -> Opti
     local::fold_static_rmw(func);
     local::hoist_common_arm_prefix(func);
     local::read_halves_from_split(func);
+    local::split_again_in_later_blocks(func);
     cfg::hoist_const_arm(func);
     cfg::name_join_variable_early(func);
     local::reload_params_at_copies(func);
     local::add_onto_latest_sum(func);
+    local::start_from_latest_byte(func);
     canonicalize_add16_const_rhs(func);
     hoist_loop_invariant_const16(func);
     pointer::fold_shared_disp_into_base(func);
@@ -89,6 +93,7 @@ pub fn optimize_vmir_pre_alloc(func: &mut VmirFunction, size_mode: bool) -> Opti
 fn optimize_operand_order(func: &mut VmirFunction, size_mode: bool) {
     pointer::share_static_pointer(func);
     byte_chain::chain_consecutive_static_byte_ops(func, size_mode);
+    sink::sink_defs_into_arms(func);
     sink::sink_defs_to_first_use(func);
     local::raise_last_use_stores(func);
 }
@@ -805,7 +810,7 @@ fn collapse_local_single_use_moves(func: &mut VmirFunction) {
                         && r2 != r1
                         && r2 != r1b
                         && single(r2)
-                        && func.vregs[r2.0 as usize].class == any_cls
+                        && (func.vregs[r2.0 as usize].class == any_cls || is_acc(r2))
                     {
                         out.push(make_mov(w1, r1b, r1));
                         i += 2;
@@ -1957,8 +1962,6 @@ fn rewrite_vreg_uses_in_inst(inst: &mut VmirInst, repl: &HashMap<VReg, VReg>) {
 /// preheader whenever Z80 GPR/index register pressure permits, deduplicating identical constants.
 fn hoist_loop_invariant_const16(func: &mut VmirFunction) {
     use super::liveness::{VmirCfg, VmirLiveness};
-    use std::cmp::Reverse;
-    use std::collections::{BTreeMap, VecDeque};
 
     let nb = func.blocks.len();
     if nb < 2 {
@@ -1968,71 +1971,21 @@ fn hoist_loop_invariant_const16(func: &mut VmirFunction) {
     let liveness = VmirLiveness::compute(func, &vcfg);
     let (uses, defs) = compute_vreg_use_def_counts(func);
 
-    let mut header_latches: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for &u in &vcfg.rpo {
-        for &h in &vcfg.succs[u] {
-            if dominates_bb(&vcfg, h, u) {
-                header_latches.entry(h).or_default().push(u);
-            }
-        }
-    }
-    if header_latches.is_empty() {
+    if vcfg.loops.is_empty() {
         return;
     }
-
-    struct NatLoop {
-        header: usize,
-        depth: u32,
-        body: Vec<usize>,
-        in_loop: Vec<bool>,
-    }
-
-    let mut loops: Vec<NatLoop> = Vec::with_capacity(header_latches.len());
-    for (h, latches) in header_latches {
-        let mut in_loop = vec![false; nb];
-        in_loop[h] = true;
-        let mut wl = VecDeque::new();
-        for l in latches {
-            if !in_loop[l] {
-                in_loop[l] = true;
-                wl.push_back(l);
-            }
-        }
-        while let Some(cur) = wl.pop_front() {
-            for &p in &vcfg.preds[cur] {
-                if vcfg.idom[p].is_some() && !in_loop[p] {
-                    in_loop[p] = true;
-                    wl.push_back(p);
-                }
-            }
-        }
-        let body: Vec<usize> = (0..nb).filter(|&b| in_loop[b]).collect();
-        loops.push(NatLoop {
-            header: h,
-            depth: vcfg.loop_depth[h],
-            body,
-            in_loop,
-        });
-    }
-    loops.sort_by_key(|lp| (Reverse(lp.depth), lp.header));
 
     let nv = func.vregs.len();
     let mut next_vbid = func.blocks.iter().map(|b| b.id.0).max().unwrap_or(0) + 1;
 
-    for lp in loops {
+    for lp in &vcfg.loops {
         // Restrict hoisting to innermost loops so outer-loop constants never starve inner loops.
         if lp.body.iter().any(|&b| vcfg.loop_depth[b] > lp.depth) {
             continue;
         }
-        let outside_preds: Vec<usize> = vcfg.preds[lp.header]
-            .iter()
-            .copied()
-            .filter(|&p| !lp.in_loop[p] && vcfg.idom[p].is_some())
-            .collect();
-        if outside_preds.len() != 1 {
+        let Some(pre) = vcfg.outside_pred(lp) else {
             continue;
-        }
-        let pre = outside_preds[0];
+        };
 
         // Skip loops with calls/asm/block-ops/ExDeHl that clobber DE/BC/HL.
         let mut has_barrier = false;
