@@ -9,7 +9,7 @@ use crate::CompileOptions;
 use crate::analysis::{ProgramAnalysis, RematProgramInfo, z80_sym};
 use crate::codegen::ProbeHelperConfig;
 use crate::features::ShadowOptIn;
-use crate::lir::{LirEmission, LirInst, LirItem, relax_jp_to_jr};
+use crate::lir::{LirEmission, LirInst, LirItem, LirLine, relax_jp_to_jr};
 use crate::overlay::{OverlayOwner, OverlayPlan};
 use crate::peephole::{ModuleCalleeSummaries, SingleFnSummary};
 use crate::regalloc::RegMask;
@@ -17,6 +17,7 @@ use crate::uchiguri::{FnRamFrame, RamLayout};
 use crate::vmir::isel::VmirCompiledFn;
 use crate::vmir::regalloc::{RegAllocConfig, RegAllocStats};
 use aun_ir::{IrProgram, OptGoal, SlotId};
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -48,6 +49,20 @@ pub(crate) struct VmirProbeResult {
     pub cost: FnLirCost,
     pub summary: Option<SingleFnSummary>,
 }
+
+/// All that the cost of a compiled variant depends on besides its function.
+#[derive(PartialEq)]
+struct PeepholeInput {
+    lines: Vec<LirLine>,
+    private: Vec<(u16, u16)>,
+    clobbers_bc: bool,
+    frame_bytes: u16,
+}
+
+/// Costs of the variants of one function measured so far. Many allocator settings lead to the same
+/// code, and optimizing it takes most of the time of a trial.
+#[derive(Default)]
+pub(crate) struct MeasuredVariants(RefCell<Vec<(PeepholeInput, FnLirCost)>>);
 
 /// Reusable immutable (`Sync`) layout + resident overlay plan for parallel single-function
 /// cost probing (#1016).
@@ -553,6 +568,7 @@ impl VmirCostProbe {
             compiled,
             full_summaries,
             need_summary,
+            None,
         )?;
 
         Some(ProbeComparison {
@@ -591,6 +607,7 @@ impl VmirCostProbe {
         compiled: &VmirCompiledFn,
         full_summaries: Arc<ModuleCalleeSummaries>,
         need_summary: bool,
+        seen: Option<&MeasuredVariants>,
     ) -> Option<VmirProbeResult> {
         let func = &program.functions[fi];
         let sym = z80_sym(&func.name);
@@ -604,6 +621,7 @@ impl VmirCostProbe {
             compiled,
             full_summaries,
             need_summary,
+            seen,
         )
     }
 
@@ -619,6 +637,7 @@ impl VmirCostProbe {
         compiled: &VmirCompiledFn,
         full_summaries: Arc<ModuleCalleeSummaries>,
         need_summary: bool,
+        seen: Option<&MeasuredVariants>,
     ) -> Option<VmirProbeResult> {
         let (vmir_raw, fn_layout) = self.emit_vmir(program, analysis, fn_idx, compiled)?;
         let vmir_priv_vec = crate::peephole::collect_vmir_private_ranges(
@@ -627,10 +646,29 @@ impl VmirCostProbe {
             self.probe_fn_base,
             &fn_layout,
         );
+        let clobbers_bc = compiled.clobber_mask.contains(RegMask::BC);
+        let input = seen.map(|_| PeepholeInput {
+            lines: vmir_raw.lines().to_vec(),
+            private: vmir_priv_vec.clone(),
+            clobbers_bc,
+            frame_bytes: compiled.frame_bytes,
+        });
+        if let Some(seen) = seen
+            && let Some((_, cost)) = seen
+                .0
+                .borrow()
+                .iter()
+                .find(|(k, _)| Some(k) == input.as_ref())
+        {
+            return Some(VmirProbeResult {
+                cost: *cost,
+                summary: None,
+            });
+        }
         let mut vmir_priv = HashMap::new();
         vmir_priv.insert(sym.to_string(), vmir_priv_vec);
         let mut vmir_no_bc = HashSet::new();
-        if !compiled.clobber_mask.contains(RegMask::BC) {
+        if !clobbers_bc {
             vmir_no_bc.insert(sym.to_string());
         }
         let empty_sb = HashMap::new();
@@ -647,10 +685,11 @@ impl VmirCostProbe {
         let mut vmir_items =
             extract_and_superopt_fn_items(sym, &empty_callees, vmir_opt, opts.release);
         relax_jp_to_jr(&mut vmir_items);
-        Some(VmirProbeResult {
-            cost: measure_lir_cost(&vmir_items, compiled.frame_bytes),
-            summary,
-        })
+        let cost = measure_lir_cost(&vmir_items, compiled.frame_bytes);
+        if let (Some(seen), Some(input)) = (seen, input) {
+            seen.0.borrow_mut().push((input, cost));
+        }
+        Some(VmirProbeResult { cost, summary })
     }
 
     fn emit_vmir(
@@ -1292,6 +1331,7 @@ pub(crate) fn run_vmir_wave_probing(
                             &main_compiled,
                             Arc::clone(&wave_summaries),
                             need_summary,
+                            None,
                         )
                         && shadow_bytes.is_none_or(|bytes| main_res.cost.bytes < bytes)
                         && should_adopt_vmir_main_only(legacy_cost, main_res.cost, goal)
@@ -1467,6 +1507,7 @@ pub(crate) fn run_vmir_wave_probing(
                         &main_compiled,
                         Arc::clone(&wave_summaries),
                         fb.need_summary,
+                        None,
                     )?;
                     should_adopt_vmir_main_only(fb.legacy_cost, main_res.cost, fb.goal)
                         .then_some((Box::new(main_compiled), main_res.summary))
@@ -1575,6 +1616,18 @@ type CompileResult = Result<Option<CompiledVariant>, String>;
 
 /// `true` when `a` beats `b`: relative size and time added up, the optimization goal counting twice.
 fn is_cheaper(a: FnLirCost, b: FnLirCost, goal: OptGoal) -> bool {
+    let (a, b) = relative_cost(a, b, goal);
+    a < b
+}
+
+/// `true` when `a` costs at most about 3% more than `b`, which a search may make up for.
+fn is_near(a: FnLirCost, b: FnLirCost, goal: OptGoal) -> bool {
+    let (a, b) = relative_cost(a, b, goal);
+    a <= b + b / 32
+}
+
+/// Costs of `a` and `b` on a common scale.
+fn relative_cost(a: FnLirCost, b: FnLirCost, goal: OptGoal) -> (u128, u128) {
     let (wb, wt) = if goal == OptGoal::Size {
         (2, 1)
     } else {
@@ -1585,7 +1638,7 @@ fn is_cheaper(a: FnLirCost, b: FnLirCost, goal: OptGoal) -> bool {
         u128::from(b.bytes).max(1),
         u128::from(b.weighted_tstates).max(1),
     );
-    wb * ab * bt + wt * at * bb < (wb + wt) * bb * bt
+    (wb * ab * bt + wt * at * bb, (wb + wt) * bb * bt)
 }
 
 /// Compiles one function of a wave and measures it against the summaries of earlier waves.
@@ -1618,13 +1671,14 @@ impl VariantCompiler<'_> {
                 isel_opts,
             )
         };
-        let Some((mut prepared, fixed)) = prepare(cfg)? else {
+        let Some((prepared, others)) = prepare(cfg)? else {
             return Ok(None);
         };
         let allocate = crate::vmir::isel::allocate_prepared_fn;
         if !self.opts.release {
             return allocate(prepared, cfg).map(Some);
         }
+        let seen = MeasuredVariants::default();
         let measure = |compiled: &VmirCompiledFn| {
             self.probe
                 .measure_vmir_only_with_summaries(
@@ -1635,58 +1689,45 @@ impl VariantCompiler<'_> {
                     compiled,
                     Arc::clone(self.summaries),
                     false,
+                    Some(&seen),
                 )
                 .map(|r| r.cost)
         };
-        let mut best: CompileResult = Ok(None);
-        let (mut cost, mut start) = (None, *cfg);
-        let mut consider = |func: &crate::vmir::VmirFunction, next: RegAllocConfig| {
-            let trial = allocate(func.clone(), &next).map(Some);
-            if same_allocation(&best, &trial) {
-                return false;
-            }
-            let trial_cost = match &trial {
-                Ok(Some((f, ..))) => measure(f),
-                _ => None,
+        let versions = std::iter::once((None, prepared))
+            .chain(others.into_iter().map(|(version, f)| (Some(version), f)));
+        let mut best: Result<_, String> = Ok((None, None));
+        for (version, prepared) in versions {
+            let compile = |next: &RegAllocConfig| {
+                if (next.reserved_ix, next.reserved_iy) == (cfg.reserved_ix, cfg.reserved_iy) {
+                    allocate(prepared.clone(), next).map(Some)
+                } else if self.program.functions[fi]
+                    .unroll_hints
+                    .values()
+                    .any(|&p| p > 0)
+                {
+                    // Requested unrolling enters its copy run through IY; it is not ours to drop.
+                    Ok(None)
+                } else {
+                    prepare(next)?
+                        .map(|(f, others)| {
+                            let other = others.into_iter().find(|(v, _)| Some(*v) == version);
+                            allocate(other.map_or(f, |(_, f)| f), next)
+                        })
+                        .transpose()
+                }
             };
-            let better = match (trial_cost, cost) {
-                (Some(t), Some(c)) => is_cheaper(t, c, goal),
-                (Some(_), None) => true,
-                _ => !matches!(best, Ok(Some(_))),
+            let rival = best.as_ref().ok().and_then(|(_, cost)| *cost);
+            let found = search_allocations(cfg, goal, rival, compile, measure);
+            let better = match (&found, &best) {
+                (Ok((Some(_), Some(t))), Ok((Some(_), Some(c)))) => is_cheaper(*t, *c, goal),
+                (Ok((Some(_), _)), best) => !matches!(best, Ok((Some(_), _))),
+                _ => best.is_ok() && version.is_none(),
             };
             if better {
-                (best, cost, start) = (trial, trial_cost, next);
+                best = found;
             }
-            better
-        };
-        consider(&prepared, *cfg);
-        let use_fixed = fixed.as_ref().is_some_and(|f| consider(f, *cfg));
-        if let Some(fixed) = fixed.filter(|_| use_fixed) {
-            prepared = fixed;
         }
-        // How copies pull values into registers decides most of the rest, so these combinations
-        // compete before the remaining heuristics vary one at a time.
-        for next in cfg.copy_heuristics() {
-            consider(&prepared, next);
-        }
-        let compile = |next: &RegAllocConfig| {
-            if (next.reserved_ix, next.reserved_iy) == (cfg.reserved_ix, cfg.reserved_iy) {
-                allocate(prepared.clone(), next).map(Some)
-            } else if self.program.functions[fi]
-                .unroll_hints
-                .values()
-                .any(|&p| p > 0)
-            {
-                // Requested unrolling enters its copy run through IY; it is not ours to drop.
-                Ok(None)
-            } else {
-                prepare(next)?
-                    .map(|(f, fixed)| allocate(fixed.filter(|_| use_fixed).unwrap_or(f), next))
-                    .transpose()
-            }
-        };
-        let found = search_allocations(&start, (best, cost), goal, compile, measure);
-        Ok(choose_layout(found?, goal, measure))
+        Ok(choose_layout(best?, goal, measure))
     }
 }
 
@@ -1699,11 +1740,13 @@ fn same_allocation(a: &CompileResult, b: &CompileResult) -> bool {
 /// Values that a search moves from the stack to RAM one after another.
 const MAX_UNPARKED: usize = 6;
 
-/// Walks [`RegAllocConfig::neighbor`] once from `cfg`, moving whenever the measured cost drops.
+/// Starts with the best of [`RegAllocConfig::copy_heuristics`], since how copies pull values into
+/// registers decides most of the rest. Then walks [`RegAllocConfig::neighbor`] once, moving
+/// whenever the measured cost drops, unless the start is hopeless against the cost of a `rival`.
 fn search_allocations(
     cfg: &RegAllocConfig,
-    (mut best, mut cost): (CompileResult, Option<FnLirCost>),
     goal: OptGoal,
+    rival: Option<FnLirCost>,
     compile: impl Fn(&RegAllocConfig) -> CompileResult,
     measure: impl Fn(&VmirCompiledFn) -> Option<FnLirCost>,
 ) -> Result<(Option<CompiledVariant>, Option<FnLirCost>), String> {
@@ -1726,6 +1769,21 @@ fn search_allocations(
         better.then_some((trial, trial_cost))
     };
     let mut at = *cfg;
+    let mut best = compile(cfg);
+    let mut cost = match &best {
+        Ok(Some((f, ..))) => measure(f),
+        _ => None,
+    };
+    for next in cfg.copy_heuristics() {
+        if let Some((trial, trial_cost)) = attempt(&next, &best, &mut cost) {
+            (best, cost, at) = (Ok(Some(trial)), trial_cost, next);
+        }
+    }
+    if let (Some(c), Some(r)) = (cost, rival)
+        && !is_near(c, r, goal)
+    {
+        return Ok((best?, cost));
+    }
     for k in 0..RegAllocConfig::NEIGHBORS {
         // A failed allocation reports no statistics, so every variant is worth trying.
         let stats = match &best {

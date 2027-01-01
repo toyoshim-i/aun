@@ -387,3 +387,48 @@ fn repeated_pair_splits_copy_the_halves_until_one_changes() {
     assert_eq!(build(false), 1);
     assert_eq!(build(true), 2);
 }
+
+#[test]
+fn a_joined_pointer_gets_a_copy_only_if_a_call_runs_between_its_accesses() {
+    for calls in [false, true] {
+        let mut f = VmirFunction::new(0, "joined", "joined");
+        let [hi, lo] = std::array::from_fn(|_| f.new_vreg(RegClass::Gpr8));
+        let byte = f.new_vreg(RegClass::Acc8);
+        let p = f.new_vreg(RegClass::Gpr16);
+        let load = VmirInst::LoadInd8 {
+            dst: byte,
+            base: p,
+            disp: 0,
+        };
+        let between = if calls {
+            VmirInst::Call {
+                target: "g".into(),
+                args: vec![],
+                rets: vec![],
+                clobbers: RegMask::HL,
+                caller_save: RegMask::NONE,
+            }
+        } else {
+            VmirInst::Nop
+        };
+        let insts = vec![
+            VmirInst::PairJoin { dst: p, hi, lo },
+            load.clone(),
+            between,
+            load,
+        ];
+        f.blocks = vec![block(0, insts, RET)];
+        let copied = pointer::copy_joined_pointers_over_calls(&f);
+        assert_eq!(copied.is_some(), calls);
+        if let Some(f) = copied {
+            let VmirInst::Mov16 { dst, src } = f.blocks[0].insts[1] else {
+                panic!("{:#?}", f.blocks[0].insts);
+            };
+            assert_eq!((src, f.vregs[dst.0 as usize].class), (p, RegClass::Ptr16));
+            assert_eq!(
+                count(&f, |i| pointer::mem_base(i).is_some_and(|(b, _)| b == dst)),
+                2
+            );
+        }
+    }
+}

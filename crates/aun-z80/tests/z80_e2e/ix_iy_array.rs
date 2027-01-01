@@ -2112,11 +2112,12 @@ fn z80_e2e_issue64_inner_static_elem_multi_bb_no_outer_ix_spill_clobber() {
                 .or_else(|| rest.find("\nmain:"))
                 .unwrap_or(rest.len());
             let body = &rest[..end];
-            // With #74, the inner WALL_SEGS pointer is promoted to IY so outer IX stays live
-            // without any RAM spill (`ld (...), ix`) or extra `push ix` around the loop.
+            // With #74, the inner WALL_SEGS pointer is promoted to IY. The incoming IX is stored at
+            // most once, so that calls inside can use the register.
+            let ix_stores = body.matches("), ix").count();
             assert!(
-                body.contains("push iy") && body.contains("pop iy") && !body.contains(", ix"),
-                "expected inner IY promotion without outer IX RAM spill in collide_walls_static_inner:\n{body}"
+                body.contains("push iy") && body.contains("pop iy") && ix_stores <= 1,
+                "expected inner IY promotion without repeated outer IX spills in collide_walls_static_inner:\n{body}"
             );
         }
 

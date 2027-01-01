@@ -13,6 +13,7 @@
 
 mod bit_route;
 mod block_copy;
+mod byte_average;
 mod byte_chain;
 mod cfg;
 mod fields;
@@ -32,14 +33,25 @@ use super::shadow_bank::{inst_reads_flags, inst_writes_flags};
 use super::*;
 use std::collections::HashMap;
 
+/// Choices in which a function returned by [`optimize_vmir_pre_alloc`] differs from the main one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Version {
+    /// Several short-lived pointers instead of one that [`stepping`] moves between them.
+    pub fixed_pointers: bool,
+    /// Computed addresses may wait in an index register while a call runs.
+    pub copied_pointers: bool,
+}
+
 /// Runs pre-allocation local and loop-level optimizations on `func` in $O(N)$ / $O(N \log N)$ time.
 ///
-/// Returns the function without [`stepping::step_through_offsets`] when that pass changed
-/// something. Whether one moving pointer beats several short-lived ones depends on the registers
-/// left over, so callers that can measure both choose.
-pub fn optimize_vmir_pre_alloc(func: &mut VmirFunction, size_mode: bool) -> Option<VmirFunction> {
+/// Returns other versions of the function whose value depends on the registers that end up free,
+/// which only an allocation can tell.
+pub fn optimize_vmir_pre_alloc(
+    func: &mut VmirFunction,
+    size_mode: bool,
+) -> Vec<(Version, VmirFunction)> {
     if func.blocks.is_empty() {
-        return None;
+        return Vec::new();
     }
     cfg::merge_straight_lines(func);
     super::regalloc::eliminate_dead_pure_defs(func, &super::liveness::VmirCfg::build(func));
@@ -65,6 +77,7 @@ pub fn optimize_vmir_pre_alloc(func: &mut VmirFunction, size_mode: bool) -> Opti
     schedule::collapse_local_inplace_rmw_brackets(func);
     schedule::fold_ptr_store_ind8_copy(func);
     schedule::schedule_jump_preheader_defs(func);
+    byte_average::halve_byte_sums(func);
     bit_route::route_bits_through_carry(func);
     shift_test::test_bits_by_shifting(func);
     fold_mem_ops(func);
@@ -83,20 +96,39 @@ pub fn optimize_vmir_pre_alloc(func: &mut VmirFunction, size_mode: bool) -> Opti
     pointer::fold_shared_disp_into_global_bytes(func);
     pointer::walk_fields_with_cursor(func);
     block_copy::continue_from_copy_ends(func);
-    let mut fixed = stepping::step_through_offsets(func);
-    for f in std::iter::once(func).chain(&mut fixed) {
+    let mut others = Vec::new();
+    if let Some(fixed) = stepping::step_through_offsets(func) {
+        let version = Version {
+            fixed_pointers: true,
+            ..Version::default()
+        };
+        others.push((version, fixed));
+    }
+    for f in std::iter::once(&mut *func).chain(others.iter_mut().map(|(_, f)| f)) {
         optimize_operand_order(f, size_mode);
     }
-    fixed
+    let copied: Vec<_> = std::iter::once((Version::default(), &*func))
+        .chain(others.iter().map(|(v, f)| (*v, f)))
+        .filter_map(|(version, f)| {
+            let version = Version {
+                copied_pointers: true,
+                ..version
+            };
+            Some((version, pointer::copy_joined_pointers_over_calls(f)?))
+        })
+        .collect();
+    others.extend(copied);
+    others
 }
 
 /// The passes that depend on where pointers ended up.
 fn optimize_operand_order(func: &mut VmirFunction, size_mode: bool) {
+    sink::sink_defs_to_first_use(func, true);
     pointer::share_static_pointer(func);
     byte_chain::chain_consecutive_static_byte_ops(func, size_mode);
     sink::sink_defs_into_arms(func);
     sink::sink_store_addresses(func);
-    sink::sink_defs_to_first_use(func);
+    sink::sink_defs_to_first_use(func, false);
     local::raise_last_use_stores(func);
 }
 

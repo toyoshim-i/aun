@@ -110,8 +110,9 @@ fn wants_accumulator(func: &VmirFunction, consumer: &VmirInst, v: VReg) -> bool 
             if args.contains(&(v, PhysLoc::Reg8(PhysReg8::A))))
 }
 
-/// Moves each sinkable definition directly above its first use in the same block.
-pub(super) fn sink_defs_to_first_use(func: &mut VmirFunction) {
+/// Moves each sinkable definition directly above its first use in the same block, or only loads if
+/// `loads_only` is set.
+pub(super) fn sink_defs_to_first_use(func: &mut VmirFunction, loads_only: bool) {
     let vcfg = VmirCfg::build(func);
     let live = VmirLiveness::compute(func, &vcfg);
     let (uses, defs) = compute_vreg_use_def_counts(func);
@@ -134,6 +135,9 @@ pub(super) fn sink_defs_to_first_use(func: &mut VmirFunction) {
             else {
                 continue;
             };
+            if loads_only && matches!(reads, Reads::None) {
+                continue;
+            }
             let end = insts.len().min(i + 1 + MAX_SINK_DIST);
             let mut target = None;
             for (j, inst) in insts.iter().enumerate().take(end).skip(i + 1) {

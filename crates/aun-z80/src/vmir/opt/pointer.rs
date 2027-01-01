@@ -6,6 +6,7 @@
 use super::*;
 use crate::vmir::flags::FlagLiveness;
 use crate::vmir::liveness::{BitSet, VmirCfg, VmirLiveness};
+use std::collections::HashSet;
 
 /// Returns `(base, disp)` when `inst` dereferences a pointer.
 pub(in crate::vmir) fn mem_base(inst: &VmirInst) -> Option<(VReg, i8)> {
@@ -846,6 +847,75 @@ fn apply_walks(func: &mut VmirFunction, derived: &DerivedPtrs, plans: Vec<WalkPl
         }
         func.blocks[bi].insts = out;
     }
+}
+
+/// Gives a computed address that is needed on both sides of a call the choice of an index
+/// register. Joining two bytes only works in a plain pair, which the call usually clobbers.
+pub(super) fn copy_joined_pointers_over_calls(func: &VmirFunction) -> Option<VmirFunction> {
+    let (_, defs) = compute_vreg_use_def_counts(func);
+    let ptr = collect_ptr_uses(func);
+    let joined: HashSet<VReg> = func
+        .blocks
+        .iter()
+        .flat_map(|bb| &bb.insts)
+        .filter_map(|inst| match *inst {
+            VmirInst::PairJoin { dst, .. } => Some(dst),
+            _ => None,
+        })
+        .filter(|p| {
+            let u = &ptr[p.0 as usize];
+            defs[p.0 as usize] == 1 && !u.other && u.accesses > 1
+        })
+        .collect();
+    if joined.is_empty() {
+        return None;
+    }
+    let vcfg = VmirCfg::build(func);
+    let live = VmirLiveness::compute(func, &vcfg);
+    let mut over_call: HashMap<VReg, VReg> = HashMap::new();
+    for bi in 0..func.blocks.len() {
+        let mut alive: HashSet<VReg> = joined
+            .iter()
+            .copied()
+            .filter(|p| live.live_out[bi].contains(p.0 as usize))
+            .collect();
+        for ii in (0..func.blocks[bi].insts.len()).rev() {
+            let inst = &func.blocks[bi].insts[ii];
+            if let VmirInst::PairJoin { dst, .. } = inst {
+                alive.remove(dst);
+            }
+            if matches!(inst, VmirInst::Call { .. } | VmirInst::CallInd { .. }) {
+                for &p in &alive {
+                    over_call.entry(p).or_insert(p);
+                }
+            }
+            if let Some((base, _)) = mem_base(inst)
+                && joined.contains(&base)
+            {
+                alive.insert(base);
+            }
+        }
+    }
+    if over_call.is_empty() {
+        return None;
+    }
+    let mut func = func.clone();
+    let mut pointers: Vec<VReg> = over_call.keys().copied().collect();
+    pointers.sort_unstable();
+    for p in pointers {
+        over_call.insert(p, func.new_vreg(RegClass::Ptr16));
+    }
+    for bb in &mut func.blocks {
+        for ii in (0..bb.insts.len()).rev() {
+            rewrite_vreg_uses_in_inst(&mut bb.insts[ii], &over_call);
+            if let VmirInst::PairJoin { dst: src, .. } = bb.insts[ii]
+                && let Some(&dst) = over_call.get(&src)
+            {
+                bb.insts.insert(ii + 1, VmirInst::Mov16 { dst, src });
+            }
+        }
+    }
+    Some(func)
 }
 
 /// Reads a global through the pointer that dominated blocks hand to a call anyway:

@@ -1532,7 +1532,7 @@ fn an_argument_behind_a_pointer_is_loaded_after_memory_arguments() {
         };
         let insts = vec![load(v, 1), c16(w, 5), store, call, load(w, 3)];
         f.blocks.push(mk_bb(0, insts, ret_void()));
-        sink::sink_defs_to_first_use(&mut f);
+        sink::sink_defs_to_first_use(&mut f, false);
         let first = matches!(f.blocks[0].insts[0], VmirInst::LoadInd16 { .. });
         assert_eq!(!first, moves, "{:#?}", f.blocks[0].insts);
     }
@@ -1593,7 +1593,7 @@ fn a_zero_for_the_accumulator_stays_above_flags_that_are_still_read() {
             .push(mk_bb(0, vec![c8(zero, 0), step, store], term));
         f.blocks.push(mk_bb(1, vec![], ret_void()));
         f.blocks.push(mk_bb(2, vec![], ret_void()));
-        sink::sink_defs_to_first_use(&mut f);
+        sink::sink_defs_to_first_use(&mut f, false);
         let first = matches!(f.blocks[0].insts[0], VmirInst::Const8 { .. });
         assert_eq!(first, flags_read, "{:#?}", f.blocks[0].insts);
     }
