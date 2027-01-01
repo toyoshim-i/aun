@@ -361,14 +361,15 @@ pub(super) fn name_join_variable_early(func: &mut VmirFunction) {
                 [VmirInst::Mov8 { dst, src } | VmirInst::Mov16 { dst, src }] => (dst, src),
                 _ => continue,
             };
+            let class = |v: VReg| func.vregs[v.0 as usize].class;
+            let constant = matches!(func.blocks[oi].insts[..],
+                [VmirInst::Const8 { dst, .. } | VmirInst::Const16 { dst, .. }] if dst == q);
             if !rejoins
-                || func.vregs[q.0 as usize].class != func.vregs[p.0 as usize].class
+                || (class(q) != class(p) && !(constant && is_acc_class_opt(class(p))))
                 || live.live_out[ai].contains(p.0 as usize)
                 || live.live_out[oi].contains(p.0 as usize)
                 || live.live_in[oi].contains(q.0 as usize)
-                || !(ends_in_variable(&func.blocks[oi].insts, p, q)
-                    || matches!(func.blocks[oi].insts[..],
-                        [VmirInst::Const8 { dst, .. } | VmirInst::Const16 { dst, .. }] if dst == q))
+                || !(constant || ends_in_variable(&func.blocks[oi].insts, p, q))
             {
                 continue;
             }

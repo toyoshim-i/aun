@@ -18,6 +18,9 @@ const MAX_SETUP_REACH: usize = 12;
 /// Longest stretch searched for the copies into the fixed operands of an instruction.
 const MAX_OPERAND_SETUP: usize = 32;
 
+/// Calls in a row that one bracket may span.
+const MAX_JOINED: usize = 8;
+
 /// A region `[start, end]` of one block that a parked value skips; `end` is the clobbering
 /// instruction and `skip` the number of stack restores that must run first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -80,7 +83,7 @@ pub(super) fn split_around_calls(
     spilled: &[VReg],
     banned: &[VReg],
     ram: &[(u64, u64)],
-    until_use: bool,
+    strategy: AllocStrategy,
 ) -> Vec<VReg> {
     let mut wanted = BitSet::new(func.vregs.len());
     for &v in spilled {
@@ -138,6 +141,16 @@ pub(super) fn split_around_calls(
     let is_byte: Vec<bool> = (0..cands.len())
         .map(|i| func.vregs[cands[i].v.0 as usize].width == VRegWidth::W8)
         .collect();
+    let bracketed = |set: &[usize]| {
+        let members: Vec<&Candidate> = set.iter().map(|&i| &cands[i]).collect();
+        let regions = shared_regions(&members);
+        if strategy.park_until_use {
+            join_regions(func, &live_after, &members, &regions)
+        } else {
+            regions
+        }
+    };
+    let traffic = |set: &[usize]| -> u64 { bracketed(set).iter().map(|(r, _)| weight(r)).sum() };
     type Parked = (Vec<usize>, Vec<(Region, u8)>);
     let mut best: Option<((i128, i128), Parked, Option<PhysReg8>)> = None;
     // With `home`, the value stays there across the calls that spare it.
@@ -153,7 +166,7 @@ pub(super) fn split_around_calls(
         }
         let bytes = members.iter().map(|c| c.bytes).sum();
         let tstates = members.iter().map(|c| c.tstates).sum();
-        let regions = if until_use {
+        let regions = if strategy.park_until_use {
             join_regions(func, &live_after, &members, &regions)
         } else {
             regions
@@ -178,7 +191,10 @@ pub(super) fn split_around_calls(
         .collect();
     for (k, &i) in bytes.iter().enumerate() {
         for &j in &bytes[k + 1..] {
-            offer(vec![i, j], None);
+            // Two separate brackets leave the choice of registers open.
+            if strategy.pair_parked_bytes || traffic(&[i, j]) < traffic(&[i]) + traffic(&[j]) {
+                offer(vec![i, j], None);
+            }
         }
     }
     let Some((_, (set, regions), home)) = best else {
@@ -253,18 +269,25 @@ fn join_regions(
     regions: &[(Region, u8)],
 ) -> Vec<(Region, u8)> {
     let mut out: Vec<(Region, u8)> = Vec::new();
-    for &(r, m) in regions {
-        if let Some((prev, pm)) = out.last_mut()
-            && *pm == m
-            && stays_parked(func, live_after, members, prev, &r)
-        {
-            *prev = Region {
-                start: prev.start,
-                ..r
+    let mut i = 0;
+    while let Some(&(mut r, m)) = regions.get(i) {
+        // A longer bracket may be possible where a shorter one would cut through a value that
+        // is parked in between, so look for the farthest end first.
+        let last = (i + 1..regions.len().min(i + 1 + MAX_JOINED))
+            .rev()
+            .find(|&j| {
+                regions[i + 1..=j].iter().all(|&(_, n)| n == m)
+                    && stays_parked(func, live_after, members, &r, &regions[j].0)
+            });
+        if let Some(j) = last {
+            r = Region {
+                start: r.start,
+                ..regions[j].0
             };
-        } else {
-            out.push((r, m));
+            i = j;
         }
+        out.push((r, m));
+        i += 1;
     }
     out
 }
@@ -282,12 +305,20 @@ fn stays_parked(
         return false;
     }
     let insts = &func.blocks[a.bi].insts;
+    // Values parked in between must come back before these do.
+    let mut depth = 0i32;
+    for i in &insts[a.start..(b.end + 1 + b.skip).min(insts.len())] {
+        match i {
+            VmirInst::SaveByte(_) | VmirInst::SaveWord(_) => depth += 1,
+            VmirInst::RestoreByte(_) | VmirInst::RestoreWord(_) => depth -= 1,
+            _ => {}
+        }
+        if depth < 0 {
+            return false;
+        }
+    }
     let moves_stack = |i: &VmirInst| match i {
-        VmirInst::SaveByte(_)
-        | VmirInst::SaveWord(_)
-        | VmirInst::RestoreByte(_)
-        | VmirInst::RestoreWord(_)
-        | VmirInst::SaveAcc(_)
+        VmirInst::SaveAcc(_)
         | VmirInst::RestoreAcc(_)
         | VmirInst::Push16(_)
         | VmirInst::PushByte8(_)
@@ -310,10 +341,17 @@ fn stays_parked(
         i.for_each_def(|v| reads |= members.iter().any(|c| c.v == v));
         reads
     };
-    if insts[resumed..b.start].iter().any(moves_stack)
+    if depth != 0
+        || insts[resumed..b.start].iter().any(moves_stack)
         || insts[a.end + 1..=b.end].iter().any(reads_parked)
     {
         return false;
+    }
+    if members
+        .iter()
+        .all(|c| func.vregs[c.v.0 as usize].width == VRegWidth::W16)
+    {
+        return true;
     }
     // `pop` also reloads the other half of the pair, which must not have changed.
     let Some(after) = live_after.get(&(b.bi, b.end)) else {
@@ -682,5 +720,51 @@ mod tests {
             let vcfg = VmirCfg::build(&f);
             assert_eq!(check_other_halves(&f, &vcfg).is_ok(), ok);
         }
+    }
+
+    #[test]
+    fn a_word_stays_parked_around_another_one() {
+        let mut f = VmirFunction::new(0, "nested", "nested");
+        let outer = f.new_vreg(RegClass::Any16);
+        let inner = f.new_vreg(RegClass::Any16);
+        f.blocks = vec![VmirBlock {
+            id: VBlockId(0),
+            label: None,
+            insts: vec![
+                VmirInst::Nop,
+                VmirInst::SaveWord(inner),
+                VmirInst::Nop,
+                VmirInst::Nop,
+                VmirInst::RestoreWord(inner),
+            ],
+            term: VmirTerm::Ret {
+                cond: None,
+                vals: vec![],
+            },
+        }];
+        let region = |at, skip| Region {
+            bi: 0,
+            start: at,
+            end: at,
+            skip,
+            returns_flags: false,
+            spared: 0,
+        };
+        let member = Candidate {
+            v: outer,
+            regions: vec![region(0, 0), region(2, 0), region(3, 1)],
+            bytes: 0,
+            tstates: 0,
+        };
+        let separate: Vec<_> = member.regions.iter().map(|&r| (r, 1)).collect();
+        let join = |r: &[(Region, u8)]| join_regions(&f, &LiveAfter::new(), &[&member], r);
+        let joined = join(&separate);
+        assert_eq!(joined.len(), 1);
+        assert_eq!(
+            (joined[0].0.start, joined[0].0.end, joined[0].0.skip),
+            (0, 3, 1)
+        );
+        // Ending between the other save and its restore would cut through that value.
+        assert_eq!(join(&separate[..2]).len(), 2);
     }
 }

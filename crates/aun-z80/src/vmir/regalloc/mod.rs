@@ -49,6 +49,9 @@ pub struct RegAllocConfig {
     pub strategy: AllocStrategy,
 }
 
+/// Parked values for which a search tries a RAM home.
+const MAX_TRACKED_PARKED: usize = 3;
+
 /// Heuristics of [`allocate_vregs`]. No setting wins everywhere, so release builds allocate with
 /// several and keep the cheapest measured result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +66,10 @@ pub struct AllocStrategy {
     pub stack_split: bool,
     /// Leave such a value on the stack over several calls until its next use.
     pub park_until_use: bool,
+    /// Park two bytes as one pair even if that takes as many pushes as parking each alone.
+    pub pair_parked_bytes: bool,
+    /// Values that get a RAM home instead of being parked.
+    pub never_park: [Option<VReg>; MAX_TRACKED_PARKED],
     /// Turn a byte copy from or to a spilled value into the reload or store itself, without a
     /// temporary that may keep the byte in a register for a later reload.
     pub direct_spill_copies: bool,
@@ -87,6 +94,8 @@ impl AllocStrategy {
         caller_save: true,
         stack_split: true,
         park_until_use: true,
+        pair_parked_bytes: true,
+        never_park: [None; MAX_TRACKED_PARKED],
         direct_spill_copies: false,
         yield_to_copies: true,
         yield_to_pairs: true,
@@ -177,63 +186,77 @@ impl RegAllocConfig {
         let s = &mut c.strategy;
         let useful = match k {
             0 => {
+                s.pair_parked_bytes = !s.pair_parked_bytes;
+                stats.stack_splits > 0
+            }
+            1 => {
                 s.constants_last = !s.constants_last;
                 true
             }
-            1 => {
+            2 => {
                 c.reserved_ix = true;
                 c.save_ix_if_used = false;
                 c.reserved_iy = true;
                 c.save_iy_if_used = false;
                 stats.uses_index_regs
             }
-            2 => {
+            3 => {
                 s.stack_split = !s.stack_split;
                 stats.stack_splits > 0
             }
-            3 => {
+            4 => {
                 s.caller_save = !s.caller_save;
+                // Saving pairs around calls already covers the bytes worth parking together.
+                s.pair_parked_bytes = s.caller_save;
                 stats.offloads > 0
             }
-            4 => {
+            5 => {
                 s.direct_spill_copies = !s.direct_spill_copies;
                 pressure
             }
-            5 => {
+            6 => {
                 s.accumulator_last = !s.accumulator_last;
                 pressure
             }
-            6 => {
+            7 => {
                 s.favor_short_ranges = !s.favor_short_ranges;
                 pressure
             }
-            7 => {
+            8 => {
                 s.keep_arguments = !s.keep_arguments;
                 true
             }
-            8 => {
+            9 => {
                 s.park_until_use = !s.park_until_use;
                 stats.stack_splits > 0
             }
-            9 => {
+            10 => {
                 s.yield_to_pairs = !s.yield_to_pairs;
                 pressure
             }
-            10 => {
+            11 => {
                 s.keep_index_arguments = !s.keep_index_arguments;
                 stats.uses_index_regs
             }
             // `IX` may hold an argument or another pointer that is worth its cost.
-            _ => {
+            12 => {
                 c.reserved_iy = true;
                 c.save_iy_if_used = false;
                 stats.saves_iy && !self.reserved_ix
             }
+            // Parking values one after another may take more pairs than the registers are worth.
+            _ => match stats.parked[k - 13] {
+                Some(v) => {
+                    let free = s.never_park.iter_mut().find(|p| p.is_none());
+                    free.map(|p| *p = Some(v)).is_some()
+                }
+                None => false,
+            },
         };
         useful.then_some(c)
     }
 
-    pub(crate) const NEIGHBORS: usize = 12;
+    pub(crate) const NEIGHBORS: usize = 13 + MAX_TRACKED_PARKED;
 }
 
 /// Diagnostic counters reported by [`allocate_vregs`].
@@ -251,6 +274,8 @@ pub struct RegAllocStats {
     pub stack_splits: u32,
     pub uses_index_regs: bool,
     pub saves_iy: bool,
+    /// The first values parked on the stack.
+    pub parked: [Option<VReg>; MAX_TRACKED_PARKED],
 }
 
 /// Runs unified register allocation on `func`, mutating it in-place (two-address normalization,
@@ -302,7 +327,7 @@ pub fn allocate_vregs(
     // Values parked on the stack around calls, and those that did not get a register even so.
     let mut split_budget: u32 = 8;
     let mut split: Vec<VReg> = Vec::new();
-    let mut banned: Vec<VReg> = Vec::new();
+    let mut banned: Vec<VReg> = cfg.strategy.never_park.into_iter().flatten().collect();
     for iter in 0..MAX_ITERS {
         stats.iterations = iter + 1;
         enforce_inst_operand_classes(func, cfg);
@@ -400,9 +425,14 @@ pub fn allocate_vregs(
                 &spilled,
                 &banned,
                 &ram,
-                cfg.strategy.park_until_use,
+                cfg.strategy,
             );
             if !parked.is_empty() {
+                for &v in &parked {
+                    if let Some(p) = stats.parked.iter_mut().find(|p| p.is_none()) {
+                        *p = Some(v);
+                    }
+                }
                 split.extend(parked);
                 stats.stack_splits += 1;
                 continue;

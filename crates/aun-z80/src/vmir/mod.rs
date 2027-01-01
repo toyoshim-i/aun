@@ -1147,6 +1147,18 @@ pub struct VmirFixedStackPrologue {
     pub spill_p1: bool,
 }
 
+/// Where the second arm of an `if` with two arms goes. Inline it costs a jump over it; out of
+/// line it costs a jump back, and may push the branch out of `jr` range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ArmLayout {
+    /// Inline when it is a single block.
+    #[default]
+    SingleBlockInline,
+    /// Inline whatever its size.
+    Inline,
+    OutOfLine,
+}
+
 /// Structured Z80 virtual-register function ready for unified register allocation,
 /// shadow-bank mode switching, post-regalloc Uchiguri frame binding, and LIR lowering.
 #[derive(Debug, Clone)]
@@ -1157,6 +1169,7 @@ pub struct VmirFunction {
     pub blocks: Vec<VmirBlock>,
     /// Preferred successor IDs survive condition inversion and block reordering.
     pub hot_successors: HashMap<VBlockId, VBlockId>,
+    pub arm_layout: ArmLayout,
     pub vregs: Vec<VRegInfo>,
     pub frame_slots: Vec<FrameSlotInfo>,
     pub entry_params: Vec<(VReg, PhysLoc)>,
@@ -1190,6 +1203,7 @@ impl VmirFunction {
             sym: sym.into(),
             blocks: Vec::new(),
             hot_successors: HashMap::new(),
+            arm_layout: ArmLayout::default(),
             vregs: Vec::new(),
             frame_slots: Vec::new(),
             entry_params: Vec::new(),

@@ -1056,13 +1056,15 @@ fn z80_e2e_issue49_selective_hot_inlining_and_post_inline_static_ix() {
                     "step_ball_substep must inline {helper}:\n{step_body}"
                 );
             }
-            let ix_loads = step_body.matches("push hl\n    pop ix").count();
+            let ix_loads = step_body.matches("push hl\n    pop ix").count()
+                + step_body.matches("add ix, de").count();
             assert_eq!(
                 ix_loads, 1,
                 "step_ball_substep must compute static-IX base once in prologue (got {ix_loads}):\n{step_body}"
             );
             assert_eq!(
-                step_body.matches("ld de, __aun_ram").count(),
+                step_body.matches("ld de, __aun_ram\n").count()
+                    + step_body.matches("ld ix, __aun_ram\n").count(),
                 1,
                 "step_ball_substep must add __aun_ram base once in prologue:\n{step_body}"
             );

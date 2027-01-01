@@ -1566,14 +1566,12 @@ pub(crate) fn should_adopt_vmir_main_only(
         || (vmir.bytes < legacy.bytes && vmir.weighted_tstates <= legacy.weighted_tstates)
 }
 
-type CompileResult = Result<
-    Option<(
-        VmirCompiledFn,
-        RegAllocStats,
-        crate::vmir::shadow_bank::ShadowSwitchStats,
-    )>,
-    String,
->;
+type CompiledVariant = (
+    VmirCompiledFn,
+    RegAllocStats,
+    crate::vmir::shadow_bank::ShadowSwitchStats,
+);
+type CompileResult = Result<Option<CompiledVariant>, String>;
 
 /// `true` when `a` beats `b`: relative size and time added up, the optimization goal counting twice.
 fn is_cheaper(a: FnLirCost, b: FnLirCost, goal: OptGoal) -> bool {
@@ -1687,7 +1685,8 @@ impl VariantCompiler<'_> {
                     .transpose()
             }
         };
-        search_allocations(&start, (best, cost), goal, compile, measure)
+        let found = search_allocations(&start, (best, cost), goal, compile, measure);
+        Ok(choose_layout(found?, goal, measure))
     }
 }
 
@@ -1704,7 +1703,7 @@ fn search_allocations(
     goal: OptGoal,
     compile: impl Fn(&RegAllocConfig) -> CompileResult,
     measure: impl Fn(&VmirCompiledFn) -> Option<FnLirCost>,
-) -> CompileResult {
+) -> Result<(Option<CompiledVariant>, Option<FnLirCost>), String> {
     let mut at = *cfg;
     for k in 0..RegAllocConfig::NEIGHBORS {
         // A failed allocation reports no statistics, so every variant is worth trying.
@@ -1741,7 +1740,39 @@ fn search_allocations(
             (best, cost, at) = (Ok(Some(trial)), trial_cost, next);
         }
     }
-    best
+    Ok((best?, cost))
+}
+
+/// Tries the other places for the second arms of branches, which leaves the allocation alone.
+fn choose_layout(
+    (best, mut cost): (Option<CompiledVariant>, Option<FnLirCost>),
+    goal: OptGoal,
+    measure: impl Fn(&VmirCompiledFn) -> Option<FnLirCost>,
+) -> Option<CompiledVariant> {
+    use crate::vmir::ArmLayout;
+    use crate::vmir::liveness::VmirCfg;
+    use crate::vmir::lower::analysis::compute_vmir_emit_order;
+    let mut best = best?;
+    let vcfg = VmirCfg::build(&best.0.vmir);
+    let order = |f: &VmirCompiledFn| compute_vmir_emit_order(&f.vmir, &vcfg);
+    let mut seen = vec![order(&best.0)];
+    for layout in [ArmLayout::OutOfLine, ArmLayout::Inline] {
+        let mut trial = best.0.clone();
+        trial.vmir.arm_layout = layout;
+        let placed = order(&trial);
+        if seen.contains(&placed) {
+            continue;
+        }
+        seen.push(placed);
+        cost = cost.or_else(|| measure(&best.0));
+        let trial_cost = measure(&trial);
+        if let (Some(t), Some(c)) = (trial_cost, cost)
+            && is_cheaper(t, c, goal)
+        {
+            (best.0, cost) = (trial, trial_cost);
+        }
+    }
+    Some(best)
 }
 
 /// Decides whether to adopt VMIR over Legacy based on exact post-peephole costs, optimization

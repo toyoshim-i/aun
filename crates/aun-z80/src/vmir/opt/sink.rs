@@ -17,6 +17,8 @@ enum Reads<'a> {
     None,
     Mem(&'a SymExpr, i32),
     Frame(FrameSlotId),
+    /// Somewhere behind a pointer.
+    Ind(VReg),
 }
 
 fn sinkable<'a>(
@@ -37,6 +39,9 @@ fn sinkable<'a>(
         VmirInst::LoadFrame8 { dst, slot, .. } | VmirInst::LoadFrame16 { dst, slot, .. } => {
             (*dst, Reads::Frame(*slot))
         }
+        VmirInst::LoadInd8 { dst, base, .. } | VmirInst::LoadInd16 { dst, base, .. } => {
+            (*dst, Reads::Ind(*base))
+        }
         // A copy out of the accumulator follows the load that feeds it.
         VmirInst::Mov8 { dst, src } if once(*src) => match prev? {
             VmirInst::LoadMem8 { dst: loaded, addr } if loaded == src => {
@@ -54,6 +59,18 @@ fn blocks_read(reads: &Reads<'_>, inst: &VmirInst, slots: &[FrameSlotInfo]) -> b
         Reads::None => return false,
         Reads::Mem(addr, w) => (Some((*addr, *w)), None),
         Reads::Frame(slot) => (None, Some(*slot)),
+        Reads::Ind(_) => {
+            return match inst {
+                // No pointer leads to an argument of a call that has not started yet.
+                VmirInst::StoreMem8 { addr, .. } | VmirInst::StoreMem16 { addr, .. } => {
+                    !matches!(addr, SymExpr::Sym(name) if name.starts_with("__aun_vmir_p"))
+                }
+                VmirInst::StoreFrame8 { slot, .. } | VmirInst::StoreFrame16 { slot, .. } => {
+                    slots.get(slot.0 as usize).is_none_or(|i| i.addr_taken)
+                }
+                _ => blocks_read(&Reads::Frame(FrameSlotId(u32::MAX)), inst, slots),
+            };
+        }
     };
     let escaped = frame.is_none_or(|s| slots.get(s.0 as usize).is_none_or(|i| i.addr_taken));
     match inst {
@@ -95,6 +112,8 @@ fn wants_accumulator(func: &VmirFunction, consumer: &VmirInst, v: VReg) -> bool 
 
 /// Moves each sinkable definition directly above its first use in the same block.
 pub(super) fn sink_defs_to_first_use(func: &mut VmirFunction) {
+    let vcfg = VmirCfg::build(func);
+    let live = VmirLiveness::compute(func, &vcfg);
     let (uses, defs) = compute_vreg_use_def_counts(func);
     let once = |v: VReg| uses[v.0 as usize] == 1 && defs[v.0 as usize] == 1;
     let zero: HashSet<VReg> = func
@@ -136,6 +155,13 @@ pub(super) fn sink_defs_to_first_use(func: &mut VmirFunction) {
             let Some(mut j) = target else {
                 continue;
             };
+            // Keeping a pointer longer costs more than keeping what it points to.
+            if let Reads::Ind(base) = reads
+                && !live.live_out[bi].contains(base.0 as usize)
+                && !insts[j..].iter().any(|l| inst_reads_vreg(l, base))
+            {
+                continue;
+            }
             // Operands of the same consumer keep their source order.
             if !wants_accumulator(func, &insts[j], dst) {
                 let consumer = j;
@@ -201,6 +227,7 @@ pub(super) fn sink_defs_into_arms(func: &mut VmirFunction) {
                 _ => continue,
             };
             if !single_def(dst)
+                || matches!(reads, Reads::Ind(_))
                 || vcfg.preds[arm].len() != 1
                 || insts[i + 1..].iter().any(|later| {
                     matches!(later, VmirInst::VolatileBegin | VmirInst::VolatileEnd)
@@ -214,6 +241,154 @@ pub(super) fn sink_defs_into_arms(func: &mut VmirFunction) {
             func.blocks[arm].insts.insert(0, inst);
         }
     }
+}
+
+/// Longest address computation that moves as a whole.
+const MAX_ADDRESS_INSTS: usize = 8;
+
+/// Computes the address of a byte store after the value to store, when the value needs `HL` too.
+///
+/// `table[i] = f(x)` evaluates the address first. If `f` walks a pointer itself, the address has
+/// to leave `HL` meanwhile, which costs more than keeping the byte in another register.
+pub(super) fn sink_store_addresses(func: &mut VmirFunction) {
+    let vcfg = VmirCfg::build(func);
+    let live = VmirLiveness::compute(func, &vcfg);
+    let flags = FlagLiveness::build(func, &vcfg);
+    let (uses, defs) = compute_vreg_use_def_counts(func);
+    let single_def = |v: VReg| defs[v.0 as usize] == 1;
+    for bi in 0..func.blocks.len() {
+        let insts = &func.blocks[bi].insts;
+        let mut moves: Vec<(usize, usize, usize)> = Vec::new();
+        for (j, store) in insts.iter().enumerate() {
+            let VmirInst::StoreInd8 {
+                base,
+                src: VOp8::VReg(src),
+                ..
+            } = *store
+            else {
+                continue;
+            };
+            if uses[base.0 as usize] != 1 || !single_def(base) {
+                continue;
+            }
+            // The value is ready here; its copy into `A` stays next to the store.
+            let mut to = j;
+            if to > 0 && matches!(insts[to - 1], VmirInst::VolatileBegin) {
+                to -= 1;
+            }
+            match insts[..to].last() {
+                Some(VmirInst::Mov8 { dst, .. }) if *dst == src => to -= 1,
+                _ if is_acc_class_opt(func.vregs[src.0 as usize].class) => continue,
+                _ => {}
+            }
+            let low = j.saturating_sub(MAX_SINK_DIST);
+            let Some(join) = (low..to)
+                .rev()
+                .find(|&k| inst_defines_vreg(&insts[k], base))
+            else {
+                continue;
+            };
+            if !matches!(insts[join], VmirInst::PairJoin { .. }) {
+                continue;
+            }
+            let Some(from) = address_start(insts, join, &uses, &defs) else {
+                continue;
+            };
+            if moves.last().is_some_and(|m| from < m.2) {
+                continue;
+            }
+            let between = &insts[join + 1..to];
+            let needs_hl = between.iter().any(|i| {
+                let mut found = false;
+                i.for_each_def(|v| {
+                    found |= matches!(
+                        func.vregs[v.0 as usize].class,
+                        RegClass::Hl16 | RegClass::Ptr16
+                    );
+                });
+                found
+            });
+            let fixed_regs = between.iter().any(|i| {
+                i.extra_clobbers() != RegMask::NONE
+                    || matches!(i, VmirInst::VolatileBegin | VmirInst::VolatileEnd)
+            });
+            if !needs_hl
+                || fixed_regs
+                || !flags.dead_after(func, &vcfg, bi, join)
+                || !flags.dead_before(func, &vcfg, bi, to)
+            {
+                continue;
+            }
+            // What the address is made of stays alive and unchanged on its own account.
+            let kept = insts[from..=join].iter().all(|i| {
+                let mut ok = true;
+                i.for_each_use(|u| {
+                    let inside = insts[from..=join].iter().any(|d| inst_defines_vreg(d, u));
+                    ok &= inside
+                        || !between.iter().any(|b| inst_defines_vreg(b, u))
+                            && (live.live_out[bi].contains(u.0 as usize)
+                                || insts[to..].iter().any(|l| inst_reads_vreg(l, u)));
+                });
+                ok
+            });
+            if kept {
+                moves.push((from, join, to));
+            }
+        }
+        let insts = &mut func.blocks[bi].insts;
+        for (from, join, to) in moves {
+            insts[from..to].rotate_left(join + 1 - from);
+        }
+    }
+}
+
+/// First of the adjacent instructions ending at `join` that compute its operands and nothing
+/// else, provided that they use the accumulator and do not depend on earlier flags.
+fn address_start(insts: &[VmirInst], join: usize, uses: &[u32], defs: &[u32]) -> Option<usize> {
+    let movable = |i: &VmirInst| {
+        matches!(
+            i,
+            VmirInst::Mov8 { .. }
+                | VmirInst::Const8 { .. }
+                | VmirInst::ConstHi8 { .. }
+                | VmirInst::Alu8 {
+                    dst: Some(_),
+                    rhs: VOp8::VReg(_)
+                        | VOp8::Imm(_)
+                        | VOp8::GlobalLo { .. }
+                        | VOp8::GlobalHi { .. },
+                    ..
+                }
+        )
+    };
+    let mut from = join;
+    while from > 0 && join - from < MAX_ADDRESS_INSTS && movable(&insts[from - 1]) {
+        let mut local = true;
+        insts[from - 1].for_each_def(|d| {
+            let read: u32 = insts[from..=join]
+                .iter()
+                .map(|i| {
+                    let mut n = 0;
+                    i.for_each_use(|u| n += u32::from(u == d));
+                    n
+                })
+                .sum();
+            local &= defs[d.0 as usize] == 1 && read > 0 && read == uses[d.0 as usize];
+        });
+        if !local {
+            break;
+        }
+        from -= 1;
+    }
+    let computes = insts[from..join]
+        .iter()
+        .any(|i| matches!(i, VmirInst::Alu8 { .. }));
+    (computes
+        && insts[from..join]
+            .iter()
+            .find(|i| inst_reads_flags(i) || inst_writes_flags(i))
+            .is_none_or(|i| !inst_reads_flags(i)))
+    .then_some(from)
 }
 
 fn inst_reads_vreg(inst: &VmirInst, v: VReg) -> bool {

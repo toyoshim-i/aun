@@ -94,6 +94,7 @@ fn optimize_operand_order(func: &mut VmirFunction, size_mode: bool) {
     pointer::share_static_pointer(func);
     byte_chain::chain_consecutive_static_byte_ops(func, size_mode);
     sink::sink_defs_into_arms(func);
+    sink::sink_store_addresses(func);
     sink::sink_defs_to_first_use(func);
     local::raise_last_use_stores(func);
 }

@@ -1440,3 +1440,85 @@ fn word_steps_shrink_to_a_byte_when_nobody_reads_the_high_half() {
         assert_eq!((wide, narrow), (high_read, !high_read), "{insts:#?}");
     }
 }
+
+#[test]
+fn a_store_address_is_computed_after_a_value_that_needs_hl() {
+    for needs_hl in [true, false] {
+        let mut f = VmirFunction::new(0, "late", "late");
+        let [i, a0, lo, a1, a2, hi, x, t] = std::array::from_fn(|_| f.new_vreg(RegClass::Any8));
+        for v in [a0, a1, a2] {
+            f.vregs[v.0 as usize].class = RegClass::Acc8;
+        }
+        let addr = f.new_vreg(RegClass::Gpr16);
+        let q = f.new_vreg(RegClass::Any16);
+        let p = f.new_vreg(RegClass::Ptr16);
+        f.entry_params = vec![
+            (i, PhysLoc::Reg8(PhysReg8::C)),
+            (q, PhysLoc::Reg16(PhysReg16::DE)),
+        ];
+        let alu = |op, dst, lhs, rhs| VmirInst::Alu8 {
+            op,
+            dst: Some(dst),
+            lhs,
+            rhs,
+        };
+        let mut insts = vec![
+            m8(a0, i),
+            alu(AluOp8::Add, a1, a0, VOp8::Imm(0x40)),
+            m8(lo, a1),
+            alu(AluOp8::Adc, a2, a1, VOp8::Imm(0x6A)),
+            m8(hi, a2),
+            VmirInst::PairJoin { dst: addr, hi, lo },
+        ];
+        if needs_hl {
+            insts.push(add16(p, q, q));
+            insts.push(VmirInst::LoadInd8 {
+                dst: x,
+                base: p,
+                disp: 0,
+            });
+        } else {
+            insts.push(c8(x, 7));
+        }
+        insts.push(VmirInst::StoreInd8 {
+            base: addr,
+            disp: 0,
+            src: VOp8::VReg(x),
+        });
+        insts.push(m8(t, i));
+        f.blocks.push(mk_bb(0, insts, ret_a(t)));
+        sink::sink_store_addresses(&mut f);
+        let at = |want: VReg| {
+            let defines = |inst: &VmirInst| inst_defines_vreg(inst, want);
+            f.blocks[0].insts.iter().position(defines).unwrap()
+        };
+        assert_eq!(at(addr) > at(x), needs_hl, "{:#?}", f.blocks[0].insts);
+        assert!(at(a0) < at(a1) && at(a2) < at(addr));
+    }
+}
+
+#[test]
+fn an_argument_behind_a_pointer_is_loaded_after_memory_arguments() {
+    for (target, moves) in [("__aun_vmir_p7_3", true), ("g1", false)] {
+        let mut f = VmirFunction::new(0, "args", "args");
+        let [p, v, w] = std::array::from_fn(|_| f.new_vreg(RegClass::Any16));
+        f.entry_params = vec![(p, PhysLoc::Reg16(PhysReg16::IX))];
+        let call = VmirInst::Call {
+            target: "f".into(),
+            args: vec![(v, PhysLoc::Reg16(PhysReg16::HL))],
+            rets: vec![],
+            clobbers: RegMask::HL,
+            caller_save: RegMask::NONE,
+        };
+        let load = |dst, disp| VmirInst::LoadInd16 { dst, base: p, disp };
+        let store = VmirInst::StoreMem16 {
+            addr: SymExpr::Sym(target.into()),
+            src: w,
+        };
+        let insts = vec![load(v, 1), c16(w, 5), store, call, load(w, 3)];
+        f.blocks.push(mk_bb(0, insts, ret_void()));
+        sink::sink_defs_to_first_use(&mut f);
+        let first = matches!(f.blocks[0].insts[0], VmirInst::LoadInd16 { .. });
+        assert_eq!(!first, moves, "{:#?}", f.blocks[0].insts);
+    }
+}

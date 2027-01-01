@@ -1,7 +1,7 @@
 //! Lowers an allocated, bank-switched [`VmirFunction`] + resolved *Uchiguri* frame addresses
 //! into pure typed [`LirEmission`].
 
-mod analysis;
+pub(super) mod analysis;
 mod frame;
 mod frame_base;
 

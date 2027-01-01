@@ -12,7 +12,7 @@ use std::collections::{BinaryHeap, VecDeque};
 /// first) so hot natural loop bodies stay contiguous with their headers/latches, single-arm `if`
 /// bodies stay inline before their merge block, `jr`/`djnz` branches stay in 8-bit range, and
 /// cold exits/traps sink out of line ($O((V + E) \log V)$).
-pub(super) fn compute_vmir_emit_order(func: &VmirFunction, vcfg: &VmirCfg) -> Vec<usize> {
+pub(in crate::vmir) fn compute_vmir_emit_order(func: &VmirFunction, vcfg: &VmirCfg) -> Vec<usize> {
     let nb = func.blocks.len();
     if nb <= 1 {
         return (0..nb).collect();
@@ -46,20 +46,40 @@ pub(super) fn compute_vmir_emit_order(func: &VmirFunction, vcfg: &VmirCfg) -> Ve
         }
     }
 
+    // Coalesced copies emit nothing. EXX, EX AF and copies between banks are real work.
+    let no_code = |insts: &[VmirInst]| {
+        insts.iter().all(|inst| match inst {
+            VmirInst::Mov8 { dst, src } | VmirInst::Mov16 { dst, src } => func
+                .allocated
+                .get(dst)
+                .is_some_and(|loc| Some(loc) == func.allocated.get(src)),
+            _ => false,
+        })
+    };
+    // A branch to one of these becomes `ret cc`, and the other arm follows without a jump.
+    let only_returns: Vec<bool> = func
+        .blocks
+        .iter()
+        .map(|bb| {
+            matches!(bb.term, VmirTerm::Ret { cond: None, .. })
+                && !func.save_ix
+                && !func.save_iy
+                && no_code(&bb.insts)
+        })
+        .collect();
+    // `jp cc, f` already is both the branch and the call.
+    let only_calls = |i: usize| {
+        matches!(func.blocks[i].term, VmirTerm::Ret { .. })
+            && matches!(func.blocks[i].insts.split_first(),
+                Some((VmirInst::Call { .. }, rest)) if no_code(rest))
+    };
     // A split edge can become a zero-byte path only after coloring.
     // Do not let a coalesced copy hide the join from the size heuristic.
-    // EXX, EX AF and copies between banks must still count as real work.
     let mut forwards = vec![None; nb];
     if func.size_mode {
         for (i, bb) in func.blocks.iter().enumerate() {
             if let VmirTerm::Jump(target) = bb.term
-                && bb.insts.iter().all(|inst| match inst {
-                    VmirInst::Mov8 { dst, src } | VmirInst::Mov16 { dst, src } => func
-                        .allocated
-                        .get(dst)
-                        .is_some_and(|loc| Some(loc) == func.allocated.get(src)),
-                    _ => false,
-                })
+                && no_code(&bb.insts)
             {
                 forwards[i] = vcfg.block_idx.get(&target).copied();
             }
@@ -102,6 +122,7 @@ pub(super) fn compute_vmir_emit_order(func: &VmirFunction, vcfg: &VmirCfg) -> Ve
                     vcfg.loop_depth[i],
                     !is_trap[i],
                     !is_ret[i],
+                    !only_returns[i] || only_calls(first) || only_calls(second),
                     rem_in_deg[i] == 0,
                     !through_copies
                         || !forwards[i].is_some_and(|join| !placed[join] && rem_in_deg[join] > 1),
@@ -114,7 +135,33 @@ pub(super) fn compute_vmir_emit_order(func: &VmirFunction, vcfg: &VmirCfg) -> Ve
             }
         };
         let local_next = match func.blocks[bi].term {
-            VmirTerm::Jump(t) => next_avail(t),
+            VmirTerm::Jump(t) => next_avail(t).map(|join| {
+                // The other arm of an `if` falls into the join, unless it is known to be cold.
+                // Out of line it would take a jump back and push the branch out of `jr` range.
+                let branch = vcfg.idom[join].filter(|&b| {
+                    func.arm_layout != ArmLayout::OutOfLine && rem_in_deg[join] > 0 && b != join
+                });
+                let other_arm = branch.and_then(|b| {
+                    vcfg.succs[b].iter().copied().find(|&arm| {
+                        arm != join
+                            && !placed[arm]
+                            && !is_trap[arm]
+                            && vcfg.preds[arm].len() == 1
+                            && vcfg.loop_depth[arm] == vcfg.loop_depth[join]
+                            && func
+                                .hot_successors
+                                .get(&func.blocks[b].id)
+                                .is_none_or(|&hot| hot == func.blocks[arm].id)
+                            && vcfg.preds[join]
+                                .iter()
+                                .any(|&p| !placed[p] && dominated_by(vcfg, p, arm))
+                            && (func.arm_layout == ArmLayout::Inline
+                                || matches!(func.blocks[arm].term, VmirTerm::Jump(j)
+                                    if vcfg.block_idx.get(&j) == Some(&join)))
+                    })
+                });
+                other_arm.unwrap_or(join)
+            }),
             VmirTerm::CondJump {
                 then_bb, else_bb, ..
             } => match (next_avail(else_bb), next_avail(then_bb)) {
@@ -156,6 +203,17 @@ pub(super) fn compute_vmir_emit_order(func: &VmirFunction, vcfg: &VmirCfg) -> Ve
         });
     }
     order
+}
+
+/// `true` when every path to `node` passes `dom`.
+fn dominated_by(vcfg: &VmirCfg, mut node: usize, dom: usize) -> bool {
+    while node != dom {
+        match vcfg.idom[node] {
+            Some(up) if up != node => node = up,
+            _ => return false,
+        }
+    }
+    true
 }
 
 pub(super) fn compute_block_entry_banks(

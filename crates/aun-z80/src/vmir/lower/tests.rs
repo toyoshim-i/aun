@@ -1651,3 +1651,63 @@ fn size_layout_defers_only_coalesced_copies_on_unhinted_edges() {
     f.allocated.insert(dst, PhysLoc::Reg8(PhysReg8::CAlt));
     assert_eq!(next(&f), 2);
 }
+
+/// Block 0 branches to 1 or 2, which hold `insts` and end in `terms`; block 3 returns.
+fn two_arms(insts: [Vec<VmirInst>; 2], terms: [VmirTerm; 2]) -> VmirFunction {
+    let mut f = VmirFunction::new(0, "arms", "arms");
+    let branch = VmirTerm::CondJump {
+        cond: Cond::C,
+        then_bb: VBlockId(1),
+        else_bb: VBlockId(2),
+    };
+    let [i1, i2] = insts;
+    let [t1, t2] = terms;
+    f.blocks = [(vec![], branch), (i1, t1), (i2, t2), (vec![], plain_ret())]
+        .into_iter()
+        .enumerate()
+        .map(|(id, (insts, term))| VmirBlock {
+            id: VBlockId(id as u32),
+            label: None,
+            insts,
+            term,
+        })
+        .collect();
+    f
+}
+
+fn plain_ret() -> VmirTerm {
+    VmirTerm::Ret {
+        cond: None,
+        vals: vec![],
+    }
+}
+
+#[test]
+fn the_second_arm_falls_into_the_join_unless_moved_out_of_line() {
+    let x = VReg(0);
+    let step = || vec![VmirInst::Inc8 { dst: x, src: x }];
+    let join = || VmirTerm::Jump(VBlockId(3));
+    let mut f = two_arms([step(), step()], [join(), join()]);
+    let cfg = VmirCfg::build(&f);
+    assert_eq!(compute_vmir_emit_order(&f, &cfg), [0, 2, 1, 3]);
+    f.arm_layout = ArmLayout::OutOfLine;
+    assert_eq!(compute_vmir_emit_order(&f, &cfg), [0, 2, 3, 1]);
+    f.arm_layout = ArmLayout::SingleBlockInline;
+    f.hot_successors.insert(VBlockId(0), VBlockId(2));
+    assert_eq!(compute_vmir_emit_order(&f, &cfg), [0, 2, 3, 1]);
+}
+
+#[test]
+fn an_arm_that_only_returns_leaves_the_fallthrough_to_the_other() {
+    let work = || {
+        vec![VmirInst::Const8 {
+            dst: VReg(0),
+            val: 1,
+        }]
+    };
+    for (insts, next) in [([vec![], work()], 2), ([work(), vec![]], 1)] {
+        let f = two_arms(insts, [plain_ret(), plain_ret()]);
+        let cfg = VmirCfg::build(&f);
+        assert_eq!(compute_vmir_emit_order(&f, &cfg)[1], next);
+    }
+}
