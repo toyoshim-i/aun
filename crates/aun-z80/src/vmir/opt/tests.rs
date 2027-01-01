@@ -1417,3 +1417,26 @@ fn masks_go_only_when_no_later_use_sees_the_cleared_bits() {
         assert_eq!(ands, kept, "{:#?}", f.blocks[0].insts);
     }
 }
+
+#[test]
+fn word_steps_shrink_to_a_byte_when_nobody_reads_the_high_half() {
+    for high_read in [false, true] {
+        let mut f = VmirFunction::new(0, "low", "low");
+        let [w, d] = std::array::from_fn(|_| f.new_vreg(RegClass::Any16));
+        let [hi, lo] = std::array::from_fn(|_| f.new_vreg(RegClass::Any8));
+        f.entry_params = vec![(w, PhysLoc::Reg16(PhysReg16::HL))];
+        f.blocks.push(mk_bb(
+            0,
+            vec![
+                VmirInst::Dec16 { dst: d, src: w },
+                VmirInst::PairSplit { hi, lo, src: d },
+            ],
+            ret_a(if high_read { hi } else { lo }),
+        ));
+        local::step_only_low_byte(&mut f);
+        let insts = &f.blocks[0].insts;
+        let wide = insts.iter().any(|i| matches!(i, VmirInst::Dec16 { .. }));
+        let narrow = insts.iter().any(|i| matches!(i, VmirInst::Dec8 { .. }));
+        assert_eq!((wide, narrow), (high_read, !high_read), "{insts:#?}");
+    }
+}

@@ -52,6 +52,14 @@ pub(super) fn chain_consecutive_static_byte_ops(func: &mut VmirFunction, size_mo
     fuse_const_byte_stores(func);
     let (uses, defs) = compute_vreg_use_def_counts(func);
     let nb = func.blocks.len();
+    let mut constants: HashMap<VReg, u8> = HashMap::new();
+    for inst in func.blocks.iter().flat_map(|b| &b.insts) {
+        if let VmirInst::Const8 { dst, val } = *inst
+            && defs[dst.0 as usize] == 1
+        {
+            constants.insert(dst, val);
+        }
+    }
 
     for bi in 0..nb {
         let n = func.blocks[bi].insts.len();
@@ -248,6 +256,7 @@ pub(super) fn chain_consecutive_static_byte_ops(func: &mut VmirFunction, size_mo
                 VmirInst::StoreMem8 { addr, src }
                     if !is_fixed_hl_half(func.vregs[src.0 as usize].class) =>
                 {
+                    next_const_a = constants.get(src).copied();
                     let (base, off) = split_sym_expr(addr);
                     Some(ChainOp {
                         start: i,

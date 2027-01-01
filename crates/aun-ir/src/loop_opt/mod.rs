@@ -10,6 +10,7 @@ mod iv_reduce;
 mod iv_shift;
 mod local_ssa;
 mod mem_coalesce;
+mod nested_cursor;
 mod nonzero_guard;
 mod osr_byte_copy;
 mod reassoc_shift;
@@ -256,6 +257,7 @@ pub fn optimize_mir_loops_for_fns(
                 policy.osr_multi_array_unrolled,
                 !policy.u32_countup_to_countdown,
             );
+            nested_cursor::carry_nested_cursors(func, globals, is_release, pointer_bytes);
             hoist_dead_counted_loop_phi_ivs(func, is_release);
             hoist_dead_counted_loop_slot_ivs(func, is_release);
             collapse_osr_ref_aliases(func);

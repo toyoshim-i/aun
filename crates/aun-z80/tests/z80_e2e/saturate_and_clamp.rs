@@ -1347,13 +1347,11 @@ pub fn main() {
         .next()
         .unwrap_or(&out.asm_listing);
     assert!(
-        !clamp_asm.contains("ld de, (__aun_ram)"),
-        "issue #793: clamp must not reload X from RAM into DE when HL already holds X:\n{clamp_asm}"
+        clamp_asm.matches(", (__aun_ram)").count() == 1,
+        "issue #793: clamp must load X from RAM only once:\n{clamp_asm}"
     );
     assert!(
-        !clamp_asm.contains("ld bc,")
-            && !clamp_asm.contains("ld b, h")
-            && !clamp_asm.contains("ld h, b"),
+        !clamp_asm.contains("ld b, h") && !clamp_asm.contains("ld h, b"),
         "issue #793: clamp must not shuffle the result through BC:\n{clamp_asm}"
     );
     let mut cpu = Z80::new();

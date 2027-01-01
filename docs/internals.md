@@ -68,7 +68,7 @@ All 11 backends invoke `aun_ir::pipeline::prepare_with_cost_model_and_hook` with
    - **Stage B — Cross-Cluster Inlining** (`inline/mod.rs`): Runs the remaining duplication budget across cross-cluster call sites (or runs globally when `--cluster-opt=off`).
    - **Call-Context Specialization & Pure Tabulation**: Builds and optimizes specialized clones in parallel (`specialize.rs`) and tabulates small pure functions into ROM LUTs (`tabulate.rs`).
 3. **Finite Value-Set Proofs (`finite.rs`)**: Computes bounded value sets for private globals and parameters (in parallel per fixed-point iteration) to fold proven `InvalidEnum` / `StateTag` branches.
-4. **Assert Stripping, Loop Optimizations, Select Formation & Scheduling**: Strips disabled `--checks=...` assertions after VRP/finite proofs, runs slice-param splitting, MIR loop optimizations, native `Select` formation, scalar scheduling, ISR reentrant splitting (`split_isr_shared_reentrant_fns`), and whole-program binary DCE.
+4. **Assert Stripping, Loop Optimizations, Select Formation & Scheduling**: Strips disabled `--checks=...` assertions after VRP/finite proofs, runs slice-param splitting, MIR loop optimizations (including one pointer that runs on through nested loops when its index cannot wrap), native `Select` formation, scalar scheduling, ISR reentrant splitting (`split_isr_shared_reentrant_fns`), and whole-program binary DCE.
 
 ---
 

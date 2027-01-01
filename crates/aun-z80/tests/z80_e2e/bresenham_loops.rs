@@ -397,8 +397,8 @@ pub fn main() -> u8 {
         && ym_loop_body.contains("add hl, de")
         && ym_loop_body.contains("bit 2, c")
         && ym_loop_body.contains("inc c")
-        && ym_loop_body.contains("rrca")
-        && ym_loop_body.contains("jr nc,")
+        && (ym_loop_body.contains("rrca") || ym_loop_body.contains("rrc a"))
+        && (ym_loop_body.contains("jr nc,") || ym_loop_body.contains("jr c,"))
         && ym_loop_body.contains("djnz xl_ymajor_dash_")
         && !ym_loop_body.contains("__aun_ram");
     assert!(

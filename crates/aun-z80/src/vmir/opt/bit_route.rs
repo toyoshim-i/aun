@@ -23,6 +23,9 @@ type Byte = [Bit; 8];
 /// Results fed from one byte; more would not fit next to the source and its pointer.
 const MAX_RESULTS: usize = 4;
 
+/// Leading copies that a run may leave alone.
+const MAX_SKIPPED_COPIES: usize = 2;
+
 /// Forward scan over straight-line bit operations.
 struct Tracker {
     bytes: HashMap<VReg, Byte>,
@@ -113,10 +116,11 @@ struct Result8 {
 }
 
 /// Bytes and T-states of one instruction that the rewrite removes.
-fn op_cost(inst: &VmirInst) -> (u32, u32) {
-    match inst {
-        // Most copies coalesce.
-        VmirInst::Mov8 { .. } => (0, 0),
+fn op_cost(func: &VmirFunction, inst: &VmirInst) -> (u32, u32) {
+    let acc = |v: VReg| is_acc_class_opt(func.vregs[v.0 as usize].class);
+    match *inst {
+        // Other copies mostly coalesce.
+        VmirInst::Mov8 { dst, src } if acc(dst) == acc(src) => (0, 0),
         VmirInst::Alu8 {
             rhs: VOp8::Imm(_), ..
         } => (2, 7),
@@ -154,6 +158,7 @@ pub(super) fn route_bits_through_carry(func: &mut VmirFunction) {
         let insts = &func.blocks[bi].insts;
         let mut plan = None;
         let mut start = 0;
+        let mut skipped = 0;
         while start < insts.len() {
             let mut t = Tracker {
                 bytes: HashMap::new(),
@@ -171,7 +176,14 @@ pub(super) fn route_bits_through_carry(func: &mut VmirFunction) {
                 plan = Some((start..end, p));
                 break;
             }
-            start = end + 1;
+            // The copy may belong to the value computed before the run.
+            if skipped < MAX_SKIPPED_COPIES && matches!(insts[start], VmirInst::Mov8 { .. }) {
+                skipped += 1;
+                start += 1;
+            } else {
+                skipped = 0;
+                start = end + 1;
+            }
         }
         if let Some((range, (src, results, left))) = plan {
             let seq = emit(func, src, &results, left);
@@ -265,36 +277,89 @@ fn plan_run(
             return None;
         }
     }
-    let left = results.iter().all(|r| r.bits.is_sorted_by(|a, b| a > b));
+    // The source may have been rotated already; the best copy to start from needs the fewest steps.
+    let (bytes_old, t_old) = bb.insts[run.clone()]
+        .iter()
+        .map(|i| op_cost(func, i))
+        .fold((0, 0), |a, c| (a.0 + c.0, a.1 + c.1));
+    rotated_copies(bb, run.start, src)
+        .into_iter()
+        .filter(|&(from, _)| {
+            from == src
+                || results
+                    .iter()
+                    .all(|r| r.dst != from && r.base != Some(from))
+        })
+        .filter_map(|(from, by)| {
+            let (left, rotations, count) = feed_order(&results, by)?;
+            let cost = (1 + rotations + 2 * count, 4 + 4 * rotations + 8 * count);
+            (cost.0 < bytes_old && cost.1 < t_old).then_some((cost, from, by, left))
+        })
+        .min_by_key(|c| c.0)
+        .map(|(_, from, by, left)| {
+            for r in &mut results {
+                for b in &mut r.bits {
+                    *b = (*b + by) % 8;
+                }
+            }
+            (from, results, left)
+        })
+}
+
+/// `src` and the values before `at` that hold it rotated left by some amount.
+fn rotated_copies(bb: &VmirBlock, at: usize, src: VReg) -> Vec<(VReg, u8)> {
+    /// How far above the run such a value may be computed.
+    const MAX_REACH: usize = 12;
+    let window = &bb.insts[at.saturating_sub(MAX_REACH)..at];
+    let begin = window
+        .iter()
+        .rposition(|i| inst_defines_vreg(i, src))
+        .map_or(0, |p| p + 1);
+    let mut known = vec![(src, 0u8)];
+    for inst in &window[begin..] {
+        let held = |v: VReg| known.iter().find(|k| k.0 == v).map(|k| k.1);
+        let new = match *inst {
+            VmirInst::Mov8 { dst, src } => held(src).map(|by| (dst, by)),
+            VmirInst::Rlca { dst, src } => held(src).map(|by| (dst, (by + 1) % 8)),
+            VmirInst::Rrca { dst, src } => held(src).map(|by| (dst, (by + 7) % 8)),
+            _ => None,
+        };
+        known.retain(|k| !inst_defines_vreg(inst, k.0));
+        known.extend(new);
+    }
+    known
+}
+
+/// Direction, rotations and bits to move when the source is rotated left by `by`.
+fn feed_order(results: &[Result8], by: u8) -> Option<(bool, u32, u32)> {
+    let bits: Vec<Vec<u8>> = results
+        .iter()
+        .map(|r| r.bits.iter().map(|b| (b + by) % 8).collect())
+        .collect();
+    let left = bits.iter().all(|r| r.is_sorted_by(|a, b| a > b));
+    let right = bits.iter().all(|r| r.is_sorted_by(|a, b| a < b));
+    if !left && !right {
+        return None;
+    }
     let right = results.iter().all(|r| r.bits.is_sorted_by(|a, b| a < b));
     if !left && !right {
         return None;
     }
-    let all: Vec<u8> = results
-        .iter()
-        .flat_map(|r| r.bits.iter().copied())
-        .collect();
-    let mut distinct = all.clone();
-    distinct.sort_unstable();
-    distinct.dedup();
-    if distinct.len() != all.len() {
+    let mut all = bits.concat();
+    let count = all.len();
+    all.sort_unstable();
+    all.dedup();
+    if all.len() != count {
         return None;
     }
+    // A single bit per result moves either way; to the right needs no wrap around bit 7.
     let left = left && !right;
     let rotations = if left {
-        8 - u32::from(distinct[0])
+        8 - u32::from(all[0])
     } else {
-        u32::from(distinct[distinct.len() - 1]) + 1
+        u32::from(all[count - 1]) + 1
     };
-    let (bytes_new, t_new) = (
-        rotations + 2 * all.len() as u32,
-        4 * rotations + 8 * all.len() as u32,
-    );
-    let (bytes_old, t_old) = bb.insts[run]
-        .iter()
-        .map(op_cost)
-        .fold((0, 0), |a, c| (a.0 + c.0, a.1 + c.1));
-    (bytes_new < bytes_old && t_new < t_old).then_some((src, results, left))
+    Some((left, rotations, count as u32))
 }
 
 fn emit(func: &mut VmirFunction, src: VReg, results: &[Result8], left: bool) -> Vec<VmirInst> {

@@ -11,6 +11,7 @@
 
 mod bank_plan;
 mod color;
+mod near_fields;
 mod normalize;
 mod promote;
 mod refine;
@@ -59,13 +60,23 @@ pub struct AllocStrategy {
     pub caller_save: bool,
     /// Park values on the stack from the argument setup to the end of the call.
     pub stack_split: bool,
+    /// Leave such a value on the stack over several calls until its next use.
+    pub park_until_use: bool,
     /// Turn a byte copy from or to a spilled value into the reload or store itself, without a
     /// temporary that may keep the byte in a register for a later reload.
     pub direct_spill_copies: bool,
     /// Keep a value out of the register that would save a neighbor's copy.
     pub yield_to_copies: bool,
+    /// The same for the pair that a neighbor's halves form with other values.
+    pub yield_to_pairs: bool,
     /// Load constant arguments after the copies into other argument registers.
     pub constants_last: bool,
+    /// Copies an argument for `A` after the others, which may reload through it.
+    pub accumulator_last: bool,
+    /// Leave an argument in the register it arrives in even if its copies would rather move.
+    pub keep_arguments: bool,
+    /// Spill a value rather than move it to the index register in which an argument arrives.
+    pub keep_index_arguments: bool,
 }
 
 impl AllocStrategy {
@@ -74,9 +85,14 @@ impl AllocStrategy {
         favor_short_ranges: false,
         caller_save: true,
         stack_split: true,
+        park_until_use: true,
         direct_spill_copies: false,
         yield_to_copies: true,
+        yield_to_pairs: true,
         constants_last: true,
+        accumulator_last: true,
+        keep_arguments: true,
+        keep_index_arguments: false,
     };
 }
 
@@ -182,15 +198,35 @@ impl RegAllocConfig {
                 s.direct_spill_copies = !s.direct_spill_copies;
                 pressure
             }
-            _ => {
+            5 => {
+                s.accumulator_last = !s.accumulator_last;
+                pressure
+            }
+            6 => {
                 s.favor_short_ranges = !s.favor_short_ranges;
                 pressure
+            }
+            7 => {
+                s.keep_arguments = !s.keep_arguments;
+                true
+            }
+            8 => {
+                s.park_until_use = !s.park_until_use;
+                stats.stack_splits > 0
+            }
+            9 => {
+                s.yield_to_pairs = !s.yield_to_pairs;
+                pressure
+            }
+            _ => {
+                s.keep_index_arguments = !s.keep_index_arguments;
+                stats.uses_index_regs
             }
         };
         useful.then_some(c)
     }
 
-    pub(crate) const NEIGHBORS: usize = 6;
+    pub(crate) const NEIGHBORS: usize = 11;
 }
 
 /// Diagnostic counters reported by [`allocate_vregs`].
@@ -243,7 +279,7 @@ pub fn allocate_vregs(
         *cfg
     };
     let cfg = &eff_cfg;
-    normalize_abi_boundaries(func, cfg.strategy.constants_last);
+    normalize_abi_boundaries(func, &cfg.strategy);
     let vcfg = VmirCfg::build(func);
     eliminate_dead_pure_defs(func, &vcfg);
 
@@ -254,6 +290,7 @@ pub fn allocate_vregs(
     let vreg_budget = (func.vregs.len().saturating_mul(6) + 256).min(MAX_VREGS);
     let mut last_spilled: Vec<VReg> = Vec::new();
     let mut offload_budget: u32 = 4;
+    let mut near_budget: u32 = 4;
     // Values parked on the stack around calls, and those that did not get a register even so.
     let mut split_budget: u32 = 8;
     let mut split: Vec<VReg> = Vec::new();
@@ -281,8 +318,11 @@ pub fn allocate_vregs(
             trim_unused_call_caller_saves(func, &vcfg, &liveness, &coloring);
             func.allocated = coloring;
             stats.eliminated_moves = eliminate_redundant_moves(func);
+            refine::read_copied_originals(func, &vcfg);
+            refine::drop_dead_writes(func, &vcfg);
             reuse::reuse_held_values(func, &vcfg);
             if refine::refine_allocated(func, &vcfg) {
+                refine::drop_dead_writes(func, &vcfg);
                 reuse::reuse_held_values(func, &vcfg);
             }
             refine::drop_dead_writes(func, &vcfg);
@@ -319,6 +359,12 @@ pub fn allocate_vregs(
             return Ok(stats);
         }
 
+        if near_budget > 0 && near_fields::walk_near_fields(func, &graph, &spilled) {
+            near_budget -= 1;
+            stats.offloads += 1;
+            continue;
+        }
+
         if offload_budget > 0
             && (try_offload_ptr_to_index_for_spill(func, &vcfg, &liveness, &graph, &spilled, cfg)
                 || cfg.strategy.caller_save
@@ -336,8 +382,15 @@ pub fn allocate_vregs(
         if split_budget > 0 && cfg.strategy.stack_split {
             split_budget -= 1;
             let ram = ram_home_costs(func, &vcfg);
-            let parked =
-                stack_split::split_around_calls(func, &vcfg, &liveness, &spilled, &banned, &ram);
+            let parked = stack_split::split_around_calls(
+                func,
+                &vcfg,
+                &liveness,
+                &spilled,
+                &banned,
+                &ram,
+                cfg.strategy.park_until_use,
+            );
             if !parked.is_empty() {
                 split.extend(parked);
                 stats.stack_splits += 1;

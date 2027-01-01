@@ -1220,6 +1220,7 @@ fn static_global_addrs_enables_vmir_page_indexing_only_when_non_relocatable_fixe
         check_range: false,
         check_bank: false,
         smc_self_dropped: &empty_smc,
+        truthy_only_params: None,
         machine_has_boundaries: &[],
         use_memzero_helper: false,
         use_cmp_s16_helper: false,

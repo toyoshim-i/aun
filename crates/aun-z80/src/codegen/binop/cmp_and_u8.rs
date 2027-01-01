@@ -1265,7 +1265,7 @@ pub(crate) fn shrink_truthy_only_slots(
 /// (`0` vs non-zero: `Terminator::Branch`, `== 0`/`!= 0`, stores into non-escaping
 /// local `bool` slots that are likewise truthy-only, or arguments to interprocedurally
 /// proven private WPO truthy-only `bool` parameters) (#572, #969).
-pub(in crate::codegen) fn compute_truthy_only_bools(
+pub(crate) fn compute_truthy_only_bools(
     func: &IrFunction,
     truthy_only_params: &std::collections::HashSet<(u32, usize)>,
 ) -> std::collections::HashSet<ValueId> {

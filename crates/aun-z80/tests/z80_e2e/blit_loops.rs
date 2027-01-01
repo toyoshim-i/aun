@@ -619,13 +619,24 @@ pub fn main() {
             },
         )
         .expect("z80 #786");
+        // `ld a, (cursor)`, then two bits into each of three registers by `rrca` / `rl r`.
+        let lines: Vec<&str> = out
+            .asm_listing
+            .lines()
+            .map(str::trim)
+            .filter(|l| !matches!(*l, "inc hl" | "inc de"))
+            .collect();
+        let deinterleaves = lines.windows(13).any(|w| {
+            matches!(w[0], "ld a, (hl)" | "ld a, (de)")
+                && w[1..].chunks(4).all(|c| {
+                    c[0] == "rrca" && c[2] == "rrca" && c[1].starts_with("rl ") && c[1] == c[3]
+                })
+        });
         assert!(
-        out.asm_listing.contains(
-            "ld a, (hl)\n    inc hl\n    rrca\n    rl e\n    rrca\n    rl e\n    rrca\n    rl d\n    rrca\n    rl d\n    rrca\n    rl c\n    rrca\n    rl c"
-        ),
-        "issue #786: swap=true copy must use 98T hl-cursor rrca/rl deinterleave:\n{}",
-        out.asm_listing
-    );
+            deinterleaves,
+            "issue #786: swap=true copy must use 98T cursor rrca/rl deinterleave:\n{}",
+            out.asm_listing
+        );
         assert!(
             !out.asm_listing.contains("and 0x2A") && !out.asm_listing.contains("and 0x15"),
             "issue #786: swap=true copy must not emit old mask/shift swap:\n{}",

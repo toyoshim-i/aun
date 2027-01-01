@@ -325,3 +325,187 @@ pub(super) fn hoist_const_arm(func: &mut VmirFunction) {
         }
     }
 }
+
+/// Gives a value the variable it ends up in before the branch, when one arm of `q = p` and
+/// `.. p ..; q = p + 1` does nothing but the copy. The other arm then works on `q` itself, and the
+/// copying arm disappears.
+pub(super) fn name_join_variable_early(func: &mut VmirFunction) {
+    let vcfg = super::super::liveness::VmirCfg::build(func);
+    let live = super::super::liveness::VmirLiveness::compute(func, &vcfg);
+    let mut touched = vec![false; func.blocks.len()];
+    for bi in 0..func.blocks.len() {
+        let VmirTerm::CondJump {
+            cond,
+            then_bb,
+            else_bb,
+        } = func.blocks[bi].term
+        else {
+            continue;
+        };
+        for (arm, other) in [(then_bb, else_bb), (else_bb, then_bb)] {
+            let (Some(&ai), Some(&oi)) = (vcfg.block_idx.get(&arm), vcfg.block_idx.get(&other))
+            else {
+                continue;
+            };
+            let single = |i: usize| i != bi && vcfg.preds[i].len() == 1;
+            if ai == oi || !single(ai) || !single(oi) || touched[ai] || touched[oi] {
+                continue;
+            }
+            let (VmirTerm::Jump(join), VmirTerm::Jump(j2)) =
+                (&func.blocks[ai].term, &func.blocks[oi].term)
+            else {
+                continue;
+            };
+            let (join, rejoins) = (*join, join == j2);
+            let (q, p) = match func.blocks[ai].insts[..] {
+                [VmirInst::Mov8 { dst, src } | VmirInst::Mov16 { dst, src }] => (dst, src),
+                _ => continue,
+            };
+            if !rejoins
+                || func.vregs[q.0 as usize].class != func.vregs[p.0 as usize].class
+                || live.live_out[ai].contains(p.0 as usize)
+                || live.live_out[oi].contains(p.0 as usize)
+                || live.live_in[oi].contains(q.0 as usize)
+                || !ends_in_variable(&func.blocks[oi].insts, p, q)
+            {
+                continue;
+            }
+            let repl = HashMap::from([(p, q)]);
+            for inst in &mut func.blocks[oi].insts {
+                rewrite_vreg_uses_in_inst(inst, &repl);
+            }
+            let copy = func.blocks[ai].insts.remove(0);
+            func.blocks[bi].insts.push(copy);
+            func.blocks[bi].term = VmirTerm::CondJump {
+                cond,
+                then_bb: if arm == then_bb { join } else { then_bb },
+                else_bb: if arm == else_bb { join } else { else_bb },
+            };
+            (touched[ai], touched[oi]) = (true, true);
+            break;
+        }
+    }
+}
+
+/// `true` when `insts` step `p` in place after its other reads and then set `q`, with no call in
+/// between that `q` would have to survive although `p` did not.
+fn ends_in_variable(insts: &[VmirInst], p: VReg, q: VReg) -> bool {
+    let (mut set, mut stepped) = (false, false);
+    for inst in insts {
+        let (mut uses_p, mut uses_q, mut defs_p, mut defs_q) = (false, false, false, false);
+        inst.for_each_use(|v| {
+            uses_p |= v == p;
+            uses_q |= v == q;
+        });
+        inst.for_each_def(|v| {
+            defs_p |= v == p;
+            defs_q |= v == q;
+        });
+        if defs_p || (set && uses_p) || (!set && uses_q) {
+            return false;
+        }
+        if uses_p {
+            stepped = matches!(
+                inst,
+                VmirInst::Inc8 { .. }
+                    | VmirInst::Dec8 { .. }
+                    | VmirInst::Inc16 { .. }
+                    | VmirInst::Dec16 { .. }
+            );
+        } else if !set
+            && stepped
+            && !defs_q
+            && matches!(
+                inst,
+                VmirInst::Call { .. } | VmirInst::CallInd { .. } | VmirInst::InlineAsm { .. }
+            )
+        {
+            return false;
+        }
+        set |= defs_q;
+    }
+    set && stepped
+}
+
+/// Joins every block to the only block that jumps to it, so the passes that work on one block see
+/// the whole straight line.
+pub(super) fn merge_straight_lines(func: &mut VmirFunction) {
+    let n = func.blocks.len();
+    let index: HashMap<VBlockId, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
+    let mut entries = vec![0usize; n];
+    entries[0] = 1;
+    for bb in &func.blocks {
+        bb.term.for_each_succ(|s| {
+            if let Some(&i) = index.get(&s) {
+                entries[i] += 1;
+            }
+        });
+    }
+    let mut gone = vec![false; n];
+    for a in 0..n {
+        if gone[a] {
+            continue;
+        }
+        while let VmirTerm::Jump(next) = func.blocks[a].term
+            && let Some(&b) = index.get(&next)
+            && b != a
+            && entries[b] == 1
+            && func.blocks[b].label.is_none()
+        {
+            gone[b] = true;
+            let tail = std::mem::take(&mut func.blocks[b].insts);
+            let term = std::mem::replace(&mut func.blocks[b].term, VmirTerm::Unreachable);
+            let id = func.blocks[a].id;
+            func.blocks[a].insts.extend(tail);
+            func.blocks[a].term = term;
+            if let Some(hot) = func.hot_successors.remove(&next) {
+                func.hot_successors.insert(id, hot);
+            }
+        }
+    }
+    let mut at = 0;
+    func.blocks.retain(|_| {
+        at += 1;
+        !gone[at - 1]
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn straight_lines_merge_up_to_joins() {
+        let mut f = VmirFunction::new(0, "line", "line");
+        let v = f.new_vreg(RegClass::Any8);
+        let block = |id, term| VmirBlock {
+            id: VBlockId(id),
+            label: None,
+            insts: vec![VmirInst::Const8 {
+                dst: v,
+                val: id as u8,
+            }],
+            term,
+        };
+        let to = |id| VmirTerm::Jump(VBlockId(id));
+        // 0 -> 3 -> 1 -> 2 -> 1: the loop header keeps its own block.
+        f.blocks = vec![
+            block(0, to(3)),
+            block(1, to(2)),
+            block(2, to(1)),
+            block(3, to(1)),
+        ];
+        merge_straight_lines(&mut f);
+        let shape: Vec<_> = f
+            .blocks
+            .iter()
+            .map(|b| (b.id.0, b.insts.len(), b.term.clone()))
+            .collect();
+        assert_eq!(shape, [(0, 2, to(1)), (1, 2, to(1))]);
+    }
+}

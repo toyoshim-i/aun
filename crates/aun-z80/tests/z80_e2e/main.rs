@@ -97,4 +97,5 @@ mod state_exit;
 mod swap_boundary;
 mod vmir_complete;
 mod vmir_coverage;
+mod vmir_loops;
 mod volatile_copy;

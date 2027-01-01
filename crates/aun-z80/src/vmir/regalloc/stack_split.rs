@@ -15,6 +15,9 @@ const MAX_BYTE_CANDIDATES: usize = 6;
 /// How far above the argument setup the values it copies may be computed.
 const MAX_SETUP_REACH: usize = 12;
 
+/// Longest stretch searched for the copies into the fixed operands of an instruction.
+const MAX_OPERAND_SETUP: usize = 32;
+
 /// A region `[start, end]` of one block that a parked value skips; `end` is the clobbering
 /// instruction and `skip` the number of stack restores that must run first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -25,7 +28,12 @@ struct Region {
     skip: usize,
     /// `pop af` would destroy flags that the instruction returns.
     returns_flags: bool,
+    /// Bit `k` is set when neither the setup nor the instruction touches `HALVES[k]`.
+    spared: u8,
 }
+
+/// Registers that can hold a parked byte.
+const HALVES: [PhysReg8; 4] = [PhysReg8::B, PhysReg8::C, PhysReg8::D, PhysReg8::E];
 
 struct Candidate {
     v: VReg,
@@ -33,6 +41,9 @@ struct Candidate {
     bytes: u64,
     tstates: u64,
 }
+
+/// Values live after the last instruction of a region, by block and that instruction.
+type LiveAfter = HashMap<(usize, usize), BitSet>;
 
 /// Undoes the split of every value that still did not get a register, so that it spills normally.
 pub(super) fn undo_splits(
@@ -69,6 +80,7 @@ pub(super) fn split_around_calls(
     spilled: &[VReg],
     banned: &[VReg],
     ram: &[(u64, u64)],
+    until_use: bool,
 ) -> Vec<VReg> {
     let mut wanted = BitSet::new(func.vregs.len());
     for &v in spilled {
@@ -106,13 +118,13 @@ pub(super) fn split_around_calls(
             }
         }
     }
-    let mut cands = candidates(func, vcfg, liveness, &wanted, &ram);
+    let (mut cands, live_after) = candidates(func, vcfg, liveness, &wanted, &ram);
     cands.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.v.cmp(&b.v)));
 
     let weight = |r: &Region| vcfg.block_weight(r.bi);
-    let score = |bytes: u64, tstates: u64, regions: &[Region]| {
+    let score = |bytes: u64, tstates: u64, regions: &[(Region, u8)]| {
         let save_b = 2 * regions.len() as u64;
-        let save_t: u64 = regions.iter().map(|r| 21 * weight(r)).sum();
+        let save_t: u64 = regions.iter().map(|(r, _)| 21 * weight(r)).sum();
         let (db, dt) = (
             bytes as i128 - save_b as i128,
             tstates as i128 - save_t as i128,
@@ -126,16 +138,39 @@ pub(super) fn split_around_calls(
     let is_byte: Vec<bool> = (0..cands.len())
         .map(|i| func.vregs[cands[i].v.0 as usize].width == VRegWidth::W8)
         .collect();
-    let mut best: Option<((i128, i128), Vec<usize>)> = None;
-    let mut offer = |sc: Option<(i128, i128)>, set: Vec<usize>| {
-        if let Some(sc) = sc
-            && best.as_ref().is_none_or(|(b, _)| sc > *b)
+    type Parked = (Vec<usize>, Vec<(Region, u8)>);
+    let mut best: Option<((i128, i128), Parked, Option<PhysReg8>)> = None;
+    // With `home`, the value stays there across the calls that spare it.
+    let mut offer = |set: Vec<usize>, home: Option<usize>| {
+        let members: Vec<&Candidate> = set.iter().map(|&i| &cands[i]).collect();
+        let mut regions = shared_regions(&members);
+        if let Some(k) = home {
+            let all = regions.len();
+            regions.retain(|(r, _)| r.spared >> k & 1 == 0);
+            if regions.is_empty() || regions.len() == all {
+                return;
+            }
+        }
+        let bytes = members.iter().map(|c| c.bytes).sum();
+        let tstates = members.iter().map(|c| c.tstates).sum();
+        let regions = if until_use {
+            join_regions(func, &live_after, &members, &regions)
+        } else {
+            regions
+        };
+        if let Some(sc) = score(bytes, tstates, &regions)
+            && best.as_ref().is_none_or(|(b, ..)| sc > *b)
         {
-            best = Some((sc, set));
+            best = Some((sc, (set, regions), home.map(|k| HALVES[k])));
         }
     };
-    for (i, c) in cands.iter().enumerate() {
-        offer(score(c.bytes, c.tstates, &c.regions), vec![i]);
+    for (i, &byte) in is_byte.iter().enumerate() {
+        offer(vec![i], None);
+        if byte {
+            for k in 0..HALVES.len() {
+                offer(vec![i], Some(k));
+            }
+        }
     }
     let bytes: Vec<usize> = (0..cands.len())
         .filter(|&i| is_byte[i])
@@ -143,31 +178,25 @@ pub(super) fn split_around_calls(
         .collect();
     for (k, &i) in bytes.iter().enumerate() {
         for &j in &bytes[k + 1..] {
-            let (a, b) = (&cands[i], &cands[j]);
-            // Regions shared by both bytes cost one `push`/`pop`.
-            let mut all = a.regions.clone();
-            for r in &b.regions {
-                if !a.regions.iter().any(|s| (s.bi, s.end) == (r.bi, r.end)) {
-                    all.push(*r);
-                }
-            }
-            offer(
-                score(a.bytes + b.bytes, a.tstates + b.tstates, &all),
-                vec![i, j],
-            );
+            offer(vec![i, j], None);
         }
     }
-    let Some((_, set)) = best else {
+    let Some((_, (set, regions), home)) = best else {
         return Vec::new();
     };
     let chosen: Vec<VReg> = set.iter().map(|&i| cands[i].v).collect();
-    for &i in &set {
-        let info = &mut func.vregs[cands[i].v.0 as usize];
-        if cands[i].regions.iter().any(|r| r.returns_flags)
+    for (rank, &v) in chosen.iter().enumerate() {
+        let info = &mut func.vregs[v.0 as usize];
+        if regions
+            .iter()
+            .any(|(r, members)| r.returns_flags && members >> rank & 1 != 0)
             && let Some(c) = info.class.intersect(RegClass::Gpr8)
         {
             info.class = c;
         }
+    }
+    if let Some(home) = home {
+        func.vregs[chosen[0].0 as usize].hint = Some(PhysLoc::Reg8(home));
     }
     if let [a, b] = chosen[..] {
         for (v, r) in [(a, PhysReg8::B), (b, PhysReg8::C)] {
@@ -179,25 +208,15 @@ pub(super) fn split_around_calls(
     // (block, position, rank) orders restores before the saves of a following region; later
     // candidates nest inside earlier ones.
     let mut edits: Vec<(usize, usize, usize, VmirInst)> = Vec::new();
-    for (rank, &i) in set.iter().enumerate() {
-        let c = &cands[i];
-        let wide = !is_byte[i];
-        for r in &c.regions {
-            // Both bytes of a pair skip the larger region, keeping the stack nested.
-            let start = set
-                .iter()
-                .flat_map(|&k| &cands[k].regions)
-                .filter(|s| (s.bi, s.end) == (r.bi, r.end))
-                .map(|s| (s.start, s.skip))
-                .min()
-                .unwrap_or((r.start, r.skip));
-            let (save, restore) = if wide {
-                (VmirInst::SaveWord(c.v), VmirInst::RestoreWord(c.v))
+    for (rank, (&i, &v)) in set.iter().zip(&chosen).enumerate() {
+        for (r, _) in regions.iter().filter(|(_, m)| m >> rank & 1 != 0) {
+            let (save, restore) = if is_byte[i] {
+                (VmirInst::SaveByte(v), VmirInst::RestoreByte(v))
             } else {
-                (VmirInst::SaveByte(c.v), VmirInst::RestoreByte(c.v))
+                (VmirInst::SaveWord(v), VmirInst::RestoreWord(v))
             };
-            edits.push((r.bi, start.0, 2 + rank, save));
-            edits.push((r.bi, r.end + 1 + start.1, 1 - rank, restore));
+            edits.push((r.bi, r.start, 2 + rank, save));
+            edits.push((r.bi, r.end + 1 + r.skip, 1 - rank, restore));
         }
     }
     edits.sort_by_key(|&(bi, at, rank, _)| (bi, at, rank));
@@ -207,13 +226,114 @@ pub(super) fn split_around_calls(
     chosen
 }
 
+/// Regions that the values skip together, each with the set of values live across it.
+fn shared_regions(members: &[&Candidate]) -> Vec<(Region, u8)> {
+    let mut all: Vec<(Region, u8)> = Vec::new();
+    for (k, c) in members.iter().enumerate() {
+        for r in &c.regions {
+            match all.iter_mut().find(|(s, _)| (s.bi, s.end) == (r.bi, r.end)) {
+                // Both bytes of a pair skip the larger region, keeping the stack nested.
+                Some((s, m)) => {
+                    (s.start, s.skip) = (s.start, s.skip).min((r.start, r.skip));
+                    *m |= 1 << k;
+                }
+                None => all.push((*r, 1 << k)),
+            }
+        }
+    }
+    all.sort_unstable();
+    all
+}
+
+/// Joins the regions of several calls in a row with no use in between.
+fn join_regions(
+    func: &VmirFunction,
+    live_after: &LiveAfter,
+    members: &[&Candidate],
+    regions: &[(Region, u8)],
+) -> Vec<(Region, u8)> {
+    let mut out: Vec<(Region, u8)> = Vec::new();
+    for &(r, m) in regions {
+        if let Some((prev, pm)) = out.last_mut()
+            && *pm == m
+            && stays_parked(func, live_after, members, prev, &r)
+        {
+            *prev = Region {
+                start: prev.start,
+                ..r
+            };
+        } else {
+            out.push((r, m));
+        }
+    }
+    out
+}
+
+/// `true` when the values may stay on the stack from region `a` to the end of the next one, `b`.
+fn stays_parked(
+    func: &VmirFunction,
+    live_after: &LiveAfter,
+    members: &[&Candidate],
+    a: &Region,
+    b: &Region,
+) -> bool {
+    let resumed = a.end + 1 + a.skip;
+    if a.bi != b.bi || b.start < resumed {
+        return false;
+    }
+    let insts = &func.blocks[a.bi].insts;
+    let moves_stack = |i: &VmirInst| match i {
+        VmirInst::SaveByte(_)
+        | VmirInst::SaveWord(_)
+        | VmirInst::RestoreByte(_)
+        | VmirInst::RestoreWord(_)
+        | VmirInst::SaveAcc(_)
+        | VmirInst::RestoreAcc(_)
+        | VmirInst::Push16(_)
+        | VmirInst::PushByte8(_)
+        | VmirInst::Pop16(_)
+        | VmirInst::PushAf(_)
+        | VmirInst::PopAf(_)
+        | VmirInst::Exx
+        | VmirInst::ExAf
+        | VmirInst::InlineAsm { .. }
+        | VmirInst::VolatileBegin
+        | VmirInst::VolatileEnd => true,
+        VmirInst::Call { target, .. } => {
+            crate::peephole::liveness::is_stack_arg_runtime_helper(target)
+        }
+        _ => false,
+    };
+    let reads_parked = |i: &VmirInst| {
+        let mut reads = false;
+        i.for_each_use(|v| reads |= members.iter().any(|c| c.v == v));
+        i.for_each_def(|v| reads |= members.iter().any(|c| c.v == v));
+        reads
+    };
+    if insts[resumed..b.start].iter().any(moves_stack)
+        || insts[a.end + 1..=b.end].iter().any(reads_parked)
+    {
+        return false;
+    }
+    // `pop` also reloads the other half of the pair, which must not have changed.
+    let Some(after) = live_after.get(&(b.bi, b.end)) else {
+        return false;
+    };
+    insts[a.start..b.end].iter().all(|i| {
+        let mut outlives = false;
+        i.for_each_def(|v| outlives |= after.contains(v.0 as usize));
+        !outlives
+    })
+}
+
 fn candidates(
     func: &VmirFunction,
     vcfg: &VmirCfg,
     liveness: &VmirLiveness,
     wanted: &BitSet,
     ram: &[(u64, u64)],
-) -> Vec<Candidate> {
+) -> (Vec<Candidate>, LiveAfter) {
+    let mut live_after = LiveAfter::new();
     let mut regions: HashMap<VReg, Option<Vec<Region>>> = wanted
         .iter()
         .map(|v| (VReg(v as u32), Some(Vec::new())))
@@ -237,6 +357,9 @@ fn candidates(
                 let crossing: Vec<usize> = live.iter().filter(|&v| wanted.contains(v)).collect();
                 if !crossing.is_empty() {
                     let region = call_region(func, vcfg, &flags, bi, ii, &after);
+                    if let Some(Some(r)) = &region {
+                        live_after.insert((r.bi, r.end), after);
+                    }
                     for v in crossing {
                         let v = VReg(v as u32);
                         let list = regions.get_mut(&v).unwrap();
@@ -265,7 +388,7 @@ fn candidates(
             });
         }
     }
-    regions
+    let cands = regions
         .into_iter()
         .filter_map(|(v, r)| {
             let r = r.filter(|r| !r.is_empty())?;
@@ -277,7 +400,8 @@ fn candidates(
                 tstates,
             })
         })
-        .collect()
+        .collect();
+    (cands, live_after)
 }
 
 /// `Some(None)` when `BC` or `DE` can hold a value across the instruction anyway, `None` when it
@@ -335,14 +459,24 @@ fn call_region(
     }
     let mut start = end;
     let mut sources: Vec<VReg> = Vec::new();
-    while !pending.is_empty() {
-        start = start.checked_sub(1)?;
-        insts[start].for_each_def(|v| pending.retain(|p| *p != v));
-        if let VmirInst::Mov8 { src, .. } | VmirInst::Mov16 { src, .. } = insts[start]
-            && fixed(src) == RegMask::NONE
-        {
-            sources.push(src);
+    // An operand that already holds its register above this stretch needs no setup.
+    for at in (end.saturating_sub(MAX_OPERAND_SETUP)..end).rev() {
+        if pending.is_empty() || bracketable(insts, at, end, live_after).is_none() {
+            break;
         }
+        let waiting = pending.len();
+        insts[at].for_each_def(|v| pending.retain(|p| *p != v));
+        if pending.len() == waiting {
+            continue;
+        }
+        for i in &insts[at..start] {
+            if let VmirInst::Mov8 { src, .. } | VmirInst::Mov16 { src, .. } = i
+                && fixed(*src) == RegMask::NONE
+            {
+                sources.push(*src);
+            }
+        }
+        start = at;
     }
     let mut skip = bracketable(insts, start, end, live_after)?;
     // Values computed just for the setup can use the freed pair as well.
@@ -370,6 +504,9 @@ fn call_region(
         end,
         skip,
         returns_flags: !flags.dead_after(func, vcfg, bi, end),
+        spared: (0..HALVES.len())
+            .filter(|&k| !taken.intersects(HALVES[k].mask()))
+            .fold(0, |m, k| m | 1 << k),
     }))
 }
 

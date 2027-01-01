@@ -323,7 +323,7 @@ pub fn main() -> u16 {
         .next()
         .unwrap();
     assert!(
-        !lut_asm.contains("__aun_ram") && lut_asm.contains("ld h, (hl)"),
+        !lut_asm.contains("__aun_ram") && lut_asm.matches(", >Y_").count() == 2,
         "issue #834: expected zero-spill aligned256 LUT pair assembly:\n{lut_asm}"
     );
 

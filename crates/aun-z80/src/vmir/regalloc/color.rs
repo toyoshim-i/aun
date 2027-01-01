@@ -26,6 +26,21 @@ fn pair_half_role_and_partner(r: PhysReg8) -> Option<(bool, PhysReg8)> {
     }
 }
 
+/// Values that learn from one colored value which register would save them a copy.
+const MAX_WISH_REACH: usize = 8;
+
+/// The pair that fits a register held as a whole pair, as its high half or as its low half.
+fn pair_of_member(loc: PhysLoc, whole: bool, hi: bool, lo: bool) -> Option<PhysReg16> {
+    [PhysReg16::HL, PhysReg16::DE, PhysReg16::BC]
+        .into_iter()
+        .find(|p| {
+            let (h, l) = p.halves().unwrap();
+            whole && loc == PhysLoc::Reg16(*p)
+                || hi && loc == PhysLoc::Reg8(h)
+                || lo && loc == PhysLoc::Reg8(l)
+        })
+}
+
 #[inline]
 fn is_gpr16_only_class(c: RegClass) -> bool {
     matches!(
@@ -1444,7 +1459,7 @@ pub(super) fn color_graph(
 
         let rivals: Vec<(RegMask, u64)> = b_neighbors[r]
             .iter()
-            .filter(|_| cfg.strategy.yield_to_copies)
+            .filter(|_| cfg.strategy.yield_to_copies || cfg.strategy.keep_index_arguments)
             .filter(|&&u| root_color[u].is_none())
             .flat_map(|&u| {
                 let taken = root_forbidden[u];
@@ -1471,6 +1486,14 @@ pub(super) fn color_graph(
                 continue;
             }
             if cand_vetoed(r, cand, &root_color, bank_plan.as_ref()) {
+                continue;
+            }
+            if cfg.strategy.keep_index_arguments
+                && is_idx_loc(cand)
+                && !b_unspillable[r]
+                && b_class[r] != RegClass::Index16
+                && rivals.iter().any(|w| w.0 == cand.mask())
+            {
                 continue;
             }
             let mut score: i64 = 10_000 - (idx as i64) * 5;
@@ -1502,8 +1525,10 @@ pub(super) fn color_graph(
                 // one-time depth-0 entry/exit Main hint override parking in Shadow GPR bank.
                 if is_outer_carried && !cand.mask().intersects(RegMask::SHADOW_ALL) {
                     score += 200;
-                } else {
+                } else if cfg.strategy.keep_arguments {
                     score += 10_000;
+                } else {
+                    score += 10;
                 }
             }
             // Direct 16-bit memory encoding bonus: `ld hl,(nn)`/`ld (nn),hl` = 16T/3B vs
@@ -1725,8 +1750,10 @@ pub(super) fn color_graph(
             }
             // Charge callee-save `push`/`pop` prologue penalty ONLY on the first bundle using
             // `IX`/`IY` (0 marginal cost once sunk!).
-            if (cfg.save_ix_if_used && !ix_used && cand == PhysLoc::Reg16(PhysReg16::IX))
-                || (cfg.save_iy_if_used && !iy_used && cand == PhysLoc::Reg16(PhysReg16::IY))
+            // A pointer that merely stays in the register it arrived in needs no save.
+            if !matches_colored_idx_copy
+                && ((cfg.save_ix_if_used && !ix_used && cand == PhysLoc::Reg16(PhysReg16::IX))
+                    || (cfg.save_iy_if_used && !iy_used && cand == PhysLoc::Reg16(PhysReg16::IY)))
             {
                 if b_class[r] == RegClass::Index16 {
                     score -= 40;
@@ -1765,6 +1792,38 @@ pub(super) fn color_graph(
             for &(n, w) in &copy_aff[r] {
                 if root_color[n].is_none() {
                     wanted[n].push((cmask, w));
+                }
+            }
+            // A pair and its halves want matching registers, also through further pairs.
+            let mut reached = vec![r];
+            let mut queue = Vec::new();
+            if cfg.strategy.yield_to_pairs {
+                queue.push((r, chosen));
+            }
+            while let Some((n, loc)) = queue.pop() {
+                for &pidx in &pair_indices_by_root[n] {
+                    let (rp, rhi, rlo, w) = pair_rel[pidx];
+                    let Some(pair) = pair_of_member(loc, n == rp, n == rhi, n == rlo) else {
+                        continue;
+                    };
+                    let Some((ph, pl)) = pair.halves() else {
+                        continue;
+                    };
+                    for (m, want) in [
+                        (rp, PhysLoc::Reg16(pair)),
+                        (rhi, PhysLoc::Reg8(ph)),
+                        (rlo, PhysLoc::Reg8(pl)),
+                    ] {
+                        if root_color[m].is_none()
+                            && !root_forbidden[m].intersects(want.mask())
+                            && reached.len() <= MAX_WISH_REACH
+                            && !reached.contains(&m)
+                        {
+                            reached.push(m);
+                            wanted[m].push((want.mask(), w));
+                            queue.push((m, want));
+                        }
+                    }
                 }
             }
             for &n in &b_neighbors[r] {

@@ -8,7 +8,7 @@ use crate::vmir::flags::FlagLiveness;
 use crate::vmir::liveness::{BitSet, VmirCfg, VmirLiveness};
 
 /// Returns `(base, disp)` when `inst` dereferences a pointer.
-pub(super) fn mem_base(inst: &VmirInst) -> Option<(VReg, i8)> {
+pub(in crate::vmir) fn mem_base(inst: &VmirInst) -> Option<(VReg, i8)> {
     match inst {
         VmirInst::LoadInd8 { base, disp, .. }
         | VmirInst::StoreInd8 { base, disp, .. }
@@ -27,7 +27,7 @@ pub(super) fn mem_base(inst: &VmirInst) -> Option<(VReg, i8)> {
     }
 }
 
-pub(super) fn set_mem_base(inst: &mut VmirInst, new_base: VReg, new_disp: i8) {
+pub(in crate::vmir) fn set_mem_base(inst: &mut VmirInst, new_base: VReg, new_disp: i8) {
     match inst {
         VmirInst::LoadInd8 { base, disp, .. }
         | VmirInst::StoreInd8 { base, disp, .. }
@@ -50,7 +50,7 @@ pub(super) fn set_mem_base(inst: &mut VmirInst, new_base: VReg, new_disp: i8) {
 }
 
 /// Counts how often `inst` reads `v`.
-pub(super) fn use_count(inst: &VmirInst, v: VReg) -> u32 {
+pub(in crate::vmir) fn use_count(inst: &VmirInst, v: VReg) -> u32 {
     let mut n = 0;
     inst.for_each_use(|u| n += u32::from(u == v));
     n

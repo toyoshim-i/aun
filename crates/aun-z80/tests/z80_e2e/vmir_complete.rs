@@ -28,7 +28,7 @@ fn run_main_u16(out: &aun_z80::LinkOutput) -> (u16, Z80, MockHal) {
     (cpu.hl(), cpu, hal)
 }
 
-fn compile_both_modes(
+pub(super) fn compile_both_modes(
     src: &str,
     opts_base: CompileOptions,
 ) -> (aun_z80::LinkOutput, aun_z80::LinkOutput) {
@@ -67,6 +67,7 @@ fn assert_zero_vmir_bailouts(prog: &aun_ir::IrProgram, opts: &CompileOptions) {
         check_range: opts.check_range,
         check_bank: opts.check_bank,
         smc_self_dropped: &analysis.smc_self_dropped,
+        truthy_only_params: None,
         machine_has_boundaries: &machine_has_boundaries,
         use_memzero_helper: false,
         use_cmp_s16_helper: false,

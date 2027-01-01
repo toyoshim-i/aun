@@ -1,5 +1,6 @@
 //! Phase 1 Z80 code generator lowering `aun-ir` + *Uchiguri* static RAM layout to Z80 assembly.
 use crate::lir::builder as b;
+pub(crate) use binop::compute_truthy_only_bools;
 
 // Construct instructions directly; strings are reserved for symbol names and
 // explicit inline assembly, never reparsed generated instructions.

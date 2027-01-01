@@ -104,9 +104,7 @@ pub(super) fn rewrite_spills(
 
     let nb = func.blocks.len();
     for bi in 0..nb {
-        if strategy.direct_spill_copies {
-            sink_accumulator_reloads(func, bi, &spill_set);
-        }
+        sink_accumulator_reloads(func, bi, &spill_set);
         // Compute exact `acc_live_before[ii]`, `acc_live_after[ii]`, `hl_pinned_before[ii]`,
         // `hl_pinned_after[ii]`, `term_*`, and `entry_*` in O(I) via incremental counts of live
         // unspilled `Acc8` and `HL`-pinned vregs, plus which spilled defs are live after their def.

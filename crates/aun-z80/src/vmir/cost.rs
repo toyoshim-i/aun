@@ -1176,6 +1176,7 @@ pub(crate) fn run_vmir_wave_probing(
                     check_range: opts.check_range,
                     check_bank: opts.check_bank,
                     smc_self_dropped: &analysis_ref.smc_self_dropped,
+                    truthy_only_params: Some(&analysis_ref.truthy_only_params),
                     machine_has_boundaries: &machine_has_boundaries,
                     use_memzero_helper: use_memzero_helper
                         && goal == OptGoal::Size
@@ -1434,6 +1435,7 @@ pub(crate) fn run_vmir_wave_probing(
                         check_range: opts.check_range,
                         check_bank: opts.check_bank,
                         smc_self_dropped: &analysis_ref.smc_self_dropped,
+                        truthy_only_params: Some(&analysis_ref.truthy_only_params),
                         machine_has_boundaries: &machine_has_boundaries,
                         use_memzero_helper: use_memzero_helper
                             && fb.goal == OptGoal::Size
@@ -2119,6 +2121,33 @@ fn inst_bytes_and_tstates(inst: &LirInst, dummy_syms: &HashMap<String, i32>) -> 
     }
 }
 
+/// T-states spent inside a shared runtime helper of fixed latency that `inst` calls. Without them,
+/// any inline sequence would look slower than a call.
+fn runtime_helper_tstates(inst: &LirInst) -> u32 {
+    let LirInst::Call { target, .. } = inst else {
+        return 0;
+    };
+    let target = target.to_string();
+    if target == "__aun_cmp_s16" {
+        // `or a; sbc hl, de; add hl, hl; ret po`; signed overflow is rare.
+        return 4 + 15 + 11 + 11;
+    }
+    let (factor, widen) = match (
+        target.strip_prefix("__aun_mul_a_"),
+        target.strip_prefix("__aun_mul_hl_"),
+    ) {
+        (Some(k), _) => (k, 4 + 7),
+        (_, Some(k)) => (k, 0),
+        _ => return 0,
+    };
+    let Some(k) = factor.parse::<u16>().ok().filter(|k| *k > 1) else {
+        return 0;
+    };
+    let doublings = 15 - k.leading_zeros();
+    let copy = if k.is_power_of_two() { 0 } else { 8 };
+    widen + copy + 11 * (doublings + k.count_ones() - 1) + 10
+}
+
 fn measure_lir_cost(items: &[LirItem], frame_bytes: u16) -> FnLirCost {
     let dummy_syms = HashMap::new();
     let weights = compute_lir_loop_weights(items);
@@ -2131,7 +2160,8 @@ fn measure_lir_cost(items: &[LirItem], frame_bytes: u16) -> FnLirCost {
                 if matches!(inst, LirInst::Exx | LirInst::ExAf) {
                     shadow_switches = shadow_switches.saturating_add(1);
                 }
-                let (b, ts) = inst_bytes_and_tstates(inst, &dummy_syms);
+                let (b, mut ts) = inst_bytes_and_tstates(inst, &dummy_syms);
+                ts += runtime_helper_tstates(inst);
                 bytes = bytes.saturating_add(b);
                 weighted_tstates =
                     weighted_tstates.saturating_add(weights[i].saturating_mul(ts as u64));

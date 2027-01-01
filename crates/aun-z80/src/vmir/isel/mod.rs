@@ -56,6 +56,8 @@ pub struct VmirIselOpts<'a> {
     pub check_range: bool,
     pub check_bank: bool,
     pub smc_self_dropped: &'a HashSet<(u32, String)>,
+    /// `bool` parameters of private functions that are only tested against zero.
+    pub truthy_only_params: Option<&'a HashSet<(u32, usize)>>,
     pub machine_has_boundaries: &'a [bool],
     pub use_memzero_helper: bool,
     pub use_cmp_s16_helper: bool,
@@ -103,6 +105,7 @@ pub fn compile_mir_fn_via_vmir(
         check_range: check_bounds,
         check_bank: check_bounds,
         smc_self_dropped: &empty_smc,
+        truthy_only_params: None,
         machine_has_boundaries: &machine_has_boundaries,
         use_memzero_helper: false,
         use_cmp_s16_helper: false,
@@ -351,6 +354,8 @@ struct IselCtx<'a> {
     pub(super) check_range: bool,
     pub(super) check_bank: bool,
     pub(super) smc_self_dropped: &'a HashSet<(u32, String)>,
+    /// Comparison results of which only zero or nonzero matters.
+    pub(super) truthy_only_bools: HashSet<ValueId>,
     pub(super) machine_has_boundaries: &'a [bool],
     pub(super) use_memzero_helper: bool,
     pub(super) use_cmp_s16_helper: bool,
@@ -579,6 +584,7 @@ pub fn lower_mir_to_vmir_with_index(
         check_range: check_bounds,
         check_bank: check_bounds,
         smc_self_dropped: &empty_smc,
+        truthy_only_params: None,
         machine_has_boundaries: &machine_has_boundaries,
         use_memzero_helper: false,
         use_cmp_s16_helper: false,
@@ -1376,6 +1382,10 @@ fn lower_mir_to_vmir_inner(
         check_range: isel_opts.check_range,
         check_bank: isel_opts.check_bank,
         smc_self_dropped: isel_opts.smc_self_dropped,
+        truthy_only_bools: isel_opts
+            .truthy_only_params
+            .map(|params| crate::codegen::compute_truthy_only_bools(func, params))
+            .unwrap_or_default(),
         machine_has_boundaries: isel_opts.machine_has_boundaries,
         use_memzero_helper: isel_opts.use_memzero_helper,
         use_cmp_s16_helper: isel_opts.use_cmp_s16_helper,

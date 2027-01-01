@@ -2,6 +2,7 @@
 
 use super::super::liveness::{VmirCfg, VmirLiveness};
 use super::super::*;
+use super::AllocStrategy;
 use super::{RegAllocConfig, fixed_class_for, is_acc_class};
 
 fn tighten_class(func: &mut VmirFunction, v: VReg, req: RegClass) {
@@ -570,11 +571,28 @@ fn take_constant(insts: &mut Vec<VmirInst>, v: VReg, dst: VReg) -> Option<VmirIn
     })
 }
 
+/// Emits copies into argument registers, each after the copies that still read its register.
+fn push_copies_in_order(
+    insts: &mut Vec<VmirInst>,
+    mut copies: Vec<(PhysLoc, Option<PhysLoc>, VmirInst)>,
+) {
+    while !copies.is_empty() {
+        let free = copies.iter().enumerate().position(|(i, (dst, ..))| {
+            copies.iter().enumerate().all(|(j, (_, src, _))| {
+                i == j || src.is_none_or(|s| !s.mask().intersects(dst.mask()))
+            })
+        });
+        insts.push(copies.remove(free.unwrap_or(0)).2);
+    }
+}
+
 /// Inserts decoupled fixed-class virtual registers at entry-param, `Call`, `CallInd`,
 /// `InlineAsm`, and `Ret` ABI boundaries (with hints on user vregs so coalescing removes
 /// zero-cost copies) so values crossing clobbering calls or multi-call sites never get trapped
 /// in contradictory fixed-class constraints.
-pub(super) fn normalize_abi_boundaries(func: &mut VmirFunction, constants_last: bool) {
+pub(super) fn normalize_abi_boundaries(func: &mut VmirFunction, strategy: &AllocStrategy) {
+    // Register in which each value arrives from the caller or a callee.
+    let mut homes: HashMap<VReg, PhysLoc> = HashMap::new();
     // Decouple entry parameters into fixed-class entry vregs + initial moves at `bb0` start.
     if !func.entry_params.is_empty() && !func.blocks.is_empty() {
         let mut entry_moves = Vec::new();
@@ -584,6 +602,7 @@ pub(super) fn normalize_abi_boundaries(func: &mut VmirFunction, constants_last: 
                 && func.vregs[v.0 as usize].class != fcls
             {
                 let orig = *v;
+                homes.insert(orig, *loc);
                 if func.vregs[orig.0 as usize].hint.is_none() {
                     func.vregs[orig.0 as usize].hint = Some(*loc);
                 }
@@ -610,6 +629,10 @@ pub(super) fn normalize_abi_boundaries(func: &mut VmirFunction, constants_last: 
             // Constants go straight into their argument register, after the copies that may still
             // read that register.
             let mut constants: Vec<(PhysLoc, VmirInst)> = Vec::new();
+            // Register each copy writes, and the one its source is expected in.
+            let mut copies: Vec<(PhysLoc, Option<PhysLoc>, VmirInst)> = Vec::new();
+            // Spilled bytes reload through `A`, so its own argument comes after the others.
+            let mut into_a = None;
             match &mut inst {
                 VmirInst::Call { args, rets, .. }
                 | VmirInst::CallInd { args, rets, .. }
@@ -629,7 +652,7 @@ pub(super) fn normalize_abi_boundaries(func: &mut VmirFunction, constants_last: 
                             let tmp = func.new_vreg(fcls);
                             *v = tmp;
                             let once = |c: &[u32]| c.get(orig.0 as usize) == Some(&1);
-                            if constants_last
+                            if strategy.constants_last
                                 && once(&uses)
                                 && once(&defs)
                                 && let Some(c) = take_constant(&mut new_insts, orig, tmp)
@@ -637,9 +660,16 @@ pub(super) fn normalize_abi_boundaries(func: &mut VmirFunction, constants_last: 
                                 constants.push((*loc, c));
                                 continue;
                             }
-                            new_insts.push(emit_mov(fcls.width(), tmp, orig));
+                            let copy = emit_mov(fcls.width(), tmp, orig);
+                            if strategy.accumulator_last && *loc == PhysLoc::Reg8(PhysReg8::A) {
+                                into_a = Some(copy);
+                            } else {
+                                copies.push((*loc, homes.get(&orig).copied(), copy));
+                            }
                         }
                     }
+                    push_copies_in_order(&mut new_insts, copies);
+                    new_insts.extend(into_a);
                     for (v, loc) in rets.iter_mut() {
                         if let Some(fcls) = fixed_class_for(*loc)
                             && func.vregs[v.0 as usize].class != fcls
@@ -648,6 +678,7 @@ pub(super) fn normalize_abi_boundaries(func: &mut VmirFunction, constants_last: 
                             if func.vregs[orig.0 as usize].hint.is_none() {
                                 func.vregs[orig.0 as usize].hint = Some(*loc);
                             }
+                            homes.insert(orig, *loc);
                             let tmp = func.new_vreg(fcls);
                             post_moves.push(emit_mov(fcls.width(), orig, tmp));
                             *v = tmp;

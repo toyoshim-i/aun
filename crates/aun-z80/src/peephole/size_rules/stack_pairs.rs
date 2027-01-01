@@ -1,9 +1,11 @@
 //! Adjacent `push`/`pop` pairs.
 
-use crate::lir::{ControlFlow, LirInst, LirItem, LirLine, Reg16, RegSet, StackEffect};
+use crate::lir::{
+    ControlFlow, FlagSet, InstEffects, LirInst, LirItem, LirLine, Reg16, RegSet, StackEffect,
+};
 use crate::peephole::buffer::LineBuffer;
 
-/// #560: coalesces consecutive `pop rr; <middle>; push rr` save/restore boundaries for `BC`/`DE`
+/// #560: coalesces consecutive `pop rr; <middle>; push rr` save/restore boundaries
 /// across back-to-back calls in the same basic block.
 ///
 /// Removing both `pop rr` and `push rr` keeps the previously pushed value of `rr` on top of the
@@ -63,7 +65,9 @@ pub(in crate::peephole) fn coalesce_pop_push_pairs(buf: &LineBuffer) -> (LineBuf
                 }
             }
             let reg = match lines[i].item {
-                LirItem::Inst(LirInst::Pop(r @ (Reg16::BC | Reg16::DE))) => r,
+                LirItem::Inst(LirInst::Pop(
+                    r @ (Reg16::BC | Reg16::DE | Reg16::HL | Reg16::AF),
+                )) => r,
                 _ => {
                     i += 1;
                     continue;
@@ -71,6 +75,8 @@ pub(in crate::peephole) fn coalesce_pop_push_pairs(buf: &LineBuffer) -> (LineBuf
             };
             let reg_bits = RegSet::r16(reg);
             let sp_bits = RegSet::r16(Reg16::SP);
+            let reads_popped_flags =
+                |eff: &InstEffects| reg == Reg16::AF && eff.flags_read != FlagSet::NONE;
 
             let mut sp_depth: i32 = 0;
             let mut matched_push: Option<usize> = None;
@@ -93,7 +99,10 @@ pub(in crate::peephole) fn coalesce_pop_push_pairs(buf: &LineBuffer) -> (LineBuf
                         if eff.is_reg_opaque() || eff.flow != ControlFlow::Next {
                             break;
                         }
-                        if eff.reads.intersects(reg_bits) || eff.writes.intersects(reg_bits) {
+                        if eff.reads.intersects(reg_bits)
+                            || eff.writes.intersects(reg_bits)
+                            || reads_popped_flags(&eff)
+                        {
                             break;
                         }
                         if matches!(inst, LirInst::ExSpHl | LirInst::ExSpIndex(_)) {
@@ -161,7 +170,7 @@ pub(in crate::peephole) fn coalesce_pop_push_pairs(buf: &LineBuffer) -> (LineBuf
                             if eff.is_reg_opaque() || eff.flow != ControlFlow::Next {
                                 break;
                             }
-                            if eff.reads.intersects(need) {
+                            if eff.reads.intersects(need) || reads_popped_flags(&eff) {
                                 break;
                             }
                             need = need.without(eff.writes);

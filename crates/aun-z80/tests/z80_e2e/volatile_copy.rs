@@ -2487,8 +2487,13 @@ fn issue780_two_iv_loop_k_and_c_stay_distinct() {
         ov_sys.asm_listing
     );
     assert!(
-        ov_sys.asm_listing.contains("ld a, (hl)") && ov_sys.asm_listing.contains("rl d"),
-        "issue #784: expected hl cursor and carry-rotated bit deinterleave:\n{}",
+        ["hl", "de"]
+            .iter()
+            .any(|p| ov_sys.asm_listing.contains(&format!("ld a, ({p})")))
+            && ["rl d", "rl h"]
+                .iter()
+                .any(|r| ov_sys.asm_listing.contains(r)),
+        "issue #784: expected a register cursor and carry-rotated bit deinterleave:\n{}",
         ov_sys.asm_listing
     );
 }

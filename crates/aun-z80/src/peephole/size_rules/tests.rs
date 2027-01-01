@@ -992,6 +992,26 @@ ret ; @live=a
 }
 
 #[test]
+fn saved_accumulator_stays_on_the_stack_between_calls() {
+    for (setup, uses, merges) in [
+        ("ld b, 0x01", "b", true),
+        ("ld b, 0x01", "a,b", false),
+        ("rl b", "b", false),
+        ("ld b, a", "b", false),
+    ] {
+        let asm = format!(
+            "foo:\npush af\ncall f1 ; @uses=e\npop af\npush af\n{setup}\n\
+             call f2 ; @uses={uses}\npop af\nor a\nret ; @live=a\n"
+        );
+        let buf = LineBuffer::from(LirLine::parse_legacy_lines(
+            &asm.lines().map(String::from).collect::<Vec<_>>(),
+        ));
+        let (_, changed) = coalesce_pop_push_pairs(&buf);
+        assert_eq!(changed, merges, "{asm}");
+    }
+}
+
+#[test]
 fn issue597_eliminates_adjacent_noop_push_pop_pairs() {
     let pos = "\
 foo:

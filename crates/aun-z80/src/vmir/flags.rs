@@ -112,6 +112,16 @@ impl FlagLiveness {
     }
 }
 
+/// `true` when `inst` leaves every flag as it is.
+pub(super) fn keeps_flags(inst: &VmirInst) -> bool {
+    flag_effect(inst).1 == 0 && !matches!(inst, VmirInst::InlineAsm { .. }) && !barrier(inst)
+}
+
+/// Bank switches and anything else without a known effect.
+fn barrier(inst: &VmirInst) -> bool {
+    flag_effect(inst) == (ALL, 0)
+}
+
 /// Flag groups that `inst` reads and overwrites.
 fn flag_effect(inst: &VmirInst) -> (u8, u8) {
     match inst {

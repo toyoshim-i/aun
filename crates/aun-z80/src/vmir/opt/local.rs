@@ -380,6 +380,58 @@ pub(super) fn share_pair_splits(func: &mut VmirFunction) {
     }
 }
 
+/// Reads the halves of a joined pair through its later split, `w = h:l; store w; h2:l2 = w`, so
+/// that `h` and `l` end at the join and the pair can take their registers.
+pub(super) fn read_halves_from_split(func: &mut VmirFunction) {
+    let vcfg = VmirCfg::build(func);
+    let live = VmirLiveness::compute(func, &vcfg);
+    let (_, defs) = compute_vreg_use_def_counts(func);
+    let once = |v: VReg| defs[v.0 as usize] == 1;
+    for bi in 0..func.blocks.len() {
+        // Joins whose pair and halves are unchanged so far.
+        let mut joined: HashMap<VReg, (VReg, VReg, usize)> = HashMap::new();
+        let mut s = 0;
+        while s < func.blocks[bi].insts.len() {
+            let inst = func.blocks[bi].insts[s].clone();
+            if let VmirInst::PairSplit { hi, lo, src } = inst
+                && let Some(&(h, l, j)) = joined.get(&src)
+                && [hi, lo, h, l].into_iter().all(once)
+                && h != l
+                && [h, l]
+                    .iter()
+                    .all(|v| !live.live_out[bi].contains(v.0 as usize))
+            {
+                let bb = &mut func.blocks[bi];
+                let reads = |i: &VmirInst, vs: &[VReg]| {
+                    let mut found = false;
+                    i.for_each_use(|v| found |= vs.contains(&v));
+                    found
+                };
+                let first = (j + 1..s)
+                    .find(|&i| reads(&bb.insts[i], &[h, l]))
+                    .unwrap_or(s);
+                if !bb.insts[first..s].iter().any(|i| reads(i, &[src])) {
+                    let split = bb.insts.remove(s);
+                    bb.insts.insert(first, split);
+                    for (_, _, at) in joined.values_mut() {
+                        *at += usize::from(*at >= first);
+                    }
+                    let repl = HashMap::from([(h, hi), (l, lo)]);
+                    for i in &mut bb.insts[first + 1..] {
+                        rewrite_vreg_uses_in_inst(i, &repl);
+                    }
+                    rewrite_vreg_uses_in_term(&mut bb.term, &repl);
+                }
+            }
+            inst.for_each_def(|d| joined.retain(|&w, &mut (h, l, _)| ![w, h, l].contains(&d)));
+            if let VmirInst::PairJoin { dst, hi, lo } = inst {
+                joined.insert(dst, (hi, lo, s));
+            }
+            s += 1;
+        }
+    }
+}
+
 /// Reads a stack argument again at each copy instead of holding it in a register pair: two loads
 /// cost no more than one load and two copies, and the pair stays free in between.
 pub(super) fn reload_params_at_copies(func: &mut VmirFunction) {
@@ -505,6 +557,103 @@ pub(super) fn drop_undemanded_masks(func: &mut VmirFunction) {
         redundant.retain(|&(ii, ..)| flags.dead_after(func, &vcfg, bi, ii));
         for (ii, dst, src) in redundant {
             func.blocks[bi].insts[ii] = VmirInst::Mov8 { dst, src };
+        }
+    }
+}
+
+/// Lets a sum that was just computed in `HL` stay there. `a = x; b = y; a += b` needs its first
+/// operand in `HL`, so with the newer `HL` result as `y` the two would have to trade places.
+pub(super) fn add_onto_latest_sum(func: &mut VmirFunction) {
+    let (uses, defs) = compute_vreg_use_def_counts(func);
+    for bb in &mut func.blocks {
+        let mut latest: Option<VReg> = None;
+        for ii in 0..bb.insts.len() {
+            if let [
+                VmirInst::Mov16 { dst: a, src: x },
+                VmirInst::Mov16 { dst: b, src: y },
+                VmirInst::Add16 { lhs, rhs, .. },
+            ] = bb.insts[..=ii][(ii + 1).saturating_sub(3)..]
+                && (a, b) == (lhs, rhs)
+                && a != b
+                && x != y
+                && latest == Some(y)
+                && uses[y.0 as usize] == 1
+                && uses[b.0 as usize] == 1
+                && y != a
+                && x != b
+            {
+                bb.insts[ii - 2] = VmirInst::Mov16 { dst: a, src: y };
+                bb.insts[ii - 1] = VmirInst::Mov16 { dst: b, src: x };
+            }
+            match bb.insts[ii] {
+                VmirInst::Add16 { dst, .. }
+                    if func.vregs[dst.0 as usize].class == RegClass::Hl16
+                        && defs[dst.0 as usize] == 1 =>
+                {
+                    latest = Some(dst);
+                }
+                VmirInst::Mov16 { .. } => {}
+                _ => bb.insts[ii].for_each_def(|d| {
+                    if func.vregs[d.0 as usize].class == RegClass::Hl16 {
+                        latest = None;
+                    }
+                }),
+            }
+        }
+    }
+}
+
+/// Steps only the low byte of a word whose high half nobody reads, as in `table[(i - 1) as u8]`.
+pub(super) fn step_only_low_byte(func: &mut VmirFunction) {
+    let (uses, defs) = compute_vreg_use_def_counts(func);
+    let once = |v: VReg| defs[v.0 as usize] == 1;
+    // For each word, how many splits read nothing but its low half.
+    let mut low_reads: HashMap<VReg, u32> = HashMap::new();
+    for inst in func.blocks.iter().flat_map(|bb| &bb.insts) {
+        if let VmirInst::PairSplit { hi, lo, src } = *inst
+            && once(hi)
+            && uses[hi.0 as usize] == 0
+            && hi != lo
+        {
+            *low_reads.entry(src).or_default() += 1;
+        }
+    }
+    low_reads.retain(|v, n| once(*v) && *n == uses[v.0 as usize]);
+    if low_reads.is_empty() {
+        return;
+    }
+    let vcfg = VmirCfg::build(func);
+    let flags = FlagLiveness::build(func, &vcfg);
+    let mut low_bytes: HashMap<VReg, VReg> = HashMap::new();
+    for bi in 0..func.blocks.len() {
+        // Every new step has dead flags behind it, so walking backward keeps the checks valid.
+        for ii in (0..func.blocks[bi].insts.len()).rev() {
+            let (dst, src, up) = match func.blocks[bi].insts[ii] {
+                VmirInst::Inc16 { dst, src } => (dst, src, true),
+                VmirInst::Dec16 { dst, src } => (dst, src, false),
+                _ => continue,
+            };
+            if dst == src || !low_reads.contains_key(&dst) || !flags.dead_after(func, &vcfg, bi, ii)
+            {
+                continue;
+            }
+            let [hi, lo, low] = std::array::from_fn(|_| func.new_vreg(RegClass::Gpr8));
+            let step = if up {
+                VmirInst::Inc8 { dst: low, src: lo }
+            } else {
+                VmirInst::Dec8 { dst: low, src: lo }
+            };
+            func.blocks[bi]
+                .insts
+                .splice(ii..=ii, [VmirInst::PairSplit { hi, lo, src }, step]);
+            low_bytes.insert(dst, low);
+        }
+    }
+    for inst in func.blocks.iter_mut().flat_map(|bb| &mut bb.insts) {
+        if let VmirInst::PairSplit { lo, src, .. } = *inst
+            && let Some(&low) = low_bytes.get(&src)
+        {
+            *inst = VmirInst::Mov8 { dst: lo, src: low };
         }
     }
 }

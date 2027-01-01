@@ -1598,6 +1598,11 @@ impl<'a> IselCtx<'a> {
                     }
                 }
             };
+            if op == IrBinOp::Ne && self.truthy_only_bools.contains(&dst) {
+                let v = self.emit_mov8(RegClass::Any8, diff_a, insts);
+                self.vals.insert(dst, ValBinding::VReg(v));
+                return Some(());
+            }
             // `Eq`: `neg` sets C=1 iff `diff_a != 0` -> `sbc a, a; inc a` yields 1 iff `diff_a == 0` (5B/20T).
             // `Ne`: `cp 1` sets C=1 iff `diff_a == 0` -> `sbc a, a; inc a` yields 1 iff `diff_a != 0` (5B/19T).
             let fa = if op == IrBinOp::Eq {

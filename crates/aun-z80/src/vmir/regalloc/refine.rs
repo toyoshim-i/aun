@@ -77,6 +77,116 @@ fn live_after(func: &VmirFunction, bi: usize, live_out: RegMask) -> Vec<(RegMask
     out
 }
 
+/// Reads a value where it was copied from while it is still there, so that the copy may go.
+pub(super) fn read_copied_originals(func: &mut VmirFunction, vcfg: &VmirCfg) {
+    let live_out = compute_phys_reg_liveness(func, vcfg);
+    for (bi, &out) in live_out.iter().enumerate() {
+        let live = live_after(func, bi, out);
+        // Copy and the register it was made from.
+        let mut copies: Vec<(PhysReg8, PhysReg8)> = Vec::new();
+        for (ii, &live_here) in live.iter().enumerate() {
+            let inst = &func.blocks[bi].insts[ii];
+            let reg = |v: VReg| match func.allocated.get(&v) {
+                Some(&PhysLoc::Reg8(r)) => Some(r),
+                _ => None,
+            };
+            let original_of = |v: VReg| {
+                let r = reg(v)?;
+                copies.iter().find(|c| c.0 == r).map(|c| c.1)
+            };
+            let original = match *inst {
+                VmirInst::Mov8 { src, .. } => original_of(src),
+                // `or a` and `sbc a,a` are recognized as such.
+                VmirInst::Alu8 {
+                    rhs: VOp8::VReg(v), ..
+                } if reg(v) != Some(PhysReg8::A) => original_of(v),
+                VmirInst::Bit {
+                    target: VOp8::VReg(v),
+                    ..
+                } => original_of(v).filter(|&r| {
+                    // A load into the copy itself needs no detour through `A`.
+                    r != PhysReg8::A || reg(v).is_some_and(|c| !live_here.0.intersects(c.mask()))
+                }),
+                _ => None,
+            };
+            if let Some(original) = original {
+                let v = held_vreg(func, PhysLoc::Reg8(original));
+                match &mut func.blocks[bi].insts[ii] {
+                    VmirInst::Mov8 { src, .. } => *src = v,
+                    VmirInst::Alu8 { rhs: read, .. } | VmirInst::Bit { target: read, .. } => {
+                        *read = VOp8::VReg(v);
+                    }
+                    _ => {}
+                }
+            }
+            let word = |v: VReg| match func.allocated.get(&v) {
+                Some(&PhysLoc::Reg16(r)) => r.halves(),
+                _ => None,
+            };
+            if let VmirInst::Mov16 { src, .. } = func.blocks[bi].insts[ii]
+                && let Some((h, l)) = word(src)
+                && let (Some(&(_, oh)), Some(&(_, ol))) = (
+                    copies.iter().find(|c| c.0 == h),
+                    copies.iter().find(|c| c.0 == l),
+                )
+                && let Some(pair) = PhysReg16::ALL_MAIN_GPR
+                    .into_iter()
+                    .find(|p| p.halves() == Some((oh, ol)))
+            {
+                let v = held_vreg(func, PhysLoc::Reg16(pair));
+                if let VmirInst::Mov16 { src, .. } = &mut func.blocks[bi].insts[ii] {
+                    *src = v;
+                }
+            }
+            let inst = &func.blocks[bi].insts[ii];
+            let (_, written) = inst_phys_rw(func, inst);
+            let written = written.union(inst.extra_clobbers());
+            copies.retain(|&(c, o)| !written.intersects(c.mask()) && !written.intersects(o.mask()));
+            let loc = |v: VReg| func.allocated.get(&v).copied();
+            let made = match *inst {
+                VmirInst::Mov8 { dst, src } => [Some((loc(dst), loc(src))), None],
+                VmirInst::PairSplit { hi, lo, src } => match loc(src) {
+                    Some(PhysLoc::Reg16(pair)) => match pair.halves() {
+                        Some((h, l)) => [
+                            Some((loc(hi), Some(PhysLoc::Reg8(h)))),
+                            Some((loc(lo), Some(PhysLoc::Reg8(l)))),
+                        ],
+                        None => [None, None],
+                    },
+                    _ => [None, None],
+                },
+                VmirInst::Mov16 { dst, src } => match (loc(dst), loc(src)) {
+                    (Some(PhysLoc::Reg16(d)), Some(PhysLoc::Reg16(s))) => {
+                        match (d.halves(), s.halves()) {
+                            (Some((dh, dl)), Some((sh, sl))) => [
+                                Some((Some(PhysLoc::Reg8(dh)), Some(PhysLoc::Reg8(sh)))),
+                                Some((Some(PhysLoc::Reg8(dl)), Some(PhysLoc::Reg8(sl)))),
+                            ],
+                            _ => [None, None],
+                        }
+                    }
+                    _ => [None, None],
+                },
+                _ => [None, None],
+            };
+            for m in made.into_iter().flatten() {
+                if let (Some(PhysLoc::Reg8(c)), Some(PhysLoc::Reg8(o))) = m
+                    && !written.intersects(o.mask())
+                    && !c.mask().union(o.mask()).intersects(RegMask::SHADOW_ALL)
+                {
+                    copies.push((c, o));
+                }
+            }
+        }
+    }
+}
+
+/// The part of a word operation that is still read.
+enum HalfRead {
+    Copy(VReg, PhysReg8),
+    Load(PhysReg8, VReg, i8),
+}
+
 /// Drops copies, constants, loads and pointer steps whose destination nothing reads.
 pub(super) fn drop_dead_writes(func: &mut VmirFunction, vcfg: &VmirCfg) {
     let mut unread: Vec<bool> = func
@@ -108,6 +218,7 @@ pub(super) fn drop_dead_writes(func: &mut VmirFunction, vcfg: &VmirCfg) {
         let mut live = RegMask(out.0 & !tw.0).union(tr);
         let mut volatile = 0u32;
         let mut keep = vec![true; func.blocks[bi].insts.len()];
+        let mut half_read: Vec<(usize, HalfRead)> = Vec::new();
         for (ii, inst) in func.blocks[bi].insts.iter().enumerate().rev() {
             match inst {
                 VmirInst::VolatileEnd => volatile += 1,
@@ -121,7 +232,52 @@ pub(super) fn drop_dead_writes(func: &mut VmirFunction, vcfg: &VmirCfg) {
                 keep[ii] = false;
                 continue;
             }
+            let loc = |v: VReg| func.allocated.get(&v).copied();
+            let halves = |v: VReg| match loc(v) {
+                Some(PhysLoc::Reg16(pair)) => pair.halves(),
+                _ => None,
+            };
+            match *inst {
+                VmirInst::PairSplit { hi, lo, src } => {
+                    let read = |v: VReg| loc(v).is_none_or(|l| live.intersects(l.mask()));
+                    if let Some((h, l)) = halves(src)
+                        && read(hi) != read(lo)
+                    {
+                        let (dst, half) = if read(hi) { (hi, h) } else { (lo, l) };
+                        half_read.push((ii, HalfRead::Copy(dst, half)));
+                    }
+                }
+                VmirInst::LoadInd16 { dst, base, disp }
+                    if volatile == 0
+                        && matches!(
+                            loc(base),
+                            Some(PhysLoc::Reg16(PhysReg16::IX | PhysReg16::IY))
+                        ) =>
+                {
+                    if let (Some((h, l)), Some(high)) = (halves(dst), disp.checked_add(1)) {
+                        match (live.intersects(h.mask()), live.intersects(l.mask())) {
+                            (true, false) => half_read.push((ii, HalfRead::Load(h, base, high))),
+                            (false, true) => half_read.push((ii, HalfRead::Load(l, base, disp))),
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
             live = RegMask(live.0 & !w.0).union(r);
+        }
+        for (ii, half) in half_read {
+            func.blocks[bi].insts[ii] = match half {
+                HalfRead::Copy(dst, r) => VmirInst::Mov8 {
+                    dst,
+                    src: held_vreg(func, PhysLoc::Reg8(r)),
+                },
+                HalfRead::Load(r, base, disp) => VmirInst::LoadInd8 {
+                    dst: held_vreg(func, PhysLoc::Reg8(r)),
+                    base,
+                    disp,
+                },
+            };
         }
         let mut keep = keep.into_iter();
         func.blocks[bi].insts.retain(|_| keep.next() != Some(false));
