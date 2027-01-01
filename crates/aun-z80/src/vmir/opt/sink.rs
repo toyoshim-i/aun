@@ -18,9 +18,15 @@ enum Reads<'a> {
     Frame(FrameSlotId),
 }
 
-fn sinkable<'a>(inst: &'a VmirInst, zero: &HashSet<VReg>) -> Option<(VReg, Reads<'a>)> {
+fn sinkable<'a>(
+    prev: Option<&'a VmirInst>,
+    inst: &'a VmirInst,
+    once: &impl Fn(VReg) -> bool,
+    zero: &HashSet<VReg>,
+) -> Option<(VReg, Reads<'a>)> {
     Some(match inst {
         VmirInst::Const8 { dst, .. }
+        | VmirInst::ConstHi8 { dst, .. }
         | VmirInst::Const16 { dst, .. }
         | VmirInst::FrameAddr { dst, .. } => (*dst, Reads::None),
         // Zero extension: the pair is wider than the byte it reads.
@@ -30,6 +36,13 @@ fn sinkable<'a>(inst: &'a VmirInst, zero: &HashSet<VReg>) -> Option<(VReg, Reads
         VmirInst::LoadFrame8 { dst, slot, .. } | VmirInst::LoadFrame16 { dst, slot, .. } => {
             (*dst, Reads::Frame(*slot))
         }
+        // A copy out of the accumulator follows the load that feeds it.
+        VmirInst::Mov8 { dst, src } if once(*src) => match prev? {
+            VmirInst::LoadMem8 { dst: loaded, addr } if loaded == src => {
+                (*dst, Reads::Mem(addr, 1))
+            }
+            _ => return None,
+        },
         _ => return None,
     })
 }
@@ -52,7 +65,7 @@ fn blocks_read(reads: &Reads<'_>, inst: &VmirInst, slots: &[FrameSlotInfo]) -> b
         VmirInst::StoreFrame8 { slot, .. } | VmirInst::StoreFrame16 { slot, .. } => {
             frame == Some(*slot)
         }
-        VmirInst::StoreInd8 { .. } | VmirInst::StoreInd16 { .. } | VmirInst::BitRmwInd { .. } => {
+        VmirInst::StoreInd8 { .. } | VmirInst::StoreInd16 { .. } | VmirInst::RmwInd { .. } => {
             escaped
         }
         // Calls, port I/O, interrupt masking and block copies may change any memory.
@@ -81,7 +94,8 @@ fn wants_accumulator(func: &VmirFunction, consumer: &VmirInst, v: VReg) -> bool 
 
 /// Moves each sinkable definition directly above its first use in the same block.
 pub(super) fn sink_defs_to_first_use(func: &mut VmirFunction) {
-    let (_, defs) = compute_vreg_use_def_counts(func);
+    let (uses, defs) = compute_vreg_use_def_counts(func);
+    let once = |v: VReg| uses[v.0 as usize] == 1 && defs[v.0 as usize] == 1;
     let zero: HashSet<VReg> = func
         .blocks
         .iter()
@@ -95,7 +109,9 @@ pub(super) fn sink_defs_to_first_use(func: &mut VmirFunction) {
         let mut insts = std::mem::take(&mut func.blocks[bi].insts);
         // Bottom-up, so a chain of definitions follows its consumer.
         for i in (0..insts.len()).rev() {
-            let Some((dst, reads)) = sinkable(&insts[i], &zero) else {
+            let Some((dst, reads)) =
+                sinkable(i.checked_sub(1).map(|p| &insts[p]), &insts[i], &once, &zero)
+            else {
                 continue;
             };
             let end = insts.len().min(i + 1 + MAX_SINK_DIST);
@@ -123,8 +139,13 @@ pub(super) fn sink_defs_to_first_use(func: &mut VmirFunction) {
             if !wants_accumulator(func, &insts[j], dst) {
                 let consumer = j;
                 while j > i + 1
-                    && sinkable(&insts[j - 1], &zero)
-                        .is_some_and(|(d, _)| inst_touches_vreg(&insts[consumer], d))
+                    && sinkable(
+                        j.checked_sub(2).map(|p| &insts[p]),
+                        &insts[j - 1],
+                        &once,
+                        &zero,
+                    )
+                    .is_some_and(|(d, _)| inst_touches_vreg(&insts[consumer], d))
                 {
                     j -= 1;
                 }

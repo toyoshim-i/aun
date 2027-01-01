@@ -14,7 +14,7 @@ fn mem_base(inst: &VmirInst) -> Option<(VReg, i8)> {
         | VmirInst::StoreInd8 { base, disp, .. }
         | VmirInst::LoadInd16 { base, disp, .. }
         | VmirInst::StoreInd16 { base, disp, .. }
-        | VmirInst::BitRmwInd { base, disp, .. }
+        | VmirInst::RmwInd { base, disp, .. }
         | VmirInst::Alu8 {
             rhs: VOp8::Ind { base, disp },
             ..
@@ -33,7 +33,7 @@ fn set_mem_base(inst: &mut VmirInst, new_base: VReg, new_disp: i8) {
         | VmirInst::StoreInd8 { base, disp, .. }
         | VmirInst::LoadInd16 { base, disp, .. }
         | VmirInst::StoreInd16 { base, disp, .. }
-        | VmirInst::BitRmwInd { base, disp, .. }
+        | VmirInst::RmwInd { base, disp, .. }
         | VmirInst::Alu8 {
             rhs: VOp8::Ind { base, disp },
             ..
@@ -873,7 +873,7 @@ pub(super) fn share_static_pointer(func: &mut VmirFunction) {
             }
         }
     }
-    if consts.len() < 2 {
+    if consts.is_empty() {
         return;
     }
     let vcfg = VmirCfg::build(func);
@@ -903,7 +903,7 @@ pub(super) fn share_static_pointer(func: &mut VmirFunction) {
             })
             .copied()
             .collect();
-        if readers.len() < 2 || !pointer_reaches(func, &vcfg, &live, (bi, li), &readers) {
+        if readers.is_empty() || !pointer_reaches(func, &vcfg, &live, (bi, li), &readers) {
             continue;
         }
         let ptr = func.new_vreg(RegClass::Ptr16);

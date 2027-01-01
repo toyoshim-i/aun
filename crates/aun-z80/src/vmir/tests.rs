@@ -505,6 +505,7 @@ fn vmir_shadow_bank_eliminates_spills_and_respects_partial_allow_regs() {
         reserved_iy: false,
         save_iy_if_used: false,
         allowed_shadow_mask: RegMask::SHADOW_ALL,
+        strategy: crate::vmir::regalloc::AllocStrategy::default(),
     };
     let (a_sh, s_sh) = shadow_bank::allocate_and_switch(&mut f_sh, &cfg_all).expect("shadow alloc");
     assert_eq!(a_sh.spills, 0, "shadow regs must eliminate all RAM spills");
@@ -529,6 +530,7 @@ fn vmir_shadow_bank_eliminates_spills_and_respects_partial_allow_regs() {
         reserved_iy: false,
         save_iy_if_used: false,
         allowed_shadow_mask: allowed_part,
+        strategy: crate::vmir::regalloc::AllocStrategy::default(),
     };
     let (a_part, _) =
         shadow_bank::allocate_and_switch(&mut f_part, &cfg_part).expect("partial shadow alloc");
@@ -608,6 +610,7 @@ fn vmir_shadow_bank_hoists_switches_out_of_pure_alt_loop_and_preserves_condjump_
         reserved_iy: false,
         save_iy_if_used: false,
         allowed_shadow_mask: RegMask::SHADOW_AF,
+        strategy: crate::vmir::regalloc::AllocStrategy::default(),
     };
     let (_, sw) = shadow_bank::allocate_and_switch(&mut f, &cfg).expect("alt loop switch");
     // Loop block (bb1) itself must contain ZERO ExAf instructions!
@@ -707,6 +710,7 @@ fn vmir_isel_lowers_real_aun_high_pressure_loop_in_both_modes() {
             reserved_iy: false,
             save_iy_if_used: false,
             allowed_shadow_mask: RegMask::SHADOW_ALL,
+            strategy: crate::vmir::regalloc::AllocStrategy::default(),
         },
     )
     .expect("shadow alloc on mix_loop");
@@ -994,6 +998,7 @@ fn issue990_vmir_eliminates_dead_stores_and_avoids_alt_djnz_trampolines() {
         reserved_iy: false,
         save_iy_if_used: false,
         allowed_shadow_mask: RegMask::SHADOW_ALL,
+        strategy: crate::vmir::regalloc::AllocStrategy::default(),
     };
     let (astats, sstats) = shadow_bank::allocate_and_switch(&mut f, &cfg).expect("alloc+switch");
     assert_eq!(astats.spills, 0, "no spills expected when B' holds counter");
@@ -1100,6 +1105,7 @@ fn issue990_vmir_isel_covers_switch_mem_params_extern_call_memset_memcpy_and_inl
             reserved_iy: false,
             save_iy_if_used: false,
             allowed_shadow_mask: RegMask::SHADOW_ALL,
+            strategy: crate::vmir::regalloc::AllocStrategy::default(),
         },
         false,
         false,
@@ -1218,6 +1224,7 @@ fn vmir_bank_sticky_scheduler_batches_interleaved_alt_increments() {
         reserved_iy: false,
         save_iy_if_used: false,
         allowed_shadow_mask: RegMask::SHADOW_ALL,
+        strategy: crate::vmir::regalloc::AllocStrategy::default(),
     };
     shadow_bank::allocate_and_switch(&mut f, &cfg).expect("alloc+switch");
     let loop_exx = f
@@ -1382,6 +1389,7 @@ fn vmir_outer_loop_carried_state_parks_in_shadow_with_zero_inner_exx() {
         reserved_iy: false,
         save_iy_if_used: true,
         allowed_shadow_mask: RegMask::SHADOW_ALL,
+        strategy: crate::vmir::regalloc::AllocStrategy::default(),
     };
     let (astats, _) = shadow_bank::allocate_and_switch(&mut f, &cfg).expect("nested alloc");
     assert_eq!(astats.spills, 0, "expected 0 spills in nested loop");
@@ -1489,6 +1497,7 @@ fn vmir_weighted_cfg_entry_state_keeps_mixed_alt_loop_entry_in_alt() {
         reserved_iy: false,
         save_iy_if_used: false,
         allowed_shadow_mask: RegMask::SHADOW_ALL,
+        strategy: crate::vmir::regalloc::AllocStrategy::default(),
     };
     shadow_bank::allocate_and_switch(&mut f, &cfg).expect("mixed alt hdr");
     let loop_exx = f

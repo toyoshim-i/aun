@@ -207,6 +207,8 @@ pub(super) struct RuntimeNeeds {
     pub bitcount: u8,
     pub bcd_from_int: BTreeSet<(aun_ir::IntType, u8)>,
     pub trampolines: BTreeSet<TrampolineKey>,
+    /// Factors whose `__aun_mul_hl_<k>` helper VMIR code calls.
+    pub const_muls: BTreeSet<u16>,
 }
 
 impl RuntimeNeeds {
@@ -221,6 +223,10 @@ impl RuntimeNeeds {
                     VmirInst::CallInd { helper, .. } => helper.as_str(),
                     _ => continue,
                 };
+                if let Some(k) = sym.strip_prefix("__aun_mul_hl_") {
+                    self.const_muls.extend(k.parse::<u16>());
+                    continue;
+                }
                 match sym {
                     "__aun_mul8" => self.mul8 = true,
                     "__aun_mul16" => self.mul16 = true,
@@ -1492,16 +1498,8 @@ pub fn emit_z80_lir_with_overlays(
     );
 
     // Emit shared `__aun_mul_a_<k>` / `__aun_mul_hl_<k>` helpers (clobbers HL, DE; preserves A/BC/IX)
-    for &k in &helpers.shared_muls {
-        asm.emit_item(crate::lir::LirItem::Blank).unwrap();
-        asm.emit_item(crate::lir::LirItem::Label(format!("__aun_mul_a_{}", k)))
-            .unwrap();
-        emit_inst!(asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
-        emit_inst!(asm, Ld, b::r8(Reg8::H), b::imm(0)).unwrap();
-        asm.emit_item(crate::lir::LirItem::Label(format!("__aun_mul_hl_{}", k)))
-            .unwrap();
-        runtime::emit_mul_hl_const(k, &mut asm);
-        emit_inst!(asm, Ret).unwrap();
+    for &k in helpers.shared_muls.union(&runtime_needs.const_muls) {
+        runtime::emit_const_mul_helper(k, &mut asm);
     }
     runtime::emit_shared_bank_helpers(program, layout, &helpers.shared_bank_helpers, &mut asm)?;
 
@@ -2112,8 +2110,13 @@ fn emit_overlay_runtime_helpers(
         program.opt_goal == aun_ir::OptGoal::Size,
         false,
         0,
-        already_emitted,
+        &already_emitted,
     );
+    for &k in &runtime_needs.const_muls {
+        if !already_emitted(&format!("__aun_mul_hl_{k}")) {
+            runtime::emit_const_mul_helper(k, asm);
+        }
+    }
 }
 
 /// Returns `true` only for tiny non-public `#[naked]` SMC state-method stubs (`<= 4` lines)
@@ -2334,6 +2337,7 @@ impl ProbeHelperConfig {
 
 /// Emits a single function through the legacy Z80 codegen path for post-peephole cost
 /// comparison against VMIR in [`crate::vmir::cost`].
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_legacy_fn_for_probe(
     program: &IrProgram,
     analysis: &ProgramAnalysis,
@@ -2341,6 +2345,7 @@ pub(crate) fn emit_legacy_fn_for_probe(
     plan: &OverlayPlan,
     opts: &CompileOptions,
     helpers: &ProbeHelperConfig,
+    shared_muls: &BTreeSet<u16>,
     func: &IrFunction,
 ) -> Result<LirEmission, String> {
     let empty_resolved = HashMap::new();
@@ -2349,7 +2354,7 @@ pub(crate) fn emit_legacy_fn_for_probe(
         analysis,
         layout,
         opts: opts.clone(),
-        shared_muls: &helpers.shared_muls,
+        shared_muls,
         shared_bank_helpers: &helpers.shared_bank_helpers,
         use_cmp_s16_helper: helpers.use_cmp_s16_helper,
         use_memzero_helper: helpers.use_memzero_helper,

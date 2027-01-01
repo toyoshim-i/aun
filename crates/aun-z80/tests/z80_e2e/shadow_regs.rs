@@ -801,6 +801,7 @@ fn vmir_shadow_bank_executes_identically_and_reduces_spills_and_tstates_on_z80_v
             reserved_iy: false,
             save_iy_if_used: false,
             allowed_shadow_mask: RegMask::SHADOW_ALL,
+            strategy: aun_z80::vmir::regalloc::AllocStrategy::default(),
         });
     assert_eq!(res_sh, expected, "shadow-mode wrong result:\n{asm_sh}");
     assert_eq!(
@@ -1586,8 +1587,10 @@ fn aun_vmir_struct_fields_bit_set_res_signed_cmp_and_port_io_on_z80_vm() {
         "step_state must compile via VMIR shadow path:\n{fn_asm}"
     );
     assert!(
-        fn_asm.contains("(ix +") || fn_asm.contains("(iy +"),
-        "step_state should access struct fields via (ix+d)/(iy+d):\n{fn_asm}"
+        ["(ix +", "(iy +", "(hl)"]
+            .iter()
+            .any(|m| fn_asm.contains(m)),
+        "step_state should access struct fields through its pointer:\n{fn_asm}"
     );
     assert!(
         fn_asm.contains("bit 3,") && fn_asm.contains("bit 7,"),

@@ -36,6 +36,7 @@ impl RuntimeNeeds {
         self.bitcount |= other.bitcount;
         self.bcd_from_int.extend(other.bcd_from_int);
         self.trampolines.extend(other.trampolines);
+        self.const_muls.extend(other.const_muls);
     }
 }
 

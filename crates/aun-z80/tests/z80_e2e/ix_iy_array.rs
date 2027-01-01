@@ -310,8 +310,12 @@ fn z80_e2e_inc_ix_stride1_and_2_bin_format() {
         .expect("compile_z80_with_options (--format bin) should assemble inc ix cleanly");
 
     assert!(
-        out.asm_listing.contains("    inc ix"),
-        "expected promoted IX pointer step of 1 or 2 to emit `inc ix`:\n{}",
+        ["ix", "hl", "de"].iter().any(|r| out
+            .asm_listing
+            .split("step_bytes_")
+            .nth(1)
+            .is_some_and(|l| l.contains(&format!("    inc {r}")))),
+        "expected the promoted pointer to step with `inc`:\n{}",
         out.asm_listing
     );
 
@@ -740,9 +744,12 @@ fn z80_e2e_issue41_slice_copy_loop_no_dead_len_and_reg_osr() {
     );
 
     let put_str_asm = fn_slice("put_str");
-    let loop_start = put_str_asm.find("ld a, (hl)").unwrap_or_else(|| {
-        panic!("expected walking-pointer OSR `ld a, (hl)` in put_str:\n{put_str_asm}")
-    });
+    let loop_start = put_str_asm
+        .find("ld a, (hl)")
+        .or_else(|| put_str_asm.find("ld a, (de)"))
+        .unwrap_or_else(|| {
+            panic!("expected walking-pointer OSR `ld a, (rr)` in put_str:\n{put_str_asm}")
+        });
     let loop_end = put_str_asm[loop_start..]
         .find("djnz")
         .map(|o| loop_start + o + 4)
@@ -750,7 +757,7 @@ fn z80_e2e_issue41_slice_copy_loop_no_dead_len_and_reg_osr() {
     let loop_body = &put_str_asm[loop_start..loop_end];
     assert!(
         loop_body.contains("or a")
-            && loop_body.contains("ld (de), a")
+            && (loop_body.contains("ld (de), a") || loop_body.contains("ld (hl), a"))
             && loop_body.contains("inc hl")
             && (loop_body.contains("inc e") || loop_body.contains("inc de")),
         "expected tight walking-pointer loop in put_str:\n{loop_body}"

@@ -18,6 +18,8 @@ enum ChainOpKind {
     StoreConst { imm: u8 },
     /// `Mov8(a, src); StoreMem8(a)` -> `StoreInd8 { base: ptr, disp: 0, src: VReg(src) }`
     StoreMove { src: VReg },
+    /// `Const16(b, sym); RmwInd(b)` -> `RmwInd { base: ptr }`
+    Rmw { op: MemRmw },
     /// `StoreMem8(src)` -> `StoreInd8 { base: ptr, disp: 0, src: VReg(src) }`
     StoreDirect { src: VReg },
 }
@@ -47,6 +49,7 @@ fn is_fixed_hl_half(cls: RegClass) -> bool {
 /// adjacent `Mov8`/`Const8`/`Alu8` consumers/producers) sharing a symbol base within `±2` bytes
 /// onto an `Hl16` cursor (`ld hl, sym; ld r/(hl), ...; inc/dec hl`).
 pub(super) fn chain_consecutive_static_byte_ops(func: &mut VmirFunction, size_mode: bool) {
+    fuse_const_byte_stores(func);
     let (uses, defs) = compute_vreg_use_def_counts(func);
     let nb = func.blocks.len();
 
@@ -259,6 +262,34 @@ pub(super) fn chain_consecutive_static_byte_ops(func: &mut VmirFunction, size_mo
                         kind: ChainOpKind::StoreDirect { src: *src },
                     })
                 }
+                VmirInst::Const16 { dst, val }
+                    if uses[dst.0 as usize] == 1 && defs[dst.0 as usize] == 1 =>
+                {
+                    let (base, off) = split_sym_expr(val);
+                    match insts.get(i + 1) {
+                        Some(&VmirInst::RmwInd {
+                            op,
+                            base: b,
+                            disp: 0,
+                        }) if b == *dst => {
+                            let (bytes, tstates) =
+                                if op.writes_flags() { (1, 11) } else { (2, 15) };
+                            Some(ChainOp {
+                                start: i,
+                                end: i + 2,
+                                addr: val.clone(),
+                                base,
+                                off,
+                                direct_bytes: 3 + bytes,
+                                direct_tstates: 10 + tstates,
+                                chained_bytes: bytes,
+                                chained_tstates: tstates,
+                                kind: ChainOpKind::Rmw { op },
+                            })
+                        }
+                        _ => None,
+                    }
+                }
                 _ => None,
             };
             prev_const_a = next_const_a;
@@ -405,6 +436,11 @@ pub(super) fn chain_consecutive_static_byte_ops(func: &mut VmirFunction, size_mo
                             rhs: VOp8::Ind { base: ptr, disp: 0 },
                         });
                     }
+                    ChainOpKind::Rmw { op } => new_insts.push(VmirInst::RmwInd {
+                        op,
+                        base: ptr,
+                        disp: 0,
+                    }),
                     ChainOpKind::StoreConst { imm } => {
                         new_insts.push(VmirInst::StoreInd8 {
                             base: ptr,
@@ -434,5 +470,64 @@ pub(super) fn chain_consecutive_static_byte_ops(func: &mut VmirFunction, size_mo
         }
         new_insts.extend_from_slice(&old_insts[cursor..]);
         func.blocks[bi].insts = new_insts;
+    }
+}
+
+/// Fuses two constant byte stores to adjacent static addresses into `ld hl, nn; ld (addr), hl`.
+/// Equal constants stay separate when a neighbor stores the same value through `A`.
+fn fuse_const_byte_stores(func: &mut VmirFunction) {
+    let (uses, defs) = compute_vreg_use_def_counts(func);
+    let once = |v: VReg| uses[v.0 as usize] == 1 && defs[v.0 as usize] == 1;
+    for bi in 0..func.blocks.len() {
+        let insts = &func.blocks[bi].insts;
+        let store = |i: usize| match insts.get(i..i + 2)? {
+            [
+                VmirInst::Const8 { dst, val },
+                VmirInst::StoreMem8 { addr, src },
+            ] if dst == src && once(*dst) => Some((*val, split_sym_expr(addr), addr)),
+            _ => None,
+        };
+        let mut pairs = Vec::new();
+        let mut volatile = 0usize;
+        let mut i = 0;
+        while i < insts.len() {
+            match insts[i] {
+                VmirInst::VolatileBegin => volatile += 1,
+                VmirInst::VolatileEnd => volatile = volatile.saturating_sub(1),
+                _ => {}
+            }
+            if volatile == 0
+                && let (Some((a, (base_a, off_a), addr_a)), Some((b, (base_b, off_b), addr_b))) =
+                    (store(i), store(i + 2))
+                && base_a == base_b
+                && (off_b - off_a).abs() == 1
+                && (a != b
+                    || !(i >= 2 && store(i - 2).is_some_and(|s| s.0 == a)
+                        || store(i + 4).is_some_and(|s| s.0 == a)))
+            {
+                let (lo, hi, addr) = if off_a < off_b {
+                    (a, b, addr_a)
+                } else {
+                    (b, a, addr_b)
+                };
+                pairs.push((i, u16::from_le_bytes([lo, hi]), addr.clone()));
+                i += 4;
+            } else {
+                i += 1;
+            }
+        }
+        for (i, val, addr) in pairs.into_iter().rev() {
+            let word = func.new_vreg(RegClass::Hl16);
+            func.blocks[bi].insts.splice(
+                i..i + 4,
+                [
+                    VmirInst::Const16 {
+                        dst: word,
+                        val: SymExpr::Addr(val),
+                    },
+                    VmirInst::StoreMem16 { addr, src: word },
+                ],
+            );
+        }
     }
 }

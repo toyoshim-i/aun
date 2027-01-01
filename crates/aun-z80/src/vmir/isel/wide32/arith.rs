@@ -1944,6 +1944,7 @@ pub fn cmp_u32(a: u32, b: u32) -> bool { a < b }
                         reserved_iy: false,
                         save_iy_if_used: false,
                         allowed_shadow_mask: RegMask::SHADOW_ALL,
+                        strategy: crate::vmir::regalloc::AllocStrategy::default(),
                     },
                 ),
             ] {
@@ -2042,6 +2043,7 @@ pub fn div_then_rem(s: u32) -> u8 {
                     reserved_iy: false,
                     save_iy_if_used: false,
                     allowed_shadow_mask: RegMask::SHADOW_ALL,
+                    strategy: crate::vmir::regalloc::AllocStrategy::default(),
                 },
             ] {
                 let mut v = v0.clone();
@@ -2154,6 +2156,7 @@ pub fn copy_u32_ptr(dst: &mut u32, src: &u32) {
                     reserved_iy: false,
                     save_iy_if_used: false,
                     allowed_shadow_mask: RegMask::SHADOW_ALL,
+                    strategy: crate::vmir::regalloc::AllocStrategy::default(),
                 },
             ] {
                 let mut v = v_idx.clone();
@@ -2220,6 +2223,7 @@ pub fn masked_div(x: u32, m: u32) -> u32 {
                     reserved_iy: false,
                     save_iy_if_used: false,
                     allowed_shadow_mask: RegMask::SHADOW_ALL,
+                    strategy: crate::vmir::regalloc::AllocStrategy::default(),
                 },
             ] {
                 let mut v = v0.clone();

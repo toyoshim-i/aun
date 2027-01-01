@@ -1,7 +1,7 @@
 //! Lowering for special non-32-bit, non-HSM MIR instructions:
 //! - Panic / Assert / Check / IndexAddr bounds, 2-element select & non-power-of-two scaling
 //! - `MemCopy` (including `#[hot]`/`#[unroll]` 8x `ldi` slides), `MemSet` (including `-Os`
-//!   shared `__aun_memzero8`), and single-bit runtime-`bool` RMW (`BitRmwInd`)
+//!   shared `__aun_memzero8`), and single-bit runtime-`bool` RMW (`RmwInd`)
 //! - `DelayCycles` & custom `CriticalEnter` / `CriticalExit`
 //! - `AddrFn` & `CallIndirect` (1B/2B/4B register + `in stack` signatures + `call_u16`)
 //! - Full `InlineAsm` (including labels and 1B/2B memory `outputs`)
@@ -577,7 +577,7 @@ impl<'a> IselCtx<'a> {
     }
 
     /// Lowers single-bit runtime-bool RMW `*addr = (*addr & !(1 << k)) | ((bool_v as u8) << k)`
-    /// (or `((v & 1) << k)`) directly to `BitRmwInd` (#962):
+    /// (or `((v & 1) << k)`) directly to `RmwInd` (#962):
     /// `res k, (ptr); or a; jr z, done; set k, (ptr); done:`
     /// for static (`k in 0..=7`) or indexed/pointer (`k >= 2`) targets.
     pub(super) fn try_lower_bool_bit_rmw(
@@ -898,9 +898,8 @@ impl<'a> IselCtx<'a> {
             }
             BoolBitRmwTarget::Ind(b, d) => (b, d),
         };
-        insts.push(VmirInst::BitRmwInd {
-            is_set: false,
-            bit,
+        insts.push(VmirInst::RmwInd {
+            op: MemRmw::Res(bit),
             base,
             disp,
         });
@@ -908,9 +907,8 @@ impl<'a> IselCtx<'a> {
         push_alu_flags(insts, AluOp8::Or, a, VOp8::VReg(a));
         let (set_bb, done_bb) = (self.alloc_vbid(), self.alloc_vbid());
         self.sp_branch(insts, Cond::Z, done_bb, set_bb, set_bb);
-        insts.push(VmirInst::BitRmwInd {
-            is_set: true,
-            bit,
+        insts.push(VmirInst::RmwInd {
+            op: MemRmw::Set(bit),
             base,
             disp,
         });
@@ -1608,12 +1606,11 @@ impl<'a> IselCtx<'a> {
                 } else {
                     idx8
                 };
-                let base16 = self.vmir.new_vreg(RegClass::Gpr16);
-                insts.push(VmirInst::Const16 {
-                    dst: base16,
-                    val: self.global_sym(gid, off),
+                let hi = self.vmir.new_vreg(RegClass::Gpr8);
+                insts.push(VmirInst::ConstHi8 {
+                    dst: hi,
+                    addr: self.global_sym(gid, off),
                 });
-                let (hi, _) = self.emit_pair_split(base16, insts);
                 return Some(Some(self.sp_pair_join(hi, off8, insts)));
             }
         }
@@ -1729,6 +1726,30 @@ impl<'a> IselCtx<'a> {
                 return Some(out);
             }
         }
+        // `(p + off) + zext(i * size)` adds the offset in `A` while the byte sum cannot wrap.
+        if let Some(max_off) = max_off_u8
+            && let Some(&ValBinding::IndexedPtr(vb, off)) = self.vals.get(&base)
+            && off > 0
+            && max_off.checked_add(off as u8).is_some()
+            && elem_size.is_power_of_two()
+        {
+            let idx8 = self.materialize_index_lo8(index, is_u8_idx, insts)?;
+            let scaled = self.emit_mul_u8_const(idx8, elem_size as u8, insts);
+            let a = self.emit_mov8_to(scaled, RegClass::Acc8, insts);
+            let sum = self.emit_alu8_acc(AluOp8::Add, a, VOp8::Imm(off as u8), insts);
+            let lo = self.emit_mov8_to(sum, RegClass::Any8, insts);
+            let hi = self.sp_const8(RegClass::Any8, 0, insts);
+            let idx16 = self.vmir.new_vreg(RegClass::Gpr16);
+            insts.push(VmirInst::PairJoin { dst: idx16, hi, lo });
+            let out = self.sp_mov16(RegClass::Ptr16, idx16, insts);
+            let rhs = self.sp_mov16(RegClass::BcDe16, vb, insts);
+            insts.push(VmirInst::Add16 {
+                dst: out,
+                lhs: out,
+                rhs,
+            });
+            return Some(out);
+        }
         let idx16 = self.emit_scale_index_val(index, elem_size, len, insts)?;
         // Keep variable scaled index in `lhs` (`Ptr16`/`HL`) and base in `rhs` (`BcDe16`).
         let out = self.sp_mov16(RegClass::Ptr16, idx16, insts);
@@ -1770,8 +1791,18 @@ impl<'a> IselCtx<'a> {
             return Some(hl);
         }
 
-        let k_v = self.sp_const16(RegClass::Any16, elem_size, insts);
         let out = self.vmir.new_vreg(RegClass::Any16);
+        if self.shared_muls.contains(&elem_size) {
+            insts.push(VmirInst::Call {
+                target: format!("__aun_mul_hl_{elem_size}"),
+                args: vec![(idx16, R_HL)],
+                rets: vec![(out, R_HL)],
+                clobbers: RegMask::HL.union(RegMask::DE),
+                caller_save: RegMask::NONE,
+            });
+            return Some(out);
+        }
+        let k_v = self.sp_const16(RegClass::Any16, elem_size, insts);
         insts.push(VmirInst::Call {
             target: "__aun_mul16".to_string(),
             args: vec![(idx16, R_HL), (k_v, R_DE)],

@@ -73,6 +73,7 @@ fn assert_zero_vmir_bailouts(prog: &aun_ir::IrProgram, opts: &CompileOptions) {
         swap_callee_clobbers: None,
         static_global_addrs: None,
         globals_placed_at_emission: false,
+        shared_muls: &std::collections::BTreeSet::new(),
     };
     let call_clobbers: Vec<aun_z80::regalloc::RegMask> = analysis
         .fn_clobbers
@@ -666,4 +667,69 @@ pub fn main() -> u16 {
             out.asm_listing
         );
     }
+}
+
+/// Values that live through a call while the argument setup needs their registers are parked on
+/// the stack, and element scaling by one size shares a helper.
+#[test]
+fn values_survive_calls_and_scaling_helpers_are_shared() {
+    let src = r#"
+        struct Item { a: u8, b: u8, c: u8, d: u8, e: u8, f: u8, g: u8 }
+        static mut ITEMS: [Item; 40] = [Item { a: 1u8, b: 2u8, c: 3u8, d: 4u8, e: 5u8, f: 6u8, g: 7u8 }; 40];
+        static mut ACC: u16 = 0u16;
+
+        #[inline(never)]
+        fn plot(x: u8, y: u8, w: u8) -> u8 {
+            ACC = ACC *% 3u16 +% (x as u16) +% ((y as u16) << 4u16) +% ((w as u16) << 8u16);
+            x ^ y
+        }
+
+        #[inline(never)]
+        fn frame(x: u8, y: u8, w: u8) -> u8 {
+            let p: u8 = plot(x, y, w);
+            let q: u8 = plot(x +% w, y, 1u8);
+            let r: u8 = plot(x, y +% w, 2u8);
+            p +% q +% r +% x +% y
+        }
+
+        #[inline(never)]
+        fn bump(i: u16) {
+            ITEMS[i].c = ITEMS[i].c +% 9u8;
+        }
+
+        #[inline(never)]
+        fn total(i: u16, j: u16) -> u8 {
+            ITEMS[i].c +% ITEMS[j].e
+        }
+
+        pub fn main() -> u16 {
+            let r: u8 = frame(5u8, 11u8, 3u8);
+            bump(37u16);
+            ACC +% ((total(37u16, 2u16) +% r) as u16)
+        }
+    "#;
+    let mut acc = 0u16;
+    let mut plot = |x: u8, y: u8, w: u8| {
+        acc = acc
+            .wrapping_mul(3)
+            .wrapping_add(x.into())
+            .wrapping_add(u16::from(y) << 4)
+            .wrapping_add(u16::from(w) << 8);
+        x ^ y
+    };
+    let r = plot(5, 11, 3)
+        .wrapping_add(plot(8, 11, 1))
+        .wrapping_add(plot(5, 14, 2))
+        .wrapping_add(16);
+    let want = acc.wrapping_add((12u8 + 5).wrapping_add(r).into());
+    let (def, no_shadow) = compile_both_modes(src, CompileOptions::release());
+    for out in [&def, &no_shadow] {
+        assert_eq!(run_main_u16(out).0, want, "{}", out.asm_listing);
+    }
+    let frame = no_shadow.asm_listing.split("\nframe:\n").nth(1).unwrap();
+    let frame = frame.split("\n\n").next().unwrap();
+    assert!(
+        frame.contains("push") && !frame.contains("__aun_ram"),
+        "{frame}"
+    );
 }

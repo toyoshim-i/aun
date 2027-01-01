@@ -32,6 +32,7 @@ use super::*;
 use crate::analysis::{FnAnalysis, z80_sym};
 use crate::regalloc::RegLoc;
 use aun_ir::*;
+use std::collections::BTreeSet;
 use std::collections::{HashMap, HashSet};
 
 /// A fully register-allocated, bank-switched VMIR function with post-regalloc *Uchiguri* frame
@@ -62,6 +63,8 @@ pub struct VmirIselOpts<'a> {
     pub static_global_addrs: Option<&'a HashMap<u32, u16>>,
     /// RAM global addresses are final when LIR is emitted (`!relocatable_ram`).
     pub globals_placed_at_emission: bool,
+    /// Element sizes whose `__aun_mul_hl_<k>` helper this function can call.
+    pub shared_muls: &'a BTreeSet<u16>,
 }
 
 fn default_machine_has_boundaries(program: &IrProgram) -> Vec<bool> {
@@ -90,6 +93,7 @@ pub fn compile_mir_fn_via_vmir(
     check_overflow: bool,
 ) -> Result<Option<(VmirCompiledFn, RegAllocStats, ShadowSwitchStats)>, String> {
     let empty_smc = HashSet::new();
+    let no_muls = BTreeSet::new();
     let machine_has_boundaries = default_machine_has_boundaries(program);
     let isel_opts = VmirIselOpts {
         check_bounds,
@@ -105,6 +109,7 @@ pub fn compile_mir_fn_via_vmir(
         swap_callee_clobbers: None,
         static_global_addrs: None,
         globals_placed_at_emission: false,
+        shared_muls: &no_muls,
     };
     compile_mir_fn_via_vmir_with_opts(program, func, fa, all_fns, fn_clobbers, cfg, isel_opts)
 }
@@ -121,6 +126,23 @@ pub fn compile_mir_fn_via_vmir_with_opts(
     cfg: &RegAllocConfig,
     isel_opts: VmirIselOpts<'_>,
 ) -> Result<Option<(VmirCompiledFn, RegAllocStats, ShadowSwitchStats)>, String> {
+    prepare_vmir_fn(program, func, fa, all_fns, fn_clobbers, cfg, isel_opts)?
+        .map(|vmir| allocate_prepared_fn(vmir, cfg))
+        .transpose()
+}
+
+/// Selects and optimizes `func` up to register allocation. The result depends on `cfg` only
+/// through the index registers it leaves available, not through `cfg.strategy`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_vmir_fn(
+    program: &IrProgram,
+    func: &IrFunction,
+    fa: &FnAnalysis,
+    all_fns: &[FnAnalysis],
+    fn_clobbers: &[RegMask],
+    cfg: &RegAllocConfig,
+    isel_opts: VmirIselOpts<'_>,
+) -> Result<Option<VmirFunction>, String> {
     let can_use_index = cfg.has_index_regs && !(cfg.reserved_ix && cfg.reserved_iy);
     let can_use_iy = cfg.has_index_regs
         && !cfg.reserved_iy
@@ -155,10 +177,18 @@ pub fn compile_mir_fn_via_vmir_with_opts(
     };
     let size_mode = program.fn_opt_goal(func.id) == OptGoal::Size && func.cycle_budget.is_none();
     super::opt::optimize_vmir_pre_alloc(&mut vmir, size_mode);
+    Ok(Some(vmir))
+}
+
+/// Allocates registers and frame slots for the output of [`prepare_vmir_fn`].
+pub(crate) fn allocate_prepared_fn(
+    mut vmir: VmirFunction,
+    cfg: &RegAllocConfig,
+) -> Result<(VmirCompiledFn, RegAllocStats, ShadowSwitchStats), String> {
     let (alloc_stats, switch_stats) = allocate_and_switch(&mut vmir, cfg)?;
     let (slot_offsets, frame_bytes) = pack_live_frame_slots(&vmir);
     let clobber_mask = vmir.clobber_mask;
-    Ok(Some((
+    Ok((
         VmirCompiledFn {
             vmir,
             slot_offsets,
@@ -167,7 +197,7 @@ pub fn compile_mir_fn_via_vmir_with_opts(
         },
         alloc_stats,
         switch_stats,
-    )))
+    ))
 }
 
 fn is_scalar_1_or_2(program: &IrProgram, ty: &IrType) -> Option<VRegWidth> {
@@ -326,6 +356,7 @@ struct IselCtx<'a> {
     pub(super) swap_callee_clobbers_cache: Option<RegMask>,
     pub(super) static_global_addrs: Option<&'a HashMap<u32, u16>>,
     pub(super) globals_placed_at_emission: bool,
+    pub(super) shared_muls: &'a BTreeSet<u16>,
     can_use_index: bool,
     can_use_iy: bool,
     pub(super) ix_entry_vreg: Option<VReg>,
@@ -537,6 +568,7 @@ pub fn lower_mir_to_vmir_with_index(
     can_use_index: bool,
 ) -> Option<VmirFunction> {
     let empty_smc = HashSet::new();
+    let no_muls = BTreeSet::new();
     let machine_has_boundaries = default_machine_has_boundaries(program);
     let isel_opts = VmirIselOpts {
         check_bounds,
@@ -552,6 +584,7 @@ pub fn lower_mir_to_vmir_with_index(
         swap_callee_clobbers: None,
         static_global_addrs: None,
         globals_placed_at_emission: false,
+        shared_muls: &no_muls,
     };
     lower_mir_to_vmir_with_opts(
         program,
@@ -1348,6 +1381,7 @@ fn lower_mir_to_vmir_inner(
         swap_callee_clobbers_cache: isel_opts.swap_callee_clobbers,
         static_global_addrs: isel_opts.static_global_addrs,
         globals_placed_at_emission: isel_opts.globals_placed_at_emission,
+        shared_muls: isel_opts.shared_muls,
         can_use_index,
         can_use_iy,
         ix_entry_vreg,

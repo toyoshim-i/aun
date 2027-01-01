@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::vmir::liveness::{VmirCfg, VmirLiveness};
+use crate::vmir::lower::flags_dead_after;
 
 /// Rewrites `t1 = v; t2 = t1 +- 1; v = t2` to step `v` in place and lets later reads of `t2` in
 /// the block use `v`, e.g. the zero test of a 16-bit countdown.
@@ -69,8 +70,8 @@ pub(super) fn step_in_place(func: &mut VmirFunction) {
     }
 }
 
-/// `ld a, (nn); res/set b, a; ld (nn), a` -> `ld hl, nn; res/set b, (hl)`.
-pub(super) fn fold_static_bit_rmw(func: &mut VmirFunction) {
+/// `ld a, (nn); op a; ld (nn), a` -> `ld hl, nn; op (hl)` for `set`/`res`/`inc`/`dec`.
+pub(super) fn fold_static_rmw(func: &mut VmirFunction) {
     let (uses, defs) = compute_vreg_use_def_counts(func);
     let single = |v: VReg| defs[v.0 as usize] == 1 && uses[v.0 as usize] == 1;
     for bi in 0..func.blocks.len() {
@@ -92,14 +93,17 @@ pub(super) fn fold_static_bit_rmw(func: &mut VmirFunction) {
             let mut end = None;
             if in_volatile == 0 && single(cur) {
                 for (j, inst) in insts.iter().enumerate().skip(i + 1).take(4) {
+                    if let Some((next, dst, src)) = MemRmw::of_inst(inst)
+                        && src == cur
+                        && single(dst)
+                        && op.is_none()
+                    {
+                        op = Some(next);
+                        cur = dst;
+                        continue;
+                    }
                     match *inst {
                         VmirInst::Mov8 { dst, src } if src == cur && single(dst) => cur = dst,
-                        VmirInst::Set { bit, dst, src } | VmirInst::Res { bit, dst, src }
-                            if src == cur && single(dst) && op.is_none() =>
-                        {
-                            op = Some((matches!(inst, VmirInst::Set { .. }), bit));
-                            cur = dst;
-                        }
                         VmirInst::StoreMem8 {
                             addr: ref to,
                             src: s,
@@ -111,7 +115,7 @@ pub(super) fn fold_static_bit_rmw(func: &mut VmirFunction) {
                     }
                 }
             }
-            let (Some(end), Some((is_set, bit))) = (end, op) else {
+            let (Some(end), Some(op)) = (end, op) else {
                 i += 1;
                 continue;
             };
@@ -121,12 +125,7 @@ pub(super) fn fold_static_bit_rmw(func: &mut VmirFunction) {
                 i..=end,
                 [
                     VmirInst::Const16 { dst: base, val },
-                    VmirInst::BitRmwInd {
-                        is_set,
-                        bit,
-                        base,
-                        disp: 0,
-                    },
+                    VmirInst::RmwInd { op, base, disp: 0 },
                 ],
             );
             i += 2;
@@ -180,6 +179,7 @@ fn store_passes(
         VmirInst::Mov8 { .. }
         | VmirInst::Mov16 { .. }
         | VmirInst::Const8 { .. }
+        | VmirInst::ConstHi8 { .. }
         | VmirInst::Const16 { .. }
         | VmirInst::FrameAddr { .. }
         | VmirInst::PairSplit { .. }
@@ -262,6 +262,7 @@ fn hoistable(inst: &VmirInst) -> bool {
         VmirInst::Mov8 { .. }
             | VmirInst::Mov16 { .. }
             | VmirInst::Const8 { .. }
+            | VmirInst::ConstHi8 { .. }
             | VmirInst::Const16 { .. }
             | VmirInst::FrameAddr { .. }
             | VmirInst::LoadFrame8 { .. }
@@ -431,6 +432,77 @@ pub(super) fn reload_params_at_copies(func: &mut VmirFunction) {
             {
                 *inst = VmirInst::LoadFrame16 { dst, slot, offset };
             }
+        }
+    }
+}
+
+/// Drops `and k` when every later use ignores the bits it clears, as in `((x >> 2) ^ y) & 1`.
+pub(super) fn drop_undemanded_masks(func: &mut VmirFunction) {
+    let (uses, defs) = compute_vreg_use_def_counts(func);
+    let vcfg = VmirCfg::build(func);
+    for bi in 0..func.blocks.len() {
+        // Bits demanded so far and the number of uses seen, walking backward.
+        let mut demand: HashMap<VReg, (u8, u32)> = HashMap::new();
+        let mut redundant = Vec::new();
+        func.blocks[bi].term.for_each_use(|v| {
+            let d = demand.entry(v).or_default();
+            *d = (0xFF, d.1 + 1);
+        });
+        for (ii, inst) in func.blocks[bi].insts.iter().enumerate().rev() {
+            let result = |v: VReg| match demand.get(&v) {
+                Some(&(bits, seen)) if seen == uses[v.0 as usize] && defs[v.0 as usize] == 1 => {
+                    bits
+                }
+                _ => 0xFF,
+            };
+            let (out, operand) = match *inst {
+                VmirInst::Bit {
+                    bit,
+                    target: VOp8::VReg(src),
+                } => (1 << bit, Some(src)),
+                VmirInst::Mov8 { dst, src } => (result(dst), Some(src)),
+                VmirInst::Alu8 {
+                    op: AluOp8::And,
+                    dst: Some(dst),
+                    lhs,
+                    rhs: VOp8::Imm(k),
+                } => {
+                    let bits = result(dst);
+                    if bits & !k == 0 {
+                        redundant.push((ii, dst, lhs));
+                    }
+                    (bits & k, Some(lhs))
+                }
+                VmirInst::Alu8 {
+                    op: AluOp8::And | AluOp8::Or | AluOp8::Xor,
+                    dst: Some(dst),
+                    ..
+                } => (result(dst), None),
+                _ => (0xFF, None),
+            };
+            let bitwise = matches!(
+                inst,
+                VmirInst::Alu8 {
+                    op: AluOp8::And | AluOp8::Or | AluOp8::Xor,
+                    dst: Some(_),
+                    rhs: VOp8::VReg(_) | VOp8::Imm(_),
+                    ..
+                }
+            );
+            inst.for_each_use(|v| {
+                let bits = if operand == Some(v) || bitwise {
+                    out
+                } else {
+                    0xFF
+                };
+                let d = demand.entry(v).or_default();
+                *d = (d.0 | bits, d.1 + 1);
+            });
+        }
+        // Flags of a dropped mask must be dead; ascending order keeps every check valid.
+        redundant.retain(|&(ii, ..)| flags_dead_after(func, &vcfg, bi, ii));
+        for (ii, dst, src) in redundant {
+            func.blocks[bi].insts[ii] = VmirInst::Mov8 { dst, src };
         }
     }
 }

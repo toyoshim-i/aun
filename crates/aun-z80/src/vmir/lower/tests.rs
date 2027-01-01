@@ -1226,6 +1226,7 @@ fn static_global_addrs_enables_vmir_page_indexing_only_when_non_relocatable_fixe
         swap_callee_clobbers: None,
         static_global_addrs: None,
         globals_placed_at_emission: false,
+        shared_muls: &BTreeSet::new(),
     };
 
     let vmir_page = crate::vmir::isel::lower_mir_to_vmir_with_opts(
@@ -1449,21 +1450,18 @@ fn bit_rmw_ind_lowers_to_hl_and_indexed_set_res() {
         id: VBlockId(0),
         label: None,
         insts: vec![
-            VmirInst::BitRmwInd {
-                is_set: true,
-                bit: 4,
+            VmirInst::RmwInd {
+                op: MemRmw::Set(4),
                 base: p_hl,
                 disp: 0,
             },
-            VmirInst::BitRmwInd {
-                is_set: false,
-                bit: 2,
+            VmirInst::RmwInd {
+                op: MemRmw::Res(2),
                 base: p_ix,
                 disp: 3,
             },
-            VmirInst::BitRmwInd {
-                is_set: true,
-                bit: 7,
+            VmirInst::RmwInd {
+                op: MemRmw::Set(7),
                 base: p_iy,
                 disp: -1,
             },
@@ -1474,7 +1472,7 @@ fn bit_rmw_ind_lowers_to_hl_and_indexed_set_res() {
         },
     });
     let mut asm = LirEmission::new();
-    lower_vmir_to_lir(&f, &HashMap::new(), &mut asm).expect("lower BitRmwInd");
+    lower_vmir_to_lir(&f, &HashMap::new(), &mut asm).expect("lower RmwInd");
     let text = asm.into_text();
     assert!(text.contains("set 4, (hl)"), "{text}");
     assert!(text.contains("res 2, (ix + 3)"), "{text}");

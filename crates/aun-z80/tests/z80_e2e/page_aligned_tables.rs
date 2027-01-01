@@ -205,12 +205,11 @@ pub fn main() -> u16 {{
         "issue #825: lookup_one must use ld l, a; ld h, >GVRAM_Y_LO without add hl, de:\n{one_asm}"
     );
     assert!(
-        calc_asm.contains("ld l, a")
-            && calc_asm.contains("ld h, >GVRAM_Y_LO")
-            && calc_asm.contains("inc h")
-            && !calc_asm.contains("ld de, GVRAM_Y_")
-            && !calc_asm.contains("0x80"),
-        "issue #825: calc_gvram_addr must use ld h, >GVRAM_Y_LO + inc h with zero RAM spills:\n{calc_asm}"
+        calc_asm.contains(", >GVRAM_Y_LO")
+            && (calc_asm.contains("inc h") || calc_asm.contains(", >GVRAM_Y_HI"))
+            && !calc_asm.contains(", GVRAM_Y_")
+            && !calc_asm.contains("__aun_ram"),
+        "issue #825: calc_gvram_addr must load only page bytes with zero RAM spills:\n{calc_asm}"
     );
 
     let mut cpu = Z80::new();

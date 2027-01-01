@@ -1880,11 +1880,13 @@ pub fn main() -> u8 {
         .split("\nmain:\n")
         .next()
         .unwrap();
-    // Loop bound `n` stays in `B` (not reloaded from G_RND.n_saved inside the loop) and the
-    // loop is rotated so the latch tests `cp b; jr c` directly.
+    // Loop bound `n` stays in a register (not reloaded from G_RND.n_saved inside the loop) and the
+    // loop is rotated so the latch tests `cp r; jr c` directly.
     assert!(
-        fn_asm.contains("cp b\n    jr c, balls_overlap_rect_"),
-        "issue #951: rotated loop latch must keep bound in B (`cp b; jr c`), got:\n{fn_asm}"
+        ["b", "c", "d", "e"]
+            .iter()
+            .any(|r| fn_asm.contains(&format!("cp {r}\n    jr c, balls_overlap_rect_"))),
+        "issue #951: rotated loop latch must keep bound in a register, got:\n{fn_asm}"
     );
     // Cross-page `BALL_Y[i]` index preserves `BC`/`DE` via carry propagation (`adc a, 0x80; sub l`),
     // keeping loop bounds/coords in registers (`ld a, e; cp d` or `cp d` + `cp c`).

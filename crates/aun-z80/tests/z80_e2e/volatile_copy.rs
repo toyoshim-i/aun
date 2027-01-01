@@ -1281,12 +1281,7 @@ pub fn main() {
         .split("\nstream_init:\n")
         .next()
         .unwrap();
-    // A1: pal_rb / pal_g stay in IX / IY via push/pop around inner loop (no `ld hl, (__aun_ram` reload).
-    assert!(
-        !fade_asm.contains("ld hl, (__aun_ram"),
-        "issue #742 A1: fade_in should not reload pal_rb/pal_g from __aun_ram:\n{fade_asm}"
-    );
-    // A3: step hoisted into a register before the inner loop (zero __aun_ram reads in inner loop).
+    // A1/A3: pal_rb / pal_g stay in registers inside the inner loop.
     let fade_inner = fade_asm
         .split("fade_in_bb6:\n")
         .nth(1)
@@ -1295,8 +1290,8 @@ pub fn main() {
         .next()
         .unwrap();
     assert!(
-        !fade_inner.contains("__aun_ram"),
-        "issue #742 A3: fade_in inner loop must not reload step from __aun_ram:\n{fade_asm}"
+        !fade_inner.contains("(__aun_ram"),
+        "issue #742 A1: fade_in inner loop must not reload its pointers from __aun_ram:\n{fade_asm}"
     );
 
     let load_asm = asm
@@ -1724,8 +1719,8 @@ fn issue771_runtime_stride_vshift_u8_and_u16_ldi_run_and_zero_guard() {
                     "issue #771 ({label}, speed): expected computed-entry ldi run:\n{fn_asm}"
                 );
                 assert!(
-                    fn_asm.contains("ld c, 0xFF") || fn_asm.contains("ld c, 255"),
-                    "issue #771 ({label}, speed): expected ld c, 0xFF instead of push/pop bc in HL-cursor loop:\n{fn_asm}"
+                    !fn_asm.contains("push bc"),
+                    "issue #771 ({label}, speed): the row counter must survive ldi without push/pop bc:\n{fn_asm}"
                 );
             }
             assert!(

@@ -476,6 +476,33 @@ impl VOp8 {
     }
 }
 
+/// Operation of a [`VmirInst::RmwInd`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemRmw {
+    Set(u8),
+    Res(u8),
+    Inc,
+    Dec,
+}
+
+impl MemRmw {
+    /// `inc`/`dec` set S and Z like their register forms; `set`/`res` leave flags alone.
+    pub(crate) fn writes_flags(self) -> bool {
+        matches!(self, Self::Inc | Self::Dec)
+    }
+
+    /// The operation of an 8-bit register instruction, with its destination and source.
+    pub(crate) fn of_inst(inst: &VmirInst) -> Option<(Self, VReg, VReg)> {
+        match *inst {
+            VmirInst::Set { bit, dst, src } => Some((Self::Set(bit), dst, src)),
+            VmirInst::Res { bit, dst, src } => Some((Self::Res(bit), dst, src)),
+            VmirInst::Inc8 { dst, src } => Some((Self::Inc, dst, src)),
+            VmirInst::Dec8 { dst, src } => Some((Self::Dec, dst, src)),
+            _ => None,
+        }
+    }
+}
+
 /// Structured virtual-register Z80 machine instruction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VmirInst {
@@ -490,6 +517,11 @@ pub enum VmirInst {
     Const8 {
         dst: VReg,
         val: u8,
+    },
+    /// High byte of an address (`ld r, >sym`).
+    ConstHi8 {
+        dst: VReg,
+        addr: SymExpr,
     },
     Const16 {
         dst: VReg,
@@ -614,11 +646,10 @@ pub enum VmirInst {
         dst: VReg,
         src: VReg,
     },
-    /// Direct in-memory single-bit set/reset (`set/res bit, (hl)` when `disp == 0`,
-    /// or `set/res bit, (ix+disp)` / `(iy+disp)`).
-    BitRmwInd {
-        is_set: bool,
-        bit: u8,
+    /// In-memory update (`set/res bit, (hl)`, `inc/dec (hl)` when `disp == 0`, or the same on
+    /// `(ix+disp)` / `(iy+disp)`).
+    RmwInd {
+        op: MemRmw,
         base: VReg,
         disp: i8,
     },
@@ -682,6 +713,10 @@ pub enum VmirInst {
     /// Unlike Push16, this is not a stack argument.
     SaveWord(VReg),
     RestoreWord(VReg),
+    /// Keep the register pair holding an 8-bit value on the stack until the matching
+    /// `RestoreByte` of the same vreg. Any value in the other half must stay unchanged.
+    SaveByte(VReg),
+    RestoreByte(VReg),
     /// Push a 1-byte stack argument (`push af; inc sp`, `src` in `Acc8`).
     PushByte8(VReg),
     Pop16(VReg),
@@ -756,6 +791,7 @@ impl VmirInst {
             | Self::SaveAcc(src)
             | Self::Push16(src)
             | Self::SaveWord(src)
+            | Self::SaveByte(src)
             | Self::PushByte8(src)
             | Self::PortOut { src, .. } => f(*src),
             Self::PortInReg { port, .. } => f(*port),
@@ -765,7 +801,7 @@ impl VmirInst {
             }
             Self::LoadInd8 { base, .. }
             | Self::LoadInd16 { base, .. }
-            | Self::BitRmwInd { base, .. } => f(*base),
+            | Self::RmwInd { base, .. } => f(*base),
             Self::StoreInd8 { base, src, .. } => {
                 f(*base);
                 match *src {
@@ -818,6 +854,7 @@ impl VmirInst {
                 }
             }
             Self::Const8 { .. }
+            | Self::ConstHi8 { .. }
             | Self::Const16 { .. }
             | Self::FrameAddr { .. }
             | Self::LoadFrame8 { .. }
@@ -827,6 +864,7 @@ impl VmirInst {
             | Self::RestoreAcc(_)
             | Self::Pop16(_)
             | Self::RestoreWord(_)
+            | Self::RestoreByte(_)
             | Self::PushAf(_)
             | Self::PopAf(_)
             | Self::ClearCarry
@@ -850,6 +888,7 @@ impl VmirInst {
             Self::Mov8 { dst, .. }
             | Self::Mov16 { dst, .. }
             | Self::Const8 { dst, .. }
+            | Self::ConstHi8 { dst, .. }
             | Self::Const16 { dst, .. }
             | Self::FrameAddr { dst, .. }
             | Self::LoadFrame8 { dst, .. }
@@ -878,6 +917,7 @@ impl VmirInst {
             | Self::RestoreAcc(dst)
             | Self::Pop16(dst)
             | Self::RestoreWord(dst)
+            | Self::RestoreByte(dst)
             | Self::PortIn { dst, .. }
             | Self::PortInReg { dst, .. } => f(*dst),
             Self::Alu8 { dst: Some(d), .. } => f(*d),
@@ -903,10 +943,11 @@ impl VmirInst {
             | Self::StoreInd8 { .. }
             | Self::StoreInd16 { .. }
             | Self::Bit { .. }
-            | Self::BitRmwInd { .. }
+            | Self::RmwInd { .. }
             | Self::SaveAcc(_)
             | Self::Push16(_)
             | Self::SaveWord(_)
+            | Self::SaveByte(_)
             | Self::PushByte8(_)
             | Self::PushAf(_)
             | Self::PopAf(_)
@@ -1060,7 +1101,7 @@ impl VmirTerm {
 }
 
 /// Single basic block inside a [`VmirFunction`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct VmirBlock {
     pub id: VBlockId,
     /// Optional explicit assembly label (defaults to `{sym}_bb{id}`).

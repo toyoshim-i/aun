@@ -249,7 +249,7 @@ pub(super) fn hoist_loop_index_frame_base(
                             target: VOp8::Ind { base, disp },
                             ..
                         }
-                        | VmirInst::BitRmwInd { base, disp, .. }
+                        | VmirInst::RmwInd { base, disp, .. }
                             if is_idx(base) =>
                         {
                             ind_uses.push((bi, ii, base, disp, 0));
@@ -369,7 +369,7 @@ pub(super) fn hoist_loop_index_frame_base(
                         target: VOp8::Ind { base, disp },
                         ..
                     }
-                    | VmirInst::BitRmwInd { base, disp, .. }
+                    | VmirInst::RmwInd { base, disp, .. }
                     | VmirInst::LoadInd8 { base, disp, .. }
                     | VmirInst::StoreInd8 { base, disp, .. }
                     | VmirInst::LoadInd16 { base, disp, .. }

@@ -17,7 +17,7 @@ use self::frame::{
 use super::liveness::VmirCfg;
 use super::*;
 use crate::lir::{LirEmission, LirInst, LirItem, LirRegion, Op8};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 fn sym_with_offset(base: &SymExpr, delta: i16) -> SymExpr {
     if delta == 0 {
@@ -45,6 +45,45 @@ fn reg8_of(func: &VmirFunction, v: VReg) -> Result<Reg8, String> {
             func.name, v, other
         )),
     }
+}
+
+/// Main-bank pair that `push`/`pop` moves for a byte register.
+fn pair_of_byte(r: Reg8) -> Reg16 {
+    match r {
+        Reg8::A => Reg16::AF,
+        Reg8::B | Reg8::C => Reg16::BC,
+        Reg8::D | Reg8::E => Reg16::DE,
+        _ => Reg16::HL,
+    }
+}
+
+/// Inner `SaveByte`/`RestoreByte` pairs that an adjacent outer one already covers because both
+/// bytes sit in the same register pair.
+fn shared_byte_saves(func: &VmirFunction, bb: &VmirBlock) -> Result<HashSet<usize>, String> {
+    let mut shared = HashSet::new();
+    let mut open: Vec<usize> = Vec::new();
+    let mut closed: HashMap<usize, usize> = HashMap::new();
+    for (ii, inst) in bb.insts.iter().enumerate() {
+        match inst {
+            VmirInst::SaveAcc(_) | VmirInst::SaveWord(_) | VmirInst::SaveByte(_) => open.push(ii),
+            VmirInst::RestoreAcc(_) | VmirInst::RestoreWord(_) | VmirInst::RestoreByte(_) => {
+                if let Some(at) = open.pop() {
+                    closed.insert(at, ii);
+                }
+            }
+            _ => {}
+        }
+    }
+    for (&at, &end) in &closed {
+        if let (Some(VmirInst::SaveByte(outer)), VmirInst::SaveByte(inner)) =
+            (at.checked_sub(1).map(|p| &bb.insts[p]), &bb.insts[at])
+            && closed.get(&(at - 1)) == Some(&(end + 1))
+            && pair_of_byte(reg8_of(func, *outer)?) == pair_of_byte(reg8_of(func, *inner)?)
+        {
+            shared.extend([at, end]);
+        }
+    }
+    Ok(shared)
 }
 
 fn reg16_of(func: &VmirFunction, v: VReg) -> Result<PhysReg16, String> {
@@ -498,6 +537,7 @@ fn lower_vmir_to_lir_full(
             (RegBank::Main, RegBank::Main)
         };
         let mut pending_stack_args: usize = 0;
+        let shared_saves = shared_byte_saves(func, bb)?;
 
         let mut ii = 0usize;
         while ii < bb.insts.len() {
@@ -515,6 +555,10 @@ fn lower_vmir_to_lir_full(
                 continue;
             }
             let inst = &bb.insts[ii];
+            if shared_saves.contains(&ii) {
+                ii += 1;
+                continue;
+            }
             let flags_dead = match inst {
                 VmirInst::Const8 { dst, val: 0 }
                 | VmirInst::Set { dst, .. }
@@ -913,6 +957,20 @@ fn lower_inst(
                 })
                 .unwrap();
             }
+        }
+        VmirInst::ConstHi8 { dst, addr } => {
+            let dst = reg8_of(func, *dst)?;
+            asm.emit_instruction(match addr {
+                SymExpr::Addr(a) => LirInst::Ld8 {
+                    dst,
+                    src: Op8::Imm((a >> 8) as u8),
+                },
+                sym => LirInst::Ld8SymHi {
+                    dst,
+                    sym: sym.clone(),
+                },
+            })
+            .unwrap();
         }
         VmirInst::Const16 { dst, val } => {
             let d = reg16_of(func, *dst)?.base_lir();
@@ -1328,12 +1386,7 @@ fn lower_inst(
                 .unwrap();
             }
         }
-        VmirInst::BitRmwInd {
-            is_set,
-            bit,
-            base,
-            disp,
-        } => {
+        VmirInst::RmwInd { op, base, disp } => {
             let target = op8_of(
                 func,
                 VOp8::Ind {
@@ -1341,10 +1394,11 @@ fn lower_inst(
                     disp: *disp,
                 },
             )?;
-            asm.emit_instruction(if *is_set {
-                LirInst::Set { bit: *bit, target }
-            } else {
-                LirInst::Res { bit: *bit, target }
+            asm.emit_instruction(match *op {
+                MemRmw::Set(bit) => LirInst::Set { bit, target },
+                MemRmw::Res(bit) => LirInst::Res { bit, target },
+                MemRmw::Inc => LirInst::Inc8(target),
+                MemRmw::Dec => LirInst::Dec8(target),
             })
             .unwrap();
         }
@@ -1440,6 +1494,14 @@ fn lower_inst(
         VmirInst::Push16(v) | VmirInst::SaveWord(v) => {
             let r = reg16_of(func, *v)?.base_lir();
             asm.emit_instruction(LirInst::Push(r)).unwrap();
+        }
+        VmirInst::SaveByte(v) => {
+            let pair = pair_of_byte(reg8_of(func, *v)?);
+            asm.emit_instruction(LirInst::Push(pair)).unwrap();
+        }
+        VmirInst::RestoreByte(v) => {
+            let pair = pair_of_byte(reg8_of(func, *v)?);
+            asm.emit_instruction(LirInst::Pop(pair)).unwrap();
         }
         VmirInst::PushByte8(v) => {
             let r = reg8_of(func, *v)?;

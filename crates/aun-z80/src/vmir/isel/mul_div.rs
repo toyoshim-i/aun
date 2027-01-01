@@ -1395,6 +1395,7 @@ mod tests {
                     reserved_iy: false,
                     save_iy_if_used: false,
                     allowed_shadow_mask: RegMask::SHADOW_ALL,
+                    strategy: crate::vmir::regalloc::AllocStrategy::default(),
                 },
             ),
         ] {

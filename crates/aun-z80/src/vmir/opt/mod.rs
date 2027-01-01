@@ -19,6 +19,7 @@ mod pointer;
 mod schedule;
 mod sink;
 
+use super::shadow_bank::{inst_reads_flags, inst_writes_flags};
 use super::*;
 use std::collections::HashMap;
 
@@ -33,6 +34,7 @@ pub fn optimize_vmir_pre_alloc(func: &mut VmirFunction, size_mode: bool) {
     local::share_pair_splits(func);
     propagate_single_def_copies(func);
     collapse_local_single_use_moves(func);
+    local::drop_undemanded_masks(func);
     schedule::collapse_local_inplace_rmw_brackets(func);
     schedule::fold_ptr_store_ind8_copy(func);
     cfg::fold_cmp_sub_carry_branch(func);
@@ -41,8 +43,8 @@ pub fn optimize_vmir_pre_alloc(func: &mut VmirFunction, size_mode: bool) {
     schedule::collapse_local_inplace_rmw_brackets(func);
     schedule::fold_ptr_store_ind8_copy(func);
     schedule::schedule_jump_preheader_defs(func);
-    fold_mem_bit_ops(func);
-    local::fold_static_bit_rmw(func);
+    fold_mem_ops(func);
+    local::fold_static_rmw(func);
     local::hoist_common_arm_prefix(func);
     cfg::hoist_const_arm(func);
     local::reload_params_at_copies(func);
@@ -336,7 +338,7 @@ fn infer_operand_eff_classes(func: &VmirFunction) -> (Vec<RegClass>, Vec<bool>) 
                     target: VOp8::Ind { base, disp },
                     ..
                 }
-                | VmirInst::BitRmwInd { base, disp, .. } => req(base, ind_cls(disp)),
+                | VmirInst::RmwInd { base, disp, .. } => req(base, ind_cls(disp)),
                 VmirInst::PairSplit { src: g, .. } | VmirInst::PairJoin { dst: g, .. } => {
                     req(g, RegClass::Gpr16);
                 }
@@ -1001,7 +1003,7 @@ fn forward_local_mem_and_kill_dead_stores(func: &mut VmirFunction) {
                 }
                 VmirInst::StoreInd8 { .. }
                 | VmirInst::StoreInd16 { .. }
-                | VmirInst::BitRmwInd { .. }
+                | VmirInst::RmwInd { .. }
                 | VmirInst::Call { .. }
                 | VmirInst::CallInd { .. }
                 | VmirInst::InlineAsm { .. }
@@ -1032,13 +1034,14 @@ fn forward_local_mem_and_kill_dead_stores(func: &mut VmirFunction) {
 
 /// Folds intra-block indirect memory single-bit tests and RMW sequences (#608, #962):
 /// - `LoadInd8(v, base, disp) [-> Mov8] -> Bit(k, v)` => `Bit(k, Ind { base, disp })`
-/// - `LoadInd8(v, base, disp) [-> Mov8] -> Set/Res(k, v2, v) [-> Mov8] -> StoreInd8(base, disp, v2)`
-///   => `BitRmwInd { is_set, bit: k, base, disp }`
+/// - `LoadInd8(v, base, disp) [-> Mov8] -> Set/Res/Inc8/Dec8(v2, v) [-> Mov8] -> StoreInd8(base, disp, v2)`
+///   => `RmwInd { op, base, disp }`, as long as no other flag user separates an `Inc8`/`Dec8`
+///   from its store
 ///
 /// Strictly respects `VolatileBegin`..`VolatileEnd` regions, intervening memory/call/effect
 /// barriers, writes to `base`, single-use liveness, and pointer register class legality (never
 /// folding `BC`/`DE`-only indirect bases).
-fn fold_mem_bit_ops(func: &mut VmirFunction) {
+fn fold_mem_ops(func: &mut VmirFunction) {
     let nv = func.vregs.len();
     if nv == 0 || func.blocks.is_empty() {
         return;
@@ -1055,23 +1058,6 @@ fn fold_mem_bit_ops(func: &mut VmirFunction) {
         let vi = v.0 as usize;
         vi < nv && defs[vi] == 1 && uses[vi] == 1
     };
-    let is_ptr_cls = |cls: RegClass| {
-        matches!(
-            cls,
-            RegClass::Ptr16
-                | RegClass::Index16
-                | RegClass::Hl16
-                | RegClass::Fixed16(
-                    PhysReg16::HL | PhysReg16::HLAlt | PhysReg16::IX | PhysReg16::IY
-                )
-        )
-    };
-    let is_ptr_loc = |loc: PhysLoc| {
-        matches!(
-            loc,
-            PhysLoc::Reg16(PhysReg16::HL | PhysReg16::HLAlt | PhysReg16::IX | PhysReg16::IY)
-        )
-    };
     let base_eligible = |base: VReg, disp: i8| -> bool {
         let bi = base.0 as usize;
         if bi >= nv || has_conflict[bi] {
@@ -1086,13 +1072,7 @@ fn fold_mem_bit_ops(func: &mut VmirFunction) {
         {
             return false;
         }
-        if disp != 0 {
-            return true;
-        }
-        is_ptr_cls(eff_classes[bi])
-            || is_ptr_cls(func.vregs[bi].class)
-            || entry_param_loc[bi].is_some_and(is_ptr_loc)
-            || func.vregs[bi].hint.is_some_and(is_ptr_loc)
+        true
     };
     let is_mem_write_or_barrier = |inst: &VmirInst| -> bool {
         matches!(
@@ -1103,7 +1083,7 @@ fn fold_mem_bit_ops(func: &mut VmirFunction) {
                 | VmirInst::StoreMem16 { .. }
                 | VmirInst::StoreInd8 { .. }
                 | VmirInst::StoreInd16 { .. }
-                | VmirInst::BitRmwInd { .. }
+                | VmirInst::RmwInd { .. }
                 | VmirInst::Call { .. }
                 | VmirInst::CallInd { .. }
                 | VmirInst::InlineAsm { .. }
@@ -1124,8 +1104,7 @@ fn fold_mem_bit_ops(func: &mut VmirFunction) {
         kills: Vec<usize>,
     }
     struct PendingRmw {
-        is_set: bool,
-        bit: u8,
+        op: MemRmw,
         base: VReg,
         disp: i8,
         kills: Vec<usize>,
@@ -1161,6 +1140,9 @@ fn fold_mem_bit_ops(func: &mut VmirFunction) {
                 _ => {}
             }
 
+            if inst_reads_flags(inst) || inst_writes_flags(inst) {
+                pending_rmw.retain(|_, pr| !pr.op.writes_flags());
+            }
             let mut inserted_load: Option<VReg> = None;
             let mut inserted_rmw: Option<VReg> = None;
             match *inst {
@@ -1209,25 +1191,6 @@ fn fold_mem_bit_ops(func: &mut VmirFunction) {
                         tighten.push((pl.base, RegClass::Ptr16));
                     }
                 }
-                VmirInst::Set { bit, dst, src } | VmirInst::Res { bit, dst, src }
-                    if bit < 8 && single(dst) =>
-                {
-                    let is_set = matches!(*inst, VmirInst::Set { .. });
-                    if let Some(mut pl) = pending_load.remove(&src) {
-                        pl.kills.push(ii);
-                        pending_rmw.insert(
-                            dst,
-                            PendingRmw {
-                                is_set,
-                                bit,
-                                base: pl.base,
-                                disp: pl.disp,
-                                kills: pl.kills,
-                            },
-                        );
-                        inserted_rmw = Some(dst);
-                    }
-                }
                 VmirInst::StoreInd8 {
                     base,
                     disp,
@@ -1242,9 +1205,8 @@ fn fold_mem_bit_ops(func: &mut VmirFunction) {
                         }
                         repl.insert(
                             ii,
-                            vec![VmirInst::BitRmwInd {
-                                is_set: pr.is_set,
-                                bit: pr.bit,
+                            vec![VmirInst::RmwInd {
+                                op: pr.op,
                                 base,
                                 disp,
                             }],
@@ -1253,6 +1215,24 @@ fn fold_mem_bit_ops(func: &mut VmirFunction) {
                     }
                 }
                 _ => {}
+            }
+
+            if let Some((op, dst, src)) = MemRmw::of_inst(inst)
+                && !matches!(op, MemRmw::Set(8..) | MemRmw::Res(8..))
+                && single(dst)
+                && let Some(mut pl) = pending_load.remove(&src)
+            {
+                pl.kills.push(ii);
+                pending_rmw.insert(
+                    dst,
+                    PendingRmw {
+                        op,
+                        base: pl.base,
+                        disp: pl.disp,
+                        kills: pl.kills,
+                    },
+                );
+                inserted_rmw = Some(dst);
             }
 
             if is_mem_write_or_barrier(inst) {
@@ -1861,6 +1841,7 @@ fn rewrite_vreg_uses_in_inst(inst: &mut VmirInst, repl: &HashMap<VReg, VReg>) {
         | VmirInst::PairSplit { src, .. }
         | VmirInst::Push16(src)
         | VmirInst::SaveWord(src)
+        | VmirInst::SaveByte(src)
         | VmirInst::PushByte8(src)
         | VmirInst::PortOut { src, .. } => ru(src),
         VmirInst::PortInReg { port, .. } => ru(port),
@@ -1888,7 +1869,7 @@ fn rewrite_vreg_uses_in_inst(inst: &mut VmirInst, repl: &HashMap<VReg, VReg>) {
             ru(rhs);
         }
         VmirInst::Bit { target, .. } => rop(target),
-        VmirInst::BitRmwInd { base, .. } => ru(base),
+        VmirInst::RmwInd { base, .. } => ru(base),
         VmirInst::PairJoin { hi, lo, .. } => {
             ru(hi);
             ru(lo);
@@ -2043,7 +2024,7 @@ fn hoist_loop_invariant_const16(func: &mut VmirFunction) {
                     | VmirInst::StoreInd8 { base, .. }
                     | VmirInst::LoadInd16 { base, .. }
                     | VmirInst::StoreInd16 { base, .. }
-                    | VmirInst::BitRmwInd { base, .. } => {
+                    | VmirInst::RmwInd { base, .. } => {
                         used_as_ind_base[base.0 as usize] = true;
                         used_as_ptr_in_loop[base.0 as usize] = true;
                     }

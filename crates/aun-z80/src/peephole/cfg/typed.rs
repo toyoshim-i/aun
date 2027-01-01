@@ -54,12 +54,39 @@ fn is_bb_or_tail_label(lbl: &str) -> bool {
             .is_some_and(|(_, d)| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Each threaded reference costs one byte against the three-byte jump it makes unreachable.
+const MAX_TAIL_JUMP_REFS: usize = 3;
+
 /// Retargets `jp`/`jr` branches aimed at jump-only `_bb`/`_tail` trampolines directly to the
 /// trampoline target, widening threaded `jr` to `jp` so `relax_jp_to_jr` can safely re-shorten
-/// it if within displacement range (#676).
+/// it if within displacement range (#676). Branches to a block that only tail-jumps out of the
+/// function (`jr z, L; .. L: jp f`) become `jp z, f`, which leaves `L` unreachable.
 pub(super) fn thread_empty_jumps(lines: &[LirLine]) -> (Vec<LirLine>, bool) {
     let in_asm = compute_in_asm(lines);
     let mut redirect = HashMap::new();
+    let mut tail_jumps: HashMap<String, usize> = HashMap::new();
+    let mut refs: HashMap<String, usize> = HashMap::new();
+    for line in lines {
+        match &line.item {
+            LirItem::Inst(inst) => {
+                if let Some(sym) = match inst.effects().flow {
+                    ControlFlow::Branch { target, .. } | ControlFlow::Call { target, .. } => {
+                        Some(target.to_string())
+                    }
+                    _ => None,
+                } {
+                    *refs.entry(sym).or_default() += 1;
+                }
+            }
+            // A table entry keeps the trampoline alive, so threading would only add bytes.
+            LirItem::DataWords(words) => {
+                for w in words {
+                    refs.insert(w.format_zilog(), usize::MAX / 2);
+                }
+            }
+            _ => {}
+        }
+    }
     for (i, line) in lines.iter().enumerate() {
         if in_asm[i] {
             continue;
@@ -86,10 +113,20 @@ pub(super) fn thread_empty_jumps(lines: &[LirLine]) -> (Vec<LirLine>, bool) {
                     ),
                 ..
             } = &lines[k]
-            && is_bb_or_tail_label(target)
             && target != label
         {
-            redirect.insert(label.clone(), target.clone());
+            if is_bb_or_tail_label(target) {
+                redirect.insert(label.clone(), target.clone());
+            } else if is_bb_label(label)
+                && (1..=MAX_TAIL_JUMP_REFS).contains(&refs.get(label).copied().unwrap_or(0))
+                && lines[..i]
+                    .iter()
+                    .rev()
+                    .find(|l| !is_trivia(l))
+                    .is_some_and(is_unconditional_terminator)
+            {
+                tail_jumps.insert(label.clone(), k);
+            }
         }
     }
     let mut changed = false;
@@ -107,6 +144,19 @@ pub(super) fn thread_empty_jumps(lines: &[LirLine]) -> (Vec<LirLine>, bool) {
                 return line.rewrite_instruction(LirInst::Jp {
                     cond: *cond,
                     target: new_target.clone(),
+                });
+            }
+            if !in_asm[i]
+                && let LirItem::Inst(LirInst::Jp { cond, target } | LirInst::Jr { cond, target }) =
+                    &line.item
+                && let Some(&k) = tail_jumps.get(target)
+                && let LirItem::Inst(LirInst::Jp { target, .. } | LirInst::Jr { target, .. }) =
+                    &lines[k].item
+            {
+                changed = true;
+                return lines[k].rewrite_instruction(LirInst::Jp {
+                    cond: *cond,
+                    target: target.clone(),
                 });
             }
             line.clone()
@@ -1866,6 +1916,17 @@ mod tests {
         let (out, changed) = thread_empty_jumps(&lines(source));
         assert!(!changed);
         assert_eq!(text(out), source);
+    }
+
+    #[test]
+    fn threads_branches_to_external_tail_jumps() {
+        let source = "f:\n jr z, f_bb1\n ret\nf_bb1:\n jp other";
+        let (out, changed) = thread_empty_jumps(&lines(source));
+        assert!(changed);
+        assert!(text(out).contains("jp z, other"));
+        // A block reached by falling through keeps its jump.
+        let source = "f:\n jr z, f_bb1\n nop\nf_bb1:\n jp other";
+        assert!(!thread_empty_jumps(&lines(source)).1);
     }
 
     #[test]

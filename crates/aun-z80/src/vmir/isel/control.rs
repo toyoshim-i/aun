@@ -2056,6 +2056,7 @@ mod tests {
                 reserved_iy: false,
                 save_iy_if_used: false,
                 allowed_shadow_mask: RegMask::SHADOW_ALL,
+                strategy: crate::vmir::regalloc::AllocStrategy::default(),
             }
         } else {
             RegAllocConfig::main_only(true, false)
@@ -2425,6 +2426,7 @@ pub fn copy_unroll(d_in: u16, s_in: u16, w: u8, h: u8, stride: u16) {
                     reserved_iy: false,
                     save_iy_if_used: true,
                     allowed_shadow_mask: RegMask::SHADOW_ALL,
+                    strategy: crate::vmir::regalloc::AllocStrategy::default(),
                 }
             } else {
                 crate::vmir::regalloc::RegAllocConfig::main_only(true, false)

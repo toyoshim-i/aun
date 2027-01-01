@@ -234,7 +234,7 @@ pub(super) fn color_graph(
                     target: VOp8::Ind { base, .. },
                     ..
                 }
-                | VmirInst::BitRmwInd { base, .. } => {
+                | VmirInst::RmwInd { base, .. } => {
                     b_ind_base[base.0 as usize] = true;
                 }
                 VmirInst::Mov16 { dst, src } => {
@@ -582,6 +582,9 @@ pub(super) fn color_graph(
     // 2. Soft-merge weighted copy edges (heaviest loops first).
     let mut edges = graph.copy_edges.clone();
     edges.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    if !cfg.strategy.coalesce {
+        edges.clear();
+    }
     for (u, v, _) in edges {
         if try_merge(
             u.0 as usize,
@@ -739,6 +742,7 @@ pub(super) fn color_graph(
                 liveness.is_rematerializable(VReg(m as u32)),
                 Some(
                     super::super::liveness::RematOp::Const8(_)
+                        | super::super::liveness::RematOp::ConstHi8(_)
                         | super::super::liveness::RematOp::Const16(_)
                         | super::super::liveness::RematOp::FrameAddr(_, _)
                 )
@@ -959,7 +963,7 @@ pub(super) fn color_graph(
                     target: VOp8::Ind { base, .. },
                     ..
                 }
-                | VmirInst::BitRmwInd { base, .. } => {
+                | VmirInst::RmwInd { base, .. } => {
                     b_is_ind_base[uf.find(base.0 as usize)] = true;
                 }
                 VmirInst::LoadInd8 { dst, base, .. } => {
@@ -1080,7 +1084,7 @@ pub(super) fn color_graph(
 
     // Reserve tier-first ordering strictly for tight hardware-pinned classes (`Fixed*`, `Acc8`,
     // `B8`, `Hl16`, `Index16`, tiers 0-1). Broad classes (`Ptr16`/`BcDe16`/`Gpr16`/`Any16`/
-    // `Gpr8`/`Any8`) sort primarily by loop-weighted, sqrt-degree-dampened priority so loop IVs
+    // `Gpr8`/`Any8`) sort by loop-weighted accesses, optionally dampened by degree so loop IVs
     // outrank short-lived intra-block or conditional-arm temps.
     let eff_tier = |c: RegClass| -> u8 {
         let t = c.priority_tier();
@@ -1089,6 +1093,9 @@ pub(super) fn color_graph(
     let priority_score = |r: usize| -> u64 {
         let w = b_weight[r].max(1);
         let adj_w = if b_remat[r] { (w / 4).max(1) } else { w };
+        if !cfg.strategy.favor_short_ranges {
+            return adj_w;
+        }
         let depth_boost = 1u64 << b_max_depth[r].min(4);
         adj_w.saturating_mul(100).saturating_mul(depth_boost) / ((b_deg[r] as u64).isqrt() + 1)
     };

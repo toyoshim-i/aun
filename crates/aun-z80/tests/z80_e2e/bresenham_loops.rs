@@ -230,12 +230,15 @@ pub fn main() -> u8 {
             && !xm_asm.contains("push de"),
         "issue #839: xl_xmajor_solid must use HL=off, DE=sy, C=mask, A=err, IX=&params without push/pop de:\n{xm_asm}"
     );
+    let ym_loop = ym_asm.split("ld (hl), c").nth(1).unwrap_or_default();
+    let ym_loop = ym_loop.split("    ret").next().unwrap();
     assert!(
-        ym_asm.contains("ld (hl), c")
-            && ym_asm.contains("add hl, de\n    sub (ix + 0)\n    jr nc,")
-            && ym_asm.contains("rrc c\n    jr nc,")
-            && ym_asm.contains("djnz xl_ymajor_solid_"),
-        "issue #839: xl_ymajor_solid must use HL=off, DE=sy, C=mask, A=err, IX=&params with djnz:\n{ym_asm}"
+        ym_loop.contains("add hl, de")
+            && ym_loop.contains("rrc c\n    jr nc,")
+            && ym_loop.contains("djnz xl_ymajor_solid_")
+            && !ym_loop.contains("push")
+            && !ym_loop.contains("ld (__aun_ram"),
+        "issue #839: xl_ymajor_solid must keep HL=off, C=mask, A=err in registers with djnz:\n{ym_asm}"
     );
 
     let mut cpu = Z80::new();

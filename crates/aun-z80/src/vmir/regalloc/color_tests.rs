@@ -254,6 +254,7 @@ fn non_pointer_any16_scalar_never_steals_ix_or_iy_in_loop() {
         reserved_iy: false,
         save_iy_if_used: true,
         allowed_shadow_mask: RegMask::NONE,
+        strategy: crate::vmir::regalloc::AllocStrategy::default(),
     };
     let stats = allocate_vregs(&mut f, &cfg).expect("alloc");
     assert!(
@@ -353,6 +354,7 @@ fn shadow_temporal_gpr_aff_keeps_any8_in_zero_copy_a() {
         reserved_iy: false,
         save_iy_if_used: false,
         allowed_shadow_mask: RegMask::SHADOW_ALL,
+        strategy: crate::vmir::regalloc::AllocStrategy::default(),
     };
     let stats = allocate_vregs(&mut f, &cfg).expect("alloc");
     assert_eq!(stats.spills, 0);
@@ -469,6 +471,7 @@ fn gpr8_avoids_stealing_sole_surviving_pair_of_uncolored_bcde16() {
         reserved_iy: false,
         save_iy_if_used: false,
         allowed_shadow_mask: RegMask::NONE,
+        strategy: crate::vmir::regalloc::AllocStrategy::default(),
     };
     let stats = allocate_vregs(&mut f, &cfg).expect("alloc");
     assert_eq!(stats.spills, 0, "must keep full 16-bit loop spill-free");
@@ -549,6 +552,7 @@ fn gpr8_avoids_hl_for_ptr16_and_aligns_pair_halves() {
         reserved_iy: false,
         save_iy_if_used: true,
         allowed_shadow_mask: RegMask::NONE,
+        strategy: crate::vmir::regalloc::AllocStrategy::default(),
     };
     let stats = allocate_vregs(&mut f, &cfg).expect("alloc");
     assert_eq!(stats.spills, 0);
@@ -710,6 +714,7 @@ fn nested_djnz_spills_outer_b8_and_keeps_inner_b8_in_b() {
         reserved_iy: false,
         save_iy_if_used: true,
         allowed_shadow_mask: RegMask::NONE,
+        strategy: crate::vmir::regalloc::AllocStrategy::default(),
     };
     let stats = allocate_vregs(&mut f, &cfg).expect("alloc nested_djnz_b8");
     assert!(
@@ -826,6 +831,7 @@ fn unspillable_ptr16_avoids_evicting_live_hl16_in_loop() {
         reserved_iy: false,
         save_iy_if_used: true,
         allowed_shadow_mask: RegMask::NONE,
+        strategy: crate::vmir::regalloc::AllocStrategy::default(),
     };
     let stats = allocate_vregs(&mut f, &cfg).expect("alloc with IX/IY");
     assert_eq!(stats.spills, 0, "live Hl16 in loop must not be evicted");
@@ -848,6 +854,7 @@ fn unspillable_ptr16_avoids_evicting_live_hl16_in_loop() {
         reserved_iy: true,
         save_iy_if_used: false,
         allowed_shadow_mask: RegMask::NONE,
+        strategy: crate::vmir::regalloc::AllocStrategy::default(),
     };
     allocate_vregs(&mut f_no_idx, &cfg_no_idx).expect("alloc fallback to HL when IX/IY reserved");
     assert_eq!(f_no_idx.allocated[&sp_ptr2], PhysLoc::Reg16(PhysReg16::HL));

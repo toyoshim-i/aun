@@ -330,6 +330,8 @@ fn is_sched_barrier(inst: &VmirInst) -> bool {
             | VmirInst::Push16(_)
             | VmirInst::SaveWord(_)
             | VmirInst::RestoreWord(_)
+            | VmirInst::SaveByte(_)
+            | VmirInst::RestoreByte(_)
             | VmirInst::PushByte8(_)
             | VmirInst::Pop16(_)
             | VmirInst::PushAf(_)
@@ -368,7 +370,7 @@ fn inst_reads_mem(inst: &VmirInst) -> bool {
                 target: VOp8::Ind { .. },
                 ..
             }
-            | VmirInst::BitRmwInd { .. }
+            | VmirInst::RmwInd { .. }
     )
 }
 
@@ -381,7 +383,7 @@ fn inst_writes_mem(inst: &VmirInst) -> bool {
             | VmirInst::StoreMem16 { .. }
             | VmirInst::StoreInd8 { .. }
             | VmirInst::StoreInd16 { .. }
-            | VmirInst::BitRmwInd { .. }
+            | VmirInst::RmwInd { .. }
     )
 }
 
@@ -422,7 +424,8 @@ pub(super) fn inst_writes_flags(inst: &VmirInst) -> bool {
             | VmirInst::Rra { .. }
             | VmirInst::PortInReg { .. }
             | VmirInst::ClearCarry
-    ) || matches!(inst, VmirInst::Call { target, .. } if target == "__aun_cmp_s16")
+    ) || matches!(inst, VmirInst::RmwInd { op, .. } if op.writes_flags())
+        || matches!(inst, VmirInst::Call { target, .. } if target == "__aun_cmp_s16")
 }
 
 /// Counts total `(ex af, af' + exx)` bank transitions and final GPR bank across `order`.

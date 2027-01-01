@@ -348,7 +348,10 @@ fn z80_e2e_loop_element_pointer_passes_ix_to_index_callee() {
                     .split("\n\n")
                     .next()
                     .unwrap();
-                assert!(body.contains("add ix, de"), "{name}:\n{body}");
+                assert!(
+                    body.contains("add ix, de") || body.contains("add ix, bc"),
+                    "{name}:\n{body}"
+                );
             }
         }
     }
@@ -1743,8 +1746,8 @@ pub fn main() {
         .next()
         .unwrap_or(&out.asm_listing);
     assert!(
-        hit_asm
-            .contains("ld de, DEFS\n    add hl, de\n    push hl\n    pop iy\n    ld e, (iy + 0)"),
+        hit_asm.contains("ld iy, DEFS\n    add iy, de")
+            || hit_asm.contains("ld de, DEFS\n    add hl, de\n    push hl\n    pop iy"),
         "issue #792: second struct pointer `d` must promote to IY at its definition in entry block:\n{hit_asm}"
     );
     assert!(

@@ -21,6 +21,7 @@ pub(super) fn rewrite_vreg_def_in_inst(inst: &mut VmirInst, from: VReg, to: VReg
         VmirInst::Mov8 { dst, .. }
         | VmirInst::Mov16 { dst, .. }
         | VmirInst::Const8 { dst, .. }
+        | VmirInst::ConstHi8 { dst, .. }
         | VmirInst::Const16 { dst, .. }
         | VmirInst::FrameAddr { dst, .. }
         | VmirInst::LoadFrame8 { dst, .. }
@@ -48,6 +49,7 @@ pub(super) fn rewrite_vreg_def_in_inst(inst: &mut VmirInst, from: VReg, to: VReg
         | VmirInst::PairJoin { dst, .. }
         | VmirInst::Pop16(dst)
         | VmirInst::RestoreWord(dst)
+        | VmirInst::RestoreByte(dst)
         | VmirInst::PortIn { dst, .. }
         | VmirInst::PortInReg { dst, .. } => rd(dst),
         VmirInst::Alu8 { dst: Some(dst), .. } => rd(dst),
@@ -114,7 +116,7 @@ pub(super) fn collapse_local_inplace_rmw_brackets(func: &mut VmirFunction) {
                 VmirInst::LoadInd8 { base, .. }
                 | VmirInst::LoadInd16 { base, .. }
                 | VmirInst::StoreInd16 { base, .. }
-                | VmirInst::BitRmwInd { base, .. } => {
+                | VmirInst::RmwInd { base, .. } => {
                     is_ind_base[base.0 as usize] = true;
                 }
                 VmirInst::StoreInd8 { base, src, .. } => {
@@ -467,6 +469,7 @@ pub(super) fn schedule_jump_preheader_defs(func: &mut VmirFunction) {
                         | VmirInst::Set { .. }
                         | VmirInst::Res { .. }
                         | VmirInst::Const8 { .. }
+                        | VmirInst::ConstHi8 { .. }
                 );
                 if !is_pure_non_acc_8 {
                     break;
@@ -498,7 +501,9 @@ pub(super) fn schedule_jump_preheader_defs(func: &mut VmirFunction) {
         let mut sink_idxs: Vec<usize> = Vec::new();
         for ii in 0..n {
             let Some(dst) = (match bb.insts[ii] {
-                VmirInst::Const8 { dst, .. } | VmirInst::Const16 { dst, .. } => Some(dst),
+                VmirInst::Const8 { dst, .. }
+                | VmirInst::ConstHi8 { dst, .. }
+                | VmirInst::Const16 { dst, .. } => Some(dst),
                 _ => None,
             }) else {
                 continue;

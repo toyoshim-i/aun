@@ -520,16 +520,16 @@ fn issue976_static_base_broadened_cost_model_and_beats_tiny_local_loop() {
         .split("\n\n")
         .next()
         .unwrap();
-    assert!(
-        out.asm_listing.contains("ld ix,")
-            && (fn_asm.contains("ld ix,") || fn_asm.contains("call __aun_out_"))
-            && fn_asm.contains("(ix +"),
-        "issue #976: update_state_heavy_rmw should use IX static base addressing:\n{fn_asm}"
-    );
-    assert!(
-        fn_asm.contains("inc (ix +"),
-        "issue #987: wrapping 1-byte RMW on (ix+d) should fold to `inc (ix + d)`:\n{fn_asm}"
-    );
+    // Every counter update is one in-memory instruction, through IX or a walking HL.
+    for op in ["inc", "dec"] {
+        let want = if op == "inc" { 4 } else { 1 };
+        let got = fn_asm.matches(&format!("{op} (hl)")).count()
+            + fn_asm.matches(&format!("{op} (ix +")).count();
+        assert_eq!(
+            got, want,
+            "issue #987: 1-byte RMW should fold to `{op} (mem)`:\n{fn_asm}"
+        );
+    }
 }
 
 #[test]

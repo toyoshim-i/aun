@@ -441,5 +441,28 @@ fn ex_clobbers_follow_its_operands() {
     assert_eq!(of("de", "hl"), ['d', 'e', 'h', 'l']);
     assert_eq!(of("(sp)", "hl"), ['h', 'l']);
     assert!(of("(sp)", "ix").is_empty());
-    assert_eq!(of("af", "af'"), ['a', 'b', 'c', 'd', 'e', 'h', 'l']);
+    assert_eq!(of("af", "af'"), ['a']);
+}
+
+#[test]
+fn counted_loops_stay_bounded_across_register_banks() {
+    let mut prog = IrProgram::default();
+    prog.functions.push(simple_ir_fn(0, "count", None));
+    let bound = |asm: &str| {
+        let res = compute_wcet(&prog, asm, &HashMap::new(), &[]);
+        res.fn_wcet_tstates.get("count").copied()
+    };
+    // ld b 7 + exx 4 + ld b 7 + exx 4, 3 * (exx 4 + inc b 4 + exx 4) + djnz 2*13 + 8, ret 10.
+    let asm = "count:\n    ld b, 3\n    exx\n    ld b, 9\n    exx\ncount_bb1:\n    exx\n    inc b\n    exx\n    djnz count_bb1\n    ret\n";
+    assert_eq!(bound(asm), Some(22 + 36 + 34 + 10));
+    // The loop changes its own counter.
+    assert_eq!(
+        bound(&asm.replace("    inc b\n    exx\n", "    exx\n    inc b\n")),
+        None
+    );
+    // The latch runs in either bank, so the counter is unknown.
+    assert_eq!(
+        bound(&asm.replace("    inc b\n    exx\n", "    inc b\n")),
+        None
+    );
 }

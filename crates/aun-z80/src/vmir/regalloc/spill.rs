@@ -422,7 +422,7 @@ pub(super) fn rewrite_spills(
                     | VmirInst::StoreMem16 { .. }
                     | VmirInst::StoreInd8 { .. }
                     | VmirInst::StoreInd16 { .. }
-                    | VmirInst::BitRmwInd { .. }
+                    | VmirInst::RmwInd { .. }
                     | VmirInst::Call { .. }
                     | VmirInst::CallInd { .. }
                     | VmirInst::InlineAsm { .. }
@@ -1021,6 +1021,10 @@ fn emit_remat(
 ) {
     match op {
         RematOp::Const8(val) => out.push(VmirInst::Const8 { dst, val: *val }),
+        RematOp::ConstHi8(addr) => out.push(VmirInst::ConstHi8 {
+            dst,
+            addr: addr.clone(),
+        }),
         RematOp::Const16(val) => out.push(VmirInst::Const16 {
             dst,
             val: val.clone(),
@@ -1206,6 +1210,7 @@ fn rewrite_inst_vregs(
             rd(dst);
         }
         VmirInst::Const8 { dst, .. }
+        | VmirInst::ConstHi8 { dst, .. }
         | VmirInst::Const16 { dst, .. }
         | VmirInst::FrameAddr { dst, .. }
         | VmirInst::LoadFrame8 { dst, .. }
@@ -1215,6 +1220,7 @@ fn rewrite_inst_vregs(
         | VmirInst::RestoreAcc(dst)
         | VmirInst::Pop16(dst)
         | VmirInst::RestoreWord(dst)
+        | VmirInst::RestoreByte(dst)
         | VmirInst::PortIn { dst, .. } => rd(dst),
         VmirInst::StoreFrame8 { src, .. }
         | VmirInst::StoreFrame16 { src, .. }
@@ -1223,6 +1229,7 @@ fn rewrite_inst_vregs(
         | VmirInst::SaveAcc(src)
         | VmirInst::Push16(src)
         | VmirInst::SaveWord(src)
+        | VmirInst::SaveByte(src)
         | VmirInst::PushByte8(src)
         | VmirInst::PortOut { src, .. } => ru(src),
         VmirInst::PortInReg { port, dst } => {
@@ -1260,7 +1267,7 @@ fn rewrite_inst_vregs(
             rd(dst);
         }
         VmirInst::Bit { target, .. } => rop(target),
-        VmirInst::BitRmwInd { base, .. } => ru(base),
+        VmirInst::RmwInd { base, .. } => ru(base),
         VmirInst::PairSplit { hi, lo, src } => {
             ru(src);
             rd(hi);

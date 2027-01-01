@@ -773,6 +773,9 @@ fn external_instruction(mnemonic: &str, ops: &[String]) -> LirInst {
 }
 
 fn clobbered_regs_of_inst(inst: &LirInst) -> Vec<char> {
+    if matches!(inst, LirInst::ExAf) {
+        return vec!['a'];
+    }
     let effects = inst.effects();
     // A CPU-local call description is not a callee ABI. Preserve WCET's
     // conservative nibble-operation boundary during this migration as well.
@@ -817,9 +820,23 @@ struct KnownValues {
     reg8: HashMap<char, u8>,
     bc: Option<u16>,
     hl_sym: Option<String>,
+    /// Constants of the register bank that `exx` switched away from.
+    other_bank: HashMap<char, u8>,
 }
 
 impl KnownValues {
+    /// `exx`: everything but `A` changes places with the other bank.
+    fn switch_bank(&mut self) {
+        let a = self.reg8.remove(&'a');
+        std::mem::swap(&mut self.reg8, &mut self.other_bank);
+        self.reg8.extend(a.map(|v| ('a', v)));
+        self.hl_sym = None;
+        self.bc = match (self.reg8.get(&'b'), self.reg8.get(&'c')) {
+            (Some(&b), Some(&c)) => Some(u16::from_be_bytes([b, c])),
+            _ => None,
+        };
+    }
+
     /// Updates the known values across one instruction. `keeps_counter` is set for the
     /// `dec r` / `djnz` of a countdown loop, whose counter stays tracked.
     fn track(
@@ -829,6 +846,10 @@ impl KnownValues {
         data_tables: &HashMap<String, Vec<String>>,
     ) {
         let clobbered = clobbered_regs_of_inst(inst);
+        // A callee may use either bank.
+        if matches!(inst.effects().flow, ControlFlow::Call { .. }) {
+            self.other_bank.clear();
+        }
         if !keeps_counter {
             for r in &clobbered {
                 self.reg8.remove(r);
@@ -878,6 +899,52 @@ impl KnownValues {
             _ => {}
         }
     }
+}
+
+/// Name of `r` that tells the two register banks apart: upper case for the alternate one.
+fn bank_reg(r: char, alternate: bool) -> char {
+    if alternate && r != 'a' {
+        r.to_ascii_uppercase()
+    } else {
+        r
+    }
+}
+
+/// Number of `exx` a call to an outlined helper executes in place.
+fn helper_bank_switches(body: &[OutlinedInst]) -> usize {
+    body.iter()
+        .take_while(|(m, ..)| !matches!(m.as_str(), "ret" | "jp" | "jr"))
+        .filter(|(_, _, i)| matches!(i, LirInst::Exx))
+        .count()
+}
+
+/// Whether the alternate register bank is active at the start of each block. `None` when some
+/// block is reached in both states, or not through a visible branch.
+fn block_entry_banks(
+    n: usize,
+    entries: impl Iterator<Item = usize>,
+    flips: impl Fn(usize) -> bool,
+    targets: impl Fn(usize) -> Vec<usize>,
+) -> Option<Vec<bool>> {
+    let mut bank: Vec<Option<bool>> = vec![None; n];
+    let mut work: Vec<usize> = entries.collect();
+    for &e in &work {
+        bank[e] = Some(false);
+    }
+    while let Some(b) = work.pop() {
+        let out = bank[b]? != flips(b);
+        for t in targets(b) {
+            match bank[t] {
+                None => {
+                    bank[t] = Some(out);
+                    work.push(t);
+                }
+                Some(seen) if seen != out => return None,
+                Some(_) => {}
+            }
+        }
+    }
+    bank.into_iter().collect()
 }
 
 /// Instructions of every `__aun_out_*` helper the outliner created.
@@ -1018,18 +1085,51 @@ fn build_fn_cfg(
     let n = raw_blocks.len();
     let mut blocks: Vec<CfgBlock> = Vec::with_capacity(n);
 
+    let resolve_lbl = |raw: &str| -> String {
+        let t = raw.trim();
+        if t.ends_with('$') {
+            format!("{}::{t}", unit.name)
+        } else {
+            resolve_target_sym(t, addr_to_sym)
+        }
+    };
+    let helper_of = |mnem: &str, ops: &[String]| match ops {
+        [target] if mnem == "call" => outlined.get(&resolve_lbl(target)),
+        _ => None,
+    };
+    let banks = block_entry_banks(
+        n,
+        (0..n).filter(|&b| b == 0 || raw_blocks[b].labels.iter().any(|l| top_syms.contains(l))),
+        |b| {
+            let switches: usize = raw_blocks[b]
+                .insts
+                .iter()
+                .map(|(m, ops, inst)| match helper_of(m, ops) {
+                    Some(body) => helper_bank_switches(body),
+                    None => usize::from(matches!(inst, LirInst::Exx)),
+                })
+                .sum();
+            switches % 2 == 1
+        },
+        |b| {
+            let mut out = Vec::new();
+            if let Some((m, ops, _)) = raw_blocks[b].insts.last()
+                && matches!(m.as_str(), "jp" | "jr" | "djnz")
+                && let Some(t) = ops.last()
+            {
+                out.extend(label_to_block.get(&resolve_lbl(t)).copied());
+            }
+            if raw_blocks[b].falls_through && b + 1 < n {
+                out.push(b + 1);
+            }
+            out
+        },
+    );
+
     for (bi, rb) in raw_blocks.iter().enumerate() {
         let mut blk = empty_block(rb.labels.clone());
         let mut known = KnownValues::default();
-
-        let resolve_lbl = |raw: &str| -> String {
-            let t = raw.trim();
-            if t.ends_with('$') {
-                format!("{}::{t}", unit.name)
-            } else {
-                resolve_target_sym(t, addr_to_sym)
-            }
-        };
+        let mut alternate = banks.as_ref().is_some_and(|b| b[bi]);
 
         let len = rb.insts.len();
         for (ii, (mnem, ops, inst)) in rb.insts.iter().enumerate() {
@@ -1060,19 +1160,20 @@ fn build_fn_cfg(
             let pre_hl_sym = known.hl_sym.clone();
 
             let keeps_counter = is_countdown_dec || is_djnz_last;
-            if !keeps_counter {
+            let helper = helper_of(mnem, ops);
+            let switches_bank = banks.is_some() && matches!(inst, LirInst::Exx);
+            if !keeps_counter && !switches_bank {
                 for r in clobbered_regs_of_inst(inst) {
-                    blk.body_clobbered_regs.insert(r);
+                    blk.body_clobbered_regs.insert(bank_reg(r, alternate));
                 }
             }
 
             // A call into an outlined helper runs instructions that were moved out of this
             // function, such as a loop counter setup, so follow them instead of forgetting.
-            let helper = match ops.as_slice() {
-                [target] if mnem == "call" => outlined.get(&resolve_lbl(target)),
-                _ => None,
-            };
-            if let Some(body) = helper {
+            if switches_bank {
+                known.switch_bank();
+                alternate = !alternate;
+            } else if let Some(body) = helper {
                 for (m, _o, helper_inst) in body {
                     match m.as_str() {
                         "ret" => break,
@@ -1087,6 +1188,10 @@ fn build_fn_cfg(
                                 data_tables,
                             );
                             break;
+                        }
+                        "exx" if banks.is_some() => {
+                            known.switch_bank();
+                            alternate = !alternate;
                         }
                         _ => known.track(helper_inst, false, data_tables),
                     }
@@ -1136,7 +1241,7 @@ fn build_fn_cfg(
                     "djnz" if ops.len() == 1 => {
                         let tgt_lbl = resolve_lbl(&ops[0]);
                         if let Some(&tbi) = label_to_block.get(&tgt_lbl) {
-                            blk.trailing_countdown = Some(('b', tbi));
+                            blk.trailing_countdown = Some((bank_reg('b', alternate), tbi));
                             blk.edges.push(CfgEdge {
                                 target: CfgTarget::Block(tbi),
                                 cost: 13,
@@ -1220,7 +1325,7 @@ fn build_fn_cfg(
                         if let Some(&tbi) = label_to_block.get(&tgt_lbl) {
                             if is_countdown_term {
                                 let r = single_reg8_char(&rb.insts[ii - 1].1[0]).unwrap();
-                                blk.trailing_countdown = Some((r, tbi));
+                                blk.trailing_countdown = Some((bank_reg(r, alternate), tbi));
                             }
                             blk.edges.push(CfgEdge {
                                 target: CfgTarget::Block(tbi),
@@ -1258,7 +1363,7 @@ fn build_fn_cfg(
                         if let Some(&tbi) = label_to_block.get(&tgt_lbl) {
                             if is_countdown_term {
                                 let r = single_reg8_char(&rb.insts[ii - 1].1[0]).unwrap();
-                                blk.trailing_countdown = Some((r, tbi));
+                                blk.trailing_countdown = Some((bank_reg(r, alternate), tbi));
                             }
                             blk.edges.push(CfgEdge {
                                 target: CfgTarget::Block(tbi),
@@ -1322,7 +1427,15 @@ fn build_fn_cfg(
                 });
             }
         }
-        blk.end_reg8_consts = known.reg8;
+        let other = known
+            .other_bank
+            .into_iter()
+            .map(|(r, v)| (r, !alternate, v));
+        let current = known.reg8.into_iter().map(|(r, v)| (r, alternate, v));
+        blk.end_reg8_consts = other
+            .chain(current)
+            .map(|(r, alt, v)| (bank_reg(r, alt), v))
+            .collect();
         blocks.push(blk);
     }
 
@@ -1816,10 +1929,9 @@ fn resolve_loop_bound(
         && let Some((reg, target)) = blocks[latches[0]].trailing_countdown
         && target == header
     {
-        let body_clobbers_reg = body.iter().any(|&u| {
-            blocks[u].body_clobbered_regs.contains(&reg)
-                || (blocks[u].has_call && matches!(reg, 'a' | 'b' | 'c' | 'd' | 'e' | 'h' | 'l'))
-        });
+        let body_clobbers_reg = body
+            .iter()
+            .any(|&u| blocks[u].body_clobbered_regs.contains(&reg) || blocks[u].has_call);
         if !body_clobbers_reg {
             let outside_preds: Vec<usize> = reachable
                 .iter()

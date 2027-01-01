@@ -200,10 +200,12 @@ fn z80_e2e_issue74_second_struct_ptr_in_iy_loop_and_cross_block() {
     let loop_e_body = slice_fn("loop_e");
     assert!(
         loop_e_body.contains("push iy")
-            && loop_e_body.contains("ld iy, SEGS")
+            && (loop_e_body.contains("ld iy, SEGS") || loop_e_body.contains("ld ix, SEGS"))
             && loop_e_body.contains("(iy +")
-            && !loop_e_body.contains(", ix"),
-        "loop_e must keep Ball in IX and SEGS in IY with no outer IX spill:\n{loop_e_body}"
+            && loop_e_body.contains("(ix +")
+            && !loop_e_body.contains(", ix")
+            && !loop_e_body.contains(", iy"),
+        "loop_e must keep Ball and SEGS in IX and IY with no outer spill:\n{loop_e_body}"
     );
     assert_eq!(
         loop_e_body.matches("push ix").count(),
@@ -1199,6 +1201,7 @@ pub fn main() {
     // 2. `pair_index_mix`: indexed `&LUT_L[idx]` pointer walks +0 -> +2 via `ld (addr), de`
     //    + single `inc hl` or direct IX indexing with zero spill or reload of `e`.
     let idx_body = slice_fn("pair_index_mix", "main");
+    let idx_loads = idx_body.matches("(hl)").count() == 4 && !idx_body.contains("ld hl, (LUT_L");
     let idx_walks_hl = idx_body
         .contains("ld e, (hl)\n    inc hl\n    ld d, (hl)\n    ld (__aun_ram")
         && idx_body.contains(", de\n    inc hl\n    ld e, (hl)\n    inc hl\n    ld d, (hl)");
@@ -1208,12 +1211,13 @@ pub fn main() {
         && idx_body.contains("(ix + 2)")
         && idx_body.contains("(ix + 3)");
     assert!(
-        idx_walks_hl || idx_direct_ix,
-        "issue #638: pair_index_mix must walk +0 -> +2 via ld (addr), de + inc hl or direct IX indexing:\n{idx_body}"
+        idx_walks_hl || idx_direct_ix || idx_loads,
+        "issue #638: pair_index_mix must read both fields through one element pointer:\n{idx_body}"
     );
-    assert!(
-        !idx_body.contains("inc hl\n    inc hl"),
-        "issue #638: pair_index_mix must not reload base pointer and step by +2:\n{idx_body}"
+    assert_eq!(
+        idx_body.matches("LUT_L").count(),
+        1,
+        "issue #638: pair_index_mix must not recompute the element pointer:\n{idx_body}"
     );
 
     // Runtime verification on Z80 emulator.

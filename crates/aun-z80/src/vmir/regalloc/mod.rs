@@ -14,6 +14,7 @@ mod color;
 mod normalize;
 mod promote;
 mod spill;
+mod stack_split;
 
 use super::liveness::{InterferenceGraph, VmirCfg, VmirLiveness};
 use super::*;
@@ -41,6 +42,36 @@ pub struct RegAllocConfig {
     pub save_iy_if_used: bool,
     /// Shadow registers permitted for allocation (`RegMask::NONE` in default / `--no-shadow-regs`).
     pub allowed_shadow_mask: RegMask,
+    pub strategy: AllocStrategy,
+}
+
+/// Heuristics of [`allocate_vregs`]. No setting wins everywhere, so release builds allocate with
+/// several and keep the cheapest measured result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AllocStrategy {
+    /// Merge copy-related vregs before coloring instead of only preferring equal registers.
+    pub coalesce: bool,
+    /// Divide a vreg's priority by the number of neighbors and boost it by loop depth.
+    pub favor_short_ranges: bool,
+    /// Bracket single calls with `push`/`pop` of `BC` or `DE`.
+    pub caller_save: bool,
+    /// Park values on the stack from the argument setup to the end of the call.
+    pub stack_split: bool,
+}
+
+impl AllocStrategy {
+    pub const DEFAULT: Self = Self {
+        coalesce: true,
+        favor_short_ranges: false,
+        caller_save: true,
+        stack_split: true,
+    };
+}
+
+impl Default for AllocStrategy {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
 }
 
 impl RegAllocConfig {
@@ -53,6 +84,7 @@ impl RegAllocConfig {
             reserved_iy,
             save_iy_if_used: false,
             allowed_shadow_mask: RegMask::NONE,
+            strategy: AllocStrategy::DEFAULT,
         }
     }
 
@@ -70,6 +102,7 @@ impl RegAllocConfig {
             reserved_iy,
             save_iy_if_used: false,
             allowed_shadow_mask: eff_shadow,
+            strategy: AllocStrategy::DEFAULT,
         }
     }
 
@@ -89,8 +122,47 @@ impl RegAllocConfig {
             reserved_iy,
             save_iy_if_used: !reserved_iy && features.has_index_regs,
             allowed_shadow_mask: features.fn_allowed_shadow_mask(func),
+            strategy: AllocStrategy::DEFAULT,
         }
     }
+}
+
+impl RegAllocConfig {
+    /// Configurations one heuristic away from `self`, for a search by measured cost. Leaves out
+    /// those that the allocation described by `stats` shows to have nothing to change.
+    pub(crate) fn neighbor(&self, k: usize, stats: &RegAllocStats) -> Option<Self> {
+        let pressure = stats.spills + stats.stack_splits + stats.offloads > 0;
+        let mut c = *self;
+        let s = &mut c.strategy;
+        let useful = match k {
+            0 => {
+                c.reserved_ix = true;
+                c.save_ix_if_used = false;
+                c.reserved_iy = true;
+                c.save_iy_if_used = false;
+                stats.uses_index_regs
+            }
+            1 => {
+                s.coalesce = !s.coalesce;
+                true
+            }
+            2 => {
+                s.stack_split = !s.stack_split;
+                stats.stack_splits > 0
+            }
+            3 => {
+                s.caller_save = !s.caller_save;
+                stats.offloads > 0
+            }
+            _ => {
+                s.favor_short_ranges = !s.favor_short_ranges;
+                pressure
+            }
+        };
+        useful.then_some(c)
+    }
+
+    pub(crate) const NEIGHBORS: usize = 5;
 }
 
 /// Diagnostic counters reported by [`allocate_vregs`].
@@ -102,6 +174,11 @@ pub struct RegAllocStats {
     pub coalesced_bundles: u32,
     pub eliminated_moves: u32,
     pub shadow_assigned: u32,
+    /// Spills avoided by an index register or a push/pop of the pair around calls.
+    pub offloads: u32,
+    /// Rounds that parked values on the stack around calls.
+    pub stack_splits: u32,
+    pub uses_index_regs: bool,
 }
 
 /// Runs unified register allocation on `func`, mutating it in-place (two-address normalization,
@@ -149,6 +226,10 @@ pub fn allocate_vregs(
     let vreg_budget = (func.vregs.len().saturating_mul(6) + 256).min(MAX_VREGS);
     let mut last_spilled: Vec<VReg> = Vec::new();
     let mut offload_budget: u32 = 4;
+    // Values parked on the stack around calls, and those that did not get a register even so.
+    let mut split_budget: u32 = 8;
+    let mut split: Vec<VReg> = Vec::new();
+    let mut banned: Vec<VReg> = Vec::new();
     for iter in 0..MAX_ITERS {
         stats.iterations = iter + 1;
         enforce_inst_operand_classes(func, cfg);
@@ -180,6 +261,7 @@ pub fn allocate_vregs(
                 .filter(|loc| loc.mask().intersects(RegMask::SHADOW_ALL))
                 .count() as u32;
             func.clobber_mask = func.compute_allocated_clobbers();
+            stats.uses_index_regs = func.assigns_reg(RegMask::IX) || func.assigns_reg(RegMask::IY);
             if !func.is_isr && cfg.save_ix_if_used && func.clobber_mask.contains(RegMask::IX) {
                 func.save_ix = true;
                 func.clobber_mask = RegMask(func.clobber_mask.0 & !RegMask::IX.0);
@@ -206,10 +288,28 @@ pub fn allocate_vregs(
 
         if offload_budget > 0
             && (try_offload_ptr_to_index_for_spill(func, &vcfg, &liveness, &graph, &spilled, cfg)
-                || try_caller_save_pair_for_spill(func, &vcfg, &liveness, &graph, &spilled))
+                || cfg.strategy.caller_save
+                    && try_caller_save_pair_for_spill(func, &vcfg, &liveness, &graph, &spilled))
         {
             offload_budget -= 1;
+            stats.offloads += 1;
             continue;
+        }
+
+        if stack_split::undo_splits(func, &spilled, &mut split) {
+            banned.extend(spilled.iter().copied());
+            continue;
+        }
+        if split_budget > 0 && cfg.strategy.stack_split {
+            split_budget -= 1;
+            let ram = ram_home_costs(func, &vcfg);
+            let parked =
+                stack_split::split_around_calls(func, &vcfg, &liveness, &spilled, &banned, &ram);
+            if !parked.is_empty() {
+                split.extend(parked);
+                stats.stack_splits += 1;
+                continue;
+            }
         }
 
         last_spilled = spilled.clone();
@@ -489,6 +589,7 @@ pub(super) fn is_pure_flagless_inst(inst: &VmirInst) -> bool {
         VmirInst::Mov8 { .. }
             | VmirInst::Mov16 { .. }
             | VmirInst::Const8 { .. }
+            | VmirInst::ConstHi8 { .. }
             | VmirInst::Const16 { .. }
             | VmirInst::FrameAddr { .. }
             | VmirInst::LoadFrame8 { .. }
@@ -837,7 +938,7 @@ fn try_offload_ptr_to_index_for_spill(
                     deref_count[bi_v] = deref_count[bi_v].saturating_add(1);
                     own_overhead[bi_v] = own_overhead[bi_v].saturating_add(12 * w);
                 }
-                VmirInst::BitRmwInd { base, disp: 0, .. } => {
+                VmirInst::RmwInd { base, disp: 0, .. } => {
                     let bi_v = base.0 as usize;
                     is_deref_ptr[bi_v] = true;
                     deref_count[bi_v] = deref_count[bi_v].saturating_add(1);
@@ -1172,6 +1273,65 @@ fn compute_caller_save_cost(
     (save_bytes, save_tstates)
 }
 
+/// Bytes and weighted T-states each vreg would spend on a RAM home. Only `A` loads and stores a
+/// byte directly; another register needs one more byte to move through it.
+fn ram_home_costs(func: &VmirFunction, vcfg: &VmirCfg) -> Vec<(u64, u64)> {
+    let mut ram = vec![(0u64, 0u64); func.vregs.len()];
+    let mut charge = |v: VReg, w: u64, direct: bool| {
+        let vi = v.0 as usize;
+        let (b, t) = match func.vregs[vi].width {
+            VRegWidth::W8 if direct => (3, 13),
+            VRegWidth::W8 => (4, 17),
+            VRegWidth::W16 => (3, 16),
+        };
+        ram[vi].0 = ram[vi].0.saturating_add(b);
+        ram[vi].1 = ram[vi].1.saturating_add(w.saturating_mul(t));
+    };
+    let in_a = |v: VReg| is_acc_class(func.vregs[v.0 as usize].class);
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        let w = vcfg.block_weight(bi);
+        for inst in &bb.insts {
+            match inst {
+                VmirInst::Mov8 { dst, src } => {
+                    charge(*src, w, in_a(*dst));
+                    charge(*dst, w, in_a(*src));
+                }
+                VmirInst::Call { args, .. } | VmirInst::CallInd { args, .. } => {
+                    for &(v, loc) in args {
+                        charge(v, w, loc == PhysLoc::Reg8(PhysReg8::A));
+                    }
+                    inst.for_each_def(|v| charge(v, w, false));
+                }
+                _ => {
+                    inst.for_each_use(|v| charge(v, w, false));
+                    inst.for_each_def(|v| charge(v, w, false));
+                }
+            }
+        }
+        bb.term.for_each_use(|v| charge(v, w, true));
+        bb.term.for_each_def(|v| charge(v, w, true));
+    }
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        if let VmirTerm::Djnz {
+            counter_in,
+            counter_out,
+            ..
+        } = bb.term
+        {
+            // The term uses and defs already charge the reload and writeback. Replacing DJNZ
+            // (2B, 13/8T) with DEC A + JR NZ (3B, 16/11T) adds only 1B and 3T beyond them.
+            let extra_t = 3u64.saturating_mul(vcfg.block_weight(bi));
+            let c = &mut ram[counter_in.0 as usize];
+            *c = (c.0.saturating_add(1), c.1.saturating_add(extra_t));
+            if counter_out != counter_in {
+                let c = &mut ram[counter_out.0 as usize];
+                *c = (c.0.saturating_add(1), c.1.saturating_add(extra_t));
+            }
+        }
+    }
+    ram
+}
+
 /// Cost-driven caller-save (`BC`/`DE` `push/pop`) around `VmirInst::Call` on spill:
 /// when one or more non-rematerializable spilled vregs are blocked from `BC` or `DE` solely by
 /// eligible `VmirInst::Call` clobbers (no stack arguments or result overlap), weighs the
@@ -1218,52 +1378,12 @@ fn try_caller_save_pair_for_spill(
         call_has_stack_args.push(flags);
     }
 
-    // 2. Precompute per-vreg counts, weighted accesses, and DJNZ stats in O(I).
-    let mut read_cnt = vec![0u64; nv];
-    let mut write_cnt = vec![0u64; nv];
-    let mut read_w = vec![0u64; nv];
-    let mut write_w = vec![0u64; nv];
-    let mut djnz_w = vec![0u64; nv];
+    // 2. Price a RAM home per vreg in O(I) and count DJNZ loops.
+    let ram = ram_home_costs(func, vcfg);
     let mut djnz_cnt = vec![0u64; nv];
-
-    for (bi, bb) in func.blocks.iter().enumerate() {
-        let w = vcfg.block_weight(bi);
-        for inst in &bb.insts {
-            inst.for_each_use(|v| {
-                let vi = v.0 as usize;
-                read_cnt[vi] = read_cnt[vi].saturating_add(1);
-                read_w[vi] = read_w[vi].saturating_add(w);
-            });
-            inst.for_each_def(|v| {
-                let vi = v.0 as usize;
-                write_cnt[vi] = write_cnt[vi].saturating_add(1);
-                write_w[vi] = write_w[vi].saturating_add(w);
-            });
-        }
-        bb.term.for_each_use(|v| {
-            let vi = v.0 as usize;
-            read_cnt[vi] = read_cnt[vi].saturating_add(1);
-            read_w[vi] = read_w[vi].saturating_add(w);
-        });
-        bb.term.for_each_def(|v| {
-            let vi = v.0 as usize;
-            write_cnt[vi] = write_cnt[vi].saturating_add(1);
-            write_w[vi] = write_w[vi].saturating_add(w);
-        });
-        if let VmirTerm::Djnz {
-            counter_in,
-            counter_out,
-            ..
-        } = bb.term
-        {
-            let ci = counter_in.0 as usize;
-            let co = counter_out.0 as usize;
-            djnz_cnt[ci] += 1;
-            djnz_w[ci] = djnz_w[ci].saturating_add(w);
-            if co != ci {
-                djnz_cnt[co] += 1;
-                djnz_w[co] = djnz_w[co].saturating_add(w);
-            }
+    for bb in &func.blocks {
+        if let VmirTerm::Djnz { counter_in, .. } = bb.term {
+            djnz_cnt[counter_in.0 as usize] += 1;
         }
     }
 
@@ -1472,25 +1592,9 @@ fn try_caller_save_pair_for_spill(
         }
 
         let spill_cost = |vi: usize| -> (u64, u64) {
-            let (sb, st) = match func.vregs[vi].width {
-                // Term uses and defs already charge the reload and writeback.
-                // Replacing DJNZ (2B, 13/8T) with DEC A + JR NZ (3B, 16/11T)
-                // adds only 1B and 3T beyond those accesses.
-                VRegWidth::W8 => (
-                    3u64.saturating_mul(read_cnt[vi].saturating_add(write_cnt[vi]))
-                        .saturating_add(djnz_cnt[vi]),
-                    13u64
-                        .saturating_mul(read_w[vi].saturating_add(write_w[vi]))
-                        .saturating_add(3u64.saturating_mul(djnz_w[vi])),
-                ),
-                VRegWidth::W16 => (
-                    3u64.saturating_mul(read_cnt[vi].saturating_add(write_cnt[vi])),
-                    16u64.saturating_mul(read_w[vi].saturating_add(write_w[vi])),
-                ),
-            };
             (
-                sb.saturating_sub(copy_bytes[vi]),
-                st.saturating_sub(copy_tstates[vi]),
+                ram[vi].0.saturating_sub(copy_bytes[vi]),
+                ram[vi].1.saturating_sub(copy_tstates[vi]),
             )
         };
 

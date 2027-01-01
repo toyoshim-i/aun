@@ -159,7 +159,9 @@ pub(super) fn fold_cmp_sub_carry_branch(func: &mut VmirFunction) {
                     r_err = Some(src);
                     break;
                 }
-                VmirInst::Const8 { dst, .. } | VmirInst::Const16 { dst, .. }
+                VmirInst::Const8 { dst, .. }
+                | VmirInst::ConstHi8 { dst, .. }
+                | VmirInst::Const16 { dst, .. }
                     if dst != a_cmp && dy_op != VOp8::VReg(dst) => {}
                 _ => break,
             }
@@ -287,7 +289,9 @@ pub(super) fn hoist_const_arm(func: &mut VmirFunction) {
             };
             let consts_only = (1..=MAX_CONSTS).contains(&insts.len())
                 && insts.iter().all(|i| match i {
-                    VmirInst::Const8 { dst, .. } | VmirInst::Const16 { dst, .. } => {
+                    VmirInst::Const8 { dst, .. }
+                    | VmirInst::ConstHi8 { dst, .. }
+                    | VmirInst::Const16 { dst, .. } => {
                         !live.live_in[oi].contains(dst.0 as usize) && !other_copies(*dst)
                     }
                     _ => false,

@@ -204,13 +204,19 @@ pub fn verify_vmir(func: &VmirFunction, check_allocated: bool) -> Result<(), Vec
         for (ii, inst) in bb.insts.iter().enumerate() {
             let ctx = format!("bb{}:inst{ii}", bb.id.0);
             match inst {
-                VmirInst::SaveAcc(_) => saves.push(VRegWidth::W8),
-                VmirInst::SaveWord(_) => saves.push(VRegWidth::W16),
-                VmirInst::RestoreAcc(_) if saves.pop() != Some(VRegWidth::W8) => {
-                    errs.push(format!("{}: {ctx}: mismatched stack restore", func.name));
+                VmirInst::SaveAcc(_) | VmirInst::SaveWord(_) | VmirInst::SaveByte(_) => {
+                    saves.push(ii);
                 }
-                VmirInst::RestoreWord(_) if saves.pop() != Some(VRegWidth::W16) => {
-                    errs.push(format!("{}: {ctx}: mismatched stack restore", func.name));
+                VmirInst::RestoreAcc(_) | VmirInst::RestoreWord(_) | VmirInst::RestoreByte(_) => {
+                    let matched = saves.pop().is_some_and(|at| match (&bb.insts[at], inst) {
+                        (VmirInst::SaveAcc(_), VmirInst::RestoreAcc(_))
+                        | (VmirInst::SaveWord(_), VmirInst::RestoreWord(_)) => true,
+                        (VmirInst::SaveByte(a), VmirInst::RestoreByte(b)) => a == b,
+                        _ => false,
+                    });
+                    if !matched {
+                        errs.push(format!("{}: {ctx}: mismatched stack restore", func.name));
+                    }
                 }
                 _ => {}
             }
@@ -263,14 +269,11 @@ fn verify_inst(
             check_vreg(func, check_allocated, *dst, VRegWidth::W8, ctx, errs);
             check_vreg(func, check_allocated, *src, VRegWidth::W8, ctx, errs);
         }
-        VmirInst::BitRmwInd {
-            bit, base, disp, ..
-        } => {
-            if *bit > 7 {
-                errs.push(format!(
-                    "{}: {ctx}: BitRmwInd bit index {bit} > 7",
-                    func.name
-                ));
+        VmirInst::RmwInd { op, base, disp } => {
+            if let MemRmw::Set(bit) | MemRmw::Res(bit) = op
+                && *bit > 7
+            {
+                errs.push(format!("{}: {ctx}: RmwInd bit index {bit} > 7", func.name));
             }
             check_vreg(func, check_allocated, *base, VRegWidth::W16, ctx, errs);
             if check_allocated {
@@ -278,14 +281,14 @@ fn verify_inst(
                     Some(PhysLoc::Reg16(PhysReg16::HL | PhysReg16::HLAlt)) => {
                         if *disp != 0 {
                             errs.push(format!(
-                                "{}: {ctx}: BitRmwInd via HL cannot have non-zero disp {disp}",
+                                "{}: {ctx}: RmwInd via HL cannot have non-zero disp {disp}",
                                 func.name
                             ));
                         }
                     }
                     Some(PhysLoc::Reg16(PhysReg16::IX | PhysReg16::IY)) => {}
                     other => errs.push(format!(
-                        "{}: {ctx}: BitRmwInd base {:?} must be HL/HL'/IX/IY, got {:?}",
+                        "{}: {ctx}: RmwInd base {:?} must be HL/HL'/IX/IY, got {:?}",
                         func.name, base, other
                     )),
                 }
@@ -316,7 +319,7 @@ fn verify_inst(
             check_vreg(func, check_allocated, *dst, VRegWidth::W16, ctx, errs);
             check_vreg(func, check_allocated, *src, VRegWidth::W16, ctx, errs);
         }
-        VmirInst::Const8 { dst, .. } => {
+        VmirInst::Const8 { dst, .. } | VmirInst::ConstHi8 { dst, .. } => {
             check_vreg(func, check_allocated, *dst, VRegWidth::W8, ctx, errs);
         }
         VmirInst::LoadFrame8 { dst, .. }
@@ -384,6 +387,9 @@ fn verify_inst(
         | VmirInst::Push16(src)
         | VmirInst::SaveWord(src) => {
             check_vreg(func, check_allocated, *src, VRegWidth::W16, ctx, errs);
+        }
+        VmirInst::SaveByte(v) | VmirInst::RestoreByte(v) => {
+            check_vreg(func, check_allocated, *v, VRegWidth::W8, ctx, errs);
         }
         VmirInst::SaveAcc(v) | VmirInst::RestoreAcc(v) => {
             check_abi_pair(

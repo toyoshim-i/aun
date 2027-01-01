@@ -283,6 +283,7 @@ impl VmirCfg {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RematOp {
     Const8(u8),
+    ConstHi8(SymExpr),
     Const16(SymExpr),
     FrameAddr(FrameSlotId, i16),
     LoadMem8(SymExpr),
@@ -318,7 +319,7 @@ impl VmirLiveness {
                         | VmirInst::StoreMem16 { .. }
                         | VmirInst::StoreInd8 { .. }
                         | VmirInst::StoreInd16 { .. }
-                        | VmirInst::BitRmwInd { .. }
+                        | VmirInst::RmwInd { .. }
                         | VmirInst::Call { .. }
                         | VmirInst::CallInd { .. }
                         | VmirInst::InlineAsm { .. }
@@ -363,6 +364,7 @@ impl VmirLiveness {
                 });
                 let remat_op = match inst {
                     VmirInst::Const8 { val, .. } => Some(RematOp::Const8(*val)),
+                    VmirInst::ConstHi8 { addr, .. } => Some(RematOp::ConstHi8(addr.clone())),
                     VmirInst::Const16 { val, .. } => Some(RematOp::Const16(val.clone())),
                     VmirInst::FrameAddr { slot, offset, .. } => {
                         Some(RematOp::FrameAddr(*slot, *offset))

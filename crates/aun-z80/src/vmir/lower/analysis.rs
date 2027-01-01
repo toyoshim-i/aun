@@ -201,7 +201,13 @@ fn scan_flags_dead(
                 }
             }
             // S/Z/P writers (preserve Carry, read no flags): `inc r`, `dec r`, `bit b, r`.
-            VmirInst::Inc8 { .. } | VmirInst::Dec8 { .. } | VmirInst::Bit { .. } => {
+            VmirInst::Inc8 { .. }
+            | VmirInst::Dec8 { .. }
+            | VmirInst::Bit { .. }
+            | VmirInst::RmwInd {
+                op: MemRmw::Inc | MemRmw::Dec,
+                ..
+            } => {
                 need &= !FLAG_SZP;
                 if need == 0 {
                     return true;
@@ -233,6 +239,7 @@ fn scan_flags_dead(
             VmirInst::Mov8 { .. }
             | VmirInst::Mov16 { .. }
             | VmirInst::Const8 { .. }
+            | VmirInst::ConstHi8 { .. }
             | VmirInst::Const16 { .. }
             | VmirInst::FrameAddr { .. }
             | VmirInst::LoadFrame8 { .. }
@@ -252,7 +259,7 @@ fn scan_flags_dead(
             | VmirInst::Cpl { .. }
             | VmirInst::Set { .. }
             | VmirInst::Res { .. }
-            | VmirInst::BitRmwInd { .. }
+            | VmirInst::RmwInd { .. }
             | VmirInst::PairSplit { .. }
             | VmirInst::PairJoin { .. }
             | VmirInst::SaveAcc(_)
@@ -260,6 +267,8 @@ fn scan_flags_dead(
             | VmirInst::Push16(_)
             | VmirInst::SaveWord(_)
             | VmirInst::RestoreWord(_)
+            | VmirInst::SaveByte(_)
+            | VmirInst::RestoreByte(_)
             | VmirInst::PushByte8(_)
             | VmirInst::Pop16(_)
             | VmirInst::Exx
@@ -272,7 +281,9 @@ fn scan_flags_dead(
             | VmirInst::PortIn { .. }
             | VmirInst::PortOut { .. }
             | VmirInst::PortOutReg { .. } => continue,
-            // AF-bank switches, inline asm, or barriers: stay conservative.
+            // Inline asm receives only its declared operands, never the caller's flags.
+            VmirInst::InlineAsm { .. } => continue,
+            // AF-bank switches or barriers: stay conservative.
             _ => return false,
         }
     }
@@ -303,9 +314,11 @@ fn scan_flags_dead(
             fallthrough,
             ..
         } if follow_depth > 0 => {
+            // A self-loop re-reads the same instructions, so only its first entry matters.
             let mut ok = |t| {
                 vcfg.block_idx.get(&t).copied().is_some_and(|ti| {
-                    scan_flags_dead(func, vcfg, ti, 0, need, follow_depth - 1, budget)
+                    ti == bi && start_ii == 0
+                        || scan_flags_dead(func, vcfg, ti, 0, need, follow_depth - 1, budget)
                 })
             };
             ok(target) && ok(fallthrough)
@@ -324,7 +337,7 @@ pub(in crate::vmir) fn flags_dead_after(
     ii: usize,
 ) -> bool {
     let mut budget = FLAG_MAX_SCAN;
-    scan_flags_dead(func, vcfg, bi, ii + 1, FLAG_C | FLAG_SZP, 1, &mut budget)
+    scan_flags_dead(func, vcfg, bi, ii + 1, FLAG_C | FLAG_SZP, 3, &mut budget)
 }
 
 /// Returns `true` when no instruction from `bb.insts[ii]` on reads the carry flag set before it.

@@ -177,13 +177,15 @@ pub(super) fn stack_private_spills(f: &mut VmirFunction) {
             VmirInst::InlineAsm { template, .. } => template.to_ascii_lowercase().contains("sp"),
             _ => false,
         });
-        // A nested `push af` must lie entirely inside or outside the span.
+        // A nested save must lie entirely inside or outside the span.
         let mut depth = 0i32;
         let mut balanced = true;
         for i in &bb.insts[st + 1..ld] {
             match i {
-                VmirInst::PushAf(_) => depth += 1,
-                VmirInst::PopAf(_) => depth -= 1,
+                VmirInst::PushAf(_) | VmirInst::SaveByte(_) | VmirInst::SaveWord(_) => depth += 1,
+                VmirInst::PopAf(_) | VmirInst::RestoreByte(_) | VmirInst::RestoreWord(_) => {
+                    depth -= 1;
+                }
                 _ => {}
             }
             balanced &= depth >= 0;

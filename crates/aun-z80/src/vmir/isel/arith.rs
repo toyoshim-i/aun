@@ -1764,20 +1764,20 @@ impl<'a> IselCtx<'a> {
                         a
                     }
                     VRegWidth::W16 => {
-                        let (va, vb) = (
-                            self.materialize_vreg(a_val, insts)?,
-                            self.materialize_vreg(b_val, insts)?,
-                        );
-                        let mut bias16 = |v: VReg| {
+                        let mut bias16 = |id: ValueId| {
+                            if signed && let Some(k) = self.const_val(id, w) {
+                                return Some(self.emit_const16(RegClass::Any16, k ^ 0x8000, insts));
+                            }
+                            let v = self.materialize_vreg(id, insts)?;
                             if !signed {
-                                return v;
+                                return Some(v);
                             }
                             let (hi, lo) = self.emit_pair_split(v, insts);
                             let hi2 =
                                 self.emit_bitop8_const(hi, false, IrBinOp::BitXor, 0x80, insts);
-                            self.emit_pair_join(hi2, lo, insts)
+                            Some(self.emit_pair_join(hi2, lo, insts))
                         };
-                        let (va_u, vb_u) = (bias16(va), bias16(vb));
+                        let (va_u, vb_u) = (bias16(a_val)?, bias16(b_val)?);
                         let hl = self.emit_mov16(RegClass::Hl16, va_u, insts);
                         let rr = self.emit_mov16(RegClass::BcDe16, vb_u, insts);
                         // `dummy = 1` before `SbcHl` pins `AF` bank and avoids `ld a, 0 -> xor a` clobber.
@@ -1934,6 +1934,7 @@ mod tests {
                     reserved_iy: false,
                     save_iy_if_used: false,
                     allowed_shadow_mask: RegMask::SHADOW_ALL,
+                    strategy: crate::vmir::regalloc::AllocStrategy::default(),
                 },
             ),
         ] {

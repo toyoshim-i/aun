@@ -155,7 +155,7 @@ pub(super) fn enforce_inst_operand_classes(func: &mut VmirFunction, cfg: &RegAll
                     target: VOp8::Ind { base, disp },
                     ..
                 }
-                | VmirInst::BitRmwInd { base, disp, .. } => {
+                | VmirInst::RmwInd { base, disp, .. } => {
                     updates.push((
                         base,
                         if disp != 0 {
@@ -228,7 +228,7 @@ pub(super) fn enforce_inst_operand_classes(func: &mut VmirFunction, cfg: &RegAll
                 target: VOp8::Ind { base, disp },
                 ..
             }
-            | VmirInst::BitRmwInd { base, disp, .. } => {
+            | VmirInst::RmwInd { base, disp, .. } => {
                 let req = if disp != 0 {
                     RegClass::Index16
                 } else {
@@ -345,7 +345,7 @@ pub(super) fn enforce_inst_operand_classes(func: &mut VmirFunction, cfg: &RegAll
                     target: VOp8::Ind { base, disp },
                     ..
                 }
-                | VmirInst::BitRmwInd { base, disp, .. } => {
+                | VmirInst::RmwInd { base, disp, .. } => {
                     let base_req = if *disp != 0 {
                         RegClass::Index16
                     } else {

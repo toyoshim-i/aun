@@ -15,8 +15,9 @@ use crate::peephole::{ModuleCalleeSummaries, SingleFnSummary};
 use crate::regalloc::RegMask;
 use crate::uchiguri::{FnRamFrame, RamLayout};
 use crate::vmir::isel::VmirCompiledFn;
+use crate::vmir::regalloc::{RegAllocConfig, RegAllocStats};
 use aun_ir::{IrProgram, OptGoal, SlotId};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 /// Exact post-peephole, post-`relax_jp_to_jr` cost metrics for one Z80 function.
@@ -54,6 +55,7 @@ pub(crate) struct VmirCostProbe {
     layout: RamLayout,
     plan: OverlayPlan,
     helpers: ProbeHelperConfig,
+    in_overlay: Vec<bool>,
     remat_info: RematProgramInfo,
     probe_fn_base: u16,
     any_fn_allows_shadow: bool,
@@ -237,7 +239,19 @@ impl VmirCostProbe {
             fn_resident_reasons: HashMap::new(),
         };
 
-        let helpers = ProbeHelperConfig::compute(program, analysis, &layout, &plan, opts);
+        // Helpers follow the real placement: overlay blobs are assembled without the shared
+        // constant multiplies.
+        let placement = crate::overlay::partition_program(program, &[]).ok();
+        let in_overlay = (0..program.functions.len())
+            .map(|fi| placement.as_ref().is_some_and(|p| p.is_fn_in_overlay(fi)))
+            .collect();
+        let helpers = ProbeHelperConfig::compute(
+            program,
+            analysis,
+            &layout,
+            placement.as_ref().unwrap_or(&plan),
+            opts,
+        );
         let remat_info = analysis.remat_info(program, &layout);
         let any_fn_allows_shadow = crate::features::Z80FeatureSet::resolve(program, opts)
             .is_ok_and(|f| f.any_fn_allows_shadow(program));
@@ -246,6 +260,7 @@ impl VmirCostProbe {
             layout,
             plan,
             helpers,
+            in_overlay,
             remat_info,
             probe_fn_base,
             any_fn_allows_shadow,
@@ -257,6 +272,16 @@ impl VmirCostProbe {
     /// Builds a lightweight single-function `RamLayout` for thread-safe parallel probing (#1016):
     /// contains only globals, `func.id`'s frame, and dummy `slot_addrs` for direct callees /
     /// HSM targets referenced by `func`.
+    /// Constant-multiply helpers available where `func` is placed.
+    pub(crate) fn shared_muls_for(&self, func: &aun_ir::IrFunction) -> &BTreeSet<u16> {
+        static NONE: BTreeSet<u16> = BTreeSet::new();
+        if self.in_overlay[func.id as usize] {
+            &NONE
+        } else {
+            &self.helpers.shared_muls
+        }
+    }
+
     fn build_fn_probe_layout(&self, program: &IrProgram, func: &aun_ir::IrFunction) -> RamLayout {
         let mut seen_callees: HashSet<u32> = HashSet::new();
         let mut slot_addrs = HashMap::with_capacity(func.locals.len() + 8);
@@ -457,6 +482,7 @@ impl VmirCostProbe {
             &self.plan,
             opts,
             &self.helpers,
+            self.shared_muls_for(func),
             func,
         )
         .ok()?;
@@ -497,6 +523,7 @@ impl VmirCostProbe {
             &self.plan,
             opts,
             &self.helpers,
+            self.shared_muls_for(func),
             func,
         )
         .ok()?;
@@ -593,6 +620,47 @@ impl VmirCostProbe {
         full_summaries: Arc<ModuleCalleeSummaries>,
         need_summary: bool,
     ) -> Option<VmirProbeResult> {
+        let (vmir_raw, fn_layout) = self.emit_vmir(program, analysis, fn_idx, compiled)?;
+        let vmir_priv_vec = crate::peephole::collect_vmir_private_ranges(
+            compiled,
+            func.id,
+            self.probe_fn_base,
+            &fn_layout,
+        );
+        let mut vmir_priv = HashMap::new();
+        vmir_priv.insert(sym.to_string(), vmir_priv_vec);
+        let mut vmir_no_bc = HashSet::new();
+        if !compiled.clobber_mask.contains(RegMask::BC) {
+            vmir_no_bc.insert(sym.to_string());
+        }
+        let empty_sb = HashMap::new();
+        let (vmir_opt, summary) = crate::peephole::optimize_single_fn_for_probe(
+            vmir_raw,
+            &vmir_priv,
+            &empty_sb,
+            &vmir_no_bc,
+            Some(&self.remat_info),
+            full_summaries,
+            need_summary,
+        );
+        let empty_callees = HashSet::new();
+        let mut vmir_items =
+            extract_and_superopt_fn_items(sym, &empty_callees, vmir_opt, opts.release);
+        relax_jp_to_jr(&mut vmir_items);
+        Some(VmirProbeResult {
+            cost: measure_lir_cost(&vmir_items, compiled.frame_bytes),
+            summary,
+        })
+    }
+
+    fn emit_vmir(
+        &self,
+        program: &IrProgram,
+        analysis: &ProgramAnalysis,
+        fn_idx: usize,
+        compiled: &VmirCompiledFn,
+    ) -> Option<(LirEmission, RamLayout)> {
+        let func = &program.functions[fn_idx];
         let fn_base = self.probe_fn_base;
         let mut fn_layout = self.build_fn_probe_layout(program, func);
         fn_layout.fn_frames[0].locals_base = fn_base;
@@ -642,7 +710,7 @@ impl VmirCostProbe {
         let emit_ctx = crate::vmir::lower::VmirEmitCtx {
             overlay: None,
             isr_frame,
-            shared_muls: Some(&self.helpers.shared_muls),
+            shared_muls: Some(self.shared_muls_for(func)),
         };
         crate::vmir::lower::emit_vmir_compiled_fn_with_ctx(
             program,
@@ -652,32 +720,7 @@ impl VmirCostProbe {
             &mut vmir_raw,
         )
         .ok()?;
-        let vmir_priv_vec =
-            crate::peephole::collect_vmir_private_ranges(compiled, func.id, fn_base, &fn_layout);
-        let mut vmir_priv = HashMap::new();
-        vmir_priv.insert(sym.to_string(), vmir_priv_vec);
-        let mut vmir_no_bc = HashSet::new();
-        if !compiled.clobber_mask.contains(RegMask::BC) {
-            vmir_no_bc.insert(sym.to_string());
-        }
-        let empty_sb = HashMap::new();
-        let (vmir_opt, summary) = crate::peephole::optimize_single_fn_for_probe(
-            vmir_raw,
-            &vmir_priv,
-            &empty_sb,
-            &vmir_no_bc,
-            Some(&self.remat_info),
-            full_summaries,
-            need_summary,
-        );
-        let empty_callees = HashSet::new();
-        let mut vmir_items =
-            extract_and_superopt_fn_items(sym, &empty_callees, vmir_opt, opts.release);
-        relax_jp_to_jr(&mut vmir_items);
-        Some(VmirProbeResult {
-            cost: measure_lir_cost(&vmir_items, compiled.frame_bytes),
-            summary,
-        })
+        Some((vmir_raw, fn_layout))
     }
 }
 
@@ -1040,7 +1083,7 @@ pub(crate) fn run_vmir_wave_probing(
 
     struct IsrGatePending {
         fi: usize,
-        cfg: crate::vmir::regalloc::RegAllocConfig,
+        cfg: RegAllocConfig,
         goal: OptGoal,
         scope: ShadowOptIn,
         legacy_cost: FnLirCost,
@@ -1052,7 +1095,7 @@ pub(crate) fn run_vmir_wave_probing(
 
     struct IsrMainFallback {
         fi: usize,
-        main_cfg: crate::vmir::regalloc::RegAllocConfig,
+        main_cfg: RegAllocConfig,
         goal: OptGoal,
         legacy_cost: FnLirCost,
         legacy_summary: Option<SingleFnSummary>,
@@ -1111,7 +1154,7 @@ pub(crate) fn run_vmir_wave_probing(
                 }
 
                 let scope = features.fn_shadow_opt_in_scope(func);
-                let mut cfg = crate::vmir::regalloc::RegAllocConfig::from_features_for_fn(
+                let mut cfg = RegAllocConfig::from_features_for_fn(
                     features,
                     func,
                     ix_reserved,
@@ -1141,16 +1184,19 @@ pub(crate) fn run_vmir_wave_probing(
                     swap_callee_clobbers: Some(wave_swap_clobbers),
                     static_global_addrs: static_global_addrs_ref,
                     globals_placed_at_emission: !opts.relocatable_ram,
+                    shared_muls: cost_probe.shared_muls_for(func),
                 };
-                let compiled_opt = crate::vmir::isel::compile_mir_fn_via_vmir_with_opts(
+                let compiler = VariantCompiler {
                     program,
-                    func,
-                    &analysis_ref.fns[fi],
-                    &analysis_ref.fns,
-                    &vmir_call_clobbers,
-                    &cfg,
-                    isel_opts,
-                );
+                    analysis: analysis_ref,
+                    opts,
+                    probe: probe_ref,
+                    call_clobbers: &vmir_call_clobbers,
+                    summaries: &wave_summaries,
+                };
+                let compile =
+                    |cfg: &RegAllocConfig| compiler.compile_best(fi, cfg, goal, isel_opts);
+                let compiled_opt = compile(&cfg);
                 let mut chosen: Option<VmirCompiledFn> = None;
                 let mut winning_summary: Option<SingleFnSummary> = None;
                 let mut main_trial = None;
@@ -1212,16 +1258,7 @@ pub(crate) fn run_vmir_wave_probing(
                     Err(_) if cfg.allowed_shadow_mask != RegMask::NONE && opts.release => {
                         let mut main_cfg = cfg;
                         main_cfg.allowed_shadow_mask = RegMask::NONE;
-                        if let Ok(Some((main_compiled, _, _))) =
-                            crate::vmir::isel::compile_mir_fn_via_vmir_with_opts(
-                                program,
-                                func,
-                                &analysis_ref.fns[fi],
-                                &analysis_ref.fns,
-                                &vmir_call_clobbers,
-                                &main_cfg,
-                                isel_opts,
-                            )
+                        if let Ok(Some((main_compiled, _, _))) = compile(&main_cfg)
                             && let Some(cmp) = probe_ref.compare_fn_with_summaries(
                                 program,
                                 analysis_ref,
@@ -1245,16 +1282,7 @@ pub(crate) fn run_vmir_wave_probing(
                 if let Some((legacy_cost, shadow_bytes)) = main_trial {
                     let mut main_cfg = cfg;
                     main_cfg.allowed_shadow_mask = RegMask::NONE;
-                    if let Ok(Some((main_compiled, _, _))) =
-                        crate::vmir::isel::compile_mir_fn_via_vmir_with_opts(
-                            program,
-                            func,
-                            &analysis_ref.fns[fi],
-                            &analysis_ref.fns,
-                            &vmir_call_clobbers,
-                            &main_cfg,
-                            isel_opts,
-                        )
+                    if let Ok(Some((main_compiled, _, _))) = compile(&main_cfg)
                         && let Some(main_res) = probe_ref.measure_vmir_only_with_summaries(
                             program,
                             analysis_ref,
@@ -1414,17 +1442,18 @@ pub(crate) fn run_vmir_wave_probing(
                         swap_callee_clobbers: Some(wave_swap_clobbers),
                         static_global_addrs: static_global_addrs_ref,
                         globals_placed_at_emission: !opts.relocatable_ram,
+                        shared_muls: cost_probe.shared_muls_for(func),
+                    };
+                    let compiler = VariantCompiler {
+                        program,
+                        analysis: analysis_ref,
+                        opts,
+                        probe: probe_ref,
+                        call_clobbers: &vmir_call_clobbers,
+                        summaries: &wave_summaries,
                     };
                     let Ok(Some((main_compiled, _, _))) =
-                        crate::vmir::isel::compile_mir_fn_via_vmir_with_opts(
-                            program,
-                            func,
-                            &analysis_ref.fns[fb.fi],
-                            &analysis_ref.fns,
-                            &vmir_call_clobbers,
-                            &fb.main_cfg,
-                            isel_opts,
-                        )
+                        compiler.compile_best(fb.fi, &fb.main_cfg, fb.goal, isel_opts)
                     else {
                         return None;
                     };
@@ -1533,6 +1562,138 @@ pub(crate) fn should_adopt_vmir_main_only(
     }
     (vmir.bytes <= legacy.bytes && vmir.weighted_tstates < legacy.weighted_tstates)
         || (vmir.bytes < legacy.bytes && vmir.weighted_tstates <= legacy.weighted_tstates)
+}
+
+type CompileResult = Result<
+    Option<(
+        VmirCompiledFn,
+        RegAllocStats,
+        crate::vmir::shadow_bank::ShadowSwitchStats,
+    )>,
+    String,
+>;
+
+/// `true` when `a` beats `b`: relative size and time added up, the optimization goal counting twice.
+fn is_cheaper(a: FnLirCost, b: FnLirCost, goal: OptGoal) -> bool {
+    let (wb, wt) = if goal == OptGoal::Size {
+        (2, 1)
+    } else {
+        (1, 2)
+    };
+    let (ab, at) = (u128::from(a.bytes), u128::from(a.weighted_tstates));
+    let (bb, bt) = (
+        u128::from(b.bytes).max(1),
+        u128::from(b.weighted_tstates).max(1),
+    );
+    wb * ab * bt + wt * at * bb < (wb + wt) * bb * bt
+}
+
+/// Compiles one function of a wave and measures it against the summaries of earlier waves.
+struct VariantCompiler<'a> {
+    program: &'a IrProgram,
+    analysis: &'a ProgramAnalysis,
+    opts: &'a CompileOptions,
+    probe: &'a VmirCostProbe,
+    call_clobbers: &'a [RegMask],
+    summaries: &'a Arc<ModuleCalleeSummaries>,
+}
+
+impl VariantCompiler<'_> {
+    /// Compiles `fi` under `cfg`; a release build also tries the allocation variants.
+    fn compile_best(
+        &self,
+        fi: usize,
+        cfg: &RegAllocConfig,
+        goal: OptGoal,
+        isel_opts: crate::vmir::isel::VmirIselOpts<'_>,
+    ) -> CompileResult {
+        let prepare = |cfg: &RegAllocConfig| {
+            crate::vmir::isel::prepare_vmir_fn(
+                self.program,
+                &self.program.functions[fi],
+                &self.analysis.fns[fi],
+                &self.analysis.fns,
+                self.call_clobbers,
+                cfg,
+                isel_opts,
+            )
+        };
+        let Some(prepared) = prepare(cfg)? else {
+            return Ok(None);
+        };
+        let allocate = crate::vmir::isel::allocate_prepared_fn;
+        if !self.opts.release {
+            return allocate(prepared, cfg).map(Some);
+        }
+        let first = allocate(prepared.clone(), cfg);
+        let compile = |next: &RegAllocConfig| {
+            if (next.reserved_ix, next.reserved_iy) == (cfg.reserved_ix, cfg.reserved_iy) {
+                allocate(prepared.clone(), next).map(Some)
+            } else {
+                prepare(next)?.map(|f| allocate(f, next)).transpose()
+            }
+        };
+        search_allocations(cfg, first.map(Some), goal, compile, |compiled| {
+            self.probe
+                .measure_vmir_only_with_summaries(
+                    self.program,
+                    self.analysis,
+                    self.opts,
+                    fi,
+                    compiled,
+                    Arc::clone(self.summaries),
+                    false,
+                )
+                .map(|r| r.cost)
+        })
+    }
+}
+
+/// Walks [`RegAllocConfig::neighbor`] once from `cfg`, moving whenever the measured cost drops.
+fn search_allocations(
+    cfg: &RegAllocConfig,
+    first: CompileResult,
+    goal: OptGoal,
+    compile: impl Fn(&RegAllocConfig) -> CompileResult,
+    measure: impl Fn(&VmirCompiledFn) -> Option<FnLirCost>,
+) -> CompileResult {
+    let mut best = first;
+    let mut cost = None;
+    let mut at = *cfg;
+    for k in 0..RegAllocConfig::NEIGHBORS {
+        // A failed allocation reports no statistics, so every variant is worth trying.
+        let stats = match &best {
+            Ok(Some((_, stats, _))) => *stats,
+            _ => RegAllocStats {
+                offloads: 1,
+                stack_splits: 1,
+                uses_index_regs: true,
+                ..RegAllocStats::default()
+            },
+        };
+        let Some(next) = at.neighbor(k, &stats) else {
+            continue;
+        };
+        let Ok(Some(trial)) = compile(&next) else {
+            continue;
+        };
+        if let Ok(Some((b, ..))) = &best {
+            if b.vmir.blocks == trial.0.vmir.blocks && b.vmir.allocated == trial.0.vmir.allocated {
+                continue;
+            }
+            cost = cost.or_else(|| measure(b));
+        }
+        let trial_cost = measure(&trial.0);
+        let better = match (trial_cost, cost) {
+            (Some(t), Some(c)) => is_cheaper(t, c, goal),
+            (Some(_), None) => true,
+            _ => best.is_err(),
+        };
+        if better {
+            (best, cost, at) = (Ok(Some(trial)), trial_cost, next);
+        }
+    }
+    best
 }
 
 /// Decides whether to adopt VMIR over Legacy based on exact post-peephole costs, optimization

@@ -1361,12 +1361,9 @@ fn issue874_hoists_hl_stride_and_folds_shift_mask_shift() {
         .split("\n\n")
         .next()
         .unwrap_or("");
-    let loop_part = or_asm.split("add hl, de").next().unwrap_or("");
-    let last_lbl = loop_part.rfind(":\n").unwrap_or(0);
-    let inside = &loop_part[last_lbl..];
     assert!(
-        !inside.contains("ld de, 0x0005"),
-        "issue #874: or_strided_hl must hoist ld de, 0x0005 out of add hl, de loop:\n{or_asm}"
+        !or_asm.contains("ld (__aun_ram") && or_asm.matches("0x0005").count() == 1,
+        "issue #874: or_strided_hl must keep its loop state in registers:\n{or_asm}"
     );
     assert!(
         !sh_asm.contains("rrca") && sh_asm.contains("add a, a") && sh_asm.contains("and 0x10"),

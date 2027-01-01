@@ -100,20 +100,21 @@ fn chains_consecutive_const_stores_and_loads_onto_hl_cursor() {
             .iter()
             .filter(|i| matches!(
                 i,
-                VmirInst::StoreInd8 {
-                    src: VOp8::Imm(_),
+                VmirInst::Const16 {
+                    val: SymExpr::Addr(0x2211),
                     ..
-                }
+                } | VmirInst::StoreMem16 { .. }
             ))
             .count(),
-        2
+        2,
+        "adjacent constant bytes store as one word: {insts:#?}"
     );
     assert_eq!(
         insts
             .iter()
             .filter(|i| matches!(i, VmirInst::Inc16 { .. }))
             .count(),
-        3
+        2
     );
 }
 
@@ -992,7 +993,7 @@ fn folds_cmp_sub_carry_branch_into_single_sub_reusing_diff_and_carry() {
 }
 
 #[test]
-fn fold_mem_bit_ops_folds_indirect_bit_test_and_rmw() {
+fn fold_mem_ops_folds_indirect_bit_test_and_rmw() {
     let mut f = VmirFunction::new(0, "fold_bits", "fold_bits");
     let p_ix = f.new_vreg(RegClass::Any16);
     let p_hl = f.new_vreg(RegClass::Any16);
@@ -1015,7 +1016,7 @@ fn fold_mem_bit_ops_folds_indirect_bit_test_and_rmw() {
                 bit: 3,
                 target: VOp8::VReg(v0),
             },
-            // 2. LoadInd8(Acc8) + Mov8 + Set + Mov8(Acc8) + StoreInd8 on HL param -> BitRmwInd.
+            // 2. LoadInd8(Acc8) + Mov8 + Set + Mov8(Acc8) + StoreInd8 on HL param -> RmwInd.
             VmirInst::LoadInd8 {
                 dst: a0,
                 base: p_hl,
@@ -1033,7 +1034,7 @@ fn fold_mem_bit_ops_folds_indirect_bit_test_and_rmw() {
                 disp: 0,
                 src: VOp8::VReg(a1),
             },
-            // 3. LoadInd8 + Res + StoreInd8 on (ix+2) -> BitRmwInd.
+            // 3. LoadInd8 + Res + StoreInd8 on (ix+2) -> RmwInd.
             VmirInst::LoadInd8 {
                 dst: v3,
                 base: p_ix,
@@ -1080,22 +1081,20 @@ fn fold_mem_bit_ops_folds_indirect_bit_test_and_rmw() {
         "expected LoadInd8+Bit to fold to Bit(Ind): {insts:#?}"
     );
     assert!(
-        insts.contains(&VmirInst::BitRmwInd {
-            is_set: true,
-            bit: 5,
+        insts.contains(&VmirInst::RmwInd {
+            op: MemRmw::Set(5),
             base: p_hl,
             disp: 0,
         }),
-        "expected HL Set RMW to fold to BitRmwInd: {insts:#?}"
+        "expected HL Set RMW to fold to RmwInd: {insts:#?}"
     );
     assert!(
-        insts.contains(&VmirInst::BitRmwInd {
-            is_set: false,
-            bit: 1,
+        insts.contains(&VmirInst::RmwInd {
+            op: MemRmw::Res(1),
             base: p_ix,
             disp: 2,
         }),
-        "expected IX Res RMW to fold to BitRmwInd: {insts:#?}"
+        "expected IX Res RMW to fold to RmwInd: {insts:#?}"
     );
     assert_eq!(
         insts
@@ -1109,12 +1108,12 @@ fn fold_mem_bit_ops_folds_indirect_bit_test_and_rmw() {
         !insts
             .iter()
             .any(|i| matches!(i, VmirInst::StoreInd8 { .. })),
-        "both RMW stores should fold to BitRmwInd: {insts:#?}"
+        "both RMW stores should fold to RmwInd: {insts:#?}"
     );
 }
 
 #[test]
-fn fold_mem_bit_ops_respects_volatile_barriers_and_bc_de_bases() {
+fn fold_mem_ops_respects_volatile_barriers_and_bc_de_bases() {
     let mut f = VmirFunction::new(0, "no_fold_bits", "no_fold_bits");
     let p_ix = f.new_vreg(RegClass::Index16);
     let p_de = f.new_vreg(RegClass::Fixed16(PhysReg16::DE));
@@ -1178,10 +1177,8 @@ fn fold_mem_bit_ops_respects_volatile_barriers_and_bc_de_bases() {
     optimize_vmir_pre_alloc(&mut f, false);
     let insts = &f.blocks[0].insts;
     assert!(
-        !insts
-            .iter()
-            .any(|i| matches!(i, VmirInst::BitRmwInd { .. })),
-        "volatile RMW must not fold to BitRmwInd: {insts:#?}"
+        !insts.iter().any(|i| matches!(i, VmirInst::RmwInd { .. })),
+        "volatile RMW must not fold to RmwInd: {insts:#?}"
     );
     assert!(
         !insts.iter().any(|i| matches!(
@@ -1290,4 +1287,133 @@ fn inplace_rmw_brackets_ptr_store_copy_and_preheader_const_sink() {
         "no copy brackets should remain in loop body: {:?}",
         f.blocks[1].insts
     );
+}
+
+fn ret_a(v: VReg) -> VmirTerm {
+    VmirTerm::Ret {
+        cond: None,
+        vals: vec![(v, PhysLoc::Reg8(PhysReg8::A))],
+    }
+}
+
+#[test]
+fn static_counter_updates_run_in_memory_on_one_cursor() {
+    let mut f = VmirFunction::new(0, "counters", "counters");
+    let mut insts = Vec::new();
+    for (off, inc) in [(1, true), (0, true), (2, false)] {
+        let addr = SymExpr::SymOffset("__aun_vmir_g0".into(), off);
+        let [a, b] = std::array::from_fn(|_| f.new_vreg(RegClass::Acc8));
+        insts.push(VmirInst::LoadMem8 {
+            dst: a,
+            addr: addr.clone(),
+        });
+        insts.push(if inc {
+            VmirInst::Inc8 { dst: b, src: a }
+        } else {
+            VmirInst::Dec8 { dst: b, src: a }
+        });
+        insts.push(VmirInst::StoreMem8 { addr, src: b });
+    }
+    f.blocks.push(mk_bb(0, insts, ret_void()));
+    optimize_vmir_pre_alloc(&mut f, false);
+    let insts = &f.blocks[0].insts;
+    let ops: Vec<MemRmw> = insts
+        .iter()
+        .filter_map(|i| match i {
+            VmirInst::RmwInd { op, .. } => Some(*op),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ops, [MemRmw::Inc, MemRmw::Inc, MemRmw::Dec], "{insts:#?}");
+    let bases = insts
+        .iter()
+        .filter(|i| matches!(i, VmirInst::Const16 { .. }))
+        .count();
+    assert_eq!(bases, 1, "one pointer walks all three: {insts:#?}");
+}
+
+#[test]
+fn in_memory_step_does_not_move_across_flag_users() {
+    for flag_user in [false, true] {
+        let mut f = VmirFunction::new(0, "step", "step");
+        let p = f.new_vreg(RegClass::Ptr16);
+        let [a, b, x] = std::array::from_fn(|_| f.new_vreg(RegClass::Any8));
+        f.entry_params = vec![
+            (p, PhysLoc::Reg16(PhysReg16::HL)),
+            (x, PhysLoc::Reg8(PhysReg8::E)),
+        ];
+        let mut insts = vec![
+            VmirInst::LoadInd8 {
+                dst: a,
+                base: p,
+                disp: 0,
+            },
+            VmirInst::Dec8 { dst: b, src: a },
+        ];
+        if flag_user {
+            insts.push(VmirInst::Bit {
+                bit: 0,
+                target: VOp8::VReg(x),
+            });
+        }
+        insts.push(VmirInst::StoreInd8 {
+            base: p,
+            disp: 0,
+            src: VOp8::VReg(b),
+        });
+        f.blocks.push(mk_bb(0, insts, ret_void()));
+        fold_mem_ops(&mut f);
+        let folded = f.blocks[0].insts.iter().any(|i| {
+            matches!(
+                i,
+                VmirInst::RmwInd {
+                    op: MemRmw::Dec,
+                    ..
+                }
+            )
+        });
+        assert_eq!(folded, !flag_user, "{:#?}", f.blocks[0].insts);
+    }
+}
+
+#[test]
+fn masks_go_only_when_no_later_use_sees_the_cleared_bits() {
+    for (outer, kept) in [(0x01u8, 1), (0x0F, 2)] {
+        let mut f = VmirFunction::new(0, "mask", "mask");
+        let [x, y, m, r, t] = std::array::from_fn(|_| f.new_vreg(RegClass::Any8));
+        f.entry_params = vec![
+            (x, PhysLoc::Reg8(PhysReg8::A)),
+            (y, PhysLoc::Reg8(PhysReg8::E)),
+        ];
+        let alu = |op, dst, lhs, rhs| VmirInst::Alu8 {
+            op,
+            dst: Some(dst),
+            lhs,
+            rhs,
+        };
+        f.blocks.push(mk_bb(
+            0,
+            vec![
+                alu(AluOp8::And, m, x, VOp8::Imm(0x03)),
+                alu(AluOp8::Xor, r, m, VOp8::VReg(y)),
+                alu(AluOp8::And, t, r, VOp8::Imm(outer)),
+            ],
+            ret_a(t),
+        ));
+        local::drop_undemanded_masks(&mut f);
+        let ands = f.blocks[0]
+            .insts
+            .iter()
+            .filter(|i| {
+                matches!(
+                    i,
+                    VmirInst::Alu8 {
+                        op: AluOp8::And,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(ands, kept, "{:#?}", f.blocks[0].insts);
+    }
 }

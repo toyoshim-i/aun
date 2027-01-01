@@ -52,6 +52,19 @@ pub(crate) fn emit_mul_u8_const(k: u16, src_reg: &str, asm: &mut LirEmission) {
     emit_inst!(asm, Ld, b::r8(Reg8::H), b::imm(0)).unwrap();
 }
 
+/// Emits the shared `__aun_mul_a_<k>` / `__aun_mul_hl_<k>` entry points.
+pub(crate) fn emit_const_mul_helper(k: u16, asm: &mut LirEmission) {
+    asm.emit_item(crate::lir::LirItem::Blank).unwrap();
+    asm.emit_item(crate::lir::LirItem::Label(format!("__aun_mul_a_{k}")))
+        .unwrap();
+    emit_inst!(asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
+    emit_inst!(asm, Ld, b::r8(Reg8::H), b::imm(0)).unwrap();
+    asm.emit_item(crate::lir::LirItem::Label(format!("__aun_mul_hl_{k}")))
+        .unwrap();
+    emit_mul_hl_const(k, asm);
+    emit_inst!(asm, Ret).unwrap();
+}
+
 /// Multiplies `HL` by a compile-time constant `k` in-place (clobbers `DE`).
 pub(crate) fn emit_mul_hl_const(k: u16, asm: &mut LirEmission) {
     match k {
