@@ -172,18 +172,7 @@ impl<'a> EmitCtx<'a> {
                     1
                 };
                 // Write arguments ram_start..N directly into callee's Uchiguri parameter slots,
-                // skipping dead parameter slots (e.g., unused `site: u16` in saturating or
-                // unchecked BCD helpers, #566).
-                let callee_can_skip_dead_params = {
-                    let callee = &self.program.functions[cidx];
-                    !callee.blocks.is_empty()
-                        && !self.program.naked_bodies.contains_key(&callee.id)
-                        && !callee.blocks.iter().any(|bb| {
-                            bb.insts
-                                .iter()
-                                .any(|inst| matches!(inst, IrInst::InlineAsm(_)))
-                        })
-                };
+                // skipping slots the callee never reads.
                 let callee_stack_params = &self.program.functions[cidx].fixed_abi_stack_params;
                 for (idx, &arg_val) in args.iter().enumerate().skip(ram_start) {
                     if skip_fast_idx_slot == Some(idx as SlotId)
@@ -195,18 +184,7 @@ impl<'a> EmitCtx<'a> {
                     let slot_info = {
                         let callee = &self.program.functions[cidx];
                         callee.locals.get(idx).and_then(|p| {
-                            if callee_can_skip_dead_params
-                                && !callee.blocks.iter().any(|bb| {
-                                    bb.insts.iter().any(|inst| {
-                                        matches!(
-                                            inst,
-                                            IrInst::LoadLocal { slot, .. }
-                                                | IrInst::AddrLocal { slot, .. }
-                                                if *slot == p.id
-                                        )
-                                    })
-                                })
-                            {
+                            if crate::analysis::ignores_ram_param(self.program, callee, p.id) {
                                 return None;
                             }
                             Some((

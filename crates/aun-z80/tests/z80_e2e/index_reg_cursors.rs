@@ -1161,8 +1161,19 @@ pub fn main() {
             .unwrap_or_else(|| panic!("missing {name}:"));
         let rest = &out.asm_listing[start..];
         let end = rest.find(&format!("\n{next}:")).unwrap_or(rest.len());
-        rest[..end].to_string()
+        let mut body = rest[..end].to_string();
+        // The outliner may move the field loads into a shared helper; look through it.
+        while let Some(at) = body.find("call __aun_out_") {
+            let name = body[at + 5..].lines().next().unwrap().to_string();
+            let start = out.asm_listing.find(&format!("\n{name}:\n")).unwrap() + name.len() + 3;
+            let shared = &out.asm_listing[start..];
+            let shared = &shared[..shared.find("    ret").unwrap()];
+            body = body.replace(&format!("    call {name}\n"), shared);
+        }
+        body
     };
+    let walks_four_bytes =
+        |body: &str| body.matches("(hl)").count() == 4 && body.matches("inc hl").count() == 3;
 
     // 1. `pair_select_and_mix`: either walks +0 -> +2 via `ld (__aun_ram...), de` + single `inc hl`
     //    or holds base pointer `e` directly in IX (`(ix + 0)..(ix + 3)`), without spilling or
@@ -1171,6 +1182,7 @@ pub fn main() {
     let pair_walks_hl = pair_body
         .contains("ld e, (hl)\n    inc hl\n    ld d, (hl)\n    ld (__aun_ram")
         && pair_body.contains(", de\n    inc hl\n    ld e, (hl)\n    inc hl\n    ld d, (hl)");
+    let pair_walks_hl = pair_walks_hl || walks_four_bytes(&pair_body);
     let pair_direct_ix = pair_body.contains("(ix + 0)")
         && pair_body.contains("(ix + 1)")
         && pair_body.contains("(ix + 2)")
@@ -1190,6 +1202,7 @@ pub fn main() {
     let idx_walks_hl = idx_body
         .contains("ld e, (hl)\n    inc hl\n    ld d, (hl)\n    ld (__aun_ram")
         && idx_body.contains(", de\n    inc hl\n    ld e, (hl)\n    inc hl\n    ld d, (hl)");
+    let idx_walks_hl = idx_walks_hl || walks_four_bytes(&idx_body);
     let idx_direct_ix = idx_body.contains("(ix + 0)")
         && idx_body.contains("(ix + 1)")
         && idx_body.contains("(ix + 2)")

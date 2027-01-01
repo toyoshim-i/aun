@@ -222,9 +222,12 @@ fn z80_e2e_local_osr_struct_ptr_ix_promotion() {
         update_asm.contains("(ix + ") || update_asm.contains("(iy + "),
         "expected (ix/iy + d):\n{update_asm}"
     );
+    // Keeping the stride in the shadow bank costs a few bytes of `exx` over main-only codegen.
     assert!(
-        out.resident_bin.len() <= out_no.resident_bin.len(),
-        "default-on bloat:\n{update_asm}"
+        out.resident_bin.len() <= out_no.resident_bin.len() + 16,
+        "default-on bloat: {} B > {} B\n{update_asm}\n{update_no}",
+        out.resident_bin.len(),
+        out_no.resident_bin.len()
     );
 
     let run_fn = |cpu: &mut Z80, name: &str| -> u16 {

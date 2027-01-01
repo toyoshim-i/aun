@@ -286,7 +286,7 @@ fn vmir_regalloc_respects_call_clobbers_reserved_iy_and_sm83() {
     assert_eq!(f_std.allocated[&v_live], PhysLoc::Reg16(PhysReg16::IX));
     assert!(!f_std.clobber_mask.intersects(RegMask::IY));
 
-    // Case B: SM83 (`has_index_regs = false`) -> no IX/IY available, so v_live cleanly spills to 2B frame slot!
+    // Case B: SM83 (`has_index_regs = false`) -> no IX/IY available, so v_live is saved on the stack across the call.
     let (mut f_sm83, _) = build();
     let stats_sm83 = regalloc::allocate_vregs(
         &mut f_sm83,
@@ -300,7 +300,7 @@ fn vmir_regalloc_respects_call_clobbers_reserved_iy_and_sm83() {
             .intersects(RegMask::IX.union(RegMask::IY))
     );
     let (slot_offs, ram_bytes) = liveness::pack_live_frame_slots(&f_sm83);
-    assert_eq!(ram_bytes, 2);
+    assert_eq!(ram_bytes, 0);
     let frame_addrs: HashMap<FrameSlotId, SymExpr> = slot_offs
         .into_iter()
         .map(|(sid, off)| (sid, SymExpr::SymOffset("__aun_ram".into(), off as i16)))
@@ -309,6 +309,7 @@ fn vmir_regalloc_respects_call_clobbers_reserved_iy_and_sm83() {
     lower::lower_vmir_to_lir(&f_sm83, &frame_addrs, &mut asm).expect("lower sm83");
     let text = asm.into_text();
     assert!(!text.contains("ix") && !text.contains("iy"), "{text}");
+    assert!(text.contains("push ") && text.contains("pop hl"), "{text}");
 }
 
 #[test]

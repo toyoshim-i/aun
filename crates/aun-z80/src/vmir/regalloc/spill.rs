@@ -1184,7 +1184,7 @@ fn rewrite_inst_vregs(
     let rop = |op: &mut VOp8| match op {
         VOp8::VReg(v) => ru(v),
         VOp8::Ind { base, .. } => ru(base),
-        VOp8::Imm(_) => {}
+        VOp8::Imm(_) | VOp8::GlobalLo { .. } | VOp8::GlobalHi { .. } => {}
     };
     match inst {
         VmirInst::Mov8 { dst, src }
@@ -1212,13 +1212,17 @@ fn rewrite_inst_vregs(
         | VmirInst::LoadFrame16 { dst, .. }
         | VmirInst::LoadMem8 { dst, .. }
         | VmirInst::LoadMem16 { dst, .. }
+        | VmirInst::RestoreAcc(dst)
         | VmirInst::Pop16(dst)
+        | VmirInst::RestoreWord(dst)
         | VmirInst::PortIn { dst, .. } => rd(dst),
         VmirInst::StoreFrame8 { src, .. }
         | VmirInst::StoreFrame16 { src, .. }
         | VmirInst::StoreMem8 { src, .. }
         | VmirInst::StoreMem16 { src, .. }
+        | VmirInst::SaveAcc(src)
         | VmirInst::Push16(src)
+        | VmirInst::SaveWord(src)
         | VmirInst::PushByte8(src)
         | VmirInst::PortOut { src, .. } => ru(src),
         VmirInst::PortInReg { port, dst } => {

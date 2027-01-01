@@ -451,6 +451,29 @@ pub enum VOp8 {
         base: VReg,
         disp: i8,
     },
+    /// Low byte of a RAM global's address, known once Uchiguri has placed it. `max` is the
+    /// largest index added to it, so emission can tell whether the sum stays inside one page.
+    GlobalLo {
+        gid: u32,
+        off: i16,
+        max: u8,
+    },
+    /// High byte matching [`VOp8::GlobalLo`].
+    GlobalHi {
+        gid: u32,
+        off: i16,
+        max: u8,
+    },
+}
+
+impl VOp8 {
+    /// `true` for an operand encoded as an 8-bit immediate.
+    pub const fn is_imm(self) -> bool {
+        matches!(
+            self,
+            Self::Imm(_) | Self::GlobalLo { .. } | Self::GlobalHi { .. }
+        )
+    }
 }
 
 /// Structured virtual-register Z80 machine instruction.
@@ -649,7 +672,16 @@ pub enum VmirInst {
         rets: Vec<(VReg, PhysLoc)>,
         clobbers: RegMask,
     },
+    /// Keep `A` on the stack (`push af`) until the matching `RestoreAcc`.
+    /// Unlike PushByte8, this is not a stack argument.
+    SaveAcc(VReg),
+    /// Reload `A`; the flags it overwrites must be dead.
+    RestoreAcc(VReg),
     Push16(VReg),
+    /// Keep a 16-bit register on the stack until the matching `RestoreWord`.
+    /// Unlike Push16, this is not a stack argument.
+    SaveWord(VReg),
+    RestoreWord(VReg),
     /// Push a 1-byte stack argument (`push af; inc sp`, `src` in `Acc8`).
     PushByte8(VReg),
     Pop16(VReg),
@@ -721,7 +753,9 @@ impl VmirInst {
             | Self::Rla { src, .. }
             | Self::Rra { src, .. }
             | Self::PairSplit { src, .. }
+            | Self::SaveAcc(src)
             | Self::Push16(src)
+            | Self::SaveWord(src)
             | Self::PushByte8(src)
             | Self::PortOut { src, .. } => f(*src),
             Self::PortInReg { port, .. } => f(*port),
@@ -737,7 +771,7 @@ impl VmirInst {
                 match *src {
                     VOp8::VReg(v) => f(v),
                     VOp8::Ind { base: ib, .. } => f(ib),
-                    VOp8::Imm(_) => {}
+                    VOp8::Imm(_) | VOp8::GlobalLo { .. } | VOp8::GlobalHi { .. } => {}
                 }
             }
             Self::StoreInd16 { base, src, .. } => {
@@ -749,7 +783,7 @@ impl VmirInst {
                 match *rhs {
                     VOp8::VReg(v) => f(v),
                     VOp8::Ind { base: ib, .. } => f(ib),
-                    VOp8::Imm(_) => {}
+                    VOp8::Imm(_) | VOp8::GlobalLo { .. } | VOp8::GlobalHi { .. } => {}
                 }
             }
             Self::Add16 { lhs, rhs, .. }
@@ -761,7 +795,7 @@ impl VmirInst {
             Self::Bit { target, .. } => match *target {
                 VOp8::VReg(v) => f(v),
                 VOp8::Ind { base: ib, .. } => f(ib),
-                VOp8::Imm(_) => {}
+                VOp8::Imm(_) | VOp8::GlobalLo { .. } | VOp8::GlobalHi { .. } => {}
             },
             Self::PairJoin { hi, lo, .. } => {
                 f(*hi);
@@ -790,7 +824,9 @@ impl VmirInst {
             | Self::LoadFrame16 { .. }
             | Self::LoadMem8 { .. }
             | Self::LoadMem16 { .. }
+            | Self::RestoreAcc(_)
             | Self::Pop16(_)
+            | Self::RestoreWord(_)
             | Self::PushAf(_)
             | Self::PopAf(_)
             | Self::ClearCarry
@@ -839,7 +875,9 @@ impl VmirInst {
             | Self::Rla { dst, .. }
             | Self::Rra { dst, .. }
             | Self::PairJoin { dst, .. }
+            | Self::RestoreAcc(dst)
             | Self::Pop16(dst)
+            | Self::RestoreWord(dst)
             | Self::PortIn { dst, .. }
             | Self::PortInReg { dst, .. } => f(*dst),
             Self::Alu8 { dst: Some(d), .. } => f(*d),
@@ -866,7 +904,9 @@ impl VmirInst {
             | Self::StoreInd16 { .. }
             | Self::Bit { .. }
             | Self::BitRmwInd { .. }
+            | Self::SaveAcc(_)
             | Self::Push16(_)
+            | Self::SaveWord(_)
             | Self::PushByte8(_)
             | Self::PushAf(_)
             | Self::PopAf(_)
@@ -1232,6 +1272,25 @@ impl VmirFunction {
         mask
     }
 
+    /// Returns `true` when an allocated vreg of this function is defined in `mask`, ignoring
+    /// registers clobbered only inside calls or inline asm.
+    pub fn assigns_reg(&self, mask: RegMask) -> bool {
+        let mut hit = false;
+        let mut def = |v: VReg| {
+            hit |= self
+                .allocated
+                .get(&v)
+                .is_some_and(|loc| loc.mask().intersects(mask));
+        };
+        for bb in &self.blocks {
+            for inst in &bb.insts {
+                inst.for_each_def(&mut def);
+            }
+            bb.term.for_each_def(&mut def);
+        }
+        hit
+    }
+
     /// Rewrites abstract global symbol placeholders (`__aun_vmir_g{gid}`) into concrete RAM/ROM
     /// [`SymExpr`]s once *Uchiguri* has assigned final addresses.
     pub fn resolve_global_syms(&mut self, mut resolve: impl FnMut(u32, i16) -> SymExpr) {
@@ -1261,6 +1320,49 @@ impl VmirFunction {
                     | VmirInst::StoreMem16 { addr, .. } => rewrite_sym(addr),
                     _ => {}
                 }
+            }
+        }
+    }
+
+    /// Replaces [`VOp8::GlobalLo`]/[`VOp8::GlobalHi`] with the placed address. When the indexed
+    /// object does not cross a page, the carry into the high byte is known to be zero and
+    /// `adc a, hi; sub l` becomes a constant.
+    pub fn resolve_global_bytes(&mut self, mut addr_of: impl FnMut(u32) -> u16) {
+        const MAX_SUB_DIST: usize = 6;
+        for bb in &mut self.blocks {
+            let mut dead: Vec<usize> = Vec::new();
+            for ii in 0..bb.insts.len() {
+                let VmirInst::Alu8 { rhs, dst, .. } = &mut bb.insts[ii] else {
+                    continue;
+                };
+                match *rhs {
+                    VOp8::GlobalLo { gid, off, .. } => {
+                        *rhs = VOp8::Imm(addr_of(gid).wrapping_add_signed(off) as u8);
+                    }
+                    VOp8::GlobalHi { gid, off, max } => {
+                        let [hi, lo] = addr_of(gid).wrapping_add_signed(off).to_be_bytes();
+                        *rhs = VOp8::Imm(hi);
+                        let sum = *dst;
+                        if lo.checked_add(max).is_none() {
+                            continue;
+                        }
+                        let end = bb.insts.len().min(ii + 1 + MAX_SUB_DIST);
+                        let sub = bb.insts[ii + 1..end].iter_mut().find(|i| {
+                            matches!(i, VmirInst::Alu8 { op: AluOp8::Sub, lhs, .. }
+                                if Some(*lhs) == sum)
+                        });
+                        if let Some(i) = sub
+                            && let VmirInst::Alu8 { dst: Some(d), .. } = *i
+                        {
+                            *i = VmirInst::Const8 { dst: d, val: hi };
+                            dead.push(ii);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for ii in dead.into_iter().rev() {
+                bb.insts.remove(ii);
             }
         }
     }

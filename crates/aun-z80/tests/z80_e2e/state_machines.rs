@@ -401,13 +401,15 @@ static mut G_ARR: [u16; 4] = [0xEF01, 0xEF02, 0xEF03, 0xEF04];
 
 #[inline(never)]
 fn s3_bits(p: &mut [u16; 4], x: u8, y: u8, z: u8) -> u16 {
-    // Force Uchiguri local/scratch spills across an inner call so `s3_bits` writes
-    // into its own Uchiguri RAM frame (analogous to `ld (__aun_ram + 799), hl` with 0xEFxx).
+    // A dynamically indexed local array makes `s3_bits` write into its own Uchiguri RAM frame
+    // (analogous to `ld (__aun_ram + 799), hl` with 0xEFxx).
     let a: u16 = p[0] +% (x as u16);
     let b: u16 = p[1] +% (y as u16);
     let c: u16 = p[2] +% (z as u16);
     let d: u16 = p[3] +% a +% b;
-    s3_leaf(a, b, c, d)
+    let mut t: [u16; 4] = [a, b, c, d];
+    t[(x & 3u8)] = t[(x & 3u8)];
+    s3_leaf(t[0], t[1], t[2], t[3])
 }
 
 #[inline(never)]

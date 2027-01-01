@@ -490,11 +490,15 @@ pub fn main() -> u8 {
 
         let lnt_body = extract("read_lnt_triple");
         let seg_body = extract("sum_stole_segs");
-        // Both functions must share one base address into IX (and under Size the outliner may
-        // even share the base computation between the two functions, leaving 0 inline refs).
+        // Both functions must share one base address, indexed through IX or walked with HL (and
+        // under Size the outliner may even share the base computation between the two functions,
+        // leaving 0 inline refs).
+        let indexed = lnt_body.contains("(ix + 2)") && lnt_body.contains("(ix + 1)");
+        let walked =
+            lnt_body.matches("(hl)").count() == 3 && lnt_body.matches("inc hl").count() == 2;
         assert!(
-            lnt_body.contains("(ix + 2)") && lnt_body.contains("(ix + 1)"),
-            "issue #577 ({goal:?}): read_lnt_triple should use indexed displacements on shared base:\n{lnt_body}"
+            indexed || walked,
+            "issue #577 ({goal:?}): read_lnt_triple should step one shared base:\n{lnt_body}"
         );
         assert!(
             lnt_body.matches("LNT_INFO").count() <= 1,

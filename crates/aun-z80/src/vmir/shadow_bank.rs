@@ -325,7 +325,11 @@ fn is_sched_barrier(inst: &VmirInst) -> bool {
         VmirInst::Call { .. }
             | VmirInst::CallInd { .. }
             | VmirInst::InlineAsm { .. }
+            | VmirInst::SaveAcc(_)
+            | VmirInst::RestoreAcc(_)
             | VmirInst::Push16(_)
+            | VmirInst::SaveWord(_)
+            | VmirInst::RestoreWord(_)
             | VmirInst::PushByte8(_)
             | VmirInst::Pop16(_)
             | VmirInst::PushAf(_)

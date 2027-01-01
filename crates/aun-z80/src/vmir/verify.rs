@@ -151,7 +151,7 @@ fn check_vop8(
                 }
             }
         }
-        VOp8::Imm(_) => {}
+        VOp8::Imm(_) | VOp8::GlobalLo { .. } | VOp8::GlobalHi { .. } => {}
     }
 }
 
@@ -200,8 +200,20 @@ pub fn verify_vmir(func: &VmirFunction, check_allocated: bool) -> Result<(), Vec
             }
         });
 
+        let mut saves = Vec::new();
         for (ii, inst) in bb.insts.iter().enumerate() {
             let ctx = format!("bb{}:inst{ii}", bb.id.0);
+            match inst {
+                VmirInst::SaveAcc(_) => saves.push(VRegWidth::W8),
+                VmirInst::SaveWord(_) => saves.push(VRegWidth::W16),
+                VmirInst::RestoreAcc(_) if saves.pop() != Some(VRegWidth::W8) => {
+                    errs.push(format!("{}: {ctx}: mismatched stack restore", func.name));
+                }
+                VmirInst::RestoreWord(_) if saves.pop() != Some(VRegWidth::W16) => {
+                    errs.push(format!("{}: {ctx}: mismatched stack restore", func.name));
+                }
+                _ => {}
+            }
             if let Some(sid) = inst.referenced_frame_slot()
                 && sid.0 as usize >= n_slots
             {
@@ -213,6 +225,12 @@ pub fn verify_vmir(func: &VmirFunction, check_allocated: bool) -> Result<(), Vec
             verify_inst(func, check_allocated, inst, &ctx, &mut errs);
         }
 
+        if !saves.is_empty() {
+            errs.push(format!(
+                "{}: {:?}: unbalanced stack saves",
+                func.name, bb.id
+            ));
+        }
         verify_term(func, check_allocated, bb.id, &bb.term, &mut errs);
     }
 
@@ -357,13 +375,25 @@ fn verify_inst(
         | VmirInst::FrameAddr { dst, .. }
         | VmirInst::LoadFrame16 { dst, .. }
         | VmirInst::LoadMem16 { dst, .. }
-        | VmirInst::Pop16(dst) => {
+        | VmirInst::Pop16(dst)
+        | VmirInst::RestoreWord(dst) => {
             check_vreg(func, check_allocated, *dst, VRegWidth::W16, ctx, errs);
         }
         VmirInst::StoreFrame16 { src, .. }
         | VmirInst::StoreMem16 { src, .. }
-        | VmirInst::Push16(src) => {
+        | VmirInst::Push16(src)
+        | VmirInst::SaveWord(src) => {
             check_vreg(func, check_allocated, *src, VRegWidth::W16, ctx, errs);
+        }
+        VmirInst::SaveAcc(v) | VmirInst::RestoreAcc(v) => {
+            check_abi_pair(
+                func,
+                check_allocated,
+                (*v, PhysLoc::Reg8(PhysReg8::A)),
+                ctx,
+                "stack save",
+                errs,
+            );
         }
         VmirInst::PushByte8(src) => {
             check_vreg(func, check_allocated, *src, VRegWidth::W8, ctx, errs);

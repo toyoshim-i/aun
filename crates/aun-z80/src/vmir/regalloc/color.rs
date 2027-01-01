@@ -953,7 +953,7 @@ pub(super) fn color_graph(
                     VOp8::Ind { base, .. } => {
                         b_is_ind_base[uf.find(base.0 as usize)] = true;
                     }
-                    VOp8::Imm(_) => {}
+                    VOp8::Imm(_) | VOp8::GlobalLo { .. } | VOp8::GlobalHi { .. } => {}
                 },
                 VmirInst::Bit {
                     target: VOp8::Ind { base, .. },
@@ -987,7 +987,7 @@ pub(super) fn color_graph(
                         VOp8::Ind { base: ib, .. } => {
                             b_is_ind_base[uf.find(ib.0 as usize)] = true;
                         }
-                        VOp8::Imm(_) => {}
+                        VOp8::Imm(_) | VOp8::GlobalLo { .. } | VOp8::GlobalHi { .. } => {}
                     }
                 }
                 VmirInst::StoreInd16 { base, src, disp } => {

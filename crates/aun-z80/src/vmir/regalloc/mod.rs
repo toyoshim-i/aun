@@ -173,6 +173,7 @@ pub fn allocate_vregs(
             func.allocated = coloring;
             stats.eliminated_moves = eliminate_redundant_moves(func);
             promote::promote_private_spills(func, cfg.allowed_shadow_mask);
+            promote::stack_private_spills(func);
             stats.shadow_assigned = func
                 .allocated
                 .values()
@@ -185,7 +186,9 @@ pub fn allocate_vregs(
             } else {
                 func.save_ix = false;
             }
-            if !func.is_isr && cfg.save_iy_if_used && func.clobber_mask.contains(RegMask::IY) {
+            // Calls and inline asm that clobber IY report it through IPRA. Only a function that
+            // assigns IY itself owns the save, as in direct codegen (`can_use_iy_in_fn`).
+            if !func.is_isr && cfg.save_iy_if_used && func.assigns_reg(RegMask::IY) {
                 func.save_iy = true;
                 func.clobber_mask = RegMask(func.clobber_mask.0 & !RegMask::IY.0);
             } else {
@@ -818,7 +821,7 @@ fn try_offload_ptr_to_index_for_spill(
                     let bi_v = base.0 as usize;
                     is_deref_ptr[bi_v] = true;
                     deref_count[bi_v] = deref_count[bi_v].saturating_add(1);
-                    let delta = if matches!(src, VOp8::Imm(_)) { 9 } else { 12 };
+                    let delta = if src.is_imm() { 9 } else { 12 };
                     own_overhead[bi_v] = own_overhead[bi_v].saturating_add(delta * w);
                 }
                 VmirInst::Alu8 {
@@ -1108,7 +1111,11 @@ fn compute_caller_save_cost(
             VmirInst::Call { .. }
                 | VmirInst::CallInd { .. }
                 | VmirInst::InlineAsm { .. }
+                | VmirInst::SaveAcc(_)
+                | VmirInst::RestoreAcc(_)
                 | VmirInst::Push16(_)
+                | VmirInst::SaveWord(_)
+                | VmirInst::RestoreWord(_)
                 | VmirInst::PushByte8(_)
                 | VmirInst::Pop16(_)
                 | VmirInst::PushAf(_)

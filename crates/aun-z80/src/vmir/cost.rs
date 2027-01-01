@@ -1140,6 +1140,7 @@ pub(crate) fn run_vmir_wave_probing(
                     use_cmp_s16_helper,
                     swap_callee_clobbers: Some(wave_swap_clobbers),
                     static_global_addrs: static_global_addrs_ref,
+                    globals_placed_at_emission: !opts.relocatable_ram,
                 };
                 let compiled_opt = crate::vmir::isel::compile_mir_fn_via_vmir_with_opts(
                     program,
@@ -1412,6 +1413,7 @@ pub(crate) fn run_vmir_wave_probing(
                         use_cmp_s16_helper,
                         swap_callee_clobbers: Some(wave_swap_clobbers),
                         static_global_addrs: static_global_addrs_ref,
+                        globals_placed_at_emission: !opts.relocatable_ram,
                     };
                     let Ok(Some((main_compiled, _, _))) =
                         crate::vmir::isel::compile_mir_fn_via_vmir_with_opts(

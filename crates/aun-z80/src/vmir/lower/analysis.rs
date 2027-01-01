@@ -255,7 +255,11 @@ fn scan_flags_dead(
             | VmirInst::BitRmwInd { .. }
             | VmirInst::PairSplit { .. }
             | VmirInst::PairJoin { .. }
+            | VmirInst::SaveAcc(_)
+            | VmirInst::RestoreAcc(_)
             | VmirInst::Push16(_)
+            | VmirInst::SaveWord(_)
+            | VmirInst::RestoreWord(_)
             | VmirInst::PushByte8(_)
             | VmirInst::Pop16(_)
             | VmirInst::Exx
@@ -263,6 +267,8 @@ fn scan_flags_dead(
             | VmirInst::Di
             | VmirInst::Ei
             | VmirInst::Nop
+            | VmirInst::VolatileBegin
+            | VmirInst::VolatileEnd
             | VmirInst::PortIn { .. }
             | VmirInst::PortOut { .. }
             | VmirInst::PortOutReg { .. } => continue,
@@ -311,9 +317,25 @@ fn scan_flags_dead(
 /// Returns `true` when CPU flags are provably dead immediately after `bb.insts[ii]` (bounded
 /// $O(1)$ local scan tracking Carry vs S/Z/P independently, allowing `Const8(A, 0)` to lower to
 /// 1-byte/4T `xor a` across partial-flag sequences like `Add16; Rla; Sla`).
-pub(super) fn flags_dead_after(func: &VmirFunction, vcfg: &VmirCfg, bi: usize, ii: usize) -> bool {
+pub(in crate::vmir) fn flags_dead_after(
+    func: &VmirFunction,
+    vcfg: &VmirCfg,
+    bi: usize,
+    ii: usize,
+) -> bool {
     let mut budget = FLAG_MAX_SCAN;
     scan_flags_dead(func, vcfg, bi, ii + 1, FLAG_C | FLAG_SZP, 1, &mut budget)
+}
+
+/// Returns `true` when no instruction from `bb.insts[ii]` on reads the carry flag set before it.
+pub(in crate::vmir) fn carry_dead_before(
+    func: &VmirFunction,
+    vcfg: &VmirCfg,
+    bi: usize,
+    ii: usize,
+) -> bool {
+    let mut budget = 8 * FLAG_MAX_SCAN;
+    scan_flags_dead(func, vcfg, bi, ii, FLAG_C, 1, &mut budget)
 }
 
 /// Returns `true` when S/Z/P flags are provably dead immediately after `bb.insts[ii]` (even if

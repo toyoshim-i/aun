@@ -1575,6 +1575,27 @@ impl<'a> IselCtx<'a> {
         }
         if let ValBinding::GlobalAddr(gid, off) = *self.vals.get(&base)? {
             let g = self.program.globals.get(gid as usize)?;
+            // State-scoped globals are placed after code generation. Add the address bytewise:
+            // emission drops the carry when the object turns out to fit in one page, and even the
+            // full form needs no second register pair.
+            if self.globals_placed_at_emission && !g.in_rom && !g.is_extern {
+                let idx8 = self.materialize_index_lo8(index, is_u8_idx, insts)?;
+                let off8 = if elem_size > 1 {
+                    self.emit_mul_u8_const(idx8, elem_size as u8, insts)
+                } else {
+                    idx8
+                };
+                let max = max_off;
+                let a0 = self.emit_mov8_to(off8, RegClass::Acc8, insts);
+                let lo_a =
+                    self.emit_alu8_acc(AluOp8::Add, a0, VOp8::GlobalLo { gid, off, max }, insts);
+                let lo = self.emit_mov8_to(lo_a, RegClass::Gpr8, insts);
+                let sum =
+                    self.emit_alu8_acc(AluOp8::Adc, lo_a, VOp8::GlobalHi { gid, off, max }, insts);
+                let hi_a = self.emit_alu8_acc(AluOp8::Sub, sum, VOp8::VReg(lo), insts);
+                let hi = self.emit_mov8_to(hi_a, RegClass::Gpr8, insts);
+                return Some(Some(self.sp_pair_join(hi, lo, insts)));
+            }
             let guaranteed_aligned = !g.is_extern
                 && (g.in_rom
                     || (g.fixed_addr.is_none() && g.space.is_some() && g.owner_state.is_none()))

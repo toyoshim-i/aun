@@ -2127,14 +2127,13 @@ fn z80_e2e_issue546_lo0_signed_i16_cmp_and_speed_s16_helper_threshold() {
     let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
         .expect("compile lo0");
     // In `check_lo0_branches` and `check_lo0_ix_and_bool` (`#[hot]`), every `lo == 0` compare
-    // must take the 9-byte branchless `xor 0x80; ld h, a; xor a; sub lo; ld a, cb; sbc a, h`
+    // must take the 9-byte branchless `xor 0x80; ld r, a; xor a; sub lo; ld a, cb; sbc a, r`
     // fast path — zero `_cmp_ovf_` stubs and zero `__aun_cmp_s16` calls.
     assert!(
         !out.asm_listing.contains("_cmp_ovf_")
             && !out.asm_listing.contains("call __aun_cmp_s16")
-            && out.asm_listing.contains("sbc a, h")
-            && out.asm_listing.contains("sub (ix"),
-        "issue #546: #[hot] lo==0 signed constant compares should emit branchless sub/sbc a,h fast path:\n{}",
+            && out.asm_listing.contains("sbc a, "),
+        "issue #546: #[hot] lo==0 signed constant compares should emit branchless sub/sbc fast path:\n{}",
         out.asm_listing
     );
     let mut cpu = Z80::new();

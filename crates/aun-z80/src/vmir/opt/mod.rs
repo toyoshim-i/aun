@@ -13,7 +13,11 @@
 
 mod byte_chain;
 mod cfg;
+mod fields;
+mod local;
+mod pointer;
 mod schedule;
+mod sink;
 
 use super::*;
 use std::collections::HashMap;
@@ -23,7 +27,10 @@ pub fn optimize_vmir_pre_alloc(func: &mut VmirFunction, size_mode: bool) {
     if func.blocks.is_empty() {
         return;
     }
+    fields::promote_private_frame_fields(func);
+    local::step_in_place(func);
     fold_pair_join_split(func);
+    local::share_pair_splits(func);
     propagate_single_def_copies(func);
     collapse_local_single_use_moves(func);
     schedule::collapse_local_inplace_rmw_brackets(func);
@@ -35,9 +42,19 @@ pub fn optimize_vmir_pre_alloc(func: &mut VmirFunction, size_mode: bool) {
     schedule::fold_ptr_store_ind8_copy(func);
     schedule::schedule_jump_preheader_defs(func);
     fold_mem_bit_ops(func);
+    local::fold_static_bit_rmw(func);
+    local::hoist_common_arm_prefix(func);
+    cfg::hoist_const_arm(func);
+    local::reload_params_at_copies(func);
     canonicalize_add16_const_rhs(func);
     hoist_loop_invariant_const16(func);
+    pointer::fold_shared_disp_into_base(func);
+    pointer::fold_shared_disp_into_global_bytes(func);
+    pointer::walk_fields_with_cursor(func);
+    pointer::share_static_pointer(func);
     byte_chain::chain_consecutive_static_byte_ops(func, size_mode);
+    sink::sink_defs_to_first_use(func);
+    local::raise_last_use_stores(func);
 }
 
 /// Folds intra-block `PairJoin { dst: p, hi, lo }` followed (within `<= 4` insts, optionally via
@@ -1189,14 +1206,7 @@ fn fold_mem_bit_ops(func: &mut VmirFunction) {
                                 },
                             }],
                         );
-                        tighten.push((
-                            pl.base,
-                            if pl.disp != 0 {
-                                RegClass::Index16
-                            } else {
-                                RegClass::Ptr16
-                            },
-                        ));
+                        tighten.push((pl.base, RegClass::Ptr16));
                     }
                 }
                 VmirInst::Set { bit, dst, src } | VmirInst::Res { bit, dst, src }
@@ -1239,14 +1249,7 @@ fn fold_mem_bit_ops(func: &mut VmirFunction) {
                                 disp,
                             }],
                         );
-                        tighten.push((
-                            base,
-                            if disp != 0 {
-                                RegClass::Index16
-                            } else {
-                                RegClass::Ptr16
-                            },
-                        ));
+                        tighten.push((base, RegClass::Ptr16));
                     }
                 }
                 _ => {}
@@ -1833,7 +1836,7 @@ fn rewrite_vreg_uses_in_inst(inst: &mut VmirInst, repl: &HashMap<VReg, VReg>) {
     let rop = |op: &mut VOp8| match op {
         VOp8::VReg(v) => ru(v),
         VOp8::Ind { base, .. } => ru(base),
-        VOp8::Imm(_) => {}
+        VOp8::Imm(_) | VOp8::GlobalLo { .. } | VOp8::GlobalHi { .. } => {}
     };
     match inst {
         VmirInst::Mov8 { src, .. }
@@ -1857,6 +1860,7 @@ fn rewrite_vreg_uses_in_inst(inst: &mut VmirInst, repl: &HashMap<VReg, VReg>) {
         | VmirInst::Rra { src, .. }
         | VmirInst::PairSplit { src, .. }
         | VmirInst::Push16(src)
+        | VmirInst::SaveWord(src)
         | VmirInst::PushByte8(src)
         | VmirInst::PortOut { src, .. } => ru(src),
         VmirInst::PortInReg { port, .. } => ru(port),
@@ -2319,5 +2323,7 @@ fn hoist_loop_invariant_const16(func: &mut VmirFunction) {
     }
 }
 
+#[cfg(test)]
+mod pointer_tests;
 #[cfg(test)]
 mod tests;

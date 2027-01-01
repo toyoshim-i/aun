@@ -12,7 +12,7 @@ fn find_branch_sub_reuse(
 ) -> Option<(usize, usize, VReg)> {
     let dy_vreg = match dy_op {
         VOp8::VReg(v) => Some(v),
-        VOp8::Imm(_) => None,
+        VOp8::Imm(_) | VOp8::GlobalLo { .. } | VOp8::GlobalHi { .. } => None,
         VOp8::Ind { .. } => return None,
     };
     let mut in_volatile = 0usize;
@@ -94,7 +94,9 @@ pub(super) fn fold_cmp_sub_carry_branch(func: &mut VmirFunction) {
         lt_bi: usize,
         lt_mov_idx: usize,
         lt_sub_idx: usize,
+        lt_in: VReg,
         lt_out: VReg,
+        lt_neg: bool,
         ge_bi: usize,
         ge_mov_idx: usize,
         ge_sub_idx: usize,
@@ -168,9 +170,19 @@ pub(super) fn fold_cmp_sub_carry_branch(func: &mut VmirFunction) {
         if dy_op == VOp8::VReg(r_err) {
             continue;
         }
-        let Some((lt_mov_idx, lt_sub_idx, lt_out)) =
-            find_branch_sub_reuse(&func.blocks[lt_bi], r_err, dy_op, &uses)
-        else {
+        // The smaller-operand arm may also subtract the other way round (`|err - dy|`).
+        let lt = &func.blocks[lt_bi];
+        let (found, lt_neg) = match (find_branch_sub_reuse(lt, r_err, dy_op, &uses), dy_op) {
+            (None, VOp8::VReg(dy)) => (
+                find_branch_sub_reuse(lt, dy, VOp8::VReg(r_err), &uses),
+                true,
+            ),
+            (same_way, _) => (same_way, false),
+        };
+        let Some((lt_mov_idx, lt_sub_idx, lt_out)) = found else {
+            continue;
+        };
+        let VmirInst::Mov8 { dst: lt_in, .. } = lt.insts[lt_mov_idx] else {
             continue;
         };
         let Some((ge_mov_idx, ge_sub_idx, ge_out)) =
@@ -186,7 +198,9 @@ pub(super) fn fold_cmp_sub_carry_branch(func: &mut VmirFunction) {
             lt_bi,
             lt_mov_idx,
             lt_sub_idx,
+            lt_in,
             lt_out,
+            lt_neg,
             ge_bi,
             ge_mov_idx,
             ge_sub_idx,
@@ -208,16 +222,102 @@ pub(super) fn fold_cmp_sub_carry_branch(func: &mut VmirFunction) {
             src: a_diff,
         });
 
-        func.blocks[m.lt_bi].insts[m.lt_sub_idx] = VmirInst::Mov8 {
-            dst: m.lt_out,
-            src: v_diff,
+        func.blocks[m.lt_bi].insts[m.lt_sub_idx] = if m.lt_neg {
+            func.blocks[m.lt_bi].insts[m.lt_mov_idx] = VmirInst::Mov8 {
+                dst: m.lt_in,
+                src: v_diff,
+            };
+            VmirInst::Neg {
+                dst: m.lt_out,
+                src: m.lt_in,
+            }
+        } else {
+            VmirInst::Mov8 {
+                dst: m.lt_out,
+                src: v_diff,
+            }
         };
-        func.blocks[m.lt_bi].insts.remove(m.lt_mov_idx);
+        if !m.lt_neg {
+            func.blocks[m.lt_bi].insts.remove(m.lt_mov_idx);
+        }
 
         func.blocks[m.ge_bi].insts[m.ge_sub_idx] = VmirInst::Mov8 {
             dst: m.ge_out,
             src: v_diff,
         };
         func.blocks[m.ge_bi].insts.remove(m.ge_mov_idx);
+    }
+}
+
+/// Runs an arm that only loads constants above its branch, `x = a; if c { x = b }`, when the
+/// other arm does not need the old values. The branch then skips straight to the join.
+pub(super) fn hoist_const_arm(func: &mut VmirFunction) {
+    const MAX_CONSTS: usize = 2;
+    let vcfg = super::super::liveness::VmirCfg::build(func);
+    let live = super::super::liveness::VmirLiveness::compute(func, &vcfg);
+    let mut moved = vec![false; func.blocks.len()];
+    for bi in 0..func.blocks.len() {
+        let VmirTerm::CondJump {
+            cond,
+            then_bb,
+            else_bb,
+        } = func.blocks[bi].term
+        else {
+            continue;
+        };
+        for (arm, other) in [(then_bb, else_bb), (else_bb, then_bb)] {
+            let (Some(&ai), Some(&oi)) = (vcfg.block_idx.get(&arm), vcfg.block_idx.get(&other))
+            else {
+                continue;
+            };
+            if ai == oi || ai == bi || oi == bi || moved[oi] || vcfg.preds[ai].len() != 1 {
+                continue;
+            }
+            let VmirTerm::Jump(join) = func.blocks[ai].term else {
+                continue;
+            };
+            let insts = &func.blocks[ai].insts;
+            // `x = y` in the other arm coalesces to nothing, which only works while the constant
+            // is not already in `x`.
+            let other_copies = |x: VReg| {
+                func.blocks[oi].insts.iter().any(|i| {
+                    matches!(*i, VmirInst::Mov8 { dst, src } | VmirInst::Mov16 { dst, src }
+                        if dst == x && !live.live_out[oi].contains(src.0 as usize))
+                })
+            };
+            let consts_only = (1..=MAX_CONSTS).contains(&insts.len())
+                && insts.iter().all(|i| match i {
+                    VmirInst::Const8 { dst, .. } | VmirInst::Const16 { dst, .. } => {
+                        !live.live_in[oi].contains(dst.0 as usize) && !other_copies(*dst)
+                    }
+                    _ => false,
+                });
+            // A loop preheader has nothing to rejoin; moving it only splits up the loop body.
+            let rejoins = vcfg.block_idx.get(&join).is_some_and(|&ji| {
+                vcfg.preds[ji]
+                    .iter()
+                    .any(|&p| p != ai && !dominates_bb(&vcfg, ji, p))
+            });
+            if !consts_only || join == arm || !rejoins {
+                continue;
+            }
+            let insts = std::mem::take(&mut func.blocks[ai].insts);
+            func.blocks[bi].insts.extend(insts);
+            func.blocks[bi].term = if arm == then_bb {
+                VmirTerm::CondJump {
+                    cond,
+                    then_bb: join,
+                    else_bb,
+                }
+            } else {
+                VmirTerm::CondJump {
+                    cond,
+                    then_bb,
+                    else_bb: join,
+                }
+            };
+            moved[ai] = true;
+            break;
+        }
     }
 }

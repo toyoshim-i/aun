@@ -1,6 +1,9 @@
 //! Recover registers left idle after constrained operands have been split.
 use super::*;
 use crate::vmir::liveness::BitSet;
+use crate::vmir::lower::flags_dead_after;
+
+const MAX_STACK_SPILLS: usize = 64;
 
 /// A register that nothing touches while a private spill is live can hold it. Only
 /// replace whole-slot accesses whose endpoints support ordinary main-bank moves.
@@ -102,6 +105,114 @@ pub(super) fn promote_private_spills(f: &mut VmirFunction, allowed: RegMask) {
             VmirInst::LoadFrame8 { dst, .. } => VmirInst::Mov8 { dst, src: v },
             _ => unreachable!(),
         };
+    }
+}
+
+/// Keeps a private spill that is written once and read back once in the same block on the
+/// hardware stack, where a word costs 21T/2B instead of 32-40T/6-8B through its frame slot.
+pub(super) fn stack_private_spills(f: &mut VmirFunction) {
+    if f.frame_slots.is_empty() {
+        return;
+    }
+    let mut eligible: Vec<_> = f
+        .frame_slots
+        .iter()
+        .map(|s| !s.addr_taken && matches!(s.kind, FrameSlotKind::Spill))
+        .collect();
+    for &loc in f.allocated.values() {
+        if let PhysLoc::Frame(s) = loc {
+            eligible[s.0 as usize] = false;
+        }
+    }
+    // (stores, loads, block, store index, load index)
+    let mut sites = vec![(0u32, 0u32, 0usize, 0usize, 0usize); eligible.len()];
+    for (bi, bb) in f.blocks.iter().enumerate() {
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            let Some(slot) = inst.referenced_frame_slot() else {
+                continue;
+            };
+            let k = slot.0 as usize;
+            let site = &mut sites[k];
+            match *inst {
+                VmirInst::StoreFrame16 { offset: 0, .. } if f.frame_slots[k].size == 2 => {
+                    (site.0, site.2, site.3) = (site.0 + 1, bi, ii);
+                }
+                VmirInst::StoreFrame8 { offset: 0, .. } if f.frame_slots[k].size == 1 => {
+                    (site.0, site.2, site.3) = (site.0 + 1, bi, ii);
+                }
+                VmirInst::LoadFrame16 { offset: 0, .. }
+                | VmirInst::LoadFrame8 { offset: 0, .. } => {
+                    eligible[k] &= site.2 == bi;
+                    (site.1, site.4) = (site.1 + 1, ii);
+                }
+                _ => eligible[k] = false,
+            }
+        }
+    }
+    let mut spans: Vec<_> = sites
+        .iter()
+        .enumerate()
+        .filter(|&(k, s)| eligible[k] && s.0 == 1 && s.1 == 1 && s.3 < s.4)
+        .map(|(_, &(_, _, bi, st, ld))| (ld - st, bi, st, ld))
+        .collect();
+    spans.sort_unstable();
+    spans.truncate(MAX_STACK_SPILLS);
+    if spans.is_empty() {
+        return;
+    }
+    let vcfg = VmirCfg::build(f);
+    let mut taken: Vec<(usize, usize, usize)> = Vec::new();
+    for (_, bi, st, ld) in spans {
+        let bb = &f.blocks[bi];
+        let crosses = taken.iter().any(|&(b, s, l)| {
+            b == bi && st < l && s < ld && !(st < s && l < ld) && !(s < st && ld < l)
+        });
+        let stack_busy = bb.insts.iter().any(|i| {
+            matches!(
+                i,
+                VmirInst::Push16(_) | VmirInst::PushByte8(_) | VmirInst::Pop16(_)
+            )
+        }) || bb.insts[st..ld].iter().any(|i| match i {
+            VmirInst::Exx | VmirInst::ExAf => true,
+            VmirInst::InlineAsm { template, .. } => template.to_ascii_lowercase().contains("sp"),
+            _ => false,
+        });
+        // A nested `push af` must lie entirely inside or outside the span.
+        let mut depth = 0i32;
+        let mut balanced = true;
+        for i in &bb.insts[st + 1..ld] {
+            match i {
+                VmirInst::PushAf(_) => depth += 1,
+                VmirInst::PopAf(_) => depth -= 1,
+                _ => {}
+            }
+            balanced &= depth >= 0;
+        }
+        if crosses || stack_busy || !balanced || depth != 0 {
+            continue;
+        }
+        let main = |v: VReg| {
+            f.allocated
+                .get(&v)
+                .is_some_and(|l| !l.mask().intersects(RegMask::SHADOW_ALL))
+        };
+        let in_a = |v: VReg| f.allocated.get(&v) == Some(&PhysLoc::Reg8(PhysReg8::A));
+        let (save, restore) = match (&bb.insts[st], &bb.insts[ld]) {
+            (&VmirInst::StoreFrame16 { src, .. }, &VmirInst::LoadFrame16 { dst, .. })
+                if main(src) && main(dst) =>
+            {
+                (VmirInst::SaveWord(src), VmirInst::RestoreWord(dst))
+            }
+            (&VmirInst::StoreFrame8 { src, .. }, &VmirInst::LoadFrame8 { dst, .. })
+                if in_a(src) && in_a(dst) && flags_dead_after(f, &vcfg, bi, ld) =>
+            {
+                (VmirInst::SaveAcc(src), VmirInst::RestoreAcc(dst))
+            }
+            _ => continue,
+        };
+        taken.push((bi, st, ld));
+        f.blocks[bi].insts[st] = save;
+        f.blocks[bi].insts[ld] = restore;
     }
 }
 
@@ -282,4 +393,45 @@ fn a_register_clobbered_only_outside_the_live_range_can_hold_a_spill() {
         promote_private_spills(&mut f, RegMask::NONE);
         assert_eq!(f.live_frame_slots().is_empty(), promoted);
     }
+}
+
+#[test]
+fn one_store_one_load_spills_use_the_stack_unless_they_cross_or_asm_moves_sp() {
+    let asm = |template: &str| VmirInst::InlineAsm {
+        template: template.into(),
+        uses: vec![],
+        defs: vec![],
+        clobbers: RegMask::HL,
+    };
+    let build = |template: &str, crossing: bool| {
+        let mut f = VmirFunction::new(0, "save", "save");
+        let v = f.new_vreg(RegClass::Hl16);
+        f.allocated.insert(v, PhysLoc::Reg16(PhysReg16::HL));
+        let [s, t] = [0, 1].map(|_| f.new_frame_slot(2, FrameSlotKind::Spill, "tmp", false));
+        let st = |slot| VmirInst::StoreFrame16 {
+            slot,
+            offset: 0,
+            src: v,
+        };
+        let ld = |slot| VmirInst::LoadFrame16 {
+            slot,
+            offset: 0,
+            dst: v,
+        };
+        let (first, second) = if crossing { (s, t) } else { (t, s) };
+        f.blocks.push(VmirBlock {
+            id: VBlockId(0),
+            label: None,
+            insts: vec![st(s), st(t), asm(template), ld(first), ld(second)],
+            term: VmirTerm::Ret {
+                cond: None,
+                vals: vec![],
+            },
+        });
+        stack_private_spills(&mut f);
+        f.live_frame_slots().len()
+    };
+    assert_eq!(build("ld hl, 0", false), 0);
+    assert_eq!(build("ld hl, 0", true), 1);
+    assert_eq!(build("ld (0x8000), sp", false), 2);
 }

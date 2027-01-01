@@ -709,10 +709,16 @@ impl<'a> IselCtx<'a> {
                 continue;
             }
             let p_local = callee.locals.get(pi)?;
-            if is_scalar_32(self.program, &p_local.ty) {
-                if pi == 0 {
-                    continue;
-                }
+            let wide = is_scalar_32(self.program, &p_local.ty);
+            let in_reg = if wide {
+                pi == 0
+            } else {
+                abi_param_loc(self.program, callee, callee_fa, pi).is_some()
+            };
+            if in_reg || crate::analysis::ignores_ram_param(self.program, callee, p_local.id) {
+                continue;
+            }
+            if wide {
                 let (lo, hi) = self.materialize_pair32(av, insts)?;
                 let sym = format!("__aun_vmir_p{}_{}", callee.id, p_local.id);
                 insts.push(VmirInst::StoreMem16 {
@@ -723,7 +729,7 @@ impl<'a> IselCtx<'a> {
                     addr: SymExpr::SymOffset(sym, 2),
                     src: hi,
                 });
-            } else if abi_param_loc(self.program, callee, callee_fa, pi).is_none() {
+            } else {
                 let pw = is_scalar_1_or_2(self.program, &p_local.ty)?;
                 let addr = SymExpr::Sym(format!("__aun_vmir_p{}_{}", callee.id, p_local.id));
                 match pw {

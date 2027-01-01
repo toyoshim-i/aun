@@ -122,6 +122,7 @@ fn forwards_short_window_store_to_load_and_kills_dead_frame_store() {
     let mut f = VmirFunction::new(0, "fwd_demo", "fwd_demo");
     let s0 = f.new_frame_slot(1, FrameSlotKind::Local(0), "s0", false);
     let [v_in, v_in2, v_ld] = std::array::from_fn(|_| f.new_vreg(RegClass::Acc8));
+    let v_addr = f.new_vreg(RegClass::Any16);
     f.blocks.push(mk_bb(
         0,
         vec![
@@ -134,10 +135,19 @@ fn forwards_short_window_store_to_load_and_kills_dead_frame_store() {
                 slot: s0,
                 offset: 0,
             },
+            // The address escapes, so the slot has to stay in memory.
+            VmirInst::FrameAddr {
+                dst: v_addr,
+                slot: s0,
+                offset: 0,
+            },
         ],
         VmirTerm::Ret {
             cond: None,
-            vals: vec![(v_ld, PhysLoc::Reg8(PhysReg8::A))],
+            vals: vec![
+                (v_ld, PhysLoc::Reg8(PhysReg8::A)),
+                (v_addr, PhysLoc::Reg16(PhysReg16::HL)),
+            ],
         },
     ));
     optimize_vmir_pre_alloc(&mut f, false);
@@ -482,7 +492,13 @@ fn folds_pair_join_split_ping_pong_frame_relay_and_hl_rhs_add16() {
     let mut f2 = VmirFunction::new(0, "relay", "relay");
     let s1 = f2.new_frame_slot(2, FrameSlotKind::Local(0), "s1", false);
     let s2 = f2.new_frame_slot(2, FrameSlotKind::Local(1), "s2", false);
-    let [r1, r2, y] = std::array::from_fn(|_| f2.new_vreg(RegClass::Any16));
+    let [r1, r2, y, addr] = std::array::from_fn(|_| f2.new_vreg(RegClass::Any16));
+    // The address of `s2` escapes, so its store must stay.
+    let s2_addr = VmirInst::FrameAddr {
+        dst: addr,
+        slot: s2,
+        offset: 0,
+    };
     f2.blocks.push(mk_bb(
         0,
         vec![
@@ -504,8 +520,12 @@ fn folds_pair_join_split_ping_pong_frame_relay_and_hl_rhs_add16() {
                 offset: 0,
                 src: y,
             },
+            s2_addr.clone(),
         ],
-        ret_void(),
+        VmirTerm::Ret {
+            cond: None,
+            vals: vec![(addr, PhysLoc::Reg16(PhysReg16::HL))],
+        },
     ));
     optimize_vmir_pre_alloc(&mut f2, false);
     assert_eq!(
@@ -516,7 +536,8 @@ fn folds_pair_join_split_ping_pong_frame_relay_and_hl_rhs_add16() {
                 slot: s2,
                 offset: 0,
                 src: r1
-            }
+            },
+            s2_addr,
         ]
     );
 

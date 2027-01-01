@@ -11,7 +11,7 @@
 use super::*;
 use std::collections::HashMap;
 
-fn rewrite_vreg_def_in_inst(inst: &mut VmirInst, from: VReg, to: VReg) {
+pub(super) fn rewrite_vreg_def_in_inst(inst: &mut VmirInst, from: VReg, to: VReg) {
     let rd = |v: &mut VReg| {
         if *v == from {
             *v = to;
@@ -47,6 +47,7 @@ fn rewrite_vreg_def_in_inst(inst: &mut VmirInst, from: VReg, to: VReg) {
         | VmirInst::Rra { dst, .. }
         | VmirInst::PairJoin { dst, .. }
         | VmirInst::Pop16(dst)
+        | VmirInst::RestoreWord(dst)
         | VmirInst::PortIn { dst, .. }
         | VmirInst::PortInReg { dst, .. } => rd(dst),
         VmirInst::Alu8 { dst: Some(dst), .. } => rd(dst),

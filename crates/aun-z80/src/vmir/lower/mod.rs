@@ -5,9 +5,10 @@ mod analysis;
 mod frame;
 mod frame_base;
 
+pub(super) use self::analysis::{carry_dead_before, flags_dead_after};
 use self::analysis::{
     compute_block_entry_banks, compute_block_live_across_masks, compute_phys_reg_liveness,
-    compute_vmir_emit_order, flags_dead_after, szp_flags_dead_after, vmir_call_uses_annot,
+    compute_vmir_emit_order, szp_flags_dead_after, vmir_call_uses_annot,
 };
 use self::frame::{
     emit_fixed_stack_prologue, emit_ix_fast_entry_wrapper, fn_must_preserve_iy,
@@ -60,6 +61,10 @@ fn op8_of(func: &VmirFunction, op: VOp8) -> Result<Op8, String> {
     match op {
         VOp8::VReg(v) => Ok(Op8::Reg(reg8_of(func, v)?)),
         VOp8::Imm(b) => Ok(Op8::Imm(b)),
+        VOp8::GlobalLo { .. } | VOp8::GlobalHi { .. } => Err(format!(
+            "{}: global address byte was not resolved before emission",
+            func.name
+        )),
         VOp8::Ind { base, disp } => match reg16_of(func, base)? {
             PhysReg16::HL | PhysReg16::HLAlt => {
                 if disp != 0 {
@@ -248,6 +253,7 @@ pub(crate) fn emit_vmir_compiled_fn_with_ctx(
         resolved
             .resolve_stage_syms(|off| uchiguri_addr_to_sym(stage_base.wrapping_add(off as u16)));
     }
+    resolved.resolve_global_bytes(|gid| layout.global_addrs.get(&gid).copied().unwrap_or(0));
     resolved.resolve_global_syms(|gid, off| {
         if let Some(g) = program.globals.get(gid as usize) {
             if g.in_rom || g.is_extern {
@@ -1431,7 +1437,7 @@ fn lower_inst(
                 line.annotations.stack_args = true;
             }
         }
-        VmirInst::Push16(v) => {
+        VmirInst::Push16(v) | VmirInst::SaveWord(v) => {
             let r = reg16_of(func, *v)?.base_lir();
             asm.emit_instruction(LirInst::Push(r)).unwrap();
         }
@@ -1443,12 +1449,16 @@ fn lower_inst(
             asm.emit_instruction(LirInst::Push(Reg16::AF)).unwrap();
             asm.emit_instruction(LirInst::Inc16(Reg16::SP)).unwrap();
         }
-        VmirInst::Pop16(v) => {
+        VmirInst::Pop16(v) | VmirInst::RestoreWord(v) => {
             let r = reg16_of(func, *v)?.base_lir();
             asm.emit_instruction(LirInst::Pop(r)).unwrap();
         }
-        VmirInst::PushAf(_) => asm.emit_instruction(LirInst::Push(Reg16::AF)).unwrap(),
-        VmirInst::PopAf(_) => asm.emit_instruction(LirInst::Pop(Reg16::AF)).unwrap(),
+        VmirInst::PushAf(_) | VmirInst::SaveAcc(_) => {
+            asm.emit_instruction(LirInst::Push(Reg16::AF)).unwrap()
+        }
+        VmirInst::PopAf(_) | VmirInst::RestoreAcc(_) => {
+            asm.emit_instruction(LirInst::Pop(Reg16::AF)).unwrap()
+        }
         VmirInst::ClearCarry => asm
             .emit_instruction(LirInst::Alu8 {
                 op: AluOp8::Or,

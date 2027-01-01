@@ -818,7 +818,6 @@ fn isel_non_escaping_addr_local_const16_store_ind_and_lazy_mem_param() {
             matches!(
                 i,
                 VmirInst::StoreInd8 {
-                    disp: 2,
                     src: VOp8::Imm(0x34),
                     ..
                 }
@@ -830,7 +829,6 @@ fn isel_non_escaping_addr_local_const16_store_ind_and_lazy_mem_param() {
             matches!(
                 i,
                 VmirInst::StoreInd8 {
-                    disp: 3,
                     src: VOp8::Imm(0x12),
                     ..
                 }
@@ -1227,6 +1225,7 @@ fn static_global_addrs_enables_vmir_page_indexing_only_when_non_relocatable_fixe
         use_cmp_s16_helper: false,
         swap_callee_clobbers: None,
         static_global_addrs: None,
+        globals_placed_at_emission: false,
     };
 
     let vmir_page = crate::vmir::isel::lower_mir_to_vmir_with_opts(

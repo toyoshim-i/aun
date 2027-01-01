@@ -9,6 +9,7 @@ pub(crate) use byte_copy::detect_byte_copy_loops;
 mod globals;
 mod ix;
 mod iy;
+mod params;
 mod remat_info;
 
 #[cfg(test)]
@@ -18,6 +19,7 @@ pub(crate) use byte_copy::*;
 pub(crate) use globals::*;
 use ix::*;
 use iy::*;
+pub(crate) use params::ignores_ram_param;
 pub(crate) use remat_info::*;
 
 use crate::regalloc::{self, FnRegAlloc, RegLoc, RegMask};
