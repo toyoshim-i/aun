@@ -1209,3 +1209,55 @@ fn trim_unused_call_caller_saves_clears_unneeded_pair_and_restores_clobbers() {
     f.allocated = coloring;
     super::super::super::verify::verify_vmir(&f, true).expect("verify_vmir after trim");
 }
+
+#[test]
+fn bytes_parked_together_take_the_halves_of_one_pair() {
+    let mut f = VmirFunction::new(0, "halves", "halves");
+    let [b, e, v] = std::array::from_fn(|_| f.new_vreg(RegClass::Gpr8));
+    f.entry_params = vec![
+        (b, PhysLoc::Reg8(PhysReg8::B)),
+        (e, PhysLoc::Reg8(PhysReg8::E)),
+    ];
+    f.blocks = vec![VmirBlock {
+        id: VBlockId(0),
+        label: None,
+        insts: vec![
+            VmirInst::Mov8 { dst: v, src: e },
+            VmirInst::SaveByte(b),
+            VmirInst::SaveByte(v),
+            VmirInst::RestoreByte(v),
+            VmirInst::RestoreByte(b),
+        ],
+        term: VmirTerm::Ret {
+            cond: None,
+            vals: vec![
+                (b, PhysLoc::Reg8(PhysReg8::B)),
+                (v, PhysLoc::Reg8(PhysReg8::C)),
+            ],
+        },
+    }];
+    let mut cfg = RegAllocConfig::main_only(true, false);
+    cfg.strategy.coalesce = false;
+    allocate_vregs(&mut f, &cfg).unwrap();
+    let saved: Vec<_> = f.blocks[0]
+        .insts
+        .iter()
+        .filter_map(|i| match i {
+            VmirInst::SaveByte(v) => f.allocated.get(v).copied(),
+            _ => None,
+        })
+        .collect();
+    let halves = [PhysReg8::B, PhysReg8::C].map(PhysLoc::Reg8);
+    assert_eq!(saved, halves, "{:#?}", f.blocks[0].insts);
+}
+
+#[test]
+fn a_parked_value_can_get_a_ram_home_with_and_without_saved_pairs() {
+    let mut cfg = RegAllocConfig::main_only(true, false);
+    let tried = |c: &RegAllocConfig| (c.strategy.never_park[0], c.strategy.caller_save);
+    let v = VReg(3);
+    let next: Vec<_> = cfg.unparked(v).iter().map(tried).collect();
+    assert_eq!(next, [(Some(v), true), (Some(v), false)]);
+    cfg.strategy.never_park.fill(Some(v));
+    assert!(cfg.unparked(VReg(7)).is_empty());
+}

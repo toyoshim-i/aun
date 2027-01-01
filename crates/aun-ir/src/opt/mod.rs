@@ -5,6 +5,7 @@ mod bcd;
 mod bitwise;
 mod const_init_ldir;
 mod global_remat;
+pub(crate) use global_remat::load_globals_after_calls;
 mod memory;
 mod narrow_pack;
 mod program_dce;

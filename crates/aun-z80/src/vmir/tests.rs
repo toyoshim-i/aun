@@ -1515,3 +1515,28 @@ fn vmir_weighted_cfg_entry_state_keeps_mixed_alt_loop_entry_in_alt() {
         f.blocks[1].insts
     );
 }
+
+#[test]
+fn an_escaping_slot_that_nothing_mentions_takes_no_ram() {
+    let mut f = VmirFunction::new(0, "gaps", "gaps");
+    let slots =
+        ["a", "gone", "b"].map(|name| f.new_frame_slot(5, FrameSlotKind::Spill, name, true));
+    let ptr = f.new_vreg(RegClass::Gpr16);
+    let addr_of = |slot| VmirInst::FrameAddr {
+        dst: ptr,
+        slot,
+        offset: 0,
+    };
+    f.blocks = vec![VmirBlock {
+        id: VBlockId(0),
+        label: None,
+        insts: vec![addr_of(slots[0]), addr_of(slots[2])],
+        term: VmirTerm::Ret {
+            cond: None,
+            vals: vec![],
+        },
+    }];
+    let (offsets, bytes) = liveness::pack_live_frame_slots(&f);
+    assert_eq!((offsets[&slots[2]], bytes), (5, 10));
+    assert!(!offsets.contains_key(&slots[1]));
+}

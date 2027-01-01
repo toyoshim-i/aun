@@ -177,10 +177,39 @@ pub(super) fn sink_defs_to_first_use(func: &mut VmirFunction) {
                     j -= 1;
                 }
             }
+            // `xor a` is only possible where no flags are waiting to be read.
+            if matches!(insts[i], VmirInst::Const8 { val: 0, .. })
+                && is_acc_class_opt(func.vregs[dst.0 as usize].class)
+            {
+                let branches = matches!(
+                    func.blocks[bi].term,
+                    VmirTerm::CondJump { .. } | VmirTerm::Ret { cond: Some(_), .. }
+                );
+                j = above_waiting_flags(&insts, branches, i + 1, j);
+            }
             insts[i..j].rotate_left(1);
         }
         func.blocks[bi].insts = insts;
     }
+}
+
+/// Last position in `first..=at` with no flags set above it that `insts[at..]` reads, or the
+/// terminator if it `branches` on them.
+fn above_waiting_flags(insts: &[VmirInst], branches: bool, first: usize, mut at: usize) -> usize {
+    let touches = |i: &&VmirInst| inst_reads_flags(i) || inst_writes_flags(i);
+    let mut waiting = insts[at..]
+        .iter()
+        .find(touches)
+        .map_or(branches, inst_reads_flags);
+    for k in (first..at).rev() {
+        if !waiting {
+            break;
+        }
+        if inst_writes_flags(&insts[k]) {
+            (at, waiting) = (k, inst_reads_flags(&insts[k]));
+        }
+    }
+    at
 }
 
 /// Moves a definition that only one arm of a branch needs into that arm, where the in-block pass

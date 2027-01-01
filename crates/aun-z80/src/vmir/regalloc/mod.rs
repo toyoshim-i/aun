@@ -20,6 +20,7 @@ mod reuse;
 mod spill;
 mod stack_split;
 
+use super::flags::FlagLiveness;
 use super::liveness::{InterferenceGraph, VmirCfg, VmirLiveness};
 use super::*;
 use crate::features::Z80FeatureSet;
@@ -50,7 +51,7 @@ pub struct RegAllocConfig {
 }
 
 /// Parked values for which a search tries a RAM home.
-const MAX_TRACKED_PARKED: usize = 3;
+const MAX_TRACKED_PARKED: usize = 6;
 
 /// Heuristics of [`allocate_vregs`]. No setting wins everywhere, so release builds allocate with
 /// several and keep the cheapest measured result.
@@ -77,6 +78,9 @@ pub struct AllocStrategy {
     pub yield_to_copies: bool,
     /// The same for the pair that a neighbor's halves form with other values.
     pub yield_to_pairs: bool,
+    /// Merge copies whose neighbors mostly find a register anyway, and keep a value out of
+    /// registers that the uncolored end of its copies cannot take.
+    pub eager_copies: bool,
     /// Load constant arguments after the copies into other argument registers.
     pub constants_last: bool,
     /// Copies an argument for `A` after the others, which may reload through it.
@@ -98,6 +102,7 @@ impl AllocStrategy {
         never_park: [None; MAX_TRACKED_PARKED],
         direct_spill_copies: false,
         yield_to_copies: true,
+        eager_copies: false,
         yield_to_pairs: true,
         constants_last: true,
         accumulator_last: true,
@@ -238,25 +243,38 @@ impl RegAllocConfig {
                 s.keep_index_arguments = !s.keep_index_arguments;
                 stats.uses_index_regs
             }
-            // `IX` may hold an argument or another pointer that is worth its cost.
             12 => {
+                s.eager_copies = !s.eager_copies;
+                pressure
+            }
+            // `IX` may hold an argument or another pointer that is worth its cost.
+            _ => {
                 c.reserved_iy = true;
                 c.save_iy_if_used = false;
                 stats.saves_iy && !self.reserved_ix
             }
-            // Parking values one after another may take more pairs than the registers are worth.
-            _ => match stats.parked[k - 13] {
-                Some(v) => {
-                    let free = s.never_park.iter_mut().find(|p| p.is_none());
-                    free.map(|p| *p = Some(v)).is_some()
-                }
-                None => false,
-            },
         };
         useful.then_some(c)
     }
 
-    pub(crate) const NEIGHBORS: usize = 13 + MAX_TRACKED_PARKED;
+    pub(crate) const NEIGHBORS: usize = 14;
+
+    /// Configurations that give `v` a RAM home instead of parking it. Parking values one after
+    /// another may take more pairs than the registers are worth.
+    pub(crate) fn unparked(&self, v: VReg) -> Vec<Self> {
+        let mut next = *self;
+        let never = &mut next.strategy.never_park;
+        let Some(free) = never.iter_mut().find(|p| p.is_none()) else {
+            return Vec::new();
+        };
+        *free = Some(v);
+        let mut out = vec![next];
+        if next.strategy.caller_save {
+            next.strategy.caller_save = false;
+            out.push(next);
+        }
+        out
+    }
 }
 
 /// Diagnostic counters reported by [`allocate_vregs`].
@@ -276,6 +294,18 @@ pub struct RegAllocStats {
     pub saves_iy: bool,
     /// The first values parked on the stack.
     pub parked: [Option<VReg>; MAX_TRACKED_PARKED],
+}
+
+impl RegAllocStats {
+    fn note_parked(&mut self, values: &[VReg]) {
+        for &v in values {
+            if !self.parked.contains(&Some(v))
+                && let Some(p) = self.parked.iter_mut().find(|p| p.is_none())
+            {
+                *p = Some(v);
+            }
+        }
+    }
 }
 
 /// Runs unified register allocation on `func`, mutating it in-place (two-address normalization,
@@ -401,14 +431,23 @@ pub fn allocate_vregs(
             continue;
         }
 
-        if offload_budget > 0
-            && (try_offload_ptr_to_index_for_spill(func, &vcfg, &liveness, &graph, &spilled, cfg)
-                || cfg.strategy.caller_save
-                    && try_caller_save_pair_for_spill(func, &vcfg, &liveness, &graph, &spilled))
-        {
-            offload_budget -= 1;
-            stats.offloads += 1;
-            continue;
+        if offload_budget > 0 {
+            let saved = if try_offload_ptr_to_index_for_spill(
+                func, &vcfg, &liveness, &graph, &spilled, cfg,
+            ) {
+                Some(Vec::new())
+            } else if cfg.strategy.caller_save {
+                let never = &cfg.strategy.never_park;
+                try_caller_save_pair_for_spill(func, &vcfg, &liveness, &graph, &spilled, never)
+            } else {
+                None
+            };
+            if let Some(saved) = saved {
+                stats.note_parked(&saved);
+                offload_budget -= 1;
+                stats.offloads += 1;
+                continue;
+            }
         }
 
         if stack_split::undo_splits(func, &spilled, &mut split) {
@@ -428,11 +467,7 @@ pub fn allocate_vregs(
                 cfg.strategy,
             );
             if !parked.is_empty() {
-                for &v in &parked {
-                    if let Some(p) = stats.parked.iter_mut().find(|p| p.is_none()) {
-                        *p = Some(v);
-                    }
-                }
+                stats.note_parked(&parked);
                 split.extend(parked);
                 stats.stack_splits += 1;
                 continue;
@@ -728,11 +763,38 @@ pub(super) fn is_pure_flagless_inst(inst: &VmirInst) -> bool {
     )
 }
 
-/// Removes dead pure, flag-preserving definitions (`Const8`/`Const16`/`Mov*`/`FrameAddr`/
-/// `LoadFrame*`/`PairSplit`/`PairJoin`) whose outputs are never read along any CFG path.
-fn eliminate_dead_pure_defs(func: &mut VmirFunction, vcfg: &VmirCfg) {
+/// `true` for instructions that only produce registers and flags.
+fn is_pure_inst(inst: &VmirInst) -> bool {
+    is_pure_flagless_inst(inst)
+        || matches!(
+            inst,
+            VmirInst::Alu8 { .. }
+                | VmirInst::Inc8 { .. }
+                | VmirInst::Dec8 { .. }
+                | VmirInst::Inc16 { .. }
+                | VmirInst::Dec16 { .. }
+                | VmirInst::Add16 { .. }
+                | VmirInst::AdcHl { .. }
+                | VmirInst::SbcHl { .. }
+                | VmirInst::Shift8 { .. }
+                | VmirInst::Bit { .. }
+                | VmirInst::Neg { .. }
+                | VmirInst::Cpl { .. }
+                | VmirInst::Rlca { .. }
+                | VmirInst::Rrca { .. }
+                | VmirInst::Rla { .. }
+                | VmirInst::Rra { .. }
+                | VmirInst::ClearCarry
+                | VmirInst::LoadInd8 { .. }
+                | VmirInst::LoadInd16 { .. }
+        )
+}
+
+/// Removes pure instructions whose results and flags are never read along any CFG path.
+pub(super) fn eliminate_dead_pure_defs(func: &mut VmirFunction, vcfg: &VmirCfg) {
     for _ in 0..2 {
         let liveness = VmirLiveness::compute(func, vcfg);
+        let flags = FlagLiveness::build(func, vcfg);
         let mut changed = false;
         let nb = func.blocks.len();
         for bi in 0..nb {
@@ -767,16 +829,12 @@ fn eliminate_dead_pure_defs(func: &mut VmirFunction, vcfg: &VmirCfg) {
             });
             for ii in (0..n_insts).rev() {
                 let inst = &func.blocks[bi].insts[ii];
-                if !in_volatile_at[ii] && is_pure_flagless_inst(inst) {
-                    let mut any_def = false;
+                if !in_volatile_at[ii] && is_pure_inst(inst) {
                     let mut any_live = false;
-                    inst.for_each_def(|d| {
-                        any_def = true;
-                        if live.contains(d.0 as usize) {
-                            any_live = true;
-                        }
-                    });
-                    if any_def && !any_live {
+                    inst.for_each_def(|d| any_live |= live.contains(d.0 as usize));
+                    if !any_live
+                        && (is_pure_flagless_inst(inst) || flags.dead_after(func, vcfg, bi, ii))
+                    {
                         keep[ii] = false;
                         changed = true;
                         continue;
@@ -1470,13 +1528,14 @@ fn try_caller_save_pair_for_spill(
     liveness: &VmirLiveness,
     graph: &InterferenceGraph,
     spilled: &[VReg],
-) -> bool {
+    never_park: &[Option<VReg>],
+) -> Option<Vec<VReg>> {
     use super::liveness::BitSet;
     use std::cmp::Reverse;
     use std::collections::{BTreeSet, HashMap};
 
     if spilled.is_empty() || func.blocks.is_empty() {
-        return false;
+        return None;
     }
 
     let nb = func.blocks.len();
@@ -1535,7 +1594,7 @@ fn try_caller_save_pair_for_spill(
         (RegMask::DE, PhysReg16::DE, PhysReg8::D, PhysReg8::E),
     ];
 
-    let mut best_choice: Option<(NetScore, RegMask, CallSites)> = None;
+    let mut best_choice: Option<(NetScore, RegMask, CallSites, Vec<usize>)> = None;
 
     for (pair, pair_reg16, hi_reg8, lo_reg8) in pairs {
         // Filter `spilled` to non-remat, spillable, pair-clobbered, pair-compatible vregs.
@@ -1548,7 +1607,10 @@ fn try_caller_save_pair_for_spill(
                 continue;
             }
             let info = &func.vregs[vi];
-            if info.unspillable || liveness.is_rematerializable(v).is_some() {
+            if info.unspillable
+                || never_park.contains(&Some(v))
+                || liveness.is_rematerializable(v).is_some()
+            {
                 continue;
             }
             if !graph.clobber_mask[vi].intersects(pair) {
@@ -1734,7 +1796,7 @@ fn try_caller_save_pair_for_spill(
         });
 
         // Evaluate best single W16 candidate vs greedy W8 pack into `(hi_slot, lo_slot)`.
-        let mut pair_best: Option<(NetScore, CallSites)> = None;
+        let mut pair_best: Option<(NetScore, CallSites, Vec<usize>)> = None;
 
         for &vi in &surviving {
             if func.vregs[vi].width != VRegWidth::W16 {
@@ -1745,8 +1807,8 @@ fn try_caller_save_pair_for_spill(
             let (save_b, save_t) = compute_caller_save_cost(func, vcfg, pair, &[vi], &calls);
             if is_profitable(saved_b, saved_t, save_b, save_t) {
                 let sc = net_score(saved_b, saved_t, save_b, save_t);
-                if pair_best.as_ref().is_none_or(|(prev_sc, _)| sc > *prev_sc) {
-                    pair_best = Some((sc, calls));
+                if pair_best.as_ref().is_none_or(|(prev_sc, ..)| sc > *prev_sc) {
+                    pair_best = Some((sc, calls, vec![vi]));
                 }
             }
         }
@@ -1820,23 +1882,21 @@ fn try_caller_save_pair_for_spill(
 
         if !w8_chosen.is_empty() && is_profitable(w8_saved_b, w8_saved_t, w8_save_b, w8_save_t) {
             let sc = net_score(w8_saved_b, w8_saved_t, w8_save_b, w8_save_t);
-            if pair_best.as_ref().is_none_or(|(prev_sc, _)| sc > *prev_sc) {
-                pair_best = Some((sc, w8_calls));
+            if pair_best.as_ref().is_none_or(|(prev_sc, ..)| sc > *prev_sc) {
+                pair_best = Some((sc, w8_calls, w8_chosen));
             }
         }
 
-        if let Some((sc, calls)) = pair_best
+        if let Some((sc, calls, saved)) = pair_best
             && best_choice
                 .as_ref()
-                .is_none_or(|(prev_sc, _, _)| sc > *prev_sc)
+                .is_none_or(|(prev_sc, ..)| sc > *prev_sc)
         {
-            best_choice = Some((sc, pair, calls));
+            best_choice = Some((sc, pair, calls, saved));
         }
     }
 
-    let Some((_, best_pair, selected_calls)) = best_choice else {
-        return false;
-    };
+    let (_, best_pair, selected_calls, saved) = best_choice?;
 
     for (bi, ii) in selected_calls {
         if let VmirInst::Call {
@@ -1849,7 +1909,7 @@ fn try_caller_save_pair_for_spill(
             *clobbers = RegMask(clobbers.0 & !best_pair.0);
         }
     }
-    true
+    Some(saved.into_iter().map(|v| VReg(v as u32)).collect())
 }
 
 /// Clears any `caller_save` `BC`/`DE` bits on `VmirInst::Call` where no vreg live across the

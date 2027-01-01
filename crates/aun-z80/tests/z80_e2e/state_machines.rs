@@ -409,7 +409,7 @@ fn s3_bits(p: &mut [u16; 4], x: u8, y: u8, z: u8) -> u16 {
     let d: u16 = p[3] +% a +% b;
     let mut t: [u16; 4] = [a, b, c, d];
     t[(x & 3u8)] = t[(x & 3u8)];
-    s3_leaf(t[0], t[1], t[2], t[3])
+    s3_leaf(t[(y & 3u8)], t[1], t[2], t[3])
 }
 
 #[inline(never)]
@@ -475,7 +475,8 @@ pub fn main() -> u8 {
     let idx: u8 = (frame_start_tick & 3u8);
     keep_arr[idx] = keep_arr[idx];
     physics_step_frame();
-    let sum: u8 = frame_start_tick +% keep_arr[0] +% keep_arr[1] +% keep_arr[2] +% keep_arr[3];
+    // The dynamic read needs the whole array in RAM until here.
+    let sum: u8 = keep_arr[(G_TICK & 3u8)] -% 3u8 +% keep_arr[0] +% keep_arr[1] +% keep_arr[2] +% keep_arr[3];
     sum
 }
 "#;

@@ -42,6 +42,7 @@ pub fn optimize_vmir_pre_alloc(func: &mut VmirFunction, size_mode: bool) -> Opti
         return None;
     }
     cfg::merge_straight_lines(func);
+    super::regalloc::eliminate_dead_pure_defs(func, &super::liveness::VmirCfg::build(func));
     fields::promote_private_frame_fields(func);
     local::step_in_place(func);
     fold_pair_join_split(func);

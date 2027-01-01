@@ -77,7 +77,11 @@ fn chains_consecutive_const_stores_and_loads_onto_hl_cursor() {
         ],
         VmirTerm::Ret {
             cond: None,
-            vals: vec![(r0, PhysLoc::Reg8(PhysReg8::A))],
+            vals: vec![
+                (r0, PhysLoc::Reg8(PhysReg8::A)),
+                (r1, PhysLoc::Reg8(PhysReg8::B)),
+                (r2, PhysLoc::Reg8(PhysReg8::C)),
+            ],
         },
     ));
     optimize_vmir_pre_alloc(&mut f, false);
@@ -1016,6 +1020,17 @@ fn fold_mem_ops_folds_indirect_bit_test_and_rmw() {
                 bit: 3,
                 target: VOp8::VReg(v0),
             },
+        ],
+        VmirTerm::CondJump {
+            cond: Cond::Z,
+            then_bb: VBlockId(1),
+            else_bb: VBlockId(2),
+        },
+    ));
+    f.blocks.push(mk_bb(1, vec![], ret_void()));
+    f.blocks.push(mk_bb(
+        2,
+        vec![
             // 2. LoadInd8(Acc8) + Mov8 + Set + Mov8(Acc8) + StoreInd8 on HL param -> RmwInd.
             VmirInst::LoadInd8 {
                 dst: a0,
@@ -1069,7 +1084,7 @@ fn fold_mem_ops_folds_indirect_bit_test_and_rmw() {
     ));
 
     optimize_vmir_pre_alloc(&mut f, false);
-    let insts = &f.blocks[0].insts;
+    let insts: Vec<_> = f.blocks.iter().flat_map(|bb| bb.insts.clone()).collect();
     assert!(
         insts.contains(&VmirInst::Bit {
             bit: 3,
@@ -1520,5 +1535,66 @@ fn an_argument_behind_a_pointer_is_loaded_after_memory_arguments() {
         sink::sink_defs_to_first_use(&mut f);
         let first = matches!(f.blocks[0].insts[0], VmirInst::LoadInd16 { .. });
         assert_eq!(!first, moves, "{:#?}", f.blocks[0].insts);
+    }
+}
+
+#[test]
+fn arithmetic_without_a_reader_disappears_with_its_flags() {
+    for flags_read in [false, true] {
+        let mut f = VmirFunction::new(0, "dead", "dead");
+        let [a, sum] = std::array::from_fn(|_| f.new_vreg(RegClass::Acc8));
+        f.entry_params = vec![(a, PhysLoc::Reg8(PhysReg8::A))];
+        let add = VmirInst::Alu8 {
+            op: AluOp8::Add,
+            dst: Some(sum),
+            lhs: a,
+            rhs: VOp8::Imm(1),
+        };
+        let term = if flags_read {
+            VmirTerm::CondJump {
+                cond: Cond::C,
+                then_bb: VBlockId(1),
+                else_bb: VBlockId(2),
+            }
+        } else {
+            VmirTerm::Jump(VBlockId(1))
+        };
+        f.blocks.push(mk_bb(0, vec![add], term));
+        f.blocks.push(mk_bb(1, vec![], ret_void()));
+        f.blocks.push(mk_bb(2, vec![], ret_void()));
+        let vcfg = crate::vmir::liveness::VmirCfg::build(&f);
+        crate::vmir::regalloc::eliminate_dead_pure_defs(&mut f, &vcfg);
+        assert_eq!(f.blocks[0].insts.len(), usize::from(flags_read));
+    }
+}
+
+#[test]
+fn a_zero_for_the_accumulator_stays_above_flags_that_are_still_read() {
+    for flags_read in [true, false] {
+        let mut f = VmirFunction::new(0, "zero", "zero");
+        let (b, c) = (f.new_vreg(RegClass::Gpr8), f.new_vreg(RegClass::Gpr8));
+        let zero = f.new_vreg(RegClass::Acc8);
+        f.entry_params = vec![(b, PhysLoc::Reg8(PhysReg8::B))];
+        let step = VmirInst::Dec8 { dst: c, src: b };
+        let store = VmirInst::StoreMem8 {
+            addr: SymExpr::Addr(0x8000),
+            src: zero,
+        };
+        let term = if flags_read {
+            VmirTerm::CondJump {
+                cond: Cond::Z,
+                then_bb: VBlockId(1),
+                else_bb: VBlockId(2),
+            }
+        } else {
+            VmirTerm::Jump(VBlockId(1))
+        };
+        f.blocks
+            .push(mk_bb(0, vec![c8(zero, 0), step, store], term));
+        f.blocks.push(mk_bb(1, vec![], ret_void()));
+        f.blocks.push(mk_bb(2, vec![], ret_void()));
+        sink::sink_defs_to_first_use(&mut f);
+        let first = matches!(f.blocks[0].insts[0], VmirInst::Const8 { .. });
+        assert_eq!(first, flags_read, "{:#?}", f.blocks[0].insts);
     }
 }

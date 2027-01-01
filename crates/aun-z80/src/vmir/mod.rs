@@ -1284,15 +1284,11 @@ impl VmirFunction {
     }
 
     /// Returns the sorted list of abstract [`FrameSlotId`]s still referenced after allocation
-    /// (including any `addr_taken` slots and any spilled `VReg` frame assignments), so *Uchiguri*
-    /// allocates concrete RAM strictly for slots that actually need RAM.
+    /// (including any spilled `VReg` frame assignments), so *Uchiguri* allocates concrete RAM
+    /// strictly for slots that actually need RAM. An escaping slot is one of them only while
+    /// something still takes its address.
     pub fn live_frame_slots(&self) -> Vec<FrameSlotId> {
         let mut live = std::collections::BTreeSet::new();
-        for slot in &self.frame_slots {
-            if slot.addr_taken {
-                live.insert(slot.id);
-            }
-        }
         for bb in &self.blocks {
             for inst in &bb.insts {
                 if let Some(sid) = inst.referenced_frame_slot() {

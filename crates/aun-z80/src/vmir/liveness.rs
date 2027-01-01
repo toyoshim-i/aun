@@ -656,6 +656,8 @@ pub struct InterferenceGraph {
     pub pair_edges: Vec<(VReg, VReg, VReg, u64)>,
     /// Operands co-used in the same instruction (minimizes `ex af, af'` / `exx` flips in 4.4.3c).
     pub same_bank_edges: Vec<(VReg, VReg, u64)>,
+    /// Bytes parked next to each other, which one `push` covers when they are halves of one pair.
+    pub parked_together: Vec<(VReg, VReg, u64)>,
 }
 
 impl InterferenceGraph {
@@ -668,6 +670,7 @@ impl InterferenceGraph {
         let mut hard_tied_pairs = Vec::new();
         let mut pair_edges = Vec::new();
         let mut same_bank_edges = Vec::new();
+        let mut parked_together = Vec::new();
 
         let add_edge = |adj: &mut SparseAdj, a: usize, b: usize| {
             adj.push_edge_unsorted(a, b);
@@ -679,6 +682,12 @@ impl InterferenceGraph {
             let bb = &func.blocks[bi];
             let w = cfg.block_weight(bi);
             let mut live = liveness.live_out[bi].clone();
+
+            for pair in bb.insts.windows(2) {
+                if let [VmirInst::SaveByte(outer), VmirInst::SaveByte(inner)] = *pair {
+                    parked_together.push((outer, inner, w));
+                }
+            }
 
             // Terminator effects.
             if let VmirTerm::Djnz {
@@ -851,6 +860,7 @@ impl InterferenceGraph {
             copy_edges,
             hard_tied_pairs,
             pair_edges,
+            parked_together,
             same_bank_edges,
         }
     }

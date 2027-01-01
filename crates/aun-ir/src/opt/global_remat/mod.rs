@@ -45,6 +45,16 @@ pub(super) fn rematerialize_unmodified_global_locals(program: &mut IrProgram) ->
     any_changed
 }
 
+/// Moves loads of globals below calls that do not write them. Returns `true` on a change.
+pub(crate) fn load_globals_after_calls(program: &mut IrProgram) -> bool {
+    let env = GlobalEffects::compute(program);
+    let mut changed = false;
+    for func in &mut program.functions {
+        changed |= late_loads::load_after_calls(func, &env);
+    }
+    changed
+}
+
 fn rematerialize_in_fn(func: &mut IrFunction, env: &GlobalEffects) -> bool {
     let global_is_volatile = &env.global_is_volatile;
     let n_slots = func.locals.len();

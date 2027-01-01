@@ -1211,7 +1211,9 @@ fn optimize_chunk_inter(
         lines = loop_djnz::hoist_scan_stride(&lines);
     }
     if context::ChunkFeatures::scan(&lines).has_ex_de_hl {
-        cancel_redundant_ex_de_hl_stream(&lines)
+        let mut lines = cancel_redundant_ex_de_hl_stream(&lines);
+        pair_copy::access_memory_through_hl(&mut lines);
+        lines
     } else {
         lines.into_vec()
     }

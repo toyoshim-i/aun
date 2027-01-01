@@ -814,6 +814,11 @@ where
         });
     }
 
+    // Earlier passes may have moved arithmetic behind a call but not the loads that it reads.
+    if opts.release && opt_config.rematerialize_local_loads {
+        crate::opt::load_globals_after_calls(&mut prog);
+    }
+
     crate::parallel::par_for_each_mut_vec(&mut prog.functions, |_, func| {
         crate::add_carry::settle_native(func, profile.native_add_carry);
         crate::rotate::form_rotates(func, profile.native_rotate);

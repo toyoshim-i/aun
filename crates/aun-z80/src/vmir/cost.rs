@@ -1696,6 +1696,9 @@ fn same_allocation(a: &CompileResult, b: &CompileResult) -> bool {
         if a.vmir.blocks == b.vmir.blocks && a.vmir.allocated == b.vmir.allocated)
 }
 
+/// Values that a search moves from the stack to RAM one after another.
+const MAX_UNPARKED: usize = 6;
+
 /// Walks [`RegAllocConfig::neighbor`] once from `cfg`, moving whenever the measured cost drops.
 fn search_allocations(
     cfg: &RegAllocConfig,
@@ -1704,6 +1707,24 @@ fn search_allocations(
     compile: impl Fn(&RegAllocConfig) -> CompileResult,
     measure: impl Fn(&VmirCompiledFn) -> Option<FnLirCost>,
 ) -> Result<(Option<CompiledVariant>, Option<FnLirCost>), String> {
+    // Compiles `next` if that gives something cheaper than `best`.
+    let attempt = |next: &RegAllocConfig, best: &CompileResult, cost: &mut Option<FnLirCost>| {
+        let trial = compile(next);
+        if same_allocation(best, &trial) {
+            return None;
+        }
+        let trial = trial.ok().flatten()?;
+        if let Ok(Some((b, ..))) = best {
+            *cost = cost.or_else(|| measure(b));
+        }
+        let trial_cost = measure(&trial.0);
+        let better = match (trial_cost, *cost) {
+            (Some(t), Some(c)) => is_cheaper(t, c, goal),
+            (Some(_), None) => true,
+            _ => best.is_err(),
+        };
+        better.then_some((trial, trial_cost))
+    };
     let mut at = *cfg;
     for k in 0..RegAllocConfig::NEIGHBORS {
         // A failed allocation reports no statistics, so every variant is worth trying.
@@ -1716,28 +1737,28 @@ fn search_allocations(
                 ..RegAllocStats::default()
             },
         };
-        let Some(next) = at.neighbor(k, &stats) else {
-            continue;
-        };
-        let Ok(Some(trial)) = compile(&next) else {
-            continue;
-        };
-        let trial = Ok(Some(trial));
-        if same_allocation(&best, &trial) {
-            continue;
-        }
-        let Ok(Some(trial)) = trial else { continue };
-        if let Ok(Some((b, ..))) = &best {
-            cost = cost.or_else(|| measure(b));
-        }
-        let trial_cost = measure(&trial.0);
-        let better = match (trial_cost, cost) {
-            (Some(t), Some(c)) => is_cheaper(t, c, goal),
-            (Some(_), None) => true,
-            _ => best.is_err(),
-        };
-        if better {
+        if let Some(next) = at.neighbor(k, &stats)
+            && let Some((trial, trial_cost)) = attempt(&next, &best, &mut cost)
+        {
             (best, cost, at) = (Ok(Some(trial)), trial_cost, next);
+        }
+    }
+    // One pass over the values parked so far or by the variants taken meanwhile.
+    let mut tried = Vec::new();
+    while let Ok(Some((_, stats, _))) = &best {
+        let mut parked = stats.parked.iter().flatten();
+        let Some(&v) = parked.find(|v| !tried.contains(*v)) else {
+            break;
+        };
+        if tried.len() == MAX_UNPARKED {
+            break;
+        }
+        tried.push(v);
+        let from = at;
+        for next in from.unparked(v) {
+            if let Some((trial, trial_cost)) = attempt(&next, &best, &mut cost) {
+                (best, cost, at) = (Ok(Some(trial)), trial_cost, next);
+            }
         }
     }
     Ok((best?, cost))

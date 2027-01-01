@@ -1107,6 +1107,50 @@ fn shrink_dead_source_de_hl_copies(lines: &[LirLine]) -> (LineBuffer, bool) {
     (out, changed)
 }
 
+/// Moves a direct `DE` load or store to the other side of an adjacent `ex de, hl`, where it goes
+/// through `HL`. That encoding has no `ED` prefix.
+pub(super) fn access_memory_through_hl(lines: &mut [LirLine]) {
+    let through_hl = |line: &LirLine| match &line.item {
+        LirItem::Inst(LirInst::Ld16Mem {
+            dst: Reg16::DE,
+            addr,
+        }) => Some(LirInst::Ld16Mem {
+            dst: Reg16::HL,
+            addr: addr.clone(),
+        }),
+        LirItem::Inst(LirInst::St16Mem {
+            addr,
+            src: Reg16::DE,
+        }) => Some(LirInst::St16Mem {
+            addr: addr.clone(),
+            src: Reg16::HL,
+        }),
+        _ => None,
+    };
+    let swaps = |line: &LirLine| matches!(line.item, LirItem::Inst(LirInst::ExDeHl));
+    let mut in_asm = false;
+    for i in 1..lines.len() {
+        match lines[i - 1].annotations.region {
+            Some(LirRegion::AsmBegin) => in_asm = true,
+            Some(LirRegion::AsmEnd) => in_asm = false,
+            _ => {}
+        }
+        if in_asm || lines[i - 1].is_barrier() || lines[i].is_barrier() {
+            continue;
+        }
+        let access = if swaps(&lines[i]) { i - 1 } else { i };
+        if swaps(&lines[i - 1]) == swaps(&lines[i]) {
+            continue;
+        }
+        if let Some(inst) = through_hl(&lines[access]) {
+            let annotations = std::mem::take(&mut lines[access].annotations);
+            lines[access] = LirLine::from(inst);
+            lines[access].annotations = annotations;
+            lines.swap(i - 1, i);
+        }
+    }
+}
+
 /// Pass 4: Exploits the carry bit shifted out by `srl a` (`CF = x & 1`) when `x` was saved
 /// immediately before `srl a` and later reloaded solely for `and 0x01` across flag-neutral
 /// instructions (#551):
@@ -2195,5 +2239,44 @@ f_vol:
             got_vol.contains("ld a, (0xEC89)"),
             "volatile reload must be preserved:\n{got_vol}"
         );
+    }
+
+    #[test]
+    fn direct_de_accesses_cross_an_adjacent_exchange_to_use_hl() {
+        let run = |src: &str| {
+            let src: Vec<String> = src.lines().map(ToString::to_string).collect();
+            let mut lines = LirLine::parse_legacy_lines(&src);
+            access_memory_through_hl(&mut lines);
+            lines
+                .iter()
+                .map(LirLine::render_zilog)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        for (before, after) in [
+            (
+                "ld (0x8000), de\n    ex de, hl",
+                "ex de, hl\n    ld (0x8000), hl",
+            ),
+            (
+                "ex de, hl\n    ld (0x8000), de",
+                "ld (0x8000), hl\n    ex de, hl",
+            ),
+            (
+                "ld de, (0x8000)\n    ex de, hl",
+                "ex de, hl\n    ld hl, (0x8000)",
+            ),
+            (
+                "ex de, hl\n    ld de, (0x8000)",
+                "ld hl, (0x8000)\n    ex de, hl",
+            ),
+            (
+                "ex de, hl\n    ld bc, (0x8000)",
+                "ex de, hl\n    ld bc, (0x8000)",
+            ),
+        ] {
+            let got = run(&format!("f:\n    {before}\n    ret"));
+            assert!(got.contains(after), "{before} became\n{got}");
+        }
     }
 }

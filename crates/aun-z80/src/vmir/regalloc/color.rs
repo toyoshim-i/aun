@@ -467,7 +467,10 @@ pub(super) fn color_graph(
                     } else {
                         1
                     };
-                    merged_deg += weight;
+                    // A neighbor with few neighbors of its own finds a register anyway.
+                    if !cfg.strategy.eager_copies || b_adj.slice(rn).len() >= avail {
+                        merged_deg += weight;
+                    }
                     if side == 1 {
                         ru_only += 1;
                     } else if side == 2 {
@@ -868,6 +871,15 @@ pub(super) fn color_graph(
         }
         if rlo != rp && rlo != rhi {
             pair_indices_by_root[rlo].push(idx);
+        }
+    }
+
+    let mut parked_with: Vec<Vec<(usize, u64)>> = vec![Vec::new(); nv];
+    for &(u, v, w) in &graph.parked_together {
+        let (ru, rv) = (uf.find(u.0 as usize), uf.find(v.0 as usize));
+        if ru != rv {
+            parked_with[ru].push((rv, w));
+            parked_with[rv].push((ru, w));
         }
     }
 
@@ -1576,6 +1588,13 @@ pub(super) fn color_graph(
             }
             let mut matches_colored_idx_copy = false;
             for &(n, w) in &copy_aff[r] {
+                // A register the other end cannot take either keeps the copy for good.
+                if cfg.strategy.eager_copies
+                    && root_color[n].is_none()
+                    && root_forbidden[n].intersects(cand.mask())
+                {
+                    score -= w.min(1000) as i64 * 40;
+                }
                 if let Some(nloc) = root_color[n] {
                     let wc = w.min(1000) as i64;
                     if nloc == cand {
@@ -1697,6 +1716,16 @@ pub(super) fn color_graph(
                     }
                 }
             }
+            // The other half of a pair that is pushed anyway saves a `push`/`pop` of its own.
+            if let PhysLoc::Reg8(half) = cand
+                && let Some((_, partner)) = pair_half_role_and_partner(half)
+            {
+                for &(n, w) in &parked_with[r] {
+                    if root_color[n] == Some(PhysLoc::Reg8(partner)) {
+                        score += (w.min(1000) as i64) * 120;
+                    }
+                }
+            }
             // Bank-cohesive temporal & loop-partitioning scoring (active only when shadow regs
             // are enabled). Uses mismatch-only penalties on `temporal_gpr_aff` / `bank_aff` so
             // `Any8` temporaries with zero-copy `A` affinity are never pulled into `B`/`C`/`D`/`E`
@@ -1799,6 +1828,15 @@ pub(super) fn color_graph(
             for &(n, w) in &copy_aff[r] {
                 if root_color[n].is_none() {
                     wanted[n].push((cmask, w));
+                }
+            }
+            if let PhysLoc::Reg8(half) = chosen
+                && let Some((_, partner)) = pair_half_role_and_partner(half)
+            {
+                for &(n, w) in &parked_with[r] {
+                    if root_color[n].is_none() {
+                        wanted[n].push((PhysLoc::Reg8(partner).mask(), w));
+                    }
                 }
             }
             // A pair and its halves want matching registers, also through further pairs.
