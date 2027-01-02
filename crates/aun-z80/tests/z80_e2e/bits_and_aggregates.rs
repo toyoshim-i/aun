@@ -850,6 +850,24 @@ pub fn main() -> u8 {
         .copy_from_slice(&out.resident_bin);
     cpu.call(&mut hal, out.symbols["__aun_start"], 0, 100_000);
     assert_eq!(cpu.a, 51u8, "issue #962 runtime mismatch");
+
+    // VMIR updates the tested byte in place, too.
+    let opts = CompileOptions {
+        ram_base: 0x8000,
+        vmir_only: true,
+        ..CompileOptions::release()
+    };
+    let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("z80 #962 VMIR");
+    let tac = slice_fn(&out.asm_listing, "\ntest_and_clear_global:", "\n\n");
+    assert!(
+        tac.contains("bit 0, (hl)") && tac.contains("res 0, (hl)"),
+        "issue #962: expected fixed-address bit-test-then-RMW from VMIR:\n{tac}"
+    );
+    let mut cpu = Z80::new();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 100_000);
+    assert_eq!(cpu.a, 51u8, "issue #962 VMIR runtime mismatch");
 }
 
 #[test]

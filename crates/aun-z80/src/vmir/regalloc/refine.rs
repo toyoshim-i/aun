@@ -46,10 +46,26 @@ pub(super) fn refine_allocated(func: &mut VmirFunction, vcfg: &VmirCfg) -> bool 
         changed |= word_operands_from_memory(func, bi, out);
         changed |= load_through_pointer(func, bi, out);
         changed |= step_to_absolute(func, bi, out);
-        changed |= operand_from_memory(func, bi, out, flags_end_here);
+        changed |= operand_from_memory(func, bi, out, flags_end_here, false);
         if flags_end_here {
             changed |= test_through_carry(func, bi, out);
         }
+    }
+    changed
+}
+
+/// Looks for memory operands again where a spilled left side now comes back from a register.
+/// Doing this earlier would take `HL` away from such values.
+pub(super) fn refine_promoted(func: &mut VmirFunction, vcfg: &VmirCfg) -> bool {
+    let flags = FlagLiveness::build(func, vcfg);
+    let live_out = compute_phys_reg_liveness(func, vcfg);
+    let mut changed = false;
+    for (bi, out) in live_out.into_iter().enumerate() {
+        let flags_end_here = flags.dead_into_successors(vcfg, bi);
+        changed |= operand_from_memory(func, bi, out, flags_end_here, true);
+    }
+    if changed {
+        drop_dead_writes(func, vcfg);
     }
     changed
 }
@@ -615,6 +631,7 @@ fn operand_from_memory(
     bi: usize,
     live_out: RegMask,
     flags_end_here: bool,
+    spills_settled: bool,
 ) -> bool {
     let live = live_after(func, bi, live_out);
     let only_equality_follows = flags_end_here
@@ -712,6 +729,10 @@ fn operand_from_memory(
             }
             let local = match inst {
                 VmirInst::Mov8 { .. } | VmirInst::Const8 { .. } | VmirInst::Cpl { .. } => true,
+                // The left side is read after the byte. A pointer to a frame slot would keep the
+                // slot from becoming a register, so only global bytes skip over such loads.
+                VmirInst::LoadMem8 { .. } => address.is_ok() && !live[jj].1,
+                VmirInst::LoadFrame8 { .. } => address.is_ok() && spills_settled,
                 VmirInst::Alu8 { rhs, .. } => matches!(rhs, VOp8::VReg(_) | VOp8::Imm(_)),
                 _ => false,
             };

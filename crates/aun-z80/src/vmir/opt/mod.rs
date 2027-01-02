@@ -25,6 +25,7 @@ mod schedule;
 mod shift_test;
 mod sink;
 mod stepping;
+mod tested_bits;
 mod unchanged_copies;
 mod zero_test;
 
@@ -80,6 +81,7 @@ pub fn optimize_vmir_pre_alloc(
     byte_average::halve_byte_sums(func);
     bit_route::route_bits_through_carry(func);
     shift_test::test_bits_by_shifting(func);
+    tested_bits::update_tested_bits(func);
     fold_mem_ops(func);
     local::fold_static_rmw(func);
     local::hoist_common_arm_prefix(func);
@@ -1128,6 +1130,51 @@ fn forward_local_mem_and_kill_dead_stores(func: &mut VmirFunction) {
     }
 }
 
+/// `true` when `base` may be a pointer register that takes `disp` in a memory operand.
+fn can_address(
+    vregs: &[VRegInfo],
+    eff_classes: &[RegClass],
+    has_conflict: &[bool],
+    base: VReg,
+    disp: i8,
+) -> bool {
+    let bi = base.0 as usize;
+    let req = if disp != 0 {
+        RegClass::Index16
+    } else {
+        RegClass::Ptr16
+    };
+    bi < vregs.len()
+        && !has_conflict[bi]
+        && eff_classes[bi].intersect(req).is_some()
+        && vregs[bi].class.intersect(req).is_some()
+}
+
+/// `true` when memory may be different after `inst`, or has to be accessed in order with it.
+fn is_mem_write_or_barrier(inst: &VmirInst) -> bool {
+    matches!(
+        inst,
+        VmirInst::StoreFrame8 { .. }
+            | VmirInst::StoreFrame16 { .. }
+            | VmirInst::StoreMem8 { .. }
+            | VmirInst::StoreMem16 { .. }
+            | VmirInst::StoreInd8 { .. }
+            | VmirInst::StoreInd16 { .. }
+            | VmirInst::RmwInd { .. }
+            | VmirInst::Call { .. }
+            | VmirInst::CallInd { .. }
+            | VmirInst::InlineAsm { .. }
+            | VmirInst::Ldi
+            | VmirInst::Ldir
+            | VmirInst::PortIn { .. }
+            | VmirInst::PortOut { .. }
+            | VmirInst::PortInReg { .. }
+            | VmirInst::PortOutReg { .. }
+            | VmirInst::Di
+            | VmirInst::Ei
+    )
+}
+
 /// Folds intra-block indirect memory single-bit tests and RMW sequences (#608, #962):
 /// - `LoadInd8(v, base, disp) [-> Mov8] -> Bit(k, v)` => `Bit(k, Ind { base, disp })`
 /// - `LoadInd8(v, base, disp) [-> Mov8] -> Alu8(op, lhs, v)` => `Alu8(op, lhs, Ind { base, disp })`
@@ -1157,46 +1204,9 @@ fn fold_mem_ops(func: &mut VmirFunction) {
         let vi = v.0 as usize;
         vi < nv && defs[vi] == 1 && uses[vi] == 1
     };
-    let base_eligible = |base: VReg, disp: i8| -> bool {
-        let bi = base.0 as usize;
-        if bi >= nv || has_conflict[bi] {
-            return false;
-        }
-        let req = if disp != 0 {
-            RegClass::Index16
-        } else {
-            RegClass::Ptr16
-        };
-        if eff_classes[bi].intersect(req).is_none() || func.vregs[bi].class.intersect(req).is_none()
-        {
-            return false;
-        }
-        true
-    };
-    let is_mem_write_or_barrier = |inst: &VmirInst| -> bool {
-        matches!(
-            inst,
-            VmirInst::StoreFrame8 { .. }
-                | VmirInst::StoreFrame16 { .. }
-                | VmirInst::StoreMem8 { .. }
-                | VmirInst::StoreMem16 { .. }
-                | VmirInst::StoreInd8 { .. }
-                | VmirInst::StoreInd16 { .. }
-                | VmirInst::RmwInd { .. }
-                | VmirInst::Call { .. }
-                | VmirInst::CallInd { .. }
-                | VmirInst::InlineAsm { .. }
-                | VmirInst::Ldi
-                | VmirInst::Ldir
-                | VmirInst::PortIn { .. }
-                | VmirInst::PortOut { .. }
-                | VmirInst::PortInReg { .. }
-                | VmirInst::PortOutReg { .. }
-                | VmirInst::Di
-                | VmirInst::Ei
-        )
-    };
-
+    let vregs = &func.vregs;
+    let base_eligible =
+        |base: VReg, disp: i8| can_address(vregs, &eff_classes, &has_conflict, base, disp);
     struct PendingLoad {
         base: VReg,
         disp: i8,

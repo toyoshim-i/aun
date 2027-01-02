@@ -478,6 +478,10 @@ pub fn allocate_vregs(
             }
             refine::drop_dead_writes(func, &vcfg);
             promote::promote_private_spills(func, cfg.allowed_shadow_mask);
+            if refine::refine_promoted(func, &vcfg) {
+                reuse::reuse_held_values(func, &vcfg);
+                refine::drop_dead_writes(func, &vcfg);
+            }
             promote::stack_private_spills(func);
             loop_hoist::hoist_reloads(func, &vcfg);
             stats.shadow_assigned = func

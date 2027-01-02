@@ -2287,37 +2287,48 @@ pub fn main() -> u8 {
 }
 "#;
     let prog = aun_front::compile_str(0, src).expect("front #608");
-    let out =
-        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 #608");
-    let fn_body = |name: &str| {
-        out.asm_listing
-            .lines()
-            .skip_while(|l| l.trim() != format!("{name}:"))
-            .skip(1)
-            .take_while(|l| !l.trim().ends_with(':') || l.trim().starts_with(&format!("{name}_")))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    let b_clear = fn_body("sweep_clear");
-    assert!(
-        b_clear.contains("res 3, (ix + 4)") || b_clear.contains("res 3, (hl)"),
-        "issue #608: sweep_clear must emit res 3, (ix + 4) / (hl):\n{b_clear}"
-    );
-    assert!(
-        b_clear.contains("bit 3, (ix + 4)") || b_clear.contains("bit 3, (hl)"),
-        "issue #608: sweep_clear must emit bit 3, (ix + 4) / (hl):\n{b_clear}"
-    );
-    let b_mark = fn_body("mark_seen");
-    assert!(
-        b_mark.contains("set 3, (hl)") || b_mark.contains("set 3, (ix + 4)"),
-        "issue #608: mark_seen must emit set 3, (hl) / (ix + 4):\n{b_mark}"
-    );
-    let mut cpu = Z80::new();
-    let mut hal = MockHal::default();
-    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
-        .copy_from_slice(&out.resident_bin);
-    cpu.call(&mut hal, out.symbols["main"], 0, 200_000);
-    assert_eq!(cpu.a, 0, "issue #608 runtime failed at check {}", cpu.a);
+    for vmir_only in [false, true] {
+        let out = aun_z80::compile_z80_with_options(
+            &prog,
+            &[],
+            CompileOptions {
+                vmir_only,
+                ..CompileOptions::release()
+            },
+        )
+        .expect("z80 #608");
+        let fn_body = |name: &str| {
+            out.asm_listing
+                .lines()
+                .skip_while(|l| l.trim() != format!("{name}:"))
+                .skip(1)
+                .take_while(|l| {
+                    !l.trim().ends_with(':') || l.trim().starts_with(&format!("{name}_"))
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let b_clear = fn_body("sweep_clear");
+        assert!(
+            b_clear.contains("res 3, (ix + 4)") || b_clear.contains("res 3, (hl)"),
+            "issue #608: sweep_clear must emit res 3, (ix + 4) / (hl):\n{b_clear}"
+        );
+        assert!(
+            b_clear.contains("bit 3, (ix + 4)") || b_clear.contains("bit 3, (hl)"),
+            "issue #608: sweep_clear must emit bit 3, (ix + 4) / (hl):\n{b_clear}"
+        );
+        let b_mark = fn_body("mark_seen");
+        assert!(
+            b_mark.contains("set 3, (hl)") || b_mark.contains("set 3, (ix + 4)"),
+            "issue #608: mark_seen must emit set 3, (hl) / (ix + 4):\n{b_mark}"
+        );
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        cpu.call(&mut hal, out.symbols["main"], 0, 200_000);
+        assert_eq!(cpu.a, 0, "issue #608 runtime failed at check {}", cpu.a);
+    }
 }
 
 #[test]
