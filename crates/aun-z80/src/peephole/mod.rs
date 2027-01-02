@@ -20,7 +20,6 @@ mod global_reload;
 mod hal_cleanups;
 mod isr_dedup;
 mod late_peep;
-mod ldir_stride;
 pub(crate) use isr_dedup::{fold_identical_isr_clones, prune_unused_isr_main_saves};
 mod view;
 pub(crate) use view::instruction_view;
@@ -32,12 +31,10 @@ pub(crate) mod liveness;
 mod local;
 mod loop_bresenham;
 mod loop_bresenham_ix;
-mod loop_cursor_cold;
 mod loop_djnz;
 mod loop_djnz_hoist;
 mod loop_hl;
 mod loop_ldir;
-mod loop_shift_ptr;
 mod loop_u8_spill;
 mod mem_rmw;
 mod opt_wave;
@@ -55,19 +52,15 @@ mod static_copy;
 mod tests;
 
 use cfg::optimize_cfg;
-use index_copy::{
-    eliminate_redundant_index_reg_copies, fuse_bool_materialization_branches,
-    rewrite_live_ix_ram_reloads,
-};
+use index_copy::rewrite_live_ix_ram_reloads;
 use local::run_pass;
 use pair_copy::optimize_pair_copies;
 use reg_cache::eliminate_redundant_reg_reloads_with_bc;
 use spill::{
     coalesce_duplicate_private_spills, coalesce_forward_store_copies,
     eliminate_dead_scratch_stores, hoist_loop_invariant_ix_iy_stride_de, hoist_zero_reg_b,
-    promote_entry_16bit_spills_to_hl_or_stack, promote_leaf_u8_spills_to_hl,
-    promote_single_block_spills_to_regs, promote_single_block_spills_to_stack,
-    rematerialize_indexed_spills,
+    promote_entry_16bit_spills_to_hl_or_stack, promote_single_block_spills_to_regs,
+    promote_single_block_spills_to_stack,
 };
 
 /// Runs peephole optimization passes on Aun-generated Z80 assembly until convergence.
@@ -81,33 +74,16 @@ pub fn optimize_asm_per_fn(
     src: &str,
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
 ) -> String {
-    optimize_asm_with_sb(src, fn_private_ranges, &HashMap::new())
-}
-
-pub fn optimize_asm_with_sb(
-    src: &str,
-    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
-    fn_sb_ranges: &HashMap<String, (u16, u16)>,
-) -> String {
-    optimize_asm_full(src, fn_private_ranges, fn_sb_ranges, &HashSet::new())
+    optimize_asm_full(src, fn_private_ranges, &HashSet::new())
 }
 
 pub fn optimize_asm_full(
     src: &str,
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
-    fn_sb_ranges: &HashMap<String, (u16, u16)>,
     no_bc_fns: &HashSet<String>,
 ) -> String {
     let lines = LirLine::parse_legacy_lines(&src.lines().map(String::from).collect::<Vec<_>>());
-    let lines = optimize_lines(
-        lines,
-        fn_private_ranges,
-        fn_sb_ranges,
-        no_bc_fns,
-        None,
-        false,
-        None,
-    );
+    let lines = optimize_lines(lines, fn_private_ranges, no_bc_fns, None, false, None);
     let mut out = LirLine::into_legacy_lines(lines).join("\n");
     if src.ends_with('\n') {
         out.push('\n');
@@ -214,18 +190,10 @@ pub(crate) fn build_fn_private_ranges(
 pub(crate) fn optimize_lir_full(
     stream: LirEmission,
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
-    fn_sb_ranges: &HashMap<String, (u16, u16)>,
     no_bc_fns: &HashSet<String>,
     remat_info: Option<&crate::analysis::RematProgramInfo>,
 ) -> LirEmission {
-    optimize_lir_full_with_goal(
-        stream,
-        fn_private_ranges,
-        fn_sb_ranges,
-        no_bc_fns,
-        remat_info,
-        false,
-    )
+    optimize_lir_full_with_goal(stream, fn_private_ranges, no_bc_fns, remat_info, false)
 }
 
 pub(crate) use context::{ModuleCalleeSummaries, SingleFnSummary};
@@ -233,7 +201,6 @@ pub(crate) use context::{ModuleCalleeSummaries, SingleFnSummary};
 pub(crate) fn optimize_lir_full_with_goal(
     stream: LirEmission,
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
-    fn_sb_ranges: &HashMap<String, (u16, u16)>,
     no_bc_fns: &HashSet<String>,
     remat_info: Option<&crate::analysis::RematProgramInfo>,
     size_mode: bool,
@@ -241,7 +208,6 @@ pub(crate) fn optimize_lir_full_with_goal(
     optimize_lir_full_with_goal_and_cache(
         stream,
         fn_private_ranges,
-        fn_sb_ranges,
         no_bc_fns,
         remat_info,
         size_mode,
@@ -252,7 +218,6 @@ pub(crate) fn optimize_lir_full_with_goal(
 pub(crate) fn optimize_lir_full_with_goal_and_cache(
     stream: LirEmission,
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
-    fn_sb_ranges: &HashMap<String, (u16, u16)>,
     no_bc_fns: &HashSet<String>,
     remat_info: Option<&crate::analysis::RematProgramInfo>,
     size_mode: bool,
@@ -261,7 +226,6 @@ pub(crate) fn optimize_lir_full_with_goal_and_cache(
     LirEmission::from_lines(optimize_lines(
         stream.into_lines(),
         fn_private_ranges,
-        fn_sb_ranges,
         no_bc_fns,
         remat_info,
         size_mode,
@@ -292,7 +256,6 @@ fn with_suppressed_peep_note<R>(f: impl FnOnce() -> R) -> R {
 pub(crate) fn optimize_single_fn_for_probe(
     stream: LirEmission,
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
-    fn_sb_ranges: &HashMap<String, (u16, u16)>,
     no_bc_fns: &HashSet<String>,
     remat_info: Option<&crate::analysis::RematProgramInfo>,
     full_summaries: std::sync::Arc<ModuleCalleeSummaries>,
@@ -302,16 +265,7 @@ pub(crate) fn optimize_single_fn_for_probe(
         let lines = stream.into_lines();
         let stage1 = context::with_module_callee_summaries_entry_dead_only(
             std::sync::Arc::clone(&full_summaries),
-            || {
-                optimize_chunk_intra(
-                    lines.into(),
-                    fn_private_ranges,
-                    fn_sb_ranges,
-                    no_bc_fns,
-                    remat_info,
-                    None,
-                )
-            },
+            || optimize_chunk_intra(lines.into(), fn_private_ranges, no_bc_fns, remat_info),
         );
         let summary = need_summary
             .then(|| context::summarize_single_fn(&stage1, fn_private_ranges, &full_summaries));
@@ -331,7 +285,6 @@ pub(crate) fn optimize_single_fn_for_probe(
 pub(crate) fn summarize_single_fn_for_probe(
     stream: LirEmission,
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
-    fn_sb_ranges: &HashMap<String, (u16, u16)>,
     no_bc_fns: &HashSet<String>,
     remat_info: Option<&crate::analysis::RematProgramInfo>,
     full_summaries: std::sync::Arc<ModuleCalleeSummaries>,
@@ -340,16 +293,7 @@ pub(crate) fn summarize_single_fn_for_probe(
         let lines = stream.into_lines();
         let stage1 = context::with_module_callee_summaries_entry_dead_only(
             std::sync::Arc::clone(&full_summaries),
-            || {
-                optimize_chunk_intra(
-                    lines.into(),
-                    fn_private_ranges,
-                    fn_sb_ranges,
-                    no_bc_fns,
-                    remat_info,
-                    None,
-                )
-            },
+            || optimize_chunk_intra(lines.into(), fn_private_ranges, no_bc_fns, remat_info),
         );
         context::summarize_single_fn(&stage1, fn_private_ranges, &full_summaries)
     })
@@ -369,39 +313,9 @@ fn is_uncond_term_line(line: &LirLine) -> bool {
     )
 }
 
-fn collect_ram_keys_in_chunk(lines: &[LirLine]) -> HashSet<String> {
-    let mut keys = HashSet::new();
-    for line in lines {
-        let LirItem::Inst(inst) = &line.item else {
-            continue;
-        };
-        match inst {
-            LirInst::LdMem8 { addr, .. }
-            | LirInst::StMem8 { addr, .. }
-            | LirInst::Ld16Mem { addr, .. }
-            | LirInst::St16Mem { addr, .. } => {
-                if addr.symbol() == Some("__aun_ram") {
-                    keys.insert(addr.format_zilog());
-                }
-            }
-            LirInst::Raw(raw) => {
-                let code = raw.split(';').next().unwrap_or(raw);
-                if let Some(idx) = code.find("(__aun_ram")
-                    && let Some(end) = code[idx..].find(')')
-                {
-                    keys.insert(code[idx + 1..idx + end].trim().to_string());
-                }
-            }
-            _ => {}
-        }
-    }
-    keys
-}
-
 fn optimize_lines(
     lines: Vec<LirLine>,
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
-    fn_sb_ranges: &HashMap<String, (u16, u16)>,
     no_bc_fns: &HashSet<String>,
     remat_info: Option<&crate::analysis::RematProgramInfo>,
     size_mode: bool,
@@ -459,7 +373,6 @@ fn optimize_lines(
             && lines.len() >= 4
             && (stage1_cache.is_some() || fn_cache_dir.is_some())
         {
-            let empty_multi = HashSet::new();
             let empty_summaries = context::ModuleCalleeSummaries::default();
             let empty_dead_regs = HashMap::new();
             let key = fn_cache::compute_z80_fn_key(
@@ -467,9 +380,7 @@ fn optimize_lines(
                 None,
                 size_mode,
                 fn_private_ranges,
-                fn_sb_ranges,
                 no_bc_fns,
-                &empty_multi,
                 &empty_summaries,
                 &empty_dead_regs,
                 remat_info,
@@ -485,14 +396,8 @@ fn optimize_lines(
                 }
                 cached
             } else {
-                let opt = optimize_chunk_intra(
-                    lines.into(),
-                    fn_private_ranges,
-                    fn_sb_ranges,
-                    no_bc_fns,
-                    remat_info,
-                    None,
-                );
+                let opt =
+                    optimize_chunk_intra(lines.into(), fn_private_ranges, no_bc_fns, remat_info);
                 if let Some(dir) = &fn_cache_dir {
                     let encoded = fn_cache::encode_lir_lines(&opt);
                     let _ = aun_ir::disk_cache::write_fn_bytes(dir, &key, &encoded);
@@ -503,14 +408,7 @@ fn optimize_lines(
                 opt
             }
         } else {
-            optimize_chunk_intra(
-                lines.into(),
-                fn_private_ranges,
-                fn_sb_ranges,
-                no_bc_fns,
-                remat_info,
-                None,
-            )
+            optimize_chunk_intra(lines.into(), fn_private_ranges, no_bc_fns, remat_info)
         };
         let mut out = optimize_chunk_inter(stage1.into(), fn_private_ranges, no_bc_fns);
         size_rules::forward_spilled_reg_reloads(&mut out);
@@ -524,19 +422,6 @@ fn optimize_lines(
         .iter()
         .find(|l| matches!(&l.item, LirItem::Equ(name, _) if name == "__aun_ram"))
         .cloned();
-
-    // Identify `(__aun_ram ...)` slots referenced in >= 2 distinct chunks so `fold_loop_counter_spill`
-    // never treats a cross-function global as a private loop counter spill.
-    let mut key_chunk_counts: HashMap<String, usize> = HashMap::new();
-    for &(s, e, _, _) in &merged_spans {
-        for key in collect_ram_keys_in_chunk(&lines[s..e]) {
-            *key_chunk_counts.entry(key).or_default() += 1;
-        }
-    }
-    let multi_fn_ram_syms: HashSet<String> = key_chunk_counts
-        .into_iter()
-        .filter_map(|(k, c)| (c >= 2).then_some(k))
-        .collect();
 
     let callee_dead_regs = context::compute_callee_entry_dead_regs(&lines);
     let stage1_summaries = context::ModuleCalleeSummaries::entry_dead_only(
@@ -578,9 +463,7 @@ fn optimize_lines(
                     uchiguri_equ.as_ref(),
                     size_mode,
                     fn_private_ranges,
-                    fn_sb_ranges,
                     no_bc_fns,
-                    &multi_fn_ram_syms,
                     &empty_summaries,
                     &callee_dead_regs,
                     remat_info,
@@ -612,14 +495,7 @@ fn optimize_lines(
             false
         };
         let mut opt = context::with_module_callee_summaries(stage1_summaries.clone(), || {
-            optimize_chunk_intra(
-                chunk.into(),
-                fn_private_ranges,
-                fn_sb_ranges,
-                no_bc_fns,
-                remat_info,
-                Some(&multi_fn_ram_syms),
-            )
+            optimize_chunk_intra(chunk.into(), fn_private_ranges, no_bc_fns, remat_info)
         });
         if prepended_equ
             && opt
@@ -685,12 +561,7 @@ fn optimize_lines(
         },
     );
     bypass_single_jp_thunks(&mut out, fn_private_ranges, remat_info);
-    aligned256_lut::optimize_aligned256_lut_pairs(
-        &mut out,
-        fn_private_ranges,
-        fn_sb_ranges,
-        no_bc_fns,
-    );
+    aligned256_lut::optimize_aligned256_lut_pairs(&mut out, fn_private_ranges, no_bc_fns);
     size_rules::forward_spilled_reg_reloads(&mut out);
     for line in &mut out {
         line.strip_asm_begin_annotations();
@@ -892,10 +763,8 @@ pub(crate) fn rewrite_external_jp_thunks(
 fn optimize_chunk_intra(
     mut lines: LineBuffer,
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
-    fn_sb_ranges: &HashMap<String, (u16, u16)>,
     no_bc_fns: &HashSet<String>,
     remat_info: Option<&crate::analysis::RematProgramInfo>,
-    multi_fn_ram_syms: Option<&HashSet<String>>,
 ) -> Vec<LirLine> {
     let mut converged = false;
     let mut iters = 0usize;
@@ -905,53 +774,39 @@ fn optimize_chunk_intra(
         let (next, changed1_bit) = bit_ops::run_pass(&next);
         let changed1 = changed1 || changed1_bit;
         let has_idx = context::ChunkFeatures::scan(&next).has_index_reg;
-        let (next, changed1a) = if has_idx {
-            eliminate_redundant_index_reg_copies(&next)
-        } else {
-            (next, false)
-        };
         let (next, changed1a2) = if has_idx {
             rewrite_live_ix_ram_reloads(&next)
         } else {
             (next, false)
         };
-        let (next, changed1a3) = fuse_bool_materialization_branches(&next);
-        let (next, changed1a6) =
-            opt_wave::eliminate_ram_pair_bounces(&next, fn_private_ranges, fn_sb_ranges);
+        let (next, changed1a6) = opt_wave::eliminate_ram_pair_bounces(&next, fn_private_ranges);
         let (next1b, changed1b) = eliminate_redundant_reg_reloads_with_bc(
             &next,
             fn_private_ranges,
-            fn_sb_ranges,
             no_bc_fns,
             remat_info.map(|ri| &ri.rom_const_syms),
         );
-        let (next1c, changed1c) = if fn_sb_ranges.is_empty() && fn_private_ranges.is_empty() {
+        let (next1c, changed1c) = if fn_private_ranges.is_empty() {
             (next1b, false)
         } else {
-            coalesce_forward_store_copies(&next1b, fn_private_ranges, fn_sb_ranges)
-        };
-        let (next1c, changed1e) = if fn_sb_ranges.is_empty() {
-            (next1c, false)
-        } else {
-            rematerialize_indexed_spills(&next1c, fn_sb_ranges)
+            coalesce_forward_store_copies(&next1b, fn_private_ranges)
         };
         let (next1d, changed1d) = if fn_private_ranges.is_empty() {
             (next1c, false)
         } else {
-            coalesce_duplicate_private_spills(&next1c, fn_private_ranges, fn_sb_ranges)
+            coalesce_duplicate_private_spills(&next1c, fn_private_ranges)
         };
-        let (next2, changed2) = if fn_private_ranges.is_empty() && fn_sb_ranges.is_empty() {
+        let (next2, changed2) = if fn_private_ranges.is_empty() {
             (next1d, false)
         } else {
-            eliminate_dead_scratch_stores(&next1d, fn_private_ranges, fn_sb_ranges)
+            eliminate_dead_scratch_stores(&next1d, fn_private_ranges)
         };
-        let (next2c, changed2c) = if fn_sb_ranges.is_empty() && fn_private_ranges.is_empty() {
+        let (next2c, changed2c) = if fn_private_ranges.is_empty() {
             (next2, false)
         } else {
             let (p, ch) = promote_single_block_spills_to_regs(
                 &next2,
                 fn_private_ranges,
-                fn_sb_ranges,
                 &['h', 'l', 'b', 'c'],
                 Some(no_bc_fns),
             );
@@ -961,38 +816,29 @@ fn optimize_chunk_intra(
                 (p, false)
             }
         };
-        let (next3, changed1e2) = if fn_sb_ranges.is_empty() && fn_private_ranges.is_empty() {
+        let (next3, changed1e2) = if fn_private_ranges.is_empty() {
             (next2c, false)
         } else {
             global_reload::rematerialize_u8_indexed_and_static_spills(
                 &next2c,
                 fn_private_ranges,
-                fn_sb_ranges,
                 remat_info,
             )
         };
-        let (next3b, changed3b) = if fn_sb_ranges.is_empty() && fn_private_ranges.is_empty() {
+        let (next3b, changed3b) = if fn_private_ranges.is_empty() {
             (next3, false)
         } else {
-            promote_single_block_spills_to_stack(&next3, fn_private_ranges, fn_sb_ranges)
+            promote_single_block_spills_to_stack(&next3, fn_private_ranges)
         };
         let (next3b, changed3b2) = opt_wave::sink_a_past_push_pop_af(&next3b);
-        let (next3b, changed3b4) =
-            param_spill_sink::sink_entry_param_spills_past_early_return(&next3b, fn_private_ranges);
-        let (next3c, changed3c) = if fn_private_ranges.is_empty() {
+        let (next3d, changed3d) = if fn_private_ranges.is_empty() {
             (next3b, false)
         } else {
-            promote_leaf_u8_spills_to_hl(&next3b, fn_private_ranges)
+            promote_entry_16bit_spills_to_hl_or_stack(&next3b, fn_private_ranges)
         };
-        let (next3d, changed3d) = if fn_private_ranges.is_empty() {
-            (next3c, false)
-        } else {
-            promote_entry_16bit_spills_to_hl_or_stack(&next3c, fn_private_ranges)
-        };
-        let (next4, changed4) = size_peep::optimize_bcd_direct_branch(&next3d);
-        let (next4b, changed4b) = size_peep::optimize_z80_size_peepholes(&next4);
+        let (next4b, changed4b) = size_peep::optimize_z80_size_peepholes(&next3d);
         let (next4c, changed4c) = size_rules::run_slot_rules(&next4b);
-        let (next4d, changed4d) = size_rules::run_line_rules(&next4c, multi_fn_ram_syms);
+        let (next4d, changed4d) = size_rules::run_line_rules(&next4c);
         let (next4d2, changed4d2) = size_rules::coalesce_pop_push_pairs(&next4d);
         let (next4e, changed4e) = optimize_pair_copies(&next4d2);
         let next4e = if changed2c || changed4b || changed4c || changed4d {
@@ -1006,23 +852,17 @@ fn optimize_chunk_intra(
         let (next5, changed5) = optimize_cfg(&next4h);
         lines = next5;
         if !changed1
-            && !changed1a
             && !changed1a2
-            && !changed1a3
             && !changed1a6
             && !changed1b
             && !changed1c
             && !changed1d
-            && !changed1e
             && !changed1e2
             && !changed2
             && !changed2c
             && !changed3b
             && !changed3b2
-            && !changed3b4
-            && !changed3c
             && !changed3d
-            && !changed4
             && !changed4b
             && !changed4c
             && !changed4d
@@ -1046,7 +886,6 @@ fn optimize_chunk_intra(
         let (next, _) = eliminate_redundant_reg_reloads_with_bc(
             &next,
             fn_private_ranges,
-            fn_sb_ranges,
             no_bc_fns,
             remat_info.map(|ri| &ri.rom_const_syms),
         );
@@ -1084,7 +923,6 @@ fn optimize_chunk_inter(
 ) -> Vec<LirLine> {
     let feat = context::ChunkFeatures::scan(&lines);
     if feat.has_backedge {
-        lines = loop_hl::promote_de_stride_loop_to_hl(&lines);
         let (bit_opt, _) = bit_ops::run_pass(&lines);
         lines = bit_opt;
     }
@@ -1092,47 +930,24 @@ fn optimize_chunk_inter(
     if feat.has_index_reg {
         lines = loop_hl::demote_single_field_ix_loop_to_biased_hl(&lines);
     }
-    lines = loop_shift_ptr::fuse_msb_lsb_test_and_shift(&lines);
     if feat.has_backedge {
-        if feat.has_index_reg {
-            lines = loop_shift_ptr::promote_ix_strided_rmw_and_spill_ptr_loop(
-                &lines,
-                fn_private_ranges,
-            );
-        }
-        lines = hal_cleanups::promote_three_cursor_strided_loop(&lines, fn_private_ranges);
         lines = late_peep::fold_dec_b_nz_to_djnz(&lines);
         lines = loop_hl::keep_djnz_acc_in_a(&lines);
     }
-    lines = loop_bresenham::cse_cmp_sub_carry_branch(&lines);
     if feat.has_backedge {
         lines = loop_bresenham::keep_multiblock_djnz_cursor_in_hl(&lines, fn_private_ranges, false);
-        lines = loop_bresenham::avoid_post_rot_mask_spill_via_push_de(&lines, fn_private_ranges);
-        lines = loop_bresenham_ix::optimize_xmajor_bresenham_de_sy_ix(&lines, fn_private_ranges);
-        lines = loop_bresenham_ix::optimize_ymajor_bresenham_de_sy_ix(&lines, fn_private_ranges);
     }
-    if feat.has_ldir {
-        if feat.has_backedge {
-            lines = loop_ldir::keep_ldir_row_cursor_in_hl(&lines, fn_private_ranges);
-            lines = loop_ldir::keep_2d_ldir_ptrs_in_hl_de(&lines, fn_private_ranges);
-        }
-        lines = loop_ldir::reuse_post_ldir_ptrs(&lines);
+    if feat.has_ldir && feat.has_backedge {
+        lines = loop_ldir::keep_ldir_row_cursor_in_hl(&lines, fn_private_ranges);
     }
-    if feat.has_backedge {
-        lines = loop_djnz::continue_hl_across_djnz_loops(&lines, fn_private_ranges);
-    }
-    lines = hal_cleanups::cleanup_hal_leftovers(&lines, fn_private_ranges, no_bc_fns);
+    lines = hal_cleanups::cleanup_hal_leftovers(&lines, fn_private_ranges);
     lines = hal_cleanups::fuse_zero_tests_and_const_sub16(&lines);
     if feat.has_backedge {
         lines = loop_u8_spill::promote_djnz_u8_spills_to_regs(&lines, fn_private_ranges, no_bc_fns);
     }
     lines = hal_cleanups::elide_redundant_reg_copies(&lines);
     if feat.has_backedge {
-        lines =
-            loop_u8_spill::optimize_djnz_2bit_deinterleave_and_hl_cursor(&lines, fn_private_ranges);
-        lines = loop_cursor_cold::promote_djnz_cursor_with_cold_flush(&lines, fn_private_ranges);
         lines = loop_bresenham::keep_multiblock_djnz_cursor_in_hl(&lines, fn_private_ranges, true);
-        lines = loop_cursor_cold::keep_djnz_scan_ptr_in_hl_with_cold_arm(&lines, fn_private_ranges);
     }
     if feat.has_index_reg && feat.has_backedge {
         lines = size_peep::share_hl_static_base(&lines).0;
@@ -1141,7 +956,7 @@ fn optimize_chunk_inter(
     let mut lines = late_peep::run_late_peep_folds_with_priv(&lines, fn_private_ranges);
     if feat.has_backedge {
         lines = hoist_loop_invariant_ix_iy_stride_de(&lines, fn_private_ranges);
-        lines = loop_djnz_hoist::hoist_multibb_djnz_invariants_and_ix_cursor(
+        lines = loop_djnz_hoist::hoist_multibb_djnz_invariant_u8_reloads(
             &lines,
             fn_private_ranges,
             no_bc_fns,
@@ -1151,39 +966,14 @@ fn optimize_chunk_inter(
         ram_roundtrip::eliminate_ram_roundtrips_with_priv(&lines, fn_private_ranges, no_bc_fns);
     if feat.has_backedge {
         lines = loop_bresenham::hoist_loop_carried_hl_ptr_and_de_stride(&lines, fn_private_ranges);
-        lines = loop_djnz::hoist_scan_stride(&lines);
     }
     if context::ChunkFeatures::scan(&lines).has_ex_de_hl {
-        let mut lines = cancel_redundant_ex_de_hl_stream(&lines);
+        let mut lines = lines.into_vec();
         pair_copy::access_memory_through_hl(&mut lines);
         lines
     } else {
         lines.into_vec()
     }
-}
-
-/// Cancels redundant `ex de, hl; <DE/HL-clean straight-line insts>; ex de, hl` pairs left behind
-/// by inter-block loop hoisting passes (`loop_hl`, `hoist_loop_carried_hl_ptr_and_de_stride`, #952).
-fn cancel_redundant_ex_de_hl_stream(lines: &[LirLine]) -> Vec<LirLine> {
-    use crate::lir::LirRegion;
-    let mut out = Vec::with_capacity(lines.len());
-    let mut in_asm = false;
-    let mut i = 0;
-    while i < lines.len() {
-        match lines[i].annotations.region {
-            Some(LirRegion::AsmBegin) => in_asm = true,
-            Some(LirRegion::AsmEnd) => in_asm = false,
-            _ => {}
-        }
-        if !in_asm && let Some(end_idx) = local::match_redundant_ex_de_hl(lines, i, lines.len()) {
-            out.extend_from_slice(&lines[i + 1..end_idx]);
-            i = end_idx + 1;
-            continue;
-        }
-        out.push(lines[i].clone());
-        i += 1;
-    }
-    out
 }
 
 pub(super) fn is_bb_label(lbl: &str) -> bool {
@@ -1252,7 +1042,7 @@ pub(super) fn resolve_ram_addr(
 }
 
 /// Returns `true` iff every byte in `[addr, addr + width)` lies within a verified function-private
-/// Uchiguri range (`priv_ranges`) or state-buffer range (`sb_range`).
+/// Uchiguri range (`priv_ranges`).
 ///
 /// Non-banked `static mut` globals also live under `__aun_ram + offset` outside `priv_ranges`, so
 /// `__aun_ram` expressions are never treated as private without an explicit range match.
@@ -1261,9 +1051,8 @@ pub(super) fn is_private_ram_span(
     width: u16,
     uchiguri_base: Option<u16>,
     priv_ranges: &[(u16, u16)],
-    sb_range: Option<(u16, u16)>,
 ) -> bool {
-    if width == 0 || (priv_ranges.is_empty() && sb_range.is_none()) {
+    if width == 0 || priv_ranges.is_empty() {
         return false;
     }
     let Some(start) = resolve_ram_addr(addr, uchiguri_base) else {
@@ -1273,7 +1062,6 @@ pub(super) fn is_private_ram_span(
         return false;
     };
     priv_ranges.iter().any(|&(lo, hi)| start >= lo && end <= hi)
-        || sb_range.is_some_and(|(lo, hi)| start >= lo && end <= hi)
 }
 
 /// Typed RAM overlap check between `inst` and `[sym, sym + width)`.
@@ -1355,24 +1143,6 @@ pub(super) fn fixed_memory_accesses(
         };
         Some((view::expression_address(expr)?, access.size, access.kind))
     })
-}
-
-/// Private static scratch cannot alias the hardware stack. Every other write
-/// remains an alias barrier until the transformation proves a fixed disjoint span.
-pub(super) fn writes_nonstack_memory(inst: &LirInst) -> bool {
-    use crate::lir::{MemoryAddress, MemoryKind, Reg16};
-    let effects = inst.effects();
-    effects.is_reg_opaque()
-        || effects.memory.iter().flatten().any(|access| {
-            access.kind != MemoryKind::Read
-                && !matches!(
-                    access.address,
-                    MemoryAddress::Indirect {
-                        base: Reg16::SP,
-                        ..
-                    }
-                )
-        })
 }
 
 pub(super) fn in_ranges(addr: u16, ranges: &[(u16, u16)]) -> bool {
@@ -2135,51 +1905,6 @@ pub(crate) fn collapse_smc_forwarding_stubs(
 #[cfg(test)]
 mod ex_de_hl_cancel_tests {
     use super::*;
-    use crate::lir::{Cond, LirInst, LirItem, LirLine, Reg8};
-
-    #[test]
-    fn cancels_ex_de_hl_across_dehl_clean_ops_and_void_ret_cc() {
-        let mut lines = LirLine::parse_legacy_lines(&[
-            "    ex de, hl".to_string(),
-            "    ld a, (__aun_ram + 2)".to_string(),
-            "    ld c, a".to_string(),
-            "    or a".to_string(),
-            "    ret z".to_string(),
-            "    ex de, hl".to_string(),
-        ]);
-        // Mark `ret z` as void (no live return registers).
-        lines[4].annotations.live = Some(Vec::new());
-        let out = cancel_redundant_ex_de_hl_stream(&lines);
-        assert!(
-            !out.iter()
-                .any(|l| matches!(l.item, LirItem::Inst(LirInst::ExDeHl))),
-            "redundant ex de, hl pair around DE/HL-clean ops + void ret z must cancel: {out:?}"
-        );
-        assert_eq!(out.len(), 4);
-    }
-
-    #[test]
-    fn preserves_ex_de_hl_when_ret_cc_returns_hl() {
-        let mut lines = LirLine::parse_legacy_lines(&[
-            "    ex de, hl".to_string(),
-            "    or a".to_string(),
-            "    ret z".to_string(),
-            "    ex de, hl".to_string(),
-        ]);
-        lines[2].annotations.live = Some(vec![Reg8::H, Reg8::L]);
-        assert!(matches!(
-            lines[2].item,
-            LirItem::Inst(LirInst::Ret(Some(Cond::Z)))
-        ));
-        let out = cancel_redundant_ex_de_hl_stream(&lines);
-        assert_eq!(
-            out.iter()
-                .filter(|l| matches!(l.item, LirItem::Inst(LirInst::ExDeHl)))
-                .count(),
-            2,
-            "ex de, hl must NOT cancel across ret z that returns HL: {out:?}"
-        );
-    }
 
     /// A rule that starts before an asm region must not delete an instruction inside it: the region's
     /// `@uses` would no longer list what the region reads.

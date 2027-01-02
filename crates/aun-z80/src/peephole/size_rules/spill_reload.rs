@@ -1,9 +1,6 @@
 //! Reloads of spilled `__aun_ram` bytes that a register can serve instead.
 
-use super::lir_query::{
-    inst_of, inst_touches_reg8, is_aun_ram_sym, is_shared_ram_sym, label_of, next_code,
-    reg_dead_after, retain_non_deleted, touches_reg8_or_calls,
-};
+use super::lir_query::{is_aun_ram_sym, label_of, retain_non_deleted, touches_reg8_or_calls};
 use super::slot_buf::{SlotBuf, next_slot, top_level_fn_spans};
 use crate::lir::{
     AluOp8, Cond, ControlFlow, FlagSet, LirInst, LirItem, LirLine, LirRegion, MemoryKind, Op8,
@@ -11,7 +8,7 @@ use crate::lir::{
 };
 use crate::peephole::line_overlaps_ram_span;
 use crate::peephole::liveness::OptBufLiveness;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// Caches a spilled `u8` local that is read three or more times in `E` or `D` where that register
 /// is dead (#410.1).
@@ -339,139 +336,6 @@ fn is_a_dead_in_fn(
         false,
         None,
     )
-}
-
-/// Eliminates loop-counter spills within a block
-/// (`ld a, r; inc/dec a; ld (S), a ... ld a, (S); ld r, a`, #459.1).
-pub(super) fn fold_loop_counter_spill(
-    lines: &mut Vec<LirLine>,
-    multi_fn_ram_syms: Option<&HashSet<String>>,
-) -> bool {
-    let mut ram_refs: HashMap<String, usize> = HashMap::new();
-    for line in lines.iter() {
-        if let Some(inst) = inst_of(line) {
-            let sym_opt = match inst {
-                LirInst::LdMem8 { addr, .. }
-                | LirInst::StMem8 { addr, .. }
-                | LirInst::Ld16Mem { addr, .. }
-                | LirInst::St16Mem { addr, .. } => Some(addr),
-                _ => None,
-            };
-            if let Some(sym) = sym_opt
-                && is_shared_ram_sym(sym)
-            {
-                *ram_refs.entry(sym.format_zilog()).or_default() += 1;
-            }
-        }
-    }
-
-    let mut deleted = vec![false; lines.len()];
-    let mut changed = false;
-    let mut i = 0;
-    while i < lines.len() {
-        let Some(LirInst::Ld8 {
-            dst: Reg8::A,
-            src: Op8::Reg(r @ (Reg8::B | Reg8::C | Reg8::D | Reg8::E)),
-        }) = inst_of(&lines[i])
-        else {
-            i += 1;
-            continue;
-        };
-        let r = *r;
-        let Some(i1) = next_code(lines, i + 1) else {
-            break;
-        };
-        let is_inc = matches!(inst_of(&lines[i1]), Some(LirInst::Inc8(Op8::Reg(Reg8::A))));
-        let is_dec = matches!(inst_of(&lines[i1]), Some(LirInst::Dec8(Op8::Reg(Reg8::A))));
-        if !is_inc && !is_dec {
-            i += 1;
-            continue;
-        }
-        let Some(i2) = next_code(lines, i1 + 1) else {
-            break;
-        };
-        let Some(LirInst::StMem8 {
-            addr: slot,
-            src: Reg8::A,
-        }) = inst_of(&lines[i2])
-        else {
-            i += 1;
-            continue;
-        };
-        if !is_shared_ram_sym(slot) {
-            i += 1;
-            continue;
-        }
-        let slot = slot.clone();
-        let slot_key = slot.format_zilog();
-        if ram_refs.get(&slot_key).copied().unwrap_or(0) != 2
-            || multi_fn_ram_syms.is_some_and(|s| s.contains(&slot_key))
-        {
-            i += 1;
-            continue;
-        }
-
-        let mut k = i2 + 1;
-        let mut found: Option<(usize, usize)> = None;
-        while let Some(cur) = next_code(lines, k) {
-            if !matches!(lines[cur].item, LirItem::Inst(_)) {
-                break;
-            }
-            if let Some(LirInst::LdMem8 { dst: Reg8::A, addr }) = inst_of(&lines[cur])
-                && addr == &slot
-            {
-                if let Some(next) = next_code(lines, cur + 1)
-                    && matches!(
-                        inst_of(&lines[next]),
-                        Some(LirInst::Ld8 {
-                            dst,
-                            src: Op8::Reg(Reg8::A)
-                        }) if *dst == r
-                    )
-                {
-                    found = Some((cur, next));
-                }
-                break;
-            }
-            if inst_touches_reg8(&lines[cur], r)
-                || line_overlaps_ram_span(&lines[cur], &slot, 1, None)
-            {
-                break;
-            }
-            k = cur + 1;
-        }
-
-        if let Some((reload_i, mov_r_i)) = found {
-            lines[i] = LirLine::from(if is_inc {
-                LirInst::Inc8(Op8::Reg(r))
-            } else {
-                LirInst::Dec8(Op8::Reg(r))
-            });
-            lines[i1] = LirLine::from(LirInst::Ld8 {
-                dst: Reg8::A,
-                src: Op8::Reg(r),
-            });
-            deleted[i2] = true;
-            if reg_dead_after(lines, mov_r_i + 1, RegSet::r8(Reg8::A), FlagSet::NONE) {
-                deleted[reload_i] = true;
-            } else {
-                lines[reload_i] = LirLine::from(LirInst::Ld8 {
-                    dst: Reg8::A,
-                    src: Op8::Reg(r),
-                });
-            }
-            deleted[mov_r_i] = true;
-            changed = true;
-            i = mov_r_i + 1;
-            continue;
-        }
-        i += 1;
-    }
-
-    if changed {
-        retain_non_deleted(lines, &deleted);
-    }
-    changed
 }
 
 /// Intra-BB spill-to-register forwarding for `__aun_ram` byte slots (#934).

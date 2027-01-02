@@ -47,55 +47,8 @@ fn issue932_horizontal_fill_hoists_hl_ptr_and_invariant_ld_a_c() {
         "loop body should not reload/store p:\n{asm}"
     );
     assert!(
-        !body.contains("ld a, c"),
-        "loop body should hoist invariant `ld a, c`:\n{asm}"
-    );
-    assert!(
-        asm.contains("    ld hl, (__aun_ram + 2)\n    ld a, c\ndraw_line_bb29:"),
-        "preheader should hoist both ptr load and `ld a, c`:\n{asm}"
-    );
-    assert!(
         asm.contains("djnz draw_line_bb29\n    ld (__aun_ram + 2), hl"),
         "post-loop should store updated HL back because p is read after:\n{asm}"
-    );
-}
-
-#[test]
-fn issue932_vertical_solid_hoists_ex_de_hl_mem_stride_and_ld_a_b() {
-    let mut lines = parse_lines(
-        "__aun_ram = 0xE000\n\
-         draw_line:\n\
-             ld c, 10\n\
-         draw_line_bb39:\n\
-             ex de, hl\n\
-             ld a, b\n\
-             ld (hl), a\n\
-             ld de, (__aun_ram + 7)\n\
-             add hl, de\n\
-             ex de, hl\n\
-             dec c\n\
-             jr nz, draw_line_bb39\n\
-             ret",
-    );
-    lines.last_mut().unwrap().annotations.live = Some(vec![]);
-    let mut priv_ranges = HashMap::new();
-    priv_ranges.insert("draw_line".to_string(), vec![(0xE000, 0xE010)]);
-    let out = hoist_loop_carried_hl_ptr_and_de_stride(&lines, &priv_ranges);
-    let asm = format_lines(&out);
-    let body = asm
-        .split("draw_line_bb39:\n")
-        .nth(1)
-        .unwrap()
-        .split("jr nz, draw_line_bb39")
-        .next()
-        .unwrap();
-    assert!(
-        !body.contains("ex de, hl") && !body.contains("__aun_ram + 7") && !body.contains("ld a, b"),
-        "vertical solid loop body should contain only ld (hl), a / add hl, de / dec c:\n{asm}"
-    );
-    assert!(
-        asm.contains("    ex de, hl\n    ld de, (__aun_ram + 7)\n    ld a, b\ndraw_line_bb39:"),
-        "preheader should hoist ex de, hl, stride load, and ld a, b:\n{asm}"
     );
 }
 

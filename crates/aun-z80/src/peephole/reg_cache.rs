@@ -259,34 +259,6 @@ impl RegCache {
             self.hl_base_off = None;
         }
     }
-
-    /// Drops cached memory-address facts for single-block scratch slots when
-    /// crossing a `_bb` boundary so later `eliminate_dead_bb_scratch_stores`
-    /// never sees a cross-BB dependency on a store it assumes is block-local.
-    fn invalidate_range(&mut self, uchiguri_base: Option<u16>, lo: u16, hi: u16) {
-        let in_sb = |x: MemAddr, w: u16| -> bool {
-            let Some(a) = (match (x, uchiguri_base) {
-                (MemAddr::Uchiguri(off), Some(base)) => base.checked_add(off),
-                (MemAddr::Fixed(a), None) => Some(a),
-                _ => None,
-            }) else {
-                return false;
-            };
-            let a_end = u32::from(a) + u32::from(w);
-            u32::from(a) < u32::from(hi) && a_end > u32::from(lo)
-        };
-        self.hl_addrs.retain(|&x| !in_sb(x, 2));
-        self.de_addrs.retain(|&x| !in_sb(x, 2));
-        self.a_addrs.retain(|&x| !in_sb(x, 1));
-        self.ix_addrs.retain(|&x| !in_sb(x, 2));
-        self.iy_addrs.retain(|&x| !in_sb(x, 2));
-        self.ix_disp_in_mem.retain(|_, &mut x| !in_sb(x, 2));
-        if let Some((base, _)) = self.hl_base_off
-            && in_sb(base, 2)
-        {
-            self.hl_base_off = None;
-        }
-    }
 }
 
 fn format_mem_addr(addr: MemAddr) -> b::Arg {
@@ -486,21 +458,13 @@ fn next_plain_inst(lines: &[LirLine], kinds: &[RuleKind], start: usize) -> Optio
 pub(super) fn eliminate_redundant_reg_reloads(
     lines: &[LirLine],
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
-    fn_sb_ranges: &HashMap<String, (u16, u16)>,
 ) -> (LineBuffer, bool) {
-    eliminate_redundant_reg_reloads_with_bc(
-        lines,
-        fn_private_ranges,
-        fn_sb_ranges,
-        &HashSet::new(),
-        None,
-    )
+    eliminate_redundant_reg_reloads_with_bc(lines, fn_private_ranges, &HashSet::new(), None)
 }
 
 pub(super) fn eliminate_redundant_reg_reloads_with_bc(
     lines: &[LirLine],
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
-    fn_sb_ranges: &HashMap<String, (u16, u16)>,
     no_bc_fns: &HashSet<String>,
     rom_syms: Option<&HashSet<String>>,
 ) -> (LineBuffer, bool) {
@@ -611,7 +575,6 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
     let mut changed = false;
     let mut cache = RegCache::default();
     let mut cur_private: Option<&Vec<(u16, u16)>> = None;
-    let mut cur_sb: Option<(u16, u16)> = None;
     let mut cur_fn_prefix: Option<String> = None;
     let mut cur_can_use_bc = false;
     let mut cur_iy_is_rom = false;
@@ -642,7 +605,6 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
             RuleKind::Directive => {
                 cache.clear();
                 cur_private = None;
-                cur_sb = None;
                 cur_fn_prefix = None;
                 cur_can_use_bc = false;
                 cur_iy_is_rom = false;
@@ -664,7 +626,6 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
                 }
                 if let Some(ranges) = fn_private_ranges.get(lbl) {
                     cur_private = Some(ranges);
-                    cur_sb = fn_sb_ranges.get(lbl).copied();
                     cur_fn_prefix = Some(format!("{lbl}_"));
                     cur_can_use_bc = !no_bc_fns.contains(lbl);
                 } else if !cur_fn_prefix.as_deref().is_some_and(|p| lbl.starts_with(p))
@@ -672,7 +633,6 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
                     && !lbl.starts_with("__scan_reenter_")
                 {
                     cur_private = None;
-                    cur_sb = None;
                     cur_fn_prefix = None;
                     cur_can_use_bc = false;
                 }
@@ -681,9 +641,6 @@ pub(super) fn eliminate_redundant_reg_reloads_with_bc(
                         record_edge(lbl, &cache, &mut incoming);
                     }
                     cache = incoming.remove(lbl).flatten().unwrap_or_default();
-                    if let Some((lo, hi)) = cur_sb {
-                        cache.invalidate_range(uchiguri_base, lo, hi);
-                    }
                 } else {
                     cache.clear();
                 }
@@ -2279,13 +2236,8 @@ nudge_bb42:
         let lines =
             LirLine::parse_legacy_lines(&asm.lines().map(ToString::to_string).collect::<Vec<_>>());
         let priv_ranges = HashMap::from([("nudge".to_string(), vec![(0xC000u16, 0xC020u16)])]);
-        let (out, changed) = eliminate_redundant_reg_reloads_with_bc(
-            &lines,
-            &priv_ranges,
-            &HashMap::new(),
-            &HashSet::new(),
-            None,
-        );
+        let (out, changed) =
+            eliminate_redundant_reg_reloads_with_bc(&lines, &priv_ranges, &HashSet::new(), None);
         assert!(changed);
         let text = out
             .iter()
@@ -2304,7 +2256,6 @@ nudge_bb42:
         let (out_no_bc, _) = eliminate_redundant_reg_reloads_with_bc(
             &lines,
             &priv_ranges,
-            &HashMap::new(),
             &HashSet::from(["nudge".to_string()]),
             None,
         );
@@ -2333,7 +2284,7 @@ f:
         let lines =
             LirLine::parse_legacy_lines(&asm.lines().map(ToString::to_string).collect::<Vec<_>>());
         let priv_ranges = HashMap::from([("f".to_string(), vec![(0xC000u16, 0xC040u16)])]);
-        let (out, changed) = eliminate_redundant_reg_reloads(&lines, &priv_ranges, &HashMap::new());
+        let (out, changed) = eliminate_redundant_reg_reloads(&lines, &priv_ranges);
         assert!(changed);
         let text = out
             .iter()

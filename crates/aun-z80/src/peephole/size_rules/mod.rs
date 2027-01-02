@@ -5,8 +5,6 @@
 //! `Vec<LirLine>`. The order in [`run_slot_rules`] and [`run_line_rules`] matters: later rules
 //! match what earlier ones produce.
 
-use std::collections::HashSet;
-
 use super::buffer::LineBuffer;
 use crate::lir::LirLine;
 
@@ -23,7 +21,6 @@ mod spill_reload;
 mod stack_pairs;
 #[cfg(test)]
 mod tests;
-mod u8_clamp;
 
 pub(super) use hl_pointer::fold_adjacent_hl_sym_addrs_final;
 pub(super) use spill_reload::forward_spilled_reg_reloads;
@@ -99,22 +96,11 @@ pub(super) fn run_slot_rules(lines: &LineBuffer) -> (LineBuffer, bool) {
     (LineBuffer::from(buf.into_lines(helpers)), true)
 }
 
-pub(super) fn run_line_rules(
-    buf: &LineBuffer,
-    multi_fn_ram_syms: Option<&HashSet<String>>,
-) -> (LineBuffer, bool) {
+pub(super) fn run_line_rules(buf: &LineBuffer) -> (LineBuffer, bool) {
     let mut lines: Vec<LirLine> = buf.to_vec();
     let changed = [
         byte_values::fold_consecutive_add_a_imm(&mut lines),
-        spill_reload::fold_loop_counter_spill(&mut lines, multi_fn_ram_syms),
-        register_moves::fold_hl_bc_hl_roundtrip(&mut lines),
-        page_address::fold_hl_page_offset_step(&mut lines),
-        register_moves::fold_u32_carry_preserving_direct_store(&mut lines),
-        hl_pointer::fold_hoist_hl_test_and_set(&mut lines),
         register_moves::fold_dead_xor_a_and_ex_de_hl_call(&mut lines),
-        hl_pointer::fold_hoist_ptr_inc_across_gap(&mut lines),
-        u8_clamp::fold_two_sided_u8_clamp_in_a(&mut lines),
-        ldir_setup::fold_de_imm_add_hl_ldir_wrappers(&mut lines),
     ]
     .contains(&true);
     (LineBuffer::from(lines), changed)

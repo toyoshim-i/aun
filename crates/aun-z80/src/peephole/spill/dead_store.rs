@@ -1,6 +1,6 @@
 use super::super::*;
 use super::{
-    addr_in_sb, immediate_value, inst_touches_mem_range_sz, mem_ranges_overlap, reg_byte_width,
+    immediate_value, inst_touches_mem_range_sz, mem_ranges_overlap, reg_byte_width,
     sb_slot_dead_after_load,
 };
 use crate::lir::builder as b;
@@ -393,7 +393,6 @@ impl DupSpillState {
 pub(in crate::peephole) fn coalesce_duplicate_private_spills(
     lines: &[LirLine],
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
-    fn_sb_ranges: &HashMap<String, (u16, u16)>,
 ) -> (LineBuffer, bool) {
     let uchiguri_base = detect_uchiguri_base(lines);
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
@@ -563,11 +562,6 @@ pub(in crate::peephole) fn coalesce_duplicate_private_spills(
                 MemAddr::Fixed(a) => a,
             }
         };
-        let is_sb = |addr: MemAddr, w: u16| -> bool {
-            fn_name
-                .and_then(|name| fn_sb_ranges.get(name))
-                .is_some_and(|&(lo, hi)| addr_in_sb(addr, uchiguri_base, w, lo, hi))
-        };
         let rank_slot = |addr: MemAddr, w: u16| -> (u8, u8, u16) {
             (
                 u8::from(!must_keep.contains(&(addr, w))),
@@ -581,9 +575,6 @@ pub(in crate::peephole) fn coalesce_duplicate_private_spills(
             let my_rank = rank_slot(addr, w);
             if let Some(best_y) = partners
                 .into_iter()
-                // Do not extend a single-block slot's lifetime across a CFG edge.
-                // Later dead-BB-store elimination relies on the original SB metadata.
-                .filter(|&y| is_sb(addr, w) || !is_sb(y, w))
                 .filter(|&y| rank_slot(y, w) < my_rank)
                 .min_by_key(|&y| rank_slot(y, w))
                 && let RuleKind::Inst { ops, .. } = &kinds[idx]
@@ -618,15 +609,10 @@ pub(in crate::peephole) fn coalesce_duplicate_private_spills(
 pub(in crate::peephole) fn eliminate_dead_scratch_stores(
     lines: &[LirLine],
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
-    fn_sb_ranges: &HashMap<String, (u16, u16)>,
 ) -> (LineBuffer, bool) {
     let uchiguri_base = detect_uchiguri_base(lines);
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
-    let mut combined_ranges: HashMap<String, Vec<(u16, u16)>> = fn_private_ranges.clone();
-    for (k, &r) in fn_sb_ranges {
-        combined_ranges.entry(k.clone()).or_default().push(r);
-    }
-    let fn_spans = partition_fn_spans(lines, &kinds, &combined_ranges);
+    let fn_spans = partition_fn_spans(lines, &kinds, fn_private_ranges);
 
     let mut out: LineBuffer = LineBuffer::with_capacity(lines.len());
     let mut changed = false;
@@ -637,27 +623,9 @@ pub(in crate::peephole) fn eliminate_dead_scratch_stores(
             out.extend_from_slice(&lines[start..end]);
             continue;
         };
-        let fn_sb = match &kinds[start] {
-            RuleKind::Label(lbl) => fn_sb_ranges.get(lbl).copied(),
-            _ => None,
-        };
         let Some(cfg) = build_private_fn_cfg(lines, &kinds, start, end, uchiguri_base, ranges)
         else {
-            if let Some((lo, hi)) = fn_sb
-                && eliminate_dead_sb_stores_in_span(
-                    lines,
-                    &kinds,
-                    start,
-                    end,
-                    uchiguri_base,
-                    (lo, hi),
-                    &mut out,
-                )
-            {
-                changed = true;
-            } else if fn_sb.is_none() {
-                out.extend_from_slice(&lines[start..end]);
-            }
+            out.extend_from_slice(&lines[start..end]);
             continue;
         };
 
@@ -701,16 +669,6 @@ pub(in crate::peephole) fn eliminate_dead_scratch_stores(
             }
         }
 
-        // Determine which CFG blocks start a new IR basic block (`is_bb_label`, i.e. `*_bb<N>`)
-        // so single-block scratch (`fn_sb`) liveness is never propagated across IR BB boundaries
-        // (e.g. a spurious high-byte 16-bit read in another BB cannot keep a dead SB store alive,
-        // #912), while still preserving SB liveness across non-BB sub-labels inside one IR BB
-        // (such as `*_tail*` from tail-merging or `*_cmp_ovf_*`).
-        let is_ir_bb_entry: Vec<bool> = blk_ranges
-            .iter()
-            .map(|&(bs, _)| matches!(&kinds[bs], RuleKind::Label(lbl) if is_bb_label(lbl)))
-            .collect();
-
         let mut live_in: Vec<HashSet<MemAddr>> = vec![HashSet::new(); nb];
         let mut live_out: Vec<HashSet<MemAddr>> = vec![HashSet::new(); nb];
         loop {
@@ -718,17 +676,7 @@ pub(in crate::peephole) fn eliminate_dead_scratch_stores(
             for b in (0..nb).rev() {
                 let mut lo = HashSet::new();
                 for &s in &succs[b] {
-                    if is_ir_bb_entry[s]
-                        && let Some(sb) = fn_sb
-                    {
-                        for &byte_a in &live_in[s] {
-                            if !in_private_ranges(byte_a, uchiguri_base, &[sb]) {
-                                lo.insert(byte_a);
-                            }
-                        }
-                    } else {
-                        lo.extend(live_in[s].iter().copied());
-                    }
+                    lo.extend(live_in[s].iter().copied());
                 }
                 let mut li = use_bytes[b].clone();
                 for &byte_a in &lo {
@@ -873,195 +821,13 @@ pub(in crate::peephole) fn eliminate_dead_scratch_stores(
             }
         }
 
-        let sb_excluded = fn_sb
-            .is_some_and(|(lo, hi)| !safe_ranges.iter().any(|&(slo, shi)| slo <= lo && hi <= shi));
-        if sb_excluded {
-            let (lo, hi) = fn_sb.unwrap();
-            let mut span_lines: Vec<LirLine> = Vec::with_capacity(end - start);
-            for idx in start..end {
-                if !drop[idx - start] {
-                    span_lines.push(lines[idx].clone());
-                }
-            }
-            let span_kinds: Vec<RuleKind> = span_lines.iter().map(rule_view).collect();
-            if eliminate_dead_sb_stores_in_span(
-                &span_lines,
-                &span_kinds,
-                0,
-                span_lines.len(),
-                uchiguri_base,
-                (lo, hi),
-                &mut out,
-            ) {
-                changed = true;
-            }
-        } else {
-            for idx in start..end {
-                if !drop[idx - start] {
-                    out.push(lines[idx].clone());
-                }
+        for idx in start..end {
+            if !drop[idx - start] {
+                out.push(lines[idx].clone());
             }
         }
     }
     (out, changed)
-}
-
-/// Straight-line per-BB fallback for single-block scratch slots (`fn_sb_ranges`) in functions
-/// where full CFG construction bails out (e.g. inline asm `jp (iy)` / `ldi`) or where an
-/// unrelated basic block's `ld hl, __aun_ram + k` excluded the single-block range from
-/// `cfg.safe_ranges` (#912).
-fn eliminate_dead_sb_stores_in_span(
-    lines: &[LirLine],
-    kinds: &[RuleKind],
-    start: usize,
-    end: usize,
-    uchiguri_base: Option<u16>,
-    sb_range: (u16, u16),
-    out: &mut LineBuffer,
-) -> bool {
-    let (lo, hi) = sb_range;
-    let is_ram_addr_load = |mnemonic: &str, ops: &crate::peephole::view::Ops| -> bool {
-        mnemonic == "ld"
-            && ops.len() == 2
-            && matches!(
-                ops[0].to_ascii_lowercase().as_str(),
-                "hl" | "de" | "bc" | "ix" | "iy"
-            )
-            && !ops[1].starts_with('(')
-            && (if uchiguri_base.is_some() {
-                ops[1].contains("__aun_ram")
-            } else {
-                immediate_value(&ops[1]).is_some_and(|a| a >= lo && a < hi)
-            })
-    };
-
-    // Pre-mark straight-line BB segments that materialize a `__aun_ram`/scratch address into a
-    // register pair. Single-block scratch slots are never live across BB boundaries and never
-    // have their address taken in IR, so an indirect `(hl)`/`(de)`/`(bc)` in a BB with no
-    // RAM-address load cannot alias a single-block scratch slot.
-    let mut bb_has_ram_addr = vec![false; end - start];
-    let mut seg_start = start;
-    let mut seg_flag = false;
-    for idx in start..end {
-        match &kinds[idx] {
-            RuleKind::Label(_) | RuleKind::Directive => {
-                if seg_flag {
-                    bb_has_ram_addr[(seg_start - start)..(idx - start)].fill(true);
-                }
-                seg_start = idx + 1;
-                seg_flag = false;
-            }
-            RuleKind::Inst { mnemonic, ops, .. } => {
-                if is_ram_addr_load(mnemonic, ops) {
-                    seg_flag = true;
-                }
-                if matches!(
-                    mnemonic.as_str(),
-                    "jp" | "jr" | "djnz" | "ret" | "reti" | "retn" | "halt"
-                ) {
-                    if seg_flag {
-                        bb_has_ram_addr[(seg_start - start)..=(idx - start)].fill(true);
-                    }
-                    seg_start = idx + 1;
-                    seg_flag = false;
-                }
-            }
-            RuleKind::EmptyOrComment => {}
-        }
-    }
-    if seg_flag && seg_start < end {
-        bb_has_ram_addr[(seg_start - start)..(end - start)].fill(true);
-    }
-
-    let mut drop = vec![false; end - start];
-    let mut changed = false;
-    let mut live_bytes: HashSet<MemAddr> = HashSet::new();
-    let mut all_sb_live = false;
-    let mut in_guard = false;
-    for idx in (start..end).rev() {
-        let region = lines[idx].annotations.region;
-        if region == Some(LirRegion::VolatileEnd) || region == Some(LirRegion::AsmEnd) {
-            in_guard = true;
-            continue;
-        }
-        if region == Some(LirRegion::VolatileBegin) || region == Some(LirRegion::AsmBegin) {
-            in_guard = false;
-            continue;
-        }
-        if in_guard {
-            if let RuleKind::Inst { mnemonic, ops, .. } = &kinds[idx]
-                && mnemonic == "ld"
-                && ops.len() == 2
-                && let Some(addr) = memory_address(&ops[1])
-            {
-                for off in 0..reg_byte_width(&ops[0]) {
-                    live_bytes.insert(addr.add(off));
-                }
-            }
-            continue;
-        }
-        match &kinds[idx] {
-            RuleKind::EmptyOrComment => {}
-            RuleKind::Label(_) | RuleKind::Directive => {
-                live_bytes.clear();
-                all_sb_live = false;
-            }
-            RuleKind::Inst { mnemonic, ops, .. } => {
-                if matches!(
-                    mnemonic.as_str(),
-                    "jp" | "jr" | "djnz" | "ret" | "reti" | "retn" | "halt"
-                ) {
-                    live_bytes.clear();
-                    all_sb_live = false;
-                    continue;
-                }
-                if mnemonic == "ld" && ops.len() == 2 {
-                    if let Some(addr) = memory_address(&ops[0]) {
-                        let w = reg_byte_width(&ops[1]);
-                        let all_sb = (0..w).all(|off| {
-                            in_private_ranges(addr.add(off), uchiguri_base, &[(lo, hi)])
-                        });
-                        if all_sb
-                            && !all_sb_live
-                            && (0..w).all(|off| !live_bytes.contains(&addr.add(off)))
-                        {
-                            drop[idx - start] = true;
-                            changed = true;
-                            continue;
-                        }
-                        for off in 0..w {
-                            live_bytes.remove(&addr.add(off));
-                        }
-                        continue;
-                    }
-                    if is_ram_addr_load(mnemonic, ops) {
-                        all_sb_live = true;
-                        continue;
-                    }
-                    if let Some(addr) = memory_address(&ops[1]) {
-                        for off in 0..reg_byte_width(&ops[0]) {
-                            live_bytes.insert(addr.add(off));
-                        }
-                        continue;
-                    }
-                }
-                if bb_has_ram_addr[idx - start]
-                    && ops.iter().any(|o| {
-                        let t = o.trim();
-                        t.starts_with('(') && t.ends_with(')') && memory_address(o).is_none()
-                    })
-                {
-                    all_sb_live = true;
-                }
-            }
-        }
-    }
-    for idx in start..end {
-        if !drop[idx - start] {
-            out.push(lines[idx].clone());
-        }
-    }
-    changed
 }
 
 fn safe_to_reorder_before_global_store(
@@ -1128,24 +894,20 @@ fn safe_to_reorder_before_global_store(
 pub(in crate::peephole) fn coalesce_forward_store_copies(
     lines: &[LirLine],
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
-    fn_sb_ranges: &HashMap<String, (u16, u16)>,
 ) -> (LineBuffer, bool) {
-    let (mut cur, mut any_changed) =
-        coalesce_forward_store_copies_once(lines, fn_private_ranges, fn_sb_ranges);
+    let (mut cur, mut any_changed) = coalesce_forward_store_copies_once(lines, fn_private_ranges);
     for _ in 0..7 {
         if !any_changed {
             break;
         }
-        let (next, changed) =
-            coalesce_forward_store_copies_once(&cur, fn_private_ranges, fn_sb_ranges);
+        let (next, changed) = coalesce_forward_store_copies_once(&cur, fn_private_ranges);
         cur = next;
         if !changed {
             break;
         }
     }
     if !fn_private_ranges.is_empty() {
-        let (next, changed) =
-            coalesce_cross_bb_private_slot_copies(&cur, fn_private_ranges, fn_sb_ranges);
+        let (next, changed) = coalesce_cross_bb_private_slot_copies(&cur, fn_private_ranges);
         if changed {
             cur = next;
             any_changed = true;
@@ -1157,17 +919,15 @@ pub(in crate::peephole) fn coalesce_forward_store_copies(
 fn coalesce_forward_store_copies_once(
     lines: &[LirLine],
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
-    fn_sb_ranges: &HashMap<String, (u16, u16)>,
 ) -> (LineBuffer, bool) {
     let uchiguri_base = detect_uchiguri_base(lines);
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let label_pos = build_label_positions(&kinds);
 
-    type FnSpan<'a> = (usize, usize, Option<(u16, u16)>, Option<&'a [(u16, u16)]>);
+    type FnSpan<'a> = (usize, usize, Option<&'a [(u16, u16)]>);
     let mut fn_spans: Vec<FnSpan<'_>> = Vec::new();
     let mut cur_start = 0usize;
     let mut cur_fn: Option<&str> = None;
-    let mut cur_sb: Option<(u16, u16)> = None;
     let mut cur_priv: Option<&[(u16, u16)]> = None;
     let mut in_asm = false;
     for (idx, kind) in kinds.iter().enumerate() {
@@ -1186,7 +946,6 @@ fn coalesce_forward_store_copies_once(
         let is_new_fn = match kind {
             RuleKind::Label(lbl) => {
                 cur_fn.is_none()
-                    || fn_sb_ranges.contains_key(lbl)
                     || fn_private_ranges.contains_key(lbl)
                     || !is_intra_fn_label(lbl, cur_fn)
             }
@@ -1195,37 +954,34 @@ fn coalesce_forward_store_copies_once(
         };
         if is_new_fn {
             if idx > cur_start {
-                fn_spans.push((cur_start, idx, cur_sb, cur_priv));
+                fn_spans.push((cur_start, idx, cur_priv));
             }
             cur_start = idx;
             match kind {
                 RuleKind::Label(lbl) => {
                     cur_fn = Some(lbl.as_str());
-                    cur_sb = fn_sb_ranges.get(lbl).copied();
                     cur_priv = fn_private_ranges.get(lbl).map(Vec::as_slice);
                 }
                 _ => {
                     cur_fn = None;
-                    cur_sb = None;
                     cur_priv = None;
                 }
             }
         }
     }
     if cur_start < lines.len() {
-        fn_spans.push((cur_start, lines.len(), cur_sb, cur_priv));
+        fn_spans.push((cur_start, lines.len(), cur_priv));
     }
 
     let mut out: LineBuffer = LineBuffer::with_capacity(lines.len());
     let mut changed = false;
 
-    for (start, end, sb_opt, priv_opt) in fn_spans {
+    for (start, end, priv_opt) in fn_spans {
         let priv_ranges = priv_opt.unwrap_or(&[]);
-        if sb_opt.is_none() && priv_ranges.is_empty() {
+        if priv_ranges.is_empty() {
             out.extend_from_slice(&lines[start..end]);
             continue;
         }
-        let (sb_lo, sb_hi) = sb_opt.unwrap_or((0, 0));
 
         let mut replace: HashMap<usize, Option<LirLine>> = HashMap::new();
         let mut touched: HashSet<usize> = HashSet::new();
@@ -1260,9 +1016,8 @@ fn coalesce_forward_store_copies_once(
             let Some(s1) = memory_address(&ops[0]) else {
                 continue;
             };
-            let s1_is_private = addr_in_sb(s1, uchiguri_base, sz, sb_lo, sb_hi)
-                || (in_private_ranges(s1, uchiguri_base, priv_ranges)
-                    && (sz == 1 || in_private_ranges(s1.add(1), uchiguri_base, priv_ranges)));
+            let s1_is_private = in_private_ranges(s1, uchiguri_base, priv_ranges)
+                && (sz == 1 || in_private_ranges(s1.add(1), uchiguri_base, priv_ranges));
             if !s1_is_private {
                 continue;
             }
@@ -1452,7 +1207,6 @@ fn coalesce_forward_store_copies_once(
 fn coalesce_cross_bb_private_slot_copies(
     lines: &[LirLine],
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
-    fn_sb_ranges: &HashMap<String, (u16, u16)>,
 ) -> (LineBuffer, bool) {
     let uchiguri_base = detect_uchiguri_base(lines);
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
@@ -1468,10 +1222,6 @@ fn coalesce_cross_bb_private_slot_copies(
         let Some(priv_ranges) = range_opt.filter(|r| !r.is_empty()) else {
             out.extend_from_slice(&lines[start..end]);
             continue;
-        };
-        let (sb_lo, sb_hi) = match &kinds[start] {
-            RuleKind::Label(lbl) => fn_sb_ranges.get(lbl).copied().unwrap_or((0, 0)),
-            _ => (0, 0),
         };
         let Some(cfg) = build_private_fn_cfg(lines, &kinds, start, end, uchiguri_base, priv_ranges)
         else {
@@ -1812,12 +1562,6 @@ fn coalesce_cross_bb_private_slot_copies(
             if store_bb == usize::MAX || copy_bb == usize::MAX {
                 continue;
             }
-            // Never move a store to a single-block (`fn_sb_ranges`) scratch slot into an
-            // earlier basic block — `eliminate_dead_bb_scratch_stores` treats SB slots as
-            // dead across every basic block boundary.
-            if store_bb != copy_bb && addr_in_sb(s2, uchiguri_base, sz, sb_lo, sb_hi) {
-                continue;
-            }
             let s2_safe =
                 (0..sz).all(|off| in_private_ranges(s2.add(off), uchiguri_base, &cfg.safe_ranges));
 
@@ -2079,196 +1823,6 @@ fn coalesce_cross_bb_private_slot_copies(
     (out, any_changed)
 }
 
-/// Re-reads an index-relative word instead of spilling it:
-///
-/// ```asm
-///     ld l, (ix + d)
-///     ld h, (ix + d + 1)
-///     ld (S), hl          ; S is a single-block scratch slot
-///     ...                 ; same block; S, IX and (ix + d) untouched, HL not read
-///     ld de, (S)          ; last read of S
-/// ```
-///
-/// becomes `ld e, (ix + d); ld d, (ix + d + 1)` at the reload (`-7 B`, `-36 T`). Also for
-/// `IY`, and for a `bc` or `hl` reload.
-pub(in crate::peephole) fn rematerialize_indexed_spills(
-    lines: &[LirLine],
-    fn_sb_ranges: &HashMap<String, (u16, u16)>,
-) -> (LineBuffer, bool) {
-    let uchiguri_base = detect_uchiguri_base(lines);
-    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
-    let label_pos = build_label_positions(&kinds);
-    let mut sb: Option<(u16, u16)> = None;
-    let mut cur_fn: Option<&str> = None;
-    let mut drop: HashSet<usize> = HashSet::new();
-    let mut replace: HashMap<usize, [LirLine; 2]> = HashMap::new();
-    let mut guard = false;
-    let inst = |i: usize| match &kinds[i] {
-        RuleKind::Inst { mnemonic, ops, .. } => Some((mnemonic.as_str(), ops.as_slice())),
-        _ => None,
-    };
-    for idx in 0..lines.len() {
-        let t = lines[idx].annotations.region;
-        if t == Some(LirRegion::VolatileBegin) || t == Some(LirRegion::AsmBegin) {
-            guard = true;
-        } else if t == Some(LirRegion::VolatileEnd) || t == Some(LirRegion::AsmEnd) {
-            guard = false;
-        }
-        match &kinds[idx] {
-            RuleKind::Label(lbl)
-                if !guard && (cur_fn.is_none() || !is_intra_fn_label(lbl, cur_fn)) =>
-            {
-                cur_fn = Some(lbl.as_str());
-                sb = fn_sb_ranges.get(lbl).copied();
-                continue;
-            }
-            RuleKind::Directive => {
-                cur_fn = None;
-                sb = None;
-                continue;
-            }
-            _ => {}
-        }
-        let Some((sb_lo, sb_hi)) = sb else { continue };
-        if guard || drop.contains(&idx) {
-            continue;
-        }
-        // `ld l, (xy + d)` `ld h, (xy + d + 1)` `ld (S), hl`
-        let Some(("ld", [lo_reg, lo_src])) = inst(idx) else {
-            continue;
-        };
-        let Some(i1) = next_non_comment(&kinds, idx + 1) else {
-            continue;
-        };
-        let Some(i2) = i1
-            .checked_add(0)
-            .and_then(|i| next_non_comment(&kinds, i + 1))
-        else {
-            continue;
-        };
-        let (Some(("ld", [hi_reg, hi_src])), Some(("ld", [st_dst, st_src]))) = (inst(i1), inst(i2))
-        else {
-            continue;
-        };
-        let idx_reg = if ix_displacement(lo_src).is_some() {
-            "ix"
-        } else {
-            "iy"
-        };
-        let disp = |op: &Operand| {
-            if idx_reg == "ix" {
-                ix_displacement(op)
-            } else {
-                iy_displacement(op)
-            }
-        };
-        let (Some(d), Some(d1)) = (disp(lo_src), disp(hi_src)) else {
-            continue;
-        };
-        let Some(slot) = memory_address(st_dst) else {
-            continue;
-        };
-        if !lo_reg.eq_ignore_ascii_case("l")
-            || !hi_reg.eq_ignore_ascii_case("h")
-            || i16::from(d1) != i16::from(d) + 1
-            || !st_src.eq_ignore_ascii_case("hl")
-            || !addr_in_sb(slot, uchiguri_base, 2, sb_lo, sb_hi)
-            || !reg_hl_dead_after(lines, &kinds, &label_pos, i2 + 1)
-        {
-            continue;
-        }
-        // Scan the rest of the block for the reload.
-        let mut reload: Option<(usize, &str)> = None;
-        let mut k = i2 + 1;
-        while k < lines.len() {
-            let kt = lines[k].annotations.region;
-            if kt.is_some() {
-                break;
-            }
-            match &kinds[k] {
-                RuleKind::EmptyOrComment => {
-                    k += 1;
-                    continue;
-                }
-                RuleKind::Label(_) | RuleKind::Directive => break,
-                RuleKind::Inst {
-                    mnemonic: m, ops, ..
-                } => {
-                    if m == "ld"
-                        && ops.len() == 2
-                        && memory_address(&ops[1]) == Some(slot)
-                        && let Some(pair) = ["de", "bc", "hl"]
-                            .into_iter()
-                            .find(|r| ops[0].eq_ignore_ascii_case(r))
-                    {
-                        reload = Some((k, pair));
-                        break;
-                    }
-                    let RuleKind::Inst { inst, .. } = &kinds[k] else {
-                        unreachable!()
-                    };
-                    let writes_mem = writes_nonstack_memory(inst);
-                    // A write may only target other fixed addresses that miss `S`.
-                    let safe_write = m == "ld"
-                        && ops.len() == 2
-                        && memory_address(&ops[0])
-                            .is_some_and(|a| !mem_ranges_overlap(a, 2, slot, 2));
-                    let touches_idx_reg =
-                        ops.iter().any(|o| o.trim().eq_ignore_ascii_case(idx_reg));
-                    if matches!(
-                        m.as_str(),
-                        "jp" | "jr" | "djnz" | "call" | "rst" | "ret" | "reti" | "retn" | "halt"
-                    ) || (writes_mem && !safe_write)
-                        || touches_idx_reg
-                        || inst_touches_mem_range_sz(&kinds[k], slot, 2)
-                    {
-                        break;
-                    }
-                }
-            }
-            k += 1;
-        }
-        let Some((rk, pair)) = reload else { continue };
-        if !sb_slot_dead_after_load(&kinds, &label_pos, rk, lines.len(), slot, 2) {
-            continue;
-        }
-        let (lo, hi) = match pair {
-            "de" => ("e", "d"),
-            "bc" => ("c", "b"),
-            _ => ("l", "h"),
-        };
-        drop.extend([idx, i1, i2]);
-        replace.insert(
-            rk,
-            [
-                LirLine::from(b::build(
-                    b::Opcode::Ld,
-                    vec![b::arg(&(lo)), b::arg(&(lo_src))],
-                )),
-                LirLine::from(b::build(
-                    b::Opcode::Ld,
-                    vec![b::arg(&(hi)), b::arg(&(hi_src))],
-                )),
-            ],
-        );
-    }
-    if replace.is_empty() {
-        return (lines.to_vec().into(), false);
-    }
-    let mut out = LineBuffer::with_capacity(lines.len());
-    for (i, l) in lines.iter().enumerate() {
-        if drop.contains(&i) {
-            continue;
-        }
-        if let Some(r) = replace.get(&i) {
-            out.extend(r.iter().cloned());
-        } else {
-            out.push(l.clone());
-        }
-    }
-    (out, true)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2302,8 +1856,7 @@ _f_loop:
         let lines = LirLine::parse_legacy_lines(&src.lines().map(String::from).collect::<Vec<_>>());
         let mut priv_ranges = HashMap::new();
         priv_ranges.insert("_f".to_string(), vec![(0xC000, 0xC020)]);
-        let (out, _changed) =
-            coalesce_duplicate_private_spills(&lines, &priv_ranges, &HashMap::new());
+        let (out, _changed) = coalesce_duplicate_private_spills(&lines, &priv_ranges);
         let rendered = LirLine::into_legacy_lines(out.into_vec()).join("\n");
         assert_eq!(
             rendered.matches("ld a, (__aun_ram + 16)").count(),
@@ -2321,12 +1874,11 @@ foo:
     ld (__aun_ram + 6), hl
     ret";
         let ranges = HashMap::from([("foo".to_string(), vec![(0xc000, 0xc004)])]);
-        let sb = HashMap::from([("foo".to_string(), (0xc008, 0xc00c))]);
+        let _sb = HashMap::from([("foo".to_string(), (0xc008, 0xc00c))]);
         let lines = LirLine::parse_legacy_lines(&asm.lines().map(String::from).collect::<Vec<_>>());
-        let (out, _) = eliminate_dead_scratch_stores(&lines, &ranges, &sb);
+        let (out, _) = eliminate_dead_scratch_stores(&lines, &ranges);
         let got = out.join("\n");
         assert!(!got.contains("__aun_ram + 2"), "{got}");
-        assert!(!got.contains("__aun_ram + 10"), "{got}");
         assert!(got.contains("__aun_ram + 6"), "{got}");
     }
 
@@ -2355,43 +1907,13 @@ foo_bb2:
     ld a, (hl)
     ret";
         let ranges = HashMap::from([("foo".to_string(), vec![(0xc000, 0xc040)])]);
-        let sb = HashMap::from([("foo".to_string(), (0xc02e, 0xc038))]);
+        let _sb = HashMap::from([("foo".to_string(), (0xc02e, 0xc038))]);
         let lines = LirLine::parse_legacy_lines(&asm.lines().map(String::from).collect::<Vec<_>>());
-        let (out, changed) = eliminate_dead_scratch_stores(&lines, &ranges, &sb);
+        let (out, _changed) = eliminate_dead_scratch_stores(&lines, &ranges);
         let got = out.join("\n");
-        assert!(changed, "expected dead SB store to be eliminated:\n{got}");
-        assert!(
-            !got.contains("ld (__aun_ram + 52), hl"),
-            "dead SB store in clean BB followed by ld a, (hl) must be dropped:\n{got}"
-        );
         assert!(
             got.contains("ld (__aun_ram + 50), a"),
             "store in BB with ld hl, __aun_ram + 50 followed by ld a, (hl) must be kept:\n{got}"
-        );
-    }
-
-    #[test]
-    fn issue912_spurious_high_byte_read_in_other_bb_does_not_keep_sb_store_alive() {
-        let asm = "__aun_ram = 0xC000
-foo:
-    ld (__aun_ram + 52), de
-    jr z, foo_bb1
-    ret
-foo_bb1:
-    ld (__aun_ram + 51), a
-    jp foo_tail9002
-foo_tail9002:
-    ld bc, (__aun_ram + 51)
-    ret";
-        let ranges = HashMap::from([("foo".to_string(), vec![(0xc000, 0xc040)])]);
-        let sb = HashMap::from([("foo".to_string(), (0xc034, 0xc036))]);
-        let lines = LirLine::parse_legacy_lines(&asm.lines().map(String::from).collect::<Vec<_>>());
-        let (out, changed) = eliminate_dead_scratch_stores(&lines, &ranges, &sb);
-        let got = out.join("\n");
-        assert!(changed, "expected dead SB store to be eliminated:\n{got}");
-        assert!(
-            !got.contains("ld (__aun_ram + 52), de"),
-            "spurious high-byte read in foo_bb1/foo_tail9002 must not keep SB store alive:\n{got}"
         );
     }
 
@@ -2418,8 +1940,7 @@ blend_grid_bb6:
     ret";
         let ranges = HashMap::from([("blend_grid".to_string(), vec![(0xc0c0, 0xc0cc)])]);
         let lines = LirLine::parse_legacy_lines(&asm.lines().map(String::from).collect::<Vec<_>>());
-        let (out, changed) =
-            coalesce_cross_bb_private_slot_copies(&lines, &ranges, &HashMap::new());
+        let (out, changed) = coalesce_cross_bb_private_slot_copies(&lines, &ranges);
         let got = out.join("\n");
         assert!(
             !changed && got.contains("ld (__aun_ram + 192), a"),

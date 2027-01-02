@@ -465,10 +465,6 @@ fn compute_blob_disk_key(
             if let Some(ranges) = env.fn_private_ranges.get(&sym) {
                 h.update_str(&format!("{ranges:?}"));
             }
-            if let Some(sb) = env.fn_sb_ranges.get(&sym) {
-                h.update_u16(sb.0);
-                h.update_u16(sb.1);
-            }
             h.update_bool(env.no_bc_fns.contains(&sym));
             h.update_bool(env.forbidden_calls.contains(&sym));
             if let Some(w) = env.remat_info.fn_writes.get(&sym) {
@@ -589,7 +585,6 @@ pub(crate) struct OverlayCompileEnv<'a> {
     pub layout: &'a uchiguri::RamLayout,
     pub opts: &'a CompileOptions,
     pub fn_private_ranges: &'a HashMap<String, Vec<(u16, u16)>>,
-    pub fn_sb_ranges: &'a HashMap<String, (u16, u16)>,
     pub no_bc_fns: &'a HashSet<String>,
     pub forbidden_calls: &'a HashSet<String>,
     pub external_asms: &'a [ExternalAsm],
@@ -1070,7 +1065,6 @@ fn synthesize_overlay_blob_stage1(
     let ovl_opt_asm = peephole::optimize_lir_full_with_goal_and_cache(
         raw_ovl,
         env.fn_private_ranges,
-        env.fn_sb_ranges,
         env.no_bc_fns,
         Some(env.remat_info),
         size_mode,

@@ -117,7 +117,6 @@ impl PartialEq for LirLine {
             && self.inline_asm == other.inline_asm
     }
 }
-impl Eq for LirLine {}
 
 fn push_reg_list(out: &mut String, regs: &[Reg8]) {
     if regs.is_empty() {
@@ -161,19 +160,6 @@ impl LirLine {
         Self {
             item: LirItem::Label(label.into()),
             annotations: LirAnnotations::default(),
-            inline_asm: false,
-            raw_spelling: None,
-        }
-    }
-
-    pub(crate) fn region(region: LirRegion) -> Self {
-        Self {
-            item: LirItem::Region(region),
-            annotations: LirAnnotations {
-                region: Some(region),
-                barrier: true,
-                ..LirAnnotations::default()
-            },
             inline_asm: false,
             raw_spelling: None,
         }

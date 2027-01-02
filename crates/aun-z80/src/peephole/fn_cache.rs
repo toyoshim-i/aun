@@ -4,10 +4,9 @@
 //! - `compiler_fingerprint()`
 //! - `size_mode` and `__aun_ram` equate (if present)
 //! - The chunk's exact pre-peephole `(inline_asm, spelling)` lines
-//! - Metadata for labels defined in this chunk (`fn_private_ranges`, `fn_sb_ranges`, `no_bc_fns`,
+//! - Metadata for labels defined in this chunk (`fn_private_ranges`, `no_bc_fns`,
 //!   `remat_info.rom_ix_fns`, `remat_info.fn_ix_bases`)
-//! - Summaries ONLY for symbols/callees referenced in this chunk (`multi_fn_ram_syms`,
-//!   `hal_callee_summaries`, `callee_dead_regs`, `remat_info.{rom_const_syms, volatile_or_irq_syms,
+//! - Summaries ONLY for symbols/callees referenced in this chunk (`hal_callee_summaries`, `callee_dead_regs`, `remat_info.{rom_const_syms, volatile_or_irq_syms,
 //!   fn_writes}`) plus `remat_info.volatile_or_irq_ranges`.
 //!
 //! Because unrelated functions are excluded from the key, editing 1 function inside Resident or an
@@ -145,9 +144,7 @@ pub(super) fn compute_z80_fn_key(
     uchiguri_equ: Option<&LirLine>,
     size_mode: bool,
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
-    fn_sb_ranges: &HashMap<String, (u16, u16)>,
     no_bc_fns: &HashSet<String>,
-    multi_fn_ram_syms: &HashSet<String>,
     hal_callee_summaries: &ModuleCalleeSummaries,
     callee_dead_regs: &HashMap<String, u8>,
     remat_info: Option<&RematProgramInfo>,
@@ -190,13 +187,6 @@ pub(super) fn compute_z80_fn_key(
         } else {
             h.update_u32(0);
         }
-        if let Some(&(s, e)) = fn_sb_ranges.get(*lbl) {
-            h.update_bool(true);
-            h.update_u16(s);
-            h.update_u16(e);
-        } else {
-            h.update_bool(false);
-        }
         h.update_bool(no_bc_fns.contains(*lbl));
         if let Some(ri) = remat_info {
             h.update_bool(ri.rom_ix_fns.contains(*lbl));
@@ -209,26 +199,9 @@ pub(super) fn compute_z80_fn_key(
         }
     }
 
-    // Formatted `(__aun_ram ...)` keys referenced in this chunk that also appear in another chunk
-    // (`multi_fn_ram_syms` stores expressions like `"__aun_ram + 12"` that identifier-only
-    // `collect_ident_tokens` cannot match).
-    let multi_ram_keys: BTreeSet<String> = if multi_fn_ram_syms.is_empty() {
-        BTreeSet::new()
-    } else {
-        super::collect_ram_keys_in_chunk(chunk)
-            .into_iter()
-            .filter(|k| multi_fn_ram_syms.contains(k))
-            .collect()
-    };
-    h.update_u32(multi_ram_keys.len() as u32);
-    for key in &multi_ram_keys {
-        h.update_str(key);
-    }
-
     // Callee and referenced-symbol metadata (only for tokens appearing in this chunk).
     for tok in &referenced_tokens {
         let tok = tok.as_str();
-        let in_multi = multi_fn_ram_syms.contains(tok);
         let clob = hal_callee_summaries.fn_clobbers.get(tok);
         let kills_a = hal_callee_summaries.fn_kills_a.contains(tok);
         let pres = hal_callee_summaries.fn_preserves_regs.get(tok);
@@ -238,8 +211,7 @@ pub(super) fn compute_z80_fn_key(
         let ri_rom = remat_info.is_some_and(|ri| ri.rom_const_syms.contains(tok));
         let ri_vol = remat_info.is_some_and(|ri| ri.volatile_or_irq_syms.contains(tok));
         let ri_wr = remat_info.and_then(|ri| ri.fn_writes.get(tok));
-        if in_multi
-            || clob.is_some()
+        if clob.is_some()
             || kills_a
             || pres.is_some()
             || no_hl
@@ -250,7 +222,6 @@ pub(super) fn compute_z80_fn_key(
             || ri_wr.is_some()
         {
             h.update_str(tok);
-            h.update_bool(in_multi);
             h.update_u16(clob.map_or(0xFFFF, |r| r.bits()));
             h.update_bool(clob.is_some());
             h.update_bool(kills_a);
@@ -413,75 +384,6 @@ mod tests {
         assert_ne!(out1.resident_bin, out2_cached.resident_bin);
 
         let _ = std::fs::remove_dir_all(&cache_dir);
-    }
-
-    #[test]
-    fn multi_fn_ram_syms_formatted_key_invalidates_fn_key() {
-        use super::*;
-        let chunk = LirLine::parse_legacy_lines(&[
-            "foo:".to_string(),
-            "    ld a, (__aun_ram + 12)".to_string(),
-            "    inc a".to_string(),
-            "    ld (__aun_ram + 12), a".to_string(),
-            "    ret".to_string(),
-        ]);
-        let empty_priv = HashMap::new();
-        let empty_sb = HashMap::new();
-        let empty_no_bc = HashSet::new();
-        let empty_summaries = ModuleCalleeSummaries::default();
-        let empty_dead = HashMap::new();
-
-        let multi_empty = HashSet::new();
-        let mut multi_hit = HashSet::new();
-        multi_hit.insert("__aun_ram + 12".to_string());
-        let mut multi_other = HashSet::new();
-        multi_other.insert("__aun_ram + 99".to_string());
-
-        let k_empty = compute_z80_fn_key(
-            &chunk,
-            None,
-            false,
-            &empty_priv,
-            &empty_sb,
-            &empty_no_bc,
-            &multi_empty,
-            &empty_summaries,
-            &empty_dead,
-            None,
-        );
-        let k_hit = compute_z80_fn_key(
-            &chunk,
-            None,
-            false,
-            &empty_priv,
-            &empty_sb,
-            &empty_no_bc,
-            &multi_hit,
-            &empty_summaries,
-            &empty_dead,
-            None,
-        );
-        let k_other = compute_z80_fn_key(
-            &chunk,
-            None,
-            false,
-            &empty_priv,
-            &empty_sb,
-            &empty_no_bc,
-            &multi_other,
-            &empty_summaries,
-            &empty_dead,
-            None,
-        );
-
-        assert_ne!(
-            k_empty, k_hit,
-            "formatted multi_fn_ram_syms entry '__aun_ram + 12' must change fn cache key"
-        );
-        assert_eq!(
-            k_empty, k_other,
-            "unrelated multi_fn_ram_syms entry must not invalidate fn cache key"
-        );
     }
 
     #[test]

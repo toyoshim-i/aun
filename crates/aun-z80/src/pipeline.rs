@@ -275,12 +275,10 @@ pub fn compile_z80_sdasz80(
     let layout = uchiguri::allocate_uchiguri_with_analysis(program, &analysis, opts.ram_base)?;
     let raw_asm = codegen::emit_z80_lir_with_analysis(program, &analysis, &layout, opts.clone())?;
     let fn_private_ranges = build_fn_private_ranges(program, &analysis, &layout);
-    let fn_sb_ranges = HashMap::new();
     let no_bc_fns = analysis.no_bc_fns(program);
     let opt_asm = peephole::optimize_lir_full_with_goal(
         raw_asm,
         &fn_private_ranges,
-        &fn_sb_ranges,
         &no_bc_fns,
         Some(&analysis.remat_info(program, &layout)),
         program.opt_goal == aun_ir::OptGoal::Size,
@@ -490,7 +488,6 @@ impl<'a> PipelineEnv<'a> {
         cur_layout: &uchiguri::RamLayout,
         cur_opts: &CompileOptions,
         private_ranges: &HashMap<String, Vec<(u16, u16)>>,
-        sb_ranges: &HashMap<String, (u16, u16)>,
         resolved_syms: &HashMap<String, u16>,
         resolved_spans: &[(u16, u16)],
         pass1: bool,
@@ -518,7 +515,6 @@ impl<'a> PipelineEnv<'a> {
         let opt_asm = peephole::optimize_lir_full_with_goal_and_cache(
             raw_asm,
             private_ranges,
-            sb_ranges,
             &self.no_bc_fns,
             Some(&self.analysis.remat_info(self.program, cur_layout)),
             self.program.opt_goal == aun_ir::OptGoal::Size,
@@ -776,7 +772,6 @@ impl<'a> PipelineEnv<'a> {
             Some(plan),
         )?;
         let probe_priv = build_fn_private_ranges(self.program, &self.analysis, &probe_layout);
-        let probe_sb = HashMap::new();
         let probe_opts = CompileOptions {
             ram_base: probe_base,
             ..self.opts.clone()
@@ -787,7 +782,6 @@ impl<'a> PipelineEnv<'a> {
             &probe_layout,
             &probe_opts,
             &probe_priv,
-            &probe_sb,
             &empty_syms,
             &[],
             true,
@@ -856,7 +850,6 @@ pub fn compile_z80_with_external_asms(
         Some(&plan),
     )?;
     let fn_private_ranges = build_fn_private_ranges(program, &env.analysis, &layout);
-    let fn_sb_ranges = HashMap::new();
 
     // Pass 1: assemble Resident (emitting unique placeholders for unresolved overlay calls)
     let empty_syms = HashMap::new();
@@ -866,7 +859,6 @@ pub fn compile_z80_with_external_asms(
             &layout,
             opts,
             &fn_private_ranges,
-            &fn_sb_ranges,
             &empty_syms,
             &[],
             true,
@@ -883,7 +875,6 @@ pub fn compile_z80_with_external_asms(
             &mut plan,
             &layout,
             &fn_private_ranges,
-            &fn_sb_ranges,
             &mut full_asm,
             &mut assembled,
             &mut layout_warnings,
@@ -1067,7 +1058,6 @@ fn link_overlays(
     plan: &mut overlay::OverlayPlan,
     layout: &uchiguri::RamLayout,
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
-    fn_sb_ranges: &HashMap<String, (u16, u16)>,
     full_asm: &mut asm::AssemblyInput,
     assembled: &mut asm::AsmOutput,
     layout_warnings: &mut Vec<String>,
@@ -1094,7 +1084,6 @@ fn link_overlays(
             layout,
             opts,
             fn_private_ranges,
-            fn_sb_ranges,
             resolved_syms,
             resolved_spans,
             pass1,
@@ -1284,7 +1273,6 @@ fn link_overlays(
             layout,
             opts,
             fn_private_ranges,
-            fn_sb_ranges,
             no_bc_fns,
             forbidden_calls,
             external_asms,

@@ -648,8 +648,7 @@ sum4:
 ";
         let mut priv_r = HashMap::new();
         priv_r.insert("sum4".to_string(), vec![(0xC005, 0xC006)]);
-        let opt =
-            crate::peephole::optimize_asm_full(asm, &priv_r, &HashMap::new(), &HashSet::new());
+        let opt = crate::peephole::optimize_asm_full(asm, &priv_r, &HashSet::new());
         assert!(
             opt.contains("ld (__aun_ram + 5), a") || !opt.contains("__aun_ram + 5"),
             "issue #622 soundness: must never read __aun_ram + 5 without its feeding store:\n{opt}"

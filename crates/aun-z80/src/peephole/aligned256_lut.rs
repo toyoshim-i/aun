@@ -91,9 +91,8 @@ fn is_private_ram_word(
     addr: &SymExpr,
     uchiguri_base: Option<u16>,
     priv_ranges: &[(u16, u16)],
-    sb_range: Option<(u16, u16)>,
 ) -> bool {
-    super::is_private_ram_span(addr, 2, uchiguri_base, priv_ranges, sb_range)
+    super::is_private_ram_span(addr, 2, uchiguri_base, priv_ranges)
 }
 
 /// Returns `true` if `line` touches the 2-byte word at `word_addr` (`word_addr` or `word_addr + 1`).
@@ -104,7 +103,6 @@ fn line_touches_ram_word(line: &LirLine, word_addr: &SymExpr) -> bool {
 pub(super) fn optimize_aligned256_lut_pairs(
     lines: &mut Vec<LirLine>,
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
-    fn_sb_ranges: &HashMap<String, (u16, u16)>,
     no_bc_fns: &HashSet<String>,
 ) {
     let adjacent_256 = collect_adjacent_256_pages(lines);
@@ -336,7 +334,6 @@ pub(super) fn optimize_aligned256_lut_pairs(
             .get(fn_name)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let sb_range = fn_sb_ranges.get(fn_name).copied();
         let allow_bc = !no_bc_fns.contains(fn_name);
         let mut label_pos: HashMap<&str, usize> = HashMap::new();
         for (idx, kind) in kinds.iter().enumerate().take(end).skip(start) {
@@ -373,7 +370,7 @@ pub(super) fn optimize_aligned256_lut_pairs(
                 i += 1;
                 continue;
             };
-            if !is_private_ram_word(m_lo, uchiguri_base, priv_ranges, sb_range) {
+            if !is_private_ram_word(m_lo, uchiguri_base, priv_ranges) {
                 i += 1;
                 continue;
             }
@@ -667,337 +664,6 @@ pub(super) fn optimize_aligned256_lut_pairs(
         new_lines.extend_from_slice(&lines[cursor..]);
         *lines = new_lines;
     }
-
-    optimize_rot_carry_after_spill(lines);
-    optimize_strided_store_djnz_loop(lines, no_bc_fns);
-}
-
-/// #834: Hoists loop-invariant `mask` (into `C`) and `stride` (into `DE`) out of simple
-/// strided-store `djnz` loops (`ex de, hl; ld a, (M); ld (hl), a; ld de, (S); add hl, de;
-/// ld d, h; ld e, l; djnz L`) -> `ex de, hl; ld a, (M); ld c, a; ld de, (S); L: ld (hl), c;
-/// add hl, de; djnz L; [ex de, hl]`.
-fn optimize_strided_store_djnz_loop(lines: &mut Vec<LirLine>, no_bc_fns: &HashSet<String>) {
-    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
-    let mut edits: Vec<(usize, usize, Vec<LirLine>)> = Vec::new();
-
-    for (start, end) in collect_fn_spans(lines, &kinds) {
-        let fn_name = match &lines[start].item {
-            LirItem::Label(lbl) => lbl.as_str(),
-            _ => "",
-        };
-        let allow_bc = !no_bc_fns.contains(fn_name);
-        let mut label_pos: HashMap<&str, usize> = HashMap::new();
-        for (idx, kind) in kinds.iter().enumerate().take(end).skip(start) {
-            if let RuleKind::Label(lbl) = kind {
-                label_pos.insert(lbl.as_str(), idx);
-            }
-        }
-        // Count branches targeting each label in this function so we only hoist before
-        // single-backedge fallthrough loop headers.
-        let mut label_refs: HashMap<&str, usize> = HashMap::new();
-        for line in lines.iter().take(end).skip(start) {
-            if let LirItem::Inst(
-                LirInst::Jp { target, .. } | LirInst::Jr { target, .. } | LirInst::Djnz(target),
-            ) = &line.item
-            {
-                *label_refs.entry(target.as_str()).or_insert(0) += 1;
-            }
-        }
-
-        let mut i = start;
-        while i + 8 < end {
-            let LirItem::Label(ref loop_lbl) = lines[i].item else {
-                i += 1;
-                continue;
-            };
-            if label_refs.get(loop_lbl.as_str()).copied().unwrap_or(0) != 1 {
-                i += 1;
-                continue;
-            }
-            let next_real = |from: usize| -> Option<usize> {
-                ((from)..end)
-                    .find(|&k| !matches!(lines[k].item, LirItem::Comment(_) | LirItem::Blank))
-            };
-            let Some(i0) = next_real(i + 1) else { break };
-            let Some(i1) = next_real(i0 + 1) else { break };
-            let Some(i2) = next_real(i1 + 1) else { break };
-            let Some(i3) = next_real(i2 + 1) else { break };
-            let Some(i4) = next_real(i3 + 1) else { break };
-            let Some(i5) = next_real(i4 + 1) else { break };
-            let Some(i6) = next_real(i5 + 1) else { break };
-            let Some(i7) = next_real(i6 + 1) else { break };
-
-            let (
-                LirItem::Inst(LirInst::ExDeHl),
-                LirItem::Inst(LirInst::LdMem8 {
-                    dst: Reg8::A,
-                    addr: mask_addr,
-                }),
-                LirItem::Inst(LirInst::StHlInd8 {
-                    src: Op8::Reg(Reg8::A),
-                }),
-                LirItem::Inst(LirInst::Ld16Mem {
-                    dst: Reg16::DE,
-                    addr: stride_addr,
-                }),
-                LirItem::Inst(LirInst::Add16 {
-                    dst: Reg16::HL,
-                    src: Reg16::DE,
-                }),
-                LirItem::Inst(LirInst::Ld8 {
-                    dst: Reg8::D,
-                    src: Op8::Reg(Reg8::H),
-                }),
-                LirItem::Inst(LirInst::Ld8 {
-                    dst: Reg8::E,
-                    src: Op8::Reg(Reg8::L),
-                }),
-                LirItem::Inst(LirInst::Djnz(target)),
-            ) = (
-                &lines[i0].item,
-                &lines[i1].item,
-                &lines[i2].item,
-                &lines[i3].item,
-                &lines[i4].item,
-                &lines[i5].item,
-                &lines[i6].item,
-                &lines[i7].item,
-            )
-            else {
-                i += 1;
-                continue;
-            };
-            if target != loop_lbl {
-                i += 1;
-                continue;
-            }
-            let c_dead = allow_bc
-                && is_dead_at(
-                    lines,
-                    &kinds,
-                    end,
-                    &label_pos,
-                    i7 + 1,
-                    RegSet::r8(Reg8::C),
-                    FlagSet::NONE,
-                );
-            let a_dead = is_dead_at(
-                lines,
-                &kinds,
-                end,
-                &label_pos,
-                i7 + 1,
-                RegSet::r8(Reg8::A),
-                FlagSet::NONE,
-            );
-            let mask_reg = if a_dead {
-                Reg8::A
-            } else if c_dead {
-                Reg8::C
-            } else {
-                i += 1;
-                continue;
-            };
-            let de_dead = is_dead_at(
-                lines,
-                &kinds,
-                end,
-                &label_pos,
-                i7 + 1,
-                RegSet::r16(Reg16::DE),
-                FlagSet::NONE,
-            );
-            let mut repl = vec![
-                LirLine::from(LirInst::ExDeHl),
-                LirLine::from(LirInst::LdMem8 {
-                    dst: Reg8::A,
-                    addr: mask_addr.clone(),
-                }),
-            ];
-            if mask_reg != Reg8::A {
-                repl.push(LirLine::from(LirInst::Ld8 {
-                    dst: mask_reg,
-                    src: Op8::Reg(Reg8::A),
-                }));
-            }
-            repl.push(LirLine::from(LirInst::Ld16Mem {
-                dst: Reg16::DE,
-                addr: stride_addr.clone(),
-            }));
-            repl.push(lines[i].clone()); // loop_lbl:
-            repl.push(LirLine::from(LirInst::StHlInd8 {
-                src: Op8::Reg(mask_reg),
-            }));
-            repl.push(LirLine::from(LirInst::Add16 {
-                dst: Reg16::HL,
-                src: Reg16::DE,
-            }));
-            repl.push(lines[i7].clone()); // djnz loop_lbl
-            if !de_dead {
-                repl.push(LirLine::from(LirInst::ExDeHl));
-            }
-            edits.push((i, i7 + 1, repl));
-            i = i7 + 1;
-        }
-    }
-
-    if !edits.is_empty() {
-        let mut new_lines = Vec::with_capacity(lines.len());
-        let mut cursor = 0usize;
-        for (s, e, repl) in edits {
-            new_lines.extend_from_slice(&lines[cursor..s]);
-            new_lines.extend(repl);
-            cursor = e;
-        }
-        new_lines.extend_from_slice(&lines[cursor..]);
-        *lines = new_lines;
-    }
-}
-
-/// #834: Rewrites `rrca; [flag-preserving insts like ld (nn), a]; and 0x80; jr/jp z|nz, L`
-/// -> `rrca; [flag-preserving insts]; jr/jp nc|c, L` (and `rlca` + `and 0x01`) when `A` is
-/// dead after the branch.
-fn optimize_rot_carry_after_spill(lines: &mut Vec<LirLine>) {
-    use crate::lir::{AluOp8, Cond};
-    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
-    let mut to_remove: Vec<usize> = Vec::new();
-    let mut rewrites: Vec<(usize, LirInst)> = Vec::new();
-
-    for (start, end) in collect_fn_spans(lines, &kinds) {
-        let mut label_pos: HashMap<&str, usize> = HashMap::new();
-        for (idx, kind) in kinds.iter().enumerate().take(end).skip(start) {
-            if let RuleKind::Label(lbl) = kind {
-                label_pos.insert(lbl.as_str(), idx);
-            }
-        }
-        let mut i = start;
-        while i < end {
-            let expected_mask = match lines[i].item {
-                LirItem::Inst(LirInst::Rrca) => 0x80u8,
-                LirItem::Inst(LirInst::Rlca) => 0x01u8,
-                _ => {
-                    i += 1;
-                    continue;
-                }
-            };
-            // Scan 0..=4 flag-preserving, A-preserving instructions (e.g. `ld (__aun_ram + 30), a`).
-            let mut j = i + 1;
-            let mut steps = 0usize;
-            let mut and_idx = None;
-            while j < end && steps <= 4 {
-                match &lines[j].item {
-                    LirItem::Comment(_) | LirItem::Blank => {
-                        j += 1;
-                        continue;
-                    }
-                    LirItem::Inst(LirInst::Alu8 {
-                        op: AluOp8::And,
-                        src: Op8::Imm(m),
-                    }) if *m == expected_mask => {
-                        and_idx = Some(j);
-                        break;
-                    }
-                    LirItem::Inst(inst) => {
-                        let eff = inst.effects();
-                        if eff.is_reg_opaque()
-                            || eff.flow != crate::lir::ControlFlow::Next
-                            || eff.flags_written.contains(FlagSet::C)
-                            || eff.writes.contains(RegSet::r8(Reg8::A))
-                        {
-                            break;
-                        }
-                        steps += 1;
-                        j += 1;
-                    }
-                    _ => break,
-                }
-            }
-            let Some(i_and) = and_idx else {
-                i += 1;
-                continue;
-            };
-            let mut k = i_and + 1;
-            while k < end && matches!(lines[k].item, LirItem::Comment(_) | LirItem::Blank) {
-                k += 1;
-            }
-            if k >= end {
-                i += 1;
-                continue;
-            }
-            let new_br = match &lines[k].item {
-                LirItem::Inst(LirInst::Jr {
-                    cond: Some(c @ (Cond::Z | Cond::NZ)),
-                    target,
-                }) => {
-                    let nc = if *c == Cond::Z { Cond::NC } else { Cond::C };
-                    Some((
-                        target.as_str(),
-                        LirInst::Jr {
-                            cond: Some(nc),
-                            target: target.clone(),
-                        },
-                    ))
-                }
-                LirItem::Inst(LirInst::Jp {
-                    cond: Some(c @ (Cond::Z | Cond::NZ)),
-                    target,
-                }) => {
-                    let nc = if *c == Cond::Z { Cond::NC } else { Cond::C };
-                    Some((
-                        target.as_str(),
-                        LirInst::Jp {
-                            cond: Some(nc),
-                            target: target.clone(),
-                        },
-                    ))
-                }
-                _ => None,
-            };
-            let Some((tgt, repl_br)) = new_br else {
-                i += 1;
-                continue;
-            };
-            // `and 0x80` clobbered `A` and flags (Z/S/P/H); safe to remove when `A` and `Z`
-            // are dead on both the fallthrough and branch target paths.
-            let dead_after = is_dead_at(
-                lines,
-                &kinds,
-                end,
-                &label_pos,
-                k + 1,
-                RegSet::r8(Reg8::A),
-                FlagSet::Z | FlagSet::C,
-            );
-            let dead_tgt = label_pos.get(tgt).is_some_and(|&tpos| {
-                is_dead_at(
-                    lines,
-                    &kinds,
-                    end,
-                    &label_pos,
-                    tpos,
-                    RegSet::r8(Reg8::A),
-                    FlagSet::Z | FlagSet::C,
-                )
-            });
-            if dead_after && dead_tgt {
-                to_remove.push(i_and);
-                rewrites.push((k, repl_br));
-                i = k + 1;
-                continue;
-            }
-            i += 1;
-        }
-    }
-
-    if !to_remove.is_empty() {
-        for (idx, inst) in rewrites {
-            lines[idx].item = LirItem::Inst(inst);
-        }
-        to_remove.sort_unstable();
-        for idx in to_remove.into_iter().rev() {
-            lines.remove(idx);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1015,25 +681,17 @@ mod tests {
             &global_slot,
             Some(0xC000),
             &priv_ranges,
-            None
         ));
         assert!(is_private_ram_word(
             &private_slot,
             Some(0xC000),
             &priv_ranges,
-            None
         ));
         assert!(!is_private_ram_word(
             &straddling_slot,
             Some(0xC000),
             &priv_ranges,
-            None
         ));
-        assert!(!is_private_ram_word(
-            &private_slot,
-            None,
-            &priv_ranges,
-            None
-        ));
+        assert!(!is_private_ram_word(&private_slot, None, &priv_ranges,));
     }
 }

@@ -480,18 +480,7 @@ fn remat_is_aun_ram_sym(expr: &SymExpr) -> bool {
     )
 }
 
-fn remat_in_sb_or_priv(
-    abs: u16,
-    sb_range: Option<(u16, u16)>,
-    priv_ranges: Option<&[(u16, u16)]>,
-    allow_priv: bool,
-) -> bool {
-    if let Some((s, e)) = sb_range
-        && abs >= s
-        && abs < e
-    {
-        return true;
-    }
+fn remat_in_priv(abs: u16, priv_ranges: Option<&[(u16, u16)]>, allow_priv: bool) -> bool {
     allow_priv && priv_ranges.is_some_and(|rs| rs.iter().any(|&(s, e)| abs >= s && abs < e))
 }
 
@@ -546,7 +535,6 @@ fn remat_static_src_ok(
     src_sym: &SymExpr,
     width: u16,
     uchiguri_base: Option<u16>,
-    sb_range: Option<(u16, u16)>,
     priv_ranges: Option<&[(u16, u16)]>,
     remat_info: Option<&RematProgramInfo>,
 ) -> bool {
@@ -562,8 +550,7 @@ fn remat_static_src_ok(
     let Some(abs) = remat_sym_abs_ram(src_sym, uchiguri_base) else {
         return false;
     };
-    if (0..width).any(|off| remat_in_sb_or_priv(abs.wrapping_add(off), sb_range, priv_ranges, true))
-    {
+    if (0..width).any(|off| remat_in_priv(abs.wrapping_add(off), priv_ranges, true)) {
         return false;
     }
     remat_info.is_some_and(|ri| {
@@ -898,7 +885,7 @@ fn index_reg_is_rom_at(
     true
 }
 
-/// #619: Rematerialize 1-byte `__aun_ram` private/sb spill slots initialized from an unmodified
+/// #619: Rematerialize 1-byte `__aun_ram` private spill slots initialized from an unmodified
 /// `(ix + d)` / `(iy + d)` field or static `u8` address (`ld a, (0xXXXX)`).
 ///
 /// Uses per-slot reaching definitions so multi-def reused spill slots (e.g. `p.sx` in
@@ -909,7 +896,6 @@ fn index_reg_is_rom_at(
 pub(super) fn rematerialize_u8_indexed_and_static_spills(
     lines: &[LirLine],
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
-    fn_sb_ranges: &HashMap<String, (u16, u16)>,
     remat_info: Option<&RematProgramInfo>,
 ) -> (LineBuffer, bool) {
     let uchiguri_base = detect_uchiguri_base(lines);
@@ -923,9 +909,8 @@ pub(super) fn rematerialize_u8_indexed_and_static_spills(
             RuleKind::Label(lbl) => Some(lbl.strip_suffix("__ix").unwrap_or(lbl.as_str())),
             _ => None,
         };
-        let sb_range = fn_name.and_then(|f| fn_sb_ranges.get(f).copied());
         let priv_ranges = fn_name.and_then(|f| fn_private_ranges.get(f).map(Vec::as_slice));
-        if sb_range.is_none() && priv_ranges.is_none() {
+        if priv_ranges.is_none() {
             out.extend_from_slice(&lines[start..end]);
             continue;
         }
@@ -1027,7 +1012,7 @@ pub(super) fn rematerialize_u8_indexed_and_static_spills(
             }
         }
 
-        // Collect all 1-byte and 2-byte private/sb slot accesses (including `ld hl, slot; ld (hl), a`
+        // Collect all 1-byte and 2-byte private slot accesses (including `ld hl, slot; ld (hl), a`
         // when HL is dead after the store) and disqualified slots.
         let mut slot_writes: HashMap<u16, Vec<SlotWrite>> = HashMap::new();
         let mut slot_reads: HashMap<u16, Vec<usize>> = HashMap::new();
@@ -1045,7 +1030,7 @@ pub(super) fn rematerialize_u8_indexed_and_static_spills(
                     if let Some(abs) = remat_sym_abs_ram(addr, uchiguri_base) {
                         disqualified16.insert(abs);
                         disqualified16.insert(abs.wrapping_sub(1));
-                        if remat_in_sb_or_priv(abs, sb_range, priv_ranges, true) {
+                        if remat_in_priv(abs, priv_ranges, true) {
                             if protected[idx - start] || *src != Reg8::A {
                                 disqualified.insert(abs);
                             } else {
@@ -1061,7 +1046,7 @@ pub(super) fn rematerialize_u8_indexed_and_static_spills(
                     if let Some(abs) = remat_sym_abs_ram(addr, uchiguri_base) {
                         disqualified16.insert(abs);
                         disqualified16.insert(abs.wrapping_sub(1));
-                        if remat_in_sb_or_priv(abs, sb_range, priv_ranges, true) {
+                        if remat_in_priv(abs, priv_ranges, true) {
                             if protected[idx - start] || *dst != Reg8::A {
                                 disqualified.insert(abs);
                             } else {
@@ -1076,8 +1061,8 @@ pub(super) fn rematerialize_u8_indexed_and_static_spills(
                         disqualified.insert(abs.wrapping_add(1));
                         disqualified16.insert(abs.wrapping_sub(1));
                         disqualified16.insert(abs.wrapping_add(1));
-                        if remat_in_sb_or_priv(abs, sb_range, priv_ranges, true)
-                            && remat_in_sb_or_priv(abs.wrapping_add(1), sb_range, priv_ranges, true)
+                        if remat_in_priv(abs, priv_ranges, true)
+                            && remat_in_priv(abs.wrapping_add(1), priv_ranges, true)
                         {
                             if protected[idx - start]
                                 || !matches!(src, Reg16::HL | Reg16::DE | Reg16::BC)
@@ -1095,8 +1080,8 @@ pub(super) fn rematerialize_u8_indexed_and_static_spills(
                         disqualified.insert(abs.wrapping_add(1));
                         disqualified16.insert(abs.wrapping_sub(1));
                         disqualified16.insert(abs.wrapping_add(1));
-                        if remat_in_sb_or_priv(abs, sb_range, priv_ranges, true)
-                            && remat_in_sb_or_priv(abs.wrapping_add(1), sb_range, priv_ranges, true)
+                        if remat_in_priv(abs, priv_ranges, true)
+                            && remat_in_priv(abs.wrapping_add(1), priv_ranges, true)
                         {
                             if protected[idx - start]
                                 || !matches!(dst, Reg16::HL | Reg16::DE | Reg16::BC)
@@ -1115,7 +1100,7 @@ pub(super) fn rematerialize_u8_indexed_and_static_spills(
                         let b_end = bb_end(idx_to_bb[idx - start]);
                         if *dst == Reg16::HL
                             && !protected[idx - start]
-                            && remat_in_sb_or_priv(abs, sb_range, priv_ranges, true)
+                            && remat_in_priv(abs, priv_ranges, true)
                             && let Some(st_idx) = next_code_in_block(&kinds, idx + 1, b_end)
                             && !protected[st_idx - start]
                             && matches!(
@@ -1141,16 +1126,6 @@ pub(super) fn rematerialize_u8_indexed_and_static_spills(
                                 st_idx,
                             });
                             continue;
-                        }
-                        if let Some((s, e)) = sb_range
-                            && abs >= s
-                            && abs < e
-                        {
-                            for a in s..e {
-                                disqualified.insert(a);
-                                disqualified16.insert(a);
-                            }
-                            disqualified16.insert(s.wrapping_sub(1));
                         }
                         if let Some(rs) = priv_ranges {
                             for &(s, e) in rs {
@@ -1284,7 +1259,6 @@ pub(super) fn rematerialize_u8_indexed_and_static_spills(
                         src_sym,
                         1,
                         uchiguri_base,
-                        sb_range,
                         priv_ranges,
                         remat_info,
                     ) =>
@@ -1424,29 +1398,26 @@ pub(super) fn rematerialize_u8_indexed_and_static_spills(
                                         }
                                         MemoryAddress::Fixed(sym) => {
                                             remat_sym_abs_ram(sym, uchiguri_base).is_some_and(|a| {
-                                                remat_in_sb_or_priv(
-                                                    a,
-                                                    sb_range,
-                                                    priv_ranges,
-                                                    allow_priv,
-                                                ) || (*idx_reg == IndexReg::IX
-                                                    && !ix_loads_ram
-                                                    && ix_base.is_some_and(|ib| {
-                                                        ib.known_targets
-                                                            && !ib.target_ranges.iter().any(
-                                                                |&(ts, te)| {
-                                                                    let sz = match mem.size {
-                                                                        MemorySize::Bytes(b) => {
-                                                                            u32::from(b)
-                                                                        }
-                                                                        _ => 2,
-                                                                    };
-                                                                    let ws = u32::from(a);
-                                                                    let we = ws.saturating_add(sz);
-                                                                    ws < te && ts < we
-                                                                },
-                                                            )
-                                                    }))
+                                                remat_in_priv(a, priv_ranges, allow_priv)
+                                                    || (*idx_reg == IndexReg::IX
+                                                        && !ix_loads_ram
+                                                        && ix_base.is_some_and(|ib| {
+                                                            ib.known_targets
+                                                                && !ib.target_ranges.iter().any(
+                                                                    |&(ts, te)| {
+                                                                        let sz = match mem.size {
+                                                                            MemorySize::Bytes(
+                                                                                b,
+                                                                            ) => u32::from(b),
+                                                                            _ => 2,
+                                                                        };
+                                                                        let ws = u32::from(a);
+                                                                        let we =
+                                                                            ws.saturating_add(sz);
+                                                                        ws < te && ts < we
+                                                                    },
+                                                                )
+                                                        }))
                                             })
                                         }
                                         _ => false,
@@ -1479,12 +1450,7 @@ pub(super) fn rematerialize_u8_indexed_and_static_spills(
                                                     uchiguri_base,
                                                 ) || remat_sym_abs_ram(sym2, uchiguri_base)
                                                     .is_some_and(|a| {
-                                                        remat_in_sb_or_priv(
-                                                            a,
-                                                            sb_range,
-                                                            priv_ranges,
-                                                            true,
-                                                        )
+                                                        remat_in_priv(a, priv_ranges, true)
                                                     }))
                                         }
                                         _ => false,
@@ -1673,7 +1639,7 @@ pub(super) fn rematerialize_u8_indexed_and_static_spills(
             }
         }
 
-        // #955: Rematerialize 2-byte (`u16`/`i16`) private/sb spill slots initialized from an
+        // #955: Rematerialize 2-byte (`u16`/`i16`) private spill slots initialized from an
         // unmodified static global (`ld rr, (STATIC); ld (spill), rr; ...; ld rr2, (spill)`).
         let mut cand16_slots: Vec<u16> = slot16_writes.keys().copied().collect();
         cand16_slots.sort_unstable();
@@ -1774,14 +1740,7 @@ pub(super) fn rematerialize_u8_indexed_and_static_spills(
                     continue;
                 };
                 if *ld_dst != st_src
-                    || !remat_static_src_ok(
-                        src_sym,
-                        2,
-                        uchiguri_base,
-                        sb_range,
-                        priv_ranges,
-                        remat_info,
-                    )
+                    || !remat_static_src_ok(src_sym, 2, uchiguri_base, priv_ranges, remat_info)
                 {
                     continue;
                 }
@@ -1838,9 +1797,7 @@ pub(super) fn rematerialize_u8_indexed_and_static_spills(
                                             sz2,
                                             uchiguri_base,
                                         ) || remat_sym_abs_ram(sym2, uchiguri_base)
-                                            .is_some_and(|a| {
-                                                remat_in_sb_or_priv(a, sb_range, priv_ranges, true)
-                                            }))
+                                            .is_some_and(|a| remat_in_priv(a, priv_ranges, true)))
                                 }
                                 _ => false,
                             };
@@ -1995,8 +1952,7 @@ render_vfx_bb2:
         );
         let lines =
             LirLine::parse_legacy_lines(&ex1.lines().map(str::to_string).collect::<Vec<_>>());
-        let (out, changed) =
-            rematerialize_u8_indexed_and_static_spills(&lines, &priv_r, &HashMap::new(), None);
+        let (out, changed) = rematerialize_u8_indexed_and_static_spills(&lines, &priv_r, None);
         assert!(changed);
         let got = out
             .iter()
@@ -2014,8 +1970,7 @@ render_vfx_bb2:
         let ix_mod = ex1.replace("    ld a, (ix + 0)", "    inc ix\n    ld a, (ix + 0)");
         let lines_ix =
             LirLine::parse_legacy_lines(&ix_mod.lines().map(str::to_string).collect::<Vec<_>>());
-        let (_, changed_ix) =
-            rematerialize_u8_indexed_and_static_spills(&lines_ix, &priv_r, &HashMap::new(), None);
+        let (_, changed_ix) = rematerialize_u8_indexed_and_static_spills(&lines_ix, &priv_r, None);
         assert!(!changed_ix);
 
         // Example 2: static `u8` `(0xEF62)` rematerialized across branches, and blocked when `(0xEF62)` is mutated.
@@ -2040,8 +1995,7 @@ render_boss_bb2:
         );
         let lines2 =
             LirLine::parse_legacy_lines(&ex2.lines().map(str::to_string).collect::<Vec<_>>());
-        let (out2, changed2) =
-            rematerialize_u8_indexed_and_static_spills(&lines2, &priv2, &HashMap::new(), None);
+        let (out2, changed2) = rematerialize_u8_indexed_and_static_spills(&lines2, &priv2, None);
         assert!(changed2);
         let got2 = out2
             .iter()
@@ -2057,8 +2011,7 @@ render_boss_bb2:
         let mutated = ex2.replace("    or a", "    ld (0xEF62), a\n    or a");
         let lines_m =
             LirLine::parse_legacy_lines(&mutated.lines().map(str::to_string).collect::<Vec<_>>());
-        let (_, changed_m) =
-            rematerialize_u8_indexed_and_static_spills(&lines_m, &priv2, &HashMap::new(), None);
+        let (_, changed_m) = rematerialize_u8_indexed_and_static_spills(&lines_m, &priv2, None);
         assert!(!changed_m);
     }
 
@@ -2094,7 +2047,7 @@ render_vfx_bb58:
         let lines_m =
             LirLine::parse_legacy_lines(&multi.lines().map(str::to_string).collect::<Vec<_>>());
         let (out_m, changed_m) =
-            rematerialize_u8_indexed_and_static_spills(&lines_m, &priv_m, &HashMap::new(), None);
+            rematerialize_u8_indexed_and_static_spills(&lines_m, &priv_m, None);
         assert!(changed_m);
         let got_m = out_m
             .iter()
@@ -2142,12 +2095,8 @@ s5b_draw_star_idx:
         );
         let lines_r =
             LirLine::parse_legacy_lines(&rom_call.lines().map(str::to_string).collect::<Vec<_>>());
-        let (out_r, changed_r) = rematerialize_u8_indexed_and_static_spills(
-            &lines_r,
-            &priv_r,
-            &HashMap::new(),
-            Some(&info),
-        );
+        let (out_r, changed_r) =
+            rematerialize_u8_indexed_and_static_spills(&lines_r, &priv_r, Some(&info));
         assert!(changed_r);
         let got_r = out_r
             .iter()
@@ -2169,12 +2118,8 @@ s5b_draw_star_idx:
             .get_mut("s5b_xor_mask")
             .unwrap()
             .clobbers_ix = true;
-        let (_, changed_clob_ix) = rematerialize_u8_indexed_and_static_spills(
-            &lines_r,
-            &priv_r,
-            &HashMap::new(),
-            Some(&info_clob_ix),
-        );
+        let (_, changed_clob_ix) =
+            rematerialize_u8_indexed_and_static_spills(&lines_r, &priv_r, Some(&info_clob_ix));
         assert!(!changed_clob_ix);
 
         // 3. `pub static mut` `u8` (`S5B_STATE.atk_mode` at `0xEF62`) across internal Aun call
@@ -2205,12 +2150,8 @@ render_boss_anim:
         let lines_s = LirLine::parse_legacy_lines(
             &static_call.lines().map(str::to_string).collect::<Vec<_>>(),
         );
-        let (out_s, changed_s) = rematerialize_u8_indexed_and_static_spills(
-            &lines_s,
-            &priv_s,
-            &HashMap::new(),
-            Some(&info),
-        );
+        let (out_s, changed_s) =
+            rematerialize_u8_indexed_and_static_spills(&lines_s, &priv_s, Some(&info));
         assert!(changed_s);
         let got_s = out_s
             .iter()
@@ -2233,22 +2174,14 @@ render_boss_anim:
             .unwrap()
             .fixed_ranges
             .push((0xEF62, 0xEF63));
-        let (_, changed_w62) = rematerialize_u8_indexed_and_static_spills(
-            &lines_s,
-            &priv_s,
-            &HashMap::new(),
-            Some(&info_writes_62),
-        );
+        let (_, changed_w62) =
+            rematerialize_u8_indexed_and_static_spills(&lines_s, &priv_s, Some(&info_writes_62));
         assert!(!changed_w62);
 
         let mut info_vol = info.clone();
         info_vol.volatile_or_irq_ranges.push((0xEF62, 0xEF63));
-        let (_, changed_vol) = rematerialize_u8_indexed_and_static_spills(
-            &lines_s,
-            &priv_s,
-            &HashMap::new(),
-            Some(&info_vol),
-        );
+        let (_, changed_vol) =
+            rematerialize_u8_indexed_and_static_spills(&lines_s, &priv_s, Some(&info_vol));
         assert!(!changed_vol);
     }
 

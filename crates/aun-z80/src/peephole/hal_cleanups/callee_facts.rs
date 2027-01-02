@@ -87,35 +87,6 @@ impl<'a> CalleeFacts<'a> {
             },
         )
     }
-
-    /// CFG deadness check for registers that also follows calls whose callee overwrites them or
-    /// takes no input in `HL`.
-    pub(super) fn is_reg_dead(
-        &self,
-        lines: &[LirLine],
-        kinds: &[RuleKind],
-        end: usize,
-        label_pos: &HashMap<&str, usize>,
-        from_idx: usize,
-        reg_mask: RegSet,
-    ) -> bool {
-        liveness::is_dead_at_with_summary(
-            lines,
-            kinds,
-            end,
-            label_pos,
-            from_idx,
-            reg_mask,
-            FlagSet::NONE,
-            false,
-            CalleeLiveness {
-                fn_clobbers: Some(&self.fn_clobbers),
-                fn_kills_a: Some(&self.fn_kills_a),
-                fn_no_hl_input: Some(&self.fn_no_hl_input),
-                fn_entry_dead_mask: None,
-            },
-        )
-    }
 }
 
 /// For each jump target, the index of the only function that jumps to it, or `usize::MAX` when

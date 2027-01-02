@@ -21,16 +21,6 @@ pub(super) fn next_code(lines: &[LirLine], mut i: usize) -> Option<usize> {
     None
 }
 
-pub(super) fn next_live_code(lines: &[LirLine], deleted: &[bool], mut i: usize) -> Option<usize> {
-    while i < lines.len() {
-        if !deleted[i] && !is_blank_or_comment(&lines[i]) {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
 pub(super) fn inst_of(line: &LirLine) -> Option<&LirInst> {
     match &line.item {
         LirItem::Inst(inst) => Some(inst),
@@ -85,11 +75,6 @@ pub(super) fn is_terminator(line: &LirLine) -> bool {
 /// `__aun_ram` and the per-overlay RAM symbols that share its prefix.
 pub(super) fn is_aun_ram_sym(expr: &SymExpr) -> bool {
     matches!(expr, SymExpr::Sym(s) | SymExpr::SymOffset(s, _) if s.starts_with("__aun_ram"))
-}
-
-/// Only the shared `__aun_ram` block itself.
-pub(super) fn is_shared_ram_sym(sym: &SymExpr) -> bool {
-    matches!(sym, SymExpr::Sym(s) | SymExpr::SymOffset(s, _) if s == "__aun_ram")
 }
 
 /// Source of a 16-bit immediate or absolute-address load.
@@ -162,16 +147,6 @@ pub(super) fn is_add_hl_hl(line: &LirLine) -> bool {
     )
 }
 
-pub(super) fn build_label_map(lines: &[LirLine]) -> HashMap<String, usize> {
-    let mut map = HashMap::new();
-    for (i, line) in lines.iter().enumerate() {
-        if let Some(lbl) = label_of(line) {
-            map.insert(lbl.to_string(), i);
-        }
-    }
-    map
-}
-
 /// Asks `query` about `start` with the liveness inputs of the function that contains it.
 fn ask_in_enclosing_fn(
     lines: &[LirLine],
@@ -199,61 +174,6 @@ pub(super) fn reg_dead_after(
     ask_in_enclosing_fn(lines, start, |kinds, fn_e, label_pos| {
         liveness::is_dead_at(lines, kinds, fn_e, label_pos, start, regs, flags)
     })
-}
-
-/// [`reg_dead_after`] under the rules for removing a `BC` write (see
-/// [`liveness::is_dead_at_for_bc_removal`]).
-pub(super) fn reg_dead_after_abi(lines: &[LirLine], start: usize, regs: RegSet) -> bool {
-    ask_in_enclosing_fn(lines, start, |kinds, fn_e, label_pos| {
-        liveness::is_dead_at_for_bc_removal(
-            lines,
-            kinds,
-            fn_e,
-            label_pos,
-            start,
-            regs,
-            FlagSet::NONE,
-        )
-    })
-}
-
-pub(super) fn inst_reads_hl(line: &LirLine) -> bool {
-    match &line.item {
-        LirItem::Inst(inst) => {
-            let eff = inst.effects();
-            eff.is_reg_opaque()
-                || matches!(
-                    eff.flow,
-                    ControlFlow::Call { .. } | ControlFlow::Unknown | ControlFlow::Indirect { .. }
-                )
-                || eff.reads.intersects(RegSet::r16(Reg16::HL))
-        }
-        _ => false,
-    }
-}
-
-pub(super) fn inst_writes_hl(line: &LirLine) -> bool {
-    match &line.item {
-        LirItem::Inst(inst) => {
-            let eff = inst.effects();
-            eff.is_reg_opaque()
-                || eff.flow != ControlFlow::Next
-                || eff.writes.intersects(RegSet::r16(Reg16::HL))
-        }
-        _ => false,
-    }
-}
-
-pub(super) fn inst_touches_reg8(line: &LirLine, reg: Reg8) -> bool {
-    match &line.item {
-        LirItem::Inst(inst) => {
-            let eff = inst.effects();
-            eff.is_reg_opaque()
-                || eff.flow != ControlFlow::Next
-                || (eff.reads | eff.writes).intersects(RegSet::r8(reg))
-        }
-        _ => false,
-    }
 }
 
 pub(super) fn retain_non_deleted(lines: &mut Vec<LirLine>, deleted: &[bool]) {

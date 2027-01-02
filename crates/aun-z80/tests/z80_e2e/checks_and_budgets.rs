@@ -1002,8 +1002,8 @@ fn z80_e2e_issue89_guard_spill_survives_failure_edge() {
             ret
     "#;
     let private = HashMap::from([("guard".to_string(), vec![(0xC000, 0xC004)])]);
-    let sb = HashMap::from([("guard".to_string(), (0xC002, 0xC004))]);
-    let asm = aun_z80::peephole::optimize_asm_full(src, &private, &sb, &Default::default());
+    let _sb = HashMap::from([("guard".to_string(), (0xC002, 0xC004))]);
+    let asm = aun_z80::peephole::optimize_asm_full(src, &private, &Default::default());
     let out = aun_z80::asm::assemble_z80(&asm, 0x0100).expect("assemble");
     for value in [0x0200u16, 0x1234, 0xDEAD] {
         let mut cpu = Z80::new();

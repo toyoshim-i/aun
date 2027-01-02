@@ -210,7 +210,6 @@ fn pair_hi_lo(r: Reg16) -> Option<(Reg8, Reg8)> {
 pub(super) fn eliminate_ram_pair_bounces(
     lines: &[LirLine],
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
-    fn_sb_ranges: &HashMap<String, (u16, u16)>,
 ) -> (LineBuffer, bool) {
     let uchiguri_base = super::detect_uchiguri_base(lines);
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
@@ -223,7 +222,6 @@ pub(super) fn eliminate_ram_pair_bounces(
             RuleKind::Label(lbl) => Some(lbl.strip_suffix("__ix").unwrap_or(lbl.as_str())),
             _ => None,
         };
-        let sb_range = fn_name.and_then(|f| fn_sb_ranges.get(f).copied());
         let priv_ranges = fn_name.and_then(|f| fn_private_ranges.get(f).map(Vec::as_slice));
 
         let mut label_pos: HashMap<&str, usize> = HashMap::new();
@@ -266,9 +264,6 @@ pub(super) fn eliminate_ram_pair_bounces(
                 continue;
             };
             let abs_ram = sym_to_abs_ram_addr(addr, uchiguri_base);
-            let is_sb = abs_ram.is_some_and(|abs| {
-                sb_range.is_some_and(|(s, e)| abs >= s && abs.saturating_add(2) <= e)
-            });
             let is_priv = abs_ram.is_some_and(|abs| {
                 priv_ranges.is_some_and(|rs| {
                     rs.iter()
@@ -490,9 +485,9 @@ pub(super) fn eliminate_ram_pair_bounces(
                                 };
                                 sz2 != u16::MAX
                                     && (sym_expr_fixed_disjoint(addr, 2, sym2, sz2)
-                                        || ((is_sb || is_priv) && matches!(sym2, SymExpr::Addr(_))))
+                                        || (is_priv && matches!(sym2, SymExpr::Addr(_))))
                             }
-                            _ => is_sb || (is_priv && !fn_takes_ram_addr),
+                            _ => is_priv && !fn_takes_ram_addr,
                         };
                         if !safe {
                             may_overwrite = true;
@@ -1104,7 +1099,7 @@ s5b_tele_lerp:
         priv_r.insert("s5b_tele_lerp".to_string(), vec![(557u16, 559u16)]);
         let lines =
             LirLine::parse_legacy_lines(&ex1.lines().map(str::to_string).collect::<Vec<_>>());
-        let (out, changed) = eliminate_ram_pair_bounces(&lines, &priv_r, &HashMap::new());
+        let (out, changed) = eliminate_ram_pair_bounces(&lines, &priv_r);
         assert!(changed);
         let got = out
             .iter()
@@ -1120,8 +1115,7 @@ s5b_tele_lerp:
         let hl_live = ex1.replace("    ld hl, 0x0000\n", "");
         let lines_live =
             LirLine::parse_legacy_lines(&hl_live.lines().map(str::to_string).collect::<Vec<_>>());
-        let (out_live, changed_live) =
-            eliminate_ram_pair_bounces(&lines_live, &priv_r, &HashMap::new());
+        let (out_live, changed_live) = eliminate_ram_pair_bounces(&lines_live, &priv_r);
         assert!(changed_live);
         let got_live = out_live
             .iter()
@@ -1162,7 +1156,7 @@ render_vfx:
         );
         let mut sb2 = HashMap::new();
         sb2.insert("render_vfx".to_string(), (0xC000 + 578u16, 0xC000 + 580u16));
-        let full = crate::peephole::optimize_asm_full(ex2, &priv2, &sb2, &Default::default());
+        let full = crate::peephole::optimize_asm_full(ex2, &priv2, &Default::default());
         assert!(
             full.contains("ld b, h\n    ld c, l")
                 && !full.contains("ld bc, (__aun_ram + 578)")
@@ -1191,8 +1185,7 @@ s5b_tele_lerp_pair:
                 .map(str::to_string)
                 .collect::<Vec<_>>(),
         );
-        let (out_dl, changed_dl) =
-            eliminate_ram_pair_bounces(&lines_dl, &priv_lerp, &HashMap::new());
+        let (out_dl, changed_dl) = eliminate_ram_pair_bounces(&lines_dl, &priv_lerp);
         assert!(changed_dl);
         let got_dl = out_dl
             .iter()
@@ -1228,7 +1221,7 @@ compute_pair:
                 .map(str::to_string)
                 .collect::<Vec<_>>(),
         );
-        let (out_cp, changed_cp) = eliminate_ram_pair_bounces(&lines_cp, &priv_cp, &HashMap::new());
+        let (out_cp, changed_cp) = eliminate_ram_pair_bounces(&lines_cp, &priv_cp);
         assert!(changed_cp);
         let got_cp = out_cp
             .iter()
@@ -1245,7 +1238,7 @@ compute_pair:
         let hl_read = ex1.replace("    ld a, b\n", "    inc hl\n");
         let lines_hr =
             LirLine::parse_legacy_lines(&hl_read.lines().map(str::to_string).collect::<Vec<_>>());
-        let (out_hr, changed_hr) = eliminate_ram_pair_bounces(&lines_hr, &priv_r, &HashMap::new());
+        let (out_hr, changed_hr) = eliminate_ram_pair_bounces(&lines_hr, &priv_r);
         assert!(changed_hr);
         let got_hr = out_hr
             .iter()
@@ -1262,7 +1255,7 @@ compute_pair:
         let de_used = ex1.replace("    ld a, b\n", "    add hl, de\n");
         let lines_du =
             LirLine::parse_legacy_lines(&de_used.lines().map(str::to_string).collect::<Vec<_>>());
-        let (_, changed_du) = eliminate_ram_pair_bounces(&lines_du, &priv_r, &HashMap::new());
+        let (_, changed_du) = eliminate_ram_pair_bounces(&lines_du, &priv_r);
         assert!(!changed_du);
     }
 

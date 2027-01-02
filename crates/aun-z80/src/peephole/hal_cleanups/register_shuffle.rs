@@ -271,7 +271,7 @@ fn hoist_arg_load_above_a_chain(
         else {
             continue;
         };
-        if !is_private_ram_span(mem_addr, 1, uchiguri_base, priv_ranges, None) {
+        if !is_private_ram_span(mem_addr, 1, uchiguri_base, priv_ranges) {
             continue;
         }
         let arg = match &body.fn_lines[k2 - start].item {

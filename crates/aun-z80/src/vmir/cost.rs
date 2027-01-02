@@ -389,7 +389,6 @@ impl VmirCostProbe {
         Some(crate::peephole::summarize_single_fn_for_probe(
             raw,
             &HashMap::from([(sym, private)]),
-            &HashMap::new(),
             &no_bc,
             Some(&self.remat_info),
             full_summaries,
@@ -471,11 +470,9 @@ impl VmirCostProbe {
         if !clobbers_bc {
             vmir_no_bc.insert(sym.to_string());
         }
-        let empty_sb = HashMap::new();
         let (vmir_opt, summary) = crate::peephole::optimize_single_fn_for_probe(
             vmir_raw,
             &vmir_priv,
-            &empty_sb,
             &vmir_no_bc,
             Some(&self.remat_info),
             full_summaries,

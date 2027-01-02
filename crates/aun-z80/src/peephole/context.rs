@@ -367,7 +367,7 @@ pub(super) fn is_private_aun_ram(
     uchiguri_base: u16,
     priv_ranges: &[(u16, u16)],
 ) -> bool {
-    super::is_private_ram_span(addr, 1, Some(uchiguri_base), priv_ranges, None)
+    super::is_private_ram_span(addr, 1, Some(uchiguri_base), priv_ranges)
 }
 
 pub(super) fn sym_overlaps_word(line: &LirLine, sym: &SymExpr) -> bool {
@@ -1482,9 +1482,7 @@ fn compute_fn_no_mem_write_with_base<'a>(
                                             addr,
                                             1,
                                             Some(uchiguri_base),
-                                            ranges,
-                                            None,
-                                        )
+                                            ranges)
                                     })
                             );
                             if is_write && !is_stack && !is_own_spill {
