@@ -187,6 +187,30 @@ fn collect_sites(func: &VmirFunction, consts: &HashMap<VReg, i32>) -> HashMap<VR
                 forks: false,
             };
             let form = |q: VReg, drop: Vec<usize>| SiteKind::Form { q, drop };
+            let scan_inc_dec = |dst: VReg, src: VReg, start_off: i32| -> (i32, Vec<usize>) {
+                let mut off = start_off;
+                let mut drop = vec![ii];
+                for (k, next_inst) in bb.insts[ii + 1..].iter().enumerate() {
+                    if !inst_touches_vreg(next_inst, dst) {
+                        if inst_touches_vreg(next_inst, src) {
+                            break;
+                        }
+                        continue;
+                    }
+                    match *next_inst {
+                        VmirInst::Inc16 { dst: d, src: s } if d == dst && s == dst => {
+                            off += 1;
+                            drop.push(ii + 1 + k);
+                        }
+                        VmirInst::Dec16 { dst: d, src: s } if d == dst && s == dst => {
+                            off -= 1;
+                            drop.push(ii + 1 + k);
+                        }
+                        _ => break,
+                    }
+                }
+                (off, drop)
+            };
             let found = match *inst {
                 VmirInst::Mov16 { dst, src } if dst != src => {
                     let add = bb.insts[ii + 1..]
@@ -204,7 +228,10 @@ fn collect_sites(func: &VmirFunction, consts: &HashMap<VReg, i32>) -> HashMap<VR
                         src,
                         match sum {
                             Some((ai, k, off)) => site(off, Some(k), form(dst, vec![ii, ai])),
-                            None => site(0, None, form(dst, vec![ii])),
+                            None => {
+                                let (off, drop) = scan_inc_dec(dst, src, 0);
+                                site(off, None, form(dst, drop))
+                            }
                         },
                     ))
                 }
@@ -219,10 +246,12 @@ fn collect_sites(func: &VmirFunction, consts: &HashMap<VReg, i32>) -> HashMap<VR
                     })
                 }
                 VmirInst::Inc16 { dst, src } if dst != src => {
-                    Some((src, site(1, None, form(dst, vec![ii]))))
+                    let (off, drop) = scan_inc_dec(dst, src, 1);
+                    Some((src, site(off, None, form(dst, drop))))
                 }
                 VmirInst::Dec16 { dst, src } if dst != src => {
-                    Some((src, site(-1, None, form(dst, vec![ii]))))
+                    let (off, drop) = scan_inc_dec(dst, src, -1);
+                    Some((src, site(off, None, form(dst, drop))))
                 }
                 _ => pointer::mem_base(inst)
                     .filter(|&(base, _)| pointer::use_count(inst, base) == 1)
@@ -767,5 +796,72 @@ fn apply_edits(func: &mut VmirFunction, mut edits: HashMap<(usize, usize), Edit>
     for bb in &mut func.blocks {
         bb.insts
             .retain(|i| !matches!(i, VmirInst::Const16 { dst, .. } if uses[dst.0 as usize] == 0));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn steps_pointer_through_mov16_inc16_chains() {
+        let mut f = VmirFunction::new(0, "step_small_inc", "step_small_inc");
+        let p = f.new_vreg(RegClass::Ptr16);
+        let q1 = f.new_vreg(RegClass::Ptr16);
+        let q2 = f.new_vreg(RegClass::Ptr16);
+        let a0 = f.new_vreg(RegClass::Any8);
+        let a1 = f.new_vreg(RegClass::Any8);
+        let a2 = f.new_vreg(RegClass::Any8);
+        f.entry_params.push((p, PhysLoc::Reg16(PhysReg16::HL)));
+        f.blocks.push(VmirBlock {
+            id: VBlockId(0),
+            label: Some("bb0".to_string()),
+            insts: vec![
+                VmirInst::LoadInd8 {
+                    dst: a0,
+                    base: p,
+                    disp: 0,
+                },
+                VmirInst::Mov16 { dst: q1, src: p },
+                VmirInst::Inc16 { dst: q1, src: q1 },
+                VmirInst::LoadInd8 {
+                    dst: a1,
+                    base: q1,
+                    disp: 0,
+                },
+                VmirInst::Mov16 { dst: q2, src: p },
+                VmirInst::Inc16 { dst: q2, src: q2 },
+                VmirInst::Inc16 { dst: q2, src: q2 },
+                VmirInst::LoadInd8 {
+                    dst: a2,
+                    base: q2,
+                    disp: 0,
+                },
+            ],
+            term: VmirTerm::Ret {
+                cond: None,
+                vals: vec![(a2, PhysLoc::Reg8(PhysReg8::A))],
+            },
+        });
+
+        let orig = step_through_offsets(&mut f);
+        assert!(
+            orig.is_some(),
+            "expected stepping to rewrite Mov16 + Inc16* chains"
+        );
+        // `p` itself should step in place twice (`+1`, `+1`), leaving `q1`/`q2` as plain zero-offset
+        // copies of `p` with no `Inc16` left on `q1` or `q2`.
+        let p_incs = f.blocks[0]
+            .insts
+            .iter()
+            .filter(|i| matches!(i, VmirInst::Inc16 { dst, src } if *dst == p && *src == p))
+            .count();
+        let q_incs = f.blocks[0]
+            .insts
+            .iter()
+            .filter(|i| matches!(i, VmirInst::Inc16 { dst, .. } if *dst == q1 || *dst == q2))
+            .count();
+        assert_eq!(p_incs, 2, "insts: {:?}", f.blocks[0].insts);
+        assert_eq!(q_incs, 0, "insts: {:?}", f.blocks[0].insts);
     }
 }
