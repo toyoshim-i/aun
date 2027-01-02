@@ -92,15 +92,14 @@ pub fn run_shadow_mode_switching(
         super::regalloc::reuse::reuse_held_values(func, &vcfg);
     }
 
-    // Step 2: schedule independent instructions within each barrier-free region to batch
-    // same-bank operations and align region tails with the block terminator's bank.
-    schedule_blocks_for_bank_cohesion(func);
-
-    // Step 3: solve weighted global per-block entry bank states across the CFG.
+    // Step 2: solve per-block entry bank states, then schedule independent instructions within
+    // each barrier-free region using those exact incoming bank states so mid-block switch count
+    // strictly decreases (or aligns region tails) without oscillating entry states.
     let vcfg = VmirCfg::build(func);
     let entry_states = compute_block_entry_states(func, &vcfg);
+    schedule_blocks_for_bank_cohesion(func, &entry_states);
 
-    // Step 4: lazily insert ExAf / Exx inside blocks and split any conflicting edges cleanly.
+    // Step 3: lazily insert ExAf / Exx inside blocks and split any conflicting edges cleanly.
     insert_lazy_switches(func, &vcfg, &entry_states, &mut stats)?;
 
     func.bank_switched = true;
@@ -220,8 +219,43 @@ fn lower_cross_bank_moves(
                     );
                     let live_m = live_after_mask[ii];
                     if cross_gpr {
-                        // Transfer between Main GPR and Alt GPR via A (or A' if allowed & free),
-                        // falling back to PushAf(Main) / PopAf(Main) if A is live.
+                        // Fast path 1: two consecutive same-direction cross-bank `Mov8`s moving
+                        // both halves of one source pair into the matching halves of one dest pair
+                        // lower to `push src_pair; exx; pop dst_pair; exx` (4B/29T vs 8B/32T or
+                        // 12B/82T when `A` is live).
+                        if ii + 1 < old_insts.len()
+                            && let VmirInst::Mov8 { dst: d2, src: s2 } = old_insts[ii + 1]
+                            && let (
+                                PhysLoc::Reg8(dr1),
+                                PhysLoc::Reg8(sr1),
+                                PhysLoc::Reg8(dr2),
+                                PhysLoc::Reg8(sr2),
+                            ) = (dl, sl, func.allocated[&d2], func.allocated[&s2])
+                            && let (Some(dp1), Some(sp1), Some(dp2), Some(sp2)) = (
+                                dr1.parent_pair(),
+                                sr1.parent_pair(),
+                                dr2.parent_pair(),
+                                sr2.parent_pair(),
+                            )
+                            && dp1 == dp2
+                            && sp1 == sp2
+                            && dr1 != dr2
+                            && sr1 != sr2
+                            && let (Some((dhi, _)), Some((shi, _))) = (dp1.halves(), sp1.halves())
+                            && (dr1 == dhi) == (sr1 == shi)
+                        {
+                            let tmp_sp = alloc_temp_vreg(func, PhysLoc::Reg16(sp1));
+                            let tmp_dp = alloc_temp_vreg(func, PhysLoc::Reg16(dp1));
+                            new_insts.push(VmirInst::Push16(tmp_sp));
+                            new_insts.push(VmirInst::Pop16(tmp_dp));
+                            stats.cross_bank_moves_lowered += 2;
+                            ii += 2;
+                            continue;
+                        }
+                        // Transfer between Main GPR and Alt GPR via A (or A' if allowed & free);
+                        // when A is live and A' unavailable, prefer `push src_pair; pop dst_pair`
+                        // (4B/29T) if the half positions match and the destination partner half is
+                        // dead, otherwise fall back to `push af; mov; mov; pop af` (6B/41T).
                         if !live_m.intersects(RegMask::A) {
                             let tmp_a = alloc_temp_vreg(func, PhysLoc::Reg8(PhysReg8::A));
                             new_insts.push(VmirInst::Mov8 { dst: tmp_a, src });
@@ -232,6 +266,16 @@ fn lower_cross_bank_moves(
                             let tmp_a = alloc_temp_vreg(func, PhysLoc::Reg8(PhysReg8::AAlt));
                             new_insts.push(VmirInst::Mov8 { dst: tmp_a, src });
                             new_insts.push(VmirInst::Mov8 { dst, src: tmp_a });
+                        } else if let (PhysLoc::Reg8(dr), PhysLoc::Reg8(sr)) = (dl, sl)
+                            && let (Some(dp), Some(sp)) = (dr.parent_pair(), sr.parent_pair())
+                            && let (Some((dhi, dlo)), Some((shi, _))) = (dp.halves(), sp.halves())
+                            && (dr == dhi) == (sr == shi)
+                            && !live_m.intersects(if dr == dhi { dlo.mask() } else { dhi.mask() })
+                        {
+                            let tmp_sp = alloc_temp_vreg(func, PhysLoc::Reg16(sp));
+                            let tmp_dp = alloc_temp_vreg(func, PhysLoc::Reg16(dp));
+                            new_insts.push(VmirInst::Push16(tmp_sp));
+                            new_insts.push(VmirInst::Pop16(tmp_dp));
                         } else {
                             let tmp_a = alloc_temp_vreg(func, PhysLoc::Reg8(PhysReg8::A));
                             new_insts.push(VmirInst::PushAf(RegBank::Main));
@@ -275,7 +319,49 @@ fn lower_cross_bank_moves(
             }
             ii += 1;
         }
-        func.blocks[bi].insts = new_insts;
+        // Batch consecutive same-direction cross-bank `(Push16(s), Pop16(d))` pairs (from `Mov16`,
+        // matched `Mov8` pairs, or dead-partner `Mov8`s) into `push s1..sk; pop dk..d1` so one
+        // `exx` transition serves the whole run.
+        let mut batched = Vec::with_capacity(new_insts.len());
+        let mut k = 0usize;
+        while k < new_insts.len() {
+            if k + 1 < new_insts.len()
+                && let (VmirInst::Push16(s0), VmirInst::Pop16(d0)) =
+                    (&new_insts[k], &new_insts[k + 1])
+                && let (Some(sb), Some(db)) =
+                    (func.allocated[s0].gpr_bank(), func.allocated[d0].gpr_bank())
+                && matches!(
+                    (sb, db),
+                    (RegBank::Main, RegBank::Alt) | (RegBank::Alt, RegBank::Main)
+                )
+            {
+                let mut run = vec![(*s0, *d0, func.allocated[d0])];
+                let mut end = k + 2;
+                while end + 1 < new_insts.len()
+                    && let (VmirInst::Push16(si), VmirInst::Pop16(di)) =
+                        (&new_insts[end], &new_insts[end + 1])
+                    && func.allocated[si].gpr_bank() == Some(sb)
+                    && func.allocated[di].gpr_bank() == Some(db)
+                    && !run.iter().any(|&(_, _, pdl)| pdl == func.allocated[di])
+                {
+                    run.push((*si, *di, func.allocated[di]));
+                    end += 2;
+                }
+                if run.len() >= 2 {
+                    for &(s, _, _) in &run {
+                        batched.push(VmirInst::Push16(s));
+                    }
+                    for &(_, d, _) in run.iter().rev() {
+                        batched.push(VmirInst::Pop16(d));
+                    }
+                    k = end;
+                    continue;
+                }
+            }
+            batched.push(new_insts[k].clone());
+            k += 1;
+        }
+        func.blocks[bi].insts = batched;
     }
 }
 
@@ -369,38 +455,62 @@ fn is_sched_barrier(inst: &VmirInst) -> bool {
     )
 }
 
-fn inst_reads_mem(inst: &VmirInst) -> bool {
-    matches!(
-        inst,
-        VmirInst::LoadFrame8 { .. }
-            | VmirInst::LoadFrame16 { .. }
-            | VmirInst::LoadMem8 { .. }
-            | VmirInst::LoadMem16 { .. }
-            | VmirInst::LoadInd8 { .. }
-            | VmirInst::LoadInd16 { .. }
-            | VmirInst::Alu8 {
-                rhs: VOp8::Ind { .. },
-                ..
-            }
-            | VmirInst::Bit {
-                target: VOp8::Ind { .. },
-                ..
-            }
-            | VmirInst::RmwInd { .. }
-    )
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemLoc {
+    None,
+    /// Non-address-taken private frame slot; never aliases other slots or general memory.
+    PrivateSlot(FrameSlotId),
+    /// Global, indirect, or address-taken memory access.
+    Any,
 }
 
-fn inst_writes_mem(inst: &VmirInst) -> bool {
-    matches!(
-        inst,
-        VmirInst::StoreFrame8 { .. }
-            | VmirInst::StoreFrame16 { .. }
-            | VmirInst::StoreMem8 { .. }
-            | VmirInst::StoreMem16 { .. }
-            | VmirInst::StoreInd8 { .. }
-            | VmirInst::StoreInd16 { .. }
-            | VmirInst::RmwInd { .. }
-    )
+fn mem_locs_alias(a: MemLoc, b: MemLoc) -> bool {
+    match (a, b) {
+        (MemLoc::None, _) | (_, MemLoc::None) => false,
+        (MemLoc::PrivateSlot(x), MemLoc::PrivateSlot(y)) => x == y,
+        (MemLoc::PrivateSlot(_), MemLoc::Any) | (MemLoc::Any, MemLoc::PrivateSlot(_)) => false,
+        (MemLoc::Any, MemLoc::Any) => true,
+    }
+}
+
+fn inst_mem_access(func: &VmirFunction, inst: &VmirInst) -> (MemLoc, MemLoc) {
+    let slot_loc = |slot: FrameSlotId| {
+        if func
+            .frame_slots
+            .get(slot.0 as usize)
+            .is_some_and(|s| !s.addr_taken)
+        {
+            MemLoc::PrivateSlot(slot)
+        } else {
+            MemLoc::Any
+        }
+    };
+    match *inst {
+        VmirInst::LoadFrame8 { slot, .. } | VmirInst::LoadFrame16 { slot, .. } => {
+            (slot_loc(slot), MemLoc::None)
+        }
+        VmirInst::StoreFrame8 { slot, .. } | VmirInst::StoreFrame16 { slot, .. } => {
+            (MemLoc::None, slot_loc(slot))
+        }
+        VmirInst::LoadMem8 { .. }
+        | VmirInst::LoadMem16 { .. }
+        | VmirInst::LoadInd8 { .. }
+        | VmirInst::LoadInd16 { .. }
+        | VmirInst::Alu8 {
+            rhs: VOp8::Ind { .. },
+            ..
+        }
+        | VmirInst::Bit {
+            target: VOp8::Ind { .. },
+            ..
+        } => (MemLoc::Any, MemLoc::None),
+        VmirInst::StoreMem8 { .. }
+        | VmirInst::StoreMem16 { .. }
+        | VmirInst::StoreInd8 { .. }
+        | VmirInst::StoreInd16 { .. } => (MemLoc::None, MemLoc::Any),
+        VmirInst::RmwInd { .. } => (MemLoc::Any, MemLoc::Any),
+        _ => (MemLoc::None, MemLoc::None),
+    }
 }
 
 pub(super) fn inst_reads_flags(inst: &VmirInst) -> bool {
@@ -477,14 +587,13 @@ fn simulate_region_switches(
 }
 
 /// Reorders independent instructions inside each barrier-free scheduling region (`<= 64` insts)
-/// using exact physical `RegMask` RAW/WAR/WAW, conservative memory (Load<->Store / Store<->Store),
-/// and flag-order dependencies to batch same-bank operations and eliminate mid-block `exx` flips.
+/// using exact physical `RegMask` RAW/WAR/WAW, slot-disambiguated memory dependencies, and
+/// flag-order dependencies to batch same-bank operations and eliminate mid-block `exx` flips.
 /// Strictly monotone: leaves a region unchanged unless switch count strictly decreases (or ties
 /// while aligning the final GPR bank with the block terminator).
-fn schedule_blocks_for_bank_cohesion(func: &mut VmirFunction) {
+fn schedule_blocks_for_bank_cohesion(func: &mut VmirFunction, entry_states: &[BankState]) {
     const MAX_REGION: usize = 64;
-    let nb = func.blocks.len();
-    for bi in 0..nb {
+    for (bi, &entry_state) in entry_states.iter().enumerate() {
         let n = func.blocks[bi].insts.len();
         if n < 2 {
             continue;
@@ -494,8 +603,8 @@ fn schedule_blocks_for_bank_cohesion(func: &mut VmirFunction) {
             func.blocks[bi].term,
             VmirTerm::CondJump { .. } | VmirTerm::Ret { cond: Some(_), .. }
         );
-        let mut prev_af = if bi == 0 { Some(RegBank::Main) } else { None };
-        let mut prev_gpr = if bi == 0 { Some(RegBank::Main) } else { None };
+        let mut prev_af = Some(entry_state.af);
+        let mut prev_gpr = Some(entry_state.gpr);
 
         let mut in_volatile = 0usize;
         let mut pos = 0usize;
@@ -593,8 +702,8 @@ fn schedule_blocks_for_bank_cohesion(func: &mut VmirFunction) {
 
             let mut uses_m = vec![RegMask::NONE; m];
             let mut defs_m = vec![RegMask::NONE; m];
-            let mut rmem = vec![false; m];
-            let mut wmem = vec![false; m];
+            let mut rmem = vec![MemLoc::None; m];
+            let mut wmem = vec![MemLoc::None; m];
             let mut rflg = vec![false; m];
             let mut wflg = vec![false; m];
             for (k, inst) in func.blocks[bi].insts[start..end].iter().enumerate() {
@@ -608,8 +717,9 @@ fn schedule_blocks_for_bank_cohesion(func: &mut VmirFunction) {
                         defs_m[k] = defs_m[k].union(loc.mask());
                     }
                 });
-                rmem[k] = inst_reads_mem(inst);
-                wmem[k] = inst_writes_mem(inst);
+                let (rl, wl) = inst_mem_access(func, inst);
+                rmem[k] = rl;
+                wmem[k] = wl;
                 rflg[k] = inst_reads_flags(inst);
                 wflg[k] = inst_writes_flags(inst);
             }
@@ -633,7 +743,9 @@ fn schedule_blocks_for_bank_cohesion(func: &mut VmirFunction) {
                     let reg_dep = defs_m[i].intersects(uses_m[j])
                         || uses_m[i].intersects(defs_m[j])
                         || defs_m[i].intersects(defs_m[j]);
-                    let mem_dep = (wmem[i] && (rmem[j] || wmem[j])) || (rmem[i] && wmem[j]);
+                    let mem_dep = mem_locs_alias(wmem[i], rmem[j])
+                        || mem_locs_alias(wmem[i], wmem[j])
+                        || mem_locs_alias(rmem[i], wmem[j]);
                     let flg_dep = (wflg[i] && (rflg[j] || wflg[j])) || (rflg[i] && wflg[j]);
                     // Z80 `ex af, af'` swaps `F` along with `A`: never slide an AF-banked
                     // instruction into a live-flag window `[w, r]` (including before a
@@ -1412,5 +1524,163 @@ mod tests {
         assert!(matches!(insts[2], VmirInst::Exx));
         assert!(matches!(insts[3], VmirInst::Pop16(v) if v == de_a));
         assert!(matches!(insts[4], VmirInst::Pop16(v) if v == bc_a));
+    }
+
+    #[test]
+    fn lower_cross_bank_moves_uses_push_pop_for_matched_mov8_pair() {
+        let mut f = VmirFunction::new(0, "pair_mov8", "pair_mov8");
+        let b_m = f.new_vreg(RegClass::Fixed8(PhysReg8::B));
+        let c_m = f.new_vreg(RegClass::Fixed8(PhysReg8::C));
+        let d_a = f.new_vreg(RegClass::Fixed8(PhysReg8::DAlt));
+        let e_a = f.new_vreg(RegClass::Fixed8(PhysReg8::EAlt));
+        let a_m = f.new_vreg(RegClass::Fixed8(PhysReg8::A));
+        f.entry_params.push((b_m, PhysLoc::Reg8(PhysReg8::B)));
+        f.entry_params.push((c_m, PhysLoc::Reg8(PhysReg8::C)));
+        f.allocated.insert(b_m, PhysLoc::Reg8(PhysReg8::B));
+        f.allocated.insert(c_m, PhysLoc::Reg8(PhysReg8::C));
+        f.allocated.insert(d_a, PhysLoc::Reg8(PhysReg8::DAlt));
+        f.allocated.insert(e_a, PhysLoc::Reg8(PhysReg8::EAlt));
+        f.allocated.insert(a_m, PhysLoc::Reg8(PhysReg8::A));
+        f.blocks.push(VmirBlock {
+            id: VBlockId(0),
+            label: None,
+            insts: vec![
+                VmirInst::Mov8 { dst: d_a, src: b_m },
+                VmirInst::Mov8 { dst: e_a, src: c_m },
+                VmirInst::Mov8 { dst: a_m, src: d_a },
+                VmirInst::Alu8 {
+                    op: AluOp8::Add,
+                    dst: Some(a_m),
+                    lhs: a_m,
+                    rhs: VOp8::VReg(e_a),
+                },
+            ],
+            term: VmirTerm::Ret {
+                cond: None,
+                vals: vec![(a_m, PhysLoc::Reg8(PhysReg8::A))],
+            },
+        });
+        let stats = run_shadow_mode_switching(&mut f, RegMask::SHADOW_GPR)
+            .expect("matched Mov8 pair should lower via push/pop");
+        assert_eq!(stats.cross_bank_moves_lowered, 2);
+        assert_eq!(
+            stats.exx_inserted, 2,
+            "matched pair should enter Alt once for pop+alu and return to Main at ret"
+        );
+        let insts = &f.blocks[0].insts;
+        assert!(
+            matches!(insts[0], VmirInst::Push16(v) if f.allocated[&v] == PhysLoc::Reg16(PhysReg16::BC))
+        );
+        assert!(matches!(insts[1], VmirInst::Exx));
+        assert!(
+            matches!(insts[2], VmirInst::Pop16(v) if f.allocated[&v] == PhysLoc::Reg16(PhysReg16::DEAlt))
+        );
+    }
+
+    #[test]
+    fn lower_cross_bank_moves_uses_push_pop_when_a_live_and_partner_dead() {
+        let mut f = VmirFunction::new(0, "live_a_mov8", "live_a_mov8");
+        let a_m = f.new_vreg(RegClass::Fixed8(PhysReg8::A));
+        let b_m = f.new_vreg(RegClass::Fixed8(PhysReg8::B));
+        let d_a = f.new_vreg(RegClass::Fixed8(PhysReg8::DAlt));
+        f.entry_params.push((a_m, PhysLoc::Reg8(PhysReg8::A)));
+        f.entry_params.push((b_m, PhysLoc::Reg8(PhysReg8::B)));
+        f.allocated.insert(a_m, PhysLoc::Reg8(PhysReg8::A));
+        f.allocated.insert(b_m, PhysLoc::Reg8(PhysReg8::B));
+        f.allocated.insert(d_a, PhysLoc::Reg8(PhysReg8::DAlt));
+        f.blocks.push(VmirBlock {
+            id: VBlockId(0),
+            label: None,
+            insts: vec![
+                VmirInst::Mov8 { dst: d_a, src: b_m },
+                VmirInst::Alu8 {
+                    op: AluOp8::Add,
+                    dst: Some(a_m),
+                    lhs: a_m,
+                    rhs: VOp8::VReg(d_a),
+                },
+            ],
+            term: VmirTerm::Ret {
+                cond: None,
+                vals: vec![(a_m, PhysLoc::Reg8(PhysReg8::A))],
+            },
+        });
+        // Disallow A' so A-live path must choose between Push16/Pop16 (4B/29T) and PushAf/PopAf (6B/41T).
+        let stats = run_shadow_mode_switching(&mut f, RegMask::SHADOW_GPR)
+            .expect("same-half dead-partner Mov8 should lower via push/pop");
+        assert_eq!(stats.cross_bank_moves_lowered, 1);
+        assert!(
+            !f.blocks[0]
+                .insts
+                .iter()
+                .any(|i| matches!(i, VmirInst::PushAf(_) | VmirInst::PopAf(_))),
+            "should avoid PushAf/PopAf when half positions match and destination partner is dead"
+        );
+        assert!(
+            f.blocks[0].insts.iter().any(|i| matches!(
+                i,
+                VmirInst::Push16(v) if f.allocated[v] == PhysLoc::Reg16(PhysReg16::BC)
+            )) && f.blocks[0].insts.iter().any(|i| matches!(
+                i,
+                VmirInst::Pop16(v) if f.allocated[v] == PhysLoc::Reg16(PhysReg16::DEAlt)
+            ))
+        );
+    }
+
+    #[test]
+    fn bank_scheduler_disambiguates_private_frame_slots_to_eliminate_exx() {
+        let mut f = VmirFunction::new(0, "slot_sched", "slot_sched");
+        let s0 = f.new_frame_slot(2, FrameSlotKind::Spill, "s0", false);
+        let s1 = f.new_frame_slot(2, FrameSlotKind::Spill, "s1", false);
+        let hl_m = f.new_vreg(RegClass::Fixed16(PhysReg16::HL));
+        let de_m = f.new_vreg(RegClass::Fixed16(PhysReg16::DE));
+        let hl_a = f.new_vreg(RegClass::Fixed16(PhysReg16::HLAlt));
+        f.entry_params.push((hl_m, PhysLoc::Reg16(PhysReg16::HL)));
+        f.entry_params.push((de_m, PhysLoc::Reg16(PhysReg16::DE)));
+        f.allocated.insert(hl_m, PhysLoc::Reg16(PhysReg16::HL));
+        f.allocated.insert(de_m, PhysLoc::Reg16(PhysReg16::DE));
+        f.allocated.insert(hl_a, PhysLoc::Reg16(PhysReg16::HLAlt));
+        // Interleaved Alt/Main ops touching distinct non-addr-taken slots `s0` and `s1`:
+        // without slot disambiguation, `StoreFrame16(s0)` and `LoadFrame16(s1)` falsely serialize
+        // and force 4 `exx` transitions instead of 2.
+        f.blocks.push(VmirBlock {
+            id: VBlockId(0),
+            label: None,
+            insts: vec![
+                VmirInst::StoreFrame16 {
+                    slot: s0,
+                    offset: 0,
+                    src: hl_m,
+                },
+                VmirInst::LoadFrame16 {
+                    dst: hl_a,
+                    slot: s1,
+                    offset: 0,
+                },
+                VmirInst::Inc16 {
+                    dst: de_m,
+                    src: de_m,
+                },
+                VmirInst::Inc16 {
+                    dst: hl_a,
+                    src: hl_a,
+                },
+                VmirInst::StoreFrame16 {
+                    slot: s1,
+                    offset: 0,
+                    src: hl_a,
+                },
+            ],
+            term: VmirTerm::Ret {
+                cond: None,
+                vals: vec![(de_m, PhysLoc::Reg16(PhysReg16::DE))],
+            },
+        });
+        let stats = run_shadow_mode_switching(&mut f, RegMask::SHADOW_GPR)
+            .expect("slot-disambiguated scheduling should succeed");
+        assert_eq!(
+            stats.exx_inserted, 2,
+            "independent Main/Alt ops on distinct private slots should batch into 1 Alt region (2 exx)"
+        );
     }
 }

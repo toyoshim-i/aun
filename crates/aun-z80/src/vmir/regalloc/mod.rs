@@ -110,6 +110,9 @@ pub struct AllocStrategy {
     /// Whether call/LDIR-clobbered (non-outer-carried) bundles may use shadow registers instead
     /// of letting `stack_split` / `caller_save` park them on the Main bank.
     pub shadow_over_calls: bool,
+    /// Whether Briggs copy-coalescing counts shadow registers in its degree budget (`true`), or
+    /// stays within Main-bank colorability so `BankPlan`-vetoed bundles do not over-coalesce.
+    pub shadow_coalesce: bool,
 }
 
 impl AllocStrategy {
@@ -132,6 +135,7 @@ impl AllocStrategy {
         spare_last_pair: true,
         shadow_scope: ShadowScope::All,
         shadow_over_calls: true,
+        shadow_coalesce: true,
     };
 }
 
@@ -296,9 +300,7 @@ impl RegAllocConfig {
             // reaches its optimum before exploring narrower shadow scopes or bank subsets.
             15 => {
                 s.shadow_scope = ShadowScope::LoopsOnly;
-                stats.has_depth0_shadow
-                    && stats.has_loop_shadow
-                    && self.strategy.shadow_scope == ShadowScope::All
+                stats.has_depth0_shadow && self.strategy.shadow_scope == ShadowScope::All
             }
             16 => {
                 s.shadow_scope = ShadowScope::OuterOnly;
@@ -316,18 +318,25 @@ impl RegAllocConfig {
                     && self.allowed_shadow_mask.intersects(RegMask::SHADOW_AF)
                     && c.allowed_shadow_mask != RegMask::NONE
             }
-            _ => {
+            19 => {
                 c.allowed_shadow_mask = RegMask(c.allowed_shadow_mask.0 & !RegMask::SHADOW_GPR.0);
                 stats.uses_shadow_gpr
                     && self.allowed_shadow_mask.intersects(RegMask::SHADOW_AF)
                     && c.allowed_shadow_mask != RegMask::NONE
+            }
+            _ => {
+                s.shadow_coalesce = false;
+                if stats.shadow_assigned == 0 && self.strategy.shadow_scope == ShadowScope::All {
+                    s.shadow_scope = ShadowScope::LoopsOnly;
+                }
+                stats.shadow_influenced && self.strategy.shadow_coalesce
             }
         };
         useful.then_some(c)
     }
 
     pub(crate) const BASE_NEIGHBORS: usize = 15;
-    pub(crate) const NEIGHBORS: usize = 20;
+    pub(crate) const NEIGHBORS: usize = 21;
 
     /// Configurations that give `v` a RAM home instead of parking it. Parking values one after
     /// another may take more pairs than the registers are worth.
@@ -565,16 +574,20 @@ pub fn allocate_vregs(
             promote::stack_private_spills(func);
             if cfg.allowed_shadow_mask != RegMask::NONE
                 && cfg.strategy.shadow_scope != ShadowScope::OuterOnly
-                && promote::promote_private_spills(
+            {
+                let prom = promote::promote_private_spills(
                     func,
                     cfg.allowed_shadow_mask,
                     cfg.strategy.shadow_scope == ShadowScope::LoopsOnly,
                     cfg.strategy.shadow_over_calls,
-                )
-                && refine::refine_promoted(func, &vcfg)
-            {
-                reuse::reuse_held_values(func, &vcfg);
-                refine::drop_dead_writes(func, &vcfg);
+                );
+                stats.has_depth0_shadow |= prom.shadow_depth0;
+                stats.has_loop_shadow |= prom.shadow_loop;
+                stats.has_call_shadow |= prom.shadow_call;
+                if prom.promoted_any && refine::refine_promoted(func, &vcfg) {
+                    reuse::reuse_held_values(func, &vcfg);
+                    refine::drop_dead_writes(func, &vcfg);
+                }
             }
             loop_hoist::hoist_reloads(func, &vcfg);
             stats.shadow_assigned = func

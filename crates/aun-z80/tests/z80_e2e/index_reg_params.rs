@@ -485,7 +485,7 @@ fn z80_e2e_issue145_iy_preserved_across_32bit_helpers_and_call_indirect() {
         assert_code_size(
             &out,
             match mode {
-                "debug" => 1270,
+                "debug" => 1273,
                 "release_speed" => 1127,
                 _ => 1066,
             },

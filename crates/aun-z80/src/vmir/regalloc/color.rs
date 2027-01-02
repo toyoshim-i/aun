@@ -449,7 +449,8 @@ pub(super) fn color_graph(
             let merged_max_depth = b_vreg_max_depth[ru].max(b_vreg_max_depth[rv]);
             let coal_shadow_forbid = shadow_enabled
                 && !matches!(new_cls, RegClass::Fixed8(_) | RegClass::Fixed16(_))
-                && (cfg.strategy.shadow_scope == ShadowScope::OuterOnly
+                && (!cfg.strategy.shadow_coalesce
+                    || cfg.strategy.shadow_scope == ShadowScope::OuterOnly
                     || (cfg.strategy.shadow_scope == ShadowScope::LoopsOnly
                         && merged_max_depth == 0)
                     || (!cfg.strategy.shadow_over_calls

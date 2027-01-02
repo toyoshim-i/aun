@@ -1336,36 +1336,106 @@ fn search_allocations(
     {
         return Ok((best?, cost));
     }
-    let mut shadow_restricted = false;
-    for k in 0..RegAllocConfig::NEIGHBORS {
-        // A failed allocation reports no statistics, so every variant is worth trying.
+    let run_unpark =
+        |best: &mut CompileResult, cost: &mut Option<FnLirCost>, at: &mut RegAllocConfig| {
+            let mut tried = Vec::new();
+            while let Ok(Some((_, stats, _))) = best {
+                let mut parked = stats.parked.iter().flatten();
+                let Some(&v) = parked.find(|v| !tried.contains(*v)) else {
+                    break;
+                };
+                if tried.len() == MAX_UNPARKED {
+                    break;
+                }
+                tried.push(v);
+                let from = *at;
+                for next in from.unparked(v) {
+                    if let Some((trial, trial_cost)) = attempt(&next, best, cost) {
+                        (*best, *cost, *at) = (Ok(Some(trial)), trial_cost, next);
+                    }
+                }
+            }
+        };
+    let fallback_stats = |at: &RegAllocConfig| RegAllocStats {
+        offloads: 1,
+        stack_splits: 1,
+        uses_index_regs: true,
+        shadow_assigned: u32::from(at.allowed_shadow_mask != RegMask::NONE),
+        shadow_influenced: at.allowed_shadow_mask != RegMask::NONE,
+        has_outer_carried_shadow: at.allowed_shadow_mask != RegMask::NONE,
+        has_depth0_shadow: at.allowed_shadow_mask != RegMask::NONE,
+        has_loop_shadow: at.allowed_shadow_mask != RegMask::NONE,
+        has_call_shadow: at.allowed_shadow_mask != RegMask::NONE,
+        uses_shadow_gpr: at.allowed_shadow_mask.intersects(RegMask::SHADOW_GPR),
+        ..RegAllocStats::default()
+    };
+
+    // Phase 1: complete base search (neighbors + unparking) under the initial shadow scope so
+    // full-shadow allocations reach their true optimum before shadow-narrowing moves run.
+    for k in 0..RegAllocConfig::BASE_NEIGHBORS {
         let stats = match &best {
             Ok(Some((_, stats, _))) => *stats,
-            _ => RegAllocStats {
-                offloads: 1,
-                stack_splits: 1,
-                uses_index_regs: true,
-                shadow_assigned: u32::from(at.allowed_shadow_mask != RegMask::NONE),
-                shadow_influenced: at.allowed_shadow_mask != RegMask::NONE,
-                has_outer_carried_shadow: at.allowed_shadow_mask != RegMask::NONE,
-                has_depth0_shadow: at.allowed_shadow_mask != RegMask::NONE,
-                has_loop_shadow: at.allowed_shadow_mask != RegMask::NONE,
-                has_call_shadow: at.allowed_shadow_mask != RegMask::NONE,
-                uses_shadow_gpr: at.allowed_shadow_mask.intersects(RegMask::SHADOW_GPR),
-                ..RegAllocStats::default()
-            },
+            _ => fallback_stats(&at),
         };
         if let Some(next) = at.neighbor(k, &stats)
             && let Some((trial, trial_cost)) = attempt(&next, &best, &mut cost)
         {
             (best, cost, at) = (Ok(Some(trial)), trial_cost, next);
-            if k >= RegAllocConfig::BASE_NEIGHBORS {
-                shadow_restricted = true;
+        }
+    }
+    run_unpark(&mut best, &mut cost, &mut at);
+
+    // Phase 2: shadow-partitioning restrictions (depth scopes, call policy, bank subsets,
+    // Main-width Briggs coalescing).
+    let mut shadow_restricted = false;
+    let mut retry_no_idx_under: Option<RegAllocConfig> = None;
+    for k in RegAllocConfig::BASE_NEIGHBORS..RegAllocConfig::NEIGHBORS {
+        let stats = match &best {
+            Ok(Some((_, stats, _))) => *stats,
+            _ => fallback_stats(&at),
+        };
+        if let Some(next) = at.neighbor(k, &stats) {
+            let trial = compile(&next);
+            if same_allocation(&best, &trial) {
+                if stats.uses_index_regs
+                    && !next.reserved_ix
+                    && next.strategy.shadow_scope != at.strategy.shadow_scope
+                {
+                    retry_no_idx_under = Some(next);
+                }
+                continue;
+            }
+            if let Ok(Some(trial)) = trial {
+                if let Ok(Some((b, ..))) = &best {
+                    cost = cost.or_else(|| measure(b));
+                }
+                let trial_cost = measure(&trial.0);
+                let better = match (trial_cost, cost) {
+                    (Some(t), Some(c)) => is_cheaper(t, c, goal),
+                    (Some(_), None) => true,
+                    _ => best.is_err(),
+                };
+                if better {
+                    (best, cost, at) = (Ok(Some(trial)), trial_cost, next);
+                    shadow_restricted = true;
+                }
             }
         }
     }
-    // When a narrower shadow scope or bank subset beat full shadow, give copy heuristics and base
-    // stack/index neighbors one follow-up sweep to tune the resulting hybrid allocation.
+    // If a narrower shadow scope tied while `IX`/`IY` was active, retry dropping index registers
+    // under that tighter scope (dropping `IX` under `ShadowScope::All` can be masked by `HL'`
+    // spills that the tighter scope forbids).
+    if !shadow_restricted
+        && let Some(tighter) = retry_no_idx_under
+        && let Ok(Some((_, stats, _))) = &best
+        && let Some(no_idx) = tighter.neighbor(2, stats)
+        && let Some((trial, trial_cost)) = attempt(&no_idx, &best, &mut cost)
+    {
+        (best, cost, at) = (Ok(Some(trial)), trial_cost, no_idx);
+        shadow_restricted = true;
+    }
+    // Phase 3: when a narrower shadow scope or bank subset beat full shadow, give copy heuristics,
+    // base stack/index neighbors, and unparking one follow-up sweep on the hybrid allocation.
     if shadow_restricted {
         let from = at;
         for next in from.copy_heuristics() {
@@ -1384,24 +1454,7 @@ fn search_allocations(
                 (best, cost, at) = (Ok(Some(trial)), trial_cost, next);
             }
         }
-    }
-    // One pass over the values parked so far or by the variants taken meanwhile.
-    let mut tried = Vec::new();
-    while let Ok(Some((_, stats, _))) = &best {
-        let mut parked = stats.parked.iter().flatten();
-        let Some(&v) = parked.find(|v| !tried.contains(*v)) else {
-            break;
-        };
-        if tried.len() == MAX_UNPARKED {
-            break;
-        }
-        tried.push(v);
-        let from = at;
-        for next in from.unparked(v) {
-            if let Some((trial, trial_cost)) = attempt(&next, &best, &mut cost) {
-                (best, cost, at) = (Ok(Some(trial)), trial_cost, next);
-            }
-        }
+        run_unpark(&mut best, &mut cost, &mut at);
     }
     Ok((best?, cost))
 }

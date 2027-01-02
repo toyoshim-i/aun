@@ -1033,8 +1033,10 @@ fn z80_e2e_issue560_cold_branch_loop_calls_keep_hot_regs() {
         .join("\n");
     let push_bc_count = fn_asm.lines().filter(|l| l.trim() == "push bc").count();
     let pop_bc_count = fn_asm.lines().filter(|l| l.trim() == "pop bc").count();
+    let xfer_push_bc = fn_asm.contains("push bc\n    exx\n    pop ");
     assert!(
-        push_bc_count <= 1 && pop_bc_count == push_bc_count,
+        push_bc_count <= 1
+            && (pop_bc_count == push_bc_count || (xfer_push_bc && pop_bc_count == 0)),
         "issue #560: expected at most 1 coalesced push/pop bc across 4 cold calls in update_bits_sprites:\n{fn_asm}"
     );
 

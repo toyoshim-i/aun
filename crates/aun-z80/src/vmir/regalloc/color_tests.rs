@@ -1689,3 +1689,36 @@ fn raw_clobber_mask_preserves_caller_save_for_bank_plan() {
         "raw_clobber_mask must still retain BC so BankPlan recognizes call-clobbered values"
     );
 }
+
+#[test]
+fn neighbor_shadow_coalesce_and_depth0_loops_only_fire_appropriately() {
+    use super::super::RegAllocStats;
+    let mut cfg = RegAllocConfig::main_only(true, false);
+    cfg.allowed_shadow_mask = RegMask::SHADOW_ALL;
+
+    // Depth-0-only shadow (no loop shadow) must still trigger `neighbor(15)` (`LoopsOnly`).
+    let d0_only = RegAllocStats {
+        shadow_assigned: 1,
+        shadow_influenced: true,
+        has_depth0_shadow: true,
+        has_loop_shadow: false,
+        ..RegAllocStats::default()
+    };
+    let n15 = cfg
+        .neighbor(15, &d0_only)
+        .expect("LoopsOnly must fire for depth-0-only shadow");
+    assert_eq!(n15.strategy.shadow_scope, ShadowScope::LoopsOnly);
+
+    // `shadow_assigned == 0 && shadow_influenced` triggers `neighbor(20)` with Main-width
+    // coalescing (`shadow_coalesce = false`) + `LoopsOnly`.
+    let ass0_inf = RegAllocStats {
+        shadow_assigned: 0,
+        shadow_influenced: true,
+        ..RegAllocStats::default()
+    };
+    let n20 = cfg
+        .neighbor(20, &ass0_inf)
+        .expect("neighbor(20) must fire when shadow influenced an ass==0 allocation");
+    assert!(!n20.strategy.shadow_coalesce);
+    assert_eq!(n20.strategy.shadow_scope, ShadowScope::LoopsOnly);
+}

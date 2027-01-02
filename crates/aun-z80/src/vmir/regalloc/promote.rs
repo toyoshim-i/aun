@@ -5,17 +5,26 @@ use crate::vmir::liveness::{BitSet, compute_phys_reg_liveness, inst_phys_rw, ter
 
 const MAX_STACK_SPILLS: usize = 64;
 
+/// Summary of slots promoted by [`promote_private_spills`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct PromoteOutcome {
+    pub promoted_any: bool,
+    pub shadow_depth0: bool,
+    pub shadow_loop: bool,
+    pub shadow_call: bool,
+}
+
 /// A register that nothing touches while a private spill is live can hold it. Only
 /// replace whole-slot accesses whose endpoints support ordinary main-bank moves.
-/// Returns `true` if at least one slot was promoted.
 pub(super) fn promote_private_spills(
     f: &mut VmirFunction,
     allowed: RegMask,
     loops_only: bool,
     shadow_over_calls: bool,
-) -> bool {
+) -> PromoteOutcome {
+    let mut outcome = PromoteOutcome::default();
     if f.frame_slots.is_empty() {
-        return false;
+        return outcome;
     }
     let mut eligible: Vec<_> = f
         .frame_slots
@@ -66,16 +75,15 @@ pub(super) fn promote_private_spills(
         .collect();
     slots.sort_by_key(|&k| std::cmp::Reverse(counts[k]));
     if slots.is_empty() {
-        return false;
+        return outcome;
     }
-    let already_uses_shadow = f
+    let already_uses_shadow_gpr = f
         .allocated
         .values()
-        .any(|l| l.mask().intersects(RegMask::SHADOW_ALL));
+        .any(|l| l.mask().intersects(RegMask::SHADOW_GPR));
     let (busy, crosses_call) = busy_while_live(f, &eligible);
     let mut taken = RegMask::NONE;
     let mut replacements = vec![None; eligible.len()];
-    let mut promoted_any = false;
     for k in slots {
         let used = busy[k].union(taken);
         let loc = if f.frame_slots[k].size == 2 {
@@ -93,7 +101,10 @@ pub(super) fn promote_private_spills(
                 if allowed == RegMask::NONE
                     || (loops_only && max_depth[k] == 0)
                     || (!shadow_over_calls && crosses_call[k])
-                    || (f.size_mode && max_depth[k] == 0 && counts[k] <= 2 && !already_uses_shadow)
+                    || (f.size_mode
+                        && max_depth[k] == 0
+                        && counts[k] <= 2
+                        && !already_uses_shadow_gpr)
                 {
                     return None;
                 }
@@ -116,10 +127,20 @@ pub(super) fn promote_private_spills(
         let v = f.new_unspillable_vreg(fixed_class_for(loc).unwrap());
         f.allocated.insert(v, loc);
         replacements[k] = Some(v);
-        promoted_any = true;
+        outcome.promoted_any = true;
+        if loc.mask().intersects(RegMask::SHADOW_ALL) {
+            if max_depth[k] == 0 {
+                outcome.shadow_depth0 = true;
+            } else {
+                outcome.shadow_loop = true;
+            }
+            if crosses_call[k] {
+                outcome.shadow_call = true;
+            }
+        }
     }
-    if !promoted_any {
-        return false;
+    if !outcome.promoted_any {
+        return outcome;
     }
     for i in f.blocks.iter_mut().flat_map(|b| &mut b.insts) {
         let Some(v) = i
@@ -136,7 +157,7 @@ pub(super) fn promote_private_spills(
             _ => unreachable!(),
         };
     }
-    true
+    outcome
 }
 
 /// Keeps a private spill that is written once and read back once in the same block on the
@@ -505,7 +526,7 @@ fn busy_while_live_respects_restore_byte_parent_pair_clobber() {
         },
     });
     assert!(
-        !promote_private_spills(&mut f, RegMask::NONE, false, true),
+        !promote_private_spills(&mut f, RegMask::NONE, false, true).promoted_any,
         "RestoreByte(L) pops HL, so H must be treated as busy and the spill must stay unpromoted"
     );
     assert_eq!(f.live_frame_slots().len(), 1);
