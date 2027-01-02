@@ -1468,6 +1468,80 @@ impl<'a> IselCtx<'a> {
             return Some(dst);
         }
         let max_idx = u32::from(ise.len).checked_sub(1);
+        if self.use_small_u8_scale(ise.elem_size, max_idx)
+            && let Some(max_off) = max_idx
+                .and_then(|m| m.checked_mul(u32::from(ise.elem_size)))
+                .and_then(|off| u8::try_from(off).ok())
+            && let Some(g) = self.program.globals.get(ise.global as usize)
+            && !g.in_rom
+            && !g.is_extern
+        {
+            if let Some(abs) = g
+                .fixed_addr
+                .or_else(|| {
+                    g.owner_state
+                        .is_none()
+                        .then(|| {
+                            self.static_global_addrs?
+                                .get(&ise.global)
+                                .map(|&a| u32::from(a))
+                        })
+                        .flatten()
+                })
+                .and_then(|fa| fa.checked_add(u32::from(ise.base_offset)))
+                .and_then(|a| u16::try_from(a).ok())
+            {
+                let hi_byte = (abs >> 8) as u8;
+                let lo_base = (abs & 0xFF) as u8;
+                if u16::from(lo_base) + u16::from(max_off) <= 255 {
+                    let idx8 = match self.vmir.vregs[idx_v.0 as usize].width {
+                        VRegWidth::W8 => idx_v,
+                        VRegWidth::W16 => self.emit_pair_split(idx_v, insts).1,
+                    };
+                    let mut off8 = self.emit_mul_u8_const(idx8, ise.elem_size as u8, insts);
+                    if lo_base != 0 {
+                        let a0 = self.emit_mov8_to(off8, RegClass::Acc8, insts);
+                        off8 = self.emit_alu8_acc(AluOp8::Add, a0, VOp8::Imm(lo_base), insts);
+                    }
+                    let hi = self.sp_const8(RegClass::Gpr8, hi_byte, insts);
+                    return Some(self.sp_pair_join(hi, off8, insts));
+                }
+            } else if self.globals_placed_at_emission
+                && let Ok(off) = i16::try_from(ise.base_offset)
+            {
+                let idx8 = match self.vmir.vregs[idx_v.0 as usize].width {
+                    VRegWidth::W8 => idx_v,
+                    VRegWidth::W16 => self.emit_pair_split(idx_v, insts).1,
+                };
+                let off8 = self.emit_mul_u8_const(idx8, ise.elem_size as u8, insts);
+                let gid = ise.global;
+                let a0 = self.emit_mov8_to(off8, RegClass::Acc8, insts);
+                let lo_a = self.emit_alu8_acc(
+                    AluOp8::Add,
+                    a0,
+                    VOp8::GlobalLo {
+                        gid,
+                        off,
+                        max: max_off,
+                    },
+                    insts,
+                );
+                let lo = self.emit_mov8_to(lo_a, RegClass::Gpr8, insts);
+                let sum = self.emit_alu8_acc(
+                    AluOp8::Adc,
+                    lo_a,
+                    VOp8::GlobalHi {
+                        gid,
+                        off,
+                        max: max_off,
+                    },
+                    insts,
+                );
+                let hi_a = self.emit_alu8_acc(AluOp8::Sub, sum, VOp8::VReg(lo), insts);
+                let hi = self.emit_mov8_to(hi_a, RegClass::Gpr8, insts);
+                return Some(self.sp_pair_join(hi, lo, insts));
+            }
+        }
         let scaled = if self.use_small_u8_scale(ise.elem_size, max_idx) {
             let idx8 = match self.vmir.vregs[idx_v.0 as usize].width {
                 VRegWidth::W8 => idx_v,
@@ -1633,6 +1707,10 @@ impl<'a> IselCtx<'a> {
                 .and_then(|off| u8::try_from(off).ok())
         } else if is_u8_idx && elem_size == 1 {
             Some(255)
+        } else if !self.is_bound_32(index) {
+            u32::from(self.possible_bits(index))
+                .checked_mul(u32::from(elem_size))
+                .and_then(|off| u8::try_from(off).ok())
         } else {
             None
         };

@@ -880,6 +880,18 @@ impl<'a> IselCtx<'a> {
                             } else if let Some(k) = self.const_val(a.rhs, w) {
                                 if k == 0 {
                                     self.vals.get(&a.lhs)?.clone()
+                                } else if (k & 0x00FF) == 0
+                                    && !self.is_bound_32(a.lhs)
+                                    && self.possible_bits(a.lhs) <= 0x00FF
+                                {
+                                    let v = self.materialize_vreg(a.lhs, insts)?;
+                                    let lo = self.emit_pair_split(v, insts).1;
+                                    let hi = self.vmir.new_vreg(RegClass::Gpr8);
+                                    insts.push(VmirInst::Const8 {
+                                        dst: hi,
+                                        val: (k >> 8) as u8,
+                                    });
+                                    ValBinding::VReg(self.emit_pair_join(hi, lo, insts))
                                 } else if let Some(folded) =
                                     self.fold_global_addr_offset(a.lhs, k, false)
                                 {
