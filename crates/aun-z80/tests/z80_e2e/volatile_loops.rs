@@ -59,6 +59,7 @@ fn issue690_volatile_store_loops_use_hl_and_continue_across_rows() {
     )
     .unwrap();
     let out = aun_z80::compile_z80_with_options(&p, &[], CompileOptions::release()).unwrap();
+    assert_code_size(&out, 80); // was 75
     let asm = &out.asm_listing;
     for (name, next_lbl) in [
         ("fill_vol", "\nfill_vol_rows:"),

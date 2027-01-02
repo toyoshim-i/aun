@@ -389,6 +389,7 @@ pub fn main() -> u8 {
         ..CompileOptions::release()
     };
     let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("compile #858");
+    assert_code_size(&out, 100);
     assert!(
         !out.asm_listing.contains("ld de, 0xC000"),
         "issue #858: neither GVRAM[off] nor add_page_general should emit `ld de, 0xC000`:\n{}",

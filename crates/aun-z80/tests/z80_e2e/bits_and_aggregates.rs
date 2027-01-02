@@ -503,6 +503,7 @@ fn z80_e2e_issue551_ix_store_forward_bit_extract_and_dense_jump_table() {
     let prog = aun_front::compile_str(0, src).expect("front #551");
     let out =
         aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 #551");
+    assert_code_size(&out, 440); // was 437
 
     let hit_asm: String = out
         .asm_listing
@@ -782,6 +783,7 @@ pub fn main() -> u8 {
         },
     )
     .expect("z80 #962");
+    assert_code_size(&out, 232);
 
     let section = |name: &str| -> &str {
         let marker = format!("\n{name}:\n");
@@ -835,6 +837,7 @@ pub fn main() -> u8 {
         ..CompileOptions::release()
     };
     let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("z80 #962 VMIR");
+    assert_code_size(&out, 232);
     let tac = slice_fn(&out.asm_listing, "\ntest_and_clear_global:", "\n\n");
     assert!(
         tac.contains("bit 0, (hl)") && tac.contains("res 0, (hl)"),
@@ -919,6 +922,7 @@ pub fn main() -> u8 {
         },
     )
     .expect("z80 #962 bits eq");
+    assert_code_size(&out, 193);
 
     let section = |name: &str| -> &str {
         let marker = format!("\n{name}:\n");

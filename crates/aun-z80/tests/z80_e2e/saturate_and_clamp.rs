@@ -736,6 +736,7 @@ fn z80_e2e_issue67_2_saturating_u8_imm_no_reg_hop() {
     let prog = aun_front::compile_str(0, src).expect("front");
     let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
         .expect("compile_z80");
+    assert_code_size(&out, 72);
 
     let start = out.asm_listing.find("step_sat:").expect("missing step_sat");
     let rest = &out.asm_listing[start..];
@@ -803,6 +804,7 @@ fn z80_e2e_issue79_saturating_steps_by_one() {
     ] {
         let out = aun_z80::compile_z80_with_options(&p, &[], opts)
             .unwrap_or_else(|e| panic!("[{mode}]: {e}"));
+        assert_code_size(&out, 121); // was 115
         if mode == "release" {
             assert!(
                 out.asm_listing.contains("adc a, 0x00"),

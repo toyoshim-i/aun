@@ -26,6 +26,7 @@ pub fn main(i: u8) -> u8 {
 }
 "#;
     let prog = aun_front::compile_str(0, src).expect("front");
+    crate::tests::assert_code_size(&prog, 109); // was 99 with the direct codegen
     let layout = allocate_uchiguri(&prog, 0xC000).expect("uchiguri should succeed");
     let addr = |func: &str, local: &str| {
         let f = prog.functions.iter().find(|f| f.name == func).unwrap();

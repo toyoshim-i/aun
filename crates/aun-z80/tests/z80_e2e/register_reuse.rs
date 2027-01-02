@@ -699,6 +699,7 @@ fn issue867_post_inc_pointer_read_no_de_detour() {
     let prog = aun_front::compile_str(0, src).expect("front #867");
     let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
         .expect("compile #867");
+    assert_code_size(&out, 109); // was 106
     let sp_asm = out
         .asm_listing
         .split("\nsp_getb:")

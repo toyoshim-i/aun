@@ -540,6 +540,7 @@ _update_reticle_slot:
         aun_ir::opt::strip_disabled_asserts(&mut prog, &cfg, |_| false);
         let out = aun_z80::compile_z80_with_options(&prog, &[ext_asm], CompileOptions::release())
             .expect("z80 #585");
+        assert_code_size(&out, 213); // was 212
 
         let extract = |fn_name: &str| -> String {
             let label = format!("{fn_name}:");
@@ -1425,6 +1426,7 @@ fn z80_e2e_issue627_internal_abi_uses_free_b_d_with_ix_and_runtime_args() {
     prog.opt_goal = aun_ir::OptGoal::Size;
     let out =
         aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 #627");
+    assert_code_size(&out, 158);
     let asm = &out.asm_listing;
     let fn_start = asm.find("driver:").expect("driver");
     let rest = &asm[fn_start..];
@@ -1532,6 +1534,7 @@ fn z80_e2e_issue627_callee_keeps_untouched_d_and_tail_call_reg_args() {
     prog.opt_goal = aun_ir::OptGoal::Size;
     let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
         .expect("z80 #627 callee");
+    assert_code_size(&out, 198);
     let asm = &out.asm_listing;
     let slice_fn = |name: &str, next: &str| -> String {
         let needle = format!("{name}:\n");

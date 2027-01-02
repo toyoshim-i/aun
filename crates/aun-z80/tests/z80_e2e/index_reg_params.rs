@@ -482,6 +482,14 @@ fn z80_e2e_issue145_iy_preserved_across_32bit_helpers_and_call_indirect() {
     ] {
         let out = aun_z80::compile_z80_with_options(prog, &[], opts)
             .unwrap_or_else(|e| panic!("[{mode}]: {e}"));
+        assert_code_size(
+            &out,
+            match mode {
+                "debug" => 1270,
+                "release_speed" => 1127,
+                _ => 1066,
+            },
+        );
         let mut cpu = Z80::new();
         let mut hal = MockHal::default();
         cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]

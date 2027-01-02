@@ -1275,6 +1275,7 @@ fn z80_e2e_issue42_u8_rot_shifts_u16_bitpack_and_ldir_memset() {
     let prog = aun_front::compile_str(0, src).expect("front");
     let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
         .expect("compile_z80_with_options");
+    assert_code_size(&out, 542);
 
     let fn_asm = |label: &str| -> String {
         let mut inside = false;
@@ -1569,6 +1570,7 @@ fn z80_e2e_issue43_signed_cmp_fallthrough_high_byte_spills_and_scan() {
     let prog = aun_front::compile_str(0, src).expect("front");
     let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
         .expect("compile_z80");
+    assert_code_size(&out, 1530);
 
     assert!(
         (out.asm_listing.contains("ld a, (hl)") || out.asm_listing.contains("ld a, (ix + 1)"))
@@ -2099,6 +2101,7 @@ pub fn main() -> u8 {
         aun_ir::opt::strip_disabled_asserts(&mut prog, &cfg, |_| false);
         let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
             .expect("z80 #598");
+        assert_code_size(&out, 95);
         let body: String = out
             .asm_listing
             .lines()
@@ -2217,6 +2220,7 @@ pub fn main() -> u8 {
     let prog = aun_front::compile_str(0, src).expect("front #605");
     let out =
         aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 #605");
+    assert_code_size(&out, 266);
     let fn_body = |name: &str| {
         out.asm_listing
             .lines()

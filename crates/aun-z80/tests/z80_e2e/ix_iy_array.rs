@@ -703,6 +703,7 @@ fn z80_e2e_issue41_slice_copy_loop_no_dead_len_and_reg_osr() {
     let prog = aun_front::compile_str(0, src).expect("front");
     let out =
         aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80");
+    assert_code_size(&out, 234);
     let asm = &out.asm_listing;
 
     let fn_slice = |name: &str| -> &str {
@@ -1183,6 +1184,7 @@ fn z80_e2e_issue50_put_str_iv_bound_exit_and_aligned_static_struct_array() {
         (true, CompileOptions::release()),
     ] {
         let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("z80");
+        assert_code_size(&out, if is_release { 286 } else { 308 });
         let asm = &out.asm_listing;
 
         if is_release {
@@ -1843,6 +1845,7 @@ fn z80_e2e_issue63_physics_ball_loop_chain_ptr_in_ix() {
             },
         )
         .expect("compile_z80");
+        assert_code_size(&out, if is_release { 681 } else { 809 });
 
         if is_release {
             let all_labels: Vec<&str> = [
@@ -2071,6 +2074,7 @@ fn z80_e2e_issue64_inner_static_elem_multi_bb_no_outer_ix_spill_clobber() {
             },
         )
         .expect("compile_z80");
+        assert_code_size(&out, if is_release { 566 } else { 679 });
 
         if is_release {
             let start = out

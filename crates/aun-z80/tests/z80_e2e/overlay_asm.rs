@@ -1533,6 +1533,7 @@ fn z80_e2e_issue53_overlay_lir_outliner_jumptable_and_ext_asm() {
             },
         )
         .expect("compile_z80_with_external_asms");
+        assert_code_size(&out, if is_release { 817 } else { 911 });
 
         if is_release {
             assert_eq!(out.overlays.len(), 3);

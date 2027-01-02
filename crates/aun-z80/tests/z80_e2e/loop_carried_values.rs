@@ -532,6 +532,7 @@ fn z80_e2e_issue148_fixed_static_locals_rematerialize_across_calls() {
     let prog = aun_front::compile_str(0, src).expect("front");
     let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
         .expect("compile_z80");
+    assert_code_size(&out, 89);
 
     let draw_body = out
         .asm_listing

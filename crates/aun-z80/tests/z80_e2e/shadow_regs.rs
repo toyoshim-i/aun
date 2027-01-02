@@ -975,6 +975,7 @@ fn aun_vmir_shadow_propagates_exact_16bit_ipra_to_normal_isr_on_z80_vm() {
     let prog = aun_front::compile_str(0, src).expect("front");
     let out =
         aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80");
+    assert_code_size(&out, 150);
 
     let mix_asm = extract_fn_asm(&out.asm_listing, "mix_step");
     let isr_asm = extract_fn_asm(&out.asm_listing, "on_vrtc");
@@ -998,6 +999,7 @@ fn aun_vmir_shadow_propagates_exact_16bit_ipra_to_normal_isr_on_z80_vm() {
     let conditional = aun_front::compile_str(0, &conditional).unwrap();
     let conditional =
         aun_z80::compile_z80_with_options(&conditional, &[], CompileOptions::release()).unwrap();
+    assert_code_size(&conditional, 158);
     let handler = extract_fn_asm(&conditional.asm_listing, "on_vrtc");
     assert!(!handler.contains("exx"), "{handler}");
 

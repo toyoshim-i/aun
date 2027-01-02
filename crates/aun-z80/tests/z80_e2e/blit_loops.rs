@@ -81,6 +81,7 @@ pub fn main() {
         },
     )
     .unwrap();
+    assert_code_size(&size_out, 154);
     let s_asm = &size_out.asm_listing;
     let s_start = s_asm.find("blit_row:").expect("size blit_row");
     let s_end = s_asm[s_start..]
@@ -140,11 +141,13 @@ pub fn main() {
         ..release_no_shadow()
     };
     let out_no = aun_z80::compile_z80_with_options(&prog, &[], opts_no).unwrap();
+    assert_code_size(&out_no, 59);
     let opts = CompileOptions {
         ram_base: 0xC000,
         ..CompileOptions::release()
     };
     let out = aun_z80::compile_z80_with_options(&prog, &[], opts).unwrap();
+    assert_code_size(&out, 59);
     let body = slice_fn(&out.asm_listing, "tick:", "\n_main:");
     assert!(
         out.resident_bin.len() <= out_no.resident_bin.len(),
@@ -228,6 +231,8 @@ pub fn main() {
         ram_base: 0xC000,
         ..CompileOptions::release()
     };
+    let out = aun_z80::compile_z80_with_options(&prog, &[], opts.clone()).unwrap();
+    assert_code_size(&out, 93);
     let (asm, _, _) = aun_z80::compile_z80_sdasz80("issue710", &prog, opts).unwrap();
     let body = slice_fn(&asm, "tick:", "\n_main:");
     assert!(
@@ -674,6 +679,7 @@ pub fn main() {
         },
     )
     .expect("z80 #827");
+    assert_code_size(&out, 167);
 
     let slice_fn = |name: &str| {
         let marker = format!("\n{name}:\n");
@@ -766,6 +772,7 @@ pub fn main() -> u16 {
         },
     )
     .expect("z80 #837");
+    assert_code_size(&out, 87);
 
     let mut cpu = Z80::new();
     let mut hal = MockHal::default();
@@ -1079,6 +1086,7 @@ fn issue875_caps_overlap_rect_keeps_scan_ptr_in_hl() {
     let prog = aun_front::compile_str(0, src).expect("front #875");
     let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
         .expect("compile #875");
+    assert_code_size(&out, 136);
     let mut cpu = Z80::new();
     let mut hal = MockHal::default();
     cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
@@ -1624,6 +1632,7 @@ pub fn main() -> u8 {
     let prog = aun_front::compile_str(0, src).expect("front #932");
     let out =
         aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 #932");
+    assert_code_size(&out, 227);
     let mut cpu = Z80::new();
     let mut hal = MockHal::default();
     cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
@@ -1667,6 +1676,7 @@ pub fn main() -> u8 {
         },
     )
     .expect("z80 #949");
+    assert_code_size(&out, 80);
 
     let blit_asm = out
         .asm_listing

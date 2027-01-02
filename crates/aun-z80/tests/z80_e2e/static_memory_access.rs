@@ -390,6 +390,7 @@ pub fn main() -> u8 {
     prog.opt_goal = aun_ir::OptGoal::Size;
     let out =
         aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::default()).expect("z80 #567");
+    assert_code_size(&out, 186);
     let body: String = out
         .asm_listing
         .lines()
@@ -1222,6 +1223,7 @@ pub fn main() -> u16 {
         },
     )
     .expect("z80 #960");
+    assert_code_size(&out, 174);
 
     let step_asm = out
         .asm_listing

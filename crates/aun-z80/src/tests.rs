@@ -2,6 +2,19 @@ use super::*;
 use crate::loop_opt;
 use aun_ir::*;
 
+/// Checks that the release image of `prog` is at most `max` bytes, whatever instructions it uses.
+/// Lower `max` when the output gets smaller.
+#[track_caller]
+pub(crate) fn assert_code_size(prog: &IrProgram, max: usize) {
+    let out = compile_z80_with_options(prog, &[], CompileOptions::release()).expect("release");
+    let size = out.resident_bin.len();
+    assert!(
+        size <= max,
+        "the output grew to {size} bytes (at most {max} expected):\n{}",
+        out.asm_listing
+    );
+}
+
 #[test]
 fn compile_and_link_with_external_sdasz80_ffi() {
     // Build a tiny IR program calling an extern "asm" routine `hal_out_fe(v: u8 in A)`
@@ -1069,6 +1082,7 @@ fn small_array_u8_mul_avoids_mul_hl_helper_and_respects_bounds() {
         }
     "#;
     let prog = aun_front::compile_str(0, src).expect("front compile");
+    assert_code_size(&prog, 229);
 
     // Debug mode: bounds checks must still be emitted.
     let dbg_out =
@@ -1101,6 +1115,7 @@ fn small_array_u8_mul_avoids_mul_hl_helper_and_respects_bounds() {
         }
     "#;
     let small_prog = aun_front::compile_str(0, small_only_src).expect("small front");
+    assert_code_size(&small_prog, 175);
     let rel_out = compile_z80_with_options(&small_prog, &[], CompileOptions::release())
         .expect("release compile");
     let (rel_sdas, _, _) = compile_z80_sdasz80("small_mul", &small_prog, CompileOptions::release())
@@ -1193,6 +1208,7 @@ fn issue42_u8_rot_shifts_u16_bitpack_and_ldir_memset_codegen() {
         }
     "#;
     let prog = aun_front::compile_str(0, src).expect("front compile");
+    assert_code_size(&prog, 162); // was 149 with the direct codegen
     let (sdas, _, _) = compile_z80_sdasz80("issue42_unit", &prog, CompileOptions::release())
         .expect("compile_z80_sdasz80");
 
@@ -1286,6 +1302,7 @@ fn issue43_signed_i16_fallthrough_ovf_tail_and_high_byte_cmps() {
         }
     "#;
     let prog = aun_front::compile_str(0, src).expect("front compile");
+    assert_code_size(&prog, 77);
     let bin_out = compile_z80_with_options(&prog, &[], CompileOptions::release())
         .expect("compile_z80_with_options");
     let (sdas, _, _) = compile_z80_sdasz80("issue43_cmp", &prog, CompileOptions::release())

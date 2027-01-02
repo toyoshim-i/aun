@@ -262,6 +262,7 @@ pub fn main() -> u8 {
         },
     )
     .expect("z80 #828");
+    assert_code_size(&out, 333);
 
     assert_eq!(out.symbols["__aun_vector_table"], 0x0200);
     let on_vrtc_addr = out.symbols["on_vrtc"];

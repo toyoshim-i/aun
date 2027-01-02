@@ -728,6 +728,7 @@ pub fn main() {
         },
     )
     .unwrap();
+    assert_code_size(&out, 114); // was 109
     let asm = &out.asm_listing;
     let start = asm.find("copy_rows:").expect("copy_rows");
     let end = asm[start..]
@@ -851,6 +852,7 @@ pub fn main() {
         },
     )
     .unwrap();
+    assert_code_size(&out, 133); // was 128
 
     let run_case = |d0: u16, w: u8, h: u8, up: u8| -> Vec<u8> {
         let mut cpu = Z80::new();
@@ -1259,6 +1261,7 @@ pub fn main() {
     let prog = aun_front::compile_str(0, src).expect("front #742");
     let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
         .expect("compile_z80 #742");
+    assert_code_size(&out, 274);
     let asm = &out.asm_listing;
 
     let fade_asm = asm
@@ -1414,6 +1417,7 @@ pub fn main() {
     let prog = aun_front::compile_str(0, src).expect("front #748");
     let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
         .expect("compile_z80 #748");
+    assert_code_size(&out, 159);
     let asm = &out.asm_listing;
 
     let fetch_asm = asm
@@ -2413,6 +2417,7 @@ fn issue780_two_iv_loop_k_and_c_stay_distinct() {
         ..CompileOptions::release()
     };
     let out = aun_z80::compile_z80_with_external_asms(&prog, &[], opts).expect("z80 #780");
+    assert_code_size(&out, 347);
     let ov_sys = out
         .overlays
         .iter()

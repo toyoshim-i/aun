@@ -569,6 +569,7 @@ fn z80_e2e_issue202_narrow_byte_product_multiplies() {
         let mut prog = aun_front::compile_str(0, source).unwrap();
         prog.opt_goal = aun_ir::OptGoal::Speed;
         let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).unwrap();
+        assert_code_size(&out, if hot { 366 } else { 347 });
         if hot {
             assert!(
                 !out.asm_listing.contains("mul8wide_mul16_lp")
@@ -781,6 +782,7 @@ fn z80_e2e_issue67_5_adc0_and_redundant_xor_a() {
     let prog = aun_front::compile_str(0, src).expect("front");
     let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
         .expect("compile_z80");
+    assert_code_size(&out, 107);
 
     // 1. stop_all must emit at most ONE `xor a` across all 5 zero stores!
     let s_start = out.asm_listing.find("stop_all:").expect("missing stop_all");
@@ -979,6 +981,7 @@ fn z80_e2e_issue558_truncated_shr16_as_u8() {
     let prog = aun_front::compile_str(0, src).expect("front #558");
     let out =
         aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 #558");
+    assert_code_size(&out, 112);
 
     let slice_fn = |name: &str| -> String {
         let header = format!("{name}:");
@@ -1257,6 +1260,7 @@ pub fn main() {
         },
     )
     .expect("z80 #808");
+    assert_code_size(&out, 142);
     let mut cpu = Z80::new();
     let mut hal = MockHal::default();
     cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
@@ -1695,6 +1699,7 @@ pub fn main() -> u8 {
         },
     )
     .expect("z80 #970");
+    assert_code_size(&out, 127);
 
     let scan_asm = out
         .asm_listing

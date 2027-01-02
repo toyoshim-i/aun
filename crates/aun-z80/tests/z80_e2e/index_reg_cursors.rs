@@ -456,6 +456,7 @@ fn z80_e2e_issue127_scan_loops_avoid_unnecessary_ix_promotion() {
     let prog = aun_front::compile_str(0, src).expect("front");
     let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
         .expect("z80 release");
+    assert_code_size(&out, 146);
     let slice_fn = |name: &str| {
         let marker = format!("\n{name}:\n");
         out.asm_listing
@@ -1425,6 +1426,7 @@ fn issue891_indexed_alu_fold_unblocks_stride_hoisting() {
     prog.opt_goal = aun_ir::OptGoal::Size;
     let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
         .expect("compile #891");
+    assert_code_size(&out, 82);
     let mut cpu = Z80::new();
     let mut hal = MockHal::default();
     cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
@@ -1470,6 +1472,7 @@ fn issue889_2byte_strided_volatile_ix_demotes_to_hl() {
     prog.opt_goal = aun_ir::OptGoal::Size;
     let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
         .expect("compile #889");
+    assert_code_size(&out, 112);
     let fn_asm = out
         .asm_listing
         .split("\nclear_2x_rows:")

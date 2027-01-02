@@ -1294,6 +1294,7 @@ mod tests {
             pub fn main() {}
         "#;
         let prog = aun_front::compile_str(0, src).expect("front");
+        crate::tests::assert_code_size(&prog, 143);
         for opts in [
             crate::CompileOptions::debug(),
             crate::CompileOptions::release(),

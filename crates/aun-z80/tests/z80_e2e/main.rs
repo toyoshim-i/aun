@@ -51,6 +51,24 @@ fn fn_span_bytes(out: &aun_z80::LinkOutput, name: &str) -> u16 {
     next - start
 }
 
+/// Checks that the whole image (resident part and overlays) is at most `max` bytes.
+///
+/// This replaces checks for particular instructions: how the code is made may change, but the
+/// result must not get worse. Lower `max` when the output gets smaller. `--nocapture` shows the
+/// current sizes. A "was N" comment gives the size that the direct codegen, which VMIR replaced,
+/// reached for the same program.
+#[track_caller]
+fn assert_code_size(out: &aun_z80::LinkOutput, max: usize) {
+    let size = out.resident_bin.len() + out.overlays.iter().map(|o| o.bin.len()).sum::<usize>();
+    let at = std::panic::Location::caller();
+    eprintln!("code size {}:{}: {size} (max {max})", at.file(), at.line());
+    assert!(
+        size <= max,
+        "the output grew to {size} bytes (at most {max} expected):\n{}",
+        out.asm_listing
+    );
+}
+
 mod abi_call_layout;
 mod arith_bit_bcd;
 mod bcd;
@@ -59,6 +77,7 @@ mod blit_loops;
 mod bresenham_loops;
 mod call_args;
 mod checks_and_budgets;
+mod code_size;
 mod compare;
 mod concat_carry;
 mod countdown_loops;

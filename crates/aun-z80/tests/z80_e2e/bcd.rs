@@ -1357,6 +1357,7 @@ fn z80_e2e_issue147_bcd_const_digit_loop_cmp_and_single_ldir_copy() {
     let prog = aun_front::compile_str(0, src).expect("front");
     let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
         .expect("compile_z80");
+    assert_code_size(&out, 166); // was 160
 
     let mult_body = out
         .asm_listing

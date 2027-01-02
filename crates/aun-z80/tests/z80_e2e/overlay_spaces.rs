@@ -950,11 +950,13 @@ fn z80_e2e_issue161_size_goal_shares_resident_memzero_across_overlays() {
     prog_size.opt_goal = aun_ir::OptGoal::Size;
     let out_size = aun_z80::compile_z80_with_options(&prog_size, &[], CompileOptions::release())
         .expect("z80 size");
+    assert_code_size(&out_size, 91);
 
     let mut prog_speed = aun_front::compile_str(0, src).expect("front speed");
     prog_speed.opt_goal = aun_ir::OptGoal::Speed;
     let out_speed = aun_z80::compile_z80_with_options(&prog_speed, &[], CompileOptions::release())
         .expect("z80 speed");
+    assert_code_size(&out_speed, 89);
 
     assert!(
         out_size.asm_listing.contains("__aun_memzero8"),

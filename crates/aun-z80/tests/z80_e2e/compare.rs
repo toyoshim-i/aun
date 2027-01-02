@@ -770,6 +770,7 @@ fn z80_e2e_issue548_sign_diff_branchless_bool_and_branch_fusion() {
     let prog = aun_front::compile_str(0, src).expect("front #548");
     let out =
         aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 #548");
+    assert_code_size(&out, 342);
 
     let slice_fn = |name: &str| -> String {
         let header = format!("{name}:");

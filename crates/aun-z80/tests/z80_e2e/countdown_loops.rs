@@ -593,6 +593,7 @@ fn z80_e2e_issues429_430_431_432_mul16_dec16z_zero_init_rla_and_page_fold() {
     let prog = aun_front::compile_str(0, src).expect("front #429-#432");
     let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
         .expect("compile_z80 #429-#432");
+    assert_code_size(&out, 187);
 
     // #429.1: balanced mode outlines mul16 to shared `__aun_mul16`
     assert!(

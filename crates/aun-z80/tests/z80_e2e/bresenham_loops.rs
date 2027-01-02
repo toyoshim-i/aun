@@ -359,6 +359,7 @@ pub fn main() -> u8 {
         },
     )
     .expect("z80 #932 dash");
+    assert_code_size(&out, 197);
 
     let ym_asm = out
         .asm_listing
@@ -539,6 +540,7 @@ pub fn main() -> u8 {
         },
     )
     .expect("z80 #943");
+    assert_code_size(&out, 180);
 
     let xm_asm = out
         .asm_listing

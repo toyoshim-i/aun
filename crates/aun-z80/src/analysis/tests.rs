@@ -58,6 +58,7 @@ fn target_reserved_regs_iy_disables_iy_promotion() {
         }
     "#;
     let mut prog = aun_front::compile_str(0, src).unwrap();
+    crate::tests::assert_code_size(&prog, 22);
     assert_eq!(
         prog.target.as_ref().unwrap().allow_regs,
         vec!["AF'", "BC'", "DE'", "HL'"]
@@ -171,6 +172,7 @@ fn issue251_disjoint_loops_reuse_iy_stepped_slots() {
         }
     "#;
     let raw_prog = aun_front::compile_str(0, src).expect("should compile");
+    crate::tests::assert_code_size(&raw_prog, 240);
     let mut prog = raw_prog.clone();
     aun_ir::opt::optimize_program(&mut prog);
     crate::loop_opt::optimize_z80_program(&mut prog, true);

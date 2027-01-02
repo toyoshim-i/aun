@@ -1317,6 +1317,7 @@ fn z80_e2e_issue52_u16_bitpack_8bit_de_accumulators_and_spillover_soundness() {
         (true, CompileOptions::release()),
     ] {
         let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("compile_z80");
+        assert_code_size(&out, if is_release { 665 } else { 670 }); // was 640 and 638
         let mut cpu = Z80::new();
         let mut hal = MockHal::default();
         cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
@@ -1964,6 +1965,7 @@ copy_blob_stub::
     super::check_pack_effort(src, compile);
     let out = compile(&prog, false)
         .expect("issue #70 tight multi-space overlay should pack without E006");
+    assert_code_size(&out, 734);
     let main_blob = out
         .overlays
         .iter()

@@ -1378,13 +1378,14 @@ fn z80_e2e_issue81_bc_pointer_survives_third_argument_load() {
         ),
     ];
 
-    for &(label, body, want_set, want_clear) in cases {
+    for (&(label, body, want_set, want_clear), max) in cases.iter().zip([84, 82, 82, 110, 157]) {
         let prog = aun_front::compile_str(0, &format!("{head}{body}")).expect("front");
         for (mode, opts) in [
             ("debug", CompileOptions::debug()),
             ("release", CompileOptions::release()),
         ] {
             let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("compile_z80");
+            assert_code_size(&out, max); // the last one was 155
             let addr = |name: &str| out.globals.iter().find(|g| g.name == name).unwrap().addr;
             for (flag, want) in [(1u8, want_set), (0u8, want_clear)] {
                 let mut cpu = Z80::new();

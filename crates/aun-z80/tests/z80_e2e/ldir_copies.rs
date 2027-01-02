@@ -42,6 +42,7 @@ fn z80_e2e_issue422_hud_put_str_ldir_no_ram_spills() {
     prog.opt_goal = aun_ir::OptGoal::Size;
     let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
         .expect("compile_z80 #422");
+    assert_code_size(&out, 184); // was 175
 
     let slice_fn = |name: &str| {
         let marker = format!("{name}:\n");
@@ -556,6 +557,7 @@ pub fn main() -> u16 {
         },
     )
     .expect("z80 #836");
+    assert_code_size(&out, 228);
 
     let run_asm = out
         .asm_listing
@@ -907,6 +909,7 @@ fn issue869_post_ldir_reuses_hl_de_with_stack_pushed_dst() {
     let prog = aun_front::compile_str(0, src).expect("front #869");
     let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
         .expect("compile #869");
+    assert_code_size(&out, 152);
     let blit_asm = out
         .asm_listing
         .split("\nblit_runs:")

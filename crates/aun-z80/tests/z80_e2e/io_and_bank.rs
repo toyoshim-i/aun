@@ -244,6 +244,7 @@ fn issue682_reuse_bank_array_element_addr_and_zero_a() {
         },
     )
     .unwrap();
+    assert_code_size(&out, 78);
     let asm = &out.asm_listing;
     let start = asm.find("put3:").expect("put3");
     let end = asm[start..]
@@ -684,6 +685,7 @@ pub fn main() {
         },
     )
     .unwrap();
+    assert_code_size(&bin_out, 284); // was 279
     let bin_asm = &bin_out.asm_listing;
     let bin_fade = bin_asm
         .split("\nfade_in:\n")
