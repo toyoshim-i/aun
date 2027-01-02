@@ -629,12 +629,18 @@ impl BankPlan {
                 let sh_t = cross_w
                     .saturating_mul(29)
                     .saturating_add(direct_w.saturating_mul(direct_op_t));
+                let (ram_direct_b, ram_direct_t) = if cand == PhysLoc::Reg16(PhysReg16::HLAlt) {
+                    // `ld hl, (nn)` / `ld (nn), hl` has no ED prefix (3B / 16T).
+                    (3u32, 16u64)
+                } else {
+                    (4u32, 22u64)
+                };
                 let ram_b = cross_cnt
                     .saturating_mul(3)
-                    .saturating_add(direct_cnt.saturating_mul(4));
+                    .saturating_add(direct_cnt.saturating_mul(ram_direct_b));
                 let ram_t = cross_w
                     .saturating_mul(16)
-                    .saturating_add(direct_w.saturating_mul(22));
+                    .saturating_add(direct_w.saturating_mul(ram_direct_t));
                 if shadow_loses_cost(sh_b, sh_t, ram_b, ram_t, prof.size_mode) {
                     return true;
                 }

@@ -26,7 +26,11 @@ pub fn main(i: u8) -> u8 {
 }
 "#;
     let prog = aun_front::compile_str(0, src).expect("front");
-    crate::tests::assert_code_size(&prog, 109); // was 99 with the direct codegen
+    // Speed mode trades +2 B in `main` for -18 T by holding `i` in `E'` across calls.
+    crate::tests::assert_code_size(&prog, 111);
+    let mut prog_sz = prog.clone();
+    prog_sz.opt_goal = aun_ir::OptGoal::Size;
+    crate::tests::assert_code_size(&prog_sz, 109);
     let layout = allocate_uchiguri(&prog, 0xC000).expect("uchiguri should succeed");
     let addr = |func: &str, local: &str| {
         let f = prog.functions.iter().find(|f| f.name == func).unwrap();

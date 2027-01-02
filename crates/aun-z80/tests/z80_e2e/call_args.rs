@@ -540,7 +540,9 @@ _update_reticle_slot:
         aun_ir::opt::strip_disabled_asserts(&mut prog, &cfg, |_| false);
         let out = aun_z80::compile_z80_with_options(&prog, &[ext_asm], CompileOptions::release())
             .expect("z80 #585");
-        assert_code_size(&out, 213); // was 212
+        // `render_reticles_all_ram` now keeps `s` in register `L` (7 B RAM, 0 spills of `s`)
+        // instead of spilling `s` to `__aun_ram + 7` adjacent to `G_E` for the #623 HL walk.
+        assert_code_size(&out, 215);
 
         let extract = |fn_name: &str| -> String {
             let label = format!("{fn_name}:");

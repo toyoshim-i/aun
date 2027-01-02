@@ -646,6 +646,10 @@ pub struct InterferenceGraph {
     pub adj: SparseAdj,
     /// Physical registers clobbered *while* each vreg is live across an instruction.
     pub clobber_mask: Vec<RegMask>,
+    /// Physical registers clobbered across instructions *before* subtracting `caller_save` pairs
+    /// provisioned on `VmirInst::Call`. Preserves intrinsic call-clobber facts for shadow-bank
+    /// cost models across regalloc retry iterations.
+    pub raw_clobber_mask: Vec<RegMask>,
     /// Weighted `Call`/`CallInd`/`InlineAsm` crossings per vreg.
     pub call_crossings: Vec<u64>,
     /// Soft copy-coalescing edges `(u, v, weight)`.
@@ -665,6 +669,7 @@ impl InterferenceGraph {
         let nv = func.vregs.len();
         let mut adj = SparseAdj::new(nv);
         let mut clobber_mask = vec![RegMask::NONE; nv];
+        let mut raw_clobber_mask = vec![RegMask::NONE; nv];
         let mut call_crossings = vec![0u64; nv];
         let mut copy_edges = Vec::new();
         let mut hard_tied_pairs = Vec::new();
@@ -819,13 +824,18 @@ impl InterferenceGraph {
                 }
 
                 let extra = inst.extra_clobbers();
+                let raw_extra = match inst {
+                    VmirInst::Call { caller_save, .. } => extra.union(*caller_save),
+                    _ => extra,
+                };
                 let is_call_like = matches!(
                     inst,
                     VmirInst::Call { .. } | VmirInst::CallInd { .. } | VmirInst::InlineAsm { .. }
                 );
-                if extra != RegMask::NONE || is_call_like {
+                if raw_extra != RegMask::NONE || is_call_like {
                     for v in live.iter() {
                         clobber_mask[v] = clobber_mask[v].union(extra);
+                        raw_clobber_mask[v] = raw_clobber_mask[v].union(raw_extra);
                         if is_call_like {
                             call_crossings[v] = call_crossings[v].saturating_add(w);
                         }
@@ -856,6 +866,7 @@ impl InterferenceGraph {
         Self {
             adj,
             clobber_mask,
+            raw_clobber_mask,
             call_crossings,
             copy_edges,
             hard_tied_pairs,
@@ -1029,6 +1040,18 @@ pub(super) fn inst_phys_rw(func: &VmirFunction, inst: &VmirInst) -> (RegMask, Re
             let m = RegMask::DE.union(RegMask::HL);
             r = r.union(m);
             w = w.union(m);
+        }
+        VmirInst::PushAf(RegBank::Main) => {
+            r = r.union(RegMask::A);
+        }
+        VmirInst::PushAf(RegBank::Alt) => {
+            r = r.union(RegMask::A_ALT);
+        }
+        VmirInst::PopAf(RegBank::Main) => {
+            w = w.union(RegMask::A);
+        }
+        VmirInst::PopAf(RegBank::Alt) => {
+            w = w.union(RegMask::A_ALT);
         }
         _ => {}
     }

@@ -406,7 +406,7 @@ pub(super) fn private_slots(func: &VmirFunction) -> Vec<bool> {
 
 /// Drops reloads, constants, copies and stores whose destination already has the value, and
 /// turns reloads into copies when another register has it.
-pub(super) fn reuse_held_values(func: &mut VmirFunction, vcfg: &VmirCfg) {
+pub(crate) fn reuse_held_values(func: &mut VmirFunction, vcfg: &VmirCfg) {
     let mut places = REG_BYTES;
     let slots = func
         .frame_slots
@@ -564,7 +564,8 @@ impl Reuse<'_> {
                 ..
             } => {
                 let base = self.func.allocated.get(&base)?.mask();
-                let from_a_only = base.intersects(RegMask::BC.union(RegMask::DE));
+                let from_a_only =
+                    base.intersects(RegMask::BC.union(RegMask::DE).union(RegMask::SHADOW_GPR));
                 return self
                     .holder_of(k, at)
                     .filter(|&r| !from_a_only || r == PhysReg8::A)

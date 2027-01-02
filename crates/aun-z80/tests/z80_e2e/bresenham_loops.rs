@@ -359,7 +359,7 @@ pub fn main() -> u8 {
         },
     )
     .expect("z80 #932 dash");
-    assert_code_size(&out, 197);
+    assert_code_size(&out, 179);
 
     let ym_asm = out
         .asm_listing
@@ -376,7 +376,14 @@ pub fn main() -> u8 {
         && ym_asm.contains("bit 2, (ix ")
         && ym_asm.contains("inc (ix ")
         && ym_asm.contains("djnz xl_ymajor_dash_");
-    let ym_loop_body = ym_asm.split("xl_ymajor_dash_bb1:").nth(1).unwrap_or("");
+    let ym_after_bb1 = ym_asm.split("xl_ymajor_dash_bb1:").nth(1).unwrap_or("");
+    let ym_loop_body = ym_after_bb1
+        .split("pop ix")
+        .next()
+        .unwrap_or(ym_after_bb1)
+        .split("\nmain:\n")
+        .next()
+        .unwrap_or(ym_after_bb1);
     let ym_vmir_shadow = ym_loop_body.contains("ld (hl), a")
         && ym_loop_body.contains("add hl, de")
         && ym_loop_body.contains("bit 2, c")
@@ -385,9 +392,17 @@ pub fn main() -> u8 {
         && (ym_loop_body.contains("jr nc,") || ym_loop_body.contains("jr c,"))
         && ym_loop_body.contains("djnz xl_ymajor_dash_")
         && !ym_loop_body.contains("__aun_ram");
+    let ym_vmir_ix_shadow = ym_loop_body.contains("ld (ix + 0), c")
+        && ym_loop_body.contains("add ix, de")
+        && ym_loop_body.contains("bit 2, d")
+        && ym_loop_body.contains("inc d")
+        && ym_loop_body.contains("rrc c")
+        && ym_loop_body.contains("jr nc,")
+        && ym_loop_body.contains("djnz xl_ymajor_dash_")
+        && !ym_loop_body.contains("__aun_ram");
     assert!(
-        ym_legacy_ix || ym_vmir_shadow,
-        "issue #932: xl_ymajor_dash must use HL=off, DE=sy with zero loop RAM spills (IX or shadow-reg):\n{ym_asm}"
+        ym_legacy_ix || ym_vmir_shadow || ym_vmir_ix_shadow,
+        "issue #932: xl_ymajor_dash must use zero loop RAM spills (HL/IX=off, DE/DE'=sy):\n{ym_asm}"
     );
 
     let mut cpu = Z80::new();

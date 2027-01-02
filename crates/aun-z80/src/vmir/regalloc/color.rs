@@ -3,7 +3,7 @@
 use super::super::liveness::{InterferenceGraph, SparseAdj, VmirCfg, VmirLiveness};
 use super::super::*;
 use super::bank_plan::{BankPlan, ShadowBundleProfile};
-use super::{PhysLocCandidates, RegAllocConfig, candidates_for_class};
+use super::{PhysLocCandidates, RegAllocConfig, ShadowScope, candidates_for_class};
 use std::cmp::{Ordering, Reverse};
 use std::collections::{HashMap, VecDeque};
 
@@ -253,7 +253,17 @@ impl UnionFind {
     }
 }
 
-type ColorOutcome = (HashMap<VReg, PhysLoc>, Vec<VReg>, u32, bool);
+/// Summary of shadow-register activity observed during [`color_graph`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct ShadowColorInfo {
+    pub influenced: bool,
+    pub has_outer_carried: bool,
+    pub has_depth0_shadow: bool,
+    pub has_loop_shadow: bool,
+    pub has_call_shadow: bool,
+}
+
+type ColorOutcome = (HashMap<VReg, PhysLoc>, Vec<VReg>, u32, ShadowColorInfo);
 
 pub(super) fn color_graph(
     func: &VmirFunction,
@@ -267,6 +277,7 @@ pub(super) fn color_graph(
     let mut uf = UnionFind::new(nv);
     let mut b_class: Vec<RegClass> = func.vregs.iter().map(|v| v.class).collect();
     let mut b_clob: Vec<RegMask> = graph.clobber_mask.clone();
+    let mut b_raw_clob: Vec<RegMask> = graph.raw_clobber_mask.clone();
     let mut b_adj: SparseAdj = graph.adj.clone();
     let mut b_has_unsp: Vec<bool> = func.vregs.iter().map(|v| v.unspillable).collect();
     let mut b_all_unsp: Vec<bool> = b_has_unsp.clone();
@@ -404,6 +415,7 @@ pub(super) fn color_graph(
                          uf: &mut UnionFind,
                          b_class: &mut [RegClass],
                          b_clob: &mut [RegMask],
+                         b_raw_clob: &mut [RegMask],
                          b_adj: &mut SparseAdj,
                          b_has_unsp: &mut [bool],
                          b_all_unsp: &mut [bool],
@@ -427,11 +439,25 @@ pub(super) fn color_graph(
             return false;
         };
         let new_clob = b_clob[ru].union(b_clob[rv]);
+        let new_raw_clob = b_raw_clob[ru].union(b_raw_clob[rv]);
         if !mandatory {
             // Generalized heterogeneous Briggs/George coalescing for Z80's irregular register
             // classes: count interfering neighbors ONLY when their legal candidate mask intersects
             // `avail_mask`, never starving tight neighbors (`Fixed`/`Acc8`/`B8`/`Hl16`).
-            let cands = candidates_for_class(new_cls, cfg, false);
+            // Restrict coalescing's candidate count to Main when the active shadow strategy already
+            // forbids shadow admission for this merged bundle.
+            let merged_max_depth = b_vreg_max_depth[ru].max(b_vreg_max_depth[rv]);
+            let coal_shadow_forbid = shadow_enabled
+                && !matches!(new_cls, RegClass::Fixed8(_) | RegClass::Fixed16(_))
+                && (cfg.strategy.shadow_scope == ShadowScope::OuterOnly
+                    || (cfg.strategy.shadow_scope == ShadowScope::LoopsOnly
+                        && merged_max_depth == 0)
+                    || (!cfg.strategy.shadow_over_calls
+                        && candidates_for_class(new_cls, &main_cfg, false)
+                            .iter()
+                            .all(|&c| is_idx_loc(c) || c.mask().intersects(new_raw_clob))));
+            let coal_cfg = if coal_shadow_forbid { &main_cfg } else { cfg };
+            let cands = candidates_for_class(new_cls, coal_cfg, false);
             let mut avail_cands = PhysLocCandidates::new();
             for &c in cands.iter() {
                 if !c.mask().intersects(new_clob) {
@@ -649,6 +675,7 @@ pub(super) fn color_graph(
         let drop = if keep == ru { rv } else { ru };
         b_class[keep] = new_cls;
         b_clob[keep] = new_clob;
+        b_raw_clob[keep] = new_raw_clob;
         b_has_unsp[keep] |= b_has_unsp[drop];
         b_all_unsp[keep] &= b_all_unsp[drop];
         b_ind_base[keep] |= b_ind_base[drop];
@@ -667,6 +694,7 @@ pub(super) fn color_graph(
             &mut uf,
             &mut b_class,
             &mut b_clob,
+            &mut b_raw_clob,
             &mut b_adj,
             &mut b_has_unsp,
             &mut b_all_unsp,
@@ -694,6 +722,7 @@ pub(super) fn color_graph(
             &mut uf,
             &mut b_class,
             &mut b_clob,
+            &mut b_raw_clob,
             &mut b_adj,
             &mut b_has_unsp,
             &mut b_all_unsp,
@@ -1184,10 +1213,12 @@ pub(super) fn color_graph(
             .then_with(|| a.cmp(&b))
     });
 
+    let mut shadow_info = ShadowColorInfo::default();
     let bank_plan = if shadow_enabled {
         let plan = BankPlan::build(func, vcfg, liveness, &eff_block_w, &mut uf);
         if !plan.outer_carried_shadow.is_empty() {
             shadow_influenced = true;
+            shadow_info.has_outer_carried = true;
         }
         Some(plan)
     } else {
@@ -1209,9 +1240,26 @@ pub(super) fn color_graph(
         }
         if cand.mask().intersects(RegMask::SHADOW_ALL) {
             if let Some(plan) = bank_plan {
+                let is_fixed = matches!(b_class[r], RegClass::Fixed8(_) | RegClass::Fixed16(_));
+                let is_outer_carried = plan.outer_carried_shadow.contains(&r);
                 let main_gpr_clobbered = candidates_for_class(b_class[r], &main_cfg, false)
                     .iter()
-                    .all(|&c| is_idx_loc(c) || c.mask().intersects(b_clob[r]));
+                    .all(|&c| is_idx_loc(c) || c.mask().intersects(b_raw_clob[r]));
+                if !is_fixed {
+                    match cfg.strategy.shadow_scope {
+                        ShadowScope::All => {}
+                        ShadowScope::LoopsOnly if b_max_depth[r] == 0 && !is_outer_carried => {
+                            return true;
+                        }
+                        ShadowScope::OuterOnly if !is_outer_carried => {
+                            return true;
+                        }
+                        _ => {}
+                    }
+                    if !cfg.strategy.shadow_over_calls && main_gpr_clobbered && !is_outer_carried {
+                        return true;
+                    }
+                }
                 let prof = ShadowBundleProfile {
                     root: r,
                     class: b_class[r],
@@ -1278,13 +1326,12 @@ pub(super) fn color_graph(
                 && !has_gpr_round_trip;
             let needs_callee_save = (cand == PhysLoc::Reg16(PhysReg16::IX) && cfg.save_ix_if_used)
                 || (cand == PhysLoc::Reg16(PhysReg16::IY) && cfg.save_iy_if_used);
-            let has_unclobbered_gpr16 =
-                candidates_for_class(b_class[r], cfg, false)
-                    .iter()
-                    .any(|c| {
-                        matches!(c, PhysLoc::Reg16(rr) if rr.is_gpr_bank())
-                            && !c.mask().intersects(b_clob[r])
-                    });
+            let has_unclobbered_gpr16 = candidates_for_class(b_class[r], &main_cfg, false)
+                .iter()
+                .any(|c| {
+                    matches!(c, PhysLoc::Reg16(rr) if rr.is_gpr_bank())
+                        && !c.mask().intersects(b_clob[r])
+                });
             let free_depth0_call_bridge = b_max_depth[r] == 0
                 && !needs_callee_save
                 && !has_unclobbered_gpr16
@@ -1318,10 +1365,27 @@ pub(super) fn color_graph(
         if cfg.strategy.spare_last_pair
             && let RegClass::Fixed8(_) | RegClass::Fixed16(_) | RegClass::B8 = b_class[r]
         {
-            if shadow_enabled && matches!(b_class[r], RegClass::B8) && !b_neighbors[r].is_empty() {
+            let mut sole: Option<PhysLoc> = None;
+            let mut count = 0u8;
+            let mut main_count = 0u8;
+            for &c in candidates_for_class(b_class[r], cfg, false).iter() {
+                if !cand_vetoed(r, c, &root_color, bank_plan.as_ref()) {
+                    if !c.mask().intersects(RegMask::SHADOW_ALL) {
+                        main_count += 1;
+                    }
+                    sole = Some(c);
+                    count += 1;
+                    if count > 1 && (!shadow_enabled || main_count > 1) {
+                        break;
+                    }
+                }
+            }
+            if shadow_enabled && main_count == 1 && count > 1 && !b_neighbors[r].is_empty() {
                 shadow_influenced = true;
             }
-            if let [only] = candidates_for_class(b_class[r], cfg, false)[..] {
+            if count == 1
+                && let Some(only) = sole
+            {
                 for &n in &b_neighbors[r] {
                     doomed[n] = doomed[n].union(only.mask());
                 }
@@ -1390,6 +1454,7 @@ pub(super) fn color_graph(
                                 if !uc.mask().intersects(f)
                                     && !is_idx_loc(uc)
                                     && same_gpr_bank_ok(uc, &same_gpr_nbs[u], &root_color)
+                                    && !cand_vetoed(u, uc, &root_color, bank_plan.as_ref())
                                 {
                                     if !uc.mask().intersects(RegMask::SHADOW_ALL) {
                                         main_count += 1;
@@ -1600,9 +1665,8 @@ pub(super) fn color_graph(
                                     150
                                 };
                                 score -= wc * pen;
-                            } else if nloc.gpr_bank().is_some()
-                                && nloc.gpr_bank() == cand.gpr_bank()
-                                && nloc.gpr_bank() != Some(RegBank::Shared)
+                            } else if nloc.gpr_bank() == Some(RegBank::Alt)
+                                && cand.gpr_bank() == Some(RegBank::Alt)
                             {
                                 shadow_influenced = true;
                                 score += wc * 20;
@@ -1766,9 +1830,6 @@ pub(super) fn color_graph(
             {
                 if b_class[r] == RegClass::Index16 {
                     score -= 40;
-                } else if bank_plan.is_some() {
-                    shadow_influenced = true;
-                    score -= 1_200;
                 } else {
                     score -= 3_000;
                 }
@@ -1796,6 +1857,23 @@ pub(super) fn color_graph(
         if let Some((_, _, chosen)) = best {
             if chosen.mask().intersects(RegMask::SHADOW_ALL) {
                 shadow_influenced = true;
+                if !matches!(b_class[r], RegClass::Fixed8(_) | RegClass::Fixed16(_)) {
+                    let is_outer = bank_plan
+                        .as_ref()
+                        .is_some_and(|p| p.outer_carried_shadow.contains(&r));
+                    if b_max_depth[r] == 0 && !is_outer {
+                        shadow_info.has_depth0_shadow = true;
+                    } else {
+                        shadow_info.has_loop_shadow = true;
+                    }
+                    if !is_outer
+                        && candidates_for_class(b_class[r], &main_cfg, false)
+                            .iter()
+                            .all(|&c| is_idx_loc(c) || c.mask().intersects(b_raw_clob[r]))
+                    {
+                        shadow_info.has_call_shadow = true;
+                    }
+                }
             }
             root_color[r] = Some(chosen);
             if chosen == PhysLoc::Reg16(PhysReg16::IX) {
@@ -2204,7 +2282,8 @@ pub(super) fn color_graph(
                 func.name
             ));
         }
-        return Ok((HashMap::new(), spill_vregs, coalesced, shadow_influenced));
+        shadow_info.influenced = shadow_influenced;
+        return Ok((HashMap::new(), spill_vregs, coalesced, shadow_info));
     }
 
     let mut allocated = HashMap::with_capacity(nv);
@@ -2214,7 +2293,8 @@ pub(super) fn color_graph(
             allocated.insert(VReg(m as u32), loc);
         }
     }
-    Ok((allocated, Vec::new(), coalesced, shadow_influenced))
+    shadow_info.influenced = shadow_influenced;
+    Ok((allocated, Vec::new(), coalesced, shadow_info))
 }
 
 fn pair_legality_ok(

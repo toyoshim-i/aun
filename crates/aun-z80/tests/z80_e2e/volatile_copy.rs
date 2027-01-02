@@ -520,11 +520,15 @@ fn issue689_nested_ldir_row_loop_hoists_base_and_counts_down() {
         body.contains("ldir"),
         "issue #689: must select ldir:\n{body}"
     );
-    let loop_start = body.find("\ncopy_rows_bb").expect("missing row loop label");
-    let loop_end = body
-        .rfind("djnz ")
-        .or_else(|| body.rfind("jr nz,"))
-        .expect("missing row loop backedge");
+    assert!(
+        body.contains("djnz "),
+        "issue #689: outer 1u8..h row loop must count down with djnz:\n{body}"
+    );
+    let loop_end = body.rfind("djnz ").expect("missing row loop backedge");
+    let target = body[loop_end + 5..].lines().next().unwrap().trim();
+    let loop_start = body
+        .find(&format!("\n{target}:"))
+        .expect("missing row loop label");
     let loop_body = &body[loop_start..loop_end];
     assert!(
         !loop_body.contains("0xC000") && !loop_body.contains("0xc000"),
@@ -533,10 +537,6 @@ fn issue689_nested_ldir_row_loop_hoists_base_and_counts_down() {
     assert!(
         loop_body.matches("__aun_ram").count() <= 2,
         "issue #689: row loop must keep the width in a register and may only reload the cursor:\n{body}"
-    );
-    assert!(
-        body.contains("djnz "),
-        "issue #689: outer 1u8..h row loop must count down with djnz:\n{body}"
     );
 
     // Execute in Z80 emulator:
@@ -728,7 +728,21 @@ pub fn main() {
         },
     )
     .unwrap();
-    assert_code_size(&out, 114); // was 109
+    assert_code_size(&out, 120); // speed mode trades +6 B prologue for -384 T (0 loop RAM reloads)
+    {
+        let mut p_sz = p.clone();
+        p_sz.opt_goal = aun_ir::OptGoal::Size;
+        let out_sz = aun_z80::compile_z80_with_options(
+            &p_sz,
+            &[],
+            CompileOptions {
+                ram_base: 0x6000,
+                ..CompileOptions::release()
+            },
+        )
+        .unwrap();
+        assert_code_size(&out_sz, 114);
+    }
     let asm = &out.asm_listing;
     let start = asm.find("copy_rows:").expect("copy_rows");
     let end = asm[start..]
@@ -1261,7 +1275,14 @@ pub fn main() {
     let prog = aun_front::compile_str(0, src).expect("front #742");
     let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
         .expect("compile_z80 #742");
-    assert_code_size(&out, 274);
+    assert_code_size(&out, 289); // speed mode trades cold setup for -3,320 T in fade_in & -1,247 T in load
+    {
+        let mut prog_sz = prog.clone();
+        prog_sz.opt_goal = aun_ir::OptGoal::Size;
+        let out_sz = aun_z80::compile_z80_with_options(&prog_sz, &[], CompileOptions::release())
+            .expect("compile_z80 #742 size");
+        assert_code_size(&out_sz, 274);
+    }
     let asm = &out.asm_listing;
 
     let fade_asm = asm

@@ -16,7 +16,7 @@ mod near_fields;
 mod normalize;
 mod promote;
 mod refine;
-mod reuse;
+pub(super) mod reuse;
 mod spill;
 mod stack_split;
 
@@ -52,6 +52,20 @@ pub struct RegAllocConfig {
 
 /// Parked values for which a search tries a RAM home.
 const MAX_TRACKED_PARKED: usize = 6;
+
+/// Scope of Z80 shadow-register admission explored by [`RegAllocConfig::neighbor`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShadowScope {
+    /// Admit shadow registers at all loop depths (subject to `BankPlan` cost vetoes).
+    #[default]
+    All,
+    /// Admit shadow registers only for loop-active (`max_depth > 0`) or outer-loop-carried
+    /// bundles, keeping cold depth-0 glue on the Main bank with zero `exx` overhead.
+    LoopsOnly,
+    /// Admit shadow registers only for outer-loop-carried bundles (`outer_carried_shadow`),
+    /// parking outer state in Alt while inner loops run on the Main bank.
+    OuterOnly,
+}
 
 /// Heuristics of [`allocate_vregs`]. No setting wins everywhere, so release builds allocate with
 /// several and keep the cheapest measured result.
@@ -91,6 +105,11 @@ pub struct AllocStrategy {
     pub keep_index_arguments: bool,
     /// Keep off the last register pair that fixed operands leave to an uncolored word.
     pub spare_last_pair: bool,
+    /// Which loop-depth tier may allocate shadow registers.
+    pub shadow_scope: ShadowScope,
+    /// Whether call/LDIR-clobbered (non-outer-carried) bundles may use shadow registers instead
+    /// of letting `stack_split` / `caller_save` park them on the Main bank.
+    pub shadow_over_calls: bool,
 }
 
 impl AllocStrategy {
@@ -111,6 +130,8 @@ impl AllocStrategy {
         keep_arguments: true,
         keep_index_arguments: false,
         spare_last_pair: true,
+        shadow_scope: ShadowScope::All,
+        shadow_over_calls: true,
     };
 }
 
@@ -176,14 +197,25 @@ impl RegAllocConfig {
 impl RegAllocConfig {
     /// The other combinations of the heuristics that weigh copies.
     pub(crate) fn copy_heuristics(&self) -> [Self; 3] {
-        [(true, false), (false, true), (false, false)].map(|(coalesce, yield_to_copies)| Self {
-            strategy: AllocStrategy {
-                coalesce,
-                yield_to_copies,
-                ..self.strategy
-            },
-            ..*self
-        })
+        let cur = (self.strategy.coalesce, self.strategy.yield_to_copies);
+        let mut out = [*self; 3];
+        let mut idx = 0;
+        for (coalesce, yield_to_copies) in
+            [(true, true), (true, false), (false, true), (false, false)]
+        {
+            if (coalesce, yield_to_copies) != cur {
+                out[idx] = Self {
+                    strategy: AllocStrategy {
+                        coalesce,
+                        yield_to_copies,
+                        ..self.strategy
+                    },
+                    ..*self
+                };
+                idx += 1;
+            }
+        }
+        out
     }
 
     /// Configurations one heuristic away from `self`, for a search by measured cost. Leaves out
@@ -255,16 +287,47 @@ impl RegAllocConfig {
                 pressure
             }
             // `IX` may hold an argument or another pointer that is worth its cost.
-            _ => {
+            14 => {
                 c.reserved_iy = true;
                 c.save_iy_if_used = false;
                 stats.saves_iy && !self.reserved_ix
+            }
+            // Shadow-partitioning restrictions run after base neighbors so full-shadow mode
+            // reaches its optimum before exploring narrower shadow scopes or bank subsets.
+            15 => {
+                s.shadow_scope = ShadowScope::LoopsOnly;
+                stats.has_depth0_shadow
+                    && stats.has_loop_shadow
+                    && self.strategy.shadow_scope == ShadowScope::All
+            }
+            16 => {
+                s.shadow_scope = ShadowScope::OuterOnly;
+                stats.has_outer_carried_shadow
+                    && stats.shadow_assigned > 0
+                    && self.strategy.shadow_scope != ShadowScope::OuterOnly
+            }
+            17 => {
+                s.shadow_over_calls = false;
+                stats.has_call_shadow && self.strategy.shadow_over_calls
+            }
+            18 => {
+                c.allowed_shadow_mask = RegMask(c.allowed_shadow_mask.0 & !RegMask::SHADOW_AF.0);
+                stats.shadow_assigned > 0
+                    && self.allowed_shadow_mask.intersects(RegMask::SHADOW_AF)
+                    && c.allowed_shadow_mask != RegMask::NONE
+            }
+            _ => {
+                c.allowed_shadow_mask = RegMask(c.allowed_shadow_mask.0 & !RegMask::SHADOW_GPR.0);
+                stats.uses_shadow_gpr
+                    && self.allowed_shadow_mask.intersects(RegMask::SHADOW_AF)
+                    && c.allowed_shadow_mask != RegMask::NONE
             }
         };
         useful.then_some(c)
     }
 
-    pub(crate) const NEIGHBORS: usize = 15;
+    pub(crate) const BASE_NEIGHBORS: usize = 15;
+    pub(crate) const NEIGHBORS: usize = 20;
 
     /// Configurations that give `v` a RAM home instead of parking it. Parking values one after
     /// another may take more pairs than the registers are worth.
@@ -296,6 +359,11 @@ pub struct RegAllocStats {
     /// `true` when shadow availability influenced any coalescing, coloring, or promotion decision
     /// (even if `shadow_assigned == 0`), so a main-only comparison may produce a different result.
     pub shadow_influenced: bool,
+    pub has_outer_carried_shadow: bool,
+    pub has_depth0_shadow: bool,
+    pub has_loop_shadow: bool,
+    pub has_call_shadow: bool,
+    pub uses_shadow_gpr: bool,
     /// Spills avoided by an index register or a push/pop of the pair around calls.
     pub offloads: u32,
     /// Rounds that parked values on the stack around calls.
@@ -464,10 +532,14 @@ pub fn allocate_vregs(
         let liveness = VmirLiveness::compute(func, &vcfg);
         let graph = InterferenceGraph::build(func, &vcfg, &liveness);
 
-        let (coloring, spilled, coalesced, influenced) =
+        let (coloring, spilled, coalesced, shadow_info) =
             color_graph(func, &vcfg, &liveness, &graph, cfg)?;
         stats.coalesced_bundles = coalesced;
-        stats.shadow_influenced |= influenced;
+        stats.shadow_influenced |= shadow_info.influenced;
+        stats.has_outer_carried_shadow = shadow_info.has_outer_carried;
+        stats.has_depth0_shadow = shadow_info.has_depth0_shadow;
+        stats.has_loop_shadow = shadow_info.has_loop_shadow;
+        stats.has_call_shadow = shadow_info.has_call_shadow;
 
         if spilled.is_empty() {
             trim_unused_call_caller_saves(func, &vcfg, &liveness, &coloring);
@@ -482,18 +554,38 @@ pub fn allocate_vregs(
                 reuse::reuse_held_values(func, &vcfg);
             }
             refine::drop_dead_writes(func, &vcfg);
-            promote::promote_private_spills(func, cfg.allowed_shadow_mask);
+            // Promote to idle Main registers first, then fold single-block spills onto the
+            // hardware stack (`push/pop` = 2B/21T, 0 `exx`), and only then promote remaining
+            // multi-block / loop spills into idle Shadow GPRs.
+            promote::promote_private_spills(func, RegMask::NONE, false, true);
             if refine::refine_promoted(func, &vcfg) {
                 reuse::reuse_held_values(func, &vcfg);
                 refine::drop_dead_writes(func, &vcfg);
             }
             promote::stack_private_spills(func);
+            if cfg.allowed_shadow_mask != RegMask::NONE
+                && cfg.strategy.shadow_scope != ShadowScope::OuterOnly
+                && promote::promote_private_spills(
+                    func,
+                    cfg.allowed_shadow_mask,
+                    cfg.strategy.shadow_scope == ShadowScope::LoopsOnly,
+                    cfg.strategy.shadow_over_calls,
+                )
+                && refine::refine_promoted(func, &vcfg)
+            {
+                reuse::reuse_held_values(func, &vcfg);
+                refine::drop_dead_writes(func, &vcfg);
+            }
             loop_hoist::hoist_reloads(func, &vcfg);
             stats.shadow_assigned = func
                 .allocated
                 .values()
                 .filter(|loc| loc.mask().intersects(RegMask::SHADOW_ALL))
                 .count() as u32;
+            stats.uses_shadow_gpr = func
+                .allocated
+                .values()
+                .any(|loc| loc.mask().intersects(RegMask::SHADOW_GPR));
             stats.shadow_influenced |= stats.shadow_assigned > 0;
             func.clobber_mask = func.compute_allocated_clobbers();
             stats.uses_index_regs = func.assigns_reg(RegMask::IX) || func.assigns_reg(RegMask::IY);
@@ -1479,8 +1571,8 @@ fn try_offload_ptr_to_index_for_spill(
             }
         }
         let improved = match color_graph(func, vcfg, liveness, graph, cfg) {
-            Ok((_, new_spilled, _, influenced)) => {
-                *shadow_influenced |= influenced;
+            Ok((_, new_spilled, _, shadow_info)) => {
+                *shadow_influenced |= shadow_info.influenced;
                 total_spill_weight(&new_spilled) < orig_spill_w
             }
             Err(_) => {

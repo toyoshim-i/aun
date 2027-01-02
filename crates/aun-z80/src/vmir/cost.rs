@@ -1336,6 +1336,7 @@ fn search_allocations(
     {
         return Ok((best?, cost));
     }
+    let mut shadow_restricted = false;
     for k in 0..RegAllocConfig::NEIGHBORS {
         // A failed allocation reports no statistics, so every variant is worth trying.
         let stats = match &best {
@@ -1344,6 +1345,13 @@ fn search_allocations(
                 offloads: 1,
                 stack_splits: 1,
                 uses_index_regs: true,
+                shadow_assigned: u32::from(at.allowed_shadow_mask != RegMask::NONE),
+                shadow_influenced: at.allowed_shadow_mask != RegMask::NONE,
+                has_outer_carried_shadow: at.allowed_shadow_mask != RegMask::NONE,
+                has_depth0_shadow: at.allowed_shadow_mask != RegMask::NONE,
+                has_loop_shadow: at.allowed_shadow_mask != RegMask::NONE,
+                has_call_shadow: at.allowed_shadow_mask != RegMask::NONE,
+                uses_shadow_gpr: at.allowed_shadow_mask.intersects(RegMask::SHADOW_GPR),
                 ..RegAllocStats::default()
             },
         };
@@ -1351,6 +1359,30 @@ fn search_allocations(
             && let Some((trial, trial_cost)) = attempt(&next, &best, &mut cost)
         {
             (best, cost, at) = (Ok(Some(trial)), trial_cost, next);
+            if k >= RegAllocConfig::BASE_NEIGHBORS {
+                shadow_restricted = true;
+            }
+        }
+    }
+    // When a narrower shadow scope or bank subset beat full shadow, give copy heuristics and base
+    // stack/index neighbors one follow-up sweep to tune the resulting hybrid allocation.
+    if shadow_restricted {
+        let from = at;
+        for next in from.copy_heuristics() {
+            if let Some((trial, trial_cost)) = attempt(&next, &best, &mut cost) {
+                (best, cost, at) = (Ok(Some(trial)), trial_cost, next);
+            }
+        }
+        for k in 0..RegAllocConfig::BASE_NEIGHBORS {
+            let Ok(Some((_, stats, _))) = &best else {
+                break;
+            };
+            let stats = *stats;
+            if let Some(next) = at.neighbor(k, &stats)
+                && let Some((trial, trial_cost)) = attempt(&next, &best, &mut cost)
+            {
+                (best, cost, at) = (Ok(Some(trial)), trial_cost, next);
+            }
         }
     }
     // One pass over the values parked so far or by the variants taken meanwhile.

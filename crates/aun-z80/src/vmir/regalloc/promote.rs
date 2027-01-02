@@ -1,15 +1,21 @@
 //! Recover registers left idle after constrained operands have been split.
 use super::*;
 use crate::vmir::flags::FlagLiveness;
-use crate::vmir::liveness::BitSet;
+use crate::vmir::liveness::{BitSet, compute_phys_reg_liveness, inst_phys_rw, term_phys_rw};
 
 const MAX_STACK_SPILLS: usize = 64;
 
 /// A register that nothing touches while a private spill is live can hold it. Only
 /// replace whole-slot accesses whose endpoints support ordinary main-bank moves.
-pub(super) fn promote_private_spills(f: &mut VmirFunction, allowed: RegMask) {
+/// Returns `true` if at least one slot was promoted.
+pub(super) fn promote_private_spills(
+    f: &mut VmirFunction,
+    allowed: RegMask,
+    loops_only: bool,
+    shadow_over_calls: bool,
+) -> bool {
     if f.frame_slots.is_empty() {
-        return;
+        return false;
     }
     let mut eligible: Vec<_> = f
         .frame_slots
@@ -21,44 +27,55 @@ pub(super) fn promote_private_spills(f: &mut VmirFunction, allowed: RegMask) {
             eligible[s.0 as usize] = false;
         }
     }
+    let vcfg = VmirCfg::build(f);
     let mut counts = vec![0usize; eligible.len()];
-    for i in f.blocks.iter().flat_map(|b| &b.insts) {
-        let Some(slot) = i.referenced_frame_slot() else {
-            continue;
-        };
-        let k = slot.0 as usize;
-        let ok = match *i {
-            VmirInst::StoreFrame16 {
-                src: v, offset: 0, ..
-            }
-            | VmirInst::LoadFrame16 {
-                dst: v, offset: 0, ..
-            } if f.frame_slots[k].size == 2 => {
-                matches!(f.allocated.get(&v),Some(PhysLoc::Reg16(r)) if PhysReg16::ALL_MAIN_GPR.contains(r))
-            }
-            VmirInst::StoreFrame8 {
-                src: v, offset: 0, ..
-            }
-            | VmirInst::LoadFrame8 {
-                dst: v, offset: 0, ..
-            } if f.frame_slots[k].size == 1 => {
-                matches!(f.allocated.get(&v), Some(PhysLoc::Reg8(PhysReg8::A)))
-            }
-            _ => false,
-        };
-        eligible[k] &= ok;
-        counts[k] += 1;
+    let mut max_depth = vec![0u32; eligible.len()];
+    for (bi, bb) in f.blocks.iter().enumerate() {
+        let depth = vcfg.loop_depth[bi];
+        for i in &bb.insts {
+            let Some(slot) = i.referenced_frame_slot() else {
+                continue;
+            };
+            let k = slot.0 as usize;
+            let ok = match *i {
+                VmirInst::StoreFrame16 {
+                    src: v, offset: 0, ..
+                }
+                | VmirInst::LoadFrame16 {
+                    dst: v, offset: 0, ..
+                } if f.frame_slots[k].size == 2 => {
+                    matches!(f.allocated.get(&v),Some(PhysLoc::Reg16(r)) if PhysReg16::ALL_MAIN_GPR.contains(r))
+                }
+                VmirInst::StoreFrame8 {
+                    src: v, offset: 0, ..
+                }
+                | VmirInst::LoadFrame8 {
+                    dst: v, offset: 0, ..
+                } if f.frame_slots[k].size == 1 => {
+                    matches!(f.allocated.get(&v), Some(PhysLoc::Reg8(PhysReg8::A)))
+                }
+                _ => false,
+            };
+            eligible[k] &= ok;
+            counts[k] += 1;
+            max_depth[k] = max_depth[k].max(depth);
+        }
     }
     let mut slots: Vec<_> = (0..eligible.len())
         .filter(|&k| eligible[k] && counts[k] > 0)
         .collect();
     slots.sort_by_key(|&k| std::cmp::Reverse(counts[k]));
     if slots.is_empty() {
-        return;
+        return false;
     }
-    let busy = busy_while_live(f, &eligible);
+    let already_uses_shadow = f
+        .allocated
+        .values()
+        .any(|l| l.mask().intersects(RegMask::SHADOW_ALL));
+    let (busy, crosses_call) = busy_while_live(f, &eligible);
     let mut taken = RegMask::NONE;
     let mut replacements = vec![None; eligible.len()];
+    let mut promoted_any = false;
     for k in slots {
         let used = busy[k].union(taken);
         let loc = if f.frame_slots[k].size == 2 {
@@ -67,29 +84,42 @@ pub(super) fn promote_private_spills(f: &mut VmirFunction, allowed: RegMask) {
                 .map(PhysLoc::Reg16)
                 .find(|r| !used.intersects(r.mask()))
         } else {
-            PhysReg8::ALL_MAIN
+            let main_pick = PhysReg8::ALL_MAIN
                 .into_iter()
                 .skip(1)
-                .chain(
-                    [
-                        PhysReg8::EAlt,
-                        PhysReg8::DAlt,
-                        PhysReg8::LAlt,
-                        PhysReg8::HAlt,
-                        PhysReg8::CAlt,
-                        PhysReg8::BAlt,
-                    ]
-                    .into_iter()
-                    .filter(|r| allowed.contains(PhysLoc::Reg8(*r).mask())),
-                )
+                .map(PhysLoc::Reg8)
+                .find(|r| !used.intersects(r.mask()));
+            main_pick.or_else(|| {
+                if allowed == RegMask::NONE
+                    || (loops_only && max_depth[k] == 0)
+                    || (!shadow_over_calls && crosses_call[k])
+                    || (f.size_mode && max_depth[k] == 0 && counts[k] <= 2 && !already_uses_shadow)
+                {
+                    return None;
+                }
+                [
+                    PhysReg8::EAlt,
+                    PhysReg8::DAlt,
+                    PhysReg8::LAlt,
+                    PhysReg8::HAlt,
+                    PhysReg8::CAlt,
+                    PhysReg8::BAlt,
+                ]
+                .into_iter()
+                .filter(|r| allowed.contains(PhysLoc::Reg8(*r).mask()))
                 .map(PhysLoc::Reg8)
                 .find(|r| !used.intersects(r.mask()))
+            })
         };
         let Some(loc) = loc else { continue };
         taken = taken.union(loc.mask());
         let v = f.new_unspillable_vreg(fixed_class_for(loc).unwrap());
         f.allocated.insert(v, loc);
         replacements[k] = Some(v);
+        promoted_any = true;
+    }
+    if !promoted_any {
+        return false;
     }
     for i in f.blocks.iter_mut().flat_map(|b| &mut b.insts) {
         let Some(v) = i
@@ -106,6 +136,7 @@ pub(super) fn promote_private_spills(f: &mut VmirFunction, allowed: RegMask) {
             _ => unreachable!(),
         };
     }
+    true
 }
 
 /// Keeps a private spill that is written once and read back once in the same block on the
@@ -219,10 +250,11 @@ pub(super) fn stack_private_spills(f: &mut VmirFunction) {
     }
 }
 
-/// The registers that hold a value or are written while each eligible slot is live.
-fn busy_while_live(f: &VmirFunction, eligible: &[bool]) -> Vec<RegMask> {
+/// The registers that hold a value or are written while each eligible slot is live, plus whether
+/// the slot stays live across a call or inline asm.
+fn busy_while_live(f: &VmirFunction, eligible: &[bool]) -> (Vec<RegMask>, Vec<bool>) {
     let cfg = VmirCfg::build(f);
-    let liveness = VmirLiveness::compute(f, &cfg);
+    let phys_live_out = compute_phys_reg_liveness(f, &cfg);
     let slots = eligible.len();
     let access = |i: &VmirInst| -> Option<(usize, bool)> {
         let k = i.referenced_frame_slot()?.0 as usize;
@@ -262,8 +294,8 @@ fn busy_while_live(f: &VmirFunction, eligible: &[bool]) -> Vec<RegMask> {
         }
     }
 
-    let mask = |v: VReg| f.allocated.get(&v).map_or(RegMask::NONE, |l| l.mask());
     let mut busy = vec![f.extra_clobbers; slots];
+    let mut crosses_call = vec![false; slots];
     // A read of a slot nothing has written yet; leave it alone.
     for k in live_in.first().into_iter().flat_map(BitSet::iter) {
         busy[k] = RegMask(!0);
@@ -271,43 +303,43 @@ fn busy_while_live(f: &VmirFunction, eligible: &[bool]) -> Vec<RegMask> {
     for &b in &cfg.rpo {
         let bb = &f.blocks[b];
         let mut live = live_out(&live_in, b);
-        let mut vregs = liveness.live_out[b].clone();
-        let mut written = RegMask::NONE;
-        bb.term.for_each_def(|v| written = written.union(mask(v)));
-        let held = |vregs: &BitSet| {
-            vregs
-                .iter()
-                .fold(RegMask::NONE, |m, v| m.union(mask(VReg(v as u32))))
-        };
+        let (tr, tw) = term_phys_rw(f, &bb.term);
+        let mut phys_live = phys_live_out[b];
         if live.count() > 0 {
-            let used = held(&vregs).union(written);
+            let used = phys_live.union(tw).union(tr);
             live.iter().for_each(|k| busy[k] = busy[k].union(used));
         }
-        bb.term.for_each_def(|v| {
-            vregs.remove(v.0 as usize);
-        });
-        bb.term.for_each_use(|v| {
-            vregs.insert(v.0 as usize);
-        });
+        phys_live = RegMask(phys_live.0 & !tw.0).union(tr);
         for i in bb.insts.iter().rev() {
             let accessed = access(i);
             if let Some((k, true)) = accessed {
                 live.insert(k);
             }
+            let (r, w) = inst_phys_rw(f, i);
             if live.count() > 0 {
-                let mut used = held(&vregs).union(i.extra_clobbers());
-                i.for_each_def(|v| used = used.union(mask(v)));
+                let mut used = phys_live.union(w).union(i.extra_clobbers());
+                // `RestoreByte(v)` pops the enclosing 16-bit pair, overwriting its other half.
+                if let VmirInst::RestoreByte(v) = i
+                    && let Some(PhysLoc::Reg8(reg)) = f.allocated.get(v)
+                    && let Some(pair) = reg.parent_pair()
+                {
+                    used = used.union(pair.mask());
+                }
                 if matches!(i, VmirInst::ExAf) {
                     used = used.union(RegMask::A_ALT);
                 }
-                live.iter().for_each(|k| busy[k] = busy[k].union(used));
+                let is_call_like = matches!(
+                    i,
+                    VmirInst::Call { .. } | VmirInst::CallInd { .. } | VmirInst::InlineAsm { .. }
+                );
+                live.iter().for_each(|k| {
+                    busy[k] = busy[k].union(used);
+                    if is_call_like {
+                        crosses_call[k] = true;
+                    }
+                });
             }
-            i.for_each_def(|v| {
-                vregs.remove(v.0 as usize);
-            });
-            i.for_each_use(|v| {
-                vregs.insert(v.0 as usize);
-            });
+            phys_live = RegMask(phys_live.0 & !w.0).union(r);
             match accessed {
                 Some((k, true)) => live.remove(k),
                 Some((k, false)) => live.insert(k),
@@ -315,7 +347,7 @@ fn busy_while_live(f: &VmirFunction, eligible: &[bool]) -> Vec<RegMask> {
             };
         }
     }
-    busy
+    (busy, crosses_call)
 }
 
 #[test]
@@ -347,7 +379,7 @@ fn private_word_uses_idle_pair_but_respects_half_register_clobbers() {
                 vals: vec![],
             },
         });
-        promote_private_spills(&mut f, RegMask::NONE);
+        promote_private_spills(&mut f, RegMask::NONE, false, true);
         assert_eq!(f.live_frame_slots().is_empty(), promoted);
         if promoted {
             assert!(f.compute_allocated_clobbers().contains(RegMask::BC));
@@ -393,7 +425,7 @@ fn a_register_clobbered_only_outside_the_live_range_can_hold_a_spill() {
                 vals: vec![],
             },
         });
-        promote_private_spills(&mut f, RegMask::NONE);
+        promote_private_spills(&mut f, RegMask::NONE, false, true);
         assert_eq!(f.live_frame_slots().is_empty(), promoted);
     }
 }
@@ -437,4 +469,44 @@ fn one_store_one_load_spills_use_the_stack_unless_they_cross_or_asm_moves_sp() {
     assert_eq!(build("ld hl, 0", false), 0);
     assert_eq!(build("ld hl, 0", true), 1);
     assert_eq!(build("ld (0x8000), sp", false), 2);
+}
+
+#[test]
+fn busy_while_live_respects_restore_byte_parent_pair_clobber() {
+    // A private 8-bit spill live across `RestoreByte(l_reg)` (`pop hl`) must NOT be promoted into
+    // `H`, because `pop hl` overwrites both `H` and `L`.
+    let mut f = VmirFunction::new(0, "restore_pair", "restore_pair");
+    f.extra_clobbers = RegMask::BC.union(RegMask::DE);
+    let a = f.new_vreg(RegClass::Fixed8(PhysReg8::A));
+    let l = f.new_vreg(RegClass::Fixed8(PhysReg8::L));
+    f.allocated.insert(a, PhysLoc::Reg8(PhysReg8::A));
+    f.allocated.insert(l, PhysLoc::Reg8(PhysReg8::L));
+    let slot = f.new_frame_slot(1, FrameSlotKind::Spill, "tmp", false);
+    f.blocks.push(VmirBlock {
+        id: VBlockId(0),
+        label: None,
+        insts: vec![
+            VmirInst::SaveByte(l),
+            VmirInst::StoreFrame8 {
+                slot,
+                offset: 0,
+                src: a,
+            },
+            VmirInst::RestoreByte(l),
+            VmirInst::LoadFrame8 {
+                slot,
+                offset: 0,
+                dst: a,
+            },
+        ],
+        term: VmirTerm::Ret {
+            cond: None,
+            vals: vec![(a, PhysLoc::Reg8(PhysReg8::A))],
+        },
+    });
+    assert!(
+        !promote_private_spills(&mut f, RegMask::NONE, false, true),
+        "RestoreByte(L) pops HL, so H must be treated as busy and the spill must stay unpromoted"
+    );
+    assert_eq!(f.live_frame_slots().len(), 1);
 }

@@ -15,7 +15,7 @@
 //!   registers actually allocated/touched (never touching shadow regs excluded from
 //!   `allowed_shadow_mask`).
 
-use super::liveness::{VmirCfg, VmirLiveness};
+use super::liveness::{VmirCfg, compute_phys_reg_liveness, inst_phys_rw, term_phys_rw};
 use super::regalloc::{RegAllocConfig, RegAllocStats, allocate_vregs};
 use super::*;
 
@@ -85,6 +85,13 @@ pub fn run_shadow_mode_switching(
     // `(Option<RegBank>, Option<RegBank>)` requirement.
     lower_cross_bank_moves(func, allowed_shadow_mask, &mut stats);
 
+    // Step 1b: reuse values now held in `A` / `A'` after cross-bank `Mov8` expansion (e.g.
+    // `ld a, d'; ld b, a; ...; srl a` instead of reloading `d'` across a second `exx` pair).
+    if stats.cross_bank_moves_lowered > 0 {
+        let vcfg = VmirCfg::build(func);
+        super::regalloc::reuse::reuse_held_values(func, &vcfg);
+    }
+
     // Step 2: schedule independent instructions within each barrier-free region to batch
     // same-bank operations and align region tails with the block terminator's bank.
     schedule_blocks_for_bank_cohesion(func);
@@ -133,62 +140,70 @@ fn lower_cross_bank_moves(
     stats: &mut ShadowSwitchStats,
 ) {
     let vcfg = VmirCfg::build(func);
-    let liveness = VmirLiveness::compute(func, &vcfg);
+    // Use exact post-allocation physical-register liveness: `eliminate_redundant_moves` drops
+    // same-register `Mov` defs, so VReg-level liveness would falsely keep dead registers live.
+    let phys_live_out = compute_phys_reg_liveness(func, &vcfg);
 
-    let nb = func.blocks.len();
-    for bi in 0..nb {
+    for (bi, &block_live_out) in phys_live_out.iter().enumerate() {
         let n_insts = func.blocks[bi].insts.len();
-        // Compute physical RegMask live *across* each instruction (i.e. live after inst minus defs).
+        // Compute physical RegMask live *across* each instruction (live after inst minus defs).
         let mut live_after_mask = vec![RegMask::NONE; n_insts];
-        let mut live = liveness.live_out[bi].clone();
-        func.blocks[bi].term.for_each_def(|v| {
-            live.remove(v.0 as usize);
-        });
-        func.blocks[bi].term.for_each_use(|v| {
-            live.insert(v.0 as usize);
-        });
+        let (tr, tw) = term_phys_rw(func, &func.blocks[bi].term);
+        let mut live = RegMask(block_live_out.0 & !tw.0).union(tr);
         for ii in (0..n_insts).rev() {
             let inst = &func.blocks[bi].insts[ii];
-            let mut m = RegMask::NONE;
-            let mut defs = Vec::new();
-            inst.for_each_def(|d| defs.push(d.0 as usize));
-            for vi in live.iter() {
-                if !defs.contains(&vi)
-                    && let Some(&loc) = func.allocated.get(&VReg(vi as u32))
-                {
-                    m = m.union(loc.mask());
-                }
-            }
-            live_after_mask[ii] = m;
-            for d in defs {
-                live.remove(d);
-            }
-            inst.for_each_use(|u| {
-                live.insert(u.0 as usize);
-            });
+            let (r, w) = inst_phys_rw(func, inst);
+            live_after_mask[ii] = RegMask(live.0 & !w.0);
+            live = RegMask(live.0 & !w.0).union(r);
         }
 
         let old_insts = std::mem::take(&mut func.blocks[bi].insts);
         let mut new_insts = Vec::with_capacity(old_insts.len());
-        for (ii, inst) in old_insts.into_iter().enumerate() {
-            match inst {
-                VmirInst::Mov16 { dst, src } => {
-                    let dl = func.allocated[&dst];
-                    let sl = func.allocated[&src];
-                    let cross_gpr = matches!(
-                        (dl.gpr_bank(), sl.gpr_bank()),
-                        (Some(RegBank::Main), Some(RegBank::Alt))
-                            | (Some(RegBank::Alt), Some(RegBank::Main))
-                    );
-                    if cross_gpr {
-                        // `push src` (in src's GPR bank) + `pop dst` (in dst's GPR bank):
-                        // 3 bytes, 25T, zero scratch registers clobbered, zero RAM!
-                        new_insts.push(VmirInst::Push16(src));
-                        new_insts.push(VmirInst::Pop16(dst));
-                        stats.cross_bank_moves_lowered += 1;
-                    } else {
-                        new_insts.push(inst);
+        let mut ii = 0usize;
+        while ii < old_insts.len() {
+            // Batch consecutive same-direction cross-bank `Mov16`s into `push s1; push s2; ...;
+            // pop d2; pop d1` so one `exx` transition serves the whole run instead of 2 per move.
+            if let VmirInst::Mov16 { dst, src } = old_insts[ii] {
+                let dl = func.allocated[&dst];
+                let sl = func.allocated[&src];
+                if let (Some(db), Some(sb)) = (dl.gpr_bank(), sl.gpr_bank())
+                    && matches!(
+                        (db, sb),
+                        (RegBank::Main, RegBank::Alt) | (RegBank::Alt, RegBank::Main)
+                    )
+                {
+                    let mut batch: Vec<(VReg, VReg, PhysLoc)> = vec![(dst, src, dl)];
+                    let mut next = ii + 1;
+                    while next < old_insts.len()
+                        && let VmirInst::Mov16 { dst: nd, src: ns } = old_insts[next]
+                    {
+                        let ndl = func.allocated[&nd];
+                        let nsl = func.allocated[&ns];
+                        if ndl.gpr_bank() == Some(db)
+                            && nsl.gpr_bank() == Some(sb)
+                            && !batch.iter().any(|&(_, _, pdl)| pdl == ndl)
+                        {
+                            batch.push((nd, ns, ndl));
+                            next += 1;
+                        } else {
+                            break;
+                        }
                     }
+                    for &(_, s, _) in &batch {
+                        new_insts.push(VmirInst::Push16(s));
+                    }
+                    for &(d, _, _) in batch.iter().rev() {
+                        new_insts.push(VmirInst::Pop16(d));
+                    }
+                    stats.cross_bank_moves_lowered += batch.len() as u32;
+                    ii = next;
+                    continue;
+                }
+            }
+            let inst = old_insts[ii].clone();
+            match inst {
+                VmirInst::Mov16 { .. } => {
+                    new_insts.push(inst);
                 }
                 VmirInst::Mov8 { dst, src } => {
                     let dl = func.allocated[&dst];
@@ -258,6 +273,7 @@ fn lower_cross_bank_moves(
                 }
                 _ => new_insts.push(inst),
             }
+            ii += 1;
         }
         func.blocks[bi].insts = new_insts;
     }
@@ -1276,4 +1292,125 @@ fn insert_lazy_switches(
 
     func.blocks.extend(trampolines);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lower_cross_bank_moves_uses_phys_liveness_after_elim() {
+        // Simulate post-allocation VMIR after `eliminate_redundant_moves` deleted `a_alias = Mov8(a_src)`:
+        // `a_alias` is still referenced in `Ret` (so VReg-level `VmirLiveness` would falsely treat
+        // `a_alias` / `RegMask::A` as live across the cross-bank `Mov8`), while `a_live` is
+        // overwritten right after the cross-bank copy so physical `A` is genuinely dead across it.
+        let mut f = VmirFunction::new(0, "phys_live", "phys_live");
+        let a_ghost = f.new_vreg(RegClass::Fixed8(PhysReg8::A));
+        let b_main = f.new_vreg(RegClass::Fixed8(PhysReg8::B));
+        let d_alt = f.new_vreg(RegClass::Fixed8(PhysReg8::DAlt));
+        f.entry_params.push((b_main, PhysLoc::Reg8(PhysReg8::B)));
+        f.allocated.insert(a_ghost, PhysLoc::Reg8(PhysReg8::A));
+        f.allocated.insert(b_main, PhysLoc::Reg8(PhysReg8::B));
+        f.allocated.insert(d_alt, PhysLoc::Reg8(PhysReg8::DAlt));
+        f.blocks.push(VmirBlock {
+            id: VBlockId(0),
+            label: None,
+            insts: vec![
+                VmirInst::Mov8 {
+                    dst: d_alt,
+                    src: b_main,
+                },
+                VmirInst::Const8 {
+                    dst: a_ghost,
+                    val: 0x42,
+                },
+            ],
+            term: VmirTerm::Ret {
+                cond: None,
+                vals: vec![(a_ghost, PhysLoc::Reg8(PhysReg8::A))],
+            },
+        });
+        let stats = run_shadow_mode_switching(&mut f, RegMask::SHADOW_ALL)
+            .expect("shadow mode switching should succeed");
+        assert_eq!(stats.cross_bank_moves_lowered, 1);
+        assert_eq!(
+            stats.ex_af_inserted, 0,
+            "physical `A` is dead across the cross-bank copy, so no `ex af, af'` should be emitted"
+        );
+        assert!(
+            !f.clobber_mask.intersects(RegMask::SHADOW_AF),
+            "must not clobber A' when A is dead"
+        );
+    }
+
+    #[test]
+    fn lower_cross_bank_moves_batches_consecutive_same_direction_mov16() {
+        let mut f = VmirFunction::new(0, "batch16", "batch16");
+        let bc_m = f.new_vreg(RegClass::Fixed16(PhysReg16::BC));
+        let de_m = f.new_vreg(RegClass::Fixed16(PhysReg16::DE));
+        let bc_a = f.new_vreg(RegClass::Fixed16(PhysReg16::BCAlt));
+        let de_a = f.new_vreg(RegClass::Fixed16(PhysReg16::DEAlt));
+        let hl_a = f.new_vreg(RegClass::Fixed16(PhysReg16::HLAlt));
+        let ret = f.new_vreg(RegClass::Fixed16(PhysReg16::HL));
+        f.entry_params.push((bc_m, PhysLoc::Reg16(PhysReg16::BC)));
+        f.entry_params.push((de_m, PhysLoc::Reg16(PhysReg16::DE)));
+        f.allocated.insert(bc_m, PhysLoc::Reg16(PhysReg16::BC));
+        f.allocated.insert(de_m, PhysLoc::Reg16(PhysReg16::DE));
+        f.allocated.insert(bc_a, PhysLoc::Reg16(PhysReg16::BCAlt));
+        f.allocated.insert(de_a, PhysLoc::Reg16(PhysReg16::DEAlt));
+        f.allocated.insert(hl_a, PhysLoc::Reg16(PhysReg16::HLAlt));
+        f.allocated.insert(ret, PhysLoc::Reg16(PhysReg16::HL));
+        f.blocks.push(VmirBlock {
+            id: VBlockId(0),
+            label: None,
+            insts: vec![
+                VmirInst::Mov16 {
+                    dst: bc_a,
+                    src: bc_m,
+                },
+                VmirInst::Mov16 {
+                    dst: de_a,
+                    src: de_m,
+                },
+                VmirInst::Const16 {
+                    dst: hl_a,
+                    val: SymExpr::Addr(0x1000),
+                },
+                VmirInst::Add16 {
+                    dst: hl_a,
+                    lhs: hl_a,
+                    rhs: bc_a,
+                },
+                VmirInst::Add16 {
+                    dst: hl_a,
+                    lhs: hl_a,
+                    rhs: de_a,
+                },
+                VmirInst::Mov16 {
+                    dst: ret,
+                    src: hl_a,
+                },
+            ],
+            term: VmirTerm::Ret {
+                cond: None,
+                vals: vec![(ret, PhysLoc::Reg16(PhysReg16::HL))],
+            },
+        });
+        let stats = run_shadow_mode_switching(&mut f, RegMask::SHADOW_ALL)
+            .expect("batched Mov16 lowering should succeed");
+        assert_eq!(stats.cross_bank_moves_lowered, 3);
+        // Two batched `Main -> Alt` copies share one `exx`, then one `Alt -> Main` copy uses one
+        // `exx` to return to Main (2 `exx` total instead of 4!).
+        assert_eq!(
+            stats.exx_inserted, 2,
+            "consecutive same-direction Mov16 copies should share a single `exx` transition"
+        );
+        // Verify LIFO stack order: Push16(bc_m), Push16(de_m), Exx, Pop16(de_a), Pop16(bc_a).
+        let insts = &f.blocks[0].insts;
+        assert!(matches!(insts[0], VmirInst::Push16(v) if v == bc_m));
+        assert!(matches!(insts[1], VmirInst::Push16(v) if v == de_m));
+        assert!(matches!(insts[2], VmirInst::Exx));
+        assert!(matches!(insts[3], VmirInst::Pop16(v) if v == de_a));
+        assert!(matches!(insts[4], VmirInst::Pop16(v) if v == bc_a));
+    }
 }

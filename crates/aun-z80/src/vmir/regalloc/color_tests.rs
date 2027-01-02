@@ -1591,4 +1591,101 @@ fn shadow_influenced_tracks_pure_main_vs_shadow_usage() {
     let br_stats = allocate_vregs(&mut a_bridge, &cfg).expect("alloc a_bridge");
     assert!(br_stats.shadow_influenced);
     assert!(br_stats.shadow_assigned > 0);
+
+    // 3. `ShadowScope::LoopsOnly` and `shadow_over_calls = false` both forbid shadow allocation
+    //    for this depth-0 call-crossing bridge while keeping allocation valid.
+    for (scope, over_calls) in [
+        (ShadowScope::LoopsOnly, true),
+        (ShadowScope::OuterOnly, true),
+        (ShadowScope::All, false),
+    ] {
+        let mut restricted = VmirFunction::new(2, "a_bridge_r", "a_bridge_r");
+        let pin = restricted.new_vreg(RegClass::Fixed8(PhysReg8::A));
+        let kept = restricted.new_vreg(RegClass::Any8);
+        let u1 = restricted.new_vreg(RegClass::Fixed8(PhysReg8::A));
+        let u2 = restricted.new_vreg(RegClass::Fixed8(PhysReg8::A));
+        let ret = restricted.new_vreg(RegClass::Fixed8(PhysReg8::A));
+        restricted
+            .entry_params
+            .push((pin, PhysLoc::Reg8(PhysReg8::A)));
+        restricted.blocks = vec![VmirBlock {
+            id: VBlockId(0),
+            label: None,
+            insts: vec![
+                VmirInst::Mov8 {
+                    dst: kept,
+                    src: pin,
+                },
+                VmirInst::Mov8 { dst: u1, src: kept },
+                VmirInst::Call {
+                    target: "leaf_a".into(),
+                    args: vec![(u1, PhysLoc::Reg8(PhysReg8::A))],
+                    rets: vec![],
+                    clobbers: RegMask::MAIN_CALLER_SAVED,
+                    caller_save: RegMask::NONE,
+                },
+                VmirInst::Mov8 { dst: u2, src: kept },
+                VmirInst::Call {
+                    target: "leaf_b".into(),
+                    args: vec![(u2, PhysLoc::Reg8(PhysReg8::A))],
+                    rets: vec![],
+                    clobbers: RegMask::MAIN_CALLER_SAVED,
+                    caller_save: RegMask::NONE,
+                },
+                VmirInst::Mov8 {
+                    dst: ret,
+                    src: kept,
+                },
+            ],
+            term: VmirTerm::Ret {
+                cond: None,
+                vals: vec![(ret, PhysLoc::Reg8(PhysReg8::A))],
+            },
+        }];
+        let mut rcfg = cfg;
+        rcfg.strategy.shadow_scope = scope;
+        rcfg.strategy.shadow_over_calls = over_calls;
+        let rstats = allocate_vregs(&mut restricted, &rcfg).expect("alloc restricted");
+        assert_eq!(
+            rstats.shadow_assigned, 0,
+            "scope={scope:?}, over_calls={over_calls} must block depth-0 call shadow"
+        );
+    }
+}
+
+#[test]
+fn raw_clobber_mask_preserves_caller_save_for_bank_plan() {
+    let mut f = VmirFunction::new(0, "raw_clob", "raw_clob");
+    let v = f.new_vreg(RegClass::Any8);
+    let ret = f.new_vreg(RegClass::Fixed8(PhysReg8::A));
+    f.entry_params.push((v, PhysLoc::Reg8(PhysReg8::B)));
+    f.blocks.push(VmirBlock {
+        id: VBlockId(0),
+        label: None,
+        insts: vec![
+            VmirInst::Call {
+                target: "callee".into(),
+                args: vec![],
+                rets: vec![],
+                clobbers: RegMask(RegMask::MAIN_CALLER_SAVED.0 & !RegMask::BC.0),
+                caller_save: RegMask::BC,
+            },
+            VmirInst::Mov8 { dst: ret, src: v },
+        ],
+        term: VmirTerm::Ret {
+            cond: None,
+            vals: vec![(ret, PhysLoc::Reg8(PhysReg8::A))],
+        },
+    });
+    let vcfg = VmirCfg::build(&f);
+    let liveness = VmirLiveness::compute(&f, &vcfg);
+    let graph = InterferenceGraph::build(&f, &vcfg, &liveness);
+    assert!(
+        !graph.clobber_mask[v.0 as usize].intersects(RegMask::BC),
+        "BC is saved by caller_save, so clobber_mask excludes BC"
+    );
+    assert!(
+        graph.raw_clobber_mask[v.0 as usize].contains(RegMask::MAIN_CALLER_SAVED),
+        "raw_clobber_mask must still retain BC so BankPlan recognizes call-clobbered values"
+    );
 }

@@ -648,7 +648,7 @@ pub fn main() {
 
     // A3: arg setup loads E before computing A (no `ld d, a; ld a, (...); ld e, a; ld a, d`).
     assert!(
-        !fade.contains("ld a, d"),
+        !fade.contains("ld e, a\n        ld a, d") && !fade.contains("ld d, a\n        ld a, ("),
         "issue #714 A3: fade_in should not round-trip byte arg through D:\n{fade}"
     );
     // A4: C survives `call scale`, so no `ld a, c; push af ... pop af; ld c, a`.
@@ -685,7 +685,9 @@ pub fn main() {
         },
     )
     .unwrap();
-    assert_code_size(&bin_out, 284); // was 279
+    // `fade_in` trades +4 B to keep `pal_rb`/`pal_g`/`rb`/`step` in Alt regs across the depth-2
+    // nested loop with zero inner-loop RAM reloads and zero `IX` save/restore.
+    assert_code_size(&bin_out, 288);
     let bin_asm = &bin_out.asm_listing;
     let bin_fade = bin_asm
         .split("\nfade_in:\n")
