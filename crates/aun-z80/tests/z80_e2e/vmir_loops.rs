@@ -459,3 +459,120 @@ fn competing_pointers_and_parked_values_keep_their_meaning() {
     hits.iter().for_each(|&h| mix(h));
     assert_runs(src, hash);
 }
+
+/// The step of a column sits in a register of the other bank or in memory until the loop starts,
+/// and every pass only adds it to a cursor that stays in `HL`.
+#[test]
+fn a_column_loop_fetches_its_step_once() {
+    let src = r#"
+static MASKS: [u8; 8] = [128u8, 64u8, 32u8, 16u8, 8u8, 4u8, 2u8, 1u8];
+
+#[inline(never)]
+fn slope(off: u16, mask: u8, dx: u8, dy: u8, step: u16) {
+    unsafe { mem_write_u8(off, (mask +% dx) +% (dy +% (step as| u8))); }
+}
+
+#[inline(never)]
+fn line(x0_in: u8, y0_in: u8, x1_in: u8, y1_in: u8, style: u8) {
+    let mut x0: u8 = x0_in;
+    let mut y0: u8 = y0_in;
+    let mut x1: u8 = x1_in;
+    let mut y1: u8 = y1_in;
+    if x1 < x0 {
+        let tx: u8 = x0;
+        x0 = x1;
+        x1 = tx;
+        let ty: u8 = y0;
+        y0 = y1;
+        y1 = ty;
+    }
+    let dx: u8 = x1 -% x0;
+    let off0: u16 = (0xD000u16 +% ((y0 as u16) << 5u16)) +% ((x0 >> 3u8) as u16);
+    let step: u16 = if y1 >= y0 { 32u16 } else { 0xFFE0u16 };
+    let dy: u8 = if y1 >= y0 { y1 -% y0 } else { y0 -% y1 };
+    let mask: u8 = MASKS[x0 & 7u8];
+    if dx == 0u8 {
+        let mut off: u16 = off0;
+        let mut cnt: u8 = dy +% 1u8;
+        if (style & 0x80u8) == 0u8 {
+            for _i in 0u8..cnt {
+                unsafe { mem_write_u8(off, mask); }
+                off = off +% step;
+            }
+        } else {
+            let phase: u8 = if (style & 0x40u8) != 0u8 { 4u8 } else { 0u8 };
+            while cnt != 0u8 {
+                if (cnt & 4u8) == phase {
+                    unsafe { mem_write_u8(off, mask); }
+                }
+                off = off +% step;
+                cnt = cnt -% 1u8;
+            }
+        }
+        return;
+    }
+    if (style & 0x80u8) == 0u8 {
+        slope(off0, mask, dx, dy, step);
+    } else {
+        slope(off0, mask, dy, dx, step);
+    }
+}
+
+pub fn main() {
+    line(9u8, 2u8, 9u8, 20u8, 0u8);
+    line(18u8, 30u8, 18u8, 5u8, 0x80u8);
+    line(27u8, 3u8, 27u8, 33u8, 0xC0u8);
+    line(200u8, 40u8, 100u8, 50u8, 0u8);
+}
+"#;
+    // The same picture, drawn here.
+    let mut buf = [0u8; 2048];
+    for y in 2..=20 {
+        buf[y * 32 + 1] = 0x40;
+    }
+    for i in 0..26usize {
+        if (26 - i) & 4 == 0 {
+            buf[(30 - i) * 32 + 2] = 0x20;
+        }
+    }
+    for i in 0..31usize {
+        if (31 - i) & 4 != 0 {
+            buf[(3 + i) * 32 + 3] = 0x10;
+        }
+    }
+    buf[50 * 32 + 12] = 8u8.wrapping_add(100).wrapping_add(10).wrapping_add(0xFF);
+
+    let prog = aun_front::compile_str(0, src).expect("front");
+    for no_shadow_regs in [false, true] {
+        let opts = CompileOptions {
+            vmir_only: true,
+            no_shadow_regs,
+            ..CompileOptions::release()
+        };
+        let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("z80");
+        let asm = &out.asm_listing;
+        let body = &asm[asm.find("\nline:").expect("line")..];
+        let body = &body[..body.find("\nmain:").unwrap_or(body.len())];
+        let end = body.find("djnz ").expect("countdown");
+        let label = body[end + 5..].lines().next().unwrap().trim();
+        let start = body.find(&format!("\n{label}:")).expect("loop head");
+        let solid = &body[start..end];
+        assert!(
+            solid.contains("add hl, ") && !solid.contains("push") && !solid.contains("(__aun_ram"),
+            "no_shadow_regs={no_shadow_regs}:\n{solid}"
+        );
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        cpu.call(&mut hal, out.symbols["main"], 0, 5_000_000);
+        for (i, &b) in buf.iter().enumerate() {
+            let (x, y) = (i % 32, i / 32);
+            assert_eq!(
+                cpu.ram[0xD000 + i],
+                b,
+                "x={x} y={y} no_shadow_regs={no_shadow_regs}"
+            );
+        }
+    }
+}

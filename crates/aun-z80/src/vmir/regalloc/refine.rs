@@ -47,6 +47,7 @@ pub(super) fn refine_allocated(func: &mut VmirFunction, vcfg: &VmirCfg) -> bool 
         changed |= load_through_pointer(func, bi, out);
         changed |= step_to_absolute(func, bi, out);
         changed |= operand_from_memory(func, bi, out, flags_end_here, false);
+        changed |= memory_first(func, bi, out, flags_end_here);
         if flags_end_here {
             changed |= test_through_carry(func, bi, out);
         }
@@ -63,6 +64,7 @@ pub(super) fn refine_promoted(func: &mut VmirFunction, vcfg: &VmirCfg) -> bool {
     for (bi, out) in live_out.into_iter().enumerate() {
         let flags_end_here = flags.dead_into_successors(vcfg, bi);
         changed |= operand_from_memory(func, bi, out, flags_end_here, true);
+        changed |= memory_first(func, bi, out, flags_end_here);
     }
     if changed {
         drop_dead_writes(func, vcfg);
@@ -634,17 +636,7 @@ fn operand_from_memory(
     spills_settled: bool,
 ) -> bool {
     let live = live_after(func, bi, live_out);
-    let only_equality_follows = flags_end_here
-        && matches!(
-            func.blocks[bi].term,
-            VmirTerm::CondJump {
-                cond: Cond::Z | Cond::NZ,
-                ..
-            } | VmirTerm::Ret {
-                cond: Some(Cond::Z | Cond::NZ),
-                ..
-            }
-        );
+    let only_equality_follows = flags_end_here && only_tests_equality(&func.blocks[bi].term);
     let mut changed = false;
     let mut ii = 0;
     // Replaced instructions become `Nop`, so positions stay valid until the end.
@@ -782,6 +774,109 @@ fn operand_from_memory(
         insts[at + 1] = VmirInst::Nop;
         if let VmirInst::Alu8 { rhs, .. } = &mut insts[jj] {
             *rhs = VOp8::Ind { base, disp: 0 };
+        }
+        changed = true;
+    }
+    if changed {
+        func.blocks[bi]
+            .insts
+            .retain(|i| !matches!(i, VmirInst::Nop));
+    }
+    changed
+}
+
+fn only_tests_equality(term: &VmirTerm) -> bool {
+    matches!(
+        term,
+        VmirTerm::CondJump {
+            cond: Cond::Z | Cond::NZ,
+            ..
+        } | VmirTerm::Ret {
+            cond: Some(Cond::Z | Cond::NZ),
+            ..
+        }
+    )
+}
+
+/// `ld a,r; ld hl,nn; xor (hl)` is `ld a,(nn); xor r`, which needs no pointer.
+fn memory_first(
+    func: &mut VmirFunction,
+    bi: usize,
+    live_out: RegMask,
+    flags_end_here: bool,
+) -> bool {
+    let only_equality_follows = flags_end_here && only_tests_equality(&func.blocks[bi].term);
+    let live = live_after(func, bi, live_out);
+    let mut changed = false;
+    for (jj, &(after, volatile)) in live.iter().enumerate().skip(2) {
+        let insts = &func.blocks[bi].insts;
+        let VmirInst::Alu8 {
+            op,
+            lhs,
+            rhs: VOp8::Ind { base, disp: 0 },
+            ..
+        } = insts[jj]
+        else {
+            continue;
+        };
+        let commutes = match op {
+            AluOp8::Add | AluOp8::Adc | AluOp8::And | AluOp8::Or | AluOp8::Xor => true,
+            AluOp8::Cp => {
+                only_equality_follows && jj + 1 == insts.len() && !after.intersects(A.mask())
+            }
+            _ => false,
+        };
+        let (copy, pointer) = match (&insts[jj - 2], &insts[jj - 1]) {
+            (c @ VmirInst::Mov8 { .. }, p) | (p, c @ VmirInst::Mov8 { .. }) => (c, p),
+            _ => continue,
+        };
+        let VmirInst::Mov8 { dst, src } = *copy else {
+            continue;
+        };
+        let loc = |v: VReg| func.allocated.get(&v).copied();
+        let plain = PhysReg8::ALL_MAIN_GPR
+            .iter()
+            .any(|&r| loc(src) == Some(PhysLoc::Reg8(r)));
+        let (address, load) = match pointer {
+            VmirInst::Const16 { dst, val } => (
+                *dst,
+                VmirInst::LoadMem8 {
+                    dst: lhs,
+                    addr: val.clone(),
+                },
+            ),
+            &VmirInst::FrameAddr { dst, slot, offset } => (
+                dst,
+                VmirInst::LoadFrame8 {
+                    dst: lhs,
+                    slot,
+                    offset,
+                },
+            ),
+            _ => continue,
+        };
+        let Some(pair) = loc(address).map(PhysLoc::mask) else {
+            continue;
+        };
+        // The register must not be a half of the pointer that was loaded before the copy.
+        let overwritten = matches!(insts[jj - 1], VmirInst::Mov8 { .. })
+            && loc(src).is_some_and(|r| pair.intersects(r.mask()));
+        if volatile
+            || !commutes
+            || !plain
+            || overwritten
+            || loc(dst) != Some(A)
+            || loc(lhs) != Some(A)
+            || loc(address) != loc(base)
+            || after.intersects(pair)
+        {
+            continue;
+        }
+        let insts = &mut func.blocks[bi].insts;
+        insts[jj - 2] = VmirInst::Nop;
+        insts[jj - 1] = load;
+        if let VmirInst::Alu8 { rhs, .. } = &mut insts[jj] {
+            *rhs = VOp8::VReg(src);
         }
         changed = true;
     }
