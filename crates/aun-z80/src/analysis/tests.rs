@@ -70,8 +70,8 @@ fn target_reserved_regs_iy_disables_iy_promotion() {
         .iter()
         .position(|f| f.name == "sum_two")
         .unwrap();
-    assert!(an.fns[idx].iy_bb_ptrs.is_empty());
-    assert!(an.fns[idx].iy_stepped_slot.is_none());
+    let code = an.vmir_fns[&prog.functions[idx].id].clobber_mask;
+    assert!(!code.intersects(RegMask::IY), "{code:?}");
 
     let conflict = r#"
         target bad : z80 {
@@ -185,12 +185,6 @@ fn issue251_disjoint_loops_reuse_iy_stepped_slots() {
         "expected disjoint loops to reuse IX: primary={:?}, extras={:?}",
         an.fns[idx].ix_local_slot,
         an.fns[idx].ix_extra_local_slots
-    );
-    assert!(
-        an.fns[idx].iy_stepped_slot.is_some() && !an.fns[idx].iy_extra_stepped_slots.is_empty(),
-        "expected disjoint loops to reuse IY via iy_extra_stepped_slots: primary={:?}, extras={:?}",
-        an.fns[idx].iy_stepped_slot,
-        an.fns[idx].iy_extra_stepped_slots
     );
     let out = crate::compile_z80_with_options(&raw_prog, &[], crate::CompileOptions::release())
         .expect("release compile should succeed");
@@ -411,7 +405,7 @@ fn issues401_402_404_405_ir_and_z80_fixes() {
 }
 
 #[test]
-fn issue976_static_base_broadened_cost_model_and_beats_tiny_local_loop() {
+fn issue976_counter_updates_stay_in_memory() {
     let src = r#"
         struct State {
             phase: u8,
@@ -459,8 +453,6 @@ fn issue976_static_base_broadened_cost_model_and_beats_tiny_local_loop() {
             r +% (w as u8)
         }
 
-        // Heavy RMW static-struct update where `ix_static_base` (`inc/dec/set (ix+d)`) beats even
-        // zero-spill direct-address main-bank VMIR on code size.
         #[inline(never)]
         pub fn update_state_heavy_rmw(mode: u8, delta: u8) -> u8 {
             let mut sum: u8 = 0;
@@ -485,31 +477,6 @@ fn issue976_static_base_broadened_cost_model_and_beats_tiny_local_loop() {
         }
     "#;
     let raw_prog = aun_front::compile_str(0, src).expect("front #976");
-    let prep = aun_ir::pipeline::prepare(
-        &raw_prog,
-        aun_ir::TargetArch::Z80,
-        &aun_ir::pipeline::PrepareOptions::from_checks(
-            true, false, false, false, false, false, false,
-        ),
-    );
-    let mut prog = prep.as_program().clone();
-    crate::loop_opt::optimize_z80_program(&mut prog, true);
-    let an = ProgramAnalysis::analyze(&prog);
-    let idx = prog
-        .functions
-        .iter()
-        .position(|f| f.name == "update_state")
-        .expect("update_state");
-    assert!(
-        an.fns[idx].ix_static_base.is_some(),
-        "issue #976: expected broadened ix_static_base to claim IX over tiny 0-disp loop (ix_local_slot={:?})",
-        an.fns[idx].ix_local_slot
-    );
-    assert!(
-        an.fns[idx].ix_local_slot.is_none(),
-        "issue #976: tiny 0-disp ix_local_slot should yield to function-wide ix_static_base"
-    );
-
     let out = crate::compile_z80_with_options(&raw_prog, &[], crate::CompileOptions::release())
         .expect("release compile #976");
     let fn_asm = out
@@ -530,102 +497,4 @@ fn issue976_static_base_broadened_cost_model_and_beats_tiny_local_loop() {
             "issue #987: 1-byte RMW should fold to `{op} (mem)`:\n{fn_asm}"
         );
     }
-}
-
-#[test]
-fn issue987_detect_ix_static_base_accounts_for_ix_in_reg_callees_and_size_sat_dec() {
-    // 1. Caller invoking an `ix_in_reg` callee multiple times must pay +4B/call in `detect_ix_static_base`
-    //    and avoid promoting a marginal static base.
-    // 2. Under `goal = "size"`, saturating `x -| 1u8` decrements outline cleanly on direct addresses
-    //    (`ld hl, abs; call __aun_out_*`, 6B) and must penalize `ix_static_base` (-4B each).
-    let src = r#"
-        struct Buf { a: u8, b: u8, c: u8, d: u8 }
-        struct St { t0: u8, t1: u8, t2: u8, t3: u8, f0: u8, f1: u8, f2: u8, f3: u8 }
-        static mut G_BUF: Buf;
-        static mut G_BUF2: Buf;
-        static mut G_ST: St;
-
-        #[inline(never)]
-        fn touch_buf(p: &mut Buf, v: u8) -> u8 {
-            p.a = v;
-            p.b = v +% 1u8;
-            p.c = p.a +% p.b;
-            p.d = p.c +% 2u8;
-            p.d
-        }
-
-        #[inline(never)]
-        pub fn caller_with_ix_callees(x: u8, y: u8) -> u8 {
-            let mut acc: u8 = touch_buf(&mut G_BUF, x);
-            G_ST.f0 = 1u8;
-            G_ST.f1 = y;
-            acc = acc +% touch_buf(&mut G_BUF2, y);
-            G_ST.f2 = 2u8;
-            G_ST.f3 = x;
-            acc = acc +% touch_buf(&mut G_BUF, acc);
-            G_ST.t0 = 3u8;
-            G_ST.t1 = 4u8;
-            acc +% G_ST.t0 +% G_ST.t1
-        }
-
-        #[inline(never)]
-        pub fn size_sat_dec_fn() -> u8 {
-            G_ST.t0 = G_ST.t0 -| 1u8;
-            G_ST.t1 = G_ST.t1 -| 1u8;
-            G_ST.t2 = G_ST.t2 -| 1u8;
-            G_ST.t3 = G_ST.t3 -| 1u8;
-            G_ST.f0 = 1u8;
-            G_ST.f1 = 2u8;
-            G_ST.f2 = 3u8;
-            G_ST.t0 +% G_ST.t1 +% G_ST.t2 +% G_ST.t3
-        }
-
-        pub fn main() -> u8 {
-            caller_with_ix_callees(3u8, 5u8) +% size_sat_dec_fn()
-        }
-    "#;
-    let mut raw_prog = aun_front::compile_str(0, src).expect("front #987");
-    raw_prog.opt_goal = OptGoal::Size;
-    let prep = aun_ir::pipeline::prepare(
-        &raw_prog,
-        aun_ir::TargetArch::Z80,
-        &aun_ir::pipeline::PrepareOptions::from_checks(
-            true, false, false, false, false, false, false,
-        ),
-    );
-    let mut prog = prep.as_program().clone();
-    crate::loop_opt::optimize_z80_program(&mut prog, true);
-    let an = ProgramAnalysis::analyze(&prog);
-
-    let tb_idx = prog
-        .functions
-        .iter()
-        .position(|f| f.name == "touch_buf")
-        .expect("touch_buf");
-    assert!(
-        an.fns[tb_idx].ix_in_reg,
-        "expected touch_buf to use ix_in_reg ABI"
-    );
-
-    let caller_idx = prog
-        .functions
-        .iter()
-        .position(|f| f.name == "caller_with_ix_callees")
-        .expect("caller_with_ix_callees");
-    assert!(
-        an.fns[caller_idx].ix_static_base.is_none(),
-        "issue #987: caller with 3 ix_in_reg call sites must not over-fire ix_static_base: {:?}",
-        an.fns[caller_idx].ix_static_base
-    );
-
-    let sat_idx = prog
-        .functions
-        .iter()
-        .position(|f| f.name == "size_sat_dec_fn")
-        .expect("size_sat_dec_fn");
-    assert!(
-        an.fns[sat_idx].ix_static_base.is_none(),
-        "issue #987: goal=size saturating decrement function must not over-fire ix_static_base: {:?}",
-        an.fns[sat_idx].ix_static_base
-    );
 }

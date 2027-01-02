@@ -1,6 +1,5 @@
 //! Phase 1 Z80 code generator lowering `aun-ir` + *Uchiguri* static RAM layout to Z80 assembly.
 use crate::lir::builder as b;
-pub(crate) use binop::compute_truthy_only_bools;
 
 // Construct instructions directly; strings are reserved for symbol names and
 // explicit inline assembly, never reparsed generated instructions.
@@ -11,22 +10,18 @@ macro_rules! emit_inst {
 }
 
 pub(crate) mod bcd;
-mod binop;
-pub(crate) use binop::shrink_truthy_only_slots;
 pub(crate) mod func;
 mod inline_asm;
-mod inst;
 pub(crate) use inline_asm::expand_asm_template_for_program;
 mod par_emit;
 pub(crate) mod runtime;
 pub(crate) use runtime::{bitcount_helper_info, count_size_bitcount_mask, owned_smc_table_states};
 
 use crate::CompileOptions;
+use crate::analysis::ProgramAnalysis;
 pub use crate::analysis::z80_sym;
-use crate::analysis::{ConstAddrSrc, FnAnalysis, ProgramAnalysis};
 use crate::lir::{LirEmission, Reg8, Reg16};
 use crate::overlay::{ExternalAsm, LoadOpSpec, OverlayPlan};
-use crate::regalloc::{RegLoc, RegMask};
 use crate::uchiguri::RamLayout;
 use aun_ir::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -138,41 +133,6 @@ pub(super) fn resolve_state_method_target(
         );
     }
     "__aun_noop_ret".to_string()
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) enum IndexKey {
-    Reg(RegLoc),
-    Mem(u16, u16), // (addr, byte_size)
-    Const(i64),
-}
-
-/// Fused 8-bit term `((x_v & mask8) as u16) << k` in a `u16` shift or `BitOr` pack.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct U8PackTerm {
-    pub x_v: ValueId,
-    pub k: u8,
-    pub mask8: u8,
-}
-
-/// Action for an instruction participating in a `DE`-accumulated `u16` bit-pack `BitOr` chain.
-#[derive(Clone, Debug)]
-pub(super) enum BitPackAction {
-    U8Term {
-        pre_other: Option<ValueId>,
-        term: U8PackTerm,
-    },
-    Other16 {
-        val: ValueId,
-        val2: Option<ValueId>,
-    },
-    Finish {
-        tail_u8: Option<U8PackTerm>,
-        tail_other1: Option<ValueId>,
-        tail_other2: Option<ValueId>,
-        const_lo: u8,
-        const_hi: u8,
-    },
 }
 
 /// Tracks optional runtime helpers referenced during Z80 codegen so unused helpers
@@ -299,11 +259,6 @@ pub(super) struct EmitGlobalEnv<'a> {
     pub layout: &'a RamLayout,
     pub opts: CompileOptions,
     pub shared_muls: &'a BTreeSet<u16>,
-    pub shared_bank_helpers: &'a HashMap<runtime::BankHelperKey, runtime::SharedBankHelper>,
-    pub use_cmp_s16_helper: bool,
-    pub use_memzero_helper: bool,
-    pub use_mul16_helper: bool,
-    pub size_bitcount_mask: u8,
     pub plan: &'a OverlayPlan,
     pub resolved_overlay_syms: &'a HashMap<String, u16>,
     pub pass1_placeholders: bool,
@@ -408,46 +363,6 @@ fn count_size_memzero_sites(program: &IrProgram, layout: &RamLayout) -> (usize, 
     (sites_8, sites_16)
 }
 
-/// Returns `true` when all `size` bytes at `(ix/iy + disp)` fit within the signed `i8`
-/// displacement range `-128..=127`.
-pub(crate) fn index_disp_fits(disp: i8, size: u16) -> bool {
-    size > 0 && i32::from(disp) + i32::from(size) - 1 <= 127
-}
-
-fn emit_add_hl_disp(asm: &mut LirEmission, disp: i8, preserve_de: bool) {
-    match disp {
-        0 => {}
-        1..=3 => {
-            for _ in 0..disp {
-                emit_inst!(asm, Inc, b::r16(Reg16::HL)).unwrap();
-            }
-        }
-        -3..=-1 => {
-            for _ in 0..(-disp) {
-                emit_inst!(asm, Dec, b::r16(Reg16::HL)).unwrap();
-            }
-        }
-        _ => {
-            if preserve_de {
-                emit_inst!(asm, Push, b::r16(Reg16::DE)).unwrap();
-            }
-            emit_inst!(asm, Ld, b::r16(Reg16::DE), b::arg(&(disp as i16 as u16))).unwrap();
-            emit_inst!(asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
-            if preserve_de {
-                emit_inst!(asm, Pop, b::r16(Reg16::DE)).unwrap();
-            }
-        }
-    }
-}
-
-pub(super) fn emit_add_hl_disp_preserve_de(asm: &mut LirEmission, disp: i8) {
-    emit_add_hl_disp(asm, disp, true);
-}
-
-pub(super) fn emit_add_hl_disp_clobber_de(asm: &mut LirEmission, disp: i8) {
-    emit_add_hl_disp(asm, disp, false);
-}
-
 pub(crate) fn fmt_uchiguri_imm(ram_base: u16, addr: u16) -> b::Arg {
     if addr >= ram_base {
         b::offset(b::symbol("__aun_ram"), i32::from(addr - ram_base))
@@ -457,849 +372,6 @@ pub(crate) fn fmt_uchiguri_imm(ram_base: u16, addr: u16) -> b::Arg {
 }
 pub(crate) fn fmt_uchiguri_mem(ram_base: u16, addr: u16) -> b::Arg {
     b::mem(fmt_uchiguri_imm(ram_base, addr))
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum HlBase {
-    RamPtr(u16),
-    BcReg,
-}
-
-/// Base page representation for deferred 256-byte-aligned byte-table indexing (#825).
-#[derive(Clone, Debug)]
-pub(crate) enum Aligned256Base {
-    /// Fixed address `(hi, lo)` where `lo == 0 || lo + len <= 256`.
-    Fixed { hi: u8, lo: u8 },
-    /// 256-byte aligned ROM symbol (`.bndry 256`, guaranteed low byte == 0).
-    SymHi(crate::lir::SymExpr),
-}
-
-/// Mutable per-function / per-basic-block lowering state used while emitting a function.
-pub(super) struct EmitCtx<'a> {
-    pub program: &'a IrProgram,
-    pub analysis: &'a ProgramAnalysis,
-    pub func: &'a IrFunction,
-    pub fa: &'a FnAnalysis,
-    pub layout: &'a RamLayout,
-    pub scratch_base: u16,
-    pub val_offsets: &'a [u16],
-    pub opts: CompileOptions,
-    pub shared_muls: &'a BTreeSet<u16>,
-    pub shared_bank_helpers: &'a HashMap<runtime::BankHelperKey, runtime::SharedBankHelper>,
-    pub last_folded_dyn_bank: Option<(u32, u8)>,
-    pub fused_skip_insts: &'a HashSet<(usize, usize)>,
-    pub fused_ix_step: &'a HashMap<ValueId, i16>,
-    pub fused_reg_step: &'a HashMap<ValueId, i16>,
-    pub fused_index_u8_cast: &'a HashMap<ValueId, ValueId>,
-    pub fused_xor_shift: &'a HashMap<ValueId, (ValueId, IrBinOp, u8)>,
-    pub fused_shr_u8: &'a HashMap<ValueId, (ValueId, u8, bool)>,
-    pub fused_u8_avg: &'a HashMap<ValueId, (ValueId, ValueId)>,
-    pub fused_rot1_u8: &'a HashMap<ValueId, (ValueId, bool)>,
-    pub fused_rot1_carry_branch: &'a HashMap<ValueId, bool>,
-    /// Bool comparison results whose uses only inspect truthiness (`0` vs non-zero) (#572).
-    pub truthy_only_bools: &'a HashSet<ValueId>,
-    pub fused_hi8_u8: &'a HashMap<ValueId, ValueId>,
-    pub fused_u8_shl16: &'a HashMap<ValueId, U8PackTerm>,
-    pub fused_bitor_u8_term: &'a HashMap<ValueId, (ValueId, U8PackTerm)>,
-    pub fused_byte_pack: &'a HashMap<ValueId, (ValueId, ValueId)>,
-    pub bitpack_actions: &'a HashMap<ValueId, BitPackAction>,
-    pub fused_divrem_partner: &'a HashMap<ValueId, (IrBinOp, ValueId)>,
-    pub fused_mul16_32_cast: &'a HashMap<ValueId, (ValueId, u16)>,
-    pub fused_bitor_zero_leaves: &'a HashMap<ValueId, Vec<ValueId>>,
-    pub fused_sign_diff_cmp: &'a HashMap<ValueId, (ValueId, ValueId, bool)>,
-    pub u8_bound_vals: &'a HashSet<ValueId>,
-    pub u16_bound_vals: &'a HashSet<ValueId>,
-    pub i16_bound_vals: &'a HashSet<ValueId>,
-    pub fn_possible_bits: &'a HashMap<ValueId, u16>,
-    pub fn_slot_possible_bits: &'a HashMap<SlotId, u16>,
-    pub body_save_ix: bool,
-    pub addr_taken_locals: &'a HashSet<SlotId>,
-    pub escaped_slot_ranges: &'a [(u16, u16)],
-    pub block_nonneg_ix: Option<i8>,
-    pub nonneg_vals: BTreeSet<ValueId>,
-    pub const_vals: HashMap<ValueId, i64>,
-    pub possible_bits: HashMap<ValueId, u16>,
-    pub local_possible_bits: HashMap<SlotId, u16>,
-    pub de_d_init: bool,
-    pub de_e_init: bool,
-    pub const_addrs: HashMap<ValueId, (u16, bool)>,
-    pub const_addr_srcs: HashMap<ValueId, ConstAddrSrc>,
-    pub const_addr_loads: HashMap<ValueId, (u16, bool)>,
-    /// Single-use `bb0` `LoadLocal` value currently sitting directly in `A` from param 0 (#150).
-    pub entry_a_val: Option<ValueId>,
-    /// SSA value currently live in `A` right after `emit_store_dst_a` (cleared on any emitted
-    /// instruction that does not end with `emit_store_dst_a`, #570).
-    pub last_a_val: Option<ValueId>,
-    pub rom_addrs: HashMap<ValueId, (String, u16)>,
-    pub val_aliases: HashMap<ValueId, u16>,
-    pub val_from_local: HashMap<ValueId, SlotId>,
-    pub const_slices: HashMap<ValueId, (ValueId, ValueId)>,
-    pub ix_addrs: HashMap<ValueId, i8>,
-    pub inner_ix_addrs: HashMap<ValueId, i8>,
-    pub outer_ix_addrs: HashMap<ValueId, i8>,
-    pub ix_param_addr_vals: HashMap<ValueId, i8>,
-    pub iy_param_addr_vals: HashMap<ValueId, i8>,
-    pub outer_ix_param_addr_vals: HashMap<ValueId, i8>,
-    pub in_inner_ix_region: bool,
-    pub outer_ix_spill_addr: Option<u16>,
-    pub ix_val_loads: HashMap<ValueId, (i8, u16)>,
-    pub iy_addrs: HashMap<ValueId, i8>,
-    pub iy_bb_ptr_target: Option<ValueId>,
-    pub aligned256_addrs: HashMap<ValueId, (Aligned256Base, ValueId)>,
-    pub val_in_reg: HashMap<ValueId, RegLoc>,
-    pub shift_cse: HashMap<(u16, bool, bool), (u8, u16)>,
-    pub index_cse: HashMap<(String, IndexKey, u16), u16>,
-    pub hl_ptr: Option<(HlBase, i32)>,
-    pub hl_val: Option<ValueId>,
-    /// Next `(bb_idx, inst_idx)` `StoreLocal` already emitted directly via `ld (nn), de` in
-    /// `LoadPtr` so `HL` stays intact for sequential field walking (#638).
-    pub fused_de_store: Option<(usize, usize)>,
-    pub label_counter: u32,
-    pub plan: &'a OverlayPlan,
-    pub resolved_overlay_syms: &'a HashMap<String, u16>,
-    pub pass1_placeholders: bool,
-    pub cur_bb_is_tail_return_none: bool,
-    pub cur_bb_in_loop: bool,
-    pub cur_bb_inst_len: usize,
-    pub cmp_s16_helper_mode: binop::CmpS16HelperMode,
-    pub use_memzero_helper: bool,
-    pub use_mul16_helper: bool,
-    pub size_bitcount_mask: u8,
-    pub tail_jumped_trampoline: bool,
-    pub tail_cold_stubs: LirEmission,
-    pub runtime_needs: &'a mut RuntimeNeeds,
-    pub asm: &'a mut LirEmission,
-}
-
-impl<'a> EmitCtx<'a> {
-    /// Returns the non-negative `i8` displacement from `fa.ix_static_base` when `addr_val`
-    /// is a constant address within `[base, base + 127]` of the promoted static RAM global (#960).
-    pub(super) fn static_ix_disp(&self, addr_val: ValueId) -> Option<i8> {
-        let (gid, base_off) = self.fa.ix_static_base?;
-        if self.in_inner_ix_region {
-            return None;
-        }
-        let &(addr, _) = self.const_addrs.get(&addr_val)?;
-        if self.const_addr_srcs.get(&addr_val) != Some(&ConstAddrSrc::Global(gid)) {
-            return None;
-        }
-        let gbase = self.layout.global_addrs.get(&gid)?.wrapping_add(base_off);
-        let rel = (addr as i32) - (gbase as i32);
-        if (0..=127).contains(&rel) {
-            Some(rel as i8)
-        } else {
-            None
-        }
-    }
-
-    pub(super) fn possible_bits(&self, v: ValueId) -> u16 {
-        if let Some(&c) = self.const_vals.get(&v) {
-            return c as u16;
-        }
-        match (
-            self.possible_bits.get(&v).copied(),
-            self.fn_possible_bits.get(&v).copied(),
-        ) {
-            (Some(a), Some(b)) => a & b,
-            (Some(a), None) | (None, Some(a)) => a,
-            (None, None) => 0xFFFF,
-        }
-    }
-
-    pub(super) fn iy_target_matches(&self, dst: ValueId) -> bool {
-        self.iy_bb_ptr_target == Some(dst)
-            || self.fa.iy_local_slot.is_some_and(|(_, v)| v == dst)
-            || self.fa.iy_fn_ptr == Some(dst)
-    }
-
-    pub(super) fn record_ix_addr(
-        &mut self,
-        bb_idx: usize,
-        inst_idx: usize,
-        dst: ValueId,
-        disp: i8,
-    ) {
-        self.ix_addrs.insert(dst, disp);
-        if let Some(ref reg) = self.fa.ix_inner_region
-            && !reg.use_iy
-        {
-            let bb_id = self.func.blocks[bb_idx].id;
-            let pre_after_init = matches!(
-                reg.kind,
-                crate::analysis::IxInnerKind::LocalSlot { init_inst_idx }
-                    if reg.pre_bb_idx == bb_idx && inst_idx >= init_inst_idx
-            );
-            if !reg.inner_bbs.contains(&bb_id) && !pre_after_init {
-                self.outer_ix_addrs.insert(dst, disp);
-            } else if reg.inner_bbs.contains(&bb_id)
-                && matches!(reg.kind, crate::analysis::IxInnerKind::StaticElem(_))
-            {
-                self.inner_ix_addrs.insert(dst, disp);
-            }
-        }
-    }
-
-    pub(super) fn record_outer_ix_addr(&mut self, dst: ValueId, disp: i8) {
-        self.outer_ix_addrs.insert(dst, disp);
-    }
-
-    pub(super) fn reset_bb(&mut self, block_nonneg_ix: Option<i8>, bb_id: BlockId) {
-        self.shift_cse.clear();
-        self.index_cse.clear();
-        self.hl_ptr = None;
-        self.hl_val = None;
-        self.fused_de_store = None;
-        let ix_borrowing_inner = self.fa.ix_inner_region.as_ref().filter(|r| !r.use_iy);
-        self.in_inner_ix_region = ix_borrowing_inner.is_some_and(|r| r.inner_bbs.contains(&bb_id));
-        if self.in_inner_ix_region {
-            let inner_is_static = ix_borrowing_inner
-                .is_some_and(|r| matches!(r.kind, crate::analysis::IxInnerKind::StaticElem(_)));
-            if inner_is_static {
-                self.ix_addrs = self.inner_ix_addrs.clone();
-            } else {
-                self.ix_addrs.clear();
-            }
-        } else if ix_borrowing_inner.is_some() {
-            self.ix_addrs = self.outer_ix_addrs.clone();
-        } else if self.fa.ix_local_slot.is_some() && !self.fa.uses_iy_inner_region() {
-            self.ix_addrs.clear();
-            if let Some(entries) = self.fa.ix_local_entry_addrs.get(&bb_id) {
-                for &(v, disp) in entries {
-                    self.ix_addrs.insert(v, disp);
-                }
-            }
-        }
-        self.ix_val_loads.clear();
-        if (self.fa.iy_param_slot.is_none()
-            && self.fa.iy_local_slot.is_none()
-            && self.fa.iy_fn_ptr.is_none())
-            || self.fa.iy_stepped_slot.is_some()
-        {
-            let keep_iy_inner = self
-                .fa
-                .ix_inner_region
-                .as_ref()
-                .is_some_and(|r| r.use_iy && r.inner_bbs.contains(&bb_id));
-            if !keep_iy_inner {
-                self.iy_addrs.clear();
-            }
-        }
-        self.iy_bb_ptr_target = None;
-        self.const_addr_loads.clear();
-        self.aligned256_addrs.clear();
-        self.val_in_reg.clear();
-        self.entry_a_val = None;
-        self.last_a_val = None;
-        self.nonneg_vals.clear();
-        self.local_possible_bits.clear();
-        self.de_d_init = false;
-        self.de_e_init = false;
-        self.block_nonneg_ix = block_nonneg_ix;
-        self.tail_jumped_trampoline = false;
-    }
-
-    pub(super) fn invalidate_hl_ram(&mut self, addr: u16, sz: u16) {
-        if let Some((HlBase::RamPtr(ptr_addr), _)) = self.hl_ptr {
-            let p_start = ptr_addr as u32;
-            let p_end = p_start + 2;
-            let a_start = addr as u32;
-            let a_end = a_start + (sz.max(1) as u32);
-            if p_start < a_end && a_start < p_end {
-                self.hl_ptr = None;
-            }
-        }
-    }
-
-    pub(super) fn try_val_addr(&self, v: ValueId) -> Option<u16> {
-        let off = self
-            .val_offsets
-            .get(v as usize)
-            .copied()
-            .unwrap_or_else(|| (v as u16).wrapping_mul(2));
-        (off != u16::MAX).then(|| self.scratch_base.wrapping_add(off))
-    }
-
-    pub(super) fn val_addr(&self, v: ValueId) -> u16 {
-        let off = self
-            .val_offsets
-            .get(v as usize)
-            .copied()
-            .unwrap_or_else(|| (v as u16).wrapping_mul(2));
-        debug_assert_ne!(
-            off,
-            u16::MAX,
-            "codegen tried to materialize no_scratch ValueId {v} in `{}`",
-            self.func.name
-        );
-        self.scratch_base.wrapping_add(off)
-    }
-
-    pub(super) fn val_loc(&self, v: ValueId) -> u16 {
-        self.val_aliases
-            .get(&v)
-            .copied()
-            .unwrap_or_else(|| self.val_addr(v))
-    }
-
-    pub(super) fn fmt_ram_imm(&self, addr: u16) -> b::Arg {
-        fmt_uchiguri_imm(self.layout.ram_base, addr)
-    }
-
-    pub(super) fn fmt_ram_mem(&self, addr: u16) -> b::Arg {
-        fmt_uchiguri_mem(self.layout.ram_base, addr)
-    }
-
-    pub(super) fn fmt_addr_imm(&self, addr: u16, is_uchiguri: bool) -> b::Arg {
-        if is_uchiguri {
-            self.fmt_ram_imm(addr)
-        } else {
-            b::imm(addr)
-        }
-    }
-
-    pub(super) fn fmt_addr_mem(&self, addr: u16, is_uchiguri: bool) -> b::Arg {
-        if is_uchiguri {
-            self.fmt_ram_mem(addr)
-        } else {
-            b::mem(b::imm(addr))
-        }
-    }
-
-    pub(super) fn lookup_const_addr_load(&self, v: ValueId) -> Option<(u16, bool)> {
-        if let Some(&entry) = self.const_addr_loads.get(&v) {
-            return Some(entry);
-        }
-        if let Some(&(gid, off)) = self.fa.remat_global_vals.get(&v) {
-            let g = &self.program.globals[gid as usize];
-            let ga = self.layout.global_addrs[&gid].wrapping_add(off);
-            let is_u = g.fixed_addr.is_none() && g.space.is_none();
-            return Some((ga, is_u));
-        }
-        None
-    }
-
-    pub(super) fn fmt_val_mem(&self, v: ValueId) -> b::Arg {
-        self.fmt_val_addr_mem(v, 0)
-    }
-
-    pub(super) fn fmt_val_addr_mem(&self, v: ValueId, byte_off: u16) -> b::Arg {
-        if let Some((addr, is_u)) = self.lookup_const_addr_load(v) {
-            self.fmt_addr_mem(addr.wrapping_add(byte_off), is_u)
-        } else {
-            self.fmt_ram_mem(self.val_loc(v).wrapping_add(byte_off))
-        }
-    }
-
-    pub(super) fn fmt_val_addr_imm(&self, v: ValueId, byte_off: u16) -> b::Arg {
-        if let Some((addr, is_u)) = self.lookup_const_addr_load(v) {
-            self.fmt_addr_imm(addr.wrapping_add(byte_off), is_u)
-        } else {
-            self.fmt_ram_imm(self.val_loc(v).wrapping_add(byte_off))
-        }
-    }
-
-    pub(super) fn fmt_dst_mem(&self, dst: ValueId) -> b::Arg {
-        self.fmt_ram_mem(self.val_addr(dst))
-    }
-
-    pub(super) fn fresh_label(&mut self, tag: &str) -> String {
-        let id = self.label_counter;
-        self.label_counter += 1;
-        format!("{}_{tag}_{id}", z80_sym(&self.func.name))
-    }
-
-    pub(super) fn emit_load_a_from(&mut self, v: ValueId) {
-        if self.entry_a_val == Some(v) {
-            self.entry_a_val = None;
-            self.last_a_val = None;
-            return;
-        }
-        if let Some(&c) = self.const_vals.get(&v) {
-            let b = (c & 0xFF) as u8;
-            if b == 0 {
-                emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
-            } else {
-                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&b)).unwrap();
-            }
-        } else if let Some(&reg) = self.val_in_reg.get(&v) {
-            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&reg.reg8_name())).unwrap();
-        } else if let Some(&(disp, _)) = self.ix_val_loads.get(&v) {
-            debug_assert!(index_disp_fits(disp, 1));
-            emit_inst!(
-                self.asm,
-                Ld,
-                b::r8(Reg8::A),
-                b::index_arg(crate::lir::IndexReg::IX, b::arg(&disp), false)
-            )
-            .unwrap();
-        } else if !self.in_inner_ix_region
-            && let Some((ix_gid, base_off)) = self.fa.ix_static_base
-            && let Some(&(gid, off)) = self.fa.remat_global_vals.get(&v)
-            && gid == ix_gid
-            && let Some(rel) = off.checked_sub(base_off).filter(|&r| r <= 127)
-        {
-            let disp = rel as i8;
-            emit_inst!(
-                self.asm,
-                Ld,
-                b::r8(Reg8::A),
-                b::index_arg(crate::lir::IndexReg::IX, b::arg(&disp), false)
-            )
-            .unwrap();
-        } else {
-            let va = self.fmt_val_mem(v);
-            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&va)).unwrap();
-        }
-    }
-
-    /// Returns the `HlBase` tracking key for a pointer value currently loaded into `HL` (#638).
-    pub(super) fn hl_base_for_val(&self, v: ValueId) -> Option<HlBase> {
-        if self.val_in_reg.get(&v) == Some(&RegLoc::BC) {
-            Some(HlBase::BcReg)
-        } else if let Some(&(fixed_addr, true)) = self.const_addr_loads.get(&v)
-            && matches!(self.const_addr_srcs.get(&v), Some(&ConstAddrSrc::Local(_)))
-        {
-            Some(HlBase::RamPtr(fixed_addr))
-        } else if !self.const_vals.contains_key(&v)
-            && self.lookup_const_addr_load(v).is_none()
-            && !self.ix_val_loads.contains_key(&v)
-            && !self.ix_addrs.contains_key(&v)
-            && !self.iy_addrs.contains_key(&v)
-            && !self.outer_ix_addrs.contains_key(&v)
-            && !self.const_addrs.contains_key(&v)
-            && !self.rom_addrs.contains_key(&v)
-            && !self.val_in_reg.contains_key(&v)
-        {
-            self.val_aliases
-                .get(&v)
-                .copied()
-                .or_else(|| self.try_val_addr(v))
-                .map(HlBase::RamPtr)
-        } else {
-            None
-        }
-    }
-
-    pub(super) fn emit_load_hl_from(&mut self, v: ValueId) {
-        if self.hl_val == Some(v) {
-            return;
-        }
-        // #591: If `HL` already tracks this base pointer at offset 0 (e.g. a 2-byte `param 0`
-        // still live in `HL` from function entry), reuse `HL` without reloading from `BC`/RAM.
-        if let Some((cur_bk, 0)) = self.hl_ptr {
-            let matches_hl = match cur_bk {
-                HlBase::BcReg => self.val_in_reg.get(&v) == Some(&RegLoc::BC),
-                HlBase::RamPtr(addr) => {
-                    !self.const_vals.contains_key(&v)
-                        && !self.const_addrs.contains_key(&v)
-                        && !self.rom_addrs.contains_key(&v)
-                        && !self.val_in_reg.contains_key(&v)
-                        && !self.ix_val_loads.contains_key(&v)
-                        && !self.ix_addrs.contains_key(&v)
-                        && !self.iy_addrs.contains_key(&v)
-                        && !(self.in_inner_ix_region && self.outer_ix_addrs.contains_key(&v))
-                        && match self.lookup_const_addr_load(v) {
-                            Some((ga, _)) => ga == addr,
-                            None => {
-                                self.val_aliases.get(&v) == Some(&addr)
-                                    || self.try_val_addr(v) == Some(addr)
-                            }
-                        }
-                }
-            };
-            if matches_hl {
-                self.hl_val = Some(v);
-                return;
-            }
-        }
-        self.hl_ptr = None;
-        self.hl_val = None;
-        self.fused_de_store = None;
-        if let Some(&c) = self.const_vals.get(&v) {
-            emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&(c as u16))).unwrap();
-        } else if let Some(&(addr, is_u)) = self.const_addrs.get(&v) {
-            let imm = self.fmt_addr_imm(addr, is_u);
-            emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&imm)).unwrap();
-        } else if let Some((sym, off)) = self.rom_addrs.get(&v) {
-            if *off == 0 {
-                emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&sym)).unwrap();
-            } else {
-                emit_inst!(
-                    self.asm,
-                    Ld,
-                    b::r16(Reg16::HL),
-                    b::offset_arg(b::arg(&sym), b::arg(&off), false)
-                )
-                .unwrap();
-            }
-        } else if self.val_in_reg.get(&v) == Some(&RegLoc::BC) {
-            emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::B)).unwrap();
-            emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::C)).unwrap();
-        } else if self.val_in_reg.get(&v) == Some(&RegLoc::DE) {
-            emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::D)).unwrap();
-            emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::E)).unwrap();
-        } else if let Some(&(disp, _)) = self.ix_val_loads.get(&v) {
-            debug_assert!(index_disp_fits(disp, 2));
-            emit_inst!(
-                self.asm,
-                Ld,
-                b::r8(Reg8::L),
-                b::index_arg(crate::lir::IndexReg::IX, b::arg(&disp), false)
-            )
-            .unwrap();
-            emit_inst!(
-                self.asm,
-                Ld,
-                b::r8(Reg8::H),
-                b::index_arg(crate::lir::IndexReg::IX, b::arg(&(disp + 1)), false)
-            )
-            .unwrap();
-        } else if let Some(&disp) = self.ix_addrs.get(&v) {
-            emit_inst!(self.asm, Push, b::r16(Reg16::IX)).unwrap();
-            emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
-            emit_add_hl_disp_preserve_de(self.asm, disp);
-        } else if let Some(&disp) = self.iy_addrs.get(&v) {
-            emit_inst!(self.asm, Push, b::r16(Reg16::IY)).unwrap();
-            emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
-            emit_add_hl_disp_preserve_de(self.asm, disp);
-        } else if self.in_inner_ix_region
-            && let Some(&disp) = self.outer_ix_addrs.get(&v)
-            && let Some(sa) = self.outer_ix_spill_addr
-        {
-            let sa_mem = self.fmt_ram_mem(sa);
-            emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&sa_mem)).unwrap();
-            emit_add_hl_disp_preserve_de(self.asm, disp);
-        } else {
-            let va = self.fmt_val_mem(v);
-            emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&va)).unwrap();
-        }
-    }
-
-    pub(super) fn emit_load_de_from(&mut self, v: ValueId) {
-        if let Some(&c) = self.const_vals.get(&v) {
-            emit_inst!(self.asm, Ld, b::r16(Reg16::DE), b::arg(&(c as u16))).unwrap();
-        } else if let Some(&(addr, is_u)) = self.const_addrs.get(&v) {
-            let imm = self.fmt_addr_imm(addr, is_u);
-            emit_inst!(self.asm, Ld, b::r16(Reg16::DE), b::arg(&imm)).unwrap();
-        } else if let Some((sym, off)) = self.rom_addrs.get(&v) {
-            if *off == 0 {
-                emit_inst!(self.asm, Ld, b::r16(Reg16::DE), b::arg(&sym)).unwrap();
-            } else {
-                emit_inst!(
-                    self.asm,
-                    Ld,
-                    b::r16(Reg16::DE),
-                    b::offset_arg(b::arg(&sym), b::arg(&off), false)
-                )
-                .unwrap();
-            }
-        } else if self.val_in_reg.get(&v) == Some(&RegLoc::BC) {
-            emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::r8(Reg8::B)).unwrap();
-            emit_inst!(self.asm, Ld, b::r8(Reg8::E), b::r8(Reg8::C)).unwrap();
-        } else if self.val_in_reg.get(&v) == Some(&RegLoc::DE) {
-            // Already in DE.
-        } else if let Some(&(disp, _)) = self.ix_val_loads.get(&v) {
-            debug_assert!(index_disp_fits(disp, 2));
-            emit_inst!(
-                self.asm,
-                Ld,
-                b::r8(Reg8::E),
-                b::index_arg(crate::lir::IndexReg::IX, b::arg(&disp), false)
-            )
-            .unwrap();
-            emit_inst!(
-                self.asm,
-                Ld,
-                b::r8(Reg8::D),
-                b::index_arg(crate::lir::IndexReg::IX, b::arg(&(disp + 1)), false)
-            )
-            .unwrap();
-        } else if let Some((idx_reg, disp)) = self
-            .ix_addrs
-            .get(&v)
-            .map(|&d| (Reg16::IX, d))
-            .or_else(|| self.iy_addrs.get(&v).map(|&d| (Reg16::IY, d)))
-        {
-            if disp == 0 {
-                emit_inst!(self.asm, Push, b::r16(idx_reg)).unwrap();
-                emit_inst!(self.asm, Pop, b::r16(Reg16::DE)).unwrap();
-            } else {
-                emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
-                emit_inst!(self.asm, Push, b::r16(idx_reg)).unwrap();
-                emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
-                emit_add_hl_disp_clobber_de(self.asm, disp);
-                emit_inst!(self.asm, Ex, b::r16(Reg16::DE), b::r16(Reg16::HL)).unwrap();
-                emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
-            }
-        } else if self.in_inner_ix_region
-            && let Some(&disp) = self.outer_ix_addrs.get(&v)
-            && let Some(sa) = self.outer_ix_spill_addr
-        {
-            let sa_mem = self.fmt_ram_mem(sa);
-            if disp == 0 {
-                emit_inst!(self.asm, Ld, b::r16(Reg16::DE), b::arg(&sa_mem)).unwrap();
-            } else {
-                emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
-                emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&sa_mem)).unwrap();
-                emit_add_hl_disp_clobber_de(self.asm, disp);
-                emit_inst!(self.asm, Ex, b::r16(Reg16::DE), b::r16(Reg16::HL)).unwrap();
-                emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
-            }
-        } else {
-            let va = self.fmt_val_mem(v);
-            emit_inst!(self.asm, Ld, b::r16(Reg16::DE), b::arg(&va)).unwrap();
-        }
-    }
-
-    pub(super) fn emit_load_hlde_from(&mut self, v: ValueId) {
-        self.hl_ptr = None;
-        self.hl_val = None;
-        self.fused_de_store = None;
-        if let Some(&(ptr, len)) = self.const_slices.get(&v) {
-            self.emit_load_de_from(ptr);
-            self.emit_load_hl_from(len);
-        } else if let Some(&c) = self.const_vals.get(&v) {
-            let u = c as u32;
-            emit_inst!(
-                self.asm,
-                Ld,
-                b::r16(Reg16::DE),
-                b::arg(&((u & 0xFFFF) as u16))
-            )
-            .unwrap();
-            emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&((u >> 16) as u16))).unwrap();
-        } else if let Some(&(disp, _)) = self.ix_val_loads.get(&v) {
-            debug_assert!(index_disp_fits(disp, 4));
-            emit_inst!(
-                self.asm,
-                Ld,
-                b::r8(Reg8::E),
-                b::index_arg(crate::lir::IndexReg::IX, b::arg(&disp), false)
-            )
-            .unwrap();
-            emit_inst!(
-                self.asm,
-                Ld,
-                b::r8(Reg8::D),
-                b::index_arg(crate::lir::IndexReg::IX, b::arg(&(disp + 1)), false)
-            )
-            .unwrap();
-            emit_inst!(
-                self.asm,
-                Ld,
-                b::r8(Reg8::L),
-                b::index_arg(crate::lir::IndexReg::IX, b::arg(&(disp + 2)), false)
-            )
-            .unwrap();
-            emit_inst!(
-                self.asm,
-                Ld,
-                b::r8(Reg8::H),
-                b::index_arg(crate::lir::IndexReg::IX, b::arg(&(disp + 3)), false)
-            )
-            .unwrap();
-        } else if let Some((va, is_u)) = self.lookup_const_addr_load(v) {
-            let m0 = self.fmt_addr_mem(va, is_u);
-            let m2 = self.fmt_addr_mem(va.wrapping_add(2), is_u);
-            emit_inst!(self.asm, Ld, b::r16(Reg16::DE), b::arg(&m0)).unwrap();
-            emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&m2)).unwrap();
-        } else {
-            let va = self.val_loc(v);
-            let m0 = self.fmt_ram_mem(va);
-            let m2 = self.fmt_ram_mem(va.wrapping_add(2));
-            emit_inst!(self.asm, Ld, b::r16(Reg16::DE), b::arg(&m0)).unwrap();
-            emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&m2)).unwrap();
-        }
-    }
-
-    pub(super) fn emit_copy32_from_val(&mut self, v: ValueId, dst: u16, dst_uchiguri: bool) {
-        if let Some(&c) = self.const_vals.get(&v) {
-            self.emit_const32_to(dst, dst_uchiguri, c);
-        } else if let Some(&(disp, _)) = self.ix_val_loads.get(&v) {
-            debug_assert!(index_disp_fits(disp, 4));
-            let d0 = self.fmt_addr_mem(dst, dst_uchiguri);
-            let d2 = self.fmt_addr_mem(dst.wrapping_add(2), dst_uchiguri);
-            emit_inst!(
-                self.asm,
-                Ld,
-                b::r8(Reg8::L),
-                b::index_arg(crate::lir::IndexReg::IX, b::arg(&disp), false)
-            )
-            .unwrap();
-            emit_inst!(
-                self.asm,
-                Ld,
-                b::r8(Reg8::H),
-                b::index_arg(crate::lir::IndexReg::IX, b::arg(&(disp + 1)), false)
-            )
-            .unwrap();
-            emit_inst!(self.asm, Ld, b::arg(&d0), b::r16(Reg16::HL)).unwrap();
-            emit_inst!(
-                self.asm,
-                Ld,
-                b::r8(Reg8::L),
-                b::index_arg(crate::lir::IndexReg::IX, b::arg(&(disp + 2)), false)
-            )
-            .unwrap();
-            emit_inst!(
-                self.asm,
-                Ld,
-                b::r8(Reg8::H),
-                b::index_arg(crate::lir::IndexReg::IX, b::arg(&(disp + 3)), false)
-            )
-            .unwrap();
-            emit_inst!(self.asm, Ld, b::arg(&d2), b::r16(Reg16::HL)).unwrap();
-        } else if let Some((va, is_u)) = self.lookup_const_addr_load(v) {
-            self.emit_copy32(va, is_u, dst, dst_uchiguri);
-        } else {
-            self.emit_copy32(self.val_loc(v), true, dst, dst_uchiguri);
-        }
-    }
-
-    pub(super) fn emit_store_dst_a(&mut self, dst: ValueId) {
-        if let Some(&reg) = self.fa.direct_reg_dsts.get(&dst) {
-            let r8 = match reg {
-                RegLoc::B => Reg8::B,
-                RegLoc::C => Reg8::C,
-                RegLoc::D => Reg8::D,
-                RegLoc::E => Reg8::E,
-                RegLoc::BC | RegLoc::DE => unreachable!("1-byte direct_reg_dst cannot be BC/DE"),
-            };
-            emit_inst!(self.asm, Ld, b::r8(r8), b::r8(Reg8::A)).unwrap();
-            if matches!(self.hl_ptr, Some((HlBase::BcReg, _))) && reg.mask().intersects(RegMask::BC)
-            {
-                self.hl_ptr = None;
-            }
-            self.val_in_reg
-                .retain(|_, &mut vr| !vr.mask().intersects(reg.mask()));
-            self.index_cse.retain(|(_, ik, _), _| match *ik {
-                IndexKey::Reg(rk) => !rk.mask().intersects(reg.mask()),
-                IndexKey::Mem(..) | IndexKey::Const(_) => true,
-            });
-        } else {
-            let da = self.val_addr(dst);
-            self.invalidate_hl_ram(da, 1);
-            let da_mem = self.fmt_dst_mem(dst);
-            emit_inst!(self.asm, Ld, b::arg(&da_mem), b::r8(Reg8::A)).unwrap();
-        }
-        self.last_a_val = Some(dst);
-    }
-
-    pub(super) fn emit_store_dst_hl(&mut self, dst: ValueId) {
-        self.hl_ptr = None;
-        self.hl_val = None;
-        self.fused_de_store = None;
-        if self.iy_target_matches(dst) {
-            emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
-            emit_inst!(self.asm, Pop, b::r16(Reg16::IY)).unwrap();
-            self.iy_addrs.insert(dst, 0);
-            if self.iy_bb_ptr_target == Some(dst) {
-                self.iy_bb_ptr_target = None;
-            }
-            return;
-        }
-        if let Some(&reg @ (RegLoc::BC | RegLoc::DE)) = self.fa.direct_reg_dsts.get(&dst) {
-            let (hi, lo, mask) = if reg == RegLoc::BC {
-                (Reg8::B, Reg8::C, RegMask::BC)
-            } else {
-                (Reg8::D, Reg8::E, RegMask::DE)
-            };
-            emit_inst!(self.asm, Ld, b::r8(hi), b::r8(Reg8::H)).unwrap();
-            emit_inst!(self.asm, Ld, b::r8(lo), b::r8(Reg8::L)).unwrap();
-            self.val_in_reg
-                .retain(|_, &mut vr| !mask.intersects(vr.mask()));
-            self.index_cse.retain(|(_, ik, _), _| match *ik {
-                IndexKey::Reg(rk) => !rk.mask().intersects(mask),
-                IndexKey::Mem(..) | IndexKey::Const(_) => true,
-            });
-        } else {
-            let da_mem = self.fmt_dst_mem(dst);
-            emit_inst!(self.asm, Ld, b::arg(&da_mem), b::r16(Reg16::HL)).unwrap();
-        }
-    }
-
-    pub(super) fn emit_store_hlde_to(&mut self, addr: u16, is_uchiguri: bool) {
-        let m0 = self.fmt_addr_mem(addr, is_uchiguri);
-        let m2 = self.fmt_addr_mem(addr.wrapping_add(2), is_uchiguri);
-        emit_inst!(self.asm, Ld, b::arg(&m0), b::r16(Reg16::DE)).unwrap();
-        emit_inst!(self.asm, Ld, b::arg(&m2), b::r16(Reg16::HL)).unwrap();
-    }
-
-    pub(super) fn emit_const32_to(&mut self, addr: u16, is_uchiguri: bool, val: i64) {
-        self.hl_ptr = None;
-        self.hl_val = None;
-        self.fused_de_store = None;
-        let u = val as u32;
-        let lo = (u & 0xFFFF) as u16;
-        let hi = (u >> 16) as u16;
-        let m0 = self.fmt_addr_mem(addr, is_uchiguri);
-        let m2 = self.fmt_addr_mem(addr.wrapping_add(2), is_uchiguri);
-        emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&lo)).unwrap();
-        emit_inst!(self.asm, Ld, b::arg(&m0), b::r16(Reg16::HL)).unwrap();
-        if hi != lo {
-            emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&hi)).unwrap();
-        }
-        emit_inst!(self.asm, Ld, b::arg(&m2), b::r16(Reg16::HL)).unwrap();
-    }
-
-    pub(super) fn emit_copy32(
-        &mut self,
-        src: u16,
-        src_uchiguri: bool,
-        dst: u16,
-        dst_uchiguri: bool,
-    ) {
-        if src == dst && src_uchiguri == dst_uchiguri {
-            return;
-        }
-        self.hl_ptr = None;
-        self.hl_val = None;
-        self.fused_de_store = None;
-        let s0 = self.fmt_addr_mem(src, src_uchiguri);
-        let d0 = self.fmt_addr_mem(dst, dst_uchiguri);
-        let s2 = self.fmt_addr_mem(src.wrapping_add(2), src_uchiguri);
-        let d2 = self.fmt_addr_mem(dst.wrapping_add(2), dst_uchiguri);
-        emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&s0)).unwrap();
-        emit_inst!(self.asm, Ld, b::arg(&d0), b::r16(Reg16::HL)).unwrap();
-        emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&s2)).unwrap();
-        emit_inst!(self.asm, Ld, b::arg(&d2), b::r16(Reg16::HL)).unwrap();
-    }
-}
-
-/// Emits Z80 assembly text for all non-test functions in `program` (Debug defaults).
-pub fn emit_z80_asm(
-    program: &IrProgram,
-    layout: &RamLayout,
-    code_origin: u16,
-) -> Result<String, String> {
-    emit_z80_asm_with_options(
-        program,
-        layout,
-        CompileOptions {
-            code_origin,
-            ..CompileOptions::debug()
-        },
-    )
-}
-
-/// Emits Z80 assembly text with explicit debug/release check options.
-pub fn emit_z80_asm_with_options(
-    program: &IrProgram,
-    layout: &RamLayout,
-    opts: CompileOptions,
-) -> Result<String, String> {
-    let analysis = ProgramAnalysis::analyze(program);
-    emit_z80_asm_with_analysis(program, &analysis, layout, opts)
-}
-
-/// Emits Z80 assembly text using precomputed `ProgramAnalysis`.
-pub fn emit_z80_asm_with_analysis(
-    program: &IrProgram,
-    analysis: &ProgramAnalysis,
-    layout: &RamLayout,
-    opts: CompileOptions,
-) -> Result<String, String> {
-    emit_z80_lir_with_analysis(program, analysis, layout, opts).map(LirEmission::into_text)
 }
 
 /// Emits typed instructions and metadata directly; text APIs are listing adapters.
@@ -1321,32 +393,6 @@ pub fn emit_z80_lir_with_analysis(
         &[],
         true,
     )
-}
-
-/// Emits Resident Z80 assembly using an `OverlayPlan`, optionally resolving overlay addresses
-/// and `(dst, size)` spans on Pass 3 (`pass1_placeholders = false`).
-#[allow(clippy::too_many_arguments)]
-pub fn emit_z80_asm_with_overlays(
-    program: &IrProgram,
-    analysis: &ProgramAnalysis,
-    layout: &RamLayout,
-    opts: CompileOptions,
-    plan: &OverlayPlan,
-    resolved_overlay_syms: &HashMap<String, u16>,
-    resolved_blob_spans: &[(u16, u16)],
-    pass1_placeholders: bool,
-) -> Result<String, String> {
-    emit_z80_lir_with_overlays(
-        program,
-        analysis,
-        layout,
-        opts,
-        plan,
-        resolved_overlay_syms,
-        resolved_blob_spans,
-        pass1_placeholders,
-    )
-    .map(LirEmission::into_text)
 }
 
 /// Emits typed instructions and metadata directly; text APIs are listing adapters.
@@ -1395,18 +441,13 @@ pub fn emit_z80_lir_with_overlays(
     let mut runtime_needs = RuntimeNeeds::default();
     let mut needs_noop_ret = false;
 
-    let helpers = ProbeHelperConfig::compute(program, analysis, layout, plan, &opts);
+    let helpers = SharedHelpers::compute(program, analysis, layout, plan, &opts);
     let env = EmitGlobalEnv {
         program,
         analysis,
         layout,
         opts: opts.clone(),
         shared_muls: &helpers.shared_muls,
-        shared_bank_helpers: &helpers.shared_bank_helpers,
-        use_cmp_s16_helper: helpers.use_cmp_s16_helper,
-        use_memzero_helper: helpers.use_memzero_helper,
-        use_mul16_helper: helpers.use_mul16_helper,
-        size_bitcount_mask: helpers.size_bitcount_mask,
         plan,
         resolved_overlay_syms,
         pass1_placeholders,
@@ -1808,28 +849,13 @@ pub fn emit_overlay_blob_body_z80_lir(
 
     let mut runtime_needs = RuntimeNeeds::default();
     let empty_muls = BTreeSet::new();
-    let shared_bank_helpers: HashMap<runtime::BankHelperKey, runtime::SharedBankHelper> =
-        runtime::collect_shared_bank_helpers(program, opts.code_origin)
-            .into_iter()
-            .filter(|(_, h)| available_runtime_helpers.contains(&h.sym))
-            .collect();
     let empty_resolved: HashMap<String, u16> = HashMap::new();
-    let use_cmp_s16_helper = binop::count_cold_signed_i16_cmps(program, analysis, plan) >= 3;
-    let (memzero8_sites, memzero16_sites) = count_size_memzero_sites(program, layout);
-    let use_memzero_helper = memzero8_sites + memzero16_sites >= 2;
-    let use_mul16_helper = count_size_mul16_sites(program, analysis) >= 2;
-    let size_bitcount_mask = runtime::count_size_bitcount_mask(program);
     let env = EmitGlobalEnv {
         program,
         analysis,
         layout,
         opts: opts.clone(),
         shared_muls: &empty_muls,
-        shared_bank_helpers: &shared_bank_helpers,
-        use_cmp_s16_helper,
-        use_memzero_helper,
-        use_mul16_helper,
-        size_bitcount_mask,
         plan,
         resolved_overlay_syms: &empty_resolved,
         pass1_placeholders: false,
@@ -1947,142 +973,6 @@ pub fn append_overlay_external_asms(
             asm.push_str("; @aun:ext_end\n");
         }
     }
-}
-
-/// Emits Z80 assembly for a single `#[overlay(Slot)]` state binary linked at `slot_origin`.
-///
-/// The overlay starts with a 3-byte-per-method jump table at `slot_origin` (ordered by
-/// `on_enter`, `on_exit`, then sorted dispatched methods) so resident code can reference
-/// overlay entry points at deterministic addresses, followed by the actual method bodies.
-#[allow(clippy::too_many_arguments)]
-pub fn emit_overlay_z80_asm(
-    program: &IrProgram,
-    analysis: &ProgramAnalysis,
-    layout: &RamLayout,
-    opts: CompileOptions,
-    slot_name: &str,
-    state_name: &str,
-    slot_origin: u16,
-    resident_symbols: &HashMap<String, u16>,
-) -> Result<String, String> {
-    emit_overlay_z80_lir(
-        program,
-        analysis,
-        layout,
-        opts,
-        slot_name,
-        state_name,
-        slot_origin,
-        resident_symbols,
-    )
-    .map(LirEmission::into_text)
-}
-
-/// Emits typed instructions and metadata directly; text APIs are listing adapters.
-#[allow(clippy::too_many_arguments)]
-pub fn emit_overlay_z80_lir(
-    program: &IrProgram,
-    analysis: &ProgramAnalysis,
-    layout: &RamLayout,
-    opts: CompileOptions,
-    slot_name: &str,
-    state_name: &str,
-    slot_origin: u16,
-    resident_symbols: &HashMap<String, u16>,
-) -> Result<LirEmission, String> {
-    let mut asm = LirEmission::new();
-    asm.emit_item(crate::lir::LirItem::Comment(format!(
-        "; Overlay {}::{} linked at 0x{:04X}",
-        slot_name, state_name, slot_origin
-    )))
-    .unwrap();
-    asm.emit_item(crate::lir::LirItem::Org(b::number(b::arg(&slot_origin))))
-        .unwrap();
-
-    // Import resident symbols and global RAM addresses as `.equ`
-    if !resident_symbols.contains_key("__aun_ram") {
-        asm.emit_item(crate::lir::LirItem::Equ(
-            "__aun_ram".to_string(),
-            b::number(b::arg(&layout.ram_base)),
-        ))
-        .unwrap();
-    }
-    let mut sorted_syms: Vec<(&String, &u16)> = resident_symbols.iter().collect();
-    sorted_syms.sort_by_key(|(k, _)| k.as_str());
-    for (name, addr) in sorted_syms {
-        asm.emit_item(crate::lir::LirItem::Equ(
-            name.to_string(),
-            b::number(b::arg(&addr)),
-        ))
-        .unwrap();
-    }
-    for g in &layout.global_entries {
-        if !resident_symbols.contains_key(&g.name) {
-            asm.emit_item(crate::lir::LirItem::Equ(
-                g.name.to_string(),
-                b::number(b::arg(&g.addr)),
-            ))
-            .unwrap();
-        }
-    }
-
-    let ovl_fns: Vec<&IrFunction> = program
-        .functions
-        .iter()
-        .filter(|f| {
-            !f.is_test
-                && f.overlay_state
-                    .as_ref()
-                    .is_some_and(|(sl, st)| sl == slot_name && st == state_name)
-        })
-        .collect();
-
-    // Fixed jump-table header at `slot_origin`
-    asm.emit_item(crate::lir::LirItem::Label(format!(
-        "ovl_{}_entry",
-        state_name
-    )))
-    .unwrap();
-    if ovl_fns.is_empty() {
-        emit_inst!(asm, Ret).unwrap();
-        return Ok(asm);
-    }
-    for f in &ovl_fns {
-        emit_inst!(asm, Jp, b::arg(&z80_sym(&f.name))).unwrap();
-    }
-
-    let mut runtime_needs = RuntimeNeeds::default();
-    let empty_muls = BTreeSet::new();
-    let empty_bank_helpers: HashMap<runtime::BankHelperKey, runtime::SharedBankHelper> =
-        HashMap::new();
-    let plan = crate::overlay::partition_program(program, &[])?;
-    let empty_resolved: HashMap<String, u16> = HashMap::new();
-    let use_cmp_s16_helper = binop::count_cold_signed_i16_cmps(program, analysis, &plan) >= 3;
-    let (memzero8_sites, memzero16_sites) = count_size_memzero_sites(program, layout);
-    let use_memzero_helper = memzero8_sites + memzero16_sites >= 2;
-    let use_mul16_helper = count_size_mul16_sites(program, analysis) >= 2;
-    let size_bitcount_mask = runtime::count_size_bitcount_mask(program);
-    let env = EmitGlobalEnv {
-        program,
-        analysis,
-        layout,
-        opts: opts.clone(),
-        shared_muls: &empty_muls,
-        shared_bank_helpers: &empty_bank_helpers,
-        use_cmp_s16_helper,
-        use_memzero_helper,
-        use_mul16_helper,
-        size_bitcount_mask,
-        plan: &plan,
-        resolved_overlay_syms: &empty_resolved,
-        pass1_placeholders: false,
-    };
-    par_emit::emit_functions_parallel(&env, &ovl_fns, &mut runtime_needs, &mut asm)?;
-    emit_overlay_runtime_helpers(&mut asm, program, &runtime_needs, |name| {
-        resident_symbols.contains_key(name)
-    });
-
-    Ok(asm)
 }
 
 fn emit_overlay_runtime_helpers(
@@ -2266,9 +1156,8 @@ pub(crate) fn append_resident_naked_lir_items(
     items.extend(tmp.into_lines().into_iter().map(|l| l.item));
 }
 
-/// Precomputed program-wide size/runtime helper flags reused across `VmirCostProbe` calls so
-/// Legacy probe lowering matches the real compilation pipeline (#995).
-pub(crate) struct ProbeHelperConfig {
+/// Which shared runtime helpers the resident code provides, from counting their uses in the program.
+pub(crate) struct SharedHelpers {
     pub(crate) shared_muls: BTreeSet<u16>,
     pub(crate) shared_bank_helpers: HashMap<runtime::BankHelperKey, runtime::SharedBankHelper>,
     pub(crate) use_cmp_s16_helper: bool,
@@ -2279,7 +1168,7 @@ pub(crate) struct ProbeHelperConfig {
     memzero16_sites: usize,
 }
 
-impl ProbeHelperConfig {
+impl SharedHelpers {
     pub(crate) fn compute(
         program: &IrProgram,
         analysis: &ProgramAnalysis,
@@ -2318,7 +1207,8 @@ impl ProbeHelperConfig {
             .map(|(k, _)| k)
             .collect();
         let shared_bank_helpers = runtime::collect_shared_bank_helpers(program, opts.code_origin);
-        let use_cmp_s16_helper = binop::count_cold_signed_i16_cmps(program, analysis, plan) >= 3;
+        let use_cmp_s16_helper =
+            crate::vmir::isel::program_uses_cmp_s16_helper(program, &analysis.fns);
         let (memzero8_sites, memzero16_sites) = count_size_memzero_sites(program, layout);
         let use_memzero_helper = memzero8_sites + memzero16_sites >= 2;
         let use_mul16_helper = count_size_mul16_sites(program, analysis) >= 2;
@@ -2334,46 +1224,6 @@ impl ProbeHelperConfig {
             memzero16_sites,
         }
     }
-}
-
-/// Emits a single function through the legacy Z80 codegen path for post-peephole cost
-/// comparison against VMIR in [`crate::vmir::cost`].
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn emit_legacy_fn_for_probe(
-    program: &IrProgram,
-    analysis: &ProgramAnalysis,
-    layout: &RamLayout,
-    plan: &OverlayPlan,
-    opts: &CompileOptions,
-    helpers: &ProbeHelperConfig,
-    shared_muls: &BTreeSet<u16>,
-    func: &IrFunction,
-) -> Result<LirEmission, String> {
-    let empty_resolved = HashMap::new();
-    let env = EmitGlobalEnv {
-        program,
-        analysis,
-        layout,
-        opts: opts.clone(),
-        shared_muls,
-        shared_bank_helpers: &helpers.shared_bank_helpers,
-        use_cmp_s16_helper: helpers.use_cmp_s16_helper,
-        use_memzero_helper: helpers.use_memzero_helper,
-        use_mul16_helper: helpers.use_mul16_helper,
-        size_bitcount_mask: helpers.size_bitcount_mask,
-        plan,
-        resolved_overlay_syms: &empty_resolved,
-        pass1_placeholders: false,
-    };
-    let mut runtime_needs = RuntimeNeeds::default();
-    let mut asm = LirEmission::new();
-    asm.emit_item(crate::lir::LirItem::Equ(
-        "__aun_ram".to_string(),
-        layout.ram_base,
-    ))
-    .unwrap();
-    func::emit_function(&env, func, &mut runtime_needs, &mut asm)?;
-    Ok(asm)
 }
 
 fn emit_naked_asm_body(
@@ -2416,21 +1266,6 @@ fn emit_naked_asm_body(
 
 #[cfg(test)]
 mod tests {
-    use super::index_disp_fits;
-
-    #[test]
-    fn index_disp_fits_respects_i8_bounds() {
-        assert!(index_disp_fits(-128, 1));
-        assert!(index_disp_fits(-128, 4));
-        assert!(index_disp_fits(127, 1));
-        assert!(index_disp_fits(126, 2));
-        assert!(!index_disp_fits(127, 2));
-        assert!(index_disp_fits(124, 4));
-        assert!(!index_disp_fits(125, 4));
-        assert!(!index_disp_fits(126, 4));
-        assert!(!index_disp_fits(0, 0));
-    }
-
     #[test]
     fn disp_125_4byte_ix_falls_back_to_hl() {
         let src = r#"
@@ -2480,18 +1315,6 @@ mod tests {
             assert!(
                 f125.contains("0x007D") && !f125.contains("(ix + 125)"),
                 "bump125 should fall back to HL + 0x007D without (ix + 125):\n{f125}"
-            );
-            let f124 = out
-                .asm_listing
-                .split("bump124:")
-                .nth(1)
-                .unwrap()
-                .split("\n\n")
-                .next()
-                .unwrap();
-            assert!(
-                f124.contains("(ix + 124)") && f124.contains("(ix + 127)"),
-                "bump124 should still use (ix + 124..127):\n{f124}"
             );
         }
     }

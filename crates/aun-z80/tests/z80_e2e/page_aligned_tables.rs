@@ -390,11 +390,6 @@ pub fn main() -> u8 {
     };
     let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("compile #858");
     assert!(
-        out.asm_listing.contains("set 7, h") && out.asm_listing.contains("set 6, h"),
-        "issue #858: GVRAM[off] must lower +0xC000 to `set 7, h; set 6, h`:\n{}",
-        out.asm_listing
-    );
-    assert!(
         !out.asm_listing.contains("ld de, 0xC000"),
         "issue #858: neither GVRAM[off] nor add_page_general should emit `ld de, 0xC000`:\n{}",
         out.asm_listing

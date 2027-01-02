@@ -180,13 +180,9 @@ pub(crate) enum Opcode {
     Djnz,
     Call,
     Ret,
-    In,
     Out,
     Neg,
-    Cpl,
     Daa,
-    Rld,
-    Rrd,
     Rla,
     Rra,
     Rlca,
@@ -196,7 +192,6 @@ pub(crate) enum Opcode {
     Ei,
     Halt,
     Ldir,
-    Reti,
 }
 pub(crate) fn build(op: Opcode, mut args: Vec<Arg>) -> LirInst {
     use Opcode::*;
@@ -354,21 +349,13 @@ pub(crate) fn build(op: Opcode, mut args: Vec<Arg>) -> LirInst {
         }
         Djnz => LirInst::Djnz(target(first())),
         Ret => LirInst::Ret(args.first().cloned().map(condition)),
-        In => match args[1] {
-            Arg::PortC => LirInst::InAC,
-            Arg::Mem(SymExpr::Addr(n)) => LirInst::InAImm(u8::try_from(n).expect("port")),
-            _ => panic!("IN operand"),
-        },
         Out => match first() {
             Arg::PortC => LirInst::OutCA,
             Arg::Mem(SymExpr::Addr(n)) => LirInst::OutImmA(u8::try_from(n).expect("port")),
             _ => panic!("OUT operand"),
         },
         Neg => LirInst::Neg,
-        Cpl => LirInst::Cpl,
         Daa => LirInst::Daa,
-        Rld => LirInst::Rld,
-        Rrd => LirInst::Rrd,
         Rla => LirInst::Rla,
         Rra => LirInst::Rra,
         Rlca => LirInst::Rlca,
@@ -378,7 +365,6 @@ pub(crate) fn build(op: Opcode, mut args: Vec<Arg>) -> LirInst {
         Ei => LirInst::Ei,
         Halt => LirInst::Halt,
         Ldir => LirInst::Ldir,
-        Reti => LirInst::Reti,
     }
 }
 

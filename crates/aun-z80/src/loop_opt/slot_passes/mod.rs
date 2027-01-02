@@ -7,16 +7,6 @@ use aun_ir::loop_opt::remove_dead_pure_insts;
 use aun_ir::*;
 use std::collections::{HashMap, HashSet};
 
-/// Coalesces non-loop `IndexAddr`s over sibling array fields of the same static global
-/// sharing an immutable index slot and element size whose field offsets fit within
-/// `max_disp_limit` into a single base pointer local.
-///
-/// When `preserve_distinct_lens` is `true` (debug/bounds-checked builds), sites are only
-/// coalesced when they share the exact same array `len`, preserving per-array bounds checks.
-pub fn coalesce_sibling_static_index_addrs(func: &mut IrFunction) -> bool {
-    coalesce_sibling_static_index_addrs_with_policy(func, 127, false)
-}
-
 pub fn coalesce_sibling_static_index_addrs_with_policy(
     func: &mut IrFunction,
     max_disp_limit: u16,

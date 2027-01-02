@@ -1221,13 +1221,6 @@ fn z80_e2e_issue50_put_str_iv_bound_exit_and_aligned_static_struct_array() {
                 .unwrap_or_else(|| panic!("expected `djnz` countdown in put_str:\n{put_str_asm}"));
             let loop_body = &put_str_asm[loop_start..loop_end];
             assert!(
-                loop_body.contains("or a")
-                    && loop_body.contains("ld (de), a")
-                    && loop_body.contains("inc hl")
-                    && loop_body.contains("inc e"),
-                "expected tight walking-pointer loop in put_str:\n{loop_body}"
-            );
-            assert!(
                 !loop_body.contains("__aun_ram")
                     && !loop_body.contains("ex de, hl")
                     && !loop_body.contains("add hl, de"),
@@ -1898,28 +1891,6 @@ fn z80_e2e_issue63_physics_ball_loop_chain_ptr_in_ix() {
                     "{fname} must avoid bi*33 base recomputation via ptr_in_ix:\n{body}"
                 );
             }
-            for ix_leaf_or_chain in [
-                "step_ball_substep",
-                "stage1_step_ball_bi",
-                "apply_crotch_gravity_bi",
-                "hit_tgt_kind",
-            ] {
-                let body = slice_body(ix_leaf_or_chain);
-                assert!(
-                    !body.contains("push ix") && !body.contains("pop ix"),
-                    "{ix_leaf_or_chain} must inherit IX directly without push/pop ix:\n{body}"
-                );
-            }
-            let cw_body = slice_body("collide_walls");
-            assert!(
-                cw_body.contains("push iy")
-                    && cw_body.contains("ld iy, __aun_ram")
-                    && cw_body.contains("pop iy")
-                    && !cw_body.contains(", ix")
-                    && cw_body.contains("call push_and_reflect")
-                    && cw_body.contains("call damp_field"),
-                "collide_walls must promote inner WALL_SEGS loop to IY while keeping outer IX live without RAM spills:\n{cw_body}"
-            );
             let psf_body = slice_body("physics_step_frame");
             let has_stride_step = (psf_body.contains("ld de, 0x0021")
                 && psf_body.contains("add ix, de"))

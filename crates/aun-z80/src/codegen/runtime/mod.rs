@@ -129,14 +129,6 @@ pub(super) fn emit_memzero_helper(asm: &mut LirEmission, include_8bit: bool) {
     emit_inst!(asm, Ret).unwrap();
 }
 
-pub(super) fn ranges_overlap(a_start: u16, a_len: u16, b_start: u16, b_len: u16) -> bool {
-    let a0 = a_start as u32;
-    let a1 = a0 + a_len as u32;
-    let b0 = b_start as u32;
-    let b1 = b0 + b_len as u32;
-    a0 < b1 && b0 < a1
-}
-
 /// Alias the same trampoline for each stacked signature. The final LIR
 /// retains its cleanup contract without any additional machine instructions.
 pub(super) fn emit_indirect_jump(asm: &mut LirEmission, program: &aun_ir::IrProgram, reg: Reg16) {

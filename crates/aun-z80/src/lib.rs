@@ -122,9 +122,6 @@ pub struct CompileOptions {
     /// When `true` (`--no-shadow-regs` / `no_shadow_regs = true`), forbid Z80 shadow register
     /// usage and reject targets/ISRs that opt into `AF'`/`BC'`/`DE'`/`HL'` or `using(shadow)`.
     pub no_shadow_regs: bool,
-    /// Temporary: compile every function with VMIR instead of keeping the cheaper of VMIR and
-    /// direct codegen (`--vmir-only`).
-    pub vmir_only: bool,
 }
 
 impl Default for CompileOptions {
@@ -156,7 +153,6 @@ impl CompileOptions {
             disk_cache_dir: None,
             no_startup: false,
             no_shadow_regs: false,
-            vmir_only: false,
         }
     }
 
@@ -182,7 +178,6 @@ impl CompileOptions {
             disk_cache_dir: None,
             no_startup: false,
             no_shadow_regs: false,
-            vmir_only: false,
         }
     }
 }

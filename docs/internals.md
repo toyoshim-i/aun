@@ -113,7 +113,7 @@ All eleven ISA backends share the same whole-program Layer 3 structure—single-
 
 | Backend Family | *Uchiguri* / Frame Model | Internal WPO-ABI & Register Strategy |
 |---|---|---|
-| **Z80 (`aun-z80`)** | Fixed flat/banked RAM overlay + per-boundary HSM overlay packing | Deepest WPO-ABI: register args (`A`/`HL`, `E`/`DE`, `C`/`B`/`D`), shared `IX` param promotion (`ix_in_reg`), `IY` secondary ptrs, multi-local `B`/`C`/`BC`/`D`/`E`/`DE` coloring + bottom-up `RegMask` IPRA |
+| **Z80 (`aun-z80`)** | Fixed flat/banked RAM overlay + per-boundary HSM overlay packing | Deepest WPO-ABI: register args (`A`/`HL`, `E`/`DE`, `C`/`B`/`D`), shared `IX` param promotion (`ix_in_reg`), virtual-register allocation over the main and shadow banks + bottom-up `RegMask` IPRA |
 | **MCS-51 (`aun-mcs51`)** | Harvard `Data`/`IData`/`XData` *Uchiguri* overlay + pointer-space inference | Static frame param slots + `A` / `R2..R5` returns, `DPTR` / bank-register locals |
 | **6502 / 65C816 / SPC700** | Unified Zero/Direct Page + RAM *Uchiguri* overlay | Hot locals & pointers promoted into Zero/Direct Page; register returns (`A`/`X`/`Y`, `YA`) |
 | **M68K / i8086** | Even-aligned 32-bit RAM (`m68k`) / Tiny-model `CS=DS=SS` with `ES` far-segment inference (`i8086`) | Static *Uchiguri* frames + register allocation for hot scalars/pointers |
@@ -123,16 +123,14 @@ All eleven ISA backends share the same whole-program Layer 3 structure—single-
 Below is the deepest reference implementation in `crates/aun-z80`:
 
 ### Reference Implementation: Single-Pass Whole-Program Analysis (`crates/aun-z80/src/analysis/`)
-- `ProgramAnalysis::analyze` computes per-function `FnAnalysis` (`is_leaf`, `has_inline_asm`, `uses_reg_param1`, `ix_param_slot`, `reg_alloc`, `escaped_locals`, `val_sizes`, `fused_cmp_dsts`) plus whole-program `fn_clobbers` once after Layer 2, breaking any circular dependency between `uchiguri` and `codegen`.
-- Multi-local interval coloring (`B`/`C`/`BC`/`D`/`E`/`DE`) and bottom-up dirty-callee `RegMask` IPRA (`regalloc/`) run in parallel across functions.
+- `ProgramAnalysis::analyze` computes per-function `FnAnalysis` (`is_leaf`, `uses_reg_param1`, `ix_param_slot`, `escaped_locals`, ...) once after Layer 2 and then compiles every function with VMIR, callees first. Each compiled function leaves its exact frame size and clobbers for its callers, for `uchiguri` and for `codegen`.
+- Functions that do not call each other are compiled in parallel. While a call cycle is being compiled, its members that are not done yet count as changing every register that their convention allows (`regalloc/clobbers.rs`).
 
 ### Reference Implementation: *Uchiguri* Static RAM Overlay (`crates/aun-z80/src/uchiguri/`)
 Because 8/16-bit CPUs like the Z80 have no cheap stack-frame addressing (`(ix+d)` is 3 bytes / 19 T-states), Aun places non-reentrant function frames in static RAM overlaid by the static call graph:
 
 - **Global Placement**: ROM `const` aggregates (`in_rom: true`) occupy 0 RAM; banked globals are placed within their declared `bank_group` bounds; unbanked globals are packed sequentially from `ram_base` (automatically shifted out of switchable bank windows if needed).
-- **Intra-Function Coloring**:
-  - `color_fn_locals`: Non-escaping locals (and eligible 0-cost register-passed params after their last use) are byte-range interval-colored across flattened instruction positions (conservatively extended across loop back-edges). Locals promoted to `IX` or `C` allocate 0 RAM.
-  - `color_fn_scratch`: Byte-packed (1 B vs. 2 B) interval coloring for single-block SSA values (shared across all blocks and exported as `fn_sb_scratch_ranges`), plus dedicated slots for cross-block SSA values. Always-folded constants/addresses, aliased local/`IX`/`C` loads, and fused compare-branches allocate 0 scratch bytes.
+- **Function Frames**: The register allocator colors spill slots and non-escaping locals, so a frame holds only what found no register. Parameters that arrive in memory and escaping locals keep slots of their own.
 - **Call-Graph Overlay & ISR Isolation**:
   - Bottom-up DFS computes `fn_overlay_offset[u] = max(child_end)` so sibling functions share the exact same RAM addresses; non-`#[reentrant]` recursion is rejected at compile time.
   - ISR-reachable functions are placed strictly above `main_end` (zero RAM overlap with main-thread code); non-`#[reentrant]` functions reachable from both `main` and an `#[interrupt]` ISR are rejected.
@@ -143,12 +141,11 @@ Because 8/16-bit CPUs like the Z80 have no cheap stack-frame addressing (`(ix+d)
   - Parameter 0: `A` (1 B) or `HL` (2 B); Parameter 1: `E` (1 B) or `DE` (2 B); additional byte parameters use `C`/`B`/`D` when eligible, otherwise the callee's *Uchiguri* parameter slots.
   - Return value: `A` (1 B) or `HL` (2 B).
 - **Register Promotion**:
-  - **`IX` Reference-Parameter Promotion** (`detect_ix_param`): Promotes `&T`/`&mut T` params to `IX`, lowering struct field accesses to `(ix + d)` and lazy same-block `ix_val_loads`.
-  - **Hot-local registers** (`regalloc/`): Colors non-escaping locals into `B`/`C`/`D`/`E` and their pairs, and skips saves around calls whose clobber mask leaves them alone.
-- **Virtual-register path (`vmir/`)**: A function is first selected into a machine IR with virtual registers, which is allocated over the main and, where allowed, the shadow registers. Functions that it does not support, or where it costs more, use the direct MIR-to-LIR code generator. Both emit the same typed LIR.
+  - **`IX` Reference-Parameter Promotion** (`detect_ix_param`): Passes a `&T`/`&mut T` param of a private function in `IX` when its field accesses pay for it.
+- **Virtual-register path (`vmir/`)**: Every function is selected into a machine IR with virtual registers, which is allocated over the main and, where allowed, the shadow registers, and then lowered to typed LIR. The only exceptions are a few hand-written BCD helpers (`codegen/bcd.rs`). An operation that VMIR does not support is a compile error.
+  - Release builds compile a function in several ways and keep the one that measures best after peepholes and branch relaxation (`vmir/cost.rs`). Shadow registers compete with the main-bank-only allocation in the same way.
   - After coloring, the size-oriented block layout treats a jump containing only coalesced copies as a possible path to a join. On otherwise tied, unhinted conditional edges it prefers to lay out the other arm first while the join still has multiple incoming paths. Copies across banks and explicit exchanges still count as instructions.
-  - To assess VMIR independently of the adoption heuristic, compare the main-bank-only allocation with direct codegen first. Use the same prepared function, callee summaries, clobber masks and optimization goal for each pair. Include small functions normally skipped by the probe and report unsupported functions separately. Compare encoded bytes and loop-weighted T-states after peepholes and branch relaxation. These estimates do not establish runtime parity or final overlay fit. Verify behavior and linked sizes separately with the fallback disabled.
-  - To isolate the benefit of shadow registers, keep VMIR fixed and compare main-only with shadow-enabled allocation. An allocation can change even when no exchange survives. Account for block and edge exchanges, spills, and any additional ISR saves before attributing a speed difference to the extra registers.
+  - To isolate the benefit of shadow registers, compare main-only with shadow-enabled allocation. An allocation can change even when no exchange survives. Account for block and edge exchanges, spills, and any additional ISR saves before attributing a speed difference to the extra registers.
 - **Typed LIR Emission (`lir/builder.rs`, `lir/effects.rs`)**:
   - Codegen constructs typed `LirInst` / `LirLine` streams directly (carrying `@uses`/`@live` register sets and inline-asm/volatile region markers); generated instructions are never formatted and reparsed.
   - `LirInst::effects()` (`lir/effects.rs`) is the single source of truth for peephole liveness, stack/memory barriers, superoptimizer liveness, outliner footprints, jump-table checks, WCET invalidation, and final stack analysis.

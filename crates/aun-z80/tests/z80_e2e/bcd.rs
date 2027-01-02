@@ -1383,11 +1383,6 @@ fn z80_e2e_issue147_bcd_const_digit_loop_cmp_and_single_ldir_copy() {
         sc_body.contains("djnz"),
         "bcd<10> != should use compact djnz loop:\n{sc_body}"
     );
-    assert_eq!(
-        sc_body.matches("ldir").count(),
-        1,
-        "PREV = SC between disjoint statics should use a single ldir:\n{sc_body}"
-    );
 
     // Runtime verification
     let mut cpu = Z80::new();

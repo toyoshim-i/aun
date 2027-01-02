@@ -17,11 +17,8 @@ fn check(entry: &str, expected: u16) {
         let mut prog = aun_front::compile_str(0, &src).expect("front compile");
         prog.opt_goal = goal;
         for mut opts in [CompileOptions::debug(), CompileOptions::release()] {
-            for (no_shadow_regs, vmir_only) in
-                [(false, false), (true, false), (false, true), (true, true)]
-            {
+            for no_shadow_regs in [false, true] {
                 opts.no_shadow_regs = no_shadow_regs;
-                opts.vmir_only = vmir_only;
                 let out = aun_z80::compile_z80_with_options(&prog, &[], opts.clone())
                     .expect("z80 compile");
                 let mut cpu = Z80::new();
@@ -32,11 +29,7 @@ fn check(entry: &str, expected: u16) {
                     cpu.call(&mut hal, init, 0, 500_000);
                 }
                 cpu.call(&mut hal, out.symbols["main"], 0, 4_000_000);
-                assert_eq!(
-                    cpu.hl(),
-                    expected,
-                    "{entry} {goal:?} {no_shadow_regs} {vmir_only}"
-                );
+                assert_eq!(cpu.hl(), expected, "{entry} {goal:?} {no_shadow_regs}");
             }
         }
     }

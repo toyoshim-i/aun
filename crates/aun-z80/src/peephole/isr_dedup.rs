@@ -86,11 +86,6 @@ fn build_all_frame_ranges(layout: &RamLayout) -> HashMap<u32, Vec<(u16, u16)>> {
             ));
         }
     }
-    for (&fid, &addr) in &layout.fn_outer_ix_spill_addrs {
-        map.entry(fid)
-            .or_default()
-            .push((addr, addr.wrapping_add(2)));
-    }
     map
 }
 

@@ -101,8 +101,9 @@ pub(crate) fn has_arithmetic_carry_branch(func: &IrFunction) -> bool {
     })
 }
 
-/// Entry point for all Z80 pre-codegen MIR optimizations: common group first, then Z80-configured.
-pub fn optimize_z80_program(program: &mut IrProgram, is_release: bool) {
+/// All Z80 pre-codegen MIR optimizations: the common group first, then the Z80 ones.
+#[cfg(test)]
+pub(crate) fn optimize_z80_program(program: &mut IrProgram, is_release: bool) {
     aun_ir::loop_opt::optimize_common_mir_loops(program, is_release);
     optimize_z80_specific_mir(program, is_release);
 }

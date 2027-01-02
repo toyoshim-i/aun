@@ -9,7 +9,7 @@
 //!   offsets fold into direct `LoadMem8`/`StoreMem8`/`LoadMem16`/`StoreMem16`.
 //! - `Cmp` + `Terminator::Branch` fuses into Z80 flag branches, and countdown `u8` loop latches
 //!   fuse directly into `VmirTerm::Djnz`.
-//! - Unsupported MIR constructs cleanly return `None` so callers fall back to legacy codegen.
+//! - Unsupported MIR constructs return `None`, which the caller reports as an error.
 
 mod arith;
 mod control;
@@ -604,7 +604,7 @@ pub fn lower_mir_to_vmir_with_index(
         fn_clobbers,
         isel_opts,
         can_use_index,
-        fa.save_ix,
+        false,
     )
 }
 
@@ -762,7 +762,7 @@ fn lower_mir_to_vmir_inner(
         }
     }
 
-    // Match legacy `analysis/ix/mod.rs`: only mark a scalar 1-2B local as `addr_taken` if an
+    // Only mark a scalar 1-2B local as `addr_taken` if an
     // `AddrLocal` value has any use other than non-volatile same-type `LoadPtr` (or non-volatile
     // same-type `StorePtr` for non-param locals, with `val != addr`).
     let mut addr_taken: HashSet<SlotId> = HashSet::new();
@@ -1387,7 +1387,7 @@ fn lower_mir_to_vmir_inner(
         smc_self_dropped: isel_opts.smc_self_dropped,
         truthy_only_bools: isel_opts
             .truthy_only_params
-            .map(|params| crate::codegen::compute_truthy_only_bools(func, params))
+            .map(|params| crate::analysis::compute_truthy_only_bools(func, params))
             .unwrap_or_default(),
         machine_has_boundaries: isel_opts.machine_has_boundaries,
         use_memzero_helper: isel_opts.use_memzero_helper,
@@ -1860,7 +1860,6 @@ impl<'a> IselCtx<'a> {
         let clamp16_plans = crate::analysis::clamp::detect_clamp16_to_u8(
             self.program,
             self.func,
-            self.fa,
             &fn_consts,
             &bb_preds,
             &clamp_forbidden,

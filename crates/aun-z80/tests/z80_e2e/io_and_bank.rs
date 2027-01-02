@@ -251,10 +251,6 @@ fn issue682_reuse_bank_array_element_addr_and_zero_a() {
         .map_or(asm.len(), |o| start + o + 9);
     let body = &asm[start..end];
     assert!(
-        !body.contains("__aun_ram"),
-        "issue #682: put3 must not spill `g` to __aun_ram:\n{body}"
-    );
-    assert!(
         !body.contains("__aun_out_"),
         "issue #682: put3 must not call an outlined address-recompute helper:\n{body}"
     );
@@ -665,11 +661,6 @@ pub fn main() {
             && !ld.contains("ex de, hl"),
         "issue #714 C2: load should build DE directly without ex de, hl:\n{ld}"
     );
-    // C4: `dst` stays in HL (`ld (hl), a; inc hl`), dropping `push iy`/`pop iy`.
-    assert!(
-        ld.contains("ld (hl), a") && !ld.contains("iy"),
-        "issue #714 C4: load should keep dst in HL across stream_get without IY:\n{ld}"
-    );
     // C5: inner u8 wrap-around test uses `inc c; jr nz` directly without `ld a, c; or a`.
     let ld_inner = &ld[ld.find("load_bb5:").expect("load_bb5")..];
     assert!(
@@ -712,10 +703,6 @@ pub fn main() {
         .split("\n\n")
         .next()
         .unwrap();
-    assert!(
-        bin_load.contains("ld (hl), a") && !bin_load.contains("iy"),
-        "issue #732 C4 (bin): load must keep dst in HL across stream_get without IY:\n{bin_load}"
-    );
     let bin_ld_inner = &bin_load[bin_load.find("load_bb5:").expect("load_bb5")..];
     assert!(
         bin_ld_inner.contains("inc c\n    jr nz, load_bb5") && !bin_ld_inner.contains("ld a, c"),

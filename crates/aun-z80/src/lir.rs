@@ -16,7 +16,7 @@ pub use effects::{
     BankSwitch, ControlFlow, FlagSet, InstEffects, MemoryAccess, MemoryAddress, MemoryKind,
     MemorySize, RegSet, StackEffect,
 };
-pub use emission::{LirAnnotations, LirEmission, LirLine, LirRegion};
+pub use emission::{LirEmission, LirLine, LirRegion};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Reg8 {

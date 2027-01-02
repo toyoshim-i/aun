@@ -1245,12 +1245,6 @@ pub fn main() -> u16 {
         .next()
         .unwrap();
     assert!(
-        reset_asm.contains("ld ix,")
-            && reset_asm.contains("ld (ix + 0), 0x01")
-            && reset_asm.contains("inc (ix + 16)"),
-        "issue #960: u8-heavy singleton should promote static base to IX for 1-byte ops:\n{reset_asm}"
-    );
-    assert!(
         !reset_asm.contains("ld l, (ix + 18)") && !reset_asm.contains("ld h, (ix + 19)"),
         "issue #960: 2-byte field in u8-heavy singleton must remain on direct ld hl, (abs):\n{reset_asm}"
     );

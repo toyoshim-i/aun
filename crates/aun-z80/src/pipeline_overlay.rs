@@ -163,52 +163,24 @@ fn decode_synth_blob(bytes: &[u8]) -> Option<SynthesizedOverlayBlob> {
 }
 
 fn hash_fn_analysis(h: &mut aun_ir::disk_cache::Sha256, fa: &analysis::FnAnalysis) {
-    use std::collections::BTreeMap;
     h.update_str(&format!(
-        "{}{}{}{}{}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{}{}{}{}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{}",
+        "{}{}{}{}{:?}{:?}{:?}{}{}{}{:?}{:?}{}",
         fa.is_leaf,
         fa.is_loop_hot,
-        fa.has_inline_asm,
         fa.uses_reg_param1,
         fa.uses_reg_param2,
         fa.extra_reg_params,
         fa.ix_param_slot,
-        fa.ix_local_slot,
-        fa.ix_extra_local_slots,
-        fa.ix_static_elem,
-        fa.ix_inner_region,
         fa.ix_loop_lockstep,
         fa.ix_in_reg,
         fa.has_ix_static_fast_entry,
         fa.ix_static_only_fast,
-        fa.save_ix,
-        fa.iy_param_slot,
-        fa.iy_local_slot,
-        fa.iy_stepped_slot,
-        fa.iy_extra_stepped_slots,
-        fa.iy_fn_ptr,
         fa.escaped_locals,
-        fa.fused_cmp_dsts,
         fa.byte_copy_loops,
         fa.is_abs_i16_leaf,
     ));
-    let m1: BTreeMap<_, _> = fa.ix_param_alias_slots.iter().collect();
-    let m2: BTreeMap<_, _> = fa.ix_local_alias_slots.iter().collect();
-    let m3: BTreeMap<_, _> = fa.ix_local_entry_addrs.iter().collect();
-    let s1: BTreeSet<_> = fa.ix_static_fast_calls.iter().collect();
-    let m4: BTreeMap<_, _> = fa.iy_bb_ptrs.iter().collect();
-    let m5: BTreeMap<_, _> = fa.iy_param_alias_slots.iter().collect();
-    let m6: BTreeMap<_, _> = fa.reg_alloc.slot_regs.iter().collect();
-    let m7: BTreeMap<_, _> = fa.reg_alloc.call_live_masks.iter().collect();
-    let m8: BTreeMap<_, _> = fa.val_sizes.iter().collect();
-    let m9: BTreeMap<_, _> = fa.direct_reg_dsts.iter().collect();
-    let m10: BTreeMap<_, _> = fa.remat_global_slots.iter().collect();
-    let m11: BTreeMap<_, _> = fa.remat_global_vals.iter().collect();
-    let s2: BTreeSet<_> = fa.remat_dead_loads.iter().collect();
-    let m12: BTreeMap<_, _> = fa.entry_direct_params.iter().collect();
-    h.update_str(&format!(
-        "{m1:?}{m2:?}{m3:?}{s1:?}{m4:?}{m5:?}{m6:?}{m7:?}{m8:?}{m9:?}{m10:?}{m11:?}{s2:?}{m12:?}"
-    ));
+    let fast_calls: BTreeSet<_> = fa.ix_static_fast_calls.iter().collect();
+    h.update_str(&format!("{:?}{fast_calls:?}", fa.ix_static_elem));
 }
 
 fn hash_fn_write_summary(h: &mut aun_ir::disk_cache::Sha256, w: &analysis::FnWriteSummary) {
@@ -301,7 +273,6 @@ fn compute_blob_disk_key(
     h.update_u16(o.overlay_load_align);
     h.update_bool(o.relocatable_ram);
     h.update_bool(o.no_shadow_regs);
-    h.update_bool(o.vmir_only);
     h.update_str(o.symbol_prefix.as_deref().unwrap_or(""));
 
     // 3. Target, type definitions, externs, fn_ptr_sigs, opt_goal
@@ -452,17 +423,9 @@ fn compute_blob_disk_key(
         h.update_str(&format!("{:?}", env.program.fn_opt_goal(f.id)));
         h.update_str(&format!("{:?}", f.allow_regs));
         h.update_bool(env.opts.no_shadow_regs);
-        h.update_bool(env.opts.vmir_only);
         h.update_bool(f.is_fixed_abi);
         h.update_str(&format!("{:?}", f.fixed_abi_stack_params));
         h.update_str(effective_fn_alias(f).as_deref().unwrap_or(""));
-        h.update_str(&format!("{:?}", env.layout.fn_scratch_bases.get(&f.id)));
-        h.update_str(&format!("{:?}", env.layout.fn_sb_scratch_ranges.get(&f.id)));
-        h.update_str(&format!(
-            "{:?}",
-            env.layout.fn_outer_ix_spill_addrs.get(&f.id)
-        ));
-        h.update_str(&format!("{:?}", env.layout.fn_val_offsets.get(&f.id)));
         for (slot_id, loc) in f.locals.iter().enumerate() {
             let key = (f.id, slot_id as u32);
             if let Some(&addr) = env.layout.slot_addrs.get(&key) {
@@ -1120,7 +1083,6 @@ fn synthesize_overlay_blob_stage1(
     let ovl_opt_asm = peephole::prune_unused_isr_main_saves(ovl_opt_asm, env.program, env.analysis);
     let ovl_opt_asm =
         peephole::fold_identical_isr_clones(ovl_opt_asm, env.program, env.layout, &ovl_protected);
-    let ovl_opt_asm = peephole::expand_hot_ldir_to_ldi8(ovl_opt_asm, env.program, env.analysis);
     let (mut ovl_lir_items, mut ovl_lir_annots) = superopt::emission_parts(ovl_opt_asm);
     peephole::rewrite_external_jp_thunks(
         &mut ovl_lir_items,

@@ -46,7 +46,7 @@ pub(super) fn compile_both_modes(
 }
 
 /// Verifies every non-`__aun_bcd_*` function in `prog` lowers cleanly through VMIR without
-/// bailing out to legacy codegen.
+/// being rejected.
 fn assert_zero_vmir_bailouts(prog: &aun_ir::IrProgram, opts: &CompileOptions) {
     let analysis = aun_z80::analysis::ProgramAnalysis::analyze_with_options(prog, opts);
     let features = aun_z80::features::Z80FeatureSet::resolve(prog, opts).expect("resolve features");

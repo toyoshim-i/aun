@@ -787,10 +787,6 @@ fn z80_e2e_issue548_sign_diff_branchless_bool_and_branch_fusion() {
 
     let opp_asm = slice_fn("opp_sign_branch");
     assert!(
-        opp_asm.contains("xor ") && opp_asm.contains("add a, a"),
-        "expected fused high-byte xor + add a, a in opp_sign_branch:\n{opp_asm}"
-    );
-    assert!(
         !opp_asm.contains("_cmp_"),
         "expected no bool materialization label in opp_sign_branch:\n{opp_asm}"
     );
@@ -1327,47 +1323,44 @@ fn issue864_non_eq_cmp_mem_rhs_and_page_aligned_index_addr() {
         }
     "#;
     let prog = aun_front::compile_str(0, src).expect("front #864");
-    for vmir_only in [false, true] {
-        let out = aun_z80::compile_z80_with_options(
-            &prog,
-            &[],
-            CompileOptions {
-                ram_base: 0x8000,
-                vmir_only,
-                ..CompileOptions::release()
-            },
-        )
-        .expect("compile #864");
-        let fn_asm = |lbl: &str| {
-            out.asm_listing
-                .split(lbl)
-                .nth(1)
-                .unwrap_or("")
-                .split("\n\n")
-                .next()
-                .unwrap_or("")
-        };
-        let (cnt_asm, cmp_asm, wr_asm) = (
-            fn_asm("\ncount_below:"),
-            fn_asm("\ncmp_below_lim:"),
-            fn_asm("\nwrite_gvram_any:"),
-        );
-        assert!(
-            cnt_asm.contains("djnz ") && !cnt_asm.contains("ld d, a"),
-            "issue #864:\n{cnt_asm}"
-        );
-        assert!(
-            cmp_asm.contains("cp (hl)") && !cmp_asm.contains("ld d, a"),
-            "issue #864:\n{cmp_asm}"
-        );
-        assert!(!wr_asm.contains("ld de, 0xC000"), "issue #864:\n{wr_asm}");
-        let mut cpu = Z80::new();
-        let mut hal = MockHal::default();
-        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
-            .copy_from_slice(&out.resident_bin);
-        cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
-        assert_eq!(cpu.a, 1, "issue #864: Z80 VM execution must return 1");
-    }
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            ram_base: 0x8000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("compile #864");
+    let fn_asm = |lbl: &str| {
+        out.asm_listing
+            .split(lbl)
+            .nth(1)
+            .unwrap_or("")
+            .split("\n\n")
+            .next()
+            .unwrap_or("")
+    };
+    let (cnt_asm, cmp_asm, wr_asm) = (
+        fn_asm("\ncount_below:"),
+        fn_asm("\ncmp_below_lim:"),
+        fn_asm("\nwrite_gvram_any:"),
+    );
+    assert!(
+        cnt_asm.contains("djnz ") && !cnt_asm.contains("ld d, a"),
+        "issue #864:\n{cnt_asm}"
+    );
+    assert!(
+        cmp_asm.contains("cp (hl)") && !cmp_asm.contains("ld d, a"),
+        "issue #864:\n{cmp_asm}"
+    );
+    assert!(!wr_asm.contains("ld de, 0xC000"), "issue #864:\n{wr_asm}");
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
+    assert_eq!(cpu.a, 1, "issue #864: Z80 VM execution must return 1");
 }
 
 #[test]

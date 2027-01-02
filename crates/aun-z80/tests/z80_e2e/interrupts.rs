@@ -312,7 +312,7 @@ pub fn main() -> u8 {
         .next()
         .unwrap();
     assert!(
-        vrtc_asm.contains("ld a, (G_IRQ_LEVEL)")
+        vrtc_asm.contains("ld a, (__aun_ram)")
             && (vrtc_asm.contains("out (0xE4), a") || vrtc_asm.contains("out (228), a")),
         "expected on_vrtc to inherit controller-level rearm:\n{vrtc_asm}"
     );

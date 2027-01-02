@@ -1,242 +1,6 @@
 use super::*;
 
 #[test]
-fn main_only_gate_enforces_strict_pareto_dominance() {
-    let legacy = FnLirCost {
-        bytes: 100,
-        weighted_tstates: 1000,
-        frame_bytes: 4,
-        shadow_switches: 0,
-    };
-    let tie = FnLirCost {
-        bytes: 100,
-        weighted_tstates: 1000,
-        frame_bytes: 0,
-        shadow_switches: 0,
-    };
-    assert!(!should_adopt_vmir_main_only(legacy, tie, OptGoal::Size));
-    assert!(!should_adopt_vmir_main_only(legacy, tie, OptGoal::Speed));
-
-    // Faster but larger: rejected in BOTH modes (strict Pareto, zero bloat).
-    let faster_larger = FnLirCost {
-        bytes: 101,
-        weighted_tstates: 600,
-        frame_bytes: 0,
-        shadow_switches: 0,
-    };
-    assert!(!should_adopt_vmir_main_only(
-        legacy,
-        faster_larger,
-        OptGoal::Size
-    ));
-    assert!(!should_adopt_vmir_main_only(
-        legacy,
-        faster_larger,
-        OptGoal::Speed
-    ));
-
-    // Smaller but slower: rejected in BOTH modes (zero loop speed regression).
-    let smaller_slower = FnLirCost {
-        bytes: 90,
-        weighted_tstates: 1001,
-        frame_bytes: 0,
-        shadow_switches: 0,
-    };
-    assert!(!should_adopt_vmir_main_only(
-        legacy,
-        smaller_slower,
-        OptGoal::Size
-    ));
-    assert!(!should_adopt_vmir_main_only(
-        legacy,
-        smaller_slower,
-        OptGoal::Speed
-    ));
-
-    // Equal bytes, strictly faster: accepted in Speed, rejected in Size.
-    let same_bytes_faster = FnLirCost {
-        bytes: 100,
-        weighted_tstates: 950,
-        frame_bytes: 0,
-        shadow_switches: 0,
-    };
-    assert!(!should_adopt_vmir_main_only(
-        legacy,
-        same_bytes_faster,
-        OptGoal::Size
-    ));
-    assert!(should_adopt_vmir_main_only(
-        legacy,
-        same_bytes_faster,
-        OptGoal::Speed
-    ));
-
-    // Strictly smaller, equal or faster T-states: accepted in BOTH modes.
-    let smaller_same_ts = FnLirCost {
-        bytes: 98,
-        weighted_tstates: 1000,
-        frame_bytes: 0,
-        shadow_switches: 0,
-    };
-    assert!(should_adopt_vmir_main_only(
-        legacy,
-        smaller_same_ts,
-        OptGoal::Size
-    ));
-    assert!(should_adopt_vmir_main_only(
-        legacy,
-        smaller_same_ts,
-        OptGoal::Speed
-    ));
-}
-
-#[test]
-fn size_goal_never_permits_code_bloat_under_any_scope() {
-    let legacy = FnLirCost {
-        bytes: 100,
-        weighted_tstates: 2000,
-        frame_bytes: 8,
-        shadow_switches: 0,
-    };
-    let bloated = FnLirCost {
-        bytes: 101,
-        weighted_tstates: 1200,
-        frame_bytes: 0,
-        shadow_switches: 2,
-    };
-    for scope in [
-        ShadowOptIn::Default,
-        ShadowOptIn::Target,
-        ShadowOptIn::Function,
-    ] {
-        assert!(!should_adopt_vmir(legacy, bloated, OptGoal::Size, scope));
-    }
-    let smaller = FnLirCost {
-        bytes: 98,
-        weighted_tstates: 1950,
-        frame_bytes: 4,
-        shadow_switches: 2,
-    };
-    assert!(should_adopt_vmir(
-        legacy,
-        smaller,
-        OptGoal::Size,
-        ShadowOptIn::Default
-    ));
-    let slow_tiny_save = FnLirCost {
-        bytes: 98,
-        weighted_tstates: 3500,
-        frame_bytes: 4,
-        shadow_switches: 2,
-    };
-    assert!(!should_adopt_vmir(
-        legacy,
-        slow_tiny_save,
-        OptGoal::Size,
-        ShadowOptIn::Default
-    ));
-    // #995: scattered `exx`/`ex af, af'` switches fragment cross-function outlining under
-    // OptGoal::Size, so tiny local byte savings must be rejected while large wins pass.
-    let fragmented_tiny_save = FnLirCost {
-        bytes: 96,
-        weighted_tstates: 1800,
-        frame_bytes: 0,
-        shadow_switches: 16,
-    };
-    assert!(!should_adopt_vmir(
-        legacy,
-        fragmented_tiny_save,
-        OptGoal::Size,
-        ShadowOptIn::Default
-    ));
-    let genuine_large_save = FnLirCost {
-        bytes: 86,
-        weighted_tstates: 1800,
-        frame_bytes: 0,
-        shadow_switches: 16,
-    };
-    assert!(should_adopt_vmir(
-        legacy,
-        genuine_large_save,
-        OptGoal::Size,
-        ShadowOptIn::Default
-    ));
-}
-
-#[test]
-fn speed_goal_rejects_bloated_target_allow_regs_and_accepts_real_loop_wins() {
-    // Case A (#990): sp_xor8_fast-like bloat (+77B) must be rejected even under Target scope.
-    let legacy_a = FnLirCost {
-        bytes: 104,
-        weighted_tstates: 1200,
-        frame_bytes: 4,
-        shadow_switches: 0,
-    };
-    let vmir_a = FnLirCost {
-        bytes: 181,
-        weighted_tstates: 1150,
-        frame_bytes: 0,
-        shadow_switches: 36,
-    };
-    assert!(!should_adopt_vmir(
-        legacy_a,
-        vmir_a,
-        OptGoal::Speed,
-        ShadowOptIn::Target
-    ));
-    assert!(!should_adopt_vmir(
-        legacy_a,
-        vmir_a,
-        OptGoal::Speed,
-        ShadowOptIn::Function
-    ));
-
-    // Hot loop win: +4B for 35% fewer loop T-states is accepted under Default and Target.
-    let legacy_hot = FnLirCost {
-        bytes: 80,
-        weighted_tstates: 2000,
-        frame_bytes: 6,
-        shadow_switches: 0,
-    };
-    let vmir_hot = FnLirCost {
-        bytes: 84,
-        weighted_tstates: 1300,
-        frame_bytes: 0,
-        shadow_switches: 2,
-    };
-    assert!(should_adopt_vmir(
-        legacy_hot,
-        vmir_hot,
-        OptGoal::Speed,
-        ShadowOptIn::Default
-    ));
-    assert!(should_adopt_vmir(
-        legacy_hot,
-        vmir_hot,
-        OptGoal::Speed,
-        ShadowOptIn::Target
-    ));
-}
-
-#[test]
-fn isr_shadow_save_cost_matches_exact_z80_frame_encoding() {
-    assert_eq!(isr_shadow_save_cost(RegMask::NONE), (0, 0));
-    assert_eq!(isr_shadow_save_cost(RegMask::A_ALT), (6, 37));
-    assert_eq!(isr_shadow_save_cost(RegMask::SHADOW_AF), (6, 37));
-    // Single 8-bit shadow GPR still requires full `exx; push rr; ...; pop rr; exx`.
-    assert_eq!(isr_shadow_save_cost(RegMask::B_ALT), (6, 37));
-    assert_eq!(
-        isr_shadow_save_cost(
-            RegMask::BC_ALT
-                .union(RegMask::DE_ALT)
-                .union(RegMask::HL_ALT)
-        ),
-        (10, 79)
-    );
-    assert_eq!(isr_shadow_save_cost(RegMask::SHADOW_ALL), (16, 116));
-}
-
-#[test]
 fn probe_layout_never_wraps_u16_with_high_ram_base_and_hundreds_of_functions() {
     use aun_ir::{IntType, IrGlobal, IrType, LocalSlot};
 
@@ -428,7 +192,7 @@ fn issue1014_extract_keeps_body_past_aun_asm_and_sldi_labels_until_callee_stub()
 }
 
 #[test]
-fn issue1014_compare_fn_measures_full_bcd_function_past_aun_asm_label() {
+fn issue1014_measures_full_bcd_function_past_aun_asm_label() {
     let src = r#"
 static mut SCORE: bcd<6> = bcd(0);
 static mut HIGH: bcd<6> = bcd(100);
@@ -494,17 +258,16 @@ pub fn main() -> u8 {
     .expect("vmir compiled")
     .0;
     let probe = VmirCostProbe::new(&prog, &analysis, &opts);
-    let (legacy_cost, vmir_cost) = probe
-        .compare_fn(&prog, &analysis, &opts, fi, &compiled)
-        .expect("probe compared");
-    // Before #1014 fix, VMIR broke at `__aun_asm_hud_step_0_*` with ~10-20B and no loop weight.
+    let summaries = Arc::new(ModuleCalleeSummaries::new_full());
+    let cost = probe
+        .measure_vmir_with_summaries(
+            &prog, &analysis, &opts, fi, &compiled, summaries, false, None,
+        )
+        .expect("measured")
+        .cost;
     assert!(
-        legacy_cost.bytes >= 40 && vmir_cost.bytes >= 40,
-        "full function after BCD __aun_asm_ label must be measured: legacy={legacy_cost:?} vmir={vmir_cost:?}"
-    );
-    assert!(
-        vmir_cost.weighted_tstates >= 400,
-        "post-BCD loop must contribute weighted T-states: legacy={legacy_cost:?} vmir={vmir_cost:?}"
+        cost.bytes >= 40 && cost.weighted_tstates >= 400,
+        "the loop after the __aun_asm_ label must be measured: {cost:?}"
     );
 }
 

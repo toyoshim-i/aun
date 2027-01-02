@@ -48,8 +48,7 @@ pub(super) fn push_regmask_reg8s(mask: RegMask, out: &mut Vec<Reg8>) {
 /// Computes exact `@live=` annotation for `VmirTerm::Ret`: all allocated return value registers
 /// plus IPRA-preserved `B, C, D, E` (`!func.clobber_mask.contains(bit)`).
 ///
-/// Mirrors legacy `codegen/func/prepass/mod.rs::ret_live_annot` (#899): never marks `A`, `H`, or
-/// `L` live-out unless explicitly returned in `vals`, because callers never rely on `A`/`H`/`L`
+/// Never marks `A`, `H`, or `L` live-out (#899) unless explicitly returned in `vals`, because callers never rely on `A`/`H`/`L`
 /// preservation across calls and falsely marking them live blocks downstream peephole folds.
 pub(super) fn vmir_ret_live_annot(
     func: &VmirFunction,

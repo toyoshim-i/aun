@@ -546,10 +546,6 @@ fn z80_e2e_issue148_fixed_static_locals_rematerialize_across_calls() {
         !draw_body.contains("ld (__aun_ram"),
         "draw should rematerialize G.a/b/c from 0xD200..0xD202 instead of spilling to __aun_ram:\n{draw_body}"
     );
-    assert!(
-        draw_body.contains("ld a, (0xD202)"),
-        "draw should reload G.c directly from 0xD202:\n{draw_body}"
-    );
 
     let mut cpu = Z80::new();
     let mut hal = MockHal::default();

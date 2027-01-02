@@ -1,7 +1,6 @@
 //! 16-bit Z80 register bitmask, local register locations, and symmetric FFI/inline-asm clobbers.
 
 use aun_ir::*;
-use std::collections::HashMap;
 
 /// Bitmask of Z80 registers tracked for local allocation, WPO-IPRA, and shadow-register ISR saving.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -93,56 +92,6 @@ impl RegLoc {
     }
 }
 
-/// Per-function register allocation assignments and per-call live masks.
-#[derive(Debug, Clone, Default)]
-pub struct FnRegAlloc {
-    pub slot_regs: HashMap<SlotId, RegLoc>,
-    pub call_live_masks: HashMap<(usize, usize), RegMask>,
-}
-
-impl FnRegAlloc {
-    pub fn slot_reg(&self, slot: SlotId) -> Option<RegLoc> {
-        self.slot_regs.get(&slot).copied()
-    }
-
-    pub fn uses_c(&self) -> bool {
-        self.slot_regs
-            .values()
-            .any(|r| r.mask().intersects(RegMask::C))
-    }
-
-    pub fn uses_b(&self) -> bool {
-        self.slot_regs
-            .values()
-            .any(|r| r.mask().intersects(RegMask::B))
-    }
-
-    pub fn uses_bc(&self) -> bool {
-        self.slot_regs
-            .values()
-            .any(|r| r.mask().intersects(RegMask::BC))
-    }
-
-    pub fn uses_de(&self) -> bool {
-        self.slot_regs
-            .values()
-            .any(|r| r.mask().intersects(RegMask::DE))
-    }
-
-    pub fn used_mask(&self) -> RegMask {
-        self.slot_regs
-            .values()
-            .fold(RegMask::NONE, |acc, r| acc.union(r.mask()))
-    }
-
-    pub fn call_live_mask(&self, bb_idx: usize, inst_idx: usize) -> RegMask {
-        self.call_live_masks
-            .get(&(bb_idx, inst_idx))
-            .copied()
-            .unwrap_or(RegMask::NONE)
-    }
-}
-
 /// Parses a Z80 register name (main or alternate/shadow) into its [`RegMask`].
 pub(crate) fn parse_reg_mask(reg: &str) -> RegMask {
     match reg.to_ascii_lowercase().as_str() {
@@ -200,24 +149,6 @@ pub fn extern_clobber_mask(ef: &IrExternFn) -> RegMask {
         mask = mask.union(parse_reg_mask(r));
     }
     mask
-}
-
-/// Returns `true` if `func` contains an `ExternCall` or `CallIndirect` that writes or clobbers
-/// `IX` (`in IX`, `-> ... in IX`, or `clobbers(..., IX)`) (#641).
-pub fn fn_modifies_ix_via_ext_or_indirect(program: &IrProgram, func: &IrFunction) -> bool {
-    func.blocks.iter().any(|bb| {
-        bb.insts.iter().any(|inst| match inst {
-            IrInst::ExternCall { extern_fn, .. } => {
-                extern_clobber_mask(&program.externs[*extern_fn as usize]).intersects(RegMask::IX)
-            }
-            IrInst::CallIndirect {
-                sig: Some(sig_id), ..
-            } => {
-                fn_ptr_clobber_mask(&program.fn_ptr_sigs[*sig_id as usize]).intersects(RegMask::IX)
-            }
-            _ => false,
-        })
-    })
 }
 
 /// Returns the mask of tracked registers read as args, clobbered, or returned by a typed `FnPtr` signature.

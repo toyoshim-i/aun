@@ -413,7 +413,7 @@ impl<'a> IselCtx<'a> {
             );
         } else if fn_hot {
             // 8x unrolled `ldi` slide (#881): `(size % 8) × ldi` + `1$: 8× ldi; jp pe, 1$`,
-            // matching legacy `codegen/inst/mod.rs` and leaving `A` unchanged.
+            // leaving `A` unchanged.
             let cnt = self.sp_const16(RegClass::Any16, size, insts);
             let mut lines: Vec<&str> = Vec::with_capacity((size % 8) as usize + 10);
             lines.extend(std::iter::repeat_n("ldi", (size % 8) as usize));

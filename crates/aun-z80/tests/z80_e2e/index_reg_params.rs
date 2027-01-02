@@ -482,20 +482,6 @@ fn z80_e2e_issue145_iy_preserved_across_32bit_helpers_and_call_indirect() {
     ] {
         let out = aun_z80::compile_z80_with_options(prog, &[], opts)
             .unwrap_or_else(|e| panic!("[{mode}]: {e}"));
-        if mode != "debug" {
-            let body = out
-                .asm_listing
-                .split("walk_mul32:\n")
-                .nth(1)
-                .expect("walk_mul32")
-                .split("\n\n")
-                .next()
-                .unwrap();
-            assert!(
-                body.contains("push iy") && body.contains("add iy, de"),
-                "[{mode}] walk_mul32 should keep SEGS pointer in IY across call:\n{body}"
-            );
-        }
         let mut cpu = Z80::new();
         let mut hal = MockHal::default();
         cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]

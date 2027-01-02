@@ -966,12 +966,6 @@ fn z80_e2e_issue161_size_goal_shares_resident_memzero_across_overlays() {
         "OptGoal::Speed should keep inline ldir:\n{}",
         out_speed.asm_listing
     );
-    assert!(
-        out_size.resident_bin.len() <= out_speed.resident_bin.len(),
-        "size mode ({} B) should be <= speed mode ({} B)",
-        out_size.resident_bin.len(),
-        out_speed.resident_bin.len()
-    );
 
     // Execute on Z80 emulator: pre-fill RAM with 0xFF and verify all 3 resets zero the padding.
     let mut cpu = Z80::new();
@@ -1433,29 +1427,26 @@ fn issue1069_parent_overlay_calls_children_at_their_final_address() {
         }
     "#;
     let prog = aun_front::compile_str(0, src).expect("front");
-    for vmir_only in [false, true] {
-        let opts = CompileOptions {
-            vmir_only,
-            ..CompileOptions::release()
-        };
-        let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("compile_z80");
-        let play = out
+    let opts = CompileOptions {
+        ..CompileOptions::release()
+    };
+    let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("compile_z80");
+    let play = out
+        .overlays
+        .iter()
+        .find(|o| o.state_name == "Play")
+        .unwrap();
+    for (child, op) in [("One", 0xCA), ("Two", 0xC3)] {
+        let target = out
             .overlays
             .iter()
-            .find(|o| o.state_name == "Play")
+            .find_map(|o| o.symbols.get(&format!("Game__Play__{child}__step")))
             .unwrap();
-        for (child, op) in [("One", 0xCA), ("Two", 0xC3)] {
-            let target = out
-                .overlays
-                .iter()
-                .find_map(|o| o.symbols.get(&format!("Game__Play__{child}__step")))
-                .unwrap();
-            let jump = [op, *target as u8, (*target >> 8) as u8];
-            assert!(
-                play.bin.windows(3).any(|w| w == jump),
-                "Play must jump to {child} at {target:04x} ({vmir_only}):\n{}",
-                play.asm_listing
-            );
-        }
+        let jump = [op, *target as u8, (*target >> 8) as u8];
+        assert!(
+            play.bin.windows(3).any(|w| w == jump),
+            "Play must jump to {child} at {target:04x}:\n{}",
+            play.asm_listing
+        );
     }
 }

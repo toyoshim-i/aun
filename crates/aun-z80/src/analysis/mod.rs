@@ -8,21 +8,22 @@ pub(crate) mod clamp;
 pub(crate) use byte_copy::detect_byte_copy_loops;
 mod globals;
 mod ix;
-mod iy;
 mod params;
 mod remat_info;
+mod truthy;
 
 #[cfg(test)]
 mod tests;
 
 pub(crate) use byte_copy::*;
-pub(crate) use globals::*;
+use globals::*;
 use ix::*;
-use iy::*;
 pub(crate) use params::ignores_ram_param;
 pub(crate) use remat_info::*;
+pub(crate) use truthy::compute_truthy_only_bools;
+use truthy::shrink_truthy_only_slots;
 
-use crate::regalloc::{self, FnRegAlloc, RegLoc, RegMask};
+use crate::regalloc::{self, RegMask};
 use aun_ir::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -82,9 +83,6 @@ pub struct IxInnerRegion {
     pub mixed_exit_bbs: HashSet<BlockId>,
     pub pre_branch_skip_bb: Option<BlockId>,
     pub spill_outer_ix: bool,
-    /// When true, the inner pointer lives in `IY` so the outer `IX` pointer stays live
-    /// without `push ix` / RAM spills.
-    pub use_iy: bool,
 }
 
 /// Natural loop where `ix_local_slot` (`ptr += elem_size`) walks `&STATIC_GLOBAL + base_offset`
@@ -100,13 +98,6 @@ pub struct IxLoopLockstep {
     pub loop_bbs: HashSet<BlockId>,
     pub latch_bb: BlockId,
     pub latch_call_limit_ii: usize,
-}
-
-/// Incoming register for a 1-byte parameter consumed directly in `bb0` without spilling (#150).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum EntryParamReg {
-    A,
-    Reg(RegLoc),
 }
 
 /// Canonical walking-pointer byte-copy loop (`HL = src`, `DE = dst`, `B/BC = cnt`, `A = ch`)
@@ -134,7 +125,6 @@ pub struct FnAnalysis {
     pub(crate) bank_calls: HashMap<(aun_ir::BlockId, usize), (String, Option<usize>)>,
     pub is_leaf: bool,
     pub is_loop_hot: bool,
-    pub has_inline_asm: bool,
     pub uses_reg_param1: bool,
     pub uses_reg_param2: bool,
     /// `(slot, B | D)` for 1-byte params past the third that arrive in a register left free
@@ -147,16 +137,7 @@ pub struct FnAnalysis {
     pub ix_local_slot: Option<SlotId>,
     /// Additional non-overlapping local pointer slots (e.g. in disjoint loops) reusing `IX` (#250).
     pub ix_extra_local_slots: Vec<SlotId>,
-    /// Non-escaping local slots that solely alias `IX + disp` for `ix_local_slot` /
-    /// `ix_extra_local_slots` (e.g. parameter slots of inlined `&T` helpers, #593).
-    pub ix_local_alias_slots: HashMap<SlotId, i8>,
-    /// `(val, disp)` entries from `ix_local_slot` that remain valid at entry to each block
-    /// (no `StoreLocal(ix_local_slot)` on any path from def to block entry, #186).
-    pub ix_local_entry_addrs: HashMap<BlockId, Vec<(ValueId, i8)>>,
     pub ix_static_elem: Option<IxStaticElem>,
-    /// Fixed static RAM global base `(global_id, base_offset)` promoted to `IX` for 1-byte
-    /// `(ix + d)` accesses when `IX` is otherwise unused (#960).
-    pub ix_static_base: Option<(u32, u16)>,
     pub ix_inner_region: Option<IxInnerRegion>,
     pub ix_loop_lockstep: Option<IxLoopLockstep>,
     /// True when private whole-program callers pass `ix_param_slot` directly in `IX`.
@@ -168,41 +149,7 @@ pub struct FnAnalysis {
     pub ix_static_only_fast: bool,
     /// Call sites `(bb_idx, inst_idx)` in this function that invoke callee's fast `IX` entry.
     pub ix_static_fast_calls: HashSet<(usize, usize)>,
-    /// True when this function must `push ix` / `pop ix` around its own `IX` modifications.
-    pub save_ix: bool,
-    /// Per-block single-block SSA pointer promoted to `IY` at its definition.
-    pub iy_bb_ptrs: HashMap<usize, ValueId>,
-    /// Second read-only `&T`/`&mut T` parameter promoted to `IY` across the function (#547).
-    pub iy_param_slot: Option<SlotId>,
-    /// Non-escaping local slots that solely alias `IY + disp` for `iy_param_slot` (#547).
-    pub iy_param_alias_slots: HashMap<SlotId, i8>,
-    /// Function-wide multi-block local pointer slot promoted to `IY` (`(slot, index_val)`).
-    pub iy_local_slot: Option<(SlotId, ValueId)>,
-    /// Multi-store loop-carried 2-byte local pointer (e.g. OSR stride pointer) promoted to `IY`
-    /// across the whole function when `IX` is already occupied (#124).
-    pub iy_stepped_slot: Option<SlotId>,
-    /// Additional disjoint stepped local pointer slots reusing `IY` in separate loops (#251).
-    pub iy_extra_stepped_slots: Vec<SlotId>,
-    /// Function-wide multi-block SSA `IndexAddr` promoted to `IY` at its dominating definition.
-    pub iy_fn_ptr: Option<ValueId>,
-    pub reg_alloc: FnRegAlloc,
     pub escaped_locals: Vec<bool>,
-    pub val_sizes: HashMap<ValueId, u16>,
-    pub fused_cmp_dsts: BTreeSet<ValueId>,
-    /// Single-use 1B/2B values written directly into a register-allocated `StoreLocal` target.
-    pub direct_reg_dsts: HashMap<ValueId, RegLoc>,
-    /// Spilled single-def scalar local slots rematerialized directly from a non-volatile
-    /// constant-offset global `(global_id, byte_offset)` instead of spilled to Uchiguri RAM (#148).
-    pub remat_global_slots: HashMap<SlotId, (u32, u16)>,
-    /// Spilled SSA values defined by a scalar `LoadPtr` from a non-volatile constant-offset
-    /// global `(global_id, byte_offset)` rematerialized directly at each use (#458).
-    pub remat_global_vals: HashMap<ValueId, (u32, u16)>,
-    /// `LoadPtr` destination values elided because their uses are rematerialized directly
-    /// from a global address (#148, #458).
-    pub remat_dead_loads: HashSet<ValueId>,
-    /// 1-byte register params consumed directly from their entry register in `bb0` without
-    /// spilling to an Uchiguri parameter slot (#150).
-    pub entry_direct_params: HashMap<SlotId, EntryParamReg>,
     pub byte_copy_loops: Vec<ByteCopyLoop>,
     /// True when `func` is a pure leaf `fn(v: i16) -> i16 { if v < 0 { 0 -% v } else { v } }`
     /// emitted directly on `HL` without clobbering `BC`/`DE` (#198).
@@ -237,115 +184,6 @@ impl FnAnalysis {
         self.ix_param_slot.is_some()
             || self.ix_local_slot.is_some()
             || self.ix_static_elem.is_some()
-            || self.ix_static_base.is_some()
-    }
-
-    /// Returns the `IX + disp` displacement if `slot` aliases the active `IX` pointer (outer or inner).
-    pub fn ix_alias_slot_disp(&self, slot: SlotId) -> Option<i8> {
-        self.ix_param_alias_slots
-            .get(&slot)
-            .copied()
-            .or_else(|| self.ix_local_alias_slots.get(&slot).copied())
-            .or_else(|| {
-                self.ix_static_elem
-                    .as_ref()
-                    .and_then(|ise| ise.alias_slots.get(&slot).copied())
-            })
-            .or_else(|| {
-                self.ix_inner_region.as_ref().and_then(|r| match &r.kind {
-                    IxInnerKind::StaticElem(inner) => inner.alias_slots.get(&slot).copied(),
-                    IxInnerKind::LocalSlot { .. } => None,
-                })
-            })
-    }
-
-    /// Returns `true` when `slot` is an alias slot of either outer or inner `IX`.
-    pub fn is_ix_alias_slot(&self, slot: SlotId) -> bool {
-        self.ix_alias_slot_disp(slot).is_some()
-    }
-
-    /// Returns all local/parameter slots promoted to `IX` (primary slot plus outer/inner alias
-    /// slots) so Z80 register allocation never phantom-allocates them to `BC`/`DE` (#233).
-    pub fn ix_excluded_slots(&self) -> HashSet<SlotId> {
-        let mut s = HashSet::new();
-        if let Some(slot) = self.ix_slot() {
-            s.insert(slot);
-        }
-        s.extend(self.ix_extra_local_slots.iter().copied());
-        s.extend(self.ix_param_alias_slots.keys().copied());
-        s.extend(self.ix_local_alias_slots.keys().copied());
-        if let Some(slot) = self.iy_param_slot {
-            s.insert(slot);
-        }
-        s.extend(self.iy_param_alias_slots.keys().copied());
-        if let Some(ref ise) = self.ix_static_elem {
-            s.extend(ise.alias_slots.keys().copied());
-        }
-        if let Some(ref r) = self.ix_inner_region
-            && let IxInnerKind::StaticElem(inner) = &r.kind
-        {
-            s.extend(inner.alias_slots.keys().copied());
-        }
-        s
-    }
-
-    /// Returns the displacement if `slot` aliases the outer `ix_static_elem` specifically.
-    pub fn outer_ix_alias_slot_disp(&self, slot: SlotId) -> Option<i8> {
-        self.ix_static_elem
-            .as_ref()
-            .and_then(|ise| ise.alias_slots.get(&slot).copied())
-    }
-
-    /// Returns `true` when `dst` is an inner `IxInnerKind::StaticElem` root `IndexAddr`.
-    pub fn is_inner_ix_static_val(&self, dst: ValueId) -> bool {
-        matches!(
-            &self.ix_inner_region,
-            Some(r) if matches!(&r.kind, IxInnerKind::StaticElem(inner) if inner.index_vals.contains(&dst))
-        )
-    }
-
-    /// Returns `true` when `slot` is an internal pointer/counter of a detected `ByteCopyLoop`.
-    pub fn is_byte_copy_slot(&self, slot: SlotId) -> bool {
-        self.byte_copy_loops
-            .iter()
-            .any(|b| b.src_slot == slot || b.dst_slot == slot || b.cnt_slot == slot)
-    }
-
-    /// Returns `true` when `ix_inner_region` is promoted to `IY` instead of borrowing `IX`.
-    pub fn uses_iy_inner_region(&self) -> bool {
-        self.ix_inner_region.as_ref().is_some_and(|r| r.use_iy)
-    }
-
-    /// Returns `true` when `slot` is promoted to `IY` as a stepped pointer (primary or extra).
-    pub fn is_iy_stepped_slot(&self, slot: SlotId) -> bool {
-        self.iy_stepped_slot == Some(slot) || self.iy_extra_stepped_slots.contains(&slot)
-    }
-
-    /// Iterates over all stepped local pointer slots promoted to `IY` (primary + disjoint extras).
-    pub fn iy_stepped_slots(&self) -> impl Iterator<Item = SlotId> + '_ {
-        self.iy_stepped_slot
-            .into_iter()
-            .chain(self.iy_extra_stepped_slots.iter().copied())
-    }
-
-    /// Returns `true` when `slot` is an `iy_param_slot` alias local.
-    pub fn is_iy_alias_slot(&self, slot: SlotId) -> bool {
-        self.iy_param_alias_slots.contains_key(&slot)
-    }
-
-    /// Returns the displacement if `slot` aliases `iy_param_slot`.
-    pub fn iy_alias_slot_disp(&self, slot: SlotId) -> Option<i8> {
-        self.iy_param_alias_slots.get(&slot).copied()
-    }
-
-    /// Returns `true` when this function uses `IY` and must save/restore it.
-    pub fn uses_iy(&self) -> bool {
-        !self.iy_bb_ptrs.is_empty()
-            || self.uses_iy_inner_region()
-            || self.iy_param_slot.is_some()
-            || self.iy_local_slot.is_some()
-            || self.iy_stepped_slot.is_some()
-            || self.iy_fn_ptr.is_some()
     }
 
     /// Returns `true` when this function emits a fast static-`IX` entry (`{sym}` or `{sym}__ix`).
@@ -371,6 +209,8 @@ pub struct ProgramAnalysis {
     /// Functions compiled through the unified VReg Machine-IR (`vmir`) pipeline (Phase 4.4.3d),
     /// keyed by `func.id`, carrying post-regalloc Uchiguri frame sizes and exact 16-bit clobbers.
     pub vmir_fns: HashMap<u32, crate::vmir::isel::VmirCompiledFn>,
+    /// Why a function could not be compiled, reported when its code is emitted.
+    pub vmir_errors: HashMap<u32, String>,
     /// `(machine_id, method_name)` pairs on `#[dispatch(patchable)]` machines whose unused `self` parameter
     /// was dropped so `StateDispatch` omits loading `self` and passes args in registers (#183).
     pub smc_self_dropped: HashSet<(u32, String)>,
@@ -419,26 +259,6 @@ impl ProgramAnalysis {
                         _ => {}
                     }
                 }
-            }
-        }
-        // Transitive IY safety: a function cannot keep a value in `IY` across calls if it or any
-        // transitive callee executes `InlineAsm`, `CallIndirect`, or an `ExternCall` not known to
-        // preserve `IY` (those callees do not save/restore `IY`).
-        let mut can_use_iy: Vec<bool> = program
-            .functions
-            .iter()
-            .map(|f| can_use_iy_in_fn(program, f))
-            .collect();
-        loop {
-            let mut changed = false;
-            for i in 0..n {
-                if can_use_iy[i] && callees[i].iter().any(|&c| !can_use_iy[c]) {
-                    can_use_iy[i] = false;
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
             }
         }
         let mut machine_method_fns: HashSet<usize> = HashSet::new();
@@ -710,7 +530,6 @@ impl ProgramAnalysis {
             );
             let is_leaf = is_leaf_fn(func);
             let is_loop_hot = fn_loop_hot[i];
-            let has_inline_asm = fn_has_inline_asm(func);
             let uses_p1 = uses_reg_param1(program, func, &smc_self_dropped_fns);
             let uses_p2 = uses_reg_param2(
                 program,
@@ -952,41 +771,7 @@ impl ProgramAnalysis {
                 && !addr_taken_fns.contains(&i)
                 && !machine_method_fns.contains(&i)
                 && !func.is_fixed_abi;
-            let ix_local_alias_slots = if let Some(lslot) = ix_local_slot
-                && ix_inner_region.is_none()
-            {
-                ix::detect_ix_local_alias_slots(
-                    program,
-                    func,
-                    lslot,
-                    &ix_extra_local_slots,
-                    &byte_copy_loops,
-                    &mut ix_local_entry_addrs,
-                )
-            } else {
-                HashMap::new()
-            };
-            let ix_slots_set: HashSet<SlotId> = ix_param_slot
-                .into_iter()
-                .chain(ix_local_slot)
-                .chain(ix_extra_local_slots.iter().copied())
-                .chain(ix_local_alias_slots.keys().copied())
-                .collect();
-            let iy_bb_ptrs = if can_use_iy[i] {
-                detect_iy_bb_ptrs(
-                    program,
-                    func,
-                    &ix_slots_set,
-                    &ix_param_alias_slots,
-                    ix_static_elem.as_ref(),
-                    ix_inner_region.as_ref(),
-                )
-            } else {
-                HashMap::new()
-            };
             let escaped_locals = func.escaped_locals();
-            let val_sizes = collect_val_sizes(program, func);
-            let fused_cmp_dsts = collect_fused_cmp_dsts(func);
             let extra_reg_params = if uses_p2 {
                 extra_reg_params(program, func)
             } else {
@@ -998,40 +783,20 @@ impl ProgramAnalysis {
                 extra_reg_params,
                 is_leaf,
                 is_loop_hot,
-                has_inline_asm,
                 uses_reg_param1: uses_p1,
                 uses_reg_param2: uses_p2,
                 ix_param_slot,
                 ix_param_alias_slots,
                 ix_local_slot,
                 ix_extra_local_slots,
-                ix_local_alias_slots,
-                ix_local_entry_addrs,
                 ix_static_elem,
-                ix_static_base: None,
                 ix_inner_region,
                 ix_loop_lockstep,
                 ix_in_reg,
                 has_ix_static_fast_entry: false,
                 ix_static_only_fast: false,
                 ix_static_fast_calls: HashSet::new(),
-                save_ix: false,
-                iy_bb_ptrs,
-                iy_param_slot: None,
-                iy_param_alias_slots: HashMap::new(),
-                iy_local_slot: None,
-                iy_stepped_slot: None,
-                iy_extra_stepped_slots: Vec::new(),
-                iy_fn_ptr: None,
-                reg_alloc: regalloc::FnRegAlloc::default(),
                 escaped_locals,
-                val_sizes,
-                fused_cmp_dsts,
-                direct_reg_dsts: HashMap::new(),
-                remat_global_slots: HashMap::new(),
-                remat_global_vals: HashMap::new(),
-                remat_dead_loads: HashSet::new(),
-                entry_direct_params: HashMap::new(),
                 byte_copy_loops,
                 is_abs_i16_leaf,
             });
@@ -1285,8 +1050,6 @@ impl ProgramAnalysis {
                         if cand.alias_slots.contains_key(&lslot) {
                             fns[cidx].ix_local_slot = None;
                             fns[cidx].ix_extra_local_slots.clear();
-                            fns[cidx].ix_local_alias_slots.clear();
-                            fns[cidx].ix_local_entry_addrs.clear();
                             fns[cidx].ix_loop_lockstep = None;
                             fns[cidx].ix_static_elem = Some(cand.clone());
                             changed = true;
@@ -1296,7 +1059,6 @@ impl ProgramAnalysis {
                         {
                             fns[cidx].ix_inner_region = Some(region);
                             fns[cidx].ix_extra_local_slots.clear();
-                            fns[cidx].ix_local_alias_slots.clear();
                             fns[cidx].ix_loop_lockstep = None;
                             fns[cidx].ix_static_elem = Some(cand.clone());
                             changed = true;
@@ -1390,137 +1152,6 @@ impl ProgramAnalysis {
             }
         }
 
-        // #960 / #976 / #987: Promote a heavily-mutated static RAM `u8` struct base
-        // (`ld ix, STATIC + base_off`) for 1-byte `(ix + d)` accesses when `IX` is unused, or
-        // when it clearly beats a low-value single `ix_local_slot` cursor (letting the inner
-        // cursor fall back to `IY` / `HL`).
-        let ix_in_reg_fns: Vec<bool> = fns.iter().map(|fa| fa.ix_in_reg).collect();
-        for (i, func) in program.functions.iter().enumerate() {
-            if !fns[i].uses_ix() {
-                fns[i].ix_static_base =
-                    detect_ix_static_base(program, func, &ix_in_reg_fns).map(|(g, o, _)| (g, o));
-            } else if let Some(lslot) = fns[i].ix_local_slot
-                && fns[i].ix_param_slot.is_none()
-                && fns[i].ix_static_elem.is_none()
-                && fns[i].ix_inner_region.is_none()
-                && fns[i].ix_extra_local_slots.is_empty()
-                && fns[i].ix_local_alias_slots.is_empty()
-                && fns[i].ix_loop_lockstep.is_none()
-                && let Some((gid, base_off, static_save)) =
-                    detect_ix_static_base(program, func, &ix_in_reg_fns)
-            {
-                let (local_save, has_nonzero_disp) =
-                    ix_local_slot_byte_savings(program, func, lslot);
-                let speed_goal = program.fn_opt_goal(func.id) == OptGoal::Speed;
-                let displace = if speed_goal {
-                    !has_nonzero_disp && static_save >= local_save.saturating_add(4)
-                } else {
-                    static_save >= local_save.saturating_add(6)
-                        || (!has_nonzero_disp && static_save >= local_save.saturating_add(4))
-                };
-                if displace {
-                    fns[i].ix_local_slot = None;
-                    fns[i].ix_local_entry_addrs.clear();
-                    fns[i].ix_static_base = Some((gid, base_off));
-                }
-            }
-        }
-
-        // Promote inner-loop secondary pointers (`ix_inner_region`) to `IY` when the outer `IX`
-        // pointer is also live inside the inner loop (`spill_outer_ix`), keeping the outer `IX`
-        // pointer live with zero `push ix`/RAM spills. Otherwise, when `IX` is already taken,
-        // try promoting a multi-block secondary pointer (`iy_fn_ptr`) to `IY`, falling back to
-        // single-block `iy_bb_ptrs`.
-        for (i, func) in program.functions.iter().enumerate() {
-            if !can_use_iy[i] {
-                continue;
-            }
-            if let Some(ref mut reg) = fns[i].ix_inner_region
-                && reg.spill_outer_ix
-            {
-                reg.use_iy = true;
-                reg.spill_outer_ix = false;
-                fns[i].iy_bb_ptrs.clear();
-                fns[i].iy_param_slot = None;
-                fns[i].iy_param_alias_slots.clear();
-                fns[i].iy_local_slot = None;
-                fns[i].iy_stepped_slot = None;
-                fns[i].iy_extra_stepped_slots.clear();
-                continue;
-            }
-            let ix_slots_set: HashSet<SlotId> = fns[i]
-                .ix_param_slot
-                .into_iter()
-                .chain(fns[i].ix_local_slots())
-                .collect();
-            if fns[i].uses_ix()
-                && func.fixed_abi_stack_params.is_empty()
-                && let Some((iy_p, iy_aliases)) = detect_iy_param(
-                    program,
-                    func,
-                    fns[i].uses_reg_param1,
-                    fns[i].uses_reg_param2,
-                    &ix_slots_set,
-                    &fns[i].ix_param_alias_slots,
-                    fns[i].ix_static_elem.as_ref(),
-                )
-            {
-                fns[i].iy_param_slot = Some(iy_p);
-                fns[i].iy_param_alias_slots = iy_aliases;
-                fns[i].iy_bb_ptrs.clear();
-                fns[i].iy_local_slot = None;
-                fns[i].iy_stepped_slot = None;
-                fns[i].iy_extra_stepped_slots.clear();
-                continue;
-            }
-            let bb_ptrs = detect_iy_bb_ptrs(
-                program,
-                func,
-                &ix_slots_set,
-                &fns[i].ix_param_alias_slots,
-                fns[i].ix_static_elem.as_ref(),
-                fns[i].ix_inner_region.as_ref(),
-            );
-            if fns[i].uses_ix()
-                && let Some((stepped, extras, any_nonzero)) = detect_iy_stepped_slot(
-                    program,
-                    func,
-                    &fns[i].byte_copy_loops,
-                    &ix_slots_set,
-                    &fns[i].ix_param_alias_slots,
-                    fns[i].ix_static_elem.as_ref(),
-                )
-                && (bb_ptrs.is_empty() || any_nonzero)
-            {
-                fns[i].iy_stepped_slot = Some(stepped);
-                fns[i].iy_extra_stepped_slots = extras;
-                fns[i].iy_bb_ptrs.clear();
-                fns[i].iy_local_slot = None;
-                continue;
-            }
-            if fns[i].uses_ix() {
-                if let Some(pair) = detect_iy_local_slot(
-                    program,
-                    func,
-                    &ix_slots_set,
-                    &fns[i].ix_param_alias_slots,
-                    fns[i].ix_static_elem.as_ref(),
-                ) {
-                    fns[i].iy_local_slot = Some(pair);
-                    fns[i].iy_bb_ptrs.clear();
-                } else if let Some(v) =
-                    detect_iy_fn_ptr(program, func, fns[i].ix_static_elem.as_ref())
-                {
-                    fns[i].iy_fn_ptr = Some(v);
-                    fns[i].iy_bb_ptrs.clear();
-                } else {
-                    fns[i].iy_bb_ptrs = bb_ptrs;
-                }
-            } else {
-                fns[i].iy_bb_ptrs = bb_ptrs;
-            }
-        }
-
         // Identify direct call sites (resident->resident, overlay->resident, or same-overlay)
         // where caller and callee share the same hoisted static-struct-array `IX` base and caller
         // passes its hoisted index param/local directly, enabling `{sym}__ix` / direct `IX` ABI.
@@ -1576,7 +1207,7 @@ impl ProgramAnalysis {
                         if fns[caller_idx]
                             .ix_inner_region
                             .as_ref()
-                            .is_some_and(|r| !r.use_iy && r.inner_bbs.contains(&bb.id))
+                            .is_some_and(|r| r.inner_bbs.contains(&bb.id))
                         {
                             needs_inner_spill = true;
                         }
@@ -1642,8 +1273,7 @@ impl ProgramAnalysis {
         }
 
         // Compute transitive callees of functions where `IX` must remain preserved across calls
-        // (`uses_ix()`, `pub`, `addr_taken`, or `machine_method`), and set `save_ix`
-        // only on functions that actually modify `IX` in their own prologue/calls.
+        // (`uses_ix()`, `pub`, `addr_taken`, or `machine_method`).
         let mut must_preserve_ix = vec![false; n];
         let mut stack: Vec<usize> = Vec::new();
         for (i, func) in program.functions.iter().enumerate() {
@@ -1664,226 +1294,51 @@ impl ProgramAnalysis {
                 }
             }
         }
-        for (i, func) in program.functions.iter().enumerate() {
-            let calls_ix_in_reg = callees[i].iter().any(|&c| fns[c].ix_in_reg)
-                || regalloc::fn_modifies_ix_via_ext_or_indirect(program, func);
-            let pinned_fast_only = fns[i].ix_static_only_fast
-                && fns[i].ix_inner_region.as_ref().is_none_or(|r| r.use_iy);
-            let modifies_ix = (fns[i].uses_ix() && !fns[i].ix_in_reg && !pinned_fast_only)
-                || (!fns[i].uses_ix() && calls_ix_in_reg);
-            fns[i].save_ix = modifies_ix && func.interrupt_source.is_none() && must_preserve_ix[i];
+        let truthy_only_params =
+            compute_truthy_only_params(program, &addr_taken_fns, &machine_method_fns);
+
+        crate::codegen::runtime::plan_bank_helpers(
+            program,
+            opts.code_origin,
+            |fid, bid, idx, store, sym| {
+                fns[fid as usize]
+                    .bank_calls
+                    .insert((bid, idx), (sym.to_owned(), store));
+            },
+        );
+        let fn_clobbers =
+            regalloc::compute_fn_clobbers(program, &fns, &must_preserve_ix, &HashMap::new());
+        let mut analysis = Self {
+            fns,
+            fn_clobbers,
+            vmir_fns: HashMap::new(),
+            vmir_errors: HashMap::new(),
+            smc_self_dropped,
+            truthy_only_params,
+        };
+        // Compile every function bottom-up, feeding exact clobbers back to its callers.
+        if let Ok(features) = crate::features::Z80FeatureSet::resolve(program, opts) {
+            let ix_reserved = program
+                .target
+                .as_ref()
+                .is_some_and(|t| t.reserved_regs.iter().any(|r| r.eq_ignore_ascii_case("ix")));
+            let iy_reserved = program
+                .target
+                .as_ref()
+                .is_some_and(|t| t.reserved_regs.iter().any(|r| r.eq_ignore_ascii_case("iy")));
+            crate::vmir::cost::run_vmir_wave_probing(
+                program,
+                &mut analysis,
+                opts,
+                features,
+                ix_reserved,
+                iy_reserved,
+                &must_preserve_ix,
+                &addr_taken_fns,
+            );
         }
 
-        {
-            let _t_ra =
-                aun_ir::timings::phase_detail("z80::analysis_regalloc", || format!("{n} fns"));
-            aun_ir::parallel::par_for_each_mut_vec(&mut fns, |i, fa| {
-                if fa.is_abs_i16_leaf {
-                    return;
-                }
-                let func = &program.functions[i];
-                let ix_excluded = fa.ix_excluded_slots();
-                let iy_stepped_set: HashSet<SlotId> = fa.iy_stepped_slots().collect();
-                fa.reg_alloc = regalloc::allocate_fn_regs_full(
-                    program,
-                    func,
-                    fa.uses_reg_param1,
-                    fa.uses_reg_param2,
-                    &fa.extra_reg_params,
-                    &ix_excluded,
-                    &iy_stepped_set,
-                    None,
-                    &fa.byte_copy_loops,
-                    &fa.iy_bb_ptrs,
-                );
-            });
-
-            let mut fn_clobbers = regalloc::compute_fn_clobbers(program, &fns);
-            let mut prev_clobbers: Option<Vec<RegMask>> = None;
-            // Refine register allocation using converged IPRA callee clobber masks so per-register
-            // `live_calls` profitability reflects whether callees actually clobber `B` vs `C`.
-            // After the first refinement pass, only re-allocate functions that call a callee whose
-            // clobber mask changed.
-            for _ in 0..4 {
-                let clobbers_ref = &fn_clobbers;
-                let prev_ref = prev_clobbers.as_deref();
-                let callees_ref = &callees;
-                aun_ir::parallel::par_for_each_mut_vec(&mut fns, |i, fa| {
-                    if fa.is_abs_i16_leaf {
-                        return;
-                    }
-                    if let Some(prev) = prev_ref
-                        && !callees_ref[i].iter().any(|&c| clobbers_ref[c] != prev[c])
-                    {
-                        return;
-                    }
-                    let func = &program.functions[i];
-                    let ix_excluded = fa.ix_excluded_slots();
-                    let iy_stepped_set: HashSet<SlotId> = fa.iy_stepped_slots().collect();
-                    fa.reg_alloc = regalloc::allocate_fn_regs_full(
-                        program,
-                        func,
-                        fa.uses_reg_param1,
-                        fa.uses_reg_param2,
-                        &fa.extra_reg_params,
-                        &ix_excluded,
-                        &iy_stepped_set,
-                        Some(clobbers_ref),
-                        &fa.byte_copy_loops,
-                        &fa.iy_bb_ptrs,
-                    );
-                });
-                let next_clobbers = regalloc::compute_fn_clobbers(program, &fns);
-                if next_clobbers == fn_clobbers {
-                    break;
-                }
-                prev_clobbers = Some(fn_clobbers);
-                fn_clobbers = next_clobbers;
-            }
-
-            // Populate direct-reg, global-remat, and entry-param metadata before VMIR cost
-            // probing so single-function legacy probes emit the exact optimized legacy LIR.
-            let refresh_legacy_derived = |fns: &mut Vec<FnAnalysis>,
-                                          skip_vmir: Option<
-                &HashMap<u32, crate::vmir::isel::VmirCompiledFn>,
-            >| {
-                let smc_ref = &smc_self_dropped;
-                aun_ir::parallel::par_for_each_mut_vec(fns, |i, fa| {
-                    let func = &program.functions[i];
-                    if skip_vmir.is_some_and(|m| m.contains_key(&func.id)) {
-                        return;
-                    }
-                    fa.direct_reg_dsts = collect_direct_reg_dsts(program, func, &fa.reg_alloc);
-                    let (remat_slots, remat_vals, remat_dead_loads) =
-                        collect_remat_global_slots(program, func, fa);
-                    fa.remat_global_slots = remat_slots;
-                    fa.remat_global_vals = remat_vals;
-                    fa.remat_dead_loads = remat_dead_loads;
-                    fa.entry_direct_params =
-                        collect_entry_direct_params(program, func, fa, smc_ref);
-                });
-            };
-            refresh_legacy_derived(&mut fns, None);
-            let truthy_only_params =
-                compute_truthy_only_params(program, &addr_taken_fns, &machine_method_fns);
-
-            crate::codegen::runtime::plan_bank_helpers(
-                program,
-                opts.code_origin,
-                |fid, bid, idx, store, sym| {
-                    fns[fid as usize]
-                        .bank_calls
-                        .insert((bid, idx), (sym.to_owned(), store));
-                },
-            );
-            let mut analysis = Self {
-                fns,
-                fn_clobbers,
-                vmir_fns: HashMap::new(),
-                smc_self_dropped,
-                truthy_only_params,
-            };
-            let full_call_graph = aun_ir::call_graph::build_call_graph(program);
-            let bc_unlocked = unlock_bc_for_intra_block_16bit_spills(
-                program,
-                &analysis.fns,
-                &full_call_graph,
-                &mut analysis.fn_clobbers,
-            );
-
-            // Phase 4.4.3d / 4.4.4d / #990 / #995: Compile eligible functions bottom-up via
-            // unified VMIR + graph-coloring allocation (both shadow-bank when permitted and
-            // Pareto-strict main-bank-only in `--release` / `--no-shadow-regs` / `z80(sm83)`),
-            // gating adoption by exact post-peephole LIR `(bytes, weighted_tstates, frame_bytes)`
-            // comparison against legacy codegen and feeding exact 16-bit clobbers back into IPRA.
-            if let Ok(features) = crate::features::Z80FeatureSet::resolve(program, opts)
-                && (features.any_fn_allows_shadow(program) || opts.release)
-            {
-                let pre_vmir_clobbers = analysis.fn_clobbers.clone();
-                let ix_reserved = program
-                    .target
-                    .as_ref()
-                    .is_some_and(|t| t.reserved_regs.iter().any(|r| r.eq_ignore_ascii_case("ix")));
-                let iy_reserved = program
-                    .target
-                    .as_ref()
-                    .is_some_and(|t| t.reserved_regs.iter().any(|r| r.eq_ignore_ascii_case("iy")));
-                let vmir_clobber_overrides = crate::vmir::cost::run_vmir_wave_probing(
-                    program,
-                    &mut analysis,
-                    opts,
-                    features,
-                    ix_reserved,
-                    iy_reserved,
-                    &must_preserve_ix,
-                    &addr_taken_fns,
-                    &bc_unlocked,
-                );
-                // If any VMIR function was adopted, refine ONLY legacy callers whose callee
-                // clobber mask actually changed so unrelated legacy functions stay untouched.
-                if !analysis.vmir_fns.is_empty() {
-                    let clobbers_ref = &analysis.fn_clobbers;
-                    let prev_ref = &pre_vmir_clobbers;
-                    let callees_ref = &callees;
-                    let vmir_ref = &analysis.vmir_fns;
-                    aun_ir::parallel::par_for_each_mut_vec(&mut analysis.fns, |i, fa| {
-                        let func = &program.functions[i];
-                        if fa.is_abs_i16_leaf
-                            || vmir_ref.contains_key(&func.id)
-                            || !callees_ref[i]
-                                .iter()
-                                .any(|&c| clobbers_ref[c] != prev_ref[c])
-                        {
-                            return;
-                        }
-                        let ix_excluded = fa.ix_excluded_slots();
-                        let iy_stepped_set: HashSet<SlotId> = fa.iy_stepped_slots().collect();
-                        fa.reg_alloc = regalloc::allocate_fn_regs_full(
-                            program,
-                            func,
-                            fa.uses_reg_param1,
-                            fa.uses_reg_param2,
-                            &fa.extra_reg_params,
-                            &ix_excluded,
-                            &iy_stepped_set,
-                            Some(clobbers_ref),
-                            &fa.byte_copy_loops,
-                            &fa.iy_bb_ptrs,
-                        );
-                    });
-                    analysis.fn_clobbers = regalloc::compute_fn_clobbers_with_overrides(
-                        program,
-                        &analysis.fns,
-                        &vmir_clobber_overrides,
-                    );
-                    apply_bc_unlocked_clobbers(
-                        program,
-                        &full_call_graph,
-                        &bc_unlocked,
-                        &analysis.vmir_fns,
-                        &mut analysis.fn_clobbers,
-                    );
-                    let smc_ref = &analysis.smc_self_dropped;
-                    let vmir_ref = &analysis.vmir_fns;
-                    aun_ir::parallel::par_for_each_mut_vec(&mut analysis.fns, |i, fa| {
-                        let func = &program.functions[i];
-                        if vmir_ref.contains_key(&func.id) {
-                            return;
-                        }
-                        fa.direct_reg_dsts = collect_direct_reg_dsts(program, func, &fa.reg_alloc);
-                        let (remat_slots, remat_vals, remat_dead_loads) =
-                            collect_remat_global_slots(program, func, fa);
-                        fa.remat_global_slots = remat_slots;
-                        fa.remat_global_vals = remat_vals;
-                        fa.remat_dead_loads = remat_dead_loads;
-                        fa.entry_direct_params =
-                            collect_entry_direct_params(program, func, fa, smc_ref);
-                    });
-                }
-            }
-
-            analysis
-        }
+        analysis
     }
 
     /// Returns the set of Z80 function symbols that preserve `B`, `C`, or both across calls,
@@ -1901,143 +1356,6 @@ impl ProgramAnalysis {
         }
         out
     }
-}
-
-/// #806: When a function has an intra-block 2-byte SSA value live across a subsequent
-/// `DE`-clobbering 2-byte `BinOp` (e.g. `dx = b.x - d.x; dy = b.y - d.y; dx + dy`),
-/// keeping `dx` in `BC` saves 10 B of RAM store/exchange/reload. If no transitive caller
-/// allocates `B`/`C`/`BC` (so no caller relies on `BC` preservation across this call),
-/// mark `RegMask::BC` as clobbered so `peephole::promote_single_block_spills_to_bc` can
-/// promote the spill to `BC`.
-fn unlock_bc_for_intra_block_16bit_spills(
-    program: &IrProgram,
-    fns: &[FnAnalysis],
-    callees: &[Vec<usize>],
-    fn_clobbers: &mut [RegMask],
-) -> Vec<bool> {
-    let n = program.functions.len();
-    let mut bc_preserved_needed = vec![false; n];
-    let mut work: Vec<usize> = Vec::new();
-    for (i, fa) in fns.iter().enumerate() {
-        if fa.reg_alloc.uses_bc() {
-            for &c in &callees[i] {
-                if c < n && !bc_preserved_needed[c] {
-                    bc_preserved_needed[c] = true;
-                    work.push(c);
-                }
-            }
-        }
-    }
-    while let Some(u) = work.pop() {
-        for &v in &callees[u] {
-            if v < n && !bc_preserved_needed[v] {
-                bc_preserved_needed[v] = true;
-                work.push(v);
-            }
-        }
-    }
-    let mut bc_unlocked = vec![false; n];
-    for (i, func) in program.functions.iter().enumerate() {
-        if func.is_test || fn_clobbers[i].contains(RegMask::BC) || bc_preserved_needed[i] {
-            continue;
-        }
-        if has_intra_block_16bit_de_overlapping_temp(program, func) {
-            bc_unlocked[i] = true;
-        }
-    }
-    apply_bc_unlocked_clobbers(program, callees, &bc_unlocked, &HashMap::new(), fn_clobbers);
-    bc_unlocked
-}
-
-/// Re-applies pre-VMIR `#806` `BC` unlocks for still-legacy functions and propagates `RegMask::BC`
-/// upward to all transitive callers (including ISRs and VMIR callers) so `compute_fn_clobbers_*`
-/// recomputations stay monotone and sound across waves.
-pub(crate) fn apply_bc_unlocked_clobbers(
-    program: &IrProgram,
-    callees: &[Vec<usize>],
-    bc_unlocked: &[bool],
-    vmir_fns: &HashMap<u32, crate::vmir::isel::VmirCompiledFn>,
-    fn_clobbers: &mut [RegMask],
-) {
-    let n = program.functions.len();
-    let mut has_unlocked_bc = vec![false; n];
-    let mut work: Vec<usize> = Vec::new();
-    for (i, func) in program.functions.iter().enumerate() {
-        if bc_unlocked.get(i).copied().unwrap_or(false) && !vmir_fns.contains_key(&func.id) {
-            fn_clobbers[i] = fn_clobbers[i].union(RegMask::BC);
-            has_unlocked_bc[i] = true;
-            work.push(i);
-        }
-    }
-    if work.is_empty() {
-        return;
-    }
-    let mut callers: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (u, cs) in callees.iter().enumerate() {
-        for &v in cs {
-            if v < n {
-                callers[v].push(u);
-            }
-        }
-    }
-    while let Some(v) = work.pop() {
-        for &u in &callers[v] {
-            if !has_unlocked_bc[u] {
-                has_unlocked_bc[u] = true;
-                fn_clobbers[u] = fn_clobbers[u].union(RegMask::BC);
-                work.push(u);
-            }
-        }
-    }
-}
-
-fn has_intra_block_16bit_de_overlapping_temp(program: &IrProgram, func: &IrFunction) -> bool {
-    for bb in &func.blocks {
-        let mut last_use: HashMap<ValueId, usize> = HashMap::new();
-        for (ii, inst) in bb.insts.iter().enumerate() {
-            inst.for_each_use(|v| {
-                last_use.insert(v, ii);
-            });
-        }
-        let mut word_binop_at: Vec<usize> = Vec::new();
-        for (ii, inst) in bb.insts.iter().enumerate() {
-            if let IrInst::BinOp { ty, .. } = inst
-                && program.type_size(ty) == 2
-            {
-                word_binop_at.push(ii);
-            }
-        }
-        if word_binop_at.len() < 2 {
-            continue;
-        }
-        for (ii, inst) in bb.insts.iter().enumerate() {
-            let is_2b_val = match inst {
-                IrInst::BinOp { op, ty, .. } => {
-                    !matches!(
-                        op,
-                        IrBinOp::Eq
-                            | IrBinOp::Ne
-                            | IrBinOp::Lt
-                            | IrBinOp::Le
-                            | IrBinOp::Gt
-                            | IrBinOp::Ge
-                    ) && program.type_size(ty) == 2
-                }
-                IrInst::LoadPtr { ty, .. } => program.type_size(ty) == 2,
-                _ => false,
-            };
-            if !is_2b_val {
-                continue;
-            }
-            if let Some(d) = inst.dst()
-                && let Some(&lu) = last_use.get(&d)
-                && word_binop_at.iter().any(|&bi| bi > ii && bi < lu)
-            {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 /// Computes whole-program `(func_id, param_idx)` for private internal WPO functions whose `bool`
@@ -2116,8 +1434,7 @@ fn compute_truthy_only_params(
                     initial_slots.insert(l.id);
                 }
             }
-            let survived =
-                crate::codegen::shrink_truthy_only_slots(func, initial_slots, &truthy_params);
+            let survived = shrink_truthy_only_slots(func, initial_slots, &truthy_params);
             for pi in 0..func.param_count {
                 let key = (func.id, pi);
                 if truthy_params.contains(&key) && !survived.contains(&func.locals[pi].id) {

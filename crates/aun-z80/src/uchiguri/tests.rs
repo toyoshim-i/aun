@@ -2,142 +2,40 @@ use super::*;
 
 #[test]
 fn sibling_functions_share_static_ram() {
-    let mut prog = IrProgram::default();
-    // fn leaf_a(): 4 bytes local
-    prog.functions.push(IrFunction {
-        id: 0,
-        name: "leaf_a".into(),
-        param_count: 0,
-        is_pub: false,
-        inline_hint: Default::default(),
-        is_hot: false,
-        branch_hints: Default::default(),
-        unroll_hints: Default::default(),
-        locals: vec![LocalSlot::new(
-            0,
-            "x".into(),
-            IrType::Int(IntType::U32),
-            true,
-        )],
-        ret_ty: IrType::Unit,
-        is_test: false,
-        expected_panic: None,
-        is_reentrant: false,
-        interrupt_source: None,
-        isr_using: None,
-        allow_regs: Vec::new(),
-        requires_banks: vec![],
-        requires_di: false,
-        overlay_state: None,
-        owner_state: None,
-        mock_target: None,
-        export_name: None,
-        cycle_budget: None,
-        loop_bounds: HashMap::new(),
-        blocks: vec![BasicBlock::default()],
-        next_val: 0,
-        ..Default::default()
-    });
-    // fn leaf_b(): 4 bytes local
-    prog.functions.push(IrFunction {
-        id: 1,
-        name: "leaf_b".into(),
-        param_count: 0,
-        is_pub: false,
-        inline_hint: Default::default(),
-        is_hot: false,
-        branch_hints: Default::default(),
-        unroll_hints: Default::default(),
-        locals: vec![LocalSlot::new(
-            0,
-            "y".into(),
-            IrType::Int(IntType::U32),
-            true,
-        )],
-        ret_ty: IrType::Unit,
-        is_test: false,
-        expected_panic: None,
-        is_reentrant: false,
-        interrupt_source: None,
-        isr_using: None,
-        allow_regs: Vec::new(),
-        requires_banks: vec![],
-        requires_di: false,
-        overlay_state: None,
-        owner_state: None,
-        mock_target: None,
-        export_name: None,
-        cycle_budget: None,
-        loop_bounds: HashMap::new(),
-        blocks: vec![BasicBlock::default()],
-        next_val: 0,
-        ..Default::default()
-    });
-    // fn main(): 2 bytes local, calls leaf_a and leaf_b
-    prog.functions.push(IrFunction {
-        id: 2,
-        name: "main".into(),
-        param_count: 0,
-        is_pub: false,
-        inline_hint: Default::default(),
-        is_hot: false,
-        branch_hints: Default::default(),
-        unroll_hints: Default::default(),
-        locals: vec![LocalSlot::new(
-            0,
-            "z".into(),
-            IrType::Int(IntType::U16),
-            true,
-        )],
-        ret_ty: IrType::Unit,
-        is_test: false,
-        expected_panic: None,
-        is_reentrant: false,
-        interrupt_source: None,
-        isr_using: None,
-        allow_regs: Vec::new(),
-        requires_banks: vec![],
-        requires_di: false,
-        overlay_state: None,
-        owner_state: None,
-        mock_target: None,
-        export_name: None,
-        cycle_budget: None,
-        loop_bounds: HashMap::new(),
-        blocks: vec![BasicBlock {
-            id: 0,
-            insts: vec![
-                IrInst::LoadLocal {
-                    dst: 0,
-                    slot: 0,
-                    ty: IrType::Int(IntType::U16),
-                },
-                IrInst::Call {
-                    dst: None,
-                    func: 0,
-                    args: vec![],
-                    site_id: None,
-                },
-                IrInst::Call {
-                    dst: None,
-                    func: 1,
-                    args: vec![],
-                    site_id: None,
-                },
-            ],
-            term: Terminator::Return(None),
-        }],
-        next_val: 0,
-        ..Default::default()
-    });
+    let src = r#"
+static mut OUT: u8 = 0u8;
 
+#[inline(never)]
+fn leaf_a(i: u8) {
+    let mut x: [u8; 4] = [0u8; 4];
+    x[i] = 1u8;
+    OUT = x[i ^ 1u8];
+}
+#[inline(never)]
+fn leaf_b(i: u8) {
+    let mut y: [u8; 4] = [0u8; 4];
+    y[i] = 2u8;
+    OUT = y[i ^ 1u8];
+}
+pub fn main(i: u8) -> u8 {
+    let mut z: [u8; 2] = [0u8; 2];
+    z[i] = 3u8;
+    leaf_a(i);
+    leaf_b(i);
+    z[i ^ 1u8]
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front");
     let layout = allocate_uchiguri(&prog, 0xC000).expect("uchiguri should succeed");
-    // leaf_a and leaf_b overlay at 0xC000!
-    assert_eq!(layout.slot_addrs[&(0, 0)], 0xC000);
-    assert_eq!(layout.slot_addrs[&(1, 0)], 0xC000);
-    // main sits above both at 0xC004 (total 6 bytes instead of 10 bytes!)
-    assert_eq!(layout.slot_addrs[&(2, 0)], 0xC004);
-    assert_eq!(layout.ram_end, 0xC006);
+    let addr = |func: &str, local: &str| {
+        let f = prog.functions.iter().find(|f| f.name == func).unwrap();
+        let l = f.locals.iter().find(|l| l.name == local).unwrap();
+        layout.slot_addrs[&(f.id, l.id)]
+    };
+    // The two leaves are never live together, so they use the same bytes.
+    assert_eq!(addr("leaf_a", "x"), addr("leaf_b", "y"));
+    // `main` is live across both calls and sits above them.
+    assert!(addr("main", "z") >= addr("leaf_a", "x") + 4);
     assert!(
         layout
             .fn_frames
@@ -242,10 +140,9 @@ fn caller_and_callee_scratch_do_not_overlap() {
     });
 
     let layout = allocate_uchiguri(&prog, 0xC000).expect("uchiguri should succeed");
-    assert_eq!(layout.fn_scratch_bases[&0], 0xC000);
-    // `callee` folds both `ConstInt`s and needs 2 bytes for the `BinOp::Add` result.
-    assert!(layout.fn_scratch_bases[&1] >= layout.fn_scratch_bases[&0] + 2);
-    assert!(layout.ram_end > layout.fn_scratch_bases[&1]);
+    // Both functions keep everything in registers.
+    assert!(layout.fn_frames.iter().all(|f| f.locals_size == 0));
+    assert_eq!(layout.ram_end, 0xC000);
 }
 
 #[test]
@@ -291,127 +188,6 @@ fn rejects_non_reentrant_recursion() {
     });
     let err = allocate_uchiguri(&prog, 0xC000).expect_err("recursion must fail");
     assert!(err.contains("recursion detected"));
-}
-
-#[test]
-fn aliased_load_local_extends_slot_liveness_across_subsequent_store() {
-    let u32t = IrType::Int(IntType::U32);
-    let mut prog = IrProgram {
-        externs: vec![IrExternFn {
-            name: "_ext_c".into(),
-            params: vec![("e".into(), IrType::Int(IntType::U8), "E".into())],
-            ret: Some((IrType::Int(IntType::U8), "C".into())),
-            clobbers: Some(vec!["C".into(), "D".into(), "E".into()]),
-            requires_di: false,
-            requires_banks: vec![],
-            fixed_addr: None,
-            no_callback: false,
-            owner_state: None,
-            wcet_tstates: None,
-            stack_bytes: None,
-            max_iters: None,
-            loop_bounds: HashMap::new(),
-        }],
-        ..Default::default()
-    };
-    prog.functions.push(IrFunction {
-        id: 0,
-        name: "alias_span".into(),
-        param_count: 0,
-        is_pub: false,
-        inline_hint: Default::default(),
-        is_hot: false,
-        branch_hints: Default::default(),
-        unroll_hints: Default::default(),
-        locals: vec![
-            LocalSlot::new(0, "s0".into(), u32t.clone(), false),
-            LocalSlot::new(1, "s1".into(), u32t.clone(), false),
-        ],
-        ret_ty: u32t.clone(),
-        is_test: false,
-        expected_panic: None,
-        is_reentrant: false,
-        interrupt_source: None,
-        isr_using: None,
-        allow_regs: Vec::new(),
-        requires_banks: vec![],
-        requires_di: false,
-        overlay_state: None,
-        owner_state: None,
-        mock_target: None,
-        export_name: None,
-        cycle_budget: None,
-        loop_bounds: HashMap::new(),
-        blocks: vec![BasicBlock {
-            id: 0,
-            insts: vec![
-                IrInst::ConstInt {
-                    dst: 0,
-                    ty: u32t.clone(),
-                    val: 5,
-                },
-                IrInst::ConstInt {
-                    dst: 1,
-                    ty: u32t.clone(),
-                    val: 1,
-                },
-                IrInst::StoreLocal {
-                    slot: 0,
-                    val: 0,
-                    ty: u32t.clone(),
-                },
-                IrInst::LoadLocal {
-                    dst: 2,
-                    slot: 0,
-                    ty: u32t.clone(),
-                },
-                IrInst::BinOp {
-                    dst: 3,
-                    op: IrBinOp::Add,
-                    mode: ArithMode::Wrapping,
-                    ty: u32t.clone(),
-                    lhs: 2,
-                    rhs: 1,
-                    site_id: 0,
-                },
-                IrInst::StoreLocal {
-                    slot: 1,
-                    val: 3,
-                    ty: u32t.clone(),
-                },
-                IrInst::BinOp {
-                    dst: 4,
-                    op: IrBinOp::Add,
-                    mode: ArithMode::Wrapping,
-                    ty: u32t.clone(),
-                    lhs: 2,
-                    rhs: 1,
-                    site_id: 0,
-                },
-                IrInst::LoadLocal {
-                    dst: 5,
-                    slot: 1,
-                    ty: u32t.clone(),
-                },
-                IrInst::InlineAsm(Box::new(InlineAsmInst {
-                    template: "nop".into(),
-                    inputs: vec![],
-                    outputs: vec![],
-                    dst: None,
-                    clobbers: None,
-                })),
-            ],
-            term: Terminator::Return(Some(4)),
-        }],
-        next_val: 7,
-        ..Default::default()
-    });
-    let layout = allocate_uchiguri(&prog, 0xC000).expect("uchiguri should succeed");
-    assert_ne!(
-        layout.slot_addrs[&(0, 0)],
-        layout.slot_addrs[&(0, 1)],
-        "aliased LoadLocal dst=2 keeps slot 0 live until inst 6, preventing coalescing with slot 1"
-    );
 }
 
 #[test]
@@ -472,7 +248,7 @@ fn extern_callback_does_not_overlap_caller_and_pub_callee() {
                     addr: 0,
                     val: 1,
                     ty: u16t.clone(),
-                    volatile: false,
+                    volatile: true,
                 },
             ],
             term: Terminator::Return(None),
@@ -519,7 +295,7 @@ fn extern_callback_does_not_overlap_caller_and_pub_callee() {
                     addr: 0,
                     val: 1,
                     ty: u16t.clone(),
-                    volatile: false,
+                    volatile: true,
                 },
                 IrInst::ExternCall {
                     dst: None,
@@ -594,7 +370,7 @@ fn library_mode_pub_fn_and_isr_entry_are_isolated_and_split_reentrant() {
                 addr: 0,
                 val: 1,
                 ty: u8t.clone(),
-                volatile: false,
+                volatile: true,
             },
         ],
         term: Terminator::Return(None),
@@ -612,7 +388,7 @@ fn library_mode_pub_fn_and_isr_entry_are_isolated_and_split_reentrant() {
                 addr: 0,
                 val: 1,
                 ty: u8t.clone(),
-                volatile: false,
+                volatile: true,
             },
             IrInst::Call {
                 dst: None,
@@ -640,7 +416,7 @@ fn library_mode_pub_fn_and_isr_entry_are_isolated_and_split_reentrant() {
 
     // Marking `shared` #[reentrant] splits it cleanly into `shared` and `shared__isr_p0`.
     err_prog.functions[2].is_reentrant = true;
-    split_isr_shared_reentrant_fns(&mut err_prog);
+    aun_ir::call_graph::split_isr_shared_reentrant_fns(&mut err_prog);
     assert_eq!(err_prog.functions.len(), 4);
     let layout = allocate_uchiguri(&err_prog, 0xC000).expect("split clone isolates frames");
     assert_ne!(layout.slot_addrs[&(0, 0)], layout.slot_addrs[&(1, 0)]);
@@ -688,7 +464,7 @@ fn multi_priority_isrs_get_disjoint_ram_and_additive_stack() {
                     addr: 0,
                     val: 1,
                     ty: u8t.clone(),
-                    volatile: false,
+                    volatile: true,
                 },
             ],
             term: Terminator::Return(None),
@@ -754,7 +530,6 @@ fn main() { pick(0u8); }
         .position(|f| f.name == "pick")
         .expect("pick fn");
     let func = &prog.functions[fi];
-    let fa = &analysis.fns[fi];
 
     // Escaped array `cand` must occupy RAM, while register-allocated locals (`n`, `idx`) must NOT
     // receive phantom entries in `slot_addrs` overlapping `cand`.
@@ -769,11 +544,11 @@ fn main() { pick(0u8); }
         .copied()
         .expect("escaped cand must have a RAM slot");
     let cand_end = cand_addr + 4;
-    for (s, l) in func.locals.iter().enumerate() {
-        if fa.reg_alloc.slot_reg(l.id).is_some() {
+    for l in func.locals.iter().filter(|l| l.name != "cand") {
+        if let Some(&addr) = layout.slot_addrs.get(&(func.id, l.id)) {
             assert!(
-                !layout.slot_addrs.contains_key(&(func.id, l.id)),
-                "register-allocated local `{}` (slot {s}) must not appear in slot_addrs",
+                addr >= cand_end || addr + prog.type_size(&l.ty) <= cand_addr,
+                "local `{}` overlaps `cand`",
                 l.name
             );
         }

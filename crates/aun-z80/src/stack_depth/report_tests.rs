@@ -936,8 +936,7 @@ pub fn main() {
         crate::compile_z80_sdasz80("callback", &program, crate::CompileOptions::release()).unwrap();
     assert!(report.unknowns.is_empty(), "{report:?}\n{asm}");
     // VMIR keeps loop counter `i` in shadow `C'` across the `clobbers(A..L, F)` indirect
-    // stack-arg call (2B entry + 2B pushed `ticks` + 2B call + 4B `#[stack(4)]` = 10B, saving
-    // 2B over legacy `push bc`).
+    // stack-arg call (2B entry + 2B pushed `ticks` + 2B call + 4B `#[stack(4)]` = 10B).
     assert_eq!(report.max_stack_bytes, Some(10), "\n{asm}");
     let mut no_shadow = crate::CompileOptions::release();
     no_shadow.no_shadow_regs = true;
@@ -1382,7 +1381,8 @@ pub fn launch_chain_toc() {{
     let program = aun_front::compile_str(0, &make_src("nop")).unwrap();
     let (_, _, report) = crate::compile_z80_sdasz80("loader", &program, opts.clone()).unwrap();
     assert!(report.unknowns.is_empty(), "{report:?}");
-    assert_eq!(report.max_stack_bytes, Some(2), "{report:?}");
+    // The return address and the saved `ix`.
+    assert_eq!(report.max_stack_bytes, Some(4), "{report:?}");
     // Fresh stack on 0xF1FE: push af/bc/de (6) + call putcom (2) + putcom/putdat push af (2) = 10 B.
     assert_eq!(
         report
@@ -1398,7 +1398,7 @@ pub fn launch_chain_toc() {{
     let (_, _, contracted_ok) =
         crate::compile_z80_sdasz80("loader_c", &program, opts.clone()).unwrap();
     assert!(contracted_ok.unknowns.is_empty(), "{contracted_ok:?}");
-    assert_eq!(contracted_ok.max_stack_bytes, Some(2), "{contracted_ok:?}");
+    assert_eq!(contracted_ok.max_stack_bytes, Some(4), "{contracted_ok:?}");
 
     let bad_program = aun_front::compile_str(0, &make_src("call mystery_ext")).unwrap();
     let (_, _, bad_report) = crate::compile_z80_sdasz80("loader_bad", &bad_program, opts).unwrap();

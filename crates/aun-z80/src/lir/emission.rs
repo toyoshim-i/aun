@@ -378,9 +378,6 @@ impl LirEmission {
         Self::default()
     }
 
-    pub(crate) fn len(&self) -> usize {
-        self.lines.len()
-    }
     pub(crate) fn emit_item(&mut self, item: LirItem) -> fmt::Result {
         self.lines.push(LirLine {
             item,

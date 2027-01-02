@@ -435,7 +435,7 @@ pub fn allocate_vregs(
     // Hard memory & iteration guardrails: bound the `SparseAdj` interference graph so
     // pathological spill graphs fail fast in <1ms and bounded RAM instead of growing unboundedly.
     const MAX_ITERS: u32 = 32;
-    const MAX_VREGS: usize = 2048;
+    const MAX_VREGS: usize = 32768;
     let vreg_budget = (func.vregs.len().saturating_mul(6) + 256).min(MAX_VREGS);
     let mut last_spilled: Vec<VReg> = Vec::new();
     let mut offload_budget: u32 = 4;
@@ -498,7 +498,7 @@ pub fn allocate_vregs(
                 func.save_ix = false;
             }
             // Calls and inline asm that clobber IY report it through IPRA. Only a function that
-            // assigns IY itself owns the save, as in direct codegen (`can_use_iy_in_fn`).
+            // assigns IY itself owns the save.
             if !func.is_isr && cfg.save_iy_if_used && func.assigns_reg(RegMask::IY) {
                 func.save_iy = true;
                 func.clobber_mask = RegMask(func.clobber_mask.0 & !RegMask::IY.0);

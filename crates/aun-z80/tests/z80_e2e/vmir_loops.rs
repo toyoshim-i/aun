@@ -545,7 +545,6 @@ pub fn main() {
     let prog = aun_front::compile_str(0, src).expect("front");
     for no_shadow_regs in [false, true] {
         let opts = CompileOptions {
-            vmir_only: true,
             no_shadow_regs,
             ..CompileOptions::release()
         };

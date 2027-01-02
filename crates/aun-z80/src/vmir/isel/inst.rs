@@ -85,17 +85,20 @@ impl<'a> IselCtx<'a> {
                 byte_offset,
             } => {
                 self.val_width.insert(*dst, VRegWidth::W16);
-                let delta = i16::try_from(*byte_offset).ok()?;
+                // Far offsets that an `i16` cannot hold are added to the address instead.
+                let sum = |off: i16| off.checked_add(i16::try_from(*byte_offset).ok()?);
                 match self.vals.get(base)?.clone() {
                     ValBinding::GlobalAddr(gid, off) => {
-                        let sum = off.checked_add(delta)?;
-                        self.vals.insert(*dst, ValBinding::GlobalAddr(gid, sum));
-                        return Some(());
+                        if let Some(sum) = sum(off) {
+                            self.vals.insert(*dst, ValBinding::GlobalAddr(gid, sum));
+                            return Some(());
+                        }
                     }
                     ValBinding::FrameAddr(sid, off) => {
-                        let sum = off.checked_add(delta)?;
-                        self.vals.insert(*dst, ValBinding::FrameAddr(sid, sum));
-                        return Some(());
+                        if let Some(sum) = sum(off) {
+                            self.vals.insert(*dst, ValBinding::FrameAddr(sid, sum));
+                            return Some(());
+                        }
                     }
                     ValBinding::IndexedPtr(ib, off) => {
                         if let Ok(d8) = i8::try_from(*byte_offset)
@@ -152,14 +155,16 @@ impl<'a> IselCtx<'a> {
                 {
                     match self.vals.get(base)?.clone() {
                         ValBinding::GlobalAddr(gid, off) => {
-                            let sum = off.checked_add(delta)?;
-                            self.vals.insert(*dst, ValBinding::GlobalAddr(gid, sum));
-                            return Some(());
+                            if let Some(sum) = off.checked_add(delta) {
+                                self.vals.insert(*dst, ValBinding::GlobalAddr(gid, sum));
+                                return Some(());
+                            }
                         }
                         ValBinding::FrameAddr(sid, off) => {
-                            let sum = off.checked_add(delta)?;
-                            self.vals.insert(*dst, ValBinding::FrameAddr(sid, sum));
-                            return Some(());
+                            if let Some(sum) = off.checked_add(delta) {
+                                self.vals.insert(*dst, ValBinding::FrameAddr(sid, sum));
+                                return Some(());
+                            }
                         }
                         ValBinding::IndexedPtr(ib, off) => {
                             if let Ok(d8) = i8::try_from(byte_off)

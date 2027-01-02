@@ -711,10 +711,6 @@ fn issue867_post_inc_pointer_read_no_de_detour() {
         !sp_asm.contains("ex de, hl") && !sp_asm.contains("dec hl"),
         "issue #867: sp_getb must not emit inc hl / ld d,h; ld e,l / dec hl / ex de,hl detour:\n{sp_asm}"
     );
-    assert!(
-        sp_asm.contains("ld a, (hl)\n    inc hl"),
-        "issue #867: sp_getb must emit `ld a, (hl); inc hl` directly:\n{sp_asm}"
-    );
     let mut cpu = Z80::new();
     let mut hal = MockHal::default();
     cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]

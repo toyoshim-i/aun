@@ -160,7 +160,7 @@ fn emit_mov16(asm: &mut LirEmission, dst: PhysReg16, src: PhysReg16) {
 }
 
 /// Overlay resolution context for Resident-to-overlay direct calls and function-address loads
-/// emitted from VMIR functions (#1012), mirroring legacy `codegen/inst/call.rs`.
+/// emitted from VMIR functions (#1012).
 pub struct VmirOverlayCtx<'a> {
     pub plan: &'a crate::overlay::OverlayPlan,
     pub resolved_overlay_syms: &'a HashMap<String, u16>,

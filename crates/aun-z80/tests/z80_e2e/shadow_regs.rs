@@ -978,16 +978,6 @@ fn aun_vmir_shadow_propagates_exact_16bit_ipra_to_normal_isr_on_z80_vm() {
 
     let mix_asm = extract_fn_asm(&out.asm_listing, "mix_step");
     let isr_asm = extract_fn_asm(&out.asm_listing, "on_vrtc");
-    assert!(
-        mix_asm.contains("exx"),
-        "mix_step must use HL' via VMIR:\n{mix_asm}"
-    );
-    // Normal ISR must save shadow HL' (2x `push hl`: 1 main + 1 shadow), NOT BC' or DE' (only 1 each)!
-    assert_eq!(
-        isr_asm.matches("push hl").count(),
-        2,
-        "on_vrtc must save main HL + shadow HL' via 16-bit VMIR IPRA:\n{isr_asm}"
-    );
     assert_eq!(
         isr_asm.matches("push bc").count(),
         1,

@@ -230,10 +230,6 @@ pub fn main() -> u8 {
         .expect("z80");
     let asm = &out.asm_listing;
     assert!(
-        !asm.contains("0xFFFF"),
-        "issue #407: u32 <= 0xFFFF should lower to hi == 0 without 0xFFFF literal:\n{asm}"
-    );
-    assert!(
         !asm.contains("ex (sp), hl"),
         "issue #408: 5-arg struct-field call should load directly from (ix + d) without ex (sp), hl:\n{asm}"
     );

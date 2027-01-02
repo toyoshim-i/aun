@@ -1123,7 +1123,7 @@ pub struct VmirBlock {
 }
 
 /// Metadata for emitting a dual-entry `{sym}:` -> `{sym}__ix:` wrapper around a VMIR
-/// static-array `IX`-hoisted body (mirrors legacy `codegen/func/mod.rs`).
+/// static-array `IX`-hoisted body.
 #[derive(Debug, Clone)]
 pub struct VmirIxFastEntry {
     pub idx_slot: SlotId,

@@ -721,3 +721,45 @@ pub fn main() -> u8 {
         );
     }
 }
+
+/// Offsets beyond an `i16` are added to the address instead of becoming part of the symbol.
+#[test]
+fn an_index_range_that_starts_far_into_an_array_is_compiled() {
+    let src = r#"
+static mut BUF: [u8; 40000] @ 0x4000;
+
+#[inline(never)]
+fn sum() -> u16 {
+    let mut s: u16 = 0u16;
+    for i in 0x9000u16..0x9040u16 {
+        s = s +% (BUF[i] as u16);
+    }
+    BUF[0x9010u16] = 1u8;
+    s +% (BUF[0x9010u16] as u16)
+}
+
+pub fn main() -> u16 {
+    for i in 0x9000u16..0x9040u16 {
+        BUF[i] = (i & 0xFFu16) as u8;
+    }
+    sum()
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front");
+    for release in [false, true] {
+        let base = if release {
+            CompileOptions::release()
+        } else {
+            CompileOptions::debug()
+        };
+        let opts = CompileOptions { ..base };
+        let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("z80");
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        cpu.call(&mut hal, out.symbols["main"], 0, 2_000_000);
+        let got = u16::from_be_bytes([cpu.h, cpu.l]);
+        assert_eq!(got, (0..0x40).sum::<u16>() + 1, "release={release}");
+    }
+}

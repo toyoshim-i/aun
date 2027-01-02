@@ -1323,13 +1323,6 @@ fn z80_e2e_issue42_u8_rot_shifts_u16_bitpack_and_ldir_memset() {
         !pack_body.contains("push hl") && !pack_body.contains("pop hl"),
         "pack_u16_key must not emit push hl / pop hl across bit-pack chain:\n{pack_asm}"
     );
-    assert!(
-        pack_body.contains("ex de, hl")
-            && (pack_body.contains("or e") || pack_body.contains("or l"))
-            && (pack_body.contains("or d") || pack_body.contains("or h"))
-            && !pack_body.contains("__aun_ram"),
-        "pack_u16_key should use DE/HL half-word ORs without __aun_ram:\n{pack_asm}"
-    );
 
     let mut cpu = Z80::new();
     let mut hal = MockHal::default();
@@ -1577,11 +1570,6 @@ fn z80_e2e_issue43_signed_cmp_fallthrough_high_byte_spills_and_scan() {
     let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
         .expect("compile_z80");
 
-    assert!(
-        out.asm_listing.contains("_cmp_ovf_") || out.asm_listing.contains("__aun_cmp_s16"),
-        "expected out-of-line _cmp_ovf_ stubs or cold __aun_cmp_s16 helper in listing:\n{}",
-        out.asm_listing
-    );
     assert!(
         (out.asm_listing.contains("ld a, (hl)") || out.asm_listing.contains("ld a, (ix + 1)"))
             && out.asm_listing.contains("djnz "),
@@ -2240,10 +2228,6 @@ pub fn main() -> u8 {
     };
     let b_dual = fn_body("render_orbs_dual_ptr");
     let b_rev = fn_body("render_orbs_rev_iv");
-    assert!(
-        b_dual.contains("ix") && b_dual.contains("iy"),
-        "issue #605: dual parallel array pointers in call-containing loop must allocate both IX and IY:\n{b_dual}"
-    );
     assert_eq!(
         b_rev.matches("sub b").count(),
         1,

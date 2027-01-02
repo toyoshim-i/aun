@@ -439,7 +439,6 @@ impl ProgramAnalysis {
                 && f.interrupt_source.is_none()
                 && !f.is_reentrant
                 && !self.fns[i].uses_ix()
-                && !self.fns[i].uses_iy()
                 && program.type_size(&f.locals[0].ty) == 2
                 && program.type_size(&f.locals[1].ty) == 2
                 && program.type_size(&f.ret_ty) == 2
@@ -458,10 +457,6 @@ impl ProgramAnalysis {
             }
             let ptr_bases = &all_ptr_bases[i];
             let ix_in_reg_preserves_ix = self.fns[i].ix_in_reg
-                && self.fns[i]
-                    .ix_inner_region
-                    .as_ref()
-                    .is_none_or(|r| r.use_iy)
                 && !self.fn_clobbers[i].intersects(RegMask::IX)
                 && !f.blocks.iter().any(|b| {
                     b.insts.iter().any(|inst| match inst {
@@ -477,8 +472,7 @@ impl ProgramAnalysis {
                 });
             let mut sum = FnWriteSummary {
                 clobbers_ix: self.fn_clobbers[i].intersects(RegMask::IX)
-                    || (self.fns[i].ix_in_reg && !ix_in_reg_preserves_ix)
-                    || (self.fns[i].uses_ix() && !self.fns[i].ix_in_reg && !self.fns[i].save_ix),
+                    || (self.fns[i].ix_in_reg && !ix_in_reg_preserves_ix),
                 ..FnWriteSummary::default()
             };
             if f.blocks.is_empty() {
@@ -582,7 +576,7 @@ impl ProgramAnalysis {
                         direct_writes[i].may_write_any = true;
                         ch = true;
                     }
-                    if c_ix && !direct_writes[i].clobbers_ix && !self.fns[i].save_ix {
+                    if c_ix && !direct_writes[i].clobbers_ix {
                         direct_writes[i].clobbers_ix = true;
                         ch = true;
                     }

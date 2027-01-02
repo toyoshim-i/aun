@@ -170,11 +170,6 @@ fn to_upper_snake_case(s: &str) -> String {
     out
 }
 
-/// Returns the Z80 backend's MIR optimization policy supplied to `aun-ir`.
-pub const fn z80_opt_config() -> aun_ir::opt::OptConfig {
-    aun_ir::opt::OptConfig::z80()
-}
-
 /// Shared Z80 MIR preparation pipeline (`--format bin`, `--format sdasz80`, layout equates):
 /// validates fixed32, runs target-independent MIR opt with `Z80CostModel`, `loop_opt`, and verifies.
 fn prepare_z80_mir<'a>(
@@ -280,7 +275,7 @@ pub fn compile_z80_sdasz80(
     let layout = uchiguri::allocate_uchiguri_with_analysis(program, &analysis, opts.ram_base)?;
     let raw_asm = codegen::emit_z80_lir_with_analysis(program, &analysis, &layout, opts.clone())?;
     let fn_private_ranges = build_fn_private_ranges(program, &analysis, &layout);
-    let fn_sb_ranges = build_fn_sb_ranges(&analysis, &layout);
+    let fn_sb_ranges = HashMap::new();
     let no_bc_fns = analysis.no_bc_fns(program);
     let opt_asm = peephole::optimize_lir_full_with_goal(
         raw_asm,
@@ -294,7 +289,6 @@ pub fn compile_z80_sdasz80(
     let opt_asm = peephole::collapse_smc_forwarding_stubs(opt_asm, program, &res_protected);
     let opt_asm = peephole::prune_unused_isr_main_saves(opt_asm, program, &analysis);
     let opt_asm = peephole::fold_identical_isr_clones(opt_asm, program, &layout, &HashSet::new());
-    let opt_asm = peephole::expand_hot_ldir_to_ldi8(opt_asm, program, &analysis);
     let mut items = sdasz80::prepare_sdasz80_emission(opt_asm, program);
     let mut stack_items = items.clone();
     stack_depth::append_naked_stack_items(&mut stack_items, program, 0);
@@ -330,7 +324,7 @@ pub fn compile_z80_sdasz80(
     Ok((sdas, ram_bytes, stack_analysis))
 }
 
-use peephole::{build_fn_private_ranges, build_fn_sb_ranges};
+use peephole::build_fn_private_ranges;
 
 pub fn compile_z80_with_options(
     program: &IrProgram,
@@ -536,7 +530,6 @@ impl<'a> PipelineEnv<'a> {
         let opt_asm = peephole::prune_unused_isr_main_saves(opt_asm, self.program, &self.analysis);
         let opt_asm =
             peephole::fold_identical_isr_clones(opt_asm, self.program, cur_layout, &HashSet::new());
-        let opt_asm = peephole::expand_hot_ldir_to_ldi8(opt_asm, self.program, &self.analysis);
         let (mut lir_items, mut lir_annots) = superopt::emission_parts(opt_asm);
         jumptable::compress_jump_tables_with_annots(
             self.program,
@@ -783,7 +776,7 @@ impl<'a> PipelineEnv<'a> {
             Some(plan),
         )?;
         let probe_priv = build_fn_private_ranges(self.program, &self.analysis, &probe_layout);
-        let probe_sb = build_fn_sb_ranges(&self.analysis, &probe_layout);
+        let probe_sb = HashMap::new();
         let probe_opts = CompileOptions {
             ram_base: probe_base,
             ..self.opts.clone()
@@ -863,7 +856,7 @@ pub fn compile_z80_with_external_asms(
         Some(&plan),
     )?;
     let fn_private_ranges = build_fn_private_ranges(program, &env.analysis, &layout);
-    let fn_sb_ranges = build_fn_sb_ranges(&env.analysis, &layout);
+    let fn_sb_ranges = HashMap::new();
 
     // Pass 1: assemble Resident (emitting unique placeholders for unresolved overlay calls)
     let empty_syms = HashMap::new();

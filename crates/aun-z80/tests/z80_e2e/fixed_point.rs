@@ -172,41 +172,37 @@ fn z80_e2e_issue78_fixed_multiply_const_shift_add_and_call_site_abi() {
         0x0000, 0x0001, 0x0002, 0x007F, 0x0080, 0x00FF, 0x0100, 0x0180, 0x1234, 0x7FFF, 0x8000,
         0x8001, 0xFE80, 0xFF00, 0xFF80, 0xFFFE, 0xFFFF,
     ];
-    for (i, &(ty, signed, frac, lit, raw_c)) in cases.iter().enumerate() {
+    for &(ty, signed, frac, lit, raw_c) in cases {
         let src = format!(
             "const K: {ty} = {lit};\nstatic mut X: {ty};\nstatic mut R: {ty};\n\
              pub fn main() {{ R = X *% K; }}\n"
         );
         let p = aun_front::compile_str(0, &src).expect("front");
-        for vmir_only in [false, true] {
-            let opts = CompileOptions {
-                vmir_only,
-                ..CompileOptions::release()
+        let opts = CompileOptions {
+            ..CompileOptions::release()
+        };
+        let out = aun_z80::compile_z80_with_options(&p, &[], opts).expect("z80");
+        assert!(
+            !out.asm_listing.contains("__aun_mulfix_"),
+            "{ty} * {lit} should inline shift/add:\n{}",
+            out.asm_listing
+        );
+        let addr = |name: &str| out.globals.iter().find(|g| g.name == name).unwrap().addr;
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        for &x in inputs {
+            cpu.write8(addr("X"), x as u8);
+            cpu.write8(addr("X") + 1, (x >> 8) as u8);
+            cpu.call(&mut hal, out.symbols["main"], 0, 10_000);
+            let got = u16::from_le_bytes([cpu.read8(addr("R")), cpu.read8(addr("R") + 1)]);
+            let want = if signed {
+                ((i64::from(x as i16) * raw_c) >> frac) as u16
+            } else {
+                ((u64::from(x) * (raw_c as u64)) >> frac) as u16
             };
-            let out = aun_z80::compile_z80_with_options(&p, &[], opts).expect("z80");
-            // Direct codegen covers fewer constants.
-            assert!(
-                !out.asm_listing.contains("__aun_mulfix_") || (!vmir_only && i >= 16),
-                "{ty} * {lit} should inline shift/add:\n{}",
-                out.asm_listing
-            );
-            let addr = |name: &str| out.globals.iter().find(|g| g.name == name).unwrap().addr;
-            let mut cpu = Z80::new();
-            let mut hal = MockHal::default();
-            cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
-                .copy_from_slice(&out.resident_bin);
-            for &x in inputs {
-                cpu.write8(addr("X"), x as u8);
-                cpu.write8(addr("X") + 1, (x >> 8) as u8);
-                cpu.call(&mut hal, out.symbols["main"], 0, 10_000);
-                let got = u16::from_le_bytes([cpu.read8(addr("R")), cpu.read8(addr("R") + 1)]);
-                let want = if signed {
-                    ((i64::from(x as i16) * raw_c) >> frac) as u16
-                } else {
-                    ((u64::from(x) * (raw_c as u64)) >> frac) as u16
-                };
-                assert_eq!(got, want, "{ty}: {x:04X} * {lit}");
-            }
+            assert_eq!(got, want, "{ty}: {x:04X} * {lit}");
         }
     }
 

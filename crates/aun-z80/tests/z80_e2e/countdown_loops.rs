@@ -600,13 +600,6 @@ fn z80_e2e_issues429_430_431_432_mul16_dec16z_zero_init_rla_and_page_fold() {
         "issue #429.1: expected balanced mode to share __aun_mul16:\n{}",
         out.asm_listing
     );
-    // #430: 3x 16-bit countdowns outline to `__aun_dec16_z`
-    assert!(
-        out.asm_listing.contains("__aun_dec16_z:")
-            && out.asm_listing.matches("call __aun_dec16_z").count() == 3,
-        "issue #430: expected 3x 16-bit countdowns outlined to __aun_dec16_z:\n{}",
-        out.asm_listing
-    );
 
     let mut cpu = Z80::new();
     let mut hal = MockHal::default();

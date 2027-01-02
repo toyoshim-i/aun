@@ -4,7 +4,6 @@
 //! CFG diamonds emitted by `aun-front` and lowers them via a single `H == 0` check + 8-bit `cp`
 //! instead of two `__aun_cmp_s16` / 16-bit subtract-compare helper calls.
 
-use crate::analysis::FnAnalysis;
 use aun_ir::*;
 use std::collections::{HashMap, HashSet};
 
@@ -270,7 +269,6 @@ fn is_same_value(
 struct ClampArmCtx<'a> {
     program: &'a IrProgram,
     func: &'a IrFunction,
-    fa: &'a FnAnalysis,
     fn_consts: &'a HashMap<ValueId, i64>,
     fn_casts: &'a HashMap<ValueId, ValueId>,
     val_use_counts: &'a HashMap<ValueId, usize>,
@@ -284,7 +282,6 @@ fn parse_clamp_arm(
 ) -> Option<ParsedArm> {
     let program = ctx.program;
     let func = ctx.func;
-    let fa = ctx.fa;
     let fn_consts = ctx.fn_consts;
     let fn_casts = ctx.fn_casts;
     let val_use_counts = ctx.val_use_counts;
@@ -314,14 +311,7 @@ fn parse_clamp_arm(
                 local_casts.insert(*dst, *val);
             }
             IrInst::StoreLocal { slot, val, ty }
-                if store_local.is_none()
-                    && program.type_size(ty) == 1
-                    && !fa.is_ix_alias_slot(*slot)
-                    && !fa.is_iy_alias_slot(*slot)
-                    && !fa.is_ix_local_slot(*slot)
-                    && !fa.is_iy_stepped_slot(*slot)
-                    && !fa.remat_global_slots.contains_key(slot)
-                    && fa.iy_local_slot.is_none_or(|(s, _)| s != *slot) =>
+                if store_local.is_none() && program.type_size(ty) == 1 =>
             {
                 store_local = Some((*slot, *val));
             }
@@ -392,7 +382,6 @@ pub(crate) fn sinks_match(a: &Clamp16Sink, b: &Clamp16Sink) -> bool {
 pub(crate) fn detect_clamp16_to_u8(
     program: &IrProgram,
     func: &IrFunction,
-    fa: &FnAnalysis,
     fn_consts: &HashMap<ValueId, i64>,
     bb_preds: &HashMap<BlockId, Vec<BlockId>>,
     forbidden_bbs: &HashSet<BlockId>,
@@ -430,18 +419,8 @@ pub(crate) fn detect_clamp16_to_u8(
         }
     }
 
-    let inner_reg = fa.ix_inner_region.as_ref().filter(|r| !r.use_iy);
-    let block_ok = |id: BlockId, head_in_inner: bool, claimed: &HashSet<BlockId>| -> bool {
+    let block_ok = |id: BlockId, claimed: &HashSet<BlockId>| -> bool {
         if forbidden_bbs.contains(&id) || claimed.contains(&id) {
-            return false;
-        }
-        if let Some(reg) = inner_reg
-            && (reg.inner_bbs.contains(&id) != head_in_inner
-                || reg.pure_exit_bbs.contains(&id)
-                || reg.mixed_exit_bbs.contains(&id)
-                || reg.pre_branch_skip_bb == Some(id)
-                || func.blocks[reg.pre_bb_idx].id == id)
-        {
             return false;
         }
         true
@@ -457,14 +436,12 @@ pub(crate) fn detect_clamp16_to_u8(
     let arm_ctx = ClampArmCtx {
         program,
         func,
-        fa,
         fn_consts,
         fn_casts: &fn_casts,
         val_use_counts: &val_use_counts,
     };
     for (bi, bb) in func.blocks.iter().enumerate() {
-        let head_in_inner = inner_reg.is_some_and(|r| r.inner_bbs.contains(&bb.id));
-        if !block_ok(bb.id, head_in_inner, &claimed) {
+        if !block_ok(bb.id, &claimed) {
             continue;
         }
         let Terminator::Branch {
@@ -533,8 +510,8 @@ pub(crate) fn detect_clamp16_to_u8(
                     continue;
                 }
             }
-            if !block_ok(clamp1_bb, head_in_inner, &claimed)
-                || !block_ok(cont_bb, head_in_inner, &claimed)
+            if !block_ok(clamp1_bb, &claimed)
+                || !block_ok(cont_bb, &claimed)
                 || !single_pred_from(clamp1_bb, bb.id)
                 || !single_pred_from(cont_bb, bb.id)
             {
@@ -645,7 +622,7 @@ pub(crate) fn detect_clamp16_to_u8(
                     {
                         if ((signed2 || !ty2_vrp_unsigned) && signed2 != signed)
                             || !is_same_value(val2, val, target_slot, &cont_loads)
-                            || !block_ok(clamp2_bb, head_in_inner, &claimed)
+                            || !block_ok(clamp2_bb, &claimed)
                             || !single_pred_from(clamp2_bb, cont_bb)
                         {
                             continue;
@@ -694,7 +671,7 @@ pub(crate) fn detect_clamp16_to_u8(
                             }
                         } else {
                             if cont_store_local.is_some()
-                                || !block_ok(else2_bb, head_in_inner, &claimed)
+                                || !block_ok(else2_bb, &claimed)
                                 || !single_pred_from(else2_bb, cont_bb)
                             {
                                 continue;

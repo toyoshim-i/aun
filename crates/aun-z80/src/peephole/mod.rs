@@ -35,7 +35,6 @@ mod loop_bresenham_ix;
 mod loop_cursor_cold;
 mod loop_djnz;
 mod loop_djnz_hoist;
-pub(crate) use loop_djnz::expand_hot_ldir_to_ldi8;
 mod loop_hl;
 mod loop_ldir;
 mod loop_shift_ptr;
@@ -116,31 +115,10 @@ pub fn optimize_asm_full(
     out
 }
 
-pub(crate) fn build_fn_sb_ranges(
-    analysis: &crate::analysis::ProgramAnalysis,
-    layout: &crate::uchiguri::RamLayout,
-) -> HashMap<String, (u16, u16)> {
-    let mut out = HashMap::new();
-    for frame in &layout.fn_frames {
-        if let Some(&r) = layout.fn_sb_scratch_ranges.get(&frame.func_id) {
-            let sym = crate::analysis::z80_sym(&frame.name);
-            if analysis
-                .fns
-                .get(frame.func_id as usize)
-                .is_some_and(|fa| fa.has_ix_static_fast_entry)
-            {
-                out.insert(format!("{sym}__ix"), r);
-            }
-            out.insert(sym, r);
-        }
-    }
-    out
-}
-
 /// Resolves concrete private RAM byte ranges `[addr, addr + size)` for a VMIR-compiled function,
 /// excluding any slot that is `addr_taken`, referenced by `VmirInst::FrameAddr`, or byte-overlapping
 /// any such indirect-addressed slot (matching `vmir::lower::emit_vmir_compiled_fn_with_ctx` slot
-/// address resolution and the legacy `#1015` overlap guard).
+/// address resolution, #1015).
 pub(crate) fn collect_vmir_private_ranges(
     compiled: &crate::vmir::isel::VmirCompiledFn,
     func_id: u32,
@@ -211,50 +189,15 @@ pub(crate) fn build_fn_private_ranges(
         {
             collect_vmir_private_ranges(compiled, frame.func_id, frame.locals_base, layout)
         } else {
-            let mut ranges: Vec<(u16, u16)> = Vec::new();
-            if frame.scratch_size > 0 {
-                ranges.push((
-                    frame.scratch_base,
-                    frame.scratch_base.wrapping_add(frame.scratch_size),
-                ));
-            }
-            if let Some(func) = program.functions.get(frame.func_id as usize)
-                && let Some(fa) = fa
-            {
-                // Defense-in-depth (#1015): collect escaped local byte ranges so no private range
-                // can ever overlap an address-taken local even if slots share offsets.
-                let escaped_ranges: Vec<(u16, u16)> = func
-                    .locals
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(slot_idx, local)| {
-                        if fa.escaped_locals.get(slot_idx).copied().unwrap_or(false)
-                            && let Some(&addr) = layout.slot_addrs.get(&(func.id, local.id))
-                        {
-                            let sz = program.type_size(&local.ty);
-                            (sz > 0).then_some((addr, addr.wrapping_add(sz)))
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                for (slot_idx, local) in func.locals.iter().enumerate() {
-                    if !fa.escaped_locals[slot_idx]
-                        && let Some(&addr) = layout.slot_addrs.get(&(func.id, local.id))
-                    {
-                        let sz = program.type_size(&local.ty);
-                        if sz > 0 {
-                            let end = addr.wrapping_add(sz);
-                            let overlaps_escaped =
-                                escaped_ranges.iter().any(|&(es, ee)| addr < ee && end > es);
-                            if !overlaps_escaped {
-                                ranges.push((addr, end));
-                            }
-                        }
-                    }
-                }
-            }
-            ranges
+            // The hand-written BCD helpers: parameters in memory.
+            program.functions[frame.func_id as usize]
+                .locals
+                .iter()
+                .filter_map(|local| {
+                    let &addr = layout.slot_addrs.get(&(frame.func_id, local.id))?;
+                    Some((addr, addr.wrapping_add(program.type_size(&local.ty))))
+                })
+                .collect()
         };
         // Always register every top-level function symbol so `partition_fn_spans` sees
         // every function boundary even when a callee has zero private RAM ranges.

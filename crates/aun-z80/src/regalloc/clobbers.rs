@@ -1,23 +1,21 @@
 //! Bottom-up interprocedural register clobber analysis (IPRA) for Z80.
 
-use super::{RegMask, analyze_internal_reg_constraints, fn_modifies_ix_via_ext_or_indirect};
+use super::RegMask;
 use crate::analysis::FnAnalysis;
 use aun_ir::*;
 use std::collections::{BTreeSet, HashMap};
 
-/// Computes bottom-up interprocedural 16-bit clobber masks (`A, B, C, D, E, H, L, IX, IY` plus
-/// Z80 shadow registers `AF', BC', DE', HL'`) for every function.
-pub fn compute_fn_clobbers(program: &IrProgram, fns: &[FnAnalysis]) -> Vec<RegMask> {
-    compute_fn_clobbers_with_overrides(program, fns, &HashMap::new())
-}
-
-/// Same as [`compute_fn_clobbers`], overriding the direct (self) clobber mask of any function
-/// compiled via the unified VMIR pipeline so its exact 16-bit main+shadow clobbers propagate
-/// transitively through callers and into normal `#[interrupt]` ISRs.
-pub fn compute_fn_clobbers_with_overrides(
+/// Computes which registers every function may change, including through its callees (`A, B, C, D,
+/// E, H, L, IX, IY` plus the shadow registers `AF', BC', DE', HL'`).
+///
+/// `compiled` holds the exact masks of the functions compiled so far. A function that is not
+/// compiled yet is only looked at while compiling a function that calls it back, so those on a
+/// call cycle count as changing everything their convention allows.
+pub fn compute_fn_clobbers(
     program: &IrProgram,
     fns: &[FnAnalysis],
-    vmir_clobbers: &HashMap<u32, RegMask>,
+    must_preserve_ix: &[bool],
+    compiled: &HashMap<u32, RegMask>,
 ) -> Vec<RegMask> {
     let n = program.functions.len();
     let mut clobbers = vec![RegMask::NONE; n];
@@ -51,74 +49,12 @@ pub fn compute_fn_clobbers_with_overrides(
     }
 
     for (i, func) in program.functions.iter().enumerate() {
-        let param_clobbers = incoming_reg_param_clobbers(program, func, &fns[i]);
-        if let Some(&vm_mask) = vmir_clobbers.get(&func.id) {
-            // Legacy callers (`regalloc` and `codegen/inst/call.rs` `need_save_bc`/`need_save_de`)
-            // rely on `fn_clobbers[callee]` including incoming register-parameter setup registers
-            // even when the VMIR callee body only reads (never writes) those registers (#1013).
-            clobbers[i] = vm_mask.union(param_clobbers);
-            collect_fn_callees_and_indirect_clobbers(
-                program,
-                func,
-                iy_reserved,
-                &on_swap_fn_ids,
-                on_swap_ext_clobbers,
-                &mut clobbers[i],
-                &mut callees[i],
-            );
-            continue;
-        }
-        if fns[i].is_abs_i16_leaf {
-            clobbers[i] = RegMask::NONE;
-            continue;
-        }
-        let (mut mask, _, _, _, _) = analyze_internal_reg_constraints(program, func);
-        mask = mask
-            .union(fns[i].reg_alloc.used_mask())
-            .union(param_clobbers);
-        let unrolls = func.unroll_hints.values().any(|&p| p > 0);
-        for bcl in &fns[i].byte_copy_loops {
-            mask = mask.union(if bcl.is_u8_cnt {
-                RegMask::B.union(RegMask::DE)
-            } else {
-                RegMask::BC.union(RegMask::DE)
-            });
-            if !iy_reserved && (func.is_hot || unrolls) {
-                // Unrolled `ldi` Duff's device computes entry jump in `IY` (`jp (iy)`).
-                mask = mask.union(RegMask::IY);
-            }
-        }
-        if !iy_reserved && unrolls {
-            // `expand_hot_ldir_to_ldi8` may expand unrolled `ldir` loops using `IY`.
-            mask = mask.union(RegMask::IY);
-        }
-        if !func.is_pub
-            && (func.name.starts_with("__aun_bcd_to_ascii_")
-                || func.name.starts_with("__aun_bcd_add_")
-                || func.name.starts_with("__aun_bcd_sub_"))
-        {
-            mask = mask.union(RegMask::BC).union(RegMask::DE);
-        } else if !func.is_pub && func.name.starts_with("__aun_bcd_digit_count_") {
-            mask = mask.union(RegMask::BC);
-        }
-        if fns[i].ix_local_slot.is_some() || fns[i].iy_stepped_slot.is_some() {
-            // Advancing an IX/IY stepped pointer by a stride > 2 emits `ld de, stride; add ix/iy, de`
-            // (and 3-cursor loop promotion repurposes DE for the 3rd cursor), so IPRA must treat DE
-            // as clobbered (#734).
-            let has_strided_step = func.blocks.iter().any(|bb| {
-                bb.insts.iter().any(|inst| {
-                    matches!(
-                        inst,
-                        IrInst::FieldAddr { byte_offset, .. } if *byte_offset > 2
-                    ) || matches!(inst, IrInst::BinOp { op: IrBinOp::Add | IrBinOp::Sub, ty, .. } if program.type_size(ty) == 2)
-                })
-            });
-            if has_strided_step {
-                mask = mask.union(RegMask::DE);
-            }
-        }
-        clobbers[i] = mask;
-
+        // Callers load the parameter registers even when the callee only reads them (#1013).
+        let own = match compiled.get(&func.id) {
+            Some(&mask) => mask,
+            None => hand_written_bcd_clobbers(func),
+        };
+        clobbers[i] = own.union(incoming_reg_param_clobbers(program, func, &fns[i]));
         collect_fn_callees_and_indirect_clobbers(
             program,
             func,
@@ -128,17 +64,20 @@ pub fn compute_fn_clobbers_with_overrides(
             &mut clobbers[i],
             &mut callees[i],
         );
+    }
 
-        let calls_ix_in_reg = callees[i]
-            .iter()
-            .any(|&c| fns.get(c).is_some_and(|cf| cf.ix_in_reg))
-            || fn_modifies_ix_via_ext_or_indirect(program, func);
-        let pinned_fast_only =
-            fns[i].ix_static_only_fast && fns[i].ix_inner_region.as_ref().is_none_or(|r| r.use_iy);
-        let modifies_ix = (fns[i].uses_ix() && !fns[i].ix_in_reg && !pinned_fast_only)
-            || (!fns[i].uses_ix() && calls_ix_in_reg);
-        if modifies_ix && !fns[i].save_ix {
-            clobbers[i] = clobbers[i].union(RegMask::IX);
+    // `callees` at this point holds direct calls only, which is what makes a cycle.
+    let mut on_cycle_mask = RegMask::MAIN_CALLER_SAVED.union(RegMask::SHADOW_ALL);
+    if !iy_reserved {
+        on_cycle_mask = on_cycle_mask.union(RegMask::IY);
+    }
+    for (i, func) in program.functions.iter().enumerate() {
+        if !func.blocks.is_empty() && !compiled.contains_key(&func.id) && calls_itself(&callees, i)
+        {
+            clobbers[i] = clobbers[i].union(on_cycle_mask);
+            if !must_preserve_ix.get(i).copied().unwrap_or(false) {
+                clobbers[i] = clobbers[i].union(RegMask::IX);
+            }
         }
     }
 
@@ -159,6 +98,35 @@ pub fn compute_fn_clobbers_with_overrides(
         }
     }
     clobbers
+}
+
+/// Registers changed by the hand-written BCD helpers, which have no compiled body to ask.
+fn hand_written_bcd_clobbers(func: &IrFunction) -> RegMask {
+    let is = |prefix: &str| !func.is_pub && func.name.starts_with(prefix);
+    let base = RegMask::A.union(RegMask::HL);
+    if is("__aun_bcd_to_ascii_") || is("__aun_bcd_add_") || is("__aun_bcd_sub_") {
+        base.union(RegMask::BC).union(RegMask::DE)
+    } else if is("__aun_bcd_digit_count_") {
+        base.union(RegMask::BC)
+    } else {
+        RegMask::NONE
+    }
+}
+
+/// Returns `true` when `start` can reach itself through direct calls.
+fn calls_itself(callees: &[BTreeSet<usize>], start: usize) -> bool {
+    let mut seen = vec![false; callees.len()];
+    let mut stack: Vec<usize> = callees[start].iter().copied().collect();
+    while let Some(u) = stack.pop() {
+        if u == start {
+            return true;
+        }
+        if u < seen.len() && !seen[u] {
+            seen[u] = true;
+            stack.extend(callees[u].iter().copied());
+        }
+    }
+    false
 }
 
 /// Incoming register-parameter setup registers that callers overwrite at the call site
@@ -239,9 +207,8 @@ fn collect_fn_callees_and_indirect_clobbers(
                     }
                 }
                 IrInst::StateTransition { machine_id, .. } => {
-                    // Neither VMIR (`vmir/isel/hsm.rs`) nor legacy (`codegen/inst/state_pool.rs`,
-                    // `codegen/runtime/smc_swap.rs`) touches `IY` in transition glue itself; exact
-                    // hook and overlay-swap clobbers propagate from `on_enter`/`on_exit`/swap callees.
+                    // The transition glue (`vmir/isel/hsm.rs`, `codegen/runtime/smc_swap.rs`) does
+                    // not touch `IY` itself; exact hook and overlay-swap clobbers propagate from `on_enter`/`on_exit`/swap callees.
                     if let Some(m) = program.machines.get(*machine_id as usize) {
                         for st in &m.states {
                             if let Some(eid) = st.on_enter {
@@ -291,7 +258,7 @@ mod tests {
         let mut overrides = HashMap::new();
         // Simulate a VMIR callee whose body only writes `A` (reads `E`/`C`/`B`/`D`).
         overrides.insert(prog.functions[ci].id, RegMask::A);
-        let clob = compute_fn_clobbers_with_overrides(&prog, &pa.fns, &overrides);
+        let clob = compute_fn_clobbers(&prog, &pa.fns, &[], &overrides);
         assert!(
             clob[ci].contains(RegMask::E) && clob[ci].contains(RegMask::C),
             "issue #1013: VMIR override must retain incoming reg-param clobbers E/C, got {:?}",
@@ -364,7 +331,7 @@ mod tests {
         for f in &prog.functions {
             clean_overrides.insert(f.id, RegMask::A.union(RegMask::HL));
         }
-        let clean_clob = compute_fn_clobbers_with_overrides(&prog, &pa.fns, &clean_overrides);
+        let clean_clob = compute_fn_clobbers(&prog, &pa.fns, &[], &clean_overrides);
         assert!(
             !clean_clob[tick_off_i].contains(RegMask::IY),
             "IY-clean StateTransition must not spuriously clobber IY: {:?}",
@@ -382,46 +349,11 @@ mod tests {
             prog.functions[tick_on_i].id,
             RegMask::A.union(RegMask::HL).union(RegMask::IY),
         );
-        let dirty_clob = compute_fn_clobbers_with_overrides(&prog, &pa.fns, &dirty_overrides);
+        let dirty_clob = compute_fn_clobbers(&prog, &pa.fns, &[], &dirty_overrides);
         assert!(
             dirty_clob[drive_i].contains(RegMask::IY),
             "StateDispatch must propagate implementing method's IY clobber: {:?}",
             dirty_clob[drive_i]
         );
-    }
-
-    #[test]
-    fn only_unrolled_byte_copies_clobber_iy() {
-        for (attr, clobbers_iy) in [("", false), ("#[hot]", true)] {
-            let src = format!(
-                r#"
-                {attr}
-                pub fn copy(col: u8, s: &const [u8]) -> u8 {{
-                    let mut c: u8 = col;
-                    let mut i: u16 = 0u16;
-                    while i < s.len() && c < 44u8 {{
-                        let ch: u8 = s[i];
-                        if ch == 0u8 {{ return c; }}
-                        unsafe {{ mem_write_u8(0xF100u16 +% (c as u16), ch) }};
-                        c = c +% 1u8;
-                        i = i +% 1u16;
-                    }}
-                    c
-                }}
-                "#
-            );
-            let mut prog = aun_front::compile_str(0, &src).expect("front");
-            aun_ir::opt::optimize_program(&mut prog);
-            crate::loop_opt::optimize_z80_program(&mut prog, true);
-            let pa = ProgramAnalysis::analyze(&prog);
-            let ci = prog
-                .functions
-                .iter()
-                .position(|f| f.name == "copy")
-                .unwrap();
-            assert!(!pa.fns[ci].byte_copy_loops.is_empty(), "not a copy loop");
-            let clob = compute_fn_clobbers_with_overrides(&prog, &pa.fns, &HashMap::new());
-            assert_eq!(clob[ci].contains(RegMask::IY), clobbers_iy, "{attr}");
-        }
     }
 }

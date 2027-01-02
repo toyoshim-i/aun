@@ -36,14 +36,6 @@ pub struct RamLayout {
     pub global_addrs: Arc<HashMap<u32, u16>>,
     /// `(func_id, slot_id) -> fixed RAM address`
     pub slot_addrs: HashMap<(u32, SlotId), u16>,
-    /// `func_id -> base address of per-function SSA temporary scratch area`
-    pub fn_scratch_bases: HashMap<u32, u16>,
-    /// `func_id -> (sb_lo, sb_hi)` sub-range of scratch strictly dead across basic blocks
-    pub fn_sb_scratch_ranges: HashMap<u32, (u16, u16)>,
-    /// `func_id -> fixed 2-byte scratch address storing outer `IX` when spilled across an inner `IX` region`
-    pub fn_outer_ix_spill_addrs: HashMap<u32, u16>,
-    /// `func_id -> byte offset from scratch_base for each SSA ValueId (0..next_val)`
-    pub fn_val_offsets: HashMap<u32, Vec<u16>>,
     pub global_entries: Vec<GlobalRamEntry>,
     pub fn_frames: Vec<FnRamFrame>,
     pub machine_stage_addr: Option<u16>,
@@ -54,7 +46,6 @@ pub struct RamLayout {
     pub boundary_ram_regions: HashMap<(u32, u8), (u16, u16)>,
 }
 
-pub use aun_ir::call_graph::split_isr_shared_reentrant_fns;
 use aun_ir::call_graph::{
     AddrTakenTargets, mark_reachable as mark_reach, scan_asm_call_targets, scan_extern_call_targets,
 };
@@ -742,49 +733,27 @@ pub fn allocate_uchiguri_with_overlay_plan(
         }
     }
 
-    // 3. Compute frame sizes per function (locals + liveness-colored SSA temporary scratch)
-    let mut locals_sizes = vec![0u16; n];
-    let mut scratch_sizes = vec![0u16; n];
-    let mut dedicated_scratch_bytes = vec![0u16; n];
+    // 3. Compute frame sizes per function. A compiled function needs RAM only for its surviving
+    // frame slots; `local_rel_offsets` tells callers where its parameters in memory live.
     let mut frame_sizes = vec![0u16; n];
     let mut local_rel_offsets: Vec<Vec<Option<u16>>> = vec![Vec::new(); n];
-    let mut fn_val_offsets: HashMap<u32, Vec<u16>> = HashMap::new();
-    let mut outer_ix_spill_rel: Vec<Option<u16>> = vec![None; n];
     for (i, f) in program.functions.iter().enumerate() {
-        if let Some(vf) = analysis.vmir_fns.get(&f.id) {
-            // Post-regalloc Uchiguri: allocate concrete RAM strictly for surviving live VMIR
-            // frame slots (0 bytes when all variables fit in main + opt-in shadow registers!),
-            // while exporting pinned memory-parameter offsets in `local_rel_offsets` so legacy
-            // callers write directly to the VMIR function's parameter slots.
-            let mut rel = vec![None; f.locals.len()];
-            for slot in &vf.vmir.frame_slots {
-                if let crate::vmir::FrameSlotKind::Local(lid) = slot.kind
-                    && let Some(&off) = vf.slot_offsets.get(&slot.id)
-                    && (lid as usize) < rel.len()
-                {
-                    rel[lid as usize] = Some(off);
-                }
-            }
-            local_rel_offsets[i] = rel;
-            locals_sizes[i] = vf.frame_bytes;
-            fn_val_offsets.insert(f.id, Vec::new());
-            scratch_sizes[i] = 0;
-            dedicated_scratch_bytes[i] = 0;
-            outer_ix_spill_rel[i] = None;
-            frame_sizes[i] = vf.frame_bytes;
+        let Some(vf) = analysis.vmir_fns.get(&f.id) else {
+            (local_rel_offsets[i], frame_sizes[i]) =
+                uncompiled_fn_slots(program, f, &analysis.fns[i]);
             continue;
+        };
+        let mut rel = vec![None; f.locals.len()];
+        for slot in &vf.vmir.frame_slots {
+            if let crate::vmir::FrameSlotKind::Local(lid) = slot.kind
+                && let Some(&off) = vf.slot_offsets.get(&slot.id)
+                && (lid as usize) < rel.len()
+            {
+                rel[lid as usize] = Some(off);
+            }
         }
-        let fa = &analysis.fns[i];
-        let (rel_offs, loc_sz) = color_fn_locals(program, f, fa);
-        local_rel_offsets[i] = rel_offs;
-        locals_sizes[i] = loc_sz;
-        let (val_offs, scratch, ded_bytes, spill_rel) =
-            color_fn_scratch(program, f, fa, &analysis.fn_clobbers);
-        fn_val_offsets.insert(f.id, val_offs);
-        scratch_sizes[i] = scratch;
-        dedicated_scratch_bytes[i] = ded_bytes;
-        outer_ix_spill_rel[i] = spill_rel;
-        frame_sizes[i] = loc_sz.saturating_add(scratch);
+        local_rel_offsets[i] = rel;
+        frame_sizes[i] = vf.frame_bytes;
     }
 
     // 4. Bottom-up call-tree RAM overlay offsets, retaining recursion checks.
@@ -961,9 +930,6 @@ pub fn allocate_uchiguri_with_overlay_plan(
 
     // 6. Assign final concrete addresses: main-thread overlay first, then per-priority isolated ISR regions
     let mut slot_addrs = HashMap::new();
-    let mut fn_scratch_bases = HashMap::new();
-    let mut fn_sb_scratch_ranges = HashMap::new();
-    let mut fn_outer_ix_spill_addrs = HashMap::new();
     let mut fn_frames = Vec::new();
     let mut placed_res_main: Vec<(usize, u16, u16)> = Vec::new();
     let mut main_end = overlay_base;
@@ -984,16 +950,6 @@ pub fn allocate_uchiguri_with_overlay_plan(
                 slot_addrs.insert((func.id, sid), addr);
             }
         }
-        let scratch_base = fn_base.wrapping_add(locals_sizes[i]);
-        fn_scratch_bases.insert(func.id, scratch_base);
-        if let Some(rel) = outer_ix_spill_rel[i] {
-            fn_outer_ix_spill_addrs.insert(func.id, scratch_base.wrapping_add(rel));
-        }
-        let sb_lo = scratch_base.wrapping_add(dedicated_scratch_bytes[i]);
-        let sb_hi = scratch_base.wrapping_add(scratch_sizes[i]);
-        if sb_hi > sb_lo {
-            fn_sb_scratch_ranges.insert(func.id, (sb_lo, sb_hi));
-        }
         let fn_end = fn_base.wrapping_add(frame_sizes[i]);
         if frame_sizes[i] > 0 {
             placed_res_main.push((i, fn_base, fn_end));
@@ -1003,9 +959,9 @@ pub fn allocate_uchiguri_with_overlay_plan(
             func_id: func.id,
             name: func.name.clone(),
             locals_base: fn_base,
-            locals_size: locals_sizes[i],
-            scratch_base,
-            scratch_size: scratch_sizes[i],
+            locals_size: frame_sizes[i],
+            scratch_base: fn_base.wrapping_add(frame_sizes[i]),
+            scratch_size: 0,
             stack_depth: None,
         });
     }
@@ -1031,25 +987,15 @@ pub fn allocate_uchiguri_with_overlay_plan(
                     slot_addrs.insert((func.id, sid), addr);
                 }
             }
-            let scratch_base = fn_base.wrapping_add(locals_sizes[i]);
-            fn_scratch_bases.insert(func.id, scratch_base);
-            if let Some(rel) = outer_ix_spill_rel[i] {
-                fn_outer_ix_spill_addrs.insert(func.id, scratch_base.wrapping_add(rel));
-            }
-            let sb_lo = scratch_base.wrapping_add(dedicated_scratch_bytes[i]);
-            let sb_hi = scratch_base.wrapping_add(scratch_sizes[i]);
-            if sb_hi > sb_lo {
-                fn_sb_scratch_ranges.insert(func.id, (sb_lo, sb_hi));
-            }
             let fn_end = fn_base.wrapping_add(frame_sizes[i]);
             group_end = group_end.max(fn_end);
             fn_frames.push(FnRamFrame {
                 func_id: func.id,
                 name: func.name.clone(),
                 locals_base: fn_base,
-                locals_size: locals_sizes[i],
-                scratch_base,
-                scratch_size: scratch_sizes[i],
+                locals_size: frame_sizes[i],
+                scratch_base: fn_base.wrapping_add(frame_sizes[i]),
+                scratch_size: 0,
                 stack_depth: None,
             });
         }
@@ -1300,23 +1246,13 @@ pub fn allocate_uchiguri_with_overlay_plan(
                         slot_addrs.insert((func.id, sid), addr);
                     }
                 }
-                let scratch_base = fn_base.wrapping_add(locals_sizes[i]);
-                fn_scratch_bases.insert(func.id, scratch_base);
-                if let Some(rel) = outer_ix_spill_rel[i] {
-                    fn_outer_ix_spill_addrs.insert(func.id, scratch_base.wrapping_add(rel));
-                }
-                let sb_lo = scratch_base.wrapping_add(dedicated_scratch_bytes[i]);
-                let sb_hi = scratch_base.wrapping_add(scratch_sizes[i]);
-                if sb_hi > sb_lo {
-                    fn_sb_scratch_ranges.insert(func.id, (sb_lo, sb_hi));
-                }
                 fn_frames.push(FnRamFrame {
                     func_id: func.id,
                     name: func.name.clone(),
                     locals_base: fn_base,
-                    locals_size: locals_sizes[i],
-                    scratch_base,
-                    scratch_size: scratch_sizes[i],
+                    locals_size: frame_sizes[i],
+                    scratch_base: fn_base.wrapping_add(frame_sizes[i]),
+                    scratch_size: 0,
                     stack_depth: None,
                 });
             }
@@ -1339,10 +1275,6 @@ pub fn allocate_uchiguri_with_overlay_plan(
         init_bytes,
         global_addrs: Arc::new(global_addrs),
         slot_addrs,
-        fn_scratch_bases,
-        fn_sb_scratch_ranges,
-        fn_outer_ix_spill_addrs,
-        fn_val_offsets,
         global_entries,
         fn_frames,
         machine_stage_addr,
@@ -1350,886 +1282,36 @@ pub fn allocate_uchiguri_with_overlay_plan(
     })
 }
 
-/// Assigns compact relative byte offsets to `func.locals`:
-/// - Parameters (`0..param_count`) and any address-taken (`AddrLocal`) locals get dedicated slots.
-/// - Non-address-taken scalar/local slots are interval-colored across flattened instruction
-///   positions (conservatively extended over enclosing loop back-edges) so disjoint `if`/`else`
-///   and sequential scopes share the exact same Uchiguri RAM bytes.
-pub(crate) fn color_fn_locals(
+/// Places the locals of a function that has no compiled body one after another: the hand-written
+/// BCD helpers read only the parameters that do not arrive in a register. A function without any
+/// instruction keeps all of its locals.
+pub(crate) fn uncompiled_fn_slots(
     program: &IrProgram,
     func: &IrFunction,
     fa: &crate::analysis::FnAnalysis,
 ) -> (Vec<Option<u16>>, u16) {
-    let n_slots = func.locals.len();
-    if n_slots == 0 {
-        return (Vec::new(), 0);
-    }
-    // Synthetic empty-body functions (e.g. unit tests) keep sequential layout
-    if func.blocks.iter().all(|b| b.insts.is_empty()) {
-        let mut offs = Vec::with_capacity(n_slots);
-        let mut cur = 0u16;
-        for local in &func.locals {
-            offs.push(Some(cur));
-            cur = cur.wrapping_add(program.type_size(&local.ty).max(1));
-        }
-        return (offs, cur);
-    }
-
-    // A local slot only escapes if its `AddrLocal` value is used by anything other than
-    // direct `LoadPtr(addr)` or `StorePtr(addr, val != addr)`.
-    let mut addr_escaped = vec![false; n_slots];
-    let mut addr_local_slot: HashMap<ValueId, usize> = HashMap::new();
-    let mut aliased_val_slot: HashMap<ValueId, usize> = HashMap::new();
-    let mut min_pos: Vec<Option<usize>> = vec![None; n_slots];
-    let mut max_pos: Vec<Option<usize>> = vec![None; n_slots];
-
-    // Map BlockId -> (start_pos, end_pos) in flattened RPO instruction space
-    let cfg = aun_ir::cfg::Cfg::build(func);
-    let mut bb_pos: HashMap<BlockId, (usize, usize)> = HashMap::new();
-    let mut cur_pos = 0usize;
-    for &bi in cfg.rpo_indices() {
-        let bb = &func.blocks[bi];
-        let start = cur_pos;
-        for (ii, inst) in bb.insts.iter().enumerate() {
-            match inst {
-                IrInst::AddrLocal { dst, slot } => {
-                    let s = *slot as usize;
-                    if s < n_slots {
-                        addr_local_slot.insert(*dst, s);
-                        min_pos[s] = Some(min_pos[s].map_or(cur_pos, |m| m.min(cur_pos)));
-                        max_pos[s] = Some(max_pos[s].map_or(cur_pos, |m| m.max(cur_pos)));
-                        let escapes = func.blocks.iter().any(|b| {
-                            b.insts.iter().any(|u| {
-                                u.uses_val(*dst)
-                                    && !matches!(u, IrInst::LoadPtr { addr, .. } if *addr == *dst)
-                                    && !matches!(u, IrInst::StorePtr { addr, val, .. } if *addr == *dst && *val != *dst)
-                            }) || matches!(
-                                b.term,
-                                Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } if v == *dst
-                            )
-                        });
-                        if escapes {
-                            addr_escaped[s] = true;
-                        }
-                    }
-                }
-                IrInst::LoadPtr {
-                    dst,
-                    addr,
-                    ty,
-                    volatile,
-                } => {
-                    if let Some(&s) = addr_local_slot.get(addr) {
-                        min_pos[s] = Some(min_pos[s].map_or(cur_pos, |m| m.min(cur_pos)));
-                        max_pos[s] = Some(max_pos[s].map_or(cur_pos, |m| m.max(cur_pos)));
-                        if !*volatile
-                            && matches!(program.type_size(ty), 1 | 2 | 4)
-                            && !fa.direct_reg_dsts.contains_key(dst)
-                            && crate::analysis::can_alias_const_addr_load(
-                                program,
-                                func,
-                                bi,
-                                ii,
-                                *dst,
-                                crate::analysis::ConstAddrSrc::Local(s as SlotId),
-                            )
-                        {
-                            aliased_val_slot.insert(*dst, s);
-                        }
-                    }
-                }
-                IrInst::StorePtr { addr, .. } => {
-                    if let Some(&s) = addr_local_slot.get(addr) {
-                        min_pos[s] = Some(min_pos[s].map_or(cur_pos, |m| m.min(cur_pos)));
-                        max_pos[s] = Some(max_pos[s].map_or(cur_pos, |m| m.max(cur_pos)));
-                    }
-                }
-                IrInst::LoadLocal { dst, slot, .. } => {
-                    let s = *slot as usize;
-                    if s < n_slots {
-                        min_pos[s] = Some(min_pos[s].map_or(cur_pos, |m| m.min(cur_pos)));
-                        max_pos[s] = Some(max_pos[s].map_or(cur_pos, |m| m.max(cur_pos)));
-                        if crate::analysis::can_alias_local_load(func, bi, ii, *dst, *slot) {
-                            aliased_val_slot.insert(*dst, s);
-                        }
-                    }
-                }
-                IrInst::SlicePtr { dst, slice, .. } | IrInst::SliceLen { dst, slice } => {
-                    if let Some(&s) = aliased_val_slot.get(slice)
-                        && crate::analysis::can_alias_local_load(func, bi, ii, *dst, s as SlotId)
-                    {
-                        aliased_val_slot.insert(*dst, s);
-                    }
-                }
-                IrInst::StoreLocal { slot, .. } => {
-                    let s = *slot as usize;
-                    if s < n_slots {
-                        min_pos[s] = Some(min_pos[s].map_or(cur_pos, |m| m.min(cur_pos)));
-                        max_pos[s] = Some(max_pos[s].map_or(cur_pos, |m| m.max(cur_pos)));
-                    }
-                }
-                _ => {}
-            }
-            cur_pos += 1;
-        }
-        bb_pos.insert(bb.id, (start, cur_pos));
-        cur_pos += 1; // terminator slot
-    }
-
-    // Extend local slot lifetimes across every RPO use of aliased LoadLocal/SlicePtr/SliceLen values.
-    if !aliased_val_slot.is_empty() {
-        let mut use_pos = 0usize;
-        for &bi in cfg.rpo_indices() {
-            let bb = &func.blocks[bi];
-            for inst in &bb.insts {
-                inst.for_each_use(|v| {
-                    if let Some(&s) = aliased_val_slot.get(&v) {
-                        min_pos[s] = Some(min_pos[s].map_or(use_pos, |m| m.min(use_pos)));
-                        max_pos[s] = Some(max_pos[s].map_or(use_pos, |m| m.max(use_pos)));
-                    }
-                });
-                use_pos += 1;
-            }
-            if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term
-                && let Some(&s) = aliased_val_slot.get(&v)
-            {
-                min_pos[s] = Some(min_pos[s].map_or(use_pos, |m| m.min(use_pos)));
-                max_pos[s] = Some(max_pos[s].map_or(use_pos, |m| m.max(use_pos)));
-            }
-            use_pos += 1;
-        }
-    }
-
-    let reg_p1 = fa.uses_reg_param1;
-    let reg_p2 = fa.uses_reg_param2;
-    let is_extra_reg_param = |s: usize| fa.extra_reg_params.iter().any(|&(p, _)| p == s);
-    // Register-passed params are live from prologue entry (`pos = 0`);
-    // if non-escaping and not already in IX/B/C/BC, color them so later locals can reuse their RAM!
-    for s in 0..func.param_count {
-        let is_reg_param =
-            s == 0 || (s == 1 && reg_p1) || (s == 2 && reg_p2) || is_extra_reg_param(s);
-        if is_reg_param
-            && !addr_escaped[s]
-            && !fa.is_ix_slot(s as SlotId)
-            && fa.reg_alloc.slot_reg(s as SlotId).is_none()
-        {
-            min_pos[s] = Some(0);
-            max_pos[s] = Some(max_pos[s].unwrap_or(0));
-        }
-    }
-
-    // A byte-copy loop reads its source, destination and count slots together when its
-    // preheader jumps into the loop, but the IR shows only their stores. Keep all three live
-    // to the end of that block so they never share RAM with each other.
-    for bcl in &fa.byte_copy_loops {
-        for bb in &func.blocks {
-            if bb.id == bcl.step_bb || !matches!(bb.term, Terminator::Goto(t) if t == bcl.hdr_bb) {
-                continue;
-            }
-            let Some(&(_, end)) = bb_pos.get(&bb.id) else {
-                continue;
-            };
-            for slot in [bcl.src_slot, bcl.dst_slot, bcl.cnt_slot] {
-                let s = slot as usize;
-                if s < n_slots && min_pos[s].is_some() {
-                    max_pos[s] = Some(max_pos[s].map_or(end, |m| m.max(end)));
-                }
-            }
-        }
-    }
-
-    // Collect natural loop intervals from CFG dominance analysis (ignoring forward edges in Vec order)
-    let mut loops: Vec<(usize, usize)> = Vec::new();
-    for lp in cfg.natural_loops() {
-        if let Some(&(l_lo, _)) = bb_pos.get(&lp.header) {
-            let l_hi = lp
-                .body
-                .iter()
-                .filter_map(|id| bb_pos.get(id).map(|&(_, end)| end))
-                .max()
-                .unwrap_or(l_lo);
-            loops.push((l_lo, l_hi));
-        }
-    }
-
-    // Extend any slot's live range that crosses a loop boundary (either defined before the loop
-    // and used inside/after it, OR defined inside the loop and read after it).
-    for s in 0..n_slots {
-        if let (Some(mut lo), Some(mut hi)) = (min_pos[s], max_pos[s]) {
-            let mut changed = true;
-            while changed {
-                changed = false;
-                for &(l_lo, l_hi) in &loops {
-                    let crosses_in = lo < l_lo && hi >= l_lo && hi < l_hi;
-                    let crosses_out = lo > l_lo && lo <= l_hi && hi > l_hi;
-                    if crosses_in {
-                        hi = l_hi;
-                        changed = true;
-                    }
-                    if crosses_out {
-                        lo = l_lo;
-                        changed = true;
-                    }
-                }
-            }
-            min_pos[s] = Some(lo);
-            max_pos[s] = Some(hi);
-        }
-    }
-
-    let mut offsets: Vec<Option<u16>> = vec![None; n_slots];
-    let mut dedicated_end = 0u16;
-    let mut colorable: Vec<(usize, usize, u16, usize)> = Vec::new(); // (lo, hi, size, slot_idx)
-
-    for (s, local) in func.locals.iter().enumerate() {
-        let sz = program.type_size(&local.ty).max(1);
-        let is_reg_param = s < func.param_count
-            && (s == 0 || (s == 1 && reg_p1) || (s == 2 && reg_p2) || is_extra_reg_param(s));
-        if fa.is_ix_slot(s as SlotId)
-            || (fa.iy_param_slot == Some(s as SlotId) && is_reg_param)
-            || fa.is_iy_alias_slot(s as SlotId)
-            || fa.iy_local_slot.is_some_and(|(is, _)| is == s as SlotId)
-            || fa.is_iy_stepped_slot(s as SlotId)
-            || fa.is_ix_alias_slot(s as SlotId)
-            || fa.reg_alloc.slot_reg(s as SlotId).is_some()
-            || fa.remat_global_slots.contains_key(&(s as SlotId))
-            || fa.entry_direct_params.contains_key(&(s as SlotId))
-        {
-            // Kept in register (`IX`/`IY`/`B`/`C`/`BC`), rematerialized from a global, or consumed
-            // directly from its entry register in `bb0`; never stored in RAM (#1015: leave `None`
-            // so `slot_addrs` never receives a phantom offset 0 overlapping an escaped local).
-            continue;
-        }
-        if (s < func.param_count && !is_reg_param) || addr_escaped[s] {
-            offsets[s] = Some(dedicated_end);
-            dedicated_end = dedicated_end.wrapping_add(sz);
-        } else if let (Some(lo), Some(hi)) = (min_pos[s], max_pos[s]) {
-            colorable.push((lo, hi, sz, s));
-        }
-    }
-
-    // First-fit byte-range coloring for non-overlapping local live ranges
-    colorable.sort_by_key(|&(lo, hi, _, s)| (lo, hi, s));
-    let mut placed: Vec<(u16, u16, usize, usize)> = Vec::new(); // (off, end_off, lo, hi)
-    let mut total_end = dedicated_end;
-
-    for (lo, hi, sz, s) in colorable {
-        let mut cand = dedicated_end;
-        loop {
-            let cand_end = cand.wrapping_add(sz);
-            let conflict = placed
-                .iter()
-                .find(|&&(po, pe, plo, phi)| {
-                    // Time intervals overlap AND byte ranges overlap
-                    lo <= phi && hi >= plo && cand < pe && cand_end > po
-                })
-                .copied();
-            if let Some((_, pe, _, _)) = conflict {
-                cand = pe;
-            } else {
-                offsets[s] = Some(cand);
-                placed.push((cand, cand_end, lo, hi));
-                total_end = total_end.max(cand_end);
-                break;
-            }
-        }
-    }
-
-    (offsets, total_end)
-}
-
-/// Assigns compact byte-packed scratch offsets to SSA `ValueId`s in `func`:
-/// - Always-folded constants/addresses and aliased `LoadLocal`s need 0 scratch bytes.
-/// - Any `ValueId` used in a different basic block than where it was defined gets a dedicated slot.
-/// - Single-block `ValueId`s are byte-range interval-colored per block and share a tiny scratch pool.
-///
-/// Returns `(val_offsets, total_scratch_bytes, dedicated_bytes)`.
-pub(crate) fn color_fn_scratch(
-    program: &IrProgram,
-    func: &IrFunction,
-    fa: &crate::analysis::FnAnalysis,
-    fn_clobbers: &[crate::regalloc::RegMask],
-) -> (Vec<u16>, u16, u16, Option<u16>) {
-    let nv = func.next_val as usize;
-    let needs_outer_ix_spill = fa
-        .ix_inner_region
-        .as_ref()
-        .is_some_and(|r| r.spill_outer_ix && !r.use_iy);
-    if nv == 0 {
-        return if needs_outer_ix_spill {
-            (Vec::new(), 2, 2, Some(0))
-        } else {
-            (Vec::new(), 0, 0, None)
-        };
-    }
-    let val_sizes = &fa.val_sizes;
-    let fused_cmp_dsts = &fa.fused_cmp_dsts;
-    let empty_skip: HashSet<(usize, usize)> = HashSet::new();
-    let mut def_loc: Vec<Option<(usize, usize)>> = vec![None; nv];
-    let mut no_scratch: Vec<bool> = vec![false; nv];
-    let mut last_use_same_bb: Vec<Option<usize>> = vec![None; nv];
-    let mut cross_block: Vec<bool> = vec![false; nv];
-
-    let is_ix_slot_here = |slot: SlotId| -> bool {
-        if fa.uses_iy_inner_region() {
-            fa.ix_param_slot == Some(slot)
-        } else {
-            fa.is_ix_slot(slot)
-        }
+    let is_empty = func.blocks.iter().all(|b| b.insts.is_empty());
+    let in_register = |p: usize| {
+        p == 0
+            || (p == 1 && fa.uses_reg_param1)
+            || (p == 2 && fa.uses_reg_param2)
+            || fa.extra_reg_params.iter().any(|&(q, _)| q == p)
     };
-    let mut ix_vals: HashMap<ValueId, i8> = HashMap::new();
-    let mut inner_ix_vals: HashMap<ValueId, i8> = HashMap::new();
-    let mut outer_ix_vals: HashMap<ValueId, i8> = HashMap::new();
-    let mut ix_param_addr_vals: HashMap<ValueId, i8> = HashMap::new();
-    let mut outer_ix_param_addr_vals: HashMap<ValueId, i8> = HashMap::new();
-    let mut const_addr_vals: HashSet<ValueId> = HashSet::new();
-    let mut const_addr_srcs: HashMap<ValueId, crate::analysis::ConstAddrSrc> = HashMap::new();
-    let mut const_int_vals: HashSet<ValueId> = HashSet::new();
-    let mut const_int_nums: HashMap<ValueId, i64> = HashMap::new();
-    let mut local_alias_slots: HashMap<ValueId, SlotId> = HashMap::new();
-    let mut const_addr_load_srcs: HashMap<ValueId, crate::analysis::ConstAddrSrc> = HashMap::new();
-    let bcl_bbs: HashSet<BlockId> = fa
-        .byte_copy_loops
+    let mut end = 0u16;
+    let slots = func
+        .locals
         .iter()
-        .flat_map(|b| [b.hdr_bb, b.step_bb])
+        .enumerate()
+        .map(|(p, local)| {
+            if !is_empty && (p >= func.param_count || in_register(p)) {
+                return None;
+            }
+            let at = end;
+            end = end.saturating_add(program.type_size(&local.ty).max(1));
+            Some(at)
+        })
         .collect();
-    let cfg = aun_ir::cfg::Cfg::build(func);
-    let mut visit_order: Vec<usize> = cfg.rpo_indices().to_vec();
-    let mut seen_bi = vec![false; func.blocks.len()];
-    for &bi in &visit_order {
-        if bi < seen_bi.len() {
-            seen_bi[bi] = true;
-        }
-    }
-    for (bi, &visited) in seen_bi.iter().enumerate() {
-        if !visited {
-            visit_order.push(bi);
-        }
-    }
-    let inner_local_slot = fa.ix_inner_region.as_ref().and_then(|r| {
-        if r.use_iy {
-            return None;
-        }
-        match r.kind {
-            crate::analysis::IxInnerKind::LocalSlot { .. } => fa.ix_local_slot,
-            crate::analysis::IxInnerKind::StaticElem(_) => None,
-        }
-    });
-    for bi in visit_order {
-        let bb = &func.blocks[bi];
-        let in_inner = fa
-            .ix_inner_region
-            .as_ref()
-            .is_some_and(|r| !r.use_iy && r.inner_bbs.contains(&bb.id));
-        let mut ix_loaded_vals: HashSet<ValueId> = HashSet::new();
-        for (ii, inst) in bb.insts.iter().enumerate() {
-            if let Some(d) = inst.dst()
-                && (d as usize) < nv
-            {
-                def_loc[d as usize] = Some((bi, ii));
-                if fa.direct_reg_dsts.contains_key(&d) {
-                    no_scratch[d as usize] = true;
-                }
-                let folded = match inst {
-                    IrInst::ConstInt { val, .. } => {
-                        const_int_vals.insert(d);
-                        const_int_nums.insert(d, *val);
-                        crate::analysis::is_const_always_folded(
-                            program,
-                            func,
-                            d,
-                            fused_cmp_dsts,
-                            &empty_skip,
-                        )
-                    }
-                    IrInst::ConstBool { .. } => crate::analysis::is_const_always_folded(
-                        program,
-                        func,
-                        d,
-                        fused_cmp_dsts,
-                        &empty_skip,
-                    ),
-                    IrInst::BinOp { .. } => fused_cmp_dsts.contains(&d),
-                    IrInst::AddrLocal { slot, .. } => {
-                        if in_inner {
-                            let inner_disp = if inner_local_slot == Some(*slot) {
-                                Some(0)
-                            } else {
-                                fa.ix_inner_region.as_ref().and_then(|r| match &r.kind {
-                                    crate::analysis::IxInnerKind::StaticElem(inner) => {
-                                        inner.alias_slots.get(slot).copied()
-                                    }
-                                    crate::analysis::IxInnerKind::LocalSlot { .. } => None,
-                                })
-                            };
-                            if let Some(disp) = inner_disp {
-                                ix_param_addr_vals.insert(d, disp);
-                                true
-                            } else if let Some(disp) = fa.outer_ix_alias_slot_disp(*slot) {
-                                outer_ix_param_addr_vals.insert(d, disp);
-                                true
-                            } else {
-                                const_addr_vals.insert(d);
-                                const_addr_srcs
-                                    .insert(d, crate::analysis::ConstAddrSrc::Local(*slot));
-                                crate::analysis::is_const_addr_always_folded(
-                                    program,
-                                    func,
-                                    d,
-                                    &empty_skip,
-                                )
-                            }
-                        } else if is_ix_slot_here(*slot) {
-                            ix_param_addr_vals.insert(d, 0);
-                            true
-                        } else if let Some(disp) = fa.ix_alias_slot_disp(*slot) {
-                            ix_param_addr_vals.insert(d, disp);
-                            if fa.outer_ix_alias_slot_disp(*slot).is_some() {
-                                outer_ix_param_addr_vals.insert(d, disp);
-                            }
-                            true
-                        } else {
-                            const_addr_vals.insert(d);
-                            const_addr_srcs.insert(d, crate::analysis::ConstAddrSrc::Local(*slot));
-                            crate::analysis::is_const_addr_always_folded(
-                                program,
-                                func,
-                                d,
-                                &empty_skip,
-                            )
-                        }
-                    }
-                    IrInst::AddrGlobal { global, .. } => {
-                        const_addr_vals.insert(d);
-                        let g = &program.globals[*global as usize];
-                        if !g.in_rom && !g.is_extern {
-                            const_addr_srcs
-                                .insert(d, crate::analysis::ConstAddrSrc::Global(*global));
-                        }
-                        crate::analysis::is_const_addr_always_folded(program, func, d, &empty_skip)
-                    }
-                    IrInst::AddrFn { .. } => {
-                        const_addr_vals.insert(d);
-                        crate::analysis::is_const_addr_always_folded(program, func, d, &empty_skip)
-                    }
-                    IrInst::LoadLocal { slot, .. } => {
-                        if in_inner {
-                            let inner_disp = if inner_local_slot == Some(*slot) {
-                                Some(0)
-                            } else {
-                                fa.ix_inner_region.as_ref().and_then(|r| match &r.kind {
-                                    crate::analysis::IxInnerKind::StaticElem(inner) => {
-                                        inner.alias_slots.get(slot).copied()
-                                    }
-                                    crate::analysis::IxInnerKind::LocalSlot { .. } => None,
-                                })
-                            };
-                            if let Some(disp) = inner_disp {
-                                inner_ix_vals.insert(d, disp);
-                                true
-                            } else if let Some(disp) = fa.outer_ix_alias_slot_disp(*slot) {
-                                outer_ix_vals.insert(d, disp);
-                                true
-                            } else if let Some(reg) = fa.reg_alloc.slot_reg(*slot) {
-                                crate::analysis::can_alias_reg_load(
-                                    program,
-                                    func,
-                                    &fa.reg_alloc,
-                                    fn_clobbers,
-                                    (bi, ii),
-                                    d,
-                                    reg,
-                                )
-                            } else if bi == 0 && fa.entry_direct_params.contains_key(slot) {
-                                true
-                            } else if let Some(&(gid, _)) = fa.remat_global_slots.get(slot) {
-                                let src = crate::analysis::ConstAddrSrc::Global(gid);
-                                let aliased = !fa.direct_reg_dsts.contains_key(&d)
-                                    && crate::analysis::can_alias_const_addr_load(
-                                        program, func, bi, ii, d, src,
-                                    );
-                                if aliased {
-                                    const_addr_load_srcs.insert(d, src);
-                                }
-                                aliased
-                            } else {
-                                let aliased =
-                                    crate::analysis::can_alias_local_load(func, bi, ii, d, *slot);
-                                if aliased {
-                                    local_alias_slots.insert(d, *slot);
-                                }
-                                aliased
-                            }
-                        } else if is_ix_slot_here(*slot) {
-                            ix_vals.insert(d, 0);
-                            true
-                        } else if let Some(disp) = fa.ix_alias_slot_disp(*slot) {
-                            ix_vals.insert(d, disp);
-                            if fa.outer_ix_alias_slot_disp(*slot).is_some() {
-                                outer_ix_vals.insert(d, disp);
-                            }
-                            true
-                        } else if let Some(reg) = fa.reg_alloc.slot_reg(*slot) {
-                            crate::analysis::can_alias_reg_load(
-                                program,
-                                func,
-                                &fa.reg_alloc,
-                                fn_clobbers,
-                                (bi, ii),
-                                d,
-                                reg,
-                            )
-                        } else if bi == 0 && fa.entry_direct_params.contains_key(slot) {
-                            true
-                        } else if let Some(&(gid, _)) = fa.remat_global_slots.get(slot) {
-                            let src = crate::analysis::ConstAddrSrc::Global(gid);
-                            let aliased = !fa.direct_reg_dsts.contains_key(&d)
-                                && crate::analysis::can_alias_const_addr_load(
-                                    program, func, bi, ii, d, src,
-                                );
-                            if aliased {
-                                const_addr_load_srcs.insert(d, src);
-                            }
-                            aliased
-                        } else {
-                            let aliased =
-                                crate::analysis::can_alias_local_load(func, bi, ii, d, *slot);
-                            if aliased {
-                                local_alias_slots.insert(d, *slot);
-                            }
-                            aliased
-                        }
-                    }
-                    IrInst::SlicePtr { slice, .. } => {
-                        local_alias_slots.get(slice).is_some_and(|&s| {
-                            crate::analysis::can_alias_local_load(func, bi, ii, d, s)
-                        }) || matches!(
-                            const_addr_load_srcs.get(slice),
-                            Some(&crate::analysis::ConstAddrSrc::Local(s))
-                                if crate::analysis::can_alias_local_load(func, bi, ii, d, s)
-                        )
-                    }
-                    IrInst::SliceLen { slice, .. } => {
-                        local_alias_slots.get(slice).is_some_and(|&s| {
-                            crate::analysis::can_alias_local_load(func, bi, ii, d, s)
-                        })
-                    }
-                    IrInst::MakeSlice { ptr, len, .. } => {
-                        const_addr_vals.contains(ptr)
-                            && const_int_vals.contains(len)
-                            && func.blocks.iter().all(|b| {
-                                b.insts.iter().all(|u| {
-                                !u.uses_val(d)
-                                    || matches!(u, IrInst::Call { args, .. } if args.contains(&d))
-                                    || matches!(u, IrInst::StoreLocal { val, .. } if *val == d)
-                            }) && !matches!(
-                                b.term,
-                                Terminator::Branch { cond: v, .. } if v == d
-                            )
-                            })
-                    }
-                    IrInst::IndexAddr {
-                        base,
-                        index,
-                        elem_size,
-                        len,
-                        ..
-                    } => {
-                        if let Some(&c_idx) = const_int_nums.get(index)
-                            && (*len == 0 || (c_idx >= 0 && (c_idx as u32) < *len))
-                            && u16::try_from(c_idx)
-                                .ok()
-                                .and_then(|i| i.checked_mul(*elem_size))
-                                .is_some()
-                            && let Some(&src) = const_addr_srcs.get(base)
-                        {
-                            const_addr_srcs.insert(d, src);
-                        }
-                        if in_inner && fa.is_inner_ix_static_val(d) {
-                            inner_ix_vals.insert(d, 0);
-                            true
-                        } else if fa
-                            .ix_static_elem
-                            .as_ref()
-                            .is_some_and(|ise| ise.index_vals.contains(&d))
-                        {
-                            if in_inner {
-                                outer_ix_vals.insert(d, 0);
-                            } else {
-                                ix_vals.insert(d, 0);
-                                outer_ix_vals.insert(d, 0);
-                            }
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    IrInst::FieldAddr {
-                        base, byte_offset, ..
-                    } => {
-                        if let Some(&src) = const_addr_srcs.get(base) {
-                            const_addr_srcs.insert(d, src);
-                        }
-                        if in_inner {
-                            if let Some(&disp) = inner_ix_vals.get(base)
-                                && let Some(nd) = (disp as i32)
-                                    .checked_add(*byte_offset as i32)
-                                    .filter(|&x| (-128..=125).contains(&x))
-                            {
-                                inner_ix_vals.insert(d, nd as i8);
-                                true
-                            } else if let Some(&disp) = outer_ix_vals.get(base)
-                                && let Some(nd) = (disp as i32)
-                                    .checked_add(*byte_offset as i32)
-                                    .filter(|&x| (-128..=125).contains(&x))
-                            {
-                                outer_ix_vals.insert(d, nd as i8);
-                                true
-                            } else {
-                                false
-                            }
-                        } else if let Some(&disp) = ix_vals.get(base)
-                            && let Some(nd) = (disp as i32)
-                                .checked_add(*byte_offset as i32)
-                                .filter(|&x| (-128..=125).contains(&x))
-                        {
-                            ix_vals.insert(d, nd as i8);
-                            if outer_ix_vals.contains_key(base) {
-                                outer_ix_vals.insert(d, nd as i8);
-                            }
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    IrInst::LoadPtr {
-                        addr, ty, volatile, ..
-                    } => {
-                        let sz = program.type_size(ty);
-                        let cur_ix = if in_inner { &inner_ix_vals } else { &ix_vals };
-                        if fa.remat_dead_loads.contains(&d) {
-                            true
-                        } else if !*volatile && let Some(&disp) = ix_param_addr_vals.get(addr) {
-                            if in_inner {
-                                inner_ix_vals.insert(d, disp);
-                            } else {
-                                ix_vals.insert(d, disp);
-                            }
-                            true
-                        } else if !*volatile
-                            && in_inner
-                            && let Some(&disp) = outer_ix_param_addr_vals.get(addr)
-                        {
-                            outer_ix_vals.insert(d, disp);
-                            true
-                        } else if !*volatile
-                            && !fa.direct_reg_dsts.contains_key(&d)
-                            && let Some(&disp) = cur_ix.get(addr)
-                            && matches!(sz, 1 | 2 | 4)
-                            && crate::codegen::index_disp_fits(disp, sz)
-                            && crate::analysis::can_alias_ix_load(
-                                program,
-                                func,
-                                bi,
-                                ii,
-                                d,
-                                fused_cmp_dsts,
-                                fa,
-                            )
-                        {
-                            ix_loaded_vals.insert(d);
-                            true
-                        } else if !*volatile
-                            && !fa.direct_reg_dsts.contains_key(&d)
-                            && matches!(sz, 1 | 2 | 4)
-                            && let Some(&src) = const_addr_srcs.get(addr)
-                            && crate::analysis::can_alias_const_addr_load(
-                                program, func, bi, ii, d, src,
-                            )
-                        {
-                            const_addr_load_srcs.insert(d, src);
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    IrInst::Cast {
-                        from_ty,
-                        to_ty,
-                        val,
-                        ..
-                    } => {
-                        let from_sz = program.type_size(from_ty);
-                        let to_sz = program.type_size(to_ty);
-                        if from_sz == 2
-                            && to_sz == 2
-                            && let Some(&src) = const_addr_srcs.get(val)
-                        {
-                            const_addr_srcs.insert(d, src);
-                        }
-                        if from_sz == 2
-                            && to_sz == 2
-                            && !matches!(from_ty, IrType::Fixed { .. })
-                            && !matches!(to_ty, IrType::Fixed { .. })
-                            && let Some(disp) = (if in_inner {
-                                inner_ix_vals
-                                    .get(val)
-                                    .or_else(|| outer_ix_vals.get(val))
-                                    .copied()
-                            } else {
-                                ix_vals.get(val).copied()
-                            })
-                        {
-                            if in_inner {
-                                if inner_ix_vals.contains_key(val) {
-                                    inner_ix_vals.insert(d, disp);
-                                } else {
-                                    outer_ix_vals.insert(d, disp);
-                                }
-                            } else {
-                                ix_vals.insert(d, disp);
-                                if outer_ix_vals.contains_key(val) {
-                                    outer_ix_vals.insert(d, disp);
-                                }
-                            }
-                            true
-                        } else if !fa.direct_reg_dsts.contains_key(&d)
-                            && ix_loaded_vals.contains(val)
-                            && !matches!(from_ty, IrType::Fixed { .. })
-                            && !matches!(to_ty, IrType::Fixed { .. })
-                            && ((from_sz == 2 && to_sz == 2)
-                                || (from_sz == 1
-                                    && to_sz == 1
-                                    && (*to_ty != IrType::Bool || *from_ty == IrType::Bool)))
-                            && crate::analysis::can_alias_ix_load(
-                                program,
-                                func,
-                                bi,
-                                ii,
-                                d,
-                                fused_cmp_dsts,
-                                fa,
-                            )
-                        {
-                            ix_loaded_vals.insert(d);
-                            true
-                        } else if from_sz == 2 && to_sz == 2 && const_addr_vals.contains(val) {
-                            const_addr_vals.insert(d);
-                            crate::analysis::is_const_addr_always_folded(
-                                program,
-                                func,
-                                d,
-                                &empty_skip,
-                            )
-                        } else {
-                            false
-                        }
-                    }
-                    _ => false,
-                };
-                if folded || bcl_bbs.contains(&bb.id) {
-                    no_scratch[d as usize] = true;
-                }
-            }
-        }
-    }
-
-    let mut mark_use = |v: ValueId, bi: usize, ii: usize| {
-        let idx = v as usize;
-        if idx >= nv {
-            return;
-        }
-        match def_loc[idx] {
-            Some((dbi, _)) if dbi == bi => {
-                last_use_same_bb[idx] = Some(last_use_same_bb[idx].map_or(ii, |cur| cur.max(ii)));
-            }
-            _ => {
-                cross_block[idx] = true;
-            }
-        }
-    };
-
-    for (bi, bb) in func.blocks.iter().enumerate() {
-        for (ii, inst) in bb.insts.iter().enumerate() {
-            inst.for_each_use(|v| mark_use(v, bi, ii));
-        }
-        let term_pos = bb.insts.len();
-        if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term {
-            mark_use(v, bi, term_pos);
-        }
-    }
-
-    let mut offsets = vec![u16::MAX; nv];
-    let mut dedicated_bytes = 0u16;
-    let outer_ix_spill_rel = if needs_outer_ix_spill {
-        let off = dedicated_bytes;
-        dedicated_bytes = dedicated_bytes.saturating_add(2);
-        Some(off)
-    } else {
-        None
-    };
-    for v in 0..nv {
-        if cross_block[v] && !no_scratch[v] {
-            let sz = val_sizes
-                .get(&(v as ValueId))
-                .copied()
-                .unwrap_or(2)
-                .clamp(1, 4);
-            offsets[v] = dedicated_bytes;
-            dedicated_bytes = dedicated_bytes.saturating_add(sz);
-        }
-    }
-
-    // Byte-range interval-color single-block values per block; all blocks share `dedicated_bytes..`
-    let mut max_total_bytes = dedicated_bytes;
-    for bi in 0..func.blocks.len() {
-        // Collect (def_ii, end_ii, size, val_id) for single-block values defined in `bi`
-        let mut intervals: Vec<(usize, usize, u16, usize)> = Vec::new();
-        for v in 0..nv {
-            if !cross_block[v]
-                && !no_scratch[v]
-                && let Some((dbi, dii)) = def_loc[v]
-                && dbi == bi
-            {
-                let end_ii = last_use_same_bb[v].unwrap_or(dii);
-                let sz = val_sizes
-                    .get(&(v as ValueId))
-                    .copied()
-                    .unwrap_or(2)
-                    .clamp(1, 4);
-                intervals.push((dii, end_ii, sz, v));
-            }
-        }
-        intervals.sort_by_key(|&(s, e, _, v)| (s, e, v));
-        let mut placed: Vec<(u16, u16, usize, usize)> = Vec::new(); // (off, end_off, start, end)
-        for (start, end, sz, v) in intervals {
-            let mut cand = dedicated_bytes;
-            loop {
-                let cand_end = cand.saturating_add(sz);
-                let conflict = placed
-                    .iter()
-                    .find(|&&(po, pe, plo, phi)| {
-                        start <= phi && end >= plo && cand < pe && cand_end > po
-                    })
-                    .copied();
-                if let Some((_, pe, _, _)) = conflict {
-                    cand = pe;
-                } else {
-                    offsets[v] = cand;
-                    placed.push((cand, cand_end, start, end));
-                    max_total_bytes = max_total_bytes.max(cand_end);
-                    break;
-                }
-            }
-        }
-    }
-
-    (
-        offsets,
-        max_total_bytes,
-        dedicated_bytes,
-        outer_ix_spill_rel,
-    )
+    (slots, end)
 }
 
 fn align_up(addr: u16, align: u16) -> u16 {

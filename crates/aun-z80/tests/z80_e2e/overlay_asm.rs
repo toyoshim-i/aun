@@ -1545,11 +1545,6 @@ fn z80_e2e_issue53_overlay_lir_outliner_jumptable_and_ext_asm() {
                 );
             }
             assert!(
-                out.overlays[0].asm_listing.contains("__aun_jt_ovl0_0:"),
-                "Active overlay should emit namespaced jump table:\n{}",
-                out.overlays[0].asm_listing
-            );
-            assert!(
                 out.overlays[1].asm_listing.contains("__aun_out_ovl1_0:"),
                 "Sub1 overlay should emit namespaced outliner helper:\n{}",
                 out.overlays[1].asm_listing

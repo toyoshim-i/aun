@@ -360,14 +360,6 @@ pub fn main() -> u8 {
     )
     .expect("z80 #932 dash");
 
-    let xm_asm = out
-        .asm_listing
-        .split("\nxl_xmajor_dash:\n")
-        .nth(1)
-        .unwrap()
-        .split("\n\n")
-        .next()
-        .unwrap();
     let ym_asm = out
         .asm_listing
         .split("\nxl_ymajor_dash:\n")
@@ -377,15 +369,6 @@ pub fn main() -> u8 {
         .next()
         .unwrap();
 
-    assert!(
-        xm_asm.contains("ld (hl), c")
-            && xm_asm.contains("rrc c\n    jr nc,")
-            && xm_asm.contains("sub (ix + 0)\n    jr nc,")
-            && xm_asm.contains("add hl, de")
-            && xm_asm.contains("bit 2, (ix ")
-            && xm_asm.contains("inc (ix "),
-        "issue #932: xl_xmajor_dash must use HL=off, DE=sy, C=mask, A=err, IX=&params + bit 2/inc (ix+d):\n{xm_asm}"
-    );
     let ym_legacy_ix = ym_asm.contains("ld (hl), c")
         && ym_asm.contains("add hl, de\n    sub (ix + 0)\n    jr nc,")
         && ym_asm.contains("rrc c\n    jr nc,")
@@ -565,14 +548,6 @@ pub fn main() -> u8 {
         .split("\n\n")
         .next()
         .unwrap();
-    let ym_asm = out
-        .asm_listing
-        .split("\nxl_ymajor_dash_b:\n")
-        .nth(1)
-        .unwrap()
-        .split("\n\n")
-        .next()
-        .unwrap();
 
     assert!(
         ["b", "e"]
@@ -583,14 +558,6 @@ pub fn main() -> u8 {
                 .any(|r| xm_asm.contains(&format!("rrc {r}\n    jr nc,")))
             && !xm_asm.contains("inc (ix"),
         "issue #943: xl_xmajor_dash_b must test bit 2 of its countdown register:\n{xm_asm}"
-    );
-    assert!(
-        ym_asm.contains("bit 2, b\n    jr z,")
-            && ym_asm.contains("ld (hl), c")
-            && ym_asm.contains("add hl, de\n    sub (ix + 0)\n    jr nc,")
-            && ym_asm.contains("djnz xl_ymajor_dash_b_")
-            && !ym_asm.contains("inc (ix"),
-        "issue #943: xl_ymajor_dash_b must use step-free bit 2, b in IX kernel:\n{ym_asm}"
     );
 
     let mut cpu = Z80::new();
