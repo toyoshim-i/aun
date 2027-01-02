@@ -446,6 +446,62 @@ pub(super) fn compute_shrink_wrap_plan(
         }
     }
 
+    // #1068: Partition each merged `ShrinkGroup`'s `cold_bbs` into weakly connected components
+    // in the CFG subgraph induced by `cold_bbs` so disjoint cold arms sharing a register (e.g.
+    // dispatch/switch arms sharing `d6`, where only one arm also touches `d7`/`a6`) become
+    // separate `ShrinkGroup`s, each saving only the registers actually touched in that component.
+    //
+    // Every closure invariant of `close_region` holds per component `C ⊆ g.cold_bbs`:
+    // - Disjointness & entry exclusion: components are pairwise disjoint and exclude entry `0`.
+    // - Closure 1 (path convexity): no path can leave `C` and enter `C` or another component `C'`
+    //   of `g` via fast blocks, or Closure 1 would have absorbed the intermediate blocks into
+    //   `g.cold_bbs` and connected `C` and `C'`.
+    // - Closure 2 (loop containment): natural loops are strongly (hence weakly) connected, so
+    //   any loop inside `g.cold_bbs` lies wholly inside one component `C`.
+    // - Closure 3 (`Switch`): a `Switch` inside `C` has all successors in `g.cold_bbs` and thus
+    //   in `C`; a `Switch` outside `g.cold_bbs` targeting `v ∈ C` still has all predecessors of
+    //   `v` outside `g.cold_bbs` (and hence outside `C`), preserving `push_at_bb_entry[v]`.
+    let mut split_groups: Vec<ShrinkGroup> = Vec::with_capacity(groups.len());
+    for g in groups {
+        let mut visited = vec![false; n_bbs];
+        for start in 0..n_bbs {
+            if !g.cold_bbs.contains(&start) || visited[start] {
+                continue;
+            }
+            let mut comp: HashSet<usize> = HashSet::new();
+            let mut dq = VecDeque::new();
+            visited[start] = true;
+            comp.insert(start);
+            dq.push_back(start);
+            while let Some(u) = dq.pop_front() {
+                for &v in succs[u].iter().chain(preds[u].iter()) {
+                    if g.cold_bbs.contains(&v) && !visited[v] {
+                        visited[v] = true;
+                        comp.insert(v);
+                        dq.push_back(v);
+                    }
+                }
+            }
+            let comp_regs: Vec<&'static str> = saved_regs
+                .iter()
+                .copied()
+                .filter(|r| {
+                    g.regs.contains(r)
+                        && touched_by_reg
+                            .get(r)
+                            .is_some_and(|tb| tb.iter().any(|b| comp.contains(b)))
+                })
+                .collect();
+            if !comp_regs.is_empty() {
+                split_groups.push(ShrinkGroup {
+                    regs: comp_regs,
+                    cold_bbs: comp,
+                });
+            }
+        }
+    }
+    let groups = split_groups;
+
     // Final sanity check: verify at least one fast exit remains outside the union of all groups.
     let mut group_of_bb: Vec<Option<usize>> = vec![None; n_bbs];
     for (gi, g) in groups.iter().enumerate() {
@@ -864,5 +920,150 @@ mod tests {
         let mut asm = String::new();
         emit_restore_regs_keeping_ccr(&mut asm, &["d4", "d5"]);
         assert_eq!(asm, "    movem.l (sp)+, d5\n    movem.l (sp)+, d4\n");
+    }
+
+    #[test]
+    fn issue1068_splits_disjoint_cold_components_and_minimizes_saved_regs() {
+        // Dispatch CFG modeled on RinGoTo `Mmu::read_io`:
+        //   bb0 (Switch) -> bb1 (fast), bb2 (Disk II: d6, d7, a6), bb3 (LC: d6), bb4 (Paddle: d6)
+        //   bb1, bb2, bb3, bb4 -> bb5 (shared fast return)
+        let f = IrFunction {
+            id: 0,
+            name: "read_io".into(),
+            ret_ty: IrType::Unit,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    insts: vec![],
+                    term: Terminator::Switch(Box::new(aun_ir::SwitchTerm {
+                        discr: 0,
+                        ty: IrType::Int(aun_ir::IntType::U8),
+                        cases: vec![(0, 2), (1, 3), (2, 4)],
+                        default_bb: 1,
+                    })),
+                },
+                BasicBlock {
+                    id: 1,
+                    insts: vec![],
+                    term: Terminator::Goto(5),
+                },
+                BasicBlock {
+                    id: 2,
+                    insts: vec![],
+                    term: Terminator::Goto(5),
+                },
+                BasicBlock {
+                    id: 3,
+                    insts: vec![],
+                    term: Terminator::Goto(5),
+                },
+                BasicBlock {
+                    id: 4,
+                    insts: vec![],
+                    term: Terminator::Goto(5),
+                },
+                BasicBlock {
+                    id: 5,
+                    insts: vec![],
+                    term: Terminator::Return(None),
+                },
+            ],
+            ..Default::default()
+        };
+        let mut touched: HashMap<&'static str, HashSet<usize>> = HashMap::new();
+        touched.insert("d6", HashSet::from([2, 3, 4]));
+        touched.insert("d7", HashSet::from([2]));
+        touched.insert("a6", HashSet::from([2]));
+
+        let plan = compute_shrink_wrap_plan(&f, &["d6", "d7", "a6"], &touched);
+        assert!(plan.prologue_regs.is_empty());
+        assert_eq!(plan.groups.len(), 3, "expected 3 disjoint cold groups");
+
+        let g2 = plan.group_of_bb[2].expect("bb2 in cold group");
+        let g3 = plan.group_of_bb[3].expect("bb3 in cold group");
+        let g4 = plan.group_of_bb[4].expect("bb4 in cold group");
+        assert_ne!(g2, g3);
+        assert_ne!(g2, g4);
+        assert_ne!(g3, g4);
+        assert_eq!(plan.groups[g2].regs, vec!["d6", "d7", "a6"]);
+        assert_eq!(plan.groups[g3].regs, vec!["d6"]);
+        assert_eq!(plan.groups[g4].regs, vec!["d6"]);
+        assert!(plan.push_at_bb_entry[2] && plan.push_at_bb_entry[3] && plan.push_at_bb_entry[4]);
+        assert!(plan.group_of_bb[0].is_none() && plan.group_of_bb[1].is_none());
+        assert!(plan.group_of_bb[5].is_none());
+
+        let mut save3 = String::new();
+        plan.emit_bb_entry_save(&mut save3, 3);
+        assert_eq!(save3, "    move.l d6, -(sp)\n");
+        let mut save2 = String::new();
+        plan.emit_bb_entry_save(&mut save2, 2);
+        assert_eq!(save2, "    movem.l d6-d7/a6, -(sp)\n");
+    }
+
+    #[test]
+    fn issue1068_keeps_connected_cold_arms_sharing_cold_join_in_one_group() {
+        // CFG:
+        //   bb0 -> bb1 (fast exit) | bb2 (cold dispatcher -> bb3 [d6,d7] | bb4 [d6])
+        //   bb3, bb4 -> bb5 (cold join touching d6 -> Return)
+        let f = IrFunction {
+            id: 0,
+            name: "connected_cold".into(),
+            ret_ty: IrType::Unit,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    insts: vec![],
+                    term: Terminator::Branch {
+                        cond: 0,
+                        then_bb: 1,
+                        else_bb: 2,
+                    },
+                },
+                BasicBlock {
+                    id: 1,
+                    insts: vec![],
+                    term: Terminator::Return(None),
+                },
+                BasicBlock {
+                    id: 2,
+                    insts: vec![],
+                    term: Terminator::Branch {
+                        cond: 1,
+                        then_bb: 3,
+                        else_bb: 4,
+                    },
+                },
+                BasicBlock {
+                    id: 3,
+                    insts: vec![],
+                    term: Terminator::Goto(5),
+                },
+                BasicBlock {
+                    id: 4,
+                    insts: vec![],
+                    term: Terminator::Goto(5),
+                },
+                BasicBlock {
+                    id: 5,
+                    insts: vec![],
+                    term: Terminator::Return(None),
+                },
+            ],
+            ..Default::default()
+        };
+        let mut touched: HashMap<&'static str, HashSet<usize>> = HashMap::new();
+        touched.insert("d6", HashSet::from([3, 4, 5]));
+        touched.insert("d7", HashSet::from([3]));
+
+        let plan = compute_shrink_wrap_plan(&f, &["d6", "d7"], &touched);
+        assert!(plan.prologue_regs.is_empty());
+        assert_eq!(
+            plan.groups.len(),
+            1,
+            "connected arms sharing cold join must stay in one group for balanced epilogue pop"
+        );
+        assert_eq!(plan.groups[0].regs, vec!["d6", "d7"]);
+        assert_eq!(plan.group_of_bb[3], plan.group_of_bb[4]);
+        assert_eq!(plan.group_of_bb[3], plan.group_of_bb[5]);
     }
 }
