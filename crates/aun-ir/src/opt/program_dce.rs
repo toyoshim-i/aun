@@ -67,6 +67,42 @@ fn for_each_asm_sym(template: &str, mut f: impl FnMut(&str)) {
     }
 }
 
+/// Visits every identifier or module-qualified path referenced in a bare port-value expression
+/// such as `G_IRQ_LEVEL`, `hw::G_IRQ_LEVEL | 0x80`, or `@aun_sym(G_IRQ_LEVEL)` (unlike
+/// [`for_each_asm_sym`], value expressions have no leading assembly mnemonic to skip).
+fn for_each_expr_sym(expr: &str, mut f: impl FnMut(&str)) {
+    let bytes = expr.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_digit() {
+            // Skip decimal/hex/binary/octal integer literals so `0x7F` does not yield `x7F`.
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+        } else if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' {
+                    i += 1;
+                } else if bytes[i] == b':' && bytes.get(i + 1) == Some(&b':') {
+                    i += 2;
+                } else {
+                    break;
+                }
+            }
+            let tok = &expr[start..i];
+            if tok != "aun_sym" {
+                f(tok);
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
 fn asm_sym_matches(
     sym: &str,
     name: &str,
@@ -637,34 +673,35 @@ pub fn eliminate_dead_whole_program_bin(
             }
         });
     }
-    // #831: Treat symbols referenced in `target` bank switches and interrupt controller
+    // #831 / #1072: Treat symbols referenced in `target` bank switches and interrupt controller
     // hooks (`disable`/`enable`/`rearm`) as GC roots so DCE does not drop them.
+    // `disable_asm`/`enable_asm` are assembly templates (`for_each_asm_sym`), whereas `val_expr`
+    // in `PortWriteOp` is a bare value expression (`G_IRQ_LEVEL`, `G_BANK | 0x80`) with no
+    // leading instruction mnemonic (`for_each_expr_sym`).
     if let Some(target) = &program.target {
-        let mut mark_target_expr = |expr: &str| {
-            for_each_asm_sym(expr, |sym| {
-                for (gi, g) in program.globals.iter().enumerate() {
-                    if asm_sym_matches(sym, &g.name, g.export_name.as_deref(), symbol_prefix) {
-                        live_global[gi] = true;
-                    }
+        let mut mark_sym = |sym: &str| {
+            for (gi, g) in program.globals.iter().enumerate() {
+                if asm_sym_matches(sym, &g.name, g.export_name.as_deref(), symbol_prefix) {
+                    live_global[gi] = true;
                 }
-            });
+            }
         };
         for bg in &target.bank_groups {
             for (_, ops) in &bg.switches {
                 for op in ops {
-                    mark_target_expr(&op.val_expr);
+                    for_each_expr_sym(&op.val_expr, &mut mark_sym);
                 }
             }
         }
         for ic in &target.interrupt_controllers {
-            mark_target_expr(&ic.disable_asm);
-            mark_target_expr(&ic.enable_asm);
+            for_each_asm_sym(&ic.disable_asm, &mut mark_sym);
+            for_each_asm_sym(&ic.enable_asm, &mut mark_sym);
             for op in &ic.default_rearm {
-                mark_target_expr(&op.val_expr);
+                for_each_expr_sym(&op.val_expr, &mut mark_sym);
             }
             for src in &ic.sources {
                 for op in &src.rearm {
-                    mark_target_expr(&op.val_expr);
+                    for_each_expr_sym(&op.val_expr, &mut mark_sym);
                 }
             }
         }
@@ -1001,5 +1038,106 @@ mod tests {
         );
         assert!(eliminated.iter().any(|e| e.name == "dead_fn"));
         assert!(!eliminated.iter().any(|e| e.name == "stage1_on_target_hit"));
+    }
+
+    #[test]
+    fn issue1072_preserves_globals_referenced_only_in_rearm_and_bank_switch_val_exprs() {
+        let mut prog = IrProgram::default();
+        let make_global = |name: &str| IrGlobal {
+            name: name.into(),
+            ty: IrType::Int(IntType::U8),
+            mutable: true,
+            is_pub: false,
+            volatile: false,
+            in_rom: false,
+            fixed_addr: None,
+            is_extern: false,
+            align: 1,
+            soa: false,
+            space: None,
+            owner_state: None,
+            owned_by_irq: None,
+            export_name: None,
+            zero_on_enter: false,
+            export_asm_layout: None,
+            init: vec![0x08],
+        };
+        for name in ["G_IRQ_LEVEL", "hw::G_SRC_REARM", "G_BANK_SHADOW", "G_DEAD"] {
+            prog.globals.push(make_global(name));
+        }
+        prog.target = Some(TargetDef {
+            name: "pc88sr".into(),
+            arch: "z80".into(),
+            variant: None,
+            spaces: vec![SpaceDef {
+                name: "MainRam".into(),
+                kind: IrAddrSpace::Ram,
+                start: 0x0100,
+                end: 0xBFFF,
+            }],
+            stacks: Vec::new(),
+            bank_groups: vec![BankGroupDef {
+                name: "Vram".into(),
+                start: 0xC000,
+                end: 0xFFFF,
+                banks: vec![BankDef {
+                    name: "Main".into(),
+                    start: 0xC000,
+                    end: 0xFFFF,
+                    requires_di: false,
+                }],
+                default_banks: vec!["Main".into()],
+                switches: vec![(
+                    vec!["Main".into()],
+                    vec![PortWriteOp {
+                        port: 0x31,
+                        val_expr: "G_BANK_SHADOW | 0x01".into(),
+                    }],
+                )],
+            }],
+            interrupt_controllers: vec![IntCtrlDef {
+                name: "IrqCtrl".into(),
+                disable_asm: "di".into(),
+                enable_asm: "ei".into(),
+                vector_table: Some((0x0200, 8)),
+                default_rearm: vec![PortWriteOp {
+                    port: 0xE4,
+                    val_expr: "G_IRQ_LEVEL".into(),
+                }],
+                sources: vec![IntSourceDef {
+                    name: "Vrtc".into(),
+                    mode: "im2".into(),
+                    vector_addr: 2,
+                    rearm: vec![PortWriteOp {
+                        port: 0xE6,
+                        val_expr: "hw::G_SRC_REARM & 0x7F".into(),
+                    }],
+                }],
+            }],
+            overlay_slots: Vec::new(),
+            on_swap_fn: None,
+            reserved_regs: Vec::new(),
+            allow_regs: Vec::new(),
+        });
+        prog.functions.push(empty_fn(
+            0,
+            "main",
+            vec![BasicBlock {
+                id: 0,
+                insts: vec![],
+                term: Terminator::Return(None),
+            }],
+        ));
+        prog.entry_fn = Some(0);
+
+        let eliminated = eliminate_dead_whole_program_bin(&mut prog, &HashSet::new(), None);
+        for kept in ["G_IRQ_LEVEL", "hw::G_SRC_REARM", "G_BANK_SHADOW"] {
+            assert!(
+                prog.globals.iter().any(|g| g.name == kept),
+                "issue #1072: {kept} referenced in target port write val_expr must survive DCE"
+            );
+        }
+        assert!(!prog.globals.iter().any(|g| g.name == "G_DEAD"));
+        assert!(eliminated.iter().any(|e| e.name == "G_DEAD"));
     }
 }
