@@ -770,7 +770,14 @@ pub fn hoist_dead_counted_loop_slot_ivs(func: &mut IrFunction, is_release: bool)
             }
         }
 
-        for (load_bb, load_bi, load_ii, dead_load, dead_slot, it) in candidates {
+        for (load_bb, load_bi, _orig_load_ii, dead_load, dead_slot, it) in candidates {
+            let Some(load_ii) = func.blocks[load_bi]
+                .insts
+                .iter()
+                .position(|inst| inst.dst() == Some(dead_load))
+            else {
+                continue;
+            };
             let mut slot_loads = 0usize;
             let mut slot_stores: Vec<(BlockId, usize, usize, ValueId)> = Vec::new();
             for &b_id in &body {
@@ -838,9 +845,15 @@ pub fn hoist_dead_counted_loop_slot_ivs(func: &mut IrFunction, is_release: bool)
             let chain_vals: HashSet<ValueId> = chain.iter().map(|&(_, v)| v).collect();
             let mut valid = true;
             let mut has_outside_use = false;
+            let mut has_outside_slot_load = false;
             for b in &func.blocks {
                 let in_body = body.contains(&b.id);
                 for inst in &b.insts {
+                    if !in_body
+                        && matches!(inst, IrInst::LoadLocal { slot, .. } if *slot == dead_slot)
+                    {
+                        has_outside_slot_load = true;
+                    }
                     let is_chain_inst = inst.dst().is_some_and(|d| chain_vals.contains(&d));
                     let is_the_store = matches!(
                         inst,
@@ -862,8 +875,22 @@ pub fn hoist_dead_counted_loop_slot_ivs(func: &mut IrFunction, is_release: bool)
                         }
                     });
                 }
-                match b.term {
+                match &b.term {
                     Terminator::Branch { cond: v, .. } | Terminator::Return(Some(v)) => {
+                        let v = *v;
+                        if chain_vals.contains(&v) {
+                            valid = false;
+                        }
+                        if v == dead_load {
+                            if in_body {
+                                valid = false;
+                            } else {
+                                has_outside_use = true;
+                            }
+                        }
+                    }
+                    Terminator::Switch(sw) => {
+                        let v = sw.discr;
                         if chain_vals.contains(&v) {
                             valid = false;
                         }
@@ -882,95 +909,107 @@ pub fn hoist_dead_counted_loop_slot_ivs(func: &mut IrFunction, is_release: bool)
                 continue;
             }
 
-            // Compute `pos_exit = pos_init ± (stride * trip_count)` and store it into `dead_slot`.
-            // For body-loaded dead IVs with a dedicated single-predecessor `exit_bb` (e.g. an
-            // outer-loop index `k` whose preheader reads `k` for pointer OSR setup), place the
-            // collapsed update at `exit_bb` entry so it does not compete with inner-loop preheader
-            // setup; otherwise place it at the end of `preheader`.
-            let exit_single_pred = cfg.preds(exit_bb) == [header];
-            let init_v = func.next_val;
-            let delta_v = func.next_val + 1;
-            let exit_v = func.next_val + 2;
-            func.next_val += 3;
-            let ty = IrType::Int(it);
-            let update_insts = [
-                IrInst::LoadLocal {
-                    dst: init_v,
-                    slot: dead_slot,
-                    ty: ty.clone(),
-                },
-                IrInst::ConstInt {
-                    dst: delta_v,
-                    val: total_delta,
-                    ty: ty.clone(),
-                },
-                IrInst::BinOp {
-                    dst: exit_v,
-                    op: upd_op,
-                    mode: upd_mode,
-                    ty: ty.clone(),
-                    lhs: init_v,
-                    rhs: delta_v,
-                    site_id: 0,
-                },
-                IrInst::StoreLocal {
-                    slot: dead_slot,
-                    val: exit_v,
-                    ty: ty.clone(),
-                },
-            ];
-            if load_bb != header && exit_single_pred {
-                let insert_pos = func.blocks[exit_bi]
-                    .insts
-                    .iter()
-                    .take_while(|inst| matches!(inst, IrInst::Phi { .. }))
-                    .count();
-                func.blocks[exit_bi]
-                    .insts
-                    .splice(insert_pos..insert_pos, update_insts);
-            } else {
-                func.blocks[p_bi].insts.extend(update_insts);
-            }
-
-            if has_outside_use {
-                let exit_phi_uses_dead = func.blocks[exit_bi].insts.iter().any(|inst| {
-                    matches!(inst, IrInst::Phi { incoming, .. } if incoming.iter().any(|&(_, v)| v == dead_load))
-                });
-                if exit_single_pred && !exit_phi_uses_dead {
-                    // Reload `dead_load` from `dead_slot` at `exit_bb` entry so `exit_v` does not
-                    // stay live across the inner loop.
+            // #1073: When `dead_slot` is never read outside the loop (and `dead_load` has no
+            // outside SSA uses), emitting an exit `pos_init ± stride * trip_count` update only
+            // creates dead exit arithmetic and extends the initializer's live range across the
+            // loop. Skip the exit update and delete all now-unread stores to `dead_slot`.
+            if has_outside_use || has_outside_slot_load {
+                // Compute `pos_exit = pos_init ± (stride * trip_count)` and store it into `dead_slot`.
+                // For body-loaded dead IVs with a dedicated single-predecessor `exit_bb` (e.g. an
+                // outer-loop index `k` whose preheader reads `k` for pointer OSR setup), place the
+                // collapsed update at `exit_bb` entry so it does not compete with inner-loop preheader
+                // setup; otherwise place it at the end of `preheader`.
+                let exit_single_pred = cfg.preds(exit_bb) == [header];
+                let init_v = func.next_val;
+                let delta_v = func.next_val + 1;
+                let exit_v = func.next_val + 2;
+                func.next_val += 3;
+                let ty = IrType::Int(it);
+                let update_insts = [
+                    IrInst::LoadLocal {
+                        dst: init_v,
+                        slot: dead_slot,
+                        ty: ty.clone(),
+                    },
+                    IrInst::ConstInt {
+                        dst: delta_v,
+                        val: total_delta,
+                        ty: ty.clone(),
+                    },
+                    IrInst::BinOp {
+                        dst: exit_v,
+                        op: upd_op,
+                        mode: upd_mode,
+                        ty: ty.clone(),
+                        lhs: init_v,
+                        rhs: delta_v,
+                        site_id: 0,
+                    },
+                    IrInst::StoreLocal {
+                        slot: dead_slot,
+                        val: exit_v,
+                        ty: ty.clone(),
+                    },
+                ];
+                if load_bb != header && exit_single_pred {
                     let insert_pos = func.blocks[exit_bi]
                         .insts
                         .iter()
                         .take_while(|inst| matches!(inst, IrInst::Phi { .. }))
                         .count();
-                    func.blocks[exit_bi].insts.insert(
-                        insert_pos,
-                        IrInst::LoadLocal {
-                            dst: dead_load,
-                            slot: dead_slot,
-                            ty,
-                        },
-                    );
+                    func.blocks[exit_bi]
+                        .insts
+                        .splice(insert_pos..insert_pos, update_insts);
                 } else {
-                    for b in &mut func.blocks {
-                        if body.contains(&b.id) {
-                            continue;
-                        }
-                        for inst in &mut b.insts {
-                            inst.for_each_use_mut(|v| {
-                                if *v == dead_load {
-                                    *v = exit_v;
-                                }
-                            });
-                        }
-                        match &mut b.term {
-                            Terminator::Branch { cond: v, .. } | Terminator::Return(Some(v)) => {
-                                if *v == dead_load {
-                                    *v = exit_v;
-                                }
+                    func.blocks[p_bi].insts.extend(update_insts);
+                }
+
+                if has_outside_use {
+                    let exit_phi_uses_dead = func.blocks[exit_bi].insts.iter().any(|inst| {
+                        matches!(inst, IrInst::Phi { incoming, .. } if incoming.iter().any(|&(_, v)| v == dead_load))
+                    });
+                    if exit_single_pred && !exit_phi_uses_dead {
+                        // Reload `dead_load` from `dead_slot` at `exit_bb` entry so `exit_v` does not
+                        // stay live across the inner loop.
+                        let insert_pos = func.blocks[exit_bi]
+                            .insts
+                            .iter()
+                            .take_while(|inst| matches!(inst, IrInst::Phi { .. }))
+                            .count();
+                        func.blocks[exit_bi].insts.insert(
+                            insert_pos,
+                            IrInst::LoadLocal {
+                                dst: dead_load,
+                                slot: dead_slot,
+                                ty,
+                            },
+                        );
+                    } else {
+                        for b in &mut func.blocks {
+                            if body.contains(&b.id) {
+                                continue;
                             }
-                            _ => {}
+                            for inst in &mut b.insts {
+                                inst.for_each_use_mut(|v| {
+                                    if *v == dead_load {
+                                        *v = exit_v;
+                                    }
+                                });
+                            }
+                            match &mut b.term {
+                                Terminator::Branch { cond: v, .. }
+                                | Terminator::Return(Some(v)) => {
+                                    if *v == dead_load {
+                                        *v = exit_v;
+                                    }
+                                }
+                                Terminator::Switch(sw) => {
+                                    if sw.discr == dead_load {
+                                        sw.discr = exit_v;
+                                    }
+                                }
+                                _ => {}
+                            }
                         }
                     }
                 }
@@ -979,12 +1018,21 @@ pub fn hoist_dead_counted_loop_slot_ivs(func: &mut IrFunction, is_release: bool)
             func.blocks[load_bi]
                 .insts
                 .retain(|inst| !matches!(inst, IrInst::LoadLocal { dst, .. } if *dst == dead_load));
-            func.blocks[store_bi].insts.retain(|inst| {
-                !matches!(
-                    inst,
-                    IrInst::StoreLocal { slot, val, .. } if *slot == dead_slot && *val == next_v
-                )
-            });
+            if has_outside_use || has_outside_slot_load {
+                func.blocks[store_bi].insts.retain(|inst| {
+                    !matches!(
+                        inst,
+                        IrInst::StoreLocal { slot, val, .. } if *slot == dead_slot && *val == next_v
+                    )
+                });
+            } else {
+                // `dead_slot` is non-escaped and now has zero reads anywhere in `func`.
+                for b in &mut func.blocks {
+                    b.insts.retain(|inst| {
+                        !matches!(inst, IrInst::StoreLocal { slot, .. } if *slot == dead_slot)
+                    });
+                }
+            }
             for (bi, v) in chain {
                 func.blocks[bi].insts.retain(|inst| inst.dst() != Some(v));
             }
@@ -1557,5 +1605,157 @@ mod tests {
             i,
             IrInst::LoadLocal { slot: 0, .. } | IrInst::StoreLocal { slot: 0, .. }
         )));
+    }
+
+    #[test]
+    fn issue1073_skips_exit_update_and_init_store_when_dead_slot_iv_unread_after_loop() {
+        let u32t = IrType::Int(IntType::U32);
+        // slot 0: dead IV initialized to 0 before loop, incremented by 1 in body, never read outside.
+        // slot 1: loop counter 0..64.
+        let mut prog = IrProgram {
+            functions: vec![IrFunction {
+                id: 0,
+                name: "f".into(),
+                param_count: 0,
+                locals: vec![
+                    LocalSlot::new(0, "dead_iv".into(), u32t.clone(), true),
+                    LocalSlot::new(1, "q".into(), u32t.clone(), true),
+                ],
+                ret_ty: IrType::Unit,
+                blocks: vec![
+                    BasicBlock {
+                        id: 0,
+                        insts: vec![
+                            IrInst::ConstInt {
+                                dst: 0,
+                                ty: u32t.clone(),
+                                val: 0,
+                            },
+                            IrInst::StoreLocal {
+                                slot: 0,
+                                val: 0,
+                                ty: u32t.clone(),
+                            },
+                            IrInst::StoreLocal {
+                                slot: 1,
+                                val: 0,
+                                ty: u32t.clone(),
+                            },
+                        ],
+                        term: Terminator::Goto(1),
+                    },
+                    BasicBlock {
+                        id: 1,
+                        insts: vec![
+                            IrInst::LoadLocal {
+                                dst: 1,
+                                slot: 1,
+                                ty: u32t.clone(),
+                            },
+                            IrInst::ConstInt {
+                                dst: 2,
+                                ty: u32t.clone(),
+                                val: 64,
+                            },
+                            IrInst::BinOp {
+                                dst: 3,
+                                op: IrBinOp::Lt,
+                                mode: ArithMode::Wrapping,
+                                ty: u32t.clone(),
+                                lhs: 1,
+                                rhs: 2,
+                                site_id: 0,
+                            },
+                        ],
+                        term: Terminator::Branch {
+                            cond: 3,
+                            then_bb: 2,
+                            else_bb: 3,
+                        },
+                    },
+                    BasicBlock {
+                        id: 2,
+                        insts: vec![
+                            IrInst::LoadLocal {
+                                dst: 4,
+                                slot: 0,
+                                ty: u32t.clone(),
+                            },
+                            IrInst::ConstInt {
+                                dst: 5,
+                                ty: u32t.clone(),
+                                val: 1,
+                            },
+                            IrInst::BinOp {
+                                dst: 6,
+                                op: IrBinOp::Add,
+                                mode: ArithMode::Wrapping,
+                                ty: u32t.clone(),
+                                lhs: 4,
+                                rhs: 5,
+                                site_id: 0,
+                            },
+                            IrInst::StoreLocal {
+                                slot: 0,
+                                val: 6,
+                                ty: u32t.clone(),
+                            },
+                            IrInst::LoadLocal {
+                                dst: 7,
+                                slot: 1,
+                                ty: u32t.clone(),
+                            },
+                            IrInst::BinOp {
+                                dst: 8,
+                                op: IrBinOp::Add,
+                                mode: ArithMode::Wrapping,
+                                ty: u32t.clone(),
+                                lhs: 7,
+                                rhs: 5,
+                                site_id: 0,
+                            },
+                            IrInst::StoreLocal {
+                                slot: 1,
+                                val: 8,
+                                ty: u32t.clone(),
+                            },
+                        ],
+                        term: Terminator::Goto(1),
+                    },
+                    BasicBlock {
+                        id: 3,
+                        insts: vec![],
+                        term: Terminator::Return(None),
+                    },
+                ],
+                next_val: 9,
+                ..Default::default()
+            }],
+            ..IrProgram::default()
+        };
+        assert!(hoist_dead_counted_loop_slot_ivs(
+            &mut prog.functions[0],
+            true
+        ));
+        verify_program(&prog).expect("MIR must verify after dropping unread dead slot IV");
+        let f = &prog.functions[0];
+        // Exit block must remain completely empty (no dead `init + 64` update).
+        assert!(
+            f.blocks[3].insts.is_empty(),
+            "unexpected exit update: {:?}",
+            f.blocks[3].insts
+        );
+        // No block anywhere in the function may touch slot 0 (including pre-loop init store).
+        for b in &f.blocks {
+            assert!(
+                !b.insts.iter().any(|i| matches!(
+                    i,
+                    IrInst::LoadLocal { slot: 0, .. } | IrInst::StoreLocal { slot: 0, .. }
+                )),
+                "unexpected remaining access to dead slot 0 in bb{}: {:?}",
+                b.id,
+                b.insts
+            );
+        }
     }
 }
