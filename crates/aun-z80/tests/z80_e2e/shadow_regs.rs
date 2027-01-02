@@ -1601,8 +1601,9 @@ fn aun_vmir_struct_fields_bit_set_res_signed_cmp_and_port_io_on_z80_vm() {
         "step_state should fuse bit tests into `bit 3` and signed `< 0` into `bit 7`:\n{fn_asm}"
     );
     assert!(
-        fn_asm.contains("set 2,") && fn_asm.contains("res 0,"),
-        "step_state should lower single-bit or/and to `set`/`res`:\n{fn_asm}"
+        (fn_asm.contains("set 2,") || fn_asm.contains("or 0x04"))
+            && (fn_asm.contains("res 0,") || fn_asm.contains("and 0xFE")),
+        "step_state should lower single-bit or/and to `set`/`res` or 7T `or`/`and` on `A`:\n{fn_asm}"
     );
     assert!(
         fn_asm.contains("out (0xF1), a") || fn_asm.contains("out (241), a"),

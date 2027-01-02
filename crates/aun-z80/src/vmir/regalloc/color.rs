@@ -966,6 +966,7 @@ pub(super) fn color_graph(
     let mut same_gpr_nbs: Vec<Vec<usize>> = vec![Vec::new(); nv];
     let mut same_af_nbs: Vec<Vec<usize>> = vec![Vec::new(); nv];
     let mut hl_mem16_w: Vec<u64> = vec![0; nv];
+    let mut shift_a_w: Vec<u64> = vec![0; nv];
     let mut b_is_ind_base: Vec<bool> = vec![false; nv];
     let mut b_has_direct_gpr_op: Vec<bool> = vec![false; nv];
     let mut b_has_inplace_idx_arith: Vec<bool> = vec![false; nv];
@@ -1040,6 +1041,13 @@ pub(super) fn color_graph(
                     let rs = uf.find(src.0 as usize);
                     push_sym(&mut same_gpr_nbs, rd, rs);
                     push_sym(&mut same_af_nbs, rd, rs);
+                    if let VmirInst::Shift8 {
+                        op: ShiftOp::Sla | ShiftOp::Rlc | ShiftOp::Rrc,
+                        ..
+                    } = inst
+                    {
+                        shift_a_w[rd] = shift_a_w[rd].saturating_add(w);
+                    }
                 }
                 VmirInst::Inc16 { dst, src } | VmirInst::Dec16 { dst, src } => {
                     let rd = uf.find(dst.0 as usize);
@@ -1591,6 +1599,11 @@ pub(super) fn color_graph(
                     .any(|&(n, _)| b_class[n] == RegClass::BcDe16)
             {
                 score += (hl_mem16_w[r].min(1000) as i64) * 25;
+            }
+            // Direct accumulator shift encoding bonus: `add a, a` / `rlca` / `rrca` = 1B / 4T
+            // vs `CB`-prefixed GPR shifts = 2B / 8T (applies equally to `A` and `A'`).
+            if matches!(cand, PhysLoc::Reg8(PhysReg8::A | PhysReg8::AAlt)) && shift_a_w[r] > 0 {
+                score += (shift_a_w[r].min(1000) as i64) * 15;
             }
             // Single-block transient `Gpr16` indirect pointer (`PairJoin` + `ld a, (rr)`) prefers
             // scratch `HL` over `BC`/`DE` so it does not consume two scalar loop registers (`B`/`C`)

@@ -1021,7 +1021,18 @@ fn compute_block_entry_states(func: &VmirFunction, vcfg: &VmirCfg) -> Vec<BankSt
             }
 
             // 2. Optimize AF entry bank (`Main` vs `Alt`), respecting Z80's F-flag rule.
-            if !forbid_alt_af[bi] && (first_af[bi] == Some(RegBank::Alt) || first_af[bi].is_none())
+            //    Also allow `AF=Alt` entry for a `first_af == Main` block when every incoming
+            //    predecessor already exits in `AF=Alt` (e.g. a taken arm of a `CondJump` testing
+            //    `A'`), so lazy `ex af, af'` sits inside the taken block with zero trampoline and
+            //    zero `Main -> Alt -> Main` round-trips.
+            let all_preds_alt_af = !vcfg.preds[bi].is_empty()
+                && vcfg.preds[bi]
+                    .iter()
+                    .all(|&p| p != bi && last_af[p].unwrap_or(states[p].af) == RegBank::Alt);
+            if !forbid_alt_af[bi]
+                && (first_af[bi] == Some(RegBank::Alt)
+                    || first_af[bi].is_none()
+                    || all_preds_alt_af)
             {
                 let af_cost = |cand: RegBank, cur_states: &[BankState]| -> u64 {
                     let mut cost = 0u64;
@@ -1061,6 +1072,9 @@ fn compute_block_entry_states(func: &VmirFunction, vcfg: &VmirCfg) -> Vec<BankSt
                     states[bi].af = next_af;
                     changed = true;
                 }
+            } else if states[bi].af != RegBank::Main {
+                states[bi].af = RegBank::Main;
+                changed = true;
             }
         }
         if !changed {

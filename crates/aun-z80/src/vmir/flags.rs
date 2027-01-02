@@ -4,22 +4,25 @@ use super::liveness::VmirCfg;
 use super::*;
 
 const C: u8 = 1;
-const SZP: u8 = 2;
-const ALL: u8 = C | SZP;
+const SZ: u8 = 2;
+const PV: u8 = 4;
+const SZP: u8 = SZ | PV;
+const ALL: u8 = C | SZ | PV;
 
-/// Flags each block reads before it sets them, with its successors taken into account.
+/// Flags each block reads before it sets them, tracking both the active bank (`live_in[bi].0`)
+/// and the background `AF'` bank (`live_in[bi].1`) across `ExAf` swaps.
 pub(super) struct FlagLiveness {
-    live_in: Vec<u8>,
+    live_in: Vec<(u8, u8)>,
 }
 
 impl FlagLiveness {
     pub(super) fn build(func: &VmirFunction, vcfg: &VmirCfg) -> Self {
         let mut out = Self {
-            live_in: vec![0; func.blocks.len()],
+            live_in: vec![(0, 0); func.blocks.len()],
         };
         let mut work = vcfg.rpo.clone();
         let mut queued = vec![true; func.blocks.len()];
-        // Each block changes at most once per tracked flag group.
+        // Each block changes at most once per tracked flag bit across both banks (<= 6 bits).
         while let Some(bi) = work.pop() {
             queued[bi] = false;
             let live = out.live_before(func, vcfg, bi, 0);
@@ -35,34 +38,35 @@ impl FlagLiveness {
         out
     }
 
-    fn live_before(&self, func: &VmirFunction, vcfg: &VmirCfg, bi: usize, ii: usize) -> u8 {
+    fn live_before(&self, func: &VmirFunction, vcfg: &VmirCfg, bi: usize, ii: usize) -> (u8, u8) {
         let bb = &func.blocks[bi];
-        let (mut live, mut set) = (0, 0);
-        for inst in &bb.insts[ii..] {
-            let (reads, sets) = flag_effect(inst);
-            live |= reads & !set;
-            set |= sets;
-            if set == ALL {
-                return live;
-            }
-        }
         let at_end = match bb.term {
             VmirTerm::CondJump { cond, .. }
             | VmirTerm::Ret {
                 cond: Some(cond), ..
             } => match cond {
                 Cond::C | Cond::NC => C,
-                _ => SZP,
+                Cond::PO | Cond::PE => PV,
+                Cond::Z | Cond::NZ | Cond::P | Cond::M => SZ,
             },
             _ => 0,
         };
-        let out = vcfg.succs[bi]
-            .iter()
-            .fold(at_end, |acc, &s| acc | self.live_in[s]);
-        live | (out & !set)
+        let (mut cur, mut other) = vcfg.succs[bi].iter().fold((at_end, 0u8), |(c, o), &s| {
+            let (sc, so) = self.live_in[s];
+            (c | sc, o | so)
+        });
+        for inst in bb.insts[ii..].iter().rev() {
+            if matches!(inst, VmirInst::ExAf) {
+                std::mem::swap(&mut cur, &mut other);
+                continue;
+            }
+            let (reads, sets) = flag_effect(inst);
+            cur = (cur & !sets) | reads;
+        }
+        (cur, other)
     }
 
-    /// `true` when nothing reads the flags that are set after `insts[ii]`.
+    /// `true` when nothing reads the active bank's flags that are set after `insts[ii]`.
     pub(super) fn dead_after(
         &self,
         func: &VmirFunction,
@@ -70,10 +74,10 @@ impl FlagLiveness {
         bi: usize,
         ii: usize,
     ) -> bool {
-        self.live_before(func, vcfg, bi, ii + 1) == 0
+        self.live_before(func, vcfg, bi, ii + 1).0 == 0
     }
 
-    /// `true` when nothing from `insts[ii]` on reads flags set before it.
+    /// `true` when nothing from `insts[ii]` on reads the active bank's flags set before it.
     pub(super) fn dead_before(
         &self,
         func: &VmirFunction,
@@ -81,10 +85,10 @@ impl FlagLiveness {
         bi: usize,
         ii: usize,
     ) -> bool {
-        self.live_before(func, vcfg, bi, ii) == 0
+        self.live_before(func, vcfg, bi, ii).0 == 0
     }
 
-    /// `true` when nothing from `insts[ii]` on reads the carry flag set before it.
+    /// `true` when nothing from `insts[ii]` on reads the active bank's carry flag set before it.
     pub(super) fn carry_dead_before(
         &self,
         func: &VmirFunction,
@@ -92,12 +96,12 @@ impl FlagLiveness {
         bi: usize,
         ii: usize,
     ) -> bool {
-        self.live_before(func, vcfg, bi, ii) & C == 0
+        self.live_before(func, vcfg, bi, ii).0 & C == 0
     }
 
-    /// `true` when no successor of `bi` reads flags set in `bi`.
+    /// `true` when no successor of `bi` reads the active bank's flags set in `bi`.
     pub(super) fn dead_into_successors(&self, vcfg: &VmirCfg, bi: usize) -> bool {
-        vcfg.succs[bi].iter().all(|&s| self.live_in[s] == 0)
+        vcfg.succs[bi].iter().all(|&s| self.live_in[s].0 == 0)
     }
 
     /// `true` when S, Z and P/V are dead after `insts[ii]`, even if carry is still read.
@@ -108,8 +112,25 @@ impl FlagLiveness {
         bi: usize,
         ii: usize,
     ) -> bool {
-        self.live_before(func, vcfg, bi, ii + 1) & SZP == 0
+        self.live_before(func, vcfg, bi, ii + 1).0 & SZP == 0
     }
+
+    /// `true` when P/V (and any barrier flag consumer such as `daa`) are dead after `insts[ii]`,
+    /// allowing `sla a` to lower to `add a, a` (1B / 4T) while preserving `S`, `Z`, and `C`.
+    pub(super) fn pv_dead_after(
+        &self,
+        func: &VmirFunction,
+        vcfg: &VmirCfg,
+        bi: usize,
+        ii: usize,
+    ) -> bool {
+        self.live_before(func, vcfg, bi, ii + 1).0 & PV == 0
+    }
+}
+
+/// `true` when `inst` leaves every flag as it is and does not read flags.
+pub(super) fn ignores_flags(inst: &VmirInst) -> bool {
+    flag_effect(inst) == (0, 0) && !matches!(inst, VmirInst::InlineAsm { .. })
 }
 
 /// `true` when `inst` leaves every flag as it is.
@@ -209,5 +230,81 @@ fn flag_effect(inst: &VmirInst) -> (u8, u8) {
         VmirInst::InlineAsm { .. } => (0, 0),
         // AF-bank switches or barriers: stay conservative.
         _ => (ALL, 0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ex_af_tracks_active_and_background_flag_banks_separately() {
+        // Case 1: `sla a'` followed by `CondJump(NC)` where taken arm switches `ex af, af'`,
+        // clobbers Main F (`xor`), switches back `ex af, af'`, and next block overwrites `Alt F`.
+        // Active bank `SZ`/`PV` must be dead after `sla a'` (only `C` is read by `CondJump(NC)`).
+        let mut f = VmirFunction::new(0, "t1", "t1");
+        let a_alt = f.new_vreg(RegClass::Fixed8(PhysReg8::AAlt));
+        let a_main = f.new_vreg(RegClass::Fixed8(PhysReg8::A));
+        f.blocks = vec![
+            VmirBlock {
+                id: VBlockId(0),
+                label: None,
+                insts: vec![VmirInst::Shift8 {
+                    op: ShiftOp::Sla,
+                    dst: a_alt,
+                    src: a_alt,
+                }],
+                term: VmirTerm::CondJump {
+                    cond: Cond::NC,
+                    then_bb: VBlockId(2),
+                    else_bb: VBlockId(1),
+                },
+            },
+            VmirBlock {
+                id: VBlockId(1),
+                label: None,
+                insts: vec![
+                    VmirInst::ExAf,
+                    VmirInst::Alu8 {
+                        op: AluOp8::Xor,
+                        dst: Some(a_main),
+                        lhs: a_main,
+                        rhs: VOp8::Imm(1),
+                    },
+                    VmirInst::ExAf,
+                ],
+                term: VmirTerm::Jump(VBlockId(2)),
+            },
+            VmirBlock {
+                id: VBlockId(2),
+                label: None,
+                insts: vec![VmirInst::Shift8 {
+                    op: ShiftOp::Sla,
+                    dst: a_alt,
+                    src: a_alt,
+                }],
+                term: VmirTerm::Ret {
+                    cond: None,
+                    vals: Vec::new(),
+                },
+            },
+        ];
+        let vcfg = VmirCfg::build(&f);
+        let fl = FlagLiveness::build(&f, &vcfg);
+        assert!(fl.pv_dead_after(&f, &vcfg, 0, 0));
+        assert!(fl.szp_dead_after(&f, &vcfg, 0, 0));
+        assert!(!fl.dead_after(&f, &vcfg, 0, 0));
+
+        // Case 2: if bb2 reads `Z` without overwriting `Alt F`, `ex af, af' ... ex af, af'` in
+        // bb1 preserves `Alt F` in the background bank, so `szp_dead_after` MUST be false!
+        f.blocks[2].insts.clear();
+        f.blocks[2].term = VmirTerm::Ret {
+            cond: Some(Cond::Z),
+            vals: Vec::new(),
+        };
+        let vcfg2 = VmirCfg::build(&f);
+        let fl2 = FlagLiveness::build(&f, &vcfg2);
+        assert!(!fl2.szp_dead_after(&f, &vcfg2, 0, 0));
+        assert!(fl2.pv_dead_after(&f, &vcfg2, 0, 0));
     }
 }

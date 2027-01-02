@@ -1165,16 +1165,15 @@ fn issue878_unrolled_sp_xor8_uses_ld_a_bc_and_bit_k_r() {
         !fn_asm.contains("push hl\n    ld a, (hl)\n    ld h, b"),
         "issue #878: sp_xor8_fast must not emit push/pop hl around (bc) read:\n{fn_asm}"
     );
-    let bit_cnt = fn_asm.matches("    bit ").count();
-    let static_masks = [
-        "and 0x40", "and 0x20", "and 0x10", "and 0x08", "and 0x04", "and 0x02", "and 0x01",
-    ]
-    .iter()
-    .filter(|&&m| fn_asm.contains(m))
-    .count();
+    // #877/#878: unrolled sp_xor8_fast must hold `fm` in `AF'` and test each bit with
+    // 1B/4T `add a, a; jr nc`/`jr c` (zero `exx`, zero `ix`, zero `bit k, r` overhead).
     assert!(
-        !fn_asm.contains("add a, a") && (bit_cnt >= 6 || static_masks >= 6),
-        "issue #878: unrolled sp_xor8_fast must fold shifted fm tests to static masks / `bit k, r` with zero `add a, a` shifts:\n{fn_asm}"
+        fn_asm.contains("ex af, af'")
+            && !fn_asm.contains("exx")
+            && !fn_asm.contains("ix")
+            && fn_asm.matches("    add a, a").count() == 8
+            && fn_asm.matches("    bit ").count() == 0,
+        "issue #877/#878: unrolled sp_xor8_fast must use `AF'` + 8x `add a, a` Carry branches with zero `exx`/`ix`:\n{fn_asm}"
     );
     let mut cpu = Z80::new();
     let mut hal = MockHal::default();
@@ -1182,6 +1181,122 @@ fn issue878_unrolled_sp_xor8_uses_ld_a_bc_and_bit_k_r() {
         .copy_from_slice(&out.resident_bin);
     cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
     assert_eq!(cpu.a, 1, "issue #878: Z80 VM execution must return 1");
+}
+
+#[test]
+fn issue877_rolled_and_lsb_unrolled_bit_mask_loops_lower_to_carry_shifts() {
+    let src = r#"
+        static mut VRAM: [u8; 640] = [0u8; 640];
+        static mut PAT: [u8; 8] = [0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8];
+
+        #[inline(never)]
+        fn sp_xor8_rolled(g_in: u16, p_in: u16, fm_in: u8) -> u16 {
+            let mut g: u16 = g_in;
+            let mut p: u16 = p_in;
+            let mut fm: u8 = fm_in;
+            unsafe {
+                for _k in 0u8..8u8 {
+                    if (fm & 0x80u8) != 0u8 {
+                        mem_write_u8(g, mem_read_u8(g) ^ mem_read_u8(p));
+                        p = p +% 1u16;
+                    }
+                    fm = fm << 1u8;
+                    g = g +% 80u16;
+                }
+            }
+            p
+        }
+
+        #[inline(never)]
+        fn sp_xor8_lsb_unrolled(g_in: u16, p_in: u16, fm: u8) -> u16 {
+            let mut g: u16 = g_in;
+            let mut p: u16 = p_in;
+            unsafe {
+                if (fm & 0x01u8) != 0u8 { mem_write_u8(g, mem_read_u8(g) ^ mem_read_u8(p)); p = p +% 1u16; }
+                g = g +% 80u16;
+                if (fm & 0x02u8) != 0u8 { mem_write_u8(g, mem_read_u8(g) ^ mem_read_u8(p)); p = p +% 1u16; }
+                g = g +% 80u16;
+                if (fm & 0x04u8) != 0u8 { mem_write_u8(g, mem_read_u8(g) ^ mem_read_u8(p)); p = p +% 1u16; }
+                g = g +% 80u16;
+                if (fm & 0x08u8) != 0u8 { mem_write_u8(g, mem_read_u8(g) ^ mem_read_u8(p)); p = p +% 1u16; }
+                g = g +% 80u16;
+                if (fm & 0x10u8) != 0u8 { mem_write_u8(g, mem_read_u8(g) ^ mem_read_u8(p)); p = p +% 1u16; }
+                g = g +% 80u16;
+                if (fm & 0x20u8) != 0u8 { mem_write_u8(g, mem_read_u8(g) ^ mem_read_u8(p)); p = p +% 1u16; }
+                g = g +% 80u16;
+                if (fm & 0x40u8) != 0u8 { mem_write_u8(g, mem_read_u8(g) ^ mem_read_u8(p)); p = p +% 1u16; }
+                g = g +% 80u16;
+                if (fm & 0x80u8) != 0u8 { mem_write_u8(g, mem_read_u8(g) ^ mem_read_u8(p)); p = p +% 1u16; }
+            }
+            p
+        }
+
+        pub fn main() -> u8 {
+            let g0: u16 = addr_of(VRAM);
+            let p0: u16 = addr_of(PAT);
+            let p1: u16 = sp_xor8_rolled(g0, p0, 0xA5u8);
+            if p1 != p0 +% 4u16 {
+                return 0xE1u8;
+            }
+            if VRAM[0] != 0x11u8
+                || VRAM[80] != 0u8
+                || VRAM[160] != 0x22u8
+                || VRAM[400u16] != 0x33u8
+                || VRAM[560u16] != 0x44u8
+            {
+                return 0xE2u8;
+            }
+            let p2: u16 = sp_xor8_lsb_unrolled(g0, p0, 0xA5u8);
+            if p2 != p0 +% 4u16 {
+                return 0xE3u8;
+            }
+            // Bit 0 -> row 0 (0x11 ^ 0x11 = 0), bit 2 -> row 2 (0x22 ^ 0x22 = 0),
+            // bit 5 -> row 5 (0x33 ^ 0x33 = 0), bit 7 -> row 7 (0x44 ^ 0x44 = 0).
+            if VRAM[0] != 0u8
+                || VRAM[160] != 0u8
+                || VRAM[400u16] != 0u8
+                || VRAM[560u16] != 0u8
+            {
+                return 0xE4u8;
+            }
+            1u8
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #877");
+    let out =
+        aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80 #877");
+
+    let slice_fn = |name: &str| {
+        out.asm_listing
+            .split(&format!("\n{name}:\n"))
+            .nth(1)
+            .unwrap_or("")
+            .split("\n\n")
+            .next()
+            .unwrap_or("")
+    };
+    let rolled_asm = slice_fn("sp_xor8_rolled");
+    assert!(
+        rolled_asm.contains("sla ")
+            && rolled_asm.contains("jr nc,")
+            && !rolled_asm.contains("bit 7,"),
+        "issue #877: rolled sp_xor8 must hoist `sla` above the branch and test Carry:\n{rolled_asm}"
+    );
+    let lsb_asm = slice_fn("sp_xor8_lsb_unrolled");
+    assert!(
+        lsb_asm.contains("ex af, af'")
+            && !lsb_asm.contains("exx")
+            && lsb_asm.matches("    rrca").count() == 8
+            && lsb_asm.matches("    bit ").count() == 0,
+        "issue #877: LSB-first unrolled sp_xor8 must use `AF'` + 8x `rrca` Carry branches:\n{lsb_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["__aun_start"], 0, 50_000);
+    assert_eq!(cpu.a, 1, "issue #877: Z80 VM execution must return 1");
 }
 
 #[test]

@@ -1191,7 +1191,7 @@ impl<'a> IselCtx<'a> {
             let m = self.emit_sign_mask_acc8(vl, insts);
             return Some(ValBinding::VReg(self.emit_mov8(RegClass::Any8, m, insts)));
         }
-        if op == IrBinOp::Shl && (1..=4).contains(&amt) {
+        if op == IrBinOp::Shl && (2..=4).contains(&amt) {
             let mut a = self.materialize_acc8(lhs, insts)?;
             for _ in 0..amt {
                 a = self.emit_alu8(AluOp8::Add, a, VOp8::VReg(a), insts);

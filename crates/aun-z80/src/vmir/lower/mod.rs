@@ -366,6 +366,7 @@ struct InstLowerCtx {
     cur_gpr: RegBank,
     flags_dead: bool,
     szp_flags_dead: bool,
+    pv_flags_dead: bool,
     call_has_stack_args: bool,
 }
 
@@ -474,7 +475,24 @@ fn lower_vmir_to_lir_full(
             )
         })
     });
-    let phys_live_out: Vec<RegMask> = if has_hl_ind16 || has_ix_const_add {
+    let has_shift_to_acc = func.blocks.iter().any(|bb| {
+        bb.insts.windows(2).any(|w| {
+            matches!(
+                (&w[0], &w[1]),
+                (
+                    VmirInst::Shift8 {
+                        op: ShiftOp::Sla | ShiftOp::Rlc | ShiftOp::Rrc,
+                        ..
+                    },
+                    VmirInst::Mov8 { dst: md, .. }
+                ) if matches!(
+                    func.allocated.get(md),
+                    Some(PhysLoc::Reg8(PhysReg8::A | PhysReg8::AAlt))
+                )
+            )
+        })
+    });
+    let phys_live_out: Vec<RegMask> = if has_hl_ind16 || has_ix_const_add || has_shift_to_acc {
         compute_phys_reg_liveness(func, &vcfg)
     } else {
         Vec::new()
@@ -522,12 +540,28 @@ fn lower_vmir_to_lir_full(
                         )
                 )
             });
+        let bb_has_shift_to_acc = has_shift_to_acc
+            && bb.insts.windows(2).any(|w| {
+                matches!(
+                    (&w[0], &w[1]),
+                    (
+                        VmirInst::Shift8 {
+                            op: ShiftOp::Sla | ShiftOp::Rlc | ShiftOp::Rrc,
+                            ..
+                        },
+                        VmirInst::Mov8 { dst: md, .. }
+                    ) if matches!(
+                        func.allocated.get(md),
+                        Some(PhysLoc::Reg8(PhysReg8::A | PhysReg8::AAlt))
+                    )
+                )
+            });
         let live_across_masks: Vec<RegMask> = if bb_has_hl_ind16 {
             compute_block_live_across_masks(func, bi, phys_live_out[bi])
         } else {
             Vec::new()
         };
-        let live_after_inst: Vec<RegMask> = if bb_has_ix_const_add {
+        let live_after_inst: Vec<RegMask> = if bb_has_ix_const_add || bb_has_shift_to_acc {
             compute_bb_phys_live_after(func, bb, phys_live_out[bi])
         } else {
             Vec::new()
@@ -555,6 +589,24 @@ fn lower_vmir_to_lir_full(
                 ii += 3;
                 continue;
             }
+            if bb_has_shift_to_acc
+                && ii + 1 < bb.insts.len()
+                && !shared_saves.contains(&ii)
+                && !shared_saves.contains(&(ii + 1))
+                && try_lower_shift_to_acc(
+                    func,
+                    bi,
+                    ii,
+                    &bb.insts[ii..ii + 2],
+                    live_after_inst[ii + 1],
+                    &flags,
+                    &vcfg,
+                    asm,
+                )?
+            {
+                ii += 2;
+                continue;
+            }
             let inst = &bb.insts[ii];
             if shared_saves.contains(&ii) {
                 ii += 1;
@@ -580,6 +632,17 @@ fn lower_vmir_to_lir_full(
                 }
                 _ => false,
             };
+            let pv_flags_dead = match inst {
+                VmirInst::Shift8 {
+                    op: ShiftOp::Sla,
+                    dst,
+                    ..
+                } => {
+                    reg8_of(func, *dst).ok() == Some(Reg8::A)
+                        && flags.pv_dead_after(func, &vcfg, bi, ii)
+                }
+                _ => false,
+            };
             let call_has_stack_args =
                 matches!(inst, VmirInst::Call { .. } | VmirInst::CallInd { .. })
                     && pending_stack_args > 0;
@@ -589,6 +652,7 @@ fn lower_vmir_to_lir_full(
                 cur_gpr,
                 flags_dead,
                 szp_flags_dead,
+                pv_flags_dead,
                 call_has_stack_args,
             };
             lower_inst(program, func, frame_addrs, inst, ictx, &mut asm_uid, asm)?;
@@ -813,6 +877,71 @@ fn compute_bb_phys_live_after(
         live = RegMask(live.0 & !w.0).union(r);
     }
     after
+}
+
+/// Lowers `Shift8(Sla | Rlc | Rrc, r, s); Mov8(A, r)` into `ld a, s; add a, a` (or `rlca`/
+/// `rrca`) when `r` is a non-`A` register dead after the copy and the discarded flags (`PV`/`H`
+/// for `add a, a`, `SZP` for `rlca`/`rrca`) are dead, saving 1–2 bytes and 4–8 T-states.
+#[allow(clippy::too_many_arguments)]
+fn try_lower_shift_to_acc(
+    func: &VmirFunction,
+    bi: usize,
+    ii: usize,
+    win: &[VmirInst],
+    live_after: RegMask,
+    flags: &FlagLiveness,
+    vcfg: &VmirCfg,
+    asm: &mut LirEmission,
+) -> Result<bool, String> {
+    let (
+        VmirInst::Shift8 {
+            op,
+            dst: sd,
+            src: ss,
+        },
+        VmirInst::Mov8 { dst: md, src: ms },
+    ) = (&win[0], &win[1])
+    else {
+        return Ok(false);
+    };
+    let (
+        Some(&PhysLoc::Reg8(dr)),
+        Some(&PhysLoc::Reg8(sr)),
+        Some(&PhysLoc::Reg8(ar)),
+        Some(&PhysLoc::Reg8(mr)),
+    ) = (
+        func.allocated.get(sd),
+        func.allocated.get(ss),
+        func.allocated.get(md),
+        func.allocated.get(ms),
+    )
+    else {
+        return Ok(false);
+    };
+    if !ar.is_af_bank() || dr.is_af_bank() || dr != mr || live_after.intersects(dr.mask()) {
+        return Ok(false);
+    }
+    if sr.is_af_bank() && sr != ar {
+        return Ok(false);
+    }
+    let acc_inst = match op {
+        ShiftOp::Sla if flags.pv_dead_after(func, vcfg, bi, ii) => LirInst::Alu8 {
+            op: AluOp8::Add,
+            src: Op8::Reg(Reg8::A),
+        },
+        ShiftOp::Rlc if flags.szp_dead_after(func, vcfg, bi, ii) => LirInst::Rlca,
+        ShiftOp::Rrc if flags.szp_dead_after(func, vcfg, bi, ii) => LirInst::Rrca,
+        _ => return Ok(false),
+    };
+    if !sr.is_af_bank() {
+        asm.emit_instruction(LirInst::Ld8 {
+            dst: Reg8::A,
+            src: Op8::Reg(sr.base_lir()),
+        })
+        .unwrap();
+    }
+    asm.emit_instruction(acc_inst).unwrap();
+    Ok(true)
 }
 
 /// Commutes `Mov16(IX/IY, gpr); Const16/FrameAddr(c, sym); Add16(IX/IY, IX/IY, c)` into
@@ -1316,7 +1445,16 @@ fn lower_inst(
                 })
                 .unwrap();
             }
-            if d == Reg8::A && matches!(op, ShiftOp::Rrc | ShiftOp::Rlc) && ictx.szp_flags_dead {
+            if d == Reg8::A && *op == ShiftOp::Sla && ictx.pv_flags_dead {
+                asm.emit_instruction(LirInst::Alu8 {
+                    op: AluOp8::Add,
+                    src: Op8::Reg(Reg8::A),
+                })
+                .unwrap();
+            } else if d == Reg8::A
+                && matches!(op, ShiftOp::Rrc | ShiftOp::Rlc)
+                && ictx.szp_flags_dead
+            {
                 asm.emit_instruction(if *op == ShiftOp::Rrc {
                     LirInst::Rrca
                 } else {

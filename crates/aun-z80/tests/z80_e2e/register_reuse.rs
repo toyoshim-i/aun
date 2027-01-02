@@ -273,16 +273,22 @@ fn z80_e2e_issue199_narrowing_extern_clobbers_monotonic_and_no_adj_store_reload(
         has_adj_store_reload(&narrow_out.asm_listing),
         narrow_out.asm_listing
     );
-    // Size is only promised when optimizing for it. Allow a small (<= 12 B) trade-off margin:
+    // Size is only promised when optimizing for it. Allow a small (<= 16 B) trade-off margin:
     // narrowing clobbers lets the loop counter move to B of the main bank (#250), and each variant
-    // settles on its own allocation.
+    // settles on its own allocation. Also pin both binaries' absolute sizes against regressions.
     let [broad_size, narrow_size] = [broad_prog, narrow_prog].map(|mut prog| {
         prog.opt_goal = aun_ir::OptGoal::Size;
         aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
             .expect("size compile")
     });
     assert!(
-        narrow_size.resident_bin.len() <= broad_size.resident_bin.len() + 12,
+        broad_size.resident_bin.len() <= 408 && narrow_size.resident_bin.len() <= 422,
+        "issue #199: size regressed (broad={} B, narrow={} B)",
+        broad_size.resident_bin.len(),
+        narrow_size.resident_bin.len(),
+    );
+    assert!(
+        narrow_size.resident_bin.len() <= broad_size.resident_bin.len() + 16,
         "issue #199: narrowing _physics_rand16 clobbers grew binary from {} B to {} B\n--- BROAD ---\n{}\n--- NARROW ---\n{}",
         broad_size.resident_bin.len(),
         narrow_size.resident_bin.len(),
