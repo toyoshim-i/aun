@@ -362,9 +362,11 @@ fn moves_stack(inst: &VmirInst) -> bool {
         | VmirInst::PopAf(_)
         | VmirInst::Exx
         | VmirInst::ExAf
-        | VmirInst::InlineAsm { .. }
         | VmirInst::VolatileBegin
         | VmirInst::VolatileEnd => true,
+        VmirInst::InlineAsm { template, .. } => {
+            !crate::regalloc::inline_asm_can_caller_save(template)
+        }
         VmirInst::Call { target, .. } => {
             crate::peephole::liveness::is_stack_arg_runtime_helper(target)
         }

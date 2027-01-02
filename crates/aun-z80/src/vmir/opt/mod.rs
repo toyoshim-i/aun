@@ -96,6 +96,7 @@ pub fn optimize_vmir_pre_alloc(
     pointer::fold_shared_disp_into_global_bytes(func);
     pointer::walk_fields_with_cursor(func);
     block_copy::continue_from_copy_ends(func);
+    free_plain_copies(func);
     let mut others = Vec::new();
     if let Some(fixed) = stepping::step_through_offsets(func) {
         let version = Version {
@@ -119,6 +120,28 @@ pub fn optimize_vmir_pre_alloc(
         .collect();
     others.extend(copied);
     others
+}
+
+/// Lifts the demand for `HL` from words that instructions only copy, because the arithmetic that
+/// needed it has been folded away.
+fn free_plain_copies(func: &mut VmirFunction) {
+    let mut demanded = vec![false; func.vregs.len()];
+    for bb in &func.blocks {
+        let mut demand = |v: VReg| demanded[v.0 as usize] = true;
+        for inst in &bb.insts {
+            if !matches!(inst, VmirInst::Mov16 { .. }) {
+                inst.for_each_use(&mut demand);
+                inst.for_each_def(&mut demand);
+            }
+        }
+        bb.term.for_each_use(&mut demand);
+        bb.term.for_each_def(&mut demand);
+    }
+    for (info, demanded) in func.vregs.iter_mut().zip(demanded) {
+        if !demanded && info.class == RegClass::Hl16 {
+            info.class = RegClass::Any16;
+        }
+    }
 }
 
 /// The passes that depend on where pointers ended up.
@@ -1901,6 +1924,15 @@ fn def_is_hl_origin(
                 || byte_from_hl_split(func, bi, deleted, def_idx, *lo, depth - 1)
         }
         _ => false,
+    }
+}
+
+/// Replaces every access to `from` by one to `to`.
+pub(super) fn rename_vreg(insts: &mut [VmirInst], from: VReg, to: VReg) {
+    let repl = HashMap::from([(from, to)]);
+    for inst in insts {
+        rewrite_vreg_uses_in_inst(inst, &repl);
+        schedule::rewrite_vreg_def_in_inst(inst, from, to);
     }
 }
 

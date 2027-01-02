@@ -1637,3 +1637,79 @@ fn an_argument_in_an_index_register_does_not_pin_the_pointer_it_comes_from() {
     );
     assert_eq!(f.vregs[p.0 as usize].class, RegClass::Ptr16);
 }
+
+#[test]
+fn words_that_are_only_copied_need_no_hl() {
+    let mut f = VmirFunction::new(0, "copies", "copies");
+    let [from, copied, added] = std::array::from_fn(|_| f.new_vreg(RegClass::Hl16));
+    f.blocks = vec![mk_bb(
+        0,
+        vec![
+            c16(from, 0x8000),
+            m16(copied, from),
+            m16(added, copied),
+            add16(added, added, added),
+        ],
+        ret_void(),
+    )];
+    free_plain_copies(&mut f);
+    let classes = [from, copied, added].map(|v| f.vregs[v.0 as usize].class);
+    assert_eq!(classes, [RegClass::Hl16, RegClass::Any16, RegClass::Hl16]);
+}
+
+#[test]
+fn rows_that_go_on_from_both_copy_ends_step_the_destination_in_de() {
+    let pair = |r| PhysLoc::Reg16(r);
+    let mut f = VmirFunction::new(0, "rows", "rows");
+    let [src, dst, count, by_src, by_dst] = std::array::from_fn(|_| f.new_vreg(RegClass::Any16));
+    let rows = f.new_vreg(RegClass::B8);
+    f.blocks = vec![
+        mk_bb(
+            0,
+            vec![c16(src, 0x8000), c16(dst, 0xC000), c8(rows, 9)],
+            VmirTerm::Jump(VBlockId(1)),
+        ),
+        mk_bb(
+            1,
+            vec![
+                c16(count, 10),
+                VmirInst::InlineAsm {
+                    template: "ldir".into(),
+                    uses: vec![
+                        (src, pair(PhysReg16::HL)),
+                        (dst, pair(PhysReg16::DE)),
+                        (count, pair(PhysReg16::BC)),
+                    ],
+                    defs: vec![],
+                    clobbers: RegMask::BC.union(RegMask::DE).union(RegMask::HL),
+                },
+                c16(by_src, 10),
+                add16(src, src, by_src),
+                c16(by_dst, 80),
+                add16(dst, dst, by_dst),
+            ],
+            VmirTerm::Djnz {
+                counter_in: rows,
+                counter_out: rows,
+                target: VBlockId(1),
+                fallthrough: VBlockId(2),
+            },
+        ),
+        mk_bb(2, vec![], ret_void()),
+    ];
+    block_copy::continue_from_copy_ends(&mut f);
+    let insts = &f.blocks[1].insts;
+    assert!(
+        !insts.iter().any(|i| matches!(i, VmirInst::Add16 { .. })),
+        "{insts:#?}"
+    );
+    let gap = insts.iter().find_map(|i| match i {
+        VmirInst::InlineAsm { template, uses, .. } if template.contains("add hl, bc") => {
+            assert_eq!(uses[0], (dst, pair(PhysReg16::DE)));
+            Some(uses[1].0)
+        }
+        _ => None,
+    });
+    let gap = gap.expect("the destination steps in DE");
+    assert!(insts.contains(&c16(gap, 70)));
+}

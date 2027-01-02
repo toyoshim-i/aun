@@ -448,9 +448,9 @@ pub(crate) fn lower_volatile_copies(program: &mut IrProgram) {
                     "ldir".into()
                 }
             };
-            let mut clobbers: Vec<String> = ["af", "bc", "de", "hl"].map(String::from).into();
+            let mut clobbers: Vec<String> = ["f", "bc", "de", "hl"].map(String::from).into();
             if clobbers_iy {
-                clobbers.push("iy".into());
+                clobbers.extend(["a".into(), "iy".into()]);
             }
             body_insts.push(IrInst::InlineAsm(Box::new(InlineAsmInst {
                 template,

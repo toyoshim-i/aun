@@ -1716,7 +1716,9 @@ impl VariantCompiler<'_> {
                         .transpose()
                 }
             };
+            // Copied pointers pay only once the search has found them an index register.
             let rival = best.as_ref().ok().and_then(|(_, cost)| *cost);
+            let rival = rival.filter(|_| !version.is_some_and(|v| v.copied_pointers));
             let found = search_allocations(cfg, goal, rival, compile, measure);
             let better = match (&found, &best) {
                 (Ok((Some(_), Some(t))), Ok((Some(_), Some(c)))) => is_cheaper(*t, *c, goal),

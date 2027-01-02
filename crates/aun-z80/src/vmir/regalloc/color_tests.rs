@@ -1296,3 +1296,117 @@ fn a_stepped_pointer_is_copied_out_of_the_index_register_it_arrives_in() {
         assert_eq!(kept.is_empty(), steps > 0, "{steps} steps");
     }
 }
+
+#[test]
+fn a_reload_leaves_a_word_the_last_pair_that_fixed_operands_spare() {
+    // `BC` is taken below the reload, so `ptr` can only live in `DE`.
+    let mut f = VmirFunction::new(0, "spare", "spare");
+    let ptr = f.new_vreg(RegClass::Any16);
+    let sum = f.new_vreg(RegClass::Fixed16(PhysReg16::HL));
+    let stride = f.new_unspillable_vreg(RegClass::BcDe16);
+    let count = f.new_vreg(RegClass::Fixed16(PhysReg16::BC));
+    let c16 = |dst, addr| VmirInst::Const16 {
+        dst,
+        val: SymExpr::Addr(addr),
+    };
+    f.blocks = vec![VmirBlock {
+        id: VBlockId(0),
+        label: None,
+        insts: vec![
+            VmirInst::LoadMem16 {
+                dst: ptr,
+                addr: SymExpr::Addr(0x8000),
+            },
+            c16(sum, 0x9000),
+            c16(stride, 80),
+            VmirInst::Add16 {
+                dst: sum,
+                lhs: sum,
+                rhs: stride,
+            },
+            c16(count, 8),
+        ],
+        term: VmirTerm::Ret {
+            cond: None,
+            vals: vec![
+                (ptr, PhysLoc::Reg16(PhysReg16::DE)),
+                (sum, PhysLoc::Reg16(PhysReg16::HL)),
+                (count, PhysLoc::Reg16(PhysReg16::BC)),
+            ],
+        },
+    }];
+    let vcfg = VmirCfg::build(&f);
+    let live = VmirLiveness::compute(&f, &vcfg);
+    let graph = InterferenceGraph::build(&f, &vcfg, &live);
+    for spare in [true, false] {
+        let mut cfg = RegAllocConfig::main_only(false, false);
+        cfg.strategy.spare_last_pair = spare;
+        let (colors, spilled, _) = color_graph(&f, &vcfg, &live, &graph, &cfg).unwrap();
+        assert_eq!(spilled.is_empty(), spare);
+        if spare {
+            assert_eq!(colors[&stride], PhysLoc::Reg16(PhysReg16::BC));
+            assert_eq!(colors[&ptr], PhysLoc::Reg16(PhysReg16::DE));
+        }
+    }
+}
+
+#[test]
+fn a_loop_that_overwrites_b_counts_in_a_register_it_spares() {
+    let copy = RegMask::BC.union(RegMask::DE).union(RegMask::HL);
+    // What the code in front of the loop overwrites makes no difference.
+    for (before, clobbers, kept) in [
+        (RegMask::NONE, copy, true),
+        (RegMask::A, copy, true),
+        (RegMask::A, RegMask::MAIN_CALLER_SAVED, false),
+    ] {
+        let mut f = VmirFunction::new(0, "count", "count");
+        let count = f.new_vreg(RegClass::B8);
+        let overwrites = |clobbers| VmirInst::InlineAsm {
+            template: "nop".into(),
+            uses: vec![],
+            defs: vec![],
+            clobbers,
+        };
+        f.blocks = vec![
+            VmirBlock {
+                id: VBlockId(0),
+                label: None,
+                insts: vec![VmirInst::Const8 { dst: count, val: 8 }, overwrites(before)],
+                term: VmirTerm::Jump(VBlockId(1)),
+            },
+            VmirBlock {
+                id: VBlockId(1),
+                label: None,
+                insts: vec![overwrites(clobbers)],
+                term: VmirTerm::Djnz {
+                    counter_in: count,
+                    counter_out: count,
+                    target: VBlockId(1),
+                    fallthrough: VBlockId(2),
+                },
+            },
+            VmirBlock {
+                id: VBlockId(2),
+                label: None,
+                insts: vec![],
+                term: VmirTerm::Ret {
+                    cond: None,
+                    vals: vec![],
+                },
+            },
+        ];
+        let mut cfg = RegAllocConfig::main_only(false, false);
+        (cfg.strategy.stack_split, cfg.strategy.caller_save) = (false, false);
+        let stats = allocate_vregs(&mut f, &cfg).unwrap();
+        assert_eq!(stats.spills == 0, kept);
+        let counted = f.blocks[1].insts.iter().find_map(|i| match i {
+            VmirInst::Dec8 { dst, .. } => f.allocated.get(dst),
+            _ => None,
+        });
+        assert_eq!(counted, Some(&PhysLoc::Reg8(PhysReg8::A)));
+        assert!(matches!(
+            f.blocks[1].term,
+            VmirTerm::CondJump { cond: Cond::NZ, .. }
+        ));
+    }
+}

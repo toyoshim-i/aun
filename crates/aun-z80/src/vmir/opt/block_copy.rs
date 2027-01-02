@@ -173,9 +173,12 @@ pub(super) fn continue_from_copy_ends(func: &mut VmirFunction) {
             })
             .collect();
         found.sort_by_key(|(_, _, a)| std::cmp::Reverse(a.add));
+        // `HL` is busy below the copy when both pointers go on.
+        let both = found.len() == 2;
         for (loc, p, adv) in found {
             let end = func.new_vreg(RegClass::Any16);
-            rewrite(func, &mut gaps, adv, p, end);
+            let in_de = both && loc == PhysLoc::Reg16(PhysReg16::DE);
+            rewrite(func, &mut gaps, adv, p, end, in_de);
             if let VmirInst::InlineAsm { defs, .. } = &mut func.blocks[bi].insts[ii] {
                 defs.push((end, loc));
             }
@@ -274,7 +277,20 @@ fn rewrite(
     adv: Advance,
     p: VReg,
     end: VReg,
+    in_de: bool,
 ) {
+    let add = |dst, rhs| {
+        if !in_de {
+            return VmirInst::Add16 { dst, lhs: dst, rhs };
+        }
+        let de = PhysLoc::Reg16(PhysReg16::DE);
+        VmirInst::InlineAsm {
+            template: "ex de, hl\nadd hl, bc\nex de, hl".into(),
+            uses: vec![(dst, de), (rhs, PhysLoc::Reg16(PhysReg16::BC))],
+            defs: vec![(dst, de)],
+            clobbers: RegMask::NONE,
+        }
+    };
     let (bi, ai) = adv.add;
     let dst = match func.blocks[bi].insts[ai] {
         VmirInst::Add16 { dst, .. } => dst,
@@ -304,21 +320,13 @@ fn rewrite(
                 dst: k,
                 val: SymExpr::Addr(d as u16),
             });
-            seq.push(VmirInst::Add16 {
-                dst,
-                lhs: dst,
-                rhs: k,
-            });
+            seq.push(add(dst, k));
         }
         Gap::Less(stride, count, b) => {
             let gap = *gaps
                 .entry((stride, count, b))
                 .or_insert_with(|| func.new_vreg(RegClass::BcDe16));
-            seq.push(VmirInst::Add16 {
-                dst,
-                lhs: dst,
-                rhs: gap,
-            });
+            seq.push(add(dst, gap));
         }
     }
     func.blocks[bi].insts.splice(ai..=ai, seq);

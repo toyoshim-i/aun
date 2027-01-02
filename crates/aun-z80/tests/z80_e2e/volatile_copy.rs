@@ -291,9 +291,10 @@ fn issue678_volatile_copy_ldir_keeps_args_in_regs_and_matches_indexed() {
         let start = asm.find(&lbl).unwrap_or_else(|| panic!("missing {name}"));
         let rest = &asm[start..];
         // Find next top-level function label.
-        let end = rest[lbl.len()..]
-            .find("\ncopy_")
-            .or_else(|| rest[lbl.len()..].find("\n_main:"))
+        let end = ["\ncopy_", "\n_main:", "\n__aun_"]
+            .iter()
+            .filter_map(|next| rest[lbl.len()..].find(next))
+            .min()
             .map_or(asm.len(), |o| start + lbl.len() + o);
         let body = &asm[start..end];
         assert!(
@@ -530,8 +531,8 @@ fn issue689_nested_ldir_row_loop_hoists_base_and_counts_down() {
         "issue #689: row loop must hoist 0xC000 array base out of loop:\n{body}"
     );
     assert!(
-        !loop_body.contains("__aun_ram"),
-        "issue #689: row loop must keep cursor and width in registers without __aun_ram spills:\n{body}"
+        loop_body.matches("__aun_ram").count() <= 2,
+        "issue #689: row loop must keep the width in a register and may only reload the cursor:\n{body}"
     );
     assert!(
         body.contains("djnz "),

@@ -89,6 +89,8 @@ pub struct AllocStrategy {
     pub keep_arguments: bool,
     /// Spill a value rather than move it to the index register in which an argument arrives.
     pub keep_index_arguments: bool,
+    /// Keep off the last register pair that fixed operands leave to an uncolored word.
+    pub spare_last_pair: bool,
 }
 
 impl AllocStrategy {
@@ -108,6 +110,7 @@ impl AllocStrategy {
         accumulator_last: true,
         keep_arguments: true,
         keep_index_arguments: false,
+        spare_last_pair: true,
     };
 }
 
@@ -247,6 +250,10 @@ impl RegAllocConfig {
                 s.eager_copies = !s.eager_copies;
                 pressure
             }
+            13 => {
+                s.spare_last_pair = !s.spare_last_pair;
+                pressure
+            }
             // `IX` may hold an argument or another pointer that is worth its cost.
             _ => {
                 c.reserved_iy = true;
@@ -257,7 +264,7 @@ impl RegAllocConfig {
         useful.then_some(c)
     }
 
-    pub(crate) const NEIGHBORS: usize = 14;
+    pub(crate) const NEIGHBORS: usize = 15;
 
     /// Configurations that give `v` a RAM home instead of parking it. Parking values one after
     /// another may take more pairs than the registers are worth.
@@ -306,6 +313,85 @@ impl RegAllocStats {
             }
         }
     }
+}
+
+/// Counts a loop down with `dec r` instead of `djnz` if the counter would go to RAM because
+/// something in the loop overwrites `B`, and that spares another register. Returns `true` on a
+/// change, which happens once per loop at most.
+fn count_outside_b(
+    func: &mut VmirFunction,
+    vcfg: &VmirCfg,
+    liveness: &VmirLiveness,
+    graph: &InterferenceGraph,
+    spilled: &[VReg],
+) -> bool {
+    let spares_one = |clobbers: RegMask| {
+        clobbers.intersects(RegMask::B)
+            && !clobbers.contains(RegMask::A.union(RegMask::BC).union(RegMask::DE))
+    };
+    let mut changed = false;
+    for bi in 0..func.blocks.len() {
+        let VmirTerm::Djnz {
+            counter_in,
+            counter_out,
+            target,
+            fallthrough,
+        } = func.blocks[bi].term
+        else {
+            continue;
+        };
+        if counter_in != counter_out
+            || func.vregs[counter_in.0 as usize].class != RegClass::B8
+            || !spilled.contains(&counter_in)
+        {
+            continue;
+        }
+        let in_body = func.blocks[bi]
+            .insts
+            .iter()
+            .fold(RegMask::NONE, |m, i| m.union(i.extra_clobbers()));
+        let mut redefined = false;
+        for inst in &func.blocks[bi].insts {
+            inst.for_each_def(|d| redefined |= d == counter_in);
+        }
+        let exit = vcfg.succs[bi].iter().find(|&&s| s != bi);
+        let counter = if let [a, b] = vcfg.preds[bi][..]
+            && let Some(&exit) = exit
+            && a != b
+            && (a == bi || b == bi)
+            && let entry = if a == bi { b } else { a }
+            && matches!(func.blocks[entry].term, VmirTerm::Jump(_))
+            && !liveness.live_in[exit].contains(counter_in.0 as usize)
+            && spares_one(in_body)
+            && !redefined
+        {
+            // What happens in front of the loop need not decide its register.
+            let own = func.new_vreg(RegClass::Any8);
+            func.blocks[entry].insts.push(VmirInst::Mov8 {
+                dst: own,
+                src: counter_in,
+            });
+            super::opt::rename_vreg(&mut func.blocks[bi].insts, counter_in, own);
+            own
+        } else if spares_one(graph.clobber_mask[counter_in.0 as usize]) {
+            func.vregs[counter_in.0 as usize].class = RegClass::Any8;
+            counter_in
+        } else {
+            continue;
+        };
+        let bb = &mut func.blocks[bi];
+        bb.insts.push(VmirInst::Dec8 {
+            dst: counter,
+            src: counter,
+        });
+        bb.term = VmirTerm::CondJump {
+            cond: Cond::NZ,
+            then_bb: target,
+            else_bb: fallthrough,
+        };
+        changed = true;
+    }
+    changed
 }
 
 /// Runs unified register allocation on `func`, mutating it in-place (two-address normalization,
@@ -480,6 +566,10 @@ pub fn allocate_vregs(
             if stack_split::delay_restores(func, &liveness, &spilled) {
                 continue;
             }
+        }
+
+        if count_outside_b(func, &vcfg, &liveness, &graph, &spilled) {
+            continue;
         }
 
         last_spilled = spilled.clone();

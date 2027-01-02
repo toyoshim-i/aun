@@ -1432,6 +1432,18 @@ pub(super) fn color_graph(
 
     let mut root_color: Vec<Option<PhysLoc>> = vec![None; nv];
     let mut root_forbidden: Vec<RegMask> = b_clob.clone();
+    // Registers that neighbors without a choice take sooner or later.
+    let mut doomed: Vec<RegMask> = vec![RegMask::NONE; nv];
+    for &r in &roots {
+        if cfg.strategy.spare_last_pair
+            && let RegClass::Fixed8(_) | RegClass::Fixed16(_) | RegClass::B8 = b_class[r]
+            && let [only] = candidates_for_class(b_class[r], cfg, false)[..]
+        {
+            for &n in &b_neighbors[r] {
+                doomed[n] = doomed[n].union(only.mask());
+            }
+        }
+    }
     // Registers that would save each uncolored root a copy, because the other end has them.
     let mut wanted: Vec<Vec<(RegMask, u64)>> = vec![Vec::new(); nv];
     let mut ix_used = false;
@@ -1480,13 +1492,18 @@ pub(super) fn color_graph(
                             uncolored_hl_pressure_w =
                                 uncolored_hl_pressure_w.saturating_add(b_weight[u].max(1));
                         }
-                        if matches!(b_class[u], RegClass::BcDe16 | RegClass::Gpr16)
-                            && b_max_depth[u] >= b_max_depth[r]
-                        {
+                        let spared = match b_class[u] {
+                            RegClass::BcDe16 | RegClass::Gpr16 => true,
+                            RegClass::Any16 => cfg.strategy.spare_last_pair,
+                            _ => false,
+                        };
+                        if spared && b_max_depth[u] >= b_max_depth[r] {
+                            let f = f.union(doomed[u]);
                             let mut sole: Option<RegMask> = None;
                             let mut count = 0u8;
                             for &uc in candidates_for_class(b_class[u], cfg, false).iter() {
                                 if !uc.mask().intersects(f)
+                                    && !is_idx_loc(uc)
                                     && same_gpr_bank_ok(uc, &same_gpr_nbs[u], &root_color)
                                 {
                                     sole = Some(uc.mask());

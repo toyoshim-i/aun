@@ -885,7 +885,7 @@ pub(super) fn optimize_nested_ldir_row_loop(
         inputs,
         outputs: vec![],
         dst: None,
-        clobbers: Some(["af", "bc", "de", "hl"].map(String::from).into()),
+        clobbers: Some(["f", "bc", "de", "hl"].map(String::from).into()),
     })));
     let extra_live_blocks: Vec<BasicBlock> = if d_live_after {
         // Unbias `dp_slot` back into `d_slot` on loop exit.
