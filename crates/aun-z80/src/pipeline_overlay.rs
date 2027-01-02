@@ -1062,13 +1062,14 @@ fn synthesize_overlay_blob_stage1(
         blob,
         available_runtime_helpers,
     )?;
-    let ovl_opt_asm = peephole::optimize_lir_full_with_goal_and_cache(
+    let ovl_opt_asm = peephole::optimize_lir_full_with_helpers_and_cache(
         raw_ovl,
         env.fn_private_ranges,
         env.no_bc_fns,
         Some(env.remat_info),
         size_mode,
         Some(env.stage1_cache),
+        Some(available_runtime_helpers),
     );
     let ovl_protected =
         overlay_protected_smc_syms(env.program, blob.machine_id, blob.state_id, &ovl_opt_asm);

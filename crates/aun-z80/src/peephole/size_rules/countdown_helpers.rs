@@ -8,6 +8,31 @@ use crate::peephole::liveness::{OptBufLiveness, find_span_index};
 use crate::peephole::size_peep::{cond_jump_lir, is_reg8_dead_lir};
 use std::collections::HashMap;
 
+fn is_hl_zero_test(first: Option<&LirLine>, second: Option<&LirLine>) -> bool {
+    matches!(
+        (first.map(|l| &l.item), second.map(|l| &l.item),),
+        (
+            Some(LirItem::Inst(LirInst::Ld8 {
+                dst: Reg8::A,
+                src: Op8::Reg(Reg8::H),
+            })),
+            Some(LirItem::Inst(LirInst::Alu8 {
+                op: AluOp8::Or,
+                src: Op8::Reg(Reg8::L),
+            })),
+        ) | (
+            Some(LirItem::Inst(LirInst::Ld8 {
+                dst: Reg8::A,
+                src: Op8::Reg(Reg8::L),
+            })),
+            Some(LirItem::Inst(LirInst::Alu8 {
+                op: AluOp8::Or,
+                src: Op8::Reg(Reg8::H),
+            })),
+        )
+    )
+}
+
 /// #430: Outlines repeated 16-bit and 8-bit countdown-to-zero idioms
 /// (`if t != 0 { t -= 1; if t == 0 { ... } }`) to shared `__aun_dec16_z` (15 B) and
 /// `__aun_dec8_z` (8 B) helpers when net code size strictly decreases.
@@ -16,13 +41,17 @@ pub(super) fn outline_countdown_to_zero_helpers(
     appended_helpers: &mut Vec<LirLine>,
     live: &mut OptBufLiveness,
     label_idx: &HashMap<&str, usize>,
+    has_ext_dec16: bool,
+    has_ext_dec8: bool,
 ) -> bool {
-    let has_dec16 = label_idx
-        .get("__aun_dec16_z")
-        .is_some_and(|&k| out[k].is_some());
-    let has_dec8 = label_idx
-        .get("__aun_dec8_z")
-        .is_some_and(|&k| out[k].is_some());
+    let has_dec16 = has_ext_dec16
+        || label_idx
+            .get("__aun_dec16_z")
+            .is_some_and(|&k| out[k].is_some());
+    let has_dec8 = has_ext_dec8
+        || label_idx
+            .get("__aun_dec8_z")
+            .is_some_and(|&k| out[k].is_some());
 
     let fn_spans = top_level_fn_spans(out);
     let de_dead_in_enclosing_fn = |pos: usize| -> bool {
@@ -45,21 +74,8 @@ pub(super) fn outline_countdown_to_zero_helpers(
             addr: mem,
         })) = out[i].as_ref().map(|l| &l.item)
             && let Some(i1) = next_slot(out, i + 1)
-            && matches!(
-                out[i1].as_ref().map(|l| &l.item),
-                Some(LirItem::Inst(LirInst::Ld8 {
-                    dst: Reg8::A,
-                    src: Op8::Reg(Reg8::H),
-                }))
-            )
             && let Some(i2) = next_slot(out, i1 + 1)
-            && matches!(
-                out[i2].as_ref().map(|l| &l.item),
-                Some(LirItem::Inst(LirInst::Alu8 {
-                    op: AluOp8::Or,
-                    src: Op8::Reg(Reg8::L),
-                }))
-            )
+            && is_hl_zero_test(out[i1].as_ref(), out[i2].as_ref())
             && let Some(i3) = next_slot(out, i2 + 1)
             && let Some(br_kind) = match out[i3].as_ref().map(|l| &l.item) {
                 Some(LirItem::Inst(
@@ -86,21 +102,8 @@ pub(super) fn outline_countdown_to_zero_helpers(
                 Some(LirItem::Inst(LirInst::St16Mem { addr, src: Reg16::HL })) if addr == mem
             )
             && let Some(i6) = next_slot(out, i5 + 1)
-            && matches!(
-                out[i6].as_ref().map(|l| &l.item),
-                Some(LirItem::Inst(LirInst::Ld8 {
-                    dst: Reg8::A,
-                    src: Op8::Reg(Reg8::H),
-                }))
-            )
             && let Some(i7) = next_slot(out, i6 + 1)
-            && matches!(
-                out[i7].as_ref().map(|l| &l.item),
-                Some(LirItem::Inst(LirInst::Alu8 {
-                    op: AluOp8::Or,
-                    src: Op8::Reg(Reg8::L),
-                }))
-            )
+            && is_hl_zero_test(out[i6].as_ref(), out[i7].as_ref())
             && let Some(i8) = next_slot(out, i7 + 1)
             && (match &br_kind {
                 Some(lbl1) => matches!(

@@ -83,7 +83,7 @@ pub fn optimize_asm_full(
     no_bc_fns: &HashSet<String>,
 ) -> String {
     let lines = LirLine::parse_legacy_lines(&src.lines().map(String::from).collect::<Vec<_>>());
-    let lines = optimize_lines(lines, fn_private_ranges, no_bc_fns, None, false, None);
+    let lines = optimize_lines(lines, fn_private_ranges, no_bc_fns, None, false, None, None);
     let mut out = LirLine::into_legacy_lines(lines).join("\n");
     if src.ends_with('\n') {
         out.push('\n');
@@ -223,6 +223,27 @@ pub(crate) fn optimize_lir_full_with_goal_and_cache(
     size_mode: bool,
     stage1_cache: Option<&Stage1FnCache>,
 ) -> LirEmission {
+    optimize_lir_full_with_helpers_and_cache(
+        stream,
+        fn_private_ranges,
+        no_bc_fns,
+        remat_info,
+        size_mode,
+        stage1_cache,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn optimize_lir_full_with_helpers_and_cache(
+    stream: LirEmission,
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+    no_bc_fns: &HashSet<String>,
+    remat_info: Option<&crate::analysis::RematProgramInfo>,
+    size_mode: bool,
+    stage1_cache: Option<&Stage1FnCache>,
+    external_helpers: Option<&std::collections::BTreeSet<String>>,
+) -> LirEmission {
     LirEmission::from_lines(optimize_lines(
         stream.into_lines(),
         fn_private_ranges,
@@ -230,6 +251,7 @@ pub(crate) fn optimize_lir_full_with_goal_and_cache(
         remat_info,
         size_mode,
         stage1_cache,
+        external_helpers,
     ))
 }
 
@@ -320,7 +342,10 @@ fn optimize_lines(
     remat_info: Option<&crate::analysis::RematProgramInfo>,
     size_mode: bool,
     stage1_cache: Option<&Stage1FnCache>,
+    external_helpers: Option<&std::collections::BTreeSet<String>>,
 ) -> Vec<LirLine> {
+    let has_ext_dec16 = external_helpers.is_some_and(|h| h.contains("__aun_dec16_z"));
+    let has_ext_dec8 = external_helpers.is_some_and(|h| h.contains("__aun_dec8_z"));
     // Partition into independent per-function chunks so each function converges in its own
     // fixed-point loop and runs in parallel via `aun_ir::lir_opt::run_parallel_fn_peephole`.
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
@@ -411,6 +436,7 @@ fn optimize_lines(
             optimize_chunk_intra(lines.into(), fn_private_ranges, no_bc_fns, remat_info)
         };
         let mut out = optimize_chunk_inter(stage1.into(), fn_private_ranges, no_bc_fns);
+        size_rules::outline_countdown_helpers_blob(&mut out, has_ext_dec16, has_ext_dec8);
         size_rules::forward_spilled_reg_reloads(&mut out);
         for line in &mut out {
             line.strip_asm_begin_annotations();
@@ -562,6 +588,7 @@ fn optimize_lines(
     );
     bypass_single_jp_thunks(&mut out, fn_private_ranges, remat_info);
     aligned256_lut::optimize_aligned256_lut_pairs(&mut out, fn_private_ranges, no_bc_fns);
+    size_rules::outline_countdown_helpers_blob(&mut out, has_ext_dec16, has_ext_dec8);
     size_rules::forward_spilled_reg_reloads(&mut out);
     for line in &mut out {
         line.strip_asm_begin_annotations();

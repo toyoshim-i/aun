@@ -1,6 +1,6 @@
 use super::{
     coalesce_pop_push_pairs, fold_adjacent_hl_sym_addrs_final, forward_spilled_reg_reloads,
-    run_line_rules,
+    outline_countdown_helpers_blob, run_line_rules,
 };
 use crate::lir::LirLine;
 use crate::peephole::buffer::LineBuffer;
@@ -1121,4 +1121,85 @@ fn a_pair_restored_twice_is_saved_once() {
         assert_eq!(text.matches("push bc").count(), pushes, "{text}");
         assert_eq!(text.matches("pop bc").count(), pushes, "{text}");
     }
+}
+
+#[test]
+fn countdown_helpers_blob_matches_commutative_hl_zero_and_reuses_external_helper() {
+    let asm = "\
+tick_a:
+    ld hl, (0xEE00)
+    ld a, l
+    or h
+    jr z, tick_a_done
+    dec hl
+    ld (0xEE00), hl
+    ld a, l
+    or h
+    jr nz, tick_a_done
+    ld a, 0x01
+    ld (0xEE10), a
+tick_a_done:
+    ret ; @live=
+tick_b:
+    ld hl, (0xEE02)
+    ld a, h
+    or l
+    jr z, tick_b_done
+    dec hl
+    ld (0xEE02), hl
+    ld a, l
+    or h
+    jr nz, tick_b_done
+    ld a, 0x02
+    ld (0xEE10), a
+tick_b_done:
+    ret ; @live=
+tick_c:
+    ld hl, (0xEE04)
+    ld a, l
+    or h
+    jr z, tick_c_done
+    dec hl
+    ld (0xEE04), hl
+    ld a, h
+    or l
+    jr nz, tick_c_done
+    ld a, 0x03
+    ld (0xEE10), a
+tick_c_done:
+    ret ; @live=
+";
+    let mut lines = LirLine::parse_legacy_lines(&asm.lines().map(String::from).collect::<Vec<_>>());
+    assert!(outline_countdown_helpers_blob(&mut lines, false, false));
+    let text = LirLine::into_legacy_lines(lines).join("\n");
+    assert_eq!(text.matches("call __aun_dec16_z").count(), 3, "{text}");
+    assert_eq!(text.matches("__aun_dec16_z:").count(), 1, "{text}");
+
+    // Single site in a child overlay reuses external `__aun_dec16_z` without re-emitting it.
+    let single = "\
+ovl_tick:
+    ld hl, (0xEE65)
+    ld a, h
+    or l
+    jr z, ovl_tick_done
+    dec hl
+    ld (0xEE65), hl
+    ld a, h
+    or l
+    jr nz, ovl_tick_done
+    ld a, 0x01
+    ld (0xEE10), a
+ovl_tick_done:
+    ret ; @live=
+";
+    let mut ovl_lines =
+        LirLine::parse_legacy_lines(&single.lines().map(String::from).collect::<Vec<_>>());
+    assert!(outline_countdown_helpers_blob(&mut ovl_lines, true, false));
+    let ovl_text = LirLine::into_legacy_lines(ovl_lines).join("\n");
+    assert_eq!(
+        ovl_text.matches("call __aun_dec16_z").count(),
+        1,
+        "{ovl_text}"
+    );
+    assert!(!ovl_text.contains("__aun_dec16_z:"), "{ovl_text}");
 }

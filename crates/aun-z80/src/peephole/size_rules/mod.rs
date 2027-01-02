@@ -81,19 +81,35 @@ pub(super) fn run_slot_rules(lines: &LineBuffer) -> (LineBuffer, bool) {
     });
 
     spill_reload::promote_late_dead_reg_u8_reads(&mut buf);
+    if !buf.changed {
+        return (LineBuffer::from(lines.to_vec()), false);
+    }
+    (LineBuffer::from(buf.into_lines(Vec::new())), true)
+}
+
+/// Whole-blob countdown-to-zero helper outlining (#430): runs once across all functions in a
+/// resident or overlay blob so multiple single-site functions share `__aun_dec16_z`/`__aun_dec8_z`,
+/// and child overlays reuse parent/resident helpers without re-emitting duplicate definitions.
+pub(super) fn outline_countdown_helpers_blob(
+    lines: &mut Vec<LirLine>,
+    has_ext_dec16: bool,
+    has_ext_dec8: bool,
+) -> bool {
+    let line_buf = LineBuffer::from(lines.clone());
+    let mut buf = SlotBuf::new(&line_buf);
     let mut helpers: Vec<LirLine> = Vec::new();
-    if countdown_helpers::outline_countdown_to_zero_helpers(
+    let changed = countdown_helpers::outline_countdown_to_zero_helpers(
         &mut buf.out,
         &mut helpers,
         &mut buf.live,
         &buf.label_idx,
-    ) {
-        buf.changed = true;
+        has_ext_dec16,
+        has_ext_dec8,
+    );
+    if changed {
+        *lines = buf.into_lines(helpers);
     }
-    if !buf.changed {
-        return (LineBuffer::from(lines.to_vec()), false);
-    }
-    (LineBuffer::from(buf.into_lines(helpers)), true)
+    changed
 }
 
 pub(super) fn run_line_rules(buf: &LineBuffer) -> (LineBuffer, bool) {
