@@ -668,13 +668,10 @@ pub fn vrp_with_options(
     let mut changed = false;
     let mut remap: HashMap<ValueId, ValueId> = HashMap::new();
 
-    // Track `u8 -> u16` casts, small `u16` constants, `u16` `BitOr` operands (so we do not
-    // break Z80 `u16` bit-pack `BitOr` chains), and `Phi` cycle values (so `osr` and
+    // Track `u8 -> u16` casts, small `u16` constants, and `Phi` cycle values (so `osr` and
     // `loop_opt` can narrow entire `u16` induction-variable loops cleanly) (#96).
     let mut u8_origin: HashMap<ValueId, ValueId> = HashMap::new();
     let mut u16_const: HashMap<ValueId, i64> = HashMap::new();
-    let mut used_in_u16_bitor: std::collections::HashSet<ValueId> =
-        std::collections::HashSet::new();
     let mut phi_vals: std::collections::HashSet<ValueId> = std::collections::HashSet::new();
     for bb in &func.blocks {
         for inst in &bb.insts {
@@ -699,16 +696,6 @@ pub fn vrp_with_options(
                     val,
                 } if (0..=255).contains(val) => {
                     u16_const.insert(*dst, *val);
-                }
-                IrInst::BinOp {
-                    op: IrBinOp::BitOr,
-                    ty: IrType::Int(IntType::U16),
-                    lhs,
-                    rhs,
-                    ..
-                } => {
-                    used_in_u16_bitor.insert(*lhs);
-                    used_in_u16_bitor.insert(*rhs);
                 }
                 _ => {}
             }
@@ -1159,10 +1146,10 @@ pub fn vrp_with_options(
                                 IrBinOp::Div | IrBinOp::Rem => r.lo >= 1,
                                 _ => false,
                             };
-                            let worth_narrowing = !used_in_u16_bitor.contains(dst)
-                                && (matches!(*op, IrBinOp::Mul | IrBinOp::Div | IrBinOp::Rem)
+                            let worth_narrowing =
+                                matches!(*op, IrBinOp::Mul | IrBinOp::Div | IrBinOp::Rem)
                                     || is_cheap_u8(*lhs)
-                                    || is_cheap_u8(*rhs));
+                                    || is_cheap_u8(*rhs);
                             if result_fits_u8 && worth_narrowing {
                                 let orig_dst = *dst;
                                 let orig_op = *op;

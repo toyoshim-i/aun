@@ -458,7 +458,7 @@ pub fn pack_mixed_if_spill(cond: bool, a: u8, b: u8) -> u16 {
     (v as u16) << 5
 }
 "#;
-    check(src, 182, 183); // was 177
+    check(src, 167, 167);
 }
 
 /// Issue #1014.

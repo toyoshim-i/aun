@@ -1331,9 +1331,39 @@ impl<'a> IselCtx<'a> {
         low_byte_only: bool,
         insts: &mut Vec<VmirInst>,
     ) -> VReg {
+        self.emit_shift16_const_bits(vl, op, signed, k, low_byte_only, 0xFFFF, insts)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_shift16_const_bits(
+        &mut self,
+        vl: VReg,
+        op: IrBinOp,
+        signed: bool,
+        k: u8,
+        low_byte_only: bool,
+        lhs_bits: u16,
+        insts: &mut Vec<VmirInst>,
+    ) -> VReg {
         match (op, k) {
             (_, 0) => vl,
             (IrBinOp::Shl, 16..) => self.emit_const16(RegClass::Any16, 0, insts),
+            (IrBinOp::Shl, 2..=7) if (u32::from(lhs_bits) << k) <= 0xFF => {
+                // Result provably stays within the low byte (#1071): shift in `A` (`add a, a` or
+                // unmasked `rrca`) instead of widening to 16-bit `add hl, hl` / `rra` carry chain.
+                let (_, lo) = self.emit_pair_split(vl, insts);
+                let mut a = self.emit_mov8(RegClass::Acc8, lo, insts);
+                if k <= 4 {
+                    for _ in 0..k {
+                        a = self.emit_alu8(AluOp8::Add, a, VOp8::VReg(a), insts);
+                    }
+                } else {
+                    a = self.emit_rotate_mask_acc8(a, true, 8 - k, None, insts);
+                }
+                let new_lo = self.emit_mov8(RegClass::Gpr8, a, insts);
+                let zero = self.emit_const8(RegClass::Gpr8, 0, insts);
+                self.emit_pair_join(zero, new_lo, insts)
+            }
             (IrBinOp::Shl, 1..=6) => {
                 let mut cur = self.emit_mov16(RegClass::Hl16, vl, insts);
                 for _ in 0..k {
@@ -1359,9 +1389,16 @@ impl<'a> IselCtx<'a> {
                 let sh = k - 8;
                 let new_hi = if sh == 0 {
                     lo
+                } else if (2..=4).contains(&sh) {
+                    let mut a = self.emit_mov8(RegClass::Acc8, lo, insts);
+                    for _ in 0..sh {
+                        a = self.emit_alu8(AluOp8::Add, a, VOp8::VReg(a), insts);
+                    }
+                    self.emit_mov8(RegClass::Gpr8, a, insts)
                 } else if sh >= 5 {
                     let a = self.emit_mov8(RegClass::Acc8, lo, insts);
-                    let m = self.emit_rotate_mask_acc8(a, true, 8 - sh, Some(0xFFu8 << sh), insts);
+                    let mask = ((lhs_bits & !(0xFFu16 >> sh)) != 0).then_some(0xFFu8 << sh);
+                    let m = self.emit_rotate_mask_acc8(a, true, 8 - sh, mask, insts);
                     self.emit_mov8(RegClass::Gpr8, m, insts)
                 } else {
                     self.emit_shift8_n(ShiftOp::Sla, RegClass::Gpr8, lo, sh, insts)
@@ -1478,10 +1515,11 @@ impl<'a> IselCtx<'a> {
                 return Some(ValBinding::Const16(0));
             }
             let low_only = a.op == IrBinOp::Shr && self.is_low_byte_only(a.dst);
+            let lhs_bits = self.possible_bits(a.lhs);
             let vl = self.materialize_vreg(a.lhs, insts)?;
-            return Some(ValBinding::VReg(
-                self.emit_shift16_const(vl, a.op, a.signed, amt, low_only, insts),
-            ));
+            return Some(ValBinding::VReg(self.emit_shift16_const_bits(
+                vl, a.op, a.signed, amt, low_only, lhs_bits, insts,
+            )));
         }
         if self.const_val(a.lhs, VRegWidth::W16) == Some(0) {
             return Some(ValBinding::Const16(0));
