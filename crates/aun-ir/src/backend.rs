@@ -248,6 +248,8 @@ pub struct BuildOptions {
     pub symbol_prefix: Option<String>,
     pub no_startup: bool,
     pub no_shadow_regs: bool,
+    /// Temporary: no function falls back to direct codegen (`--vmir-only`, Z80).
+    pub vmir_only: bool,
     pub stack_contract: StackContract,
     pub memory_report: bool,
     pub memory_report_full: bool,
@@ -276,6 +278,7 @@ impl BuildOptions {
             symbol_prefix: None,
             no_startup: false,
             no_shadow_regs: false,
+            vmir_only: false,
             stack_contract: StackContract::default(),
             memory_report: false,
             memory_report_full: false,
@@ -433,6 +436,11 @@ impl TargetSpec {
         if opts.no_shadow_regs && !self.supports_no_shadow_regs {
             return Err(format!(
                 "`--no-shadow-regs` is only supported for target `z80` (current target: `{arch_name}`)"
+            ));
+        }
+        if opts.vmir_only && !self.supports_no_shadow_regs {
+            return Err(format!(
+                "`--vmir-only` is only supported for target `z80` (current target: `{arch_name}`)"
             ));
         }
         if !opts.stack_contract.is_empty() && !self.supports_stack_contract {

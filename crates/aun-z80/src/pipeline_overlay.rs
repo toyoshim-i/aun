@@ -301,6 +301,7 @@ fn compute_blob_disk_key(
     h.update_u16(o.overlay_load_align);
     h.update_bool(o.relocatable_ram);
     h.update_bool(o.no_shadow_regs);
+    h.update_bool(o.vmir_only);
     h.update_str(o.symbol_prefix.as_deref().unwrap_or(""));
 
     // 3. Target, type definitions, externs, fn_ptr_sigs, opt_goal
@@ -451,6 +452,7 @@ fn compute_blob_disk_key(
         h.update_str(&format!("{:?}", env.program.fn_opt_goal(f.id)));
         h.update_str(&format!("{:?}", f.allow_regs));
         h.update_bool(env.opts.no_shadow_regs);
+        h.update_bool(env.opts.vmir_only);
         h.update_bool(f.is_fixed_abi);
         h.update_str(&format!("{:?}", f.fixed_abi_stack_params));
         h.update_str(effective_fn_alias(f).as_deref().unwrap_or(""));

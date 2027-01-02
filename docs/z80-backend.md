@@ -37,6 +37,7 @@ Aun's [WPO-ABI](design-spec.md#3-4-whole-program-optimizing-abi-wpo-abi) is a co
   - Callers skip writing a static parameter slot that a visible callee never reads.
   - Fast shadow-bank ISRs (`#[interrupt(Source, using(shadow))]`) swap into the alternate bank (`ex af, af'; exx`) on entry and swap back (`exx; ex af, af'; ei; reti`) on exit instead of pushing `AF`/`BC`/`DE`/`HL`, pushing `IX`/`IY` only if used by the ISR call tree.
   - On standard `z80`, alternate/shadow registers (`AF'`, `BC'`, `DE'`, `HL'`) are enabled by default for high-pressure loops (minus any listed in `target { reserved_regs(...); }`, and automatically disabled for normal code when `using(shadow)` is declared). Passing `--no-shadow-regs` (or `no_shadow_regs = true` in `aun.toml`) flips the default to main-bank only, while explicit local overrides (`target { allow_regs(...); }`, per-function/module `#[allow_regs(...)]`, and `#[interrupt(..., using(shadow))]`) still take precedence locally. Targeting `z80(sm83)` disables shadow registers and rejects all shadow opt-ins.
+  - The temporary `--vmir-only` build flag compiles every function with VMIR instead of keeping the cheaper of VMIR and direct codegen; combine it with `--no-shadow-regs` to measure main-bank VMIR alone. A function VMIR cannot compile is reported as a warning. The flag goes away together with direct codegen.
 - **Leaf & Single-Caller Functions**:
   - Leaf functions with few live values avoid RAM entirely.
   - Single-caller functions are candidates for automatic inlining when size/speed trade-offs are favorable.

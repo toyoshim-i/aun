@@ -1619,6 +1619,7 @@ pub fn main() -> u16 { 0u16 }
         (&arm_src, &["--sram-section", ".app_ram"]),
         (&arm_src, &["--memory-report"]),
         (&arm_src, &["--no-shadow-regs"]),
+        (&arm_src, &["--vmir-only"]),
         (&z80_src, &["--context"]),
         (&z80_src, &["--sram-section", ".app_ram"]),
         (&z80_src, &["--format", "wasm"]),

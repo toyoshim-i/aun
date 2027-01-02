@@ -920,6 +920,9 @@ pub(crate) fn run_vmir_wave_probing(
             {
                 return (true, true);
             }
+            if opts.vmir_only {
+                return (false, false);
+            }
             let fn_shadow_mask = features.fn_allowed_shadow_mask(func);
             let scope = features.fn_shadow_opt_in_scope(func);
             let mut skip = fn_shadow_mask == RegMask::NONE && !opts.release;
@@ -1236,7 +1239,36 @@ pub(crate) fn run_vmir_wave_probing(
                 };
                 let compile =
                     |cfg: &RegAllocConfig| compiler.compile_best(fi, cfg, goal, isel_opts);
-                let compiled_opt = compile(&cfg);
+                let compiled_opt = if opts.vmir_only
+                    && cfg.allowed_shadow_mask != RegMask::NONE
+                    && scope != ShadowOptIn::Function
+                {
+                    let mut main_cfg = cfg;
+                    main_cfg.allowed_shadow_mask = RegMask::NONE;
+                    let measure = |c: &CompileResult| {
+                        let (f, ..) = c.as_ref().ok()?.as_ref()?;
+                        let res = probe_ref.measure_vmir_only_with_summaries(
+                            program,
+                            analysis_ref,
+                            opts,
+                            fi,
+                            f,
+                            Arc::clone(&wave_summaries),
+                            false,
+                            None,
+                        )?;
+                        Some(res.cost)
+                    };
+                    let main = compile(&main_cfg);
+                    let shadow = (!isr_reach_ref.contains_key(&fi)).then(|| compile(&cfg));
+                    match (shadow.as_ref().and_then(&measure), measure(&main)) {
+                        (Some(s), Some(m)) if is_cheaper(s, m, goal) => shadow.unwrap_or(main),
+                        (Some(_), None) => shadow.unwrap_or(main),
+                        _ => main,
+                    }
+                } else {
+                    compile(&cfg)
+                };
                 let mut chosen: Option<VmirCompiledFn> = None;
                 let mut winning_summary: Option<SingleFnSummary> = None;
                 let mut main_trial = None;
@@ -1268,7 +1300,9 @@ pub(crate) fn run_vmir_wave_probing(
                                     shadow_summary: cmp.vmir_summary,
                                 }));
                             }
-                            let adopt = if uses_shadow {
+                            let adopt = if opts.vmir_only {
+                                true
+                            } else if uses_shadow {
                                 should_adopt_vmir(cmp.legacy, cmp.vmir, goal, scope)
                             } else {
                                 should_adopt_vmir_main_only(cmp.legacy, cmp.vmir, goal)
@@ -1278,6 +1312,7 @@ pub(crate) fn run_vmir_wave_probing(
                             // accepting that overhead under the default size policy.
                             if uses_shadow
                                 && opts.release
+                                && !opts.vmir_only
                                 && (!adopt
                                     || (goal == OptGoal::Size
                                         && func.cycle_budget.is_none()
@@ -1295,7 +1330,10 @@ pub(crate) fn run_vmir_wave_probing(
                             }
                         }
                     }
-                    Err(_) if cfg.allowed_shadow_mask != RegMask::NONE && opts.release => {
+                    Err(_)
+                        if cfg.allowed_shadow_mask != RegMask::NONE
+                            && (opts.release || opts.vmir_only) =>
+                    {
                         let mut main_cfg = cfg;
                         main_cfg.allowed_shadow_mask = RegMask::NONE;
                         if let Ok(Some((main_compiled, _, _))) = compile(&main_cfg)
@@ -1309,7 +1347,9 @@ pub(crate) fn run_vmir_wave_probing(
                                 need_summary,
                             )
                         {
-                            if should_adopt_vmir_main_only(cmp.legacy, cmp.vmir, goal) {
+                            if opts.vmir_only
+                                || should_adopt_vmir_main_only(cmp.legacy, cmp.vmir, goal)
+                            {
                                 chosen = Some(main_compiled);
                                 winning_summary = cmp.vmir_summary;
                             } else {
@@ -1427,7 +1467,8 @@ pub(crate) fn run_vmir_wave_probing(
                             .saturating_add(isr_extra_ts.saturating_mul(10));
                     }
                     if (!adds_conditional_save || scope == ShadowOptIn::Function)
-                        && should_adopt_vmir(legacy_cost, shadow_cost, goal, scope)
+                        && (opts.vmir_only
+                            || should_adopt_vmir(legacy_cost, shadow_cost, goal, scope))
                     {
                         adopt_vmir_fn(
                             program,
@@ -1441,7 +1482,7 @@ pub(crate) fn run_vmir_wave_probing(
                         if let Some(s) = shadow_summary {
                             pending_summaries.push(s);
                         }
-                    } else if opts.release {
+                    } else if opts.release || opts.vmir_only {
                         let mut main_cfg = cfg;
                         main_cfg.allowed_shadow_mask = RegMask::NONE;
                         isr_main_fallbacks.push(IsrMainFallback {
@@ -1509,8 +1550,9 @@ pub(crate) fn run_vmir_wave_probing(
                         fb.need_summary,
                         None,
                     )?;
-                    should_adopt_vmir_main_only(fb.legacy_cost, main_res.cost, fb.goal)
-                        .then_some((Box::new(main_compiled), main_res.summary))
+                    (opts.vmir_only
+                        || should_adopt_vmir_main_only(fb.legacy_cost, main_res.cost, fb.goal))
+                    .then_some((Box::new(main_compiled), main_res.summary))
                 })
             };
 
@@ -1555,6 +1597,14 @@ pub(crate) fn run_vmir_wave_probing(
                 &analysis.vmir_fns,
                 &mut analysis.fn_clobbers,
             );
+        }
+    }
+    if opts.vmir_only {
+        // Functions without code and the hand-written BCD sequences have no VMIR version.
+        for (fi, func) in program.functions.iter().enumerate() {
+            if !fn_flags[fi].0 && !analysis.vmir_fns.contains_key(&func.id) {
+                eprintln!("warning: `{}` is not compiled with VMIR", func.name);
+            }
         }
     }
     vmir_clobber_overrides

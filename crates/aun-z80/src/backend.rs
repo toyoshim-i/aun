@@ -51,6 +51,7 @@ impl Z80Backend {
         z80.symbol_prefix = opts.symbol_prefix.clone();
         z80.no_startup = opts.no_startup;
         z80.no_shadow_regs = opts.no_shadow_regs;
+        z80.vmir_only = opts.vmir_only;
         z80.stack_contract = opts.stack_contract.clone();
         z80.allow_budget_overflow = opts.memory_report;
         z80.disk_cache_dir = opts.disk_cache_dir.clone();

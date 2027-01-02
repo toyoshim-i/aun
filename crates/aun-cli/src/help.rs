@@ -50,6 +50,7 @@ pub fn command_help(cmd: &str) -> Option<&'static str> {
                --entry-fn <name>                Pin entry function <name> at code origin\n  \
                --no-startup                     Omit default Z80 startup stub so entry sits at code origin\n  \
                --no-shadow-regs                 Default Z80 allocation to main bank only (allow_regs / using(shadow) still override)\n  \
+               --vmir-only                      Temporary: compile every Z80 function with VMIR, without direct codegen\n  \
                --sram-section <name>            Override ARM SRAM code section name\n  \
                --context                        Emit LLM/debug context summary alongside build outputs\n  \
                --memory-report                  Print ROM/RAM breakdown for z80 and mcs51 (works even on E006)\n  \
@@ -157,6 +158,7 @@ mod tests {
             "--entry-fn",
             "--no-startup",
             "--no-shadow-regs",
+            "--vmir-only",
             "--sram-section",
             "--context",
             "--memory-report",
