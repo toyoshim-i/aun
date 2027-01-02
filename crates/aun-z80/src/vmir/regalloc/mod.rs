@@ -293,6 +293,9 @@ pub struct RegAllocStats {
     pub coalesced_bundles: u32,
     pub eliminated_moves: u32,
     pub shadow_assigned: u32,
+    /// `true` when shadow availability influenced any coalescing, coloring, or promotion decision
+    /// (even if `shadow_assigned == 0`), so a main-only comparison may produce a different result.
+    pub shadow_influenced: bool,
     /// Spills avoided by an index register or a push/pop of the pair around calls.
     pub offloads: u32,
     /// Rounds that parked values on the stack around calls.
@@ -461,8 +464,10 @@ pub fn allocate_vregs(
         let liveness = VmirLiveness::compute(func, &vcfg);
         let graph = InterferenceGraph::build(func, &vcfg, &liveness);
 
-        let (coloring, spilled, coalesced) = color_graph(func, &vcfg, &liveness, &graph, cfg)?;
+        let (coloring, spilled, coalesced, influenced) =
+            color_graph(func, &vcfg, &liveness, &graph, cfg)?;
         stats.coalesced_bundles = coalesced;
+        stats.shadow_influenced |= influenced;
 
         if spilled.is_empty() {
             trim_unused_call_caller_saves(func, &vcfg, &liveness, &coloring);
@@ -489,6 +494,7 @@ pub fn allocate_vregs(
                 .values()
                 .filter(|loc| loc.mask().intersects(RegMask::SHADOW_ALL))
                 .count() as u32;
+            stats.shadow_influenced |= stats.shadow_assigned > 0;
             func.clobber_mask = func.compute_allocated_clobbers();
             stats.uses_index_regs = func.assigns_reg(RegMask::IX) || func.assigns_reg(RegMask::IY);
             if !func.is_isr && cfg.save_ix_if_used && func.clobber_mask.contains(RegMask::IX) {
@@ -524,7 +530,13 @@ pub fn allocate_vregs(
 
         if offload_budget > 0 {
             let saved = if try_offload_ptr_to_index_for_spill(
-                func, &vcfg, &liveness, &graph, &spilled, cfg,
+                func,
+                &vcfg,
+                &liveness,
+                &graph,
+                &spilled,
+                cfg,
+                &mut stats.shadow_influenced,
             ) {
                 Some(Vec::new())
             } else if cfg.strategy.caller_save {
@@ -993,6 +1005,7 @@ fn try_offload_ptr_to_index_for_spill(
     graph: &InterferenceGraph,
     spilled: &[VReg],
     cfg: &RegAllocConfig,
+    shadow_influenced: &mut bool,
 ) -> bool {
     use super::liveness::RematOp;
     use std::collections::HashSet;
@@ -1466,8 +1479,14 @@ fn try_offload_ptr_to_index_for_spill(
             }
         }
         let improved = match color_graph(func, vcfg, liveness, graph, cfg) {
-            Ok((_, new_spilled, _)) => total_spill_weight(&new_spilled) < orig_spill_w,
-            Err(_) => false,
+            Ok((_, new_spilled, _, influenced)) => {
+                *shadow_influenced |= influenced;
+                total_spill_weight(&new_spilled) < orig_spill_w
+            }
+            Err(_) => {
+                *shadow_influenced |= cfg.allowed_shadow_mask != RegMask::NONE;
+                false
+            }
         };
         if improved {
             return true;

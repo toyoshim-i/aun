@@ -36,6 +36,21 @@ pub(super) struct BankPlan {
     pub main_anchor_w: HashMap<usize, u64>,
     /// Bundles carried passively across a deeper, GPR-saturated inner loop (`> 6` byte-slots).
     pub outer_carried_shadow: HashSet<usize>,
+    /// Root-indexed `Mov8` edges `(other_root, eff_weight, a_live)` for shadow admission costing.
+    pub mov8_edges: Vec<Vec<(usize, u64, bool)>>,
+}
+
+/// Bundle-level summary passed to [`BankPlan::vetoes_shadow_cand`] for Z80 bank-vs-spill costing.
+pub(super) struct ShadowBundleProfile {
+    pub root: usize,
+    pub class: RegClass,
+    pub weight: u64,
+    pub access_cnt: u32,
+    pub max_depth: u32,
+    pub remat: bool,
+    pub single_use_load_mem16: bool,
+    pub main_gpr_clobbered: bool,
+    pub size_mode: bool,
 }
 
 fn push_unique_vreg((arr, len): &mut SmallGprs, v: VReg) {
@@ -131,11 +146,26 @@ fn vreg_gpr_byte_slots(func: &VmirFunction, vi: usize) -> u32 {
     }
 }
 
+/// Returns `true` when `(sh_b, sh_t)` is not strictly cheaper than `(alt_b, alt_t)` under the
+/// same `(wb, wt)` objective used by `cost.rs::is_cheaper` (`(2, 1)` in size mode, `(1, 2)` in
+/// speed mode).
+fn shadow_loses_cost(sh_b: u32, sh_t: u64, alt_b: u32, alt_t: u64, size_mode: bool) -> bool {
+    let (wb, wt) = if size_mode {
+        (2u128, 1u128)
+    } else {
+        (1u128, 2u128)
+    };
+    let (sb, st) = (u128::from(sh_b), u128::from(sh_t));
+    let (ab, at) = (u128::from(alt_b).max(1), u128::from(alt_t).max(1));
+    wb * sb * at + wt * st * ab >= (wb + wt) * ab * at
+}
+
 impl BankPlan {
     pub(super) fn build(
         func: &VmirFunction,
         vcfg: &VmirCfg,
         liveness: &VmirLiveness,
+        eff_block_w: &[u64],
         uf: &mut UnionFind,
     ) -> Self {
         let nb = func.blocks.len();
@@ -145,6 +175,41 @@ impl BankPlan {
         let mut clean_call_anchor_w: HashMap<usize, u64> = HashMap::new();
         let mut first_gprs: Vec<SmallGprs> = vec![([VReg(0); 3], 0); nb];
         let mut last_gprs: Vec<SmallGprs> = vec![([VReg(0); 3], 0); nb];
+        let mut mov8_edges: Vec<Vec<(usize, u64, bool)>> = vec![Vec::new(); nv];
+
+        for (bi, bb) in func.blocks.iter().enumerate() {
+            let bw = eff_block_w[bi];
+            let mut live = liveness.live_out[bi].clone();
+            bb.term.for_each_def(|d| {
+                live.remove(d.0 as usize);
+            });
+            bb.term.for_each_use(|u| {
+                live.insert(u.0 as usize);
+            });
+            for inst in bb.insts.iter().rev() {
+                if let VmirInst::Mov8 { dst, src } = *inst {
+                    let rd = uf.find(dst.0 as usize);
+                    let rs = uf.find(src.0 as usize);
+                    if rd != rs {
+                        let a_live = live.iter().any(|vi| {
+                            vi != dst.0 as usize
+                                && matches!(
+                                    func.vregs[vi].class,
+                                    RegClass::Acc8 | RegClass::Fixed8(PhysReg8::A | PhysReg8::AAlt)
+                                )
+                        });
+                        mov8_edges[rd].push((rs, bw, a_live));
+                        mov8_edges[rs].push((rd, bw, a_live));
+                    }
+                }
+                inst.for_each_def(|d| {
+                    live.remove(d.0 as usize);
+                });
+                inst.for_each_use(|u| {
+                    live.insert(u.0 as usize);
+                });
+            }
+        }
 
         let mut max_use_depth: HashMap<usize, u32> = HashMap::new();
         let mut max_carried_depth: HashMap<usize, u32> = HashMap::new();
@@ -393,6 +458,308 @@ impl BankPlan {
             temporal_gpr_aff,
             main_anchor_w,
             outer_carried_shadow,
+            mov8_edges,
         }
+    }
+
+    /// Returns `true` when assigning `cand` (a shadow register) to `prof` costs more in Z80
+    /// cross-bank moves / `exx` / `ex af, af'` switches than letting `allocate_vregs` handle the
+    /// bundle on the Main bank (via rematerialization, `stack_split`, or RAM spill).
+    pub(super) fn vetoes_shadow_cand(
+        &self,
+        prof: &ShadowBundleProfile,
+        cand: PhysLoc,
+        root_color: &[Option<PhysLoc>],
+        copy_aff: &[Vec<(usize, u64)>],
+        bank_aff: &[Vec<(usize, u64)>],
+        mov16_edges: &[Vec<(usize, u64, u32, bool)>],
+    ) -> bool {
+        let r = prof.root;
+        if matches!(prof.class, RegClass::Fixed8(_) | RegClass::Fixed16(_)) {
+            return false;
+        }
+        let is_outer_carried = self.outer_carried_shadow.contains(&r);
+
+        // 1. Shadow accumulator `A'`: no direct `A <-> A'` move on Z80, and `ex af, af'` flips F.
+        if cand == PhysLoc::Reg8(PhysReg8::AAlt) {
+            if matches!(prof.class, RegClass::Acc8) {
+                return false;
+            }
+            if copy_aff[r].iter().any(|&(n, w)| {
+                w >= 10
+                    && root_color[n].is_some_and(|l| {
+                        matches!(
+                            l,
+                            PhysLoc::Reg8(
+                                PhysReg8::A
+                                    | PhysReg8::B
+                                    | PhysReg8::C
+                                    | PhysReg8::D
+                                    | PhysReg8::E
+                                    | PhysReg8::H
+                                    | PhysReg8::L
+                            )
+                        )
+                    })
+            }) {
+                return true;
+            }
+            if is_outer_carried {
+                return false;
+            }
+            if prof.remat && prof.max_depth == 0 {
+                return true;
+            }
+            let mut cross_cnt = 0u32;
+            let mut gpr_cross_cnt = 0u32;
+            for &(n, _, _) in &self.mov8_edges[r] {
+                match root_color[n] {
+                    Some(PhysLoc::Reg8(
+                        PhysReg8::B
+                        | PhysReg8::C
+                        | PhysReg8::D
+                        | PhysReg8::E
+                        | PhysReg8::H
+                        | PhysReg8::L,
+                    )) => {
+                        cross_cnt = cross_cnt.saturating_add(1);
+                        gpr_cross_cnt = gpr_cross_cnt.saturating_add(1);
+                    }
+                    Some(PhysLoc::Reg8(PhysReg8::A)) => {
+                        cross_cnt = cross_cnt.saturating_add(1);
+                    }
+                    _ => {}
+                }
+            }
+            if cross_cnt > 0 {
+                // Depth-0 call bridges: always veto Main-GPR <-> `A'` moves, and veto short
+                // single-call `A` bridges (`access_cnt <= 3`, where `push af; call; pop af` = 2B
+                // beats `ex af, af'` pairs), while keeping multi-call `A <-> A'` bridges eligible.
+                if prof.main_gpr_clobbered
+                    && prof.max_depth == 0
+                    && (gpr_cross_cnt > 0 || prof.access_cnt <= 3)
+                {
+                    return true;
+                }
+                if prof.size_mode
+                    && cross_cnt.saturating_mul(4) >= prof.access_cnt.saturating_mul(3)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        let has_alt_nb = copy_aff[r]
+            .iter()
+            .chain(bank_aff[r].iter())
+            .chain(
+                self.temporal_gpr_aff
+                    .get(&r)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[])
+                    .iter(),
+            )
+            .any(|&(n, _)| root_color[n].and_then(|l| l.gpr_bank()) == Some(RegBank::Alt));
+
+        // 2. 16-bit Shadow GPRs (`BC'` / `DE'` / `HL'`):
+        //    Cross-bank Main GPR <-> Alt GPR `Mov16` or uncoalesced 2-address tied copy
+        //    (`push rr; exx; pop rr'; exx`) costs 4B / 29T vs RAM spill (`ld (nn), hl` /
+        //    `ld (nn), de`) ~3-4B / 16-20T, `stack_split` (`push rr; pop rr`) 2B / 21T, and
+        //    rematerialization (`ld rr, nn`) 3B / 10T. `IX`/`IY` copies already pay 25T in Main
+        //    and are not counted as Main GPR bank.
+        if matches!(
+            cand,
+            PhysLoc::Reg16(PhysReg16::BCAlt | PhysReg16::DEAlt | PhysReg16::HLAlt)
+        ) {
+            let mut copy_cross_w = 0u64;
+            for &(n, w) in &copy_aff[r] {
+                if root_color[n].and_then(|l| l.gpr_bank()) == Some(RegBank::Main) {
+                    copy_cross_w = copy_cross_w.saturating_add(w);
+                }
+            }
+            let mut cross_w = 0u64;
+            let mut cross_cnt = 0u32;
+            for &(n, w, _, _) in &mov16_edges[r] {
+                if let Some(nloc) = root_color[n]
+                    && nloc.gpr_bank() == Some(RegBank::Main)
+                {
+                    cross_w = cross_w.saturating_add(w);
+                    cross_cnt = cross_cnt.saturating_add(1);
+                }
+            }
+            let direct_w = prof.weight.saturating_sub(cross_w);
+            let direct_cnt = prof.access_cnt.saturating_sub(cross_cnt);
+
+            // Catch loop-weighted cross-bank copies including uncoalesced 2-address tied pairs
+            // (`SbcHl`/`Add16`/`AdcHl`) before `is_outer_carried` bypasses.
+            if copy_cross_w > 0
+                && copy_cross_w.saturating_mul(29) > prof.weight.max(1).saturating_mul(16)
+            {
+                return true;
+            }
+            if is_outer_carried {
+                return cross_w > 0 && direct_w == 0;
+            }
+            // Rematerializable 16-bit constants (`ld rr, nn`: 3B / 10T) beat cross-bank Mov16
+            // (4B / 29T) at every depth, and beat isolated depth-0 `exx` transitions.
+            if prof.remat && (copy_cross_w > 0 || (prof.max_depth == 0 && !has_alt_nb)) {
+                return true;
+            }
+            if prof.single_use_load_mem16
+                && (copy_cross_w > 0 || (prof.max_depth == 0 && !has_alt_nb))
+            {
+                return true;
+            }
+            if cross_w > 0 {
+                // Pure copy-only depth-0 call bridges (`push rr; pop rr` = 2B / 21T) beat two
+                // cross-bank 16-bit moves (`2 * (4B / 29T)` = 8B / 58T).
+                if prof.main_gpr_clobbered
+                    && prof.max_depth == 0
+                    && cross_cnt >= 2
+                    && cross_cnt >= prof.access_cnt
+                {
+                    return true;
+                }
+                let direct_op_b = if has_alt_nb { 1u32 } else { 3u32 };
+                let direct_op_t = if has_alt_nb { 6u64 } else { 14u64 };
+                let sh_b = cross_cnt
+                    .saturating_mul(4)
+                    .saturating_add(direct_cnt.saturating_mul(direct_op_b));
+                let sh_t = cross_w
+                    .saturating_mul(29)
+                    .saturating_add(direct_w.saturating_mul(direct_op_t));
+                let ram_b = cross_cnt
+                    .saturating_mul(3)
+                    .saturating_add(direct_cnt.saturating_mul(4));
+                let ram_t = cross_w
+                    .saturating_mul(16)
+                    .saturating_add(direct_w.saturating_mul(22));
+                if shadow_loses_cost(sh_b, sh_t, ram_b, ram_t, prof.size_mode) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // 3. 8-bit Shadow GPRs (`B'` / `C'` / `D'` / `E'` / `H'` / `L'`):
+        //    - Cross-bank GPR<->GPR `Mov8` with `A` live: 6B / 41T (`push af; ld a,r; exx; ld r',a; exx; pop af`)
+        //    - Cross-bank GPR<->GPR `Mov8` with `A` dead: 4B / 16T (`ld a,r; exx; ld r',a; exx`)
+        //    - `A` <-> Alt GPR or direct Alt op: 1B / 4T (batched) or 3B / 12T (isolated `exx...exx`)
+        //    vs RAM spill (4B / 17T for GPR copy or op, 3B / 13T for A-load/store)
+        //    and `stack_split` (2B / 21T per call bracket when crossing Main-clobbering calls).
+        if matches!(
+            cand,
+            PhysLoc::Reg8(
+                PhysReg8::BAlt
+                    | PhysReg8::CAlt
+                    | PhysReg8::DAlt
+                    | PhysReg8::EAlt
+                    | PhysReg8::HAlt
+                    | PhysReg8::LAlt
+            )
+        ) {
+            let mut c_live_w = 0u64;
+            let mut c_dead_w = 0u64;
+            let mut a_mov_w = 0u64;
+            let mut c_live_cnt = 0u32;
+            let mut c_dead_cnt = 0u32;
+            let mut a_mov_cnt = 0u32;
+            for &(n, w, a_live) in &self.mov8_edges[r] {
+                match root_color[n] {
+                    Some(PhysLoc::Reg8(
+                        PhysReg8::B
+                        | PhysReg8::C
+                        | PhysReg8::D
+                        | PhysReg8::E
+                        | PhysReg8::H
+                        | PhysReg8::L,
+                    )) => {
+                        if a_live {
+                            c_live_w = c_live_w.saturating_add(w);
+                            c_live_cnt = c_live_cnt.saturating_add(1);
+                        } else {
+                            c_dead_w = c_dead_w.saturating_add(w);
+                            c_dead_cnt = c_dead_cnt.saturating_add(1);
+                        }
+                    }
+                    Some(PhysLoc::Reg8(PhysReg8::A)) => {
+                        a_mov_w = a_mov_w.saturating_add(w);
+                        a_mov_cnt = a_mov_cnt.saturating_add(1);
+                    }
+                    _ => {}
+                }
+            }
+            let cross_w = c_live_w.saturating_add(c_dead_w);
+            let cross_cnt = c_live_cnt.saturating_add(c_dead_cnt);
+            let non_mov_w = prof.weight.saturating_sub(cross_w.saturating_add(a_mov_w));
+            let non_mov_cnt = prof
+                .access_cnt
+                .saturating_sub(cross_cnt.saturating_add(a_mov_cnt));
+
+            if is_outer_carried {
+                return cross_w > 0 && a_mov_w == 0 && non_mov_w == 0;
+            }
+            // Rematerializable 8-bit constants (`ld r, imm8`: 2B / 7T) beat cross-bank copies
+            // and isolated depth-0 `exx` transitions.
+            if prof.remat && (cross_w > 0 || (prof.max_depth == 0 && !has_alt_nb)) {
+                return true;
+            }
+
+            let op_b = if has_alt_nb { 1u32 } else { 3u32 };
+            let op_t = if has_alt_nb { 4u64 } else { 12u64 };
+            let sh_b = c_live_cnt
+                .saturating_mul(6)
+                .saturating_add(c_dead_cnt.saturating_mul(4))
+                .saturating_add(a_mov_cnt.saturating_add(non_mov_cnt).saturating_mul(op_b));
+            let sh_t = c_live_w
+                .saturating_mul(41)
+                .saturating_add(c_dead_w.saturating_mul(16))
+                .saturating_add(a_mov_w.saturating_add(non_mov_w).saturating_mul(op_t));
+
+            // Call-crossing values whose traffic is dominated by Main-GPR copies (e.g. parameter
+            // bridges across consecutive calls) can be parked on the stack (`push/pop`: 2B / 21T)
+            // while staying in their Main ABI register with zero cross-bank copies. Do not apply
+            // this to loop-active variables that only have a one-time depth-0 entry copy and do
+            // most of their work directly in Alt.
+            if prof.main_gpr_clobbered && !matches!(prof.class, RegClass::B8) {
+                let depth_w = 10u64.pow(prof.max_depth.min(3));
+                let split_b = 2u32.saturating_add(a_mov_cnt).saturating_add(non_mov_cnt);
+                let split_t = 21u64
+                    .saturating_mul(depth_w)
+                    .saturating_add(a_mov_w.saturating_add(non_mov_w).saturating_mul(4));
+                if cross_cnt >= 2 && cross_w >= a_mov_w.saturating_add(non_mov_w) {
+                    if shadow_loses_cost(sh_b, sh_t, split_b, split_t, prof.size_mode) {
+                        return true;
+                    }
+                } else if prof.size_mode
+                    && prof.max_depth == 0
+                    && !has_alt_nb
+                    && non_mov_cnt == 0
+                    && a_mov_cnt >= 2
+                    && shadow_loses_cost(sh_b, sh_t, split_b, split_t, true)
+                {
+                    return true;
+                }
+            }
+
+            // General comparison against static RAM spill under the same `(wb, wt)` objective
+            // as `cost.rs::is_cheaper`.
+            let ram_b = cross_cnt
+                .saturating_mul(4)
+                .saturating_add(a_mov_cnt.saturating_mul(3))
+                .saturating_add(non_mov_cnt.saturating_mul(4));
+            let ram_t = cross_w
+                .saturating_mul(17)
+                .saturating_add(a_mov_w.saturating_mul(13))
+                .saturating_add(non_mov_w.saturating_mul(17));
+            if shadow_loses_cost(sh_b, sh_t, ram_b, ram_t, prof.size_mode) {
+                return true;
+            }
+            if prof.size_mode && prof.max_depth == 0 && sh_b >= ram_b {
+                return true;
+            }
+        }
+        false
     }
 }

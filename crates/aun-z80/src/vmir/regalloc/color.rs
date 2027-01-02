@@ -2,7 +2,7 @@
 
 use super::super::liveness::{InterferenceGraph, SparseAdj, VmirCfg, VmirLiveness};
 use super::super::*;
-use super::bank_plan::BankPlan;
+use super::bank_plan::{BankPlan, ShadowBundleProfile};
 use super::{PhysLocCandidates, RegAllocConfig, candidates_for_class};
 use std::cmp::{Ordering, Reverse};
 use std::collections::{HashMap, VecDeque};
@@ -253,7 +253,7 @@ impl UnionFind {
     }
 }
 
-type ColorOutcome = (HashMap<VReg, PhysLoc>, Vec<VReg>, u32);
+type ColorOutcome = (HashMap<VReg, PhysLoc>, Vec<VReg>, u32, bool);
 
 pub(super) fn color_graph(
     func: &VmirFunction,
@@ -391,20 +391,26 @@ pub(super) fn color_graph(
 
     let mut merge_buf: Vec<u32> = Vec::new();
     let mut coalesced = 0u32;
+    let shadow_enabled = cfg.allowed_shadow_mask != RegMask::NONE;
+    let mut shadow_influenced = false;
+    let main_cfg = RegAllocConfig {
+        allowed_shadow_mask: RegMask::NONE,
+        ..*cfg
+    };
 
-    let try_merge = |u: usize,
-                     v: usize,
-                     mandatory: bool,
-                     uf: &mut UnionFind,
-                     b_class: &mut [RegClass],
-                     b_clob: &mut [RegMask],
-                     b_adj: &mut SparseAdj,
-                     b_has_unsp: &mut [bool],
-                     b_all_unsp: &mut [bool],
-                     b_ind_base: &mut [bool],
-                     b_static_gpr_use: &mut [bool],
-                     b_vreg_max_depth: &mut [u32],
-                     merge_buf: &mut Vec<u32>|
+    let mut try_merge = |u: usize,
+                         v: usize,
+                         mandatory: bool,
+                         uf: &mut UnionFind,
+                         b_class: &mut [RegClass],
+                         b_clob: &mut [RegMask],
+                         b_adj: &mut SparseAdj,
+                         b_has_unsp: &mut [bool],
+                         b_all_unsp: &mut [bool],
+                         b_ind_base: &mut [bool],
+                         b_static_gpr_use: &mut [bool],
+                         b_vreg_max_depth: &mut [u32],
+                         merge_buf: &mut Vec<u32>|
      -> bool {
         let ru = uf.find(u);
         let rv = uf.find(v);
@@ -624,6 +630,19 @@ pub(super) fn color_graph(
             if !subset_safe && !fixed_pair_safe && (blocks_deeper_loop_nb || merged_deg >= avail) {
                 return false;
             }
+            if shadow_enabled {
+                let main_avail = avail_cands
+                    .iter()
+                    .filter(|c| !c.mask().intersects(RegMask::SHADOW_ALL))
+                    .count();
+                if main_avail < avail
+                    && (!subset_safe && merged_deg >= main_avail
+                        || main_avail == 0
+                        || (is_fixed_like && main_avail == 1))
+                {
+                    shadow_influenced = true;
+                }
+            }
         }
 
         let keep = uf.union(ru, rv);
@@ -695,7 +714,6 @@ pub(super) fn color_graph(
     let mut orig_def_count = vec![0u32; nv];
     let mut is_chain_def = vec![false; nv];
     let mut is_load_mem16_def = vec![false; nv];
-    let mut is_const16_def = vec![false; nv];
     let mut is_multi_block = vec![false; nv];
     for bi in 0..func.blocks.len() {
         for vi in liveness.live_in[bi].iter() {
@@ -743,11 +761,9 @@ pub(super) fn color_graph(
                 if orig_def_count[vi] == 1 {
                     is_chain_def[vi] = chain_inst;
                     is_load_mem16_def[vi] = matches!(inst, VmirInst::LoadMem16 { .. });
-                    is_const16_def[vi] = matches!(inst, VmirInst::Const16 { .. });
                 } else {
                     is_chain_def[vi] = false;
                     is_load_mem16_def[vi] = false;
-                    is_const16_def[vi] = false;
                 }
             });
             inst.for_each_use(|v| {
@@ -764,7 +780,6 @@ pub(super) fn color_graph(
             vreg_eff_weight[vi] = vreg_eff_weight[vi].saturating_add(w);
             is_chain_def[vi] = false;
             is_load_mem16_def[vi] = false;
-            is_const16_def[vi] = false;
         });
         bb.term.for_each_use(|v| {
             let vi = v.0 as usize;
@@ -790,27 +805,30 @@ pub(super) fn color_graph(
 
     // Precompute bundle stats for deterministic priority ordering.
     let mut b_weight: Vec<u64> = vec![0; nv];
+    let mut b_access_cnt: Vec<u32> = vec![0; nv];
     let mut b_max_depth: Vec<u32> = vec![0; nv];
     let mut b_is_multi_block: Vec<bool> = vec![false; nv];
     let mut b_hint: Vec<Option<PhysLoc>> = vec![None; nv];
     let mut b_remat: Vec<bool> = vec![false; nv];
     let mut b_unspillable: Vec<bool> = vec![false; nv];
     let mut b_single_use_load_mem16: Vec<bool> = vec![false; nv];
-    let mut b_is_const16: Vec<bool> = vec![false; nv];
     let mut b_deg: Vec<usize> = vec![0; nv];
     let mut b_neighbors: Vec<Vec<usize>> = vec![Vec::new(); nv];
 
     for &r in &roots {
         let mut w = 0u64;
+        let mut access_cnt = 0u32;
         let mut max_d = 0u32;
         let mut any_multi_block = false;
         let mut hint = None;
         let mut all_remat = true;
         let mut any_unspillable = false;
         let mut all_unspillable = true;
-        let mut all_const16 = true;
         for &m in &members[r] {
             w = w.saturating_add(vreg_eff_weight[m]);
+            access_cnt = access_cnt
+                .saturating_add(orig_def_count[m])
+                .saturating_add(orig_use_count[m]);
             max_d = max_d.max(b_vreg_max_depth[m]);
             any_multi_block |= is_multi_block[m];
             if hint.is_none() {
@@ -831,9 +849,6 @@ pub(super) fn color_graph(
             ) {
                 all_remat = false;
             }
-            if !is_const16_def[m] {
-                all_const16 = false;
-            }
             if func.vregs[m].unspillable {
                 any_unspillable = true;
             } else {
@@ -851,11 +866,11 @@ pub(super) fn color_graph(
         b_deg[r] = nvec.len();
         b_neighbors[r] = nvec;
         b_weight[r] = w;
+        b_access_cnt[r] = access_cnt;
         b_max_depth[r] = max_d;
         b_is_multi_block[r] = any_multi_block;
         b_remat[r] = all_remat && !any_unspillable;
         b_unspillable[r] = all_unspillable;
-        b_is_const16[r] = all_const16 && !members[r].is_empty();
         b_single_use_load_mem16[r] = members[r].len() == 1
             && is_load_mem16_def[members[r][0]]
             && orig_def_count[members[r][0]] == 1
@@ -864,10 +879,7 @@ pub(super) fn color_graph(
         b_hint[r] = hint;
     }
 
-    // Build root-level copy, pair, and same-bank affinity lookup tables, plus track which `Mov8`
-    // copy edges execute with an `Acc8`/`Fixed8(A)` vreg live across them (`shadow_bank.rs` lowers
-    // `A`-dead cross-bank `Mov8` via `ld a, src; exx; ld dst, a; exx` = 16T/4B rather than
-    // `push af; ...; pop af` = 41T/6B).
+    // Build root-level copy, pair, and same-bank affinity lookup tables.
     let mut copy_aff: Vec<Vec<(usize, u64)>> = vec![Vec::new(); nv];
     for &(u, v, w) in &copies {
         let ru = uf.find(u.0 as usize);
@@ -875,38 +887,6 @@ pub(super) fn color_graph(
         if ru != rv {
             copy_aff[ru].push((rv, w));
             copy_aff[rv].push((ru, w));
-        }
-    }
-    let mut copy_aff_a_live: Vec<Vec<(usize, u64)>> = vec![Vec::new(); nv];
-    if cfg.allowed_shadow_mask.intersects(RegMask::SHADOW_GPR) {
-        for (bi, bb) in func.blocks.iter().enumerate() {
-            let bw = vcfg.block_weight(bi);
-            let mut live = liveness.live_out[bi].clone();
-            for inst in bb.insts.iter().rev() {
-                if let VmirInst::Mov8 { dst, src } = *inst {
-                    let rd = uf.find(dst.0 as usize);
-                    let rs = uf.find(src.0 as usize);
-                    if rd != rs {
-                        let a_live = live.iter().any(|vi| {
-                            vi != dst.0 as usize
-                                && matches!(
-                                    func.vregs[vi].class,
-                                    RegClass::Acc8 | RegClass::Fixed8(PhysReg8::A | PhysReg8::AAlt)
-                                )
-                        });
-                        if a_live {
-                            copy_aff_a_live[rd].push((rs, bw));
-                            copy_aff_a_live[rs].push((rd, bw));
-                        }
-                    }
-                }
-                inst.for_each_def(|d| {
-                    live.remove(d.0 as usize);
-                });
-                inst.for_each_use(|u| {
-                    live.insert(u.0 as usize);
-                });
-            }
         }
     }
     let mut bank_aff: Vec<Vec<(usize, u64)>> = vec![Vec::new(); nv];
@@ -1204,46 +1184,56 @@ pub(super) fn color_graph(
             .then_with(|| a.cmp(&b))
     });
 
-    let bank_plan = if cfg.allowed_shadow_mask != RegMask::NONE {
-        Some(BankPlan::build(func, vcfg, liveness, &mut uf))
+    let bank_plan = if shadow_enabled {
+        let plan = BankPlan::build(func, vcfg, liveness, &eff_block_w, &mut uf);
+        if !plan.outer_carried_shadow.is_empty() {
+            shadow_influenced = true;
+        }
+        Some(plan)
     } else {
         None
     };
 
     // Shared cost-based candidate veto used identically in both coloring and spill-victim search:
-    // 1. `A'` cross-bank bounce veto (no direct `A <-> A'` move on Z80).
-    // 2. `IX`/`IY` theft veto for non-pointer `Any16` scalars (`push; pop` = 50T/iter >
+    // 1. `IX`/`IY` theft veto for non-pointer `Any16` scalars (`push; pop` = 50T/iter >
     //    32T/iter RAM spill, and evicts real `Index16` struct pointers).
-    // 3. 16-bit shadow (`BC'`/`DE'`/`HL'`) cross-bank bounce veto (`push; exx; pop` = 29T vs RAM
-    //    16T, plus avoiding parking single-use `LoadMem16` or depth-0 `Const16` in `Alt`).
+    // 2. Shadow-bank admission veto (`BankPlan::vetoes_shadow_cand`) balancing Z80 cross-bank
+    //    moves / `exx` / `ex af, af'` against rematerialization, `stack_split`, and RAM spills.
     let cand_vetoed = |r: usize,
                        cand: PhysLoc,
                        root_color: &[Option<PhysLoc>],
                        bank_plan: Option<&BankPlan>|
      -> bool {
-        if cand == PhysLoc::Reg8(PhysReg8::AAlt)
-            && !matches!(b_class[r], RegClass::Acc8 | RegClass::Fixed8(_))
-            && copy_aff[r].iter().any(|&(n, w)| {
-                w >= 10
-                    && root_color[n].is_some_and(|l| {
-                        matches!(
-                            l,
-                            PhysLoc::Reg8(
-                                PhysReg8::A
-                                    | PhysReg8::B
-                                    | PhysReg8::C
-                                    | PhysReg8::D
-                                    | PhysReg8::E
-                                    | PhysReg8::H
-                                    | PhysReg8::L
-                            )
-                        )
-                    })
-            })
-        {
-            return true;
-        }
         if b_unspillable[r] {
+            return false;
+        }
+        if cand.mask().intersects(RegMask::SHADOW_ALL) {
+            if let Some(plan) = bank_plan {
+                let main_gpr_clobbered = candidates_for_class(b_class[r], &main_cfg, false)
+                    .iter()
+                    .all(|&c| is_idx_loc(c) || c.mask().intersects(b_clob[r]));
+                let prof = ShadowBundleProfile {
+                    root: r,
+                    class: b_class[r],
+                    weight: b_weight[r],
+                    access_cnt: b_access_cnt[r],
+                    max_depth: b_max_depth[r],
+                    remat: b_remat[r],
+                    single_use_load_mem16: b_single_use_load_mem16[r],
+                    main_gpr_clobbered,
+                    size_mode: func.size_mode,
+                };
+                if plan.vetoes_shadow_cand(
+                    &prof,
+                    cand,
+                    root_color,
+                    &copy_aff,
+                    &bank_aff,
+                    &mov16_edges,
+                ) {
+                    return true;
+                }
+            }
             return false;
         }
         if is_idx_loc(cand)
@@ -1317,116 +1307,6 @@ pub(super) fn color_graph(
                 return true;
             }
         }
-        if matches!(
-            cand,
-            PhysLoc::Reg16(PhysReg16::BCAlt | PhysReg16::DEAlt | PhysReg16::HLAlt)
-        ) && !matches!(b_class[r], RegClass::Fixed16(_))
-        {
-            let is_outer_carried = bank_plan.is_some_and(|p| p.outer_carried_shadow.contains(&r));
-            let mut cross_main_mov16_w = 0u64;
-            let mut has_alt_nb = false;
-            for &(n, w) in &copy_aff[r] {
-                if let Some(nloc) = root_color[n] {
-                    match nloc.gpr_bank() {
-                        Some(RegBank::Main) => {
-                            cross_main_mov16_w = cross_main_mov16_w.saturating_add(w);
-                        }
-                        Some(RegBank::Alt) => {
-                            has_alt_nb = true;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            if !has_alt_nb {
-                for &(n, _) in &bank_aff[r] {
-                    if root_color[n].and_then(|l| l.gpr_bank()) == Some(RegBank::Alt) {
-                        has_alt_nb = true;
-                        break;
-                    }
-                }
-            }
-            if !has_alt_nb
-                && let Some(plan) = bank_plan
-                && let Some(taffs) = plan.temporal_gpr_aff.get(&r)
-            {
-                for &(n, _) in taffs {
-                    if root_color[n].and_then(|l| l.gpr_bank()) == Some(RegBank::Alt) {
-                        has_alt_nb = true;
-                        break;
-                    }
-                }
-            }
-            if cross_main_mov16_w > 0
-                && cross_main_mov16_w.saturating_mul(29) > b_weight[r].max(1).saturating_mul(16)
-            {
-                return true;
-            }
-            if !is_outer_carried
-                && b_single_use_load_mem16[r]
-                && (cross_main_mov16_w > 0 || (b_max_depth[r] == 0 && !has_alt_nb))
-            {
-                return true;
-            }
-            if !is_outer_carried
-                && b_is_const16[r]
-                && b_remat[r]
-                && b_max_depth[r] == 0
-                && (cross_main_mov16_w > 0 || !has_alt_nb)
-            {
-                return true;
-            }
-        }
-        if matches!(
-            cand,
-            PhysLoc::Reg8(
-                PhysReg8::BAlt
-                    | PhysReg8::CAlt
-                    | PhysReg8::DAlt
-                    | PhysReg8::EAlt
-                    | PhysReg8::HAlt
-                    | PhysReg8::LAlt
-            )
-        ) && !matches!(b_class[r], RegClass::Fixed8(_))
-        {
-            let mut cross_main_mov8_total_w = 0u64;
-            let mut cross_main_mov8_a_live_w = 0u64;
-            let is_main_gpr8 = |n: usize| {
-                matches!(
-                    root_color[n],
-                    Some(PhysLoc::Reg8(
-                        PhysReg8::B
-                            | PhysReg8::C
-                            | PhysReg8::D
-                            | PhysReg8::E
-                            | PhysReg8::H
-                            | PhysReg8::L
-                    ))
-                )
-            };
-            for &(n, w) in &copy_aff[r] {
-                if is_main_gpr8(n) {
-                    cross_main_mov8_total_w = cross_main_mov8_total_w.saturating_add(w);
-                }
-            }
-            for &(n, w) in &copy_aff_a_live[r] {
-                if is_main_gpr8(n) {
-                    cross_main_mov8_a_live_w = cross_main_mov8_a_live_w.saturating_add(w);
-                }
-            }
-            // Cross-bank 8-bit GPR<->GPR `Mov8` lowers to `push af; ld a, r'; exx; ld r, a; pop af`
-            // (41T, 6B) when `A` is live, vs `ld a, r'; exx; ld r, a; exx` (16T, 4B — ~8T net over
-            // RAM spill's 13T/3B) when `A` is dead. Only veto `Alt` when the actual weighted
-            // cross-bank move penalty exceeds static RAM spill cost.
-            let cross_main_mov8_a_dead_w =
-                cross_main_mov8_total_w.saturating_sub(cross_main_mov8_a_live_w);
-            let penalty = cross_main_mov8_a_live_w
-                .saturating_mul(41)
-                .saturating_add(cross_main_mov8_a_dead_w.saturating_mul(8));
-            if penalty > 0 && penalty > b_weight[r].max(1).saturating_mul(15) {
-                return true;
-            }
-        }
         false
     };
 
@@ -1437,10 +1317,14 @@ pub(super) fn color_graph(
     for &r in &roots {
         if cfg.strategy.spare_last_pair
             && let RegClass::Fixed8(_) | RegClass::Fixed16(_) | RegClass::B8 = b_class[r]
-            && let [only] = candidates_for_class(b_class[r], cfg, false)[..]
         {
-            for &n in &b_neighbors[r] {
-                doomed[n] = doomed[n].union(only.mask());
+            if shadow_enabled && matches!(b_class[r], RegClass::B8) && !b_neighbors[r].is_empty() {
+                shadow_influenced = true;
+            }
+            if let [only] = candidates_for_class(b_class[r], cfg, false)[..] {
+                for &n in &b_neighbors[r] {
+                    doomed[n] = doomed[n].union(only.mask());
+                }
             }
         }
     }
@@ -1501,17 +1385,24 @@ pub(super) fn color_graph(
                             let f = f.union(doomed[u]);
                             let mut sole: Option<RegMask> = None;
                             let mut count = 0u8;
+                            let mut main_count = 0u8;
                             for &uc in candidates_for_class(b_class[u], cfg, false).iter() {
                                 if !uc.mask().intersects(f)
                                     && !is_idx_loc(uc)
                                     && same_gpr_bank_ok(uc, &same_gpr_nbs[u], &root_color)
                                 {
+                                    if !uc.mask().intersects(RegMask::SHADOW_ALL) {
+                                        main_count += 1;
+                                    }
                                     sole = Some(uc.mask());
                                     count += 1;
-                                    if count > 1 {
+                                    if count > 1 && (!shadow_enabled || main_count > 1) {
                                         break;
                                     }
                                 }
+                            }
+                            if shadow_enabled && main_count == 1 && count > 1 {
+                                shadow_influenced = true;
                             }
                             if count == 1
                                 && let Some(m) = sole
@@ -1713,6 +1604,7 @@ pub(super) fn color_graph(
                                 && nloc.gpr_bank() == cand.gpr_bank()
                                 && nloc.gpr_bank() != Some(RegBank::Shared)
                             {
+                                shadow_influenced = true;
                                 score += wc * 20;
                             }
                         }
@@ -1874,8 +1766,11 @@ pub(super) fn color_graph(
             {
                 if b_class[r] == RegClass::Index16 {
                     score -= 40;
+                } else if bank_plan.is_some() {
+                    shadow_influenced = true;
+                    score -= 1_200;
                 } else {
-                    score -= if bank_plan.is_some() { 1_200 } else { 3_000 };
+                    score -= 3_000;
                 }
             }
             if !matches_colored_idx_copy && is_idx_loc(cand) && b_class[r] != RegClass::Index16 {
@@ -1899,6 +1794,9 @@ pub(super) fn color_graph(
         }
 
         if let Some((_, _, chosen)) = best {
+            if chosen.mask().intersects(RegMask::SHADOW_ALL) {
+                shadow_influenced = true;
+            }
             root_color[r] = Some(chosen);
             if chosen == PhysLoc::Reg16(PhysReg16::IX) {
                 ix_used = true;
@@ -2306,7 +2204,7 @@ pub(super) fn color_graph(
                 func.name
             ));
         }
-        return Ok((HashMap::new(), spill_vregs, coalesced));
+        return Ok((HashMap::new(), spill_vregs, coalesced, shadow_influenced));
     }
 
     let mut allocated = HashMap::with_capacity(nv);
@@ -2316,7 +2214,7 @@ pub(super) fn color_graph(
             allocated.insert(VReg(m as u32), loc);
         }
     }
-    Ok((allocated, Vec::new(), coalesced))
+    Ok((allocated, Vec::new(), coalesced, shadow_influenced))
 }
 
 fn pair_legality_ok(

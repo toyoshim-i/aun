@@ -1341,7 +1341,7 @@ fn a_reload_leaves_a_word_the_last_pair_that_fixed_operands_spare() {
     for spare in [true, false] {
         let mut cfg = RegAllocConfig::main_only(false, false);
         cfg.strategy.spare_last_pair = spare;
-        let (colors, spilled, _) = color_graph(&f, &vcfg, &live, &graph, &cfg).unwrap();
+        let (colors, spilled, _, _) = color_graph(&f, &vcfg, &live, &graph, &cfg).unwrap();
         assert_eq!(spilled.is_empty(), spare);
         if spare {
             assert_eq!(colors[&stride], PhysLoc::Reg16(PhysReg16::BC));
@@ -1409,4 +1409,186 @@ fn a_loop_that_overwrites_b_counts_in_a_register_it_spares() {
             VmirTerm::CondJump { cond: Cond::NZ, .. }
         ));
     }
+}
+
+#[test]
+fn shadow_call_bridge_prefers_stack_split_over_cross_bank_moves() {
+    // Depth-0 parameter forwarded across a shadow-clean call via Main GPR moves (`C -> v -> C`):
+    // `push bc; call; pop bc` (2B / 21T) beats cross-bank moves to `B'`..`L'` / `A'` (8-12B).
+    let mut f = VmirFunction::new(0, "bridge", "bridge");
+    f.size_mode = true;
+    let p_in = f.new_vreg(RegClass::Fixed8(PhysReg8::C));
+    let p_keep = f.new_vreg(RegClass::Gpr8);
+    let arg1 = f.new_vreg(RegClass::Fixed8(PhysReg8::A));
+    let arg2 = f.new_vreg(RegClass::Fixed8(PhysReg8::C));
+    f.entry_params.push((p_in, PhysLoc::Reg8(PhysReg8::C)));
+    f.blocks = vec![VmirBlock {
+        id: VBlockId(0),
+        label: None,
+        insts: vec![
+            VmirInst::Mov8 {
+                dst: p_keep,
+                src: p_in,
+            },
+            VmirInst::Const8 { dst: arg1, val: 1 },
+            VmirInst::Call {
+                target: "step1".into(),
+                args: vec![(arg1, PhysLoc::Reg8(PhysReg8::A))],
+                rets: vec![],
+                clobbers: RegMask::MAIN_CALLER_SAVED,
+                caller_save: RegMask::NONE,
+            },
+            VmirInst::Mov8 {
+                dst: arg2,
+                src: p_keep,
+            },
+            VmirInst::Call {
+                target: "step2".into(),
+                args: vec![(arg2, PhysLoc::Reg8(PhysReg8::C))],
+                rets: vec![],
+                clobbers: RegMask::MAIN_CALLER_SAVED,
+                caller_save: RegMask::NONE,
+            },
+        ],
+        term: VmirTerm::Ret {
+            cond: None,
+            vals: vec![],
+        },
+    }];
+
+    let mut cfg = RegAllocConfig::main_only(true, false);
+    cfg.allowed_shadow_mask = RegMask::SHADOW_ALL;
+    let stats = allocate_vregs(&mut f, &cfg).expect("alloc bridge");
+    assert_eq!(
+        stats.shadow_assigned, 0,
+        "copy-dominated depth-0 call bridge must stay on Main stack_split instead of shadow bank"
+    );
+    assert!(
+        stats.stack_splits > 0 || stats.offloads > 0,
+        "expected stack_split or caller_save to bridge the call, got {stats:?}"
+    );
+}
+
+#[test]
+fn shadow_const16_crossing_call_vetoes_cross_bank_mov16() {
+    // A rematerializable `Const16` copied to Main `HL` after a shadow-clean call must veto
+    // shadow GPRs (`push rr'; exx; pop hl; exx` = 4B/29T) so `ld hl, imm16` (3B/10T) wins.
+    let mut f = VmirFunction::new(0, "const_call", "const_call");
+    let c = f.new_vreg(RegClass::Any16);
+    let arg = f.new_vreg(RegClass::Fixed16(PhysReg16::HL));
+    f.blocks = vec![VmirBlock {
+        id: VBlockId(0),
+        label: None,
+        insts: vec![
+            VmirInst::Const16 {
+                dst: c,
+                val: SymExpr::Addr(0x1234),
+            },
+            VmirInst::Call {
+                target: "clob".into(),
+                args: vec![],
+                rets: vec![],
+                clobbers: RegMask::MAIN_CALLER_SAVED,
+                caller_save: RegMask::NONE,
+            },
+            VmirInst::Mov16 { dst: arg, src: c },
+            VmirInst::Call {
+                target: "sink".into(),
+                args: vec![(arg, PhysLoc::Reg16(PhysReg16::HL))],
+                rets: vec![],
+                clobbers: RegMask::MAIN_CALLER_SAVED,
+                caller_save: RegMask::NONE,
+            },
+        ],
+        term: VmirTerm::Ret {
+            cond: None,
+            vals: vec![],
+        },
+    }];
+
+    let mut cfg = RegAllocConfig::main_only(true, false);
+    cfg.allowed_shadow_mask = RegMask::SHADOW_ALL;
+    let stats = allocate_vregs(&mut f, &cfg).expect("alloc const_call");
+    assert_eq!(
+        stats.shadow_assigned, 0,
+        "rematerializable Const16 crossing a call should rematerialize instead of using shadow bank"
+    );
+}
+
+#[test]
+fn shadow_influenced_tracks_pure_main_vs_shadow_usage() {
+    // 1. Trivial pure-Main leaf function: `shadow_influenced` stays `false` even when
+    //    `allowed_shadow_mask = SHADOW_ALL`, allowing `compile_best` to skip main-only comparison.
+    let mut leaf = VmirFunction::new(0, "leaf", "leaf");
+    let a = leaf.new_vreg(RegClass::Fixed8(PhysReg8::A));
+    let b = leaf.new_vreg(RegClass::Any8);
+    leaf.entry_params.push((a, PhysLoc::Reg8(PhysReg8::A)));
+    leaf.blocks = vec![VmirBlock {
+        id: VBlockId(0),
+        label: None,
+        insts: vec![VmirInst::Alu8 {
+            op: AluOp8::Add,
+            dst: Some(b),
+            lhs: a,
+            rhs: VOp8::Imm(1),
+        }],
+        term: VmirTerm::Ret {
+            cond: None,
+            vals: vec![(b, PhysLoc::Reg8(PhysReg8::A))],
+        },
+    }];
+    let mut cfg = RegAllocConfig::main_only(true, false);
+    cfg.allowed_shadow_mask = RegMask::SHADOW_ALL;
+    let leaf_stats = allocate_vregs(&mut leaf, &cfg).expect("alloc leaf");
+    assert!(!leaf_stats.shadow_influenced);
+    assert_eq!(leaf_stats.shadow_assigned, 0);
+
+    // 2. Multi-call `A -> A'` bridge in default (speed) mode: `A'` is allowed (`access_cnt > 3`)
+    //    and sets `shadow_influenced = true` and `shadow_assigned > 0`.
+    let mut a_bridge = VmirFunction::new(1, "a_bridge", "a_bridge");
+    let pin = a_bridge.new_vreg(RegClass::Fixed8(PhysReg8::A));
+    let kept = a_bridge.new_vreg(RegClass::Any8);
+    let u1 = a_bridge.new_vreg(RegClass::Fixed8(PhysReg8::A));
+    let u2 = a_bridge.new_vreg(RegClass::Fixed8(PhysReg8::A));
+    let ret = a_bridge.new_vreg(RegClass::Fixed8(PhysReg8::A));
+    a_bridge
+        .entry_params
+        .push((pin, PhysLoc::Reg8(PhysReg8::A)));
+    a_bridge.blocks = vec![VmirBlock {
+        id: VBlockId(0),
+        label: None,
+        insts: vec![
+            VmirInst::Mov8 {
+                dst: kept,
+                src: pin,
+            },
+            VmirInst::Mov8 { dst: u1, src: kept },
+            VmirInst::Call {
+                target: "leaf_a".into(),
+                args: vec![(u1, PhysLoc::Reg8(PhysReg8::A))],
+                rets: vec![],
+                clobbers: RegMask::MAIN_CALLER_SAVED,
+                caller_save: RegMask::NONE,
+            },
+            VmirInst::Mov8 { dst: u2, src: kept },
+            VmirInst::Call {
+                target: "leaf_b".into(),
+                args: vec![(u2, PhysLoc::Reg8(PhysReg8::A))],
+                rets: vec![],
+                clobbers: RegMask::MAIN_CALLER_SAVED,
+                caller_save: RegMask::NONE,
+            },
+            VmirInst::Mov8 {
+                dst: ret,
+                src: kept,
+            },
+        ],
+        term: VmirTerm::Ret {
+            cond: None,
+            vals: vec![(ret, PhysLoc::Reg8(PhysReg8::A))],
+        },
+    }];
+    let br_stats = allocate_vregs(&mut a_bridge, &cfg).expect("alloc a_bridge");
+    assert!(br_stats.shadow_influenced);
+    assert!(br_stats.shadow_assigned > 0);
 }

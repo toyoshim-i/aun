@@ -935,6 +935,9 @@ pub(crate) fn run_vmir_wave_probing(
                 if scope == ShadowOptIn::Default && addr_taken_fns.contains(&fi) {
                     cfg.allowed_shadow_mask = RegMask::NONE;
                 }
+                if scope != ShadowOptIn::Function && isr_reach_ref.contains_key(&fi) {
+                    cfg.allowed_shadow_mask = RegMask::NONE;
+                }
                 if func.isr_using == Some(aun_ir::ISR_USING_SHADOW) {
                     cfg.allowed_shadow_mask = RegMask::NONE;
                 }
@@ -966,45 +969,9 @@ pub(crate) fn run_vmir_wave_probing(
                     call_clobbers: &vmir_call_clobbers,
                     summaries: &wave_summaries,
                 };
-                let compile =
-                    |cfg: &RegAllocConfig| compiler.compile_best(fi, cfg, goal, isel_opts);
-                let compiled_opt =
-                    if cfg.allowed_shadow_mask != RegMask::NONE && scope != ShadowOptIn::Function {
-                        let mut main_cfg = cfg;
-                        main_cfg.allowed_shadow_mask = RegMask::NONE;
-                        let measure = |c: &CompileResult| {
-                            let (f, ..) = c.as_ref().ok()?.as_ref()?;
-                            let res = probe_ref.measure_vmir_with_summaries(
-                                program,
-                                analysis_ref,
-                                opts,
-                                fi,
-                                f,
-                                Arc::clone(&wave_summaries),
-                                false,
-                                None,
-                            )?;
-                            Some(res.cost)
-                        };
-                        let main = compile(&main_cfg);
-                        let shadow = (!isr_reach_ref.contains_key(&fi)).then(|| compile(&cfg));
-                        match (shadow.as_ref().and_then(&measure), measure(&main)) {
-                            (Some(s), Some(m)) if is_cheaper(s, m, goal) => shadow.unwrap_or(main),
-                            (Some(_), None) => shadow.unwrap_or(main),
-                            _ => main,
-                        }
-                    } else {
-                        compile(&cfg)
-                    };
-                // A function that needs shadow registers it cannot get still compiles without them.
-                let compiled_opt = match compiled_opt {
-                    Err(e) if cfg.allowed_shadow_mask != RegMask::NONE => {
-                        let mut main_cfg = cfg;
-                        main_cfg.allowed_shadow_mask = RegMask::NONE;
-                        compile(&main_cfg).map_err(|_| e)
-                    }
-                    other => other,
-                };
+                let compare_main =
+                    cfg.allowed_shadow_mask != RegMask::NONE && scope != ShadowOptIn::Function;
+                let compiled_opt = compiler.compile_best(fi, &cfg, goal, isel_opts, compare_main);
                 let compiled = match compiled_opt {
                     Ok(Some((compiled, ..))) => Ok(compiled),
                     Ok(None) => Err(format!(
@@ -1140,15 +1107,21 @@ struct VariantCompiler<'a> {
 }
 
 impl VariantCompiler<'_> {
-    /// Compiles `fi` under `cfg`; a release build also tries the allocation variants.
+    /// Compiles `fi` under `cfg`; a release build searches allocation variants.
+    ///
+    /// Prepares VMIR and shares the post-peephole cost cache once across both shadow-enabled and
+    /// main-only allocations. When `compare_main` is set, tries `cfg` first and compares against
+    /// `allowed_shadow_mask = NONE` only if at least one trial actually used shadow registers
+    /// (or errored); pure-main trials are identical to main-only and need no second search.
     fn compile_best(
         &self,
         fi: usize,
         cfg: &RegAllocConfig,
         goal: OptGoal,
         isel_opts: crate::vmir::isel::VmirIselOpts<'_>,
+        compare_main: bool,
     ) -> CompileResult {
-        let prepare = |cfg: &RegAllocConfig| {
+        let prepare_raw = |cfg: &RegAllocConfig| {
             crate::vmir::isel::prepare_vmir_fn(
                 self.program,
                 &self.program.functions[fi],
@@ -1159,13 +1132,10 @@ impl VariantCompiler<'_> {
                 isel_opts,
             )
         };
-        let Some((prepared, others)) = prepare(cfg)? else {
+        let Some((prepared, others)) = prepare_raw(cfg)? else {
             return Ok(None);
         };
         let allocate = crate::vmir::isel::allocate_prepared_fn;
-        if !self.opts.release {
-            return allocate(prepared, cfg).map(Some);
-        }
         let seen = MeasuredVariants::default();
         let measure = |compiled: &VmirCompiledFn| {
             self.probe
@@ -1181,43 +1151,135 @@ impl VariantCompiler<'_> {
                 )
                 .map(|r| r.cost)
         };
-        let versions = std::iter::once((None, prepared))
-            .chain(others.into_iter().map(|(version, f)| (Some(version), f)));
-        let mut best: Result<_, String> = Ok((None, None));
-        for (version, prepared) in versions {
-            let compile = |next: &RegAllocConfig| {
-                if (next.reserved_ix, next.reserved_iy) == (cfg.reserved_ix, cfg.reserved_iy) {
-                    allocate(prepared.clone(), next).map(Some)
-                } else if self.program.functions[fi]
-                    .unroll_hints
-                    .values()
-                    .any(|&p| p > 0)
-                {
-                    // Requested unrolling enters its copy run through IY; it is not ours to drop.
-                    Ok(None)
-                } else {
-                    prepare(next)?
-                        .map(|(f, others)| {
-                            let other = others.into_iter().find(|(v, _)| Some(*v) == version);
-                            allocate(other.map_or(f, |(_, f)| f), next)
-                        })
-                        .transpose()
+        let main_cfg = RegAllocConfig {
+            allowed_shadow_mask: RegMask::NONE,
+            ..*cfg
+        };
+        if !self.opts.release {
+            let first = allocate(prepared.clone(), cfg).map(Some);
+            if cfg.allowed_shadow_mask == RegMask::NONE {
+                return first;
+            }
+            match first {
+                Ok(Some((_, stats, _))) if !stats.shadow_influenced => return first,
+                Ok(Some(shadow_v)) if compare_main => {
+                    let main_res = allocate(prepared, &main_cfg).map(Some);
+                    let shadow_cost = measure(&shadow_v.0);
+                    let main_cost = main_res
+                        .as_ref()
+                        .ok()
+                        .and_then(|o| o.as_ref())
+                        .and_then(|(f, ..)| measure(f));
+                    return match (shadow_cost, main_cost) {
+                        (Some(s), Some(m)) if is_cheaper(s, m, goal) => Ok(Some(shadow_v)),
+                        (Some(_), None) => Ok(Some(shadow_v)),
+                        _ => main_res,
+                    };
                 }
-            };
-            // Copied pointers pay only once the search has found them an index register.
-            let rival = best.as_ref().ok().and_then(|(_, cost)| *cost);
-            let rival = rival.filter(|_| !version.is_some_and(|v| v.copied_pointers));
-            let found = search_allocations(cfg, goal, rival, compile, measure);
-            let better = match (&found, &best) {
-                (Ok((Some(_), Some(t))), Ok((Some(_), Some(c)))) => is_cheaper(*t, *c, goal),
-                (Ok((Some(_), _)), best) => !matches!(best, Ok((Some(_), _))),
-                _ => best.is_ok() && version.is_none(),
-            };
-            if better {
-                best = found;
+                Err(e) => return allocate(prepared, &main_cfg).map(Some).map_err(|_| e),
+                other => return other,
             }
         }
-        Ok(choose_layout(best?, goal, measure))
+
+        let versions: Vec<(Option<crate::vmir::opt::Version>, crate::vmir::VmirFunction)> =
+            std::iter::once((None, prepared))
+                .chain(others.into_iter().map(|(version, f)| (Some(version), f)))
+                .collect();
+        let prep_cache: RefCell<HashMap<(bool, bool), Option<crate::vmir::isel::PreparedFn>>> =
+            RefCell::new(HashMap::new());
+        let has_unroll_hints = self.program.functions[fi]
+            .unroll_hints
+            .values()
+            .any(|&p| p > 0);
+        let run_search = |search_cfg: &RegAllocConfig| -> Result<
+            (Option<CompiledVariant>, Option<FnLirCost>, bool),
+            String,
+        > {
+            let any_shadow_used = std::cell::Cell::new(false);
+            let mut best: Result<(Option<CompiledVariant>, Option<FnLirCost>), String> =
+                Ok((None, None));
+            for (version, prepared) in &versions {
+                let compile = |next: &RegAllocConfig| {
+                    let res = if (next.reserved_ix, next.reserved_iy)
+                        == (cfg.reserved_ix, cfg.reserved_iy)
+                    {
+                        allocate(prepared.clone(), next).map(Some)
+                    } else if has_unroll_hints {
+                        // Requested unrolling enters its copy run through IY; it is not ours to drop.
+                        Ok(None)
+                    } else {
+                        let key = (next.reserved_ix, next.reserved_iy);
+                        if !prep_cache.borrow().contains_key(&key) {
+                            let built = prepare_raw(next)?;
+                            prep_cache.borrow_mut().insert(key, built);
+                        }
+                        let borrowed = prep_cache.borrow();
+                        let picked = borrowed.get(&key).and_then(|o| o.as_ref()).map(|(f, others)| {
+                            others
+                                .iter()
+                                .find(|(v, _)| Some(*v) == *version)
+                                .map_or_else(|| f.clone(), |(_, f)| f.clone())
+                        });
+                        drop(borrowed);
+                        picked.map(|f| allocate(f, next)).transpose()
+                    };
+                    match &res {
+                        Ok(Some((_, stats, _))) if stats.shadow_influenced => {
+                            any_shadow_used.set(true);
+                        }
+                        Err(_) => any_shadow_used.set(true),
+                        _ => {}
+                    }
+                    res
+                };
+                // Copied pointers pay only once the search has found them an index register.
+                let rival = best.as_ref().ok().and_then(|(_, cost)| *cost);
+                let rival = rival.filter(|_| !version.is_some_and(|v| v.copied_pointers));
+                let found = search_allocations(search_cfg, goal, rival, compile, measure);
+                let better = match (&found, &best) {
+                    (Ok((Some(_), Some(t))), Ok((Some(_), Some(c)))) => is_cheaper(*t, *c, goal),
+                    (Ok((Some(_), _)), best) => !matches!(best, Ok((Some(_), _))),
+                    _ => best.is_ok() && version.is_none(),
+                };
+                if better {
+                    best = found;
+                }
+            }
+            let (chosen, chosen_cost) = choose_layout(best?, goal, measure);
+            Ok((chosen, chosen_cost, any_shadow_used.get()))
+        };
+
+        let shadow_res = run_search(cfg);
+        if cfg.allowed_shadow_mask == RegMask::NONE {
+            return shadow_res.map(|(best, ..)| best);
+        }
+        if !compare_main {
+            return match shadow_res {
+                Ok((best, ..)) => Ok(best),
+                Err(e) => run_search(&main_cfg).map(|(best, ..)| best).map_err(|_| e),
+            };
+        }
+        match shadow_res {
+            Ok((best, _, false)) => Ok(best),
+            Ok((shadow_best, shadow_cost, true)) => {
+                let main_res = run_search(&main_cfg);
+                let shadow_cost =
+                    shadow_cost.or_else(|| shadow_best.as_ref().and_then(|(f, ..)| measure(f)));
+                let (main_best, main_cost) = match main_res {
+                    Ok((mb, mc, _)) => {
+                        let mc = mc.or_else(|| mb.as_ref().and_then(|(f, ..)| measure(f)));
+                        (Ok(mb), mc)
+                    }
+                    Err(e) => (Err(e), None),
+                };
+                match (shadow_cost, main_cost) {
+                    (Some(s), Some(m)) if is_cheaper(s, m, goal) => Ok(shadow_best),
+                    (Some(_), None) => Ok(shadow_best),
+                    _ => main_best,
+                }
+            }
+            Err(e) => run_search(&main_cfg).map(|(best, ..)| best).map_err(|_| e),
+        }
     }
 }
 
@@ -1317,11 +1379,13 @@ fn choose_layout(
     (best, mut cost): (Option<CompiledVariant>, Option<FnLirCost>),
     goal: OptGoal,
     measure: impl Fn(&VmirCompiledFn) -> Option<FnLirCost>,
-) -> Option<CompiledVariant> {
+) -> (Option<CompiledVariant>, Option<FnLirCost>) {
     use crate::vmir::ArmLayout;
     use crate::vmir::liveness::VmirCfg;
     use crate::vmir::lower::analysis::compute_vmir_emit_order;
-    let mut best = best?;
+    let Some(mut best) = best else {
+        return (None, cost);
+    };
     let vcfg = VmirCfg::build(&best.0.vmir);
     let order = |f: &VmirCompiledFn| compute_vmir_emit_order(&f.vmir, &vcfg);
     let mut seen = vec![order(&best.0)];
@@ -1341,7 +1405,7 @@ fn choose_layout(
             (best.0, cost) = (trial, trial_cost);
         }
     }
-    Some(best)
+    (Some(best), cost)
 }
 
 /// Extracts only the items + annotations belonging to function `sym` (dropping trailing
