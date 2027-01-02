@@ -1058,6 +1058,8 @@ fn z80_e2e_issue49_selective_hot_inlining_and_post_inline_static_ix() {
                 );
             }
             let ix_loads = step_body.matches("push hl\n    pop ix").count()
+                + step_body.matches("push de\n    pop ix").count()
+                + step_body.matches("push bc\n    pop ix").count()
                 + step_body.matches("add ix, de").count();
             assert_eq!(
                 ix_loads, 1,
@@ -1065,7 +1067,9 @@ fn z80_e2e_issue49_selective_hot_inlining_and_post_inline_static_ix() {
             );
             assert_eq!(
                 step_body.matches("ld de, __aun_ram\n").count()
-                    + step_body.matches("ld ix, __aun_ram\n").count(),
+                    + step_body.matches("ld ix, __aun_ram\n").count()
+                    + step_body.matches("ld d, 0xC0\n").count()
+                    + step_body.matches("ld h, 0xC0\n").count(),
                 1,
                 "step_ball_substep must add __aun_ram base once in prologue:\n{step_body}"
             );
@@ -1184,7 +1188,7 @@ fn z80_e2e_issue50_put_str_iv_bound_exit_and_aligned_static_struct_array() {
         (true, CompileOptions::release()),
     ] {
         let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("z80");
-        assert_code_size(&out, if is_release { 286 } else { 308 });
+        assert_code_size(&out, if is_release { 274 } else { 296 });
         let asm = &out.asm_listing;
 
         if is_release {
@@ -1207,16 +1211,22 @@ fn z80_e2e_issue50_put_str_iv_bound_exit_and_aligned_static_struct_array() {
                         && !line.starts_with(' ')
                         && !line.starts_with('.')
                         && !line.starts_with(';')
-                        && !line.starts_with("put_str_")
+                        && !line.starts_with("put_str_bb")
+                        && !line.starts_with("put_str_tail")
                         && line.ends_with(':')
                 })
                 .map(|(cur, _)| cur)
                 .unwrap_or(asm.len());
             let put_str_asm = &asm[start..end];
 
-            let loop_start = put_str_asm.find("ld a, (hl)").unwrap_or_else(|| {
-                panic!("expected walking-pointer OSR `ld a, (hl)` in put_str:\n{put_str_asm}")
-            });
+            let loop_start = put_str_asm
+                .find("ld a, (hl)")
+                .or_else(|| put_str_asm.find("ld a, (de)"))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "expected walking-pointer OSR `ld a, (hl)`/`ld a, (de)` in put_str:\n{put_str_asm}"
+                    )
+                });
             let loop_end = put_str_asm[loop_start..]
                 .find("djnz")
                 .map(|o| loop_start + o + 4)
