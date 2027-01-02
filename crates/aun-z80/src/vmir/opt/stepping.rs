@@ -113,7 +113,18 @@ pub(super) fn step_through_offsets(func: &mut VmirFunction) -> Option<VmirFuncti
                 || func.blocks[s.bi].insts[s.last() + 1..]
                     .iter()
                     .any(|i| inst_touches_vreg(i, p));
-            s.forks = out && walker_of(func, s).is_some_and(|w| live.def_count[w.0 as usize] > 1);
+            let drop_defs = match &s.kind {
+                SiteKind::Form { q, drop } => Some((*q, drop.len())),
+                _ => None,
+            };
+            s.forks = out
+                && walker_of(func, s).is_some_and(|w| {
+                    let base_defs = match drop_defs {
+                        Some((q, n)) if w == q => n,
+                        _ => 1,
+                    };
+                    (live.def_count[w.0 as usize] as usize) > base_defs
+                });
         }
         let place = place_steps(&vcfg, &sites);
         let walkers: Vec<_> = walker_steps(func, &vcfg, &live, p, &sites)
@@ -134,7 +145,8 @@ pub(super) fn step_through_offsets(func: &mut VmirFunction) -> Option<VmirFuncti
                         steps.entry((e, 0)).or_default().insert(0, step);
                     }
                 }
-                let plan = simulate(func, &vcfg, &live, &flags, p, &sites, steps)?;
+                let plan =
+                    simulate_pruning_conflicts(func, &vcfg, &live, &flags, p, &sites, steps)?;
                 if handed
                     .iter()
                     .any(|&(w, b)| w == p && plan.dist_out[b] != Some(0))
@@ -299,6 +311,12 @@ fn place_steps(vcfg: &VmirCfg, sites: &[Site]) -> Steps {
     let mut last_far = None;
     for (i, s) in sites.iter().enumerate() {
         if dom[i] == s.bi {
+            // Do not step `p` right before its last use forms a derived pointer `q`:
+            // advancing `q` directly costs the same without extending or mutating `p`
+            // (which would otherwise inflate `p`'s spill weight across calls).
+            if matches!(s.kind, SiteKind::Form { .. }) && !s.live_after {
+                continue;
+            }
             steps.entry((s.bi, s.ii)).or_default().push(Step {
                 to: s.off,
                 from: None,
@@ -431,8 +449,48 @@ fn walker_steps(
     out
 }
 
-/// Follows the distance of `p` from its original value along every path. Returns `None` when
-/// paths that still need `p` disagree.
+/// Maximum number of join-conflict pruning retries in [`simulate_pruning_conflicts`].
+const MAX_JOIN_RETRIES: usize = 4;
+
+/// Runs [`simulate`]; if paths into a `p`-live join block disagree because a step was placed
+/// inside a branch that does not dominate that join, drops those non-dominating steps and
+/// retries so dominating steps earlier in the CFG are preserved.
+fn simulate_pruning_conflicts(
+    func: &VmirFunction,
+    vcfg: &VmirCfg,
+    live: &VmirLiveness,
+    flags: &FlagLiveness,
+    p: VReg,
+    sites: &[Site],
+    mut steps: Steps,
+) -> Option<Plan> {
+    for _ in 0..=MAX_JOIN_RETRIES {
+        match simulate(func, vcfg, live, flags, p, sites, steps.clone()) {
+            Ok(plan) => return Some(plan),
+            Err(None) => return None,
+            Err(Some(join_bi)) => {
+                let mut removed = false;
+                steps.retain(|&(bi, _), list| {
+                    if dominates_bb(vcfg, bi, join_bi) {
+                        return true;
+                    }
+                    let before = list.len();
+                    list.retain(|step| step.from.is_some());
+                    removed |= list.len() != before;
+                    !list.is_empty()
+                });
+                if !removed {
+                    return None;
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Follows the distance of `p` from its original value along every path. Returns
+/// `Err(Some(join_bi))` when incoming edges of `join_bi` disagree on `p`'s distance, or
+/// `Err(None)` on any other failure (live carry flag or unencodable displacement).
 fn simulate(
     func: &VmirFunction,
     vcfg: &VmirCfg,
@@ -441,7 +499,7 @@ fn simulate(
     p: VReg,
     sites: &[Site],
     steps: Steps,
-) -> Option<Plan> {
+) -> Result<Plan, Option<usize>> {
     let p_i = p.0 as usize;
     let at: HashMap<(usize, usize), &Site> = sites.iter().map(|s| ((s.bi, s.ii), s)).collect();
     let mut plan = Plan {
@@ -466,10 +524,10 @@ fn simulate(
                 for (k, step) in list.iter().enumerate() {
                     let delta = match step.from {
                         Some(_) => 0,
-                        None => step.to - dist?,
+                        None => step.to - dist.ok_or(None)?,
                     };
                     if delta.abs() > MAX_STEP && !flags.carry_dead_before(func, vcfg, bi, ii) {
-                        return None;
+                        return Err(None);
                     }
                     plan.deltas.insert((bi, ii, k), delta);
                     dist = Some(step.to);
@@ -479,18 +537,18 @@ fn simulate(
                 break;
             };
             if let Some(s) = at.get(&(bi, ii)) {
-                plan.dist.insert((bi, ii), dist?);
+                plan.dist.insert((bi, ii), dist.ok_or(None)?);
                 if matches!(s.kind, SiteKind::Advance) {
                     dist = dist.map(|d| d - s.off);
                     continue;
                 }
             }
             match *inst {
-                VmirInst::Inc16 { dst, src } if dst == p && src == p && dist? > 0 => {
+                VmirInst::Inc16 { dst, src } if dst == p && src == p && dist.ok_or(None)? > 0 => {
                     plan.dist.insert((bi, ii), 1);
                     dist = dist.map(|d| d - 1);
                 }
-                VmirInst::Dec16 { dst, src } if dst == p && src == p && dist? < 0 => {
+                VmirInst::Dec16 { dst, src } if dst == p && src == p && dist.ok_or(None)? < 0 => {
                     plan.dist.insert((bi, ii), -1);
                     dist = dist.map(|d| d + 1);
                 }
@@ -510,9 +568,9 @@ fn simulate(
             if vcfg.idom[q].is_none() {
                 continue;
             }
-            let d = dist_out[q]?;
+            let d = dist_out[q].ok_or(None)?;
             if *seen.get_or_insert(d) != d {
-                return None;
+                return Err(Some(bi));
             }
         }
     }
@@ -521,7 +579,7 @@ fn simulate(
             || i8::try_from(s.off - plan.dist[&(s.bi, s.ii)]).is_ok()
     });
     plan.dist_out = dist_out;
-    encodable.then_some(plan)
+    if encodable { Ok(plan) } else { Err(None) }
 }
 
 /// Bytes and T-states of a set of pointer moves.
@@ -849,19 +907,113 @@ mod tests {
             orig.is_some(),
             "expected stepping to rewrite Mov16 + Inc16* chains"
         );
-        // `p` itself should step in place twice (`+1`, `+1`), leaving `q1`/`q2` as plain zero-offset
-        // copies of `p` with no `Inc16` left on `q1` or `q2`.
+        // `p` steps in place once for `q1` (which leaves `q1` with 0 increments), while last-use
+        // `q2` takes the remaining `+1` directly (avoiding mutating `p` at its death; total 2
+        // increments instead of 3).
         let p_incs = f.blocks[0]
             .insts
             .iter()
             .filter(|i| matches!(i, VmirInst::Inc16 { dst, src } if *dst == p && *src == p))
             .count();
-        let q_incs = f.blocks[0]
+        let q1_incs = f.blocks[0]
             .insts
             .iter()
-            .filter(|i| matches!(i, VmirInst::Inc16 { dst, .. } if *dst == q1 || *dst == q2))
+            .filter(|i| matches!(i, VmirInst::Inc16 { dst, .. } if *dst == q1))
             .count();
-        assert_eq!(p_incs, 2, "insts: {:?}", f.blocks[0].insts);
-        assert_eq!(q_incs, 0, "insts: {:?}", f.blocks[0].insts);
+        let q2_incs = f.blocks[0]
+            .insts
+            .iter()
+            .filter(|i| matches!(i, VmirInst::Inc16 { dst, .. } if *dst == q2))
+            .count();
+        assert_eq!(p_incs, 1, "insts: {:?}", f.blocks[0].insts);
+        assert_eq!(q1_incs, 0, "insts: {:?}", f.blocks[0].insts);
+        assert_eq!(q2_incs, 1, "insts: {:?}", f.blocks[0].insts);
+    }
+
+    #[test]
+    fn prunes_non_dominating_branch_step_instead_of_aborting_loop_step() {
+        let mut f = VmirFunction::new(0, "loop_branch_step", "loop_branch_step");
+        let p = f.new_vreg(RegClass::Ptr16);
+        let cnt = f.new_vreg(RegClass::B8);
+        let q1 = f.new_vreg(RegClass::Ptr16);
+        let q2 = f.new_vreg(RegClass::Ptr16);
+        let a1 = f.new_vreg(RegClass::Acc8);
+        let a2 = f.new_vreg(RegClass::Acc8);
+        f.entry_params.push((p, PhysLoc::Reg16(PhysReg16::HL)));
+        f.entry_params.push((cnt, PhysLoc::Reg8(PhysReg8::B)));
+        f.blocks.push(VmirBlock {
+            id: VBlockId(0),
+            label: Some("bb0".to_string()),
+            insts: vec![
+                VmirInst::Inc16 { dst: q1, src: p },
+                VmirInst::LoadInd8 {
+                    dst: a1,
+                    base: q1,
+                    disp: 0,
+                },
+                VmirInst::Alu8 {
+                    op: AluOp8::Cp,
+                    dst: None,
+                    lhs: a1,
+                    rhs: VOp8::Imm(1),
+                },
+            ],
+            term: VmirTerm::CondJump {
+                cond: Cond::C,
+                then_bb: VBlockId(1),
+                else_bb: VBlockId(2),
+            },
+        });
+        f.blocks.push(VmirBlock {
+            id: VBlockId(1),
+            label: Some("bb1".to_string()),
+            insts: vec![
+                VmirInst::Inc16 { dst: q2, src: p },
+                VmirInst::Inc16 { dst: q2, src: q2 },
+                VmirInst::LoadInd8 {
+                    dst: a2,
+                    base: q2,
+                    disp: 0,
+                },
+            ],
+            term: VmirTerm::Jump(VBlockId(2)),
+        });
+        f.blocks.push(VmirBlock {
+            id: VBlockId(2),
+            label: Some("bb2".to_string()),
+            insts: vec![
+                VmirInst::Inc16 { dst: p, src: p },
+                VmirInst::Inc16 { dst: p, src: p },
+                VmirInst::Inc16 { dst: p, src: p },
+            ],
+            term: VmirTerm::Djnz {
+                counter_in: cnt,
+                counter_out: cnt,
+                target: VBlockId(0),
+                fallthrough: VBlockId(3),
+            },
+        });
+        f.blocks.push(VmirBlock {
+            id: VBlockId(3),
+            label: Some("bb3".to_string()),
+            insts: Vec::new(),
+            term: VmirTerm::Ret {
+                cond: None,
+                vals: Vec::new(),
+            },
+        });
+
+        let orig = step_through_offsets(&mut f);
+        assert!(
+            orig.is_some(),
+            "expected dominating bb0 step to succeed after pruning conflicting bb1 step"
+        );
+        // bb0 steps `p` by +1; bb1 keeps 1 remaining increment on `q2`; latch drops 1 of 3 `inc p`.
+        let latch_incs = f.blocks[2]
+            .insts
+            .iter()
+            .filter(|i| matches!(i, VmirInst::Inc16 { dst, src } if *dst == p && *src == p))
+            .count();
+        assert_eq!(latch_incs, 2, "latch insts: {:?}", f.blocks[2].insts);
     }
 }
