@@ -96,11 +96,12 @@ pub fn run_shadow_mode_switching(
     // each barrier-free region using those exact incoming bank states so mid-block switch count
     // strictly decreases (or aligns region tails) without oscillating entry states.
     let vcfg = VmirCfg::build(func);
-    let entry_states = compute_block_entry_states(func, &vcfg);
+    let flags = super::flags::FlagLiveness::build(func, &vcfg);
+    let entry_states = compute_block_entry_states(func, &vcfg, &flags);
     schedule_blocks_for_bank_cohesion(func, &entry_states);
 
     // Step 3: lazily insert ExAf / Exx inside blocks and split any conflicting edges cleanly.
-    insert_lazy_switches(func, &vcfg, &entry_states, &mut stats)?;
+    insert_lazy_switches(func, &vcfg, &flags, &entry_states, &mut stats)?;
 
     func.bank_switched = true;
     func.clobber_mask = func.compute_allocated_clobbers();
@@ -841,7 +842,11 @@ fn schedule_blocks_for_bank_cohesion(func: &mut VmirFunction, entry_states: &[Ba
 /// loops and mixed-bank loops whose entry/back-edge use `Alt` avoid redundant `exx` / `ex af, af'`
 /// switches on hot edges, while keeping `bb0 == Main` and avoiding unnecessary conditional edge
 /// splits or pulling Main-bank `Djnz` latches into `Alt`.
-fn compute_block_entry_states(func: &VmirFunction, vcfg: &VmirCfg) -> Vec<BankState> {
+fn compute_block_entry_states(
+    func: &VmirFunction,
+    vcfg: &VmirCfg,
+    flags: &super::flags::FlagLiveness,
+) -> Vec<BankState> {
     let nb = func.blocks.len();
     let mut states = vec![BankState::MAIN; nb];
     if nb <= 1 {
@@ -1021,6 +1026,37 @@ fn compute_block_entry_states(func: &VmirFunction, vcfg: &VmirCfg) -> Vec<BankSt
             }
 
             // 2. Optimize AF entry bank (`Main` vs `Alt`), respecting Z80's F-flag rule.
+            //    Blocks with incoming live flags (`flags.has_live_in(bi)`, e.g. `jp pe -> jp m/p`
+            //    signed 16-bit compare) must inherit their predecessors' outgoing AF bank so no
+            //    `ex af, af'` is ever inserted on the incoming edge.
+            if flags.has_live_in(bi) {
+                let mut pred_af: Option<RegBank> = None;
+                let mut consistent = !vcfg.preds[bi].is_empty();
+                for &p in &vcfg.preds[bi] {
+                    if p == bi {
+                        continue;
+                    }
+                    let out_a = last_af[p].unwrap_or(states[p].af);
+                    match pred_af {
+                        None => pred_af = Some(out_a),
+                        Some(prev) if prev != out_a => {
+                            consistent = false;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                let next_af = if consistent {
+                    pred_af.unwrap_or(RegBank::Main)
+                } else {
+                    RegBank::Main
+                };
+                if next_af != states[bi].af {
+                    states[bi].af = next_af;
+                    changed = true;
+                }
+                continue;
+            }
             //    Also allow `AF=Alt` entry for a `first_af == Main` block when every incoming
             //    predecessor already exits in `AF=Alt` (e.g. a taken arm of a `CondJump` testing
             //    `A'`), so lazy `ex af, af'` sits inside the taken block with zero trampoline and
@@ -1108,6 +1144,7 @@ fn emit_transition(
 fn insert_lazy_switches(
     func: &mut VmirFunction,
     vcfg: &VmirCfg,
+    flags: &super::flags::FlagLiveness,
     entry_states: &[BankState],
     stats: &mut ShadowSwitchStats,
 ) -> Result<(), String> {
@@ -1168,7 +1205,7 @@ fn insert_lazy_switches(
 
     for bi in 0..nb {
         let mut cur = entry_states[bi];
-        let mut flag_bank: Option<RegBank> = None;
+        let mut flag_bank: Option<RegBank> = flags.has_live_in(bi).then_some(cur.af);
         let old_insts = std::mem::take(&mut func.blocks[bi].insts);
         let mut new_insts = Vec::with_capacity(old_insts.len() + 4);
 

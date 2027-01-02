@@ -1577,27 +1577,19 @@ impl<'a> IselCtx<'a> {
                 },
                 no_ovf_bb,
             );
-            let (hi0, _) = self.ctl_split_pair16(diff_hl, insts);
-            insts.push(VmirInst::Bit {
-                bit: 7,
-                target: VOp8::VReg(hi0),
-            });
+            // Z80 `sbc hl, rr` sets both `S` (bit 15) and `P/V` (signed overflow), and `jp pe`
+            // preserves all flags: branch directly on `S` (`jp m` / `jp p`) without `bit 7, h`.
             self.split_cur_block(
                 insts,
                 VmirTerm::CondJump {
-                    cond: if want_lt { Cond::NZ } else { Cond::Z },
+                    cond: if want_lt { Cond::M } else { Cond::P },
                     then_bb: v_then,
                     else_bb: v_else,
                 },
                 ovf_bb,
             );
-            let (hi1, _) = self.ctl_split_pair16(diff_hl, insts);
-            insts.push(VmirInst::Bit {
-                bit: 7,
-                target: VOp8::VReg(hi1),
-            });
             return Some(VmirTerm::CondJump {
-                cond: if want_lt { Cond::Z } else { Cond::NZ },
+                cond: if want_lt { Cond::P } else { Cond::M },
                 then_bb: v_then,
                 else_bb: v_else,
             });
@@ -2246,12 +2238,20 @@ mod tests {
                 tlt.contains("jp pe,") || tlt.contains("jp po,"),
                 "expected P/V overflow branch:\n{tlt}"
             );
-            assert!(tlt.contains("bit 7, "), "expected bank-safe bit 7:\n{tlt}");
+            assert!(
+                tlt.contains("jp m,") || tlt.contains("jp p,"),
+                "expected direct S-flag jp m/p branch:\n{tlt}"
+            );
+            assert!(!tlt.contains("bit 7, "), "redundant bit 7:\n{tlt}");
             assert!(!tlt.contains("xor 0x80"), "unexpected xor 0x80:\n{tlt}");
 
             let tle = compile_fn_vmir_text(src, "s_le_var", shadow);
             assert!(tle.contains("sbc hl,"), "expected sbc hl:\n{tle}");
-            assert!(tle.contains("bit 7, "), "expected bank-safe bit 7:\n{tle}");
+            assert!(
+                tle.contains("jp m,") || tle.contains("jp p,"),
+                "expected direct S-flag jp m/p branch:\n{tle}"
+            );
+            assert!(!tle.contains("bit 7, "), "redundant bit 7:\n{tle}");
 
             let tgt256 = compile_fn_vmir_text(src, "s_gt_256", shadow);
             assert!(

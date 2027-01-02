@@ -66,6 +66,11 @@ impl FlagLiveness {
         (cur, other)
     }
 
+    /// `true` when `bi` reads a flag produced by a predecessor block before overwriting it.
+    pub(super) fn has_live_in(&self, bi: usize) -> bool {
+        self.live_in[bi].0 != 0
+    }
+
     /// `true` when nothing reads the active bank's flags that are set after `insts[ii]`.
     pub(super) fn dead_after(
         &self,
