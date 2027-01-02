@@ -1608,6 +1608,39 @@ impl<'a> IselCtx<'a> {
             });
         }
 
+        // Fast unsigned 16-bit range boundary check: `v <= 0xFFFF` / `v < 0x10000` iff `hi16 == 0`
+        // (and `v > 0xFFFF` / `v >= 0x10000` iff `hi16 != 0`), avoiding a 32-bit subtract.
+        let hi_zero_pair = if !signed {
+            match (op, self.w32_const_u32(lhs), self.w32_const_u32(rhs)) {
+                (IrBinOp::Le, _, Some(0xFFFF)) | (IrBinOp::Lt, _, Some(0x10000)) => {
+                    Some((lhs, Cond::Z))
+                }
+                (IrBinOp::Gt, _, Some(0xFFFF)) | (IrBinOp::Ge, _, Some(0x10000)) => {
+                    Some((lhs, Cond::NZ))
+                }
+                (IrBinOp::Ge, Some(0xFFFF), _) | (IrBinOp::Gt, Some(0x10000), _) => {
+                    Some((rhs, Cond::Z))
+                }
+                (IrBinOp::Lt, Some(0xFFFF), _) | (IrBinOp::Le, Some(0x10000), _) => {
+                    Some((rhs, Cond::NZ))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some((v, cond)) = hi_zero_pair {
+            let (_, hi) = self.materialize_pair32(v, insts)?;
+            let (hi_h, hi_l) = self.emit_pair_split(hi, insts);
+            let a0 = self.emit_mov8_to(hi_h, RegClass::Acc8, insts);
+            let _ = self.emit_alu8_acc(AluOp8::Or, a0, VOp8::VReg(hi_l), insts);
+            return Some(VmirTerm::CondJump {
+                cond,
+                then_bb: v_then,
+                else_bb: v_else,
+            });
+        }
+
         // Fast signed `< 0` / `>= 0` test via `bit 7, msb`.
         if signed && matches!(op, IrBinOp::Lt | IrBinOp::Ge) && self.w32_const_u32(rhs) == Some(0) {
             let (_, hi) = self.materialize_pair32(lhs, insts)?;
@@ -2231,6 +2264,44 @@ pub fn masked_div(x: u32, m: u32) -> u32 {
                 shadow_bank::allocate_and_switch(&mut v, &cfg).expect("alloc+switch");
                 crate::vmir::verify::verify_vmir(&v, true).expect("verify");
             }
+        }
+    }
+
+    #[test]
+    fn u32_le_0xffff_tests_high_word_zero_without_sbc() {
+        let src = r#"
+            #[inline(never)]
+            pub fn fits_u16(v: u32) -> u8 {
+                if v <= 0xFFFFu32 { 1u8 } else { 0u8 }
+            }
+            #[inline(never)]
+            pub fn exceeds_u16(v: u32) -> u8 {
+                if v >= 0x10000u32 { 1u8 } else { 0u8 }
+            }
+            pub fn main() -> u8 {
+                fits_u16(0xFFFFu32) +% fits_u16(0x10000u32) +% exceeds_u16(0x10000u32)
+            }
+        "#;
+        let prog = aun_front::compile_str(0, src).expect("front");
+        let out = crate::compile_z80_with_options(&prog, &[], crate::CompileOptions::release())
+            .expect("z80");
+        for fn_name in ["fits_u16", "exceeds_u16"] {
+            let start = out
+                .asm_listing
+                .find(&format!("{fn_name}:"))
+                .expect("fn label");
+            let end = out.asm_listing[start..]
+                .find("\n\n")
+                .map_or(out.asm_listing.len(), |o| start + o);
+            let body = &out.asm_listing[start..end];
+            assert!(
+                !body.contains("sbc hl,"),
+                "{fn_name} should test hi16 == 0 without sbc hl:\n{body}"
+            );
+            assert!(
+                body.contains("or l") || body.contains("or h") || body.contains("or e"),
+                "{fn_name} should test hi16 bytes via OR:\n{body}"
+            );
         }
     }
 }
