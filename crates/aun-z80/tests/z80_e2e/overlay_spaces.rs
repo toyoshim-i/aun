@@ -1375,3 +1375,87 @@ fn z80_e2e_issue294_naked_overlay_stays_in_primary_and_spills_aun_fn() {
         primary_ov.bin.len()
     );
 }
+
+/// A parent overlay takes its children's addresses from the previous link pass, so the link has
+/// to go on until they stop moving, also when no state is split over several spaces.
+#[test]
+fn issue1069_parent_overlay_calls_children_at_their_final_address() {
+    let src = r#"
+        target board : z80 {
+            space MainRam : flat @ 0x0100..0x9FFF;
+            stack MainStack @ 0xBF00..0xBFFF;
+            on_swap(ops: &const [LoadOp]) => load(ops);
+        }
+        static mut SEEN: u16;
+        fn load(ops: &const [LoadOp]) { SEEN = SEEN +% ops.len(); }
+
+        machine Game {
+            #[swap_boundary]
+            state Play {
+                n: u8,
+                #[swap_boundary]
+                state One { a: u8 };
+                #[swap_boundary]
+                state Two { b: u8 };
+                initial One;
+            }
+            initial Play;
+            on Play {
+                fn run(&mut self, k: u8) -> u8 {
+                    self.n = self.n +% k;
+                    step_child(k) +% self.n
+                }
+            }
+            on Play::One {
+                #[inline(never)]
+                fn step(&mut self, k: u8) -> u8 { self.a = self.a +% k; self.a *% 3u8 }
+            }
+            on Play::Two {
+                #[inline(never)]
+                fn step(&mut self, k: u8) -> u8 { self.b = self.b ^ k; self.b +% 9u8 }
+            }
+        }
+        impl Game::Play {
+            #[inline(never)]
+            fn step_child(k: u8) -> u8 {
+                match G {
+                    Play::One(s) => s.step(k),
+                    Play::Two(s) => s.step(k),
+                    _ => 0u8,
+                }
+            }
+        }
+        static mut G: Game;
+        pub fn main() -> u8 {
+            let x: u8 = G.run(5u8);
+            G.transit(Play::Two { n: 1u8, b: 2u8 });
+            x +% G.run(7u8)
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front");
+    for vmir_only in [false, true] {
+        let opts = CompileOptions {
+            vmir_only,
+            ..CompileOptions::release()
+        };
+        let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("compile_z80");
+        let play = out
+            .overlays
+            .iter()
+            .find(|o| o.state_name == "Play")
+            .unwrap();
+        for (child, op) in [("One", 0xCA), ("Two", 0xC3)] {
+            let target = out
+                .overlays
+                .iter()
+                .find_map(|o| o.symbols.get(&format!("Game__Play__{child}__step")))
+                .unwrap();
+            let jump = [op, *target as u8, (*target >> 8) as u8];
+            assert!(
+                play.bin.windows(3).any(|w| w == jump),
+                "Play must jump to {child} at {target:04x} ({vmir_only}):\n{}",
+                play.asm_listing
+            );
+        }
+    }
+}

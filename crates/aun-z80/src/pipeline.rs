@@ -1108,7 +1108,7 @@ fn link_overlays(
             false,
         )
     };
-    let mut overlays = Vec::new();
+    let overlays;
     let mut blob_lir: HashMap<usize, Vec<lir::LirItem>> = HashMap::new();
     let mut blob_inputs: HashMap<usize, asm::AssemblyInput> = HashMap::new();
     let mut overlay_report_entries: Vec<OverlayBudgetEntry> = Vec::new();
@@ -1726,15 +1726,19 @@ fn link_overlays(
             spill_decisions_map = decisions;
         }
 
-        let max_iters = 4;
+        let max_iters = 8;
         let max_spill_retries = if opts.max_pack_effort { 4 } else { 1 };
         let mut spill_retries = 0usize;
         let mut iter = 0usize;
-        let mut has_multi_space_state = plan.state_blob_indices.values().any(|v| v.len() > 1);
         let mut prev_blob_syms: Vec<HashMap<String, u16>> = vec![HashMap::new(); plan.blobs.len()];
         let mut prev_outliner_addrs: Vec<HashMap<String, u16>> =
             vec![HashMap::new(); plan.blobs.len()];
-        while iter < max_iters {
+        loop {
+            if iter == max_iters {
+                return Err(format!(
+                    "overlay addresses did not settle after {max_iters} link passes"
+                ));
+            }
             let mut resolved_overlay_syms: HashMap<String, u16> = HashMap::new();
             let mut resolved_blob_spans: Vec<(u16, u16)> = vec![(0, 0); plan.blobs.len()];
             let mut blob_syms: Vec<HashMap<String, u16>> = vec![HashMap::new(); plan.blobs.len()];
@@ -2082,8 +2086,6 @@ fn link_overlays(
                                 last_probed_primary_sizes = new_probed_sizes;
                                 skipped_spill_notes = new_skipped_notes;
                                 spill_decisions_map = new_decisions;
-                                has_multi_space_state =
-                                    plan.state_blob_indices.values().any(|v| v.len() > 1);
                                 prev_blob_syms = vec![HashMap::new(); plan.blobs.len()];
                                 blob_lir.clear();
                                 blob_inputs.clear();
@@ -2286,11 +2288,12 @@ fn link_overlays(
             *full_asm = new_full_asm;
             *assembled = new_assembled;
             *layout_warnings = new_layout_warnings;
-            overlays = pass_overlays;
             if new_res_end == res_end
                 && res_syms_converged
-                && (!has_multi_space_state || syms_converged)
+                // A parent holds the addresses its descendants had in the previous pass (#1069).
+                && syms_converged
             {
+                overlays = pass_overlays;
                 break;
             }
             res_end = new_res_end;
