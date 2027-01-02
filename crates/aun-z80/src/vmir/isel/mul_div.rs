@@ -1135,6 +1135,11 @@ impl<'a> IselCtx<'a> {
         {
             return Some(b);
         }
+        if (a.op == IrBinOp::Mul || !a.signed)
+            && let Some(v) = self.try_fixed16_mul_sparse_const(a, insts)?
+        {
+            return Some(ValBinding::VReg(v));
+        }
         let (vl, vr) = (
             self.materialize_vreg(a.lhs, insts)?,
             self.materialize_vreg(a.rhs, insts)?,
@@ -1238,6 +1243,121 @@ impl<'a> IselCtx<'a> {
             self.emit_neg_nonzero_inc16(h, rem, rem, out, insts);
         }
         Some(ValBinding::VReg(out))
+    }
+
+    /// Multiplies by a fixed-point constant `±(2^k ± 1) * 2^n` or `-(2^n)` with shifts and one
+    /// addition on 24 bits, which rounds down like the multiply helpers. `Some(None)` leaves
+    /// other constants to those helpers.
+    fn try_fixed16_mul_sparse_const(
+        &mut self,
+        a: BinArgs,
+        insts: &mut Vec<VmirInst>,
+    ) -> Option<Option<VReg>> {
+        let Some((x, c)) = self
+            .const_val(a.rhs, a.w)
+            .map(|c| (a.lhs, c))
+            .or_else(|| self.const_val(a.lhs, a.w).map(|c| (a.rhs, c)))
+            .filter(|&(_, c)| c != 0)
+        else {
+            return Some(None);
+        };
+        let neg = a.signed && (c as i16) < 0;
+        let mag = if neg { c.wrapping_neg() } else { c };
+        let n = mag.trailing_zeros() as u8;
+        let odd = mag >> n;
+        let (k, subtract) = match odd {
+            1 => (0, false),
+            3 | 5 | 9 => ((odd - 1).trailing_zeros() as u8, false),
+            7 => (3, true),
+            _ => return Some(None),
+        };
+        if n >= a.frac_bits {
+            // An integer factor: the bits above the low 16 do not matter.
+            let factor = (mag >> a.frac_bits).wrapping_mul(if neg { u16::MAX } else { 1 });
+            let v = self.materialize_vreg(x, insts)?;
+            return Some(Some(self.emit_mul16_const(v, factor, false, insts)));
+        }
+        let down = a.frac_bits - n;
+        if down > 8 {
+            return Some(None);
+        }
+        let v = self.materialize_vreg(x, insts)?;
+        let ext = if a.signed {
+            let (hi, _) = self.emit_pair_split(v, insts);
+            let mask = self.emit_sign_mask_acc8(hi, insts);
+            Some(self.emit_mov8(RegClass::Gpr8, mask, insts))
+        } else {
+            None
+        };
+        let mut hl = self.emit_mov16(RegClass::Hl16, v, insts);
+        let mut top = match ext {
+            Some(ext) => self.emit_mov8(RegClass::Acc8, ext, insts),
+            None => self.emit_const8(RegClass::Acc8, 0, insts),
+        };
+        if k > 0 {
+            let once = self.emit_mov16(RegClass::BcDe16, v, insts);
+            (top, hl) = self.emit_shl24(top, hl, k, insts);
+            hl = if subtract {
+                self.emit_sbc16_hl(hl, once, insts)
+            } else {
+                self.emit_add16_hl(hl, once, insts)
+            };
+            let op = if subtract { AluOp8::Sbc } else { AluOp8::Adc };
+            top = self.emit_alu8(op, top, ext.map_or(VOp8::Imm(0), VOp8::VReg), insts);
+        }
+        if neg {
+            let high = self.emit_mov8(RegClass::Gpr8, top, insts);
+            let (mid, low) = self.emit_pair_split(hl, insts);
+            let mut bytes = [low, mid, high];
+            for (i, byte) in bytes.iter_mut().enumerate() {
+                let zero = self.emit_const8(RegClass::Acc8, 0, insts);
+                let op = if i == 0 { AluOp8::Sub } else { AluOp8::Sbc };
+                top = self.emit_alu8(op, zero, VOp8::VReg(*byte), insts);
+                if i < 2 {
+                    *byte = self.emit_mov8(RegClass::Gpr8, top, insts);
+                }
+            }
+            hl = self.emit_pair_join(bytes[1], bytes[0], insts);
+        }
+        let (high, low) = if down >= 3 {
+            // Moving the wanted 16 bits up to a byte boundary is shorter than moving them down.
+            if down < 8 {
+                hl = self.emit_mov16(RegClass::Hl16, hl, insts);
+            }
+            (top, hl) = self.emit_shl24(top, hl, 8 - down, insts);
+            let (mid, _) = self.emit_pair_split(hl, insts);
+            (self.emit_mov8(RegClass::Gpr8, top, insts), mid)
+        } else {
+            let (mut mid, mut low) = self.emit_pair_split(hl, insts);
+            let op = if a.signed { ShiftOp::Sra } else { ShiftOp::Srl };
+            for _ in 0..down {
+                top = self.emit_shift8_n(op, RegClass::Acc8, top, 1, insts);
+                mid = self.emit_shift8_n(ShiftOp::Rr, RegClass::Gpr8, mid, 1, insts);
+                low = self.emit_shift8_n(ShiftOp::Rr, RegClass::Gpr8, low, 1, insts);
+            }
+            (mid, low)
+        };
+        Some(Some(self.emit_pair_join(high, low, insts)))
+    }
+
+    /// Shifts `top:hl` left by `n` bits.
+    fn emit_shl24(
+        &mut self,
+        mut top: VReg,
+        mut hl: VReg,
+        n: u8,
+        insts: &mut Vec<VmirInst>,
+    ) -> (VReg, VReg) {
+        for _ in 0..n {
+            hl = self.emit_add16_hl(hl, hl, insts);
+            let next = self.vmir.new_vreg(RegClass::Acc8);
+            insts.push(VmirInst::Rla {
+                dst: next,
+                src: top,
+            });
+            top = next;
+        }
+        (top, hl)
     }
 
     /// 16-bit Fixed Div: `((lhs << frac_bits) / rhs)` via `__aun_sdiv32` / `__aun_udiv32`
