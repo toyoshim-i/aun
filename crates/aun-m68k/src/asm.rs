@@ -96,6 +96,36 @@ impl Ea {
         let (m, r) = self.mode_reg();
         (m << 3) | r
     }
+    fn is_areg(&self) -> bool {
+        matches!(self, Ea::An(_))
+    }
+    /// MC68000 Data addressing modes (all except `An` direct).
+    fn is_data(&self) -> bool {
+        !matches!(self, Ea::An(_))
+    }
+    /// MC68000 Memory addressing modes (all except `Dn` and `An` direct).
+    fn is_memory(&self) -> bool {
+        !matches!(self, Ea::Dn(_) | Ea::An(_))
+    }
+    /// MC68000 Control addressing modes: `(An)`, `d16(An)`, `d8(An,Xn)`, `d16(PC)`, `abs.L`.
+    fn is_control(&self) -> bool {
+        matches!(
+            self,
+            Ea::Ind(_) | Ea::Disp(_, _) | Ea::Idx { .. } | Ea::PcDisp(_) | Ea::AbsL(_, _)
+        )
+    }
+    /// MC68000 Alterable addressing modes (all except PC-relative and `#imm`).
+    fn is_alterable(&self) -> bool {
+        !matches!(self, Ea::PcDisp(_) | Ea::Imm(_, _))
+    }
+    /// MC68000 Data Alterable addressing modes.
+    fn is_data_alterable(&self) -> bool {
+        self.is_data() && self.is_alterable()
+    }
+    /// MC68000 Memory Alterable addressing modes.
+    fn is_mem_alterable(&self) -> bool {
+        self.is_memory() && self.is_alterable()
+    }
     fn emit_ext(
         &self,
         sz: Size,
@@ -766,10 +796,7 @@ fn encode_inst(
         }
         "PEA" => {
             let ea = parse_ea(o0, pc, syms, reloc_syms, pass2)?;
-            if !matches!(
-                ea,
-                Ea::Ind(_) | Ea::Disp(_, _) | Ea::Idx { .. } | Ea::PcDisp(_) | Ea::AbsL(_, _)
-            ) {
+            if !ea.is_control() {
                 return Err(format!("invalid PEA effective address `{o0}`"));
             }
             w.push(0x4840 | ea.bits());
@@ -783,10 +810,7 @@ fn encode_inst(
             };
             if let Some(mask) = parse_movem_reglist(o0) {
                 let ea = parse_ea(o1, pc, syms, reloc_syms, pass2)?;
-                if !matches!(
-                    ea,
-                    Ea::Ind(_) | Ea::PreDec(_) | Ea::Disp(_, _) | Ea::Idx { .. } | Ea::AbsL(_, _)
-                ) {
+                if !((ea.is_control() && ea.is_alterable()) || matches!(ea, Ea::PreDec(_))) {
                     return Err(format!("invalid MOVEM destination `{o1}`"));
                 }
                 let final_mask = if matches!(ea, Ea::PreDec(_)) {
@@ -799,15 +823,7 @@ fn encode_inst(
                 ea.emit_ext(Size::L, &mut w, pc, relocs)?;
             } else if let Some(mask) = parse_movem_reglist(o1) {
                 let ea = parse_ea(o0, pc, syms, reloc_syms, pass2)?;
-                if !matches!(
-                    ea,
-                    Ea::Ind(_)
-                        | Ea::PostInc(_)
-                        | Ea::Disp(_, _)
-                        | Ea::Idx { .. }
-                        | Ea::PcDisp(_)
-                        | Ea::AbsL(_, _)
-                ) {
+                if !(ea.is_control() || matches!(ea, Ea::PostInc(_))) {
                     return Err(format!("invalid MOVEM source `{o0}`"));
                 }
                 w.push(0x4C80 | sz_bit | ea.bits());
@@ -820,25 +836,57 @@ fn encode_inst(
         "MOVE" | "MOVEA" => {
             if base == "MOVE" {
                 if o0.trim().eq_ignore_ascii_case("SR") {
+                    if sz != Size::W {
+                        return Err(format!("{mnem} from SR requires word size"));
+                    }
                     let dst = parse_ea(o1, pc, syms, reloc_syms, pass2)?;
+                    if !dst.is_data_alterable() {
+                        return Err(format!(
+                            "invalid {mnem} from SR destination `{o1}` (requires data alterable EA)"
+                        ));
+                    }
                     w.push(0x40C0 | dst.bits());
                     dst.emit_ext(Size::W, &mut w, pc, relocs)?;
                     return Ok(w);
                 }
                 if o0.trim().eq_ignore_ascii_case("CCR") {
+                    if sz != Size::W {
+                        return Err(format!("{mnem} from CCR requires word size"));
+                    }
                     let dst = parse_ea(o1, pc, syms, reloc_syms, pass2)?;
+                    if !dst.is_data_alterable() {
+                        return Err(format!(
+                            "invalid {mnem} from CCR destination `{o1}` (requires data alterable EA)"
+                        ));
+                    }
                     w.push(0x42C0 | dst.bits());
                     dst.emit_ext(Size::W, &mut w, pc, relocs)?;
                     return Ok(w);
                 }
                 if o1.trim().eq_ignore_ascii_case("CCR") {
+                    if sz != Size::W {
+                        return Err(format!("{mnem} to CCR requires word size"));
+                    }
                     let src = parse_ea(o0, pc, syms, reloc_syms, pass2)?;
+                    if !src.is_data() {
+                        return Err(format!(
+                            "invalid {mnem} to CCR source `{o0}` (requires data EA)"
+                        ));
+                    }
                     w.push(0x44C0 | src.bits());
                     src.emit_ext(Size::W, &mut w, pc, relocs)?;
                     return Ok(w);
                 }
                 if o1.trim().eq_ignore_ascii_case("SR") {
+                    if sz != Size::W {
+                        return Err(format!("{mnem} to SR requires word size"));
+                    }
                     let src = parse_ea(o0, pc, syms, reloc_syms, pass2)?;
+                    if !src.is_data() {
+                        return Err(format!(
+                            "invalid {mnem} to SR source `{o0}` (requires data EA)"
+                        ));
+                    }
                     w.push(0x46C0 | src.bits());
                     src.emit_ext(Size::W, &mut w, pc, relocs)?;
                     return Ok(w);
@@ -858,6 +906,25 @@ fn encode_inst(
             }
             let src = parse_ea(o0, pc, syms, reloc_syms, pass2)?;
             let dst = parse_ea(o1, pc, syms, reloc_syms, pass2)?;
+            if base == "MOVEA" {
+                if sz == Size::B {
+                    return Err("MOVEA.B is invalid on 68000".to_string());
+                }
+                if !dst.is_areg() {
+                    return Err(format!("MOVEA destination must be An, got `{o1}`"));
+                }
+            } else {
+                if sz == Size::B && (src.is_areg() || dst.is_areg()) {
+                    return Err(format!(
+                        "byte-sized {mnem} cannot use address register direct: `{o0}, {o1}`"
+                    ));
+                }
+                if !dst.is_alterable() {
+                    return Err(format!(
+                        "invalid {mnem} destination `{o1}` (requires alterable EA)"
+                    ));
+                }
+            }
             let (dm, dr) = dst.mode_reg();
             w.push((sz.move_bits() << 12) | (dr << 9) | (dm << 6) | src.bits());
             src.emit_ext(sz, &mut w, pc, relocs.as_deref_mut())?;
@@ -877,6 +944,11 @@ fn encode_inst(
                 .flatten();
             let o0 = far.unwrap_or(o0);
             let src = parse_ea(o0, pc, syms, reloc_syms, pass2)?;
+            if !src.is_control() {
+                return Err(format!(
+                    "invalid LEA effective address `{o0}` (requires control EA)"
+                ));
+            }
             let an = parse_areg(o1).ok_or_else(|| format!("LEA requires An, got `{o1}`"))?;
             w.push(0x41C0 | (an << 9) | src.bits());
             src.emit_ext(Size::L, &mut w, pc, relocs)?;
@@ -889,6 +961,11 @@ fn encode_inst(
                 _ => 0x4A00u16,
             };
             let ea = parse_ea(o0, pc, syms, reloc_syms, pass2)?;
+            if !ea.is_data_alterable() {
+                return Err(format!(
+                    "invalid {mnem} operand `{o0}` (requires data alterable EA)"
+                ));
+            }
             w.push(base_op | (sz.std_bits() << 6) | ea.bits());
             ea.emit_ext(sz, &mut w, pc, relocs)?;
         }
@@ -907,6 +984,11 @@ fn encode_inst(
         }
         "JMP" | "JSR" => {
             let ea = parse_ea(o0, pc, syms, reloc_syms, pass2)?;
+            if !ea.is_control() {
+                return Err(format!(
+                    "invalid {base} effective address `{o0}` (requires control EA)"
+                ));
+            }
             let op = if base == "JMP" { 0x4EC0 } else { 0x4E80 };
             w.push(op | ea.bits());
             ea.emit_ext(Size::L, &mut w, pc, relocs)?;
@@ -950,6 +1032,11 @@ fn encode_inst(
                     _ => 0x0C00u16,
                 };
                 let dst = parse_ea(o1, pc, syms, reloc_syms, pass2)?;
+                if !dst.is_data_alterable() {
+                    return Err(format!(
+                        "invalid {mnem} destination `{o1}` (requires data alterable EA)"
+                    ));
+                }
                 w.push(base_op | (sz.std_bits() << 6) | dst.bits());
                 Ea::Imm(imm_val, imm_reloc).emit_ext(sz, &mut w, pc, relocs.as_deref_mut())?;
                 dst.emit_ext(sz, &mut w, pc, relocs)?;
@@ -964,9 +1051,29 @@ fn encode_inst(
             };
             let dst = parse_ea(o1, pc, syms, reloc_syms, pass2)?;
             if let Some(dn) = parse_dreg(o0) {
+                let valid = if base == "BTST" {
+                    dst.is_data()
+                } else {
+                    dst.is_data_alterable()
+                };
+                if !valid {
+                    return Err(format!(
+                        "invalid {mnem} destination `{o1}` (illegal EA mode on 68000)"
+                    ));
+                }
                 w.push(0x0100 | (dn << 9) | (sub << 6) | dst.bits());
                 dst.emit_ext(Size::B, &mut w, pc, relocs)?;
             } else if let Ea::Imm(bit, false) = parse_ea(o0, pc, syms, reloc_syms, pass2)? {
+                let valid = if base == "BTST" {
+                    dst.is_data() && !matches!(dst, Ea::Imm(_, _))
+                } else {
+                    dst.is_data_alterable()
+                };
+                if !valid {
+                    return Err(format!(
+                        "invalid {mnem} destination `{o1}` (illegal EA mode on 68000)"
+                    ));
+                }
                 w.push(0x0800 | (sub << 6) | dst.bits());
                 w.push((bit & 0xFF) as u16);
                 dst.emit_ext(Size::B, &mut w, pc, relocs)?;
@@ -983,11 +1090,24 @@ fn encode_inst(
                 return Err(format!("{base} immediate #{q} out of range 1..=8"));
             }
             let dst = parse_ea(o1, pc, syms, reloc_syms, pass2)?;
+            if !dst.is_alterable() {
+                return Err(format!(
+                    "invalid {mnem} destination `{o1}` (requires alterable EA)"
+                ));
+            }
+            if sz == Size::B && dst.is_areg() {
+                return Err(format!(
+                    "byte-sized {mnem} cannot target address register `{o1}`"
+                ));
+            }
             let bit8 = if base == "SUBQ" { 0x0100 } else { 0x0000 };
             w.push(0x5000 | bit8 | (((q & 7) as u16) << 9) | (sz.std_bits() << 6) | dst.bits());
             dst.emit_ext(sz, &mut w, pc, relocs)?;
         }
         "ADDA" | "SUBA" | "CMPA" => {
+            if sz == Size::B {
+                return Err(format!("{base}.B is invalid on 68000"));
+            }
             let src = parse_ea(o0, pc, syms, reloc_syms, pass2)?;
             let an = parse_areg(o1).ok_or_else(|| format!("{base} requires An, got `{o1}`"))?;
             let base_op = match base {
@@ -1015,10 +1135,24 @@ fn encode_inst(
             };
             if let Some(dn) = parse_dreg(o1) {
                 let src = parse_ea(o0, pc, syms, reloc_syms, pass2)?;
+                if matches!(base, "AND" | "OR") {
+                    if !src.is_data() {
+                        return Err(format!("invalid {mnem} source `{o0}` (requires data EA)"));
+                    }
+                } else if sz == Size::B && src.is_areg() {
+                    return Err(format!(
+                        "byte-sized {mnem} cannot use address register `{o0}`"
+                    ));
+                }
                 w.push(base_op | (dn << 9) | (sz.std_bits() << 6) | src.bits());
                 src.emit_ext(sz, &mut w, pc, relocs)?;
             } else if let Some(dn) = parse_dreg(o0) {
                 let dst = parse_ea(o1, pc, syms, reloc_syms, pass2)?;
+                if !dst.is_mem_alterable() {
+                    return Err(format!(
+                        "invalid {mnem} destination `{o1}` (requires memory alterable EA)"
+                    ));
+                }
                 w.push(base_op | (dn << 9) | ((sz.std_bits() + 4) << 6) | dst.bits());
                 dst.emit_ext(sz, &mut w, pc, relocs)?;
             } else {
@@ -1028,17 +1162,33 @@ fn encode_inst(
         "EOR" => {
             let dn = parse_dreg(o0).ok_or_else(|| format!("EOR source must be Dn, got `{o0}`"))?;
             let dst = parse_ea(o1, pc, syms, reloc_syms, pass2)?;
+            if !dst.is_data_alterable() {
+                return Err(format!(
+                    "invalid {mnem} destination `{o1}` (requires data alterable EA)"
+                ));
+            }
             w.push(0xB000 | (dn << 9) | ((sz.std_bits() + 4) << 6) | dst.bits());
             dst.emit_ext(sz, &mut w, pc, relocs)?;
         }
         "CMP" => {
             let src = parse_ea(o0, pc, syms, reloc_syms, pass2)?;
+            if sz == Size::B && src.is_areg() {
+                return Err(format!(
+                    "byte-sized {mnem} cannot use address register `{o0}`"
+                ));
+            }
             let dn = parse_dreg(o1).ok_or_else(|| format!("CMP dest must be Dn, got `{o1}`"))?;
             w.push(0xB000 | (dn << 9) | (sz.std_bits() << 6) | src.bits());
             src.emit_ext(sz, &mut w, pc, relocs)?;
         }
         "MULU" | "MULS" | "DIVU" | "DIVS" => {
+            if sz != Size::W {
+                return Err(format!("{mnem} requires word size on 68000"));
+            }
             let src = parse_ea(o0, pc, syms, reloc_syms, pass2)?;
+            if !src.is_data() {
+                return Err(format!("invalid {mnem} source `{o0}` (requires data EA)"));
+            }
             let dn = parse_dreg(o1).ok_or_else(|| format!("{base} dest must be Dn, got `{o1}`"))?;
             let op = match base {
                 "MULU" => 0xC0C0u16,
@@ -1190,8 +1340,10 @@ fn encode_inst(
                 }
             } else if let Some(cond) = scc_cond(base) {
                 let dst = parse_ea(o0, pc, syms, reloc_syms, pass2)?;
-                if matches!(dst, Ea::An(_) | Ea::PcDisp(_) | Ea::Imm(_, _)) {
-                    return Err(format!("invalid {mnem} destination `{o0}`"));
+                if !dst.is_data_alterable() {
+                    return Err(format!(
+                        "invalid {mnem} destination `{o0}` (requires data alterable EA)"
+                    ));
                 }
                 w.push(0x50C0 | (cond << 8) | dst.bits());
                 dst.emit_ext(Size::B, &mut w, pc, relocs)?;
@@ -1794,5 +1946,122 @@ mod tests {
         assert_eq!(&out.bin[nz..nz + 2], &[0x60, 0x00]);
         // No 32-bit Long relaxations -> no warning.
         assert!(out.warnings.is_empty());
+    }
+
+    #[test]
+    fn issue1066_rejects_illegal_mc68000_effective_address_categories() {
+        let illegal = [
+            // OR / AND: An source or non-memory-alterable destination
+            "or.l a1, d1",
+            "and.w a0, d0",
+            "or.l d0, a1",
+            "and.w d0, #1",
+            "or.b d0, lbl(pc)",
+            "add.l d0, a1",
+            "sub.w d0, #4",
+            // EOR: An, PC-relative, or immediate destination
+            "eor.l d0, a1",
+            "eor.w d0, #1",
+            "eor.b d0, lbl(pc)",
+            // MULU / MULS / DIVU / DIVS: An source or non-word size
+            "mulu.w a0, d0",
+            "muls.w a1, d1",
+            "divu.w a2, d2",
+            "divs.w a3, d3",
+            "mulu.l d1, d0",
+            // Byte-sized An direct
+            "add.b a0, d0",
+            "sub.b a1, d1",
+            "cmp.b a2, d2",
+            "move.b a0, d0",
+            "move.b d0, a0",
+            "movea.b d0, a0",
+            "addq.b #1, a0",
+            "subq.b #1, a1",
+            "adda.b d0, a0",
+            "suba.b d0, a0",
+            "cmpa.b d0, a0",
+            // Non-alterable MOVE / ADDQ / SUBQ destinations
+            "move.l d0, #1",
+            "move.l d0, lbl(pc)",
+            "addq.l #1, lbl(pc)",
+            "subq.w #1, #2",
+            // Unary / bit / immediate ALU ops
+            "clr.l a0",
+            "tst.l a0",
+            "tst.w #1",
+            "tst.b lbl(pc)",
+            "not.w a1",
+            "neg.l lbl(pc)",
+            "btst d0, a0",
+            "btst #3, a0",
+            "btst #3, #7",
+            "bset #1, a0",
+            "bclr d0, lbl(pc)",
+            "bchg #0, #1",
+            "ori.w #1, a0",
+            "andi.l #$FF, lbl(pc)",
+            "eori.b #1, #2",
+            "addi.l #4, a1",
+            "subi.w #2, a2",
+            "cmpi.l #0, a0",
+            "cmpi.w #0, lbl(pc)",
+            // Control EAs for LEA / JMP / JSR
+            "lea d0, a0",
+            "lea (a0)+, a1",
+            "lea #4, a0",
+            "jmp d0",
+            "jsr (a0)+",
+            // MOVE SR / CCR
+            "move.w sr, a0",
+            "move.w a0, ccr",
+            "move.w a0, sr",
+        ];
+        for inst in illegal {
+            let src = format!("lbl:\n    {inst}\n    rts\n");
+            assert!(
+                assemble_m68k(&src, 0, 0xFFFF, None).is_err(),
+                "expected illegal MC68000 instruction `{inst}` to be rejected"
+            );
+        }
+
+        // Legal MC68000 forms that must continue to assemble cleanly.
+        let legal = "\
+        lbl:
+            or.l d0, d1
+            or.l (a1), d1
+            or.l d1, (a1)
+            and.w #3, d0
+            eor.l d0, d1
+            eor.w d0, (a0)
+            mulu.w (a0), d0
+            divs.w #5, d1
+            add.w a0, d0
+            add.l a1, d1
+            sub.l a0, d0
+            cmp.w a0, d0
+            move.l a0, d0
+            move.w d0, a0
+            movea.l a1, a0
+            adda.w d0, a0
+            suba.l #4, a7
+            cmpa.l a0, a1
+            addq.l #4, a7
+            subq.w #2, a0
+            btst d0, #7
+            btst d0, lbl(pc)
+            btst #3, lbl(pc)
+            btst #3, d0
+            bset #2, (a0)
+            clr.l (a0)+
+            tst.w d0
+            lea lbl(pc), a0
+            jmp (a0)
+            jsr lbl(pc)
+            move.w sr, d0
+            move.w #0, ccr
+            rts
+        ";
+        assemble_m68k(legal, 0, 0xFFFF, None).expect("legal MC68000 forms must assemble");
     }
 }
