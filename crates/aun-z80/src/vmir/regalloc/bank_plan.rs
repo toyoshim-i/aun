@@ -48,6 +48,7 @@ pub(super) struct ShadowBundleProfile {
     pub access_cnt: u32,
     pub max_depth: u32,
     pub remat: bool,
+    pub remat_load_mem16: bool,
     pub single_use_load_mem16: bool,
     pub main_gpr_clobbered: bool,
     pub size_mode: bool,
@@ -580,16 +581,27 @@ impl BankPlan {
             }
             let mut cross_w = 0u64;
             let mut cross_cnt = 0u32;
+            let mut idx_mov_w = 0u64;
+            let mut idx_mov_cnt = 0u32;
             for &(n, w, _, _) in &mov16_edges[r] {
-                if let Some(nloc) = root_color[n]
-                    && nloc.gpr_bank() == Some(RegBank::Main)
-                {
-                    cross_w = cross_w.saturating_add(w);
-                    cross_cnt = cross_cnt.saturating_add(1);
+                if let Some(nloc) = root_color[n] {
+                    if nloc.gpr_bank() == Some(RegBank::Main) {
+                        cross_w = cross_w.saturating_add(w);
+                        cross_cnt = cross_cnt.saturating_add(1);
+                    } else if matches!(nloc, PhysLoc::Reg16(PhysReg16::IX | PhysReg16::IY)) {
+                        idx_mov_w = idx_mov_w.saturating_add(w);
+                        idx_mov_cnt = idx_mov_cnt.saturating_add(1);
+                    }
                 }
             }
-            let direct_w = prof.weight.saturating_sub(cross_w);
-            let direct_cnt = prof.access_cnt.saturating_sub(cross_cnt);
+            let direct_w = prof
+                .weight
+                .saturating_sub(cross_w)
+                .saturating_sub(idx_mov_w);
+            let direct_cnt = prof
+                .access_cnt
+                .saturating_sub(cross_cnt)
+                .saturating_sub(idx_mov_cnt);
 
             // Catch loop-weighted cross-bank copies including uncoalesced 2-address tied pairs
             // (`SbcHl`/`Add16`/`AdcHl`) before `is_outer_carried` bypasses.
@@ -598,12 +610,22 @@ impl BankPlan {
             {
                 return true;
             }
-            if is_outer_carried {
+            // Only bypass the cross-bank-vs-RAM cost model for outer-loop values (`max_depth > 0`)
+            // carried across a deeper inner loop: a depth-0 value accessed only outside all loops
+            // has 0 inner-loop instructions in both Alt and RAM, so it must still beat RAM cost.
+            if is_outer_carried && prof.max_depth > 0 {
                 return cross_w > 0 && direct_w == 0;
             }
             // Rematerializable 16-bit constants (`ld rr, nn`: 3B / 10T) beat cross-bank Mov16
             // (4B / 29T) at every depth, and beat isolated depth-0 `exx` transitions.
             if prof.remat && (copy_cross_w > 0 || (prof.max_depth == 0 && !has_alt_nb)) {
+                return true;
+            }
+            // Rematerializable `LoadMem16` has zero spill-store cost (the def is deleted on spill
+            // and re-emitted directly as `ld rr, (nn)` = 3-4B / 16-20T at each use), strictly
+            // beating `ld rr', (nn)` + cross-bank `exx; push; exx; pop` (4B / 29T) whenever there
+            // are no direct Alt uses (`direct_cnt <= 1`, i.e. only the load def itself).
+            if prof.remat_load_mem16 && cross_cnt > 0 && direct_cnt <= 1 {
                 return true;
             }
             if prof.single_use_load_mem16
@@ -623,11 +645,15 @@ impl BankPlan {
                 }
                 let direct_op_b = if has_alt_nb { 1u32 } else { 3u32 };
                 let direct_op_t = if has_alt_nb { 6u64 } else { 14u64 };
+                let idx_sh_b = if has_alt_nb { 3u32 } else { 4u32 };
+                let idx_sh_t = if has_alt_nb { 25u64 } else { 29u64 };
                 let sh_b = cross_cnt
                     .saturating_mul(4)
+                    .saturating_add(idx_mov_cnt.saturating_mul(idx_sh_b))
                     .saturating_add(direct_cnt.saturating_mul(direct_op_b));
                 let sh_t = cross_w
                     .saturating_mul(29)
+                    .saturating_add(idx_mov_w.saturating_mul(idx_sh_t))
                     .saturating_add(direct_w.saturating_mul(direct_op_t));
                 let (ram_direct_b, ram_direct_t) = if cand == PhysLoc::Reg16(PhysReg16::HLAlt) {
                     // `ld hl, (nn)` / `ld (nn), hl` has no ED prefix (3B / 16T).
@@ -637,9 +663,11 @@ impl BankPlan {
                 };
                 let ram_b = cross_cnt
                     .saturating_mul(3)
+                    .saturating_add(idx_mov_cnt.saturating_mul(4))
                     .saturating_add(direct_cnt.saturating_mul(ram_direct_b));
                 let ram_t = cross_w
                     .saturating_mul(16)
+                    .saturating_add(idx_mov_w.saturating_mul(20))
                     .saturating_add(direct_w.saturating_mul(ram_direct_t));
                 if shadow_loses_cost(sh_b, sh_t, ram_b, ram_t, prof.size_mode) {
                     return true;
@@ -767,5 +795,99 @@ impl BankPlan {
             }
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vetoes_depth0_outer_carried_16bit_with_idx_and_main_copies() {
+        let mut plan = BankPlan::default();
+        plan.outer_carried_shadow.insert(0);
+        let root_color = vec![
+            None,
+            Some(PhysLoc::Reg16(PhysReg16::BC)),
+            Some(PhysLoc::Reg16(PhysReg16::IX)),
+            Some(PhysLoc::Reg16(PhysReg16::HL)),
+        ];
+        let copy_aff = vec![vec![(1, 1), (3, 1)], vec![], vec![], vec![]];
+        let bank_aff = vec![vec![]; 4];
+        let mov16_edges = vec![
+            vec![(1, 1, 0, false), (2, 1, 0, true), (3, 1, 0, true)],
+            vec![],
+            vec![],
+            vec![],
+        ];
+        let depth0_prof = ShadowBundleProfile {
+            root: 0,
+            class: RegClass::Any16,
+            weight: 3,
+            access_cnt: 3,
+            max_depth: 0,
+            remat: false,
+            remat_load_mem16: false,
+            single_use_load_mem16: false,
+            main_gpr_clobbered: true,
+            size_mode: true,
+        };
+        assert!(plan.vetoes_shadow_cand(
+            &depth0_prof,
+            PhysLoc::Reg16(PhysReg16::DEAlt),
+            &root_color,
+            &copy_aff,
+            &bank_aff,
+            &mov16_edges,
+        ));
+
+        // Same outer-carried bundle with direct outer-loop Alt ops (`max_depth > 0`) stays allowed.
+        let depth1_prof = ShadowBundleProfile {
+            weight: 40,
+            access_cnt: 5,
+            max_depth: 1,
+            ..depth0_prof
+        };
+        assert!(!plan.vetoes_shadow_cand(
+            &depth1_prof,
+            PhysLoc::Reg16(PhysReg16::DEAlt),
+            &root_color,
+            &copy_aff,
+            &bank_aff,
+            &mov16_edges,
+        ));
+    }
+
+    #[test]
+    fn vetoes_multi_use_remat_load_mem16_with_only_cross_bank_uses() {
+        let plan = BankPlan::default();
+        let root_color = vec![
+            None,
+            Some(PhysLoc::Reg16(PhysReg16::DE)),
+            Some(PhysLoc::Reg16(PhysReg16::HL)),
+        ];
+        let copy_aff = vec![vec![(1, 1), (2, 1)], vec![], vec![]];
+        let bank_aff = vec![vec![]; 3];
+        let mov16_edges = vec![vec![(1, 1, 0, true), (2, 1, 0, true)], vec![], vec![]];
+        let prof = ShadowBundleProfile {
+            root: 0,
+            class: RegClass::Any16,
+            weight: 3,
+            access_cnt: 3, // 1 LoadMem16 def + 2 cross-bank Main uses
+            max_depth: 0,
+            remat: false,
+            remat_load_mem16: true,
+            single_use_load_mem16: false,
+            main_gpr_clobbered: true,
+            size_mode: true,
+        };
+        assert!(plan.vetoes_shadow_cand(
+            &prof,
+            PhysLoc::Reg16(PhysReg16::DEAlt),
+            &root_color,
+            &copy_aff,
+            &bank_aff,
+            &mov16_edges,
+        ));
     }
 }

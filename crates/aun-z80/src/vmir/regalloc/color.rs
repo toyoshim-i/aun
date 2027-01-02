@@ -840,6 +840,7 @@ pub(super) fn color_graph(
     let mut b_is_multi_block: Vec<bool> = vec![false; nv];
     let mut b_hint: Vec<Option<PhysLoc>> = vec![None; nv];
     let mut b_remat: Vec<bool> = vec![false; nv];
+    let mut b_remat_load_mem16: Vec<bool> = vec![false; nv];
     let mut b_unspillable: Vec<bool> = vec![false; nv];
     let mut b_single_use_load_mem16: Vec<bool> = vec![false; nv];
     let mut b_deg: Vec<usize> = vec![0; nv];
@@ -852,6 +853,7 @@ pub(super) fn color_graph(
         let mut any_multi_block = false;
         let mut hint = None;
         let mut all_remat = true;
+        let mut all_remat_load_mem16 = true;
         let mut any_unspillable = false;
         let mut all_unspillable = true;
         for &m in &members[r] {
@@ -879,6 +881,12 @@ pub(super) fn color_graph(
             ) {
                 all_remat = false;
             }
+            if !matches!(
+                liveness.is_rematerializable(VReg(m as u32)),
+                Some(super::super::liveness::RematOp::LoadMem16(_))
+            ) {
+                all_remat_load_mem16 = false;
+            }
             if func.vregs[m].unspillable {
                 any_unspillable = true;
             } else {
@@ -900,6 +908,7 @@ pub(super) fn color_graph(
         b_max_depth[r] = max_d;
         b_is_multi_block[r] = any_multi_block;
         b_remat[r] = all_remat && !any_unspillable;
+        b_remat_load_mem16[r] = all_remat_load_mem16 && !any_unspillable;
         b_unspillable[r] = all_unspillable;
         b_single_use_load_mem16[r] = members[r].len() == 1
             && is_load_mem16_def[members[r][0]]
@@ -1276,6 +1285,7 @@ pub(super) fn color_graph(
                     access_cnt: b_access_cnt[r],
                     max_depth: b_max_depth[r],
                     remat: b_remat[r],
+                    remat_load_mem16: b_remat_load_mem16[r],
                     single_use_load_mem16: b_single_use_load_mem16[r],
                     main_gpr_clobbered,
                     size_mode: func.size_mode,
