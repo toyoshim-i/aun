@@ -572,14 +572,26 @@ fn mark_unread_frame_stores(lines: &[String], dead: &mut [bool]) {
             stores.push((i, disp, size_bytes(sz)));
             continue;
         }
-        let Some((disp, len)) = a5_access(t) else {
+        let Some(access) = a5_access(t) else {
             // An address of unknown extent, or the base register itself.
             return;
         };
-        let from = (disp - lo).max(0);
-        let to = (disp - lo).saturating_add(len).min(read.len() as i32);
-        for b in from..to {
-            read[b as usize] = true;
+        match access {
+            A5Access::AddrOf(disp) => {
+                // `lea`/`pea` of an unrelated global outside `[lo..=hi]` cannot alias this
+                // function's private static frame (#1067). Only addresses formed inside `[lo..=hi]`
+                // conservatively mark `[disp..=hi]` as read.
+                if disp >= lo && disp <= hi {
+                    read[(disp - lo) as usize..].fill(true);
+                }
+            }
+            A5Access::Span(disp, len) => {
+                let from = (disp - lo).max(0);
+                let to = (disp - lo).saturating_add(len).min(read.len() as i32);
+                for b in from..to {
+                    read[b as usize] = true;
+                }
+            }
         }
     }
     // A later read elsewhere in the function need not keep a store
@@ -629,20 +641,89 @@ fn a5_disp(ea: &str) -> i32 {
     ea.trim_end_matches("(a5)").parse().unwrap_or(0)
 }
 
-/// The bytes `(displacement, length)` a line may touch through its `a5` operands. An address
-/// formed by `lea` reaches everything from there on. `None` if that cannot be told.
-fn a5_access(t: &str) -> Option<(i32, i32)> {
+enum A5Access {
+    /// Concrete byte span `[disp .. disp + len)`.
+    Span(i32, i32),
+    /// Pointer formation (`lea`/`pea`) at `disp(a5)`.
+    AddrOf(i32),
+}
+
+fn movem_reg_idx(tok: &str) -> Option<u8> {
+    let t = tok.trim();
+    if t.eq_ignore_ascii_case("sp") {
+        return Some(15);
+    }
+    let b = t.as_bytes();
+    if b.len() != 2 || !(b'0'..=b'7').contains(&b[1]) {
+        return None;
+    }
+    let n = b[1] - b'0';
+    match b[0].to_ascii_lowercase() {
+        b'd' => Some(n),
+        b'a' => Some(8 + n),
+        _ => None,
+    }
+}
+
+fn movem_reglist_count(s: &str) -> Option<i32> {
+    let mut mask = 0u16;
+    for part in s.trim().split('/') {
+        let p = part.trim();
+        if let Some((a, b)) = p.split_once('-') {
+            let lo = movem_reg_idx(a)?;
+            let hi = movem_reg_idx(b)?;
+            if lo > hi {
+                return None;
+            }
+            for bit in lo..=hi {
+                mask |= 1u16 << bit;
+            }
+        } else {
+            mask |= 1u16 << movem_reg_idx(p)?;
+        }
+    }
+    (mask != 0).then_some(mask.count_ones() as i32)
+}
+
+/// The bytes a line may touch through its `a5` operands, or `None` if that cannot be told.
+fn a5_access(t: &str) -> Option<A5Access> {
     let (mnemonic, rest) = t.split_once(' ')?;
-    let mut ops = match split_operands(rest) {
+    let raw_ops = match split_operands(rest) {
         Some((a, b)) => vec![a.trim(), b.trim()],
         None => vec![rest.trim()],
     };
+    let mut ops = raw_ops.clone();
     ops.retain(|op| op.contains("a5"));
     if ops.is_empty() || !ops.iter().all(|op| is_a5_ea(op)) {
         return None;
     }
+    if matches!(mnemonic, "lea" | "pea") {
+        if ops.len() != 1 {
+            return None;
+        }
+        return Some(A5Access::AddrOf(a5_disp(ops[0])));
+    }
+    if mnemonic.starts_with("movem") {
+        if ops.len() != 1 || raw_ops.len() != 2 {
+            return None;
+        }
+        let disp = a5_disp(ops[0]);
+        let elem = match mnemonic.rsplit_once('.') {
+            Some((_, "w")) => 2,
+            Some((_, "l")) | None => 4,
+            _ => return None,
+        };
+        let other = if raw_ops[0] == ops[0] {
+            raw_ops[1]
+        } else {
+            raw_ops[0]
+        };
+        let len = movem_reglist_count(other)
+            .and_then(|n| n.checked_mul(elem))
+            .unwrap_or(i32::MAX);
+        return Some(A5Access::Span(disp, len));
+    }
     let len = match mnemonic.rsplit_once('.') {
-        _ if matches!(mnemonic, "lea" | "pea") || mnemonic.starts_with("movem") => i32::MAX,
         Some((_, "b")) => 1,
         Some((_, "w")) => 2,
         Some((_, "l")) => 4,
@@ -652,7 +733,7 @@ fn a5_access(t: &str) -> Option<(i32, i32)> {
     };
     let lo = ops.iter().map(|op| a5_disp(op)).min()?;
     let hi = ops.iter().map(|op| a5_disp(op)).max()?;
-    Some((lo, (hi - lo).saturating_add(len)))
+    Some(A5Access::Span(lo, (hi - lo).saturating_add(len)))
 }
 
 /// Whether the straight-line code at `rest` sets the condition codes before it reads them.
@@ -1206,6 +1287,51 @@ __fn_peephole_opts:
         assert!(opt(&format!("    rts\nmain:\n{main}\n{dead}")).contains("d0, -80(a5)"));
         assert!(opt("    move.l d0, -60(a5)\n").contains("-60(a5)"));
         assert!(opt("    move.b d0, -80(a5)\n    bmi __fn_f_bb1\n").contains("-80(a5)"));
+    }
+
+    #[test]
+    fn issue1067_out_of_frame_lea_pea_movem_do_not_disable_dead_frame_store_dropping() {
+        // Real-world RinGoTo layout: private frame at -32354..=-32331, unrelated global DISK2 at -32768.
+        let marker = super::frame_marker(Some((-32354, -32331)));
+        let opt = |body: &str| super::optimize_asm(&format!("__fn_f:\n{marker}\n{body}    rts\n"));
+
+        // `lea` / `pea` / bounded `movem` below `frame_lo` (and above `frame_hi`) must not mark
+        // private frame slots as read.
+        let body = "\
+    lea -32768(a5), a6
+    pea -32764(a5)
+    movem.l -32760(a5), d0-d2
+    lea -32000(a5), a1
+    move.b d2, d0
+    andi.b #$00000003, d0
+    move.b d0, -32336(a5)
+    move.l 44(a3), d0
+    move.l d0, -32352(a5)
+    move.l d0, -32348(a5)
+";
+        let got = opt(body);
+        assert!(
+            !got.contains("-32336(a5)")
+                && !got.contains("-32352(a5)")
+                && !got.contains("-32348(a5)"),
+            "expected dead frame stores dropped despite out-of-frame lea/pea/movem:\n{got}"
+        );
+
+        // An in-frame `lea` or overlapping `movem` must still protect the addressed bytes.
+        assert!(
+            opt("    lea -32354(a5), a0\n    move.l d0, -32352(a5)\n").contains("-32352(a5)"),
+            "in-frame lea must protect subsequent frame bytes"
+        );
+        assert!(
+            opt("    movem.l -32360(a5), d0-d2\n    move.l d0, -32352(a5)\n")
+                .contains("-32352(a5)"),
+            "movem overlapping -32352 must protect it"
+        );
+        assert!(
+            !opt("    movem.l -32360(a5), d0-d1\n    move.l d0, -32352(a5)\n")
+                .contains("-32352(a5)"),
+            "movem ending at -32353 must not protect -32352"
+        );
     }
 
     #[test]
