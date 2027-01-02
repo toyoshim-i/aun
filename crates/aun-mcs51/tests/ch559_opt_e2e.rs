@@ -959,3 +959,73 @@ fn issue967_mcs51_mul32_and_widening_mul16x16_use_hardware_mul_ab() {
         );
     }
 }
+
+#[test]
+fn issue1065_eliminates_dead_clock_cfg_iram_frame_spills() {
+    let src = r#"
+        target ch559 : mcs51 {
+            space Data  : data  @ 0x08..0x7F;
+            space IData : idata @ 0x80..0xFF;
+            space XData : xdata @ 0x0000..0x17FF;
+            stack IStack @ 0x80..0xFF;
+        }
+
+        const SAFE_MOD: u8 = 0xA1u8;
+        const CLOCK_CFG: u8 = 0xB3u8;
+        const MASK_SYS_CK_DIV: u8 = 0x1Fu8;
+
+        #[space(XData)]
+        static mut OUT_CLK: u8 @ 0x0160;
+
+        #[inline(never)]
+        pub fn set_clock_div6() {
+            io_out(SAFE_MOD, 0x55u8);
+            io_out(SAFE_MOD, 0xAAu8);
+            let next_clk: u8 = (io_in(CLOCK_CFG) & (MASK_SYS_CK_DIV ^ 0xFFu8)) | 6u8;
+            io_out(CLOCK_CFG, next_clk);
+            io_out(SAFE_MOD, 0x00u8);
+        }
+
+        pub fn main() {
+            set_clock_div6();
+            OUT_CLK = io_in(CLOCK_CFG);
+        }
+    "#;
+
+    // In release mode, eliminating the 3 dead `mov 0xXX, a` frame spills keeps the `CLOCK_CFG`
+    // write well inside CH559's hardware SAFE_MOD window so `sim559` latches the new divider (6).
+    let (out, sim) = compile_and_run_ch559(src, 100_000, true);
+    assert_eq!(
+        sim.memory.xram[0x0160] & 0x1F,
+        6,
+        "expected CLOCK_CFG divider 6 latched inside SAFE_MOD window; got 0x{:02X}\n{}",
+        sim.memory.xram[0x0160],
+        out.asm_listing
+    );
+
+    let fn_start = out
+        .asm_listing
+        .find("\n__fn_set_clock_div6:\n")
+        .expect("__fn_set_clock_div6 label missing");
+    let rest = &out.asm_listing[fn_start + 1..];
+    let fn_end = rest.find("\nmain:\n").unwrap_or(rest.len());
+    let fn_asm = &rest[..fn_end];
+    // Must contain zero dead IRAM frame spills (`mov 0x08..0x7F, a`).
+    let has_iram_spill = fn_asm.lines().any(|l| {
+        let t = l.trim();
+        t.starts_with("mov 0x")
+            && t.ends_with(", a")
+            && u8::from_str_radix(&t[6..8], 16).is_ok_and(|a| a < 0x80)
+    });
+    assert!(
+        !has_iram_spill,
+        "issue #1065: unexpected dead IRAM frame spill in set_clock_div6:\n{fn_asm}"
+    );
+    assert!(
+        fn_asm.contains("mov a, 0xB3")
+            && fn_asm.contains("anl a, #0xE0")
+            && fn_asm.contains("orl a, #0x06")
+            && fn_asm.contains("mov 0xB3, a"),
+        "expected tight 4-instruction SFR RMW sequence:\n{fn_asm}"
+    );
+}

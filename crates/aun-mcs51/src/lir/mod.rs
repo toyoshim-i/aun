@@ -1,5 +1,7 @@
 //! Typed MCS-51 Low-Level IR (LIR), peephole optimizer, and fixed-point branch/call relaxer.
 
+mod dse;
+
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
@@ -470,41 +472,92 @@ fn is_internal_bb_label(l: &str) -> bool {
 /// Runs basic-block peephole optimizations per function chunk in parallel via
 /// `aun_ir::lir_opt::run_parallel_fn_peephole`, preserving canonical order and determinism.
 pub fn peephole_optimize(items: &mut Vec<Mcs51Item>) {
+    peephole_optimize_with_frames(items, &HashMap::new(), &HashSet::new());
+}
+
+/// Like [`peephole_optimize`], additionally eliminating dead stores to each function's
+/// non-escaped private direct IRAM (`0x08..0x7F`) frame slots (#1065).
+pub fn peephole_optimize_with_frames(
+    items: &mut Vec<Mcs51Item>,
+    private_iram: &HashMap<String, u128>,
+    known_fn_labels: &HashSet<String>,
+) {
     if items.is_empty() {
         return;
     }
     let mut units: Vec<aun_ir::lir_opt::FnUnit<Mcs51Item>> = Vec::new();
+    let mut unit_masks: Vec<u128> = Vec::new();
     let mut cur: Vec<Mcs51Item> = Vec::new();
+    let mut cur_mask: u128 = 0;
     let mut prev_ret = false;
+    let flush = |cur: &mut Vec<Mcs51Item>,
+                 cur_mask: &mut u128,
+                 units: &mut Vec<aun_ir::lir_opt::FnUnit<Mcs51Item>>,
+                 unit_masks: &mut Vec<u128>| {
+        if cur.is_empty() {
+            return;
+        }
+        let has_code = cur.iter().any(|i| matches!(i, Mcs51Item::Inst(_)));
+        units.push(if has_code {
+            aun_ir::lir_opt::FnUnit::code(std::mem::take(cur))
+        } else {
+            aun_ir::lir_opt::FnUnit::non_code(std::mem::take(cur))
+        });
+        unit_masks.push(std::mem::take(cur_mask));
+    };
     for item in items.drain(..) {
-        let starts_new_fn =
-            prev_ret && matches!(&item, Mcs51Item::Label(l) if !is_internal_bb_label(l));
-        if starts_new_fn && !cur.is_empty() {
-            let has_code = cur.iter().any(|i| matches!(i, Mcs51Item::Inst(_)));
-            units.push(if has_code {
-                aun_ir::lir_opt::FnUnit::code(std::mem::take(&mut cur))
-            } else {
-                aun_ir::lir_opt::FnUnit::non_code(std::mem::take(&mut cur))
-            });
+        let starts_new_fn = match &item {
+            Mcs51Item::Label(l) => {
+                known_fn_labels.contains(l) || (prev_ret && !is_internal_bb_label(l))
+            }
+            Mcs51Item::Org(_) | Mcs51Item::Db(_) | Mcs51Item::Dw(_) | Mcs51Item::Ds(_) => {
+                cur_mask != 0
+            }
+            _ => false,
+        };
+        if starts_new_fn {
+            flush(&mut cur, &mut cur_mask, &mut units, &mut unit_masks);
+        }
+        if cur.is_empty()
+            && let Mcs51Item::Label(l) = &item
+        {
+            cur_mask = private_iram.get(l).copied().unwrap_or(0);
         }
         prev_ret = matches!(&item, Mcs51Item::Inst(Mcs51Inst::Ret | Mcs51Inst::Reti));
         cur.push(item);
     }
-    if !cur.is_empty() {
-        let has_code = cur.iter().any(|i| matches!(i, Mcs51Item::Inst(_)));
-        units.push(if has_code {
-            aun_ir::lir_opt::FnUnit::code(cur)
-        } else {
-            aun_ir::lir_opt::FnUnit::non_code(cur)
-        });
-    }
+    flush(&mut cur, &mut cur_mask, &mut units, &mut unit_masks);
+
+    // Pair each chunk's private IRAM mask deterministically by tagging non-zero masks.
+    let masks_by_first_label: HashMap<String, u128> = units
+        .iter()
+        .zip(unit_masks.iter())
+        .filter_map(|(u, &m)| {
+            if m == 0 {
+                return None;
+            }
+            match u.items.first() {
+                Some(Mcs51Item::Label(l)) => Some((l.clone(), m)),
+                _ => None,
+            }
+        })
+        .collect();
+
     *items = aun_ir::lir_opt::run_parallel_fn_peephole("mcs51::peephole", units, |mut chunk| {
-        peephole_optimize_chunk(&mut chunk);
+        let mask = match chunk.first() {
+            Some(Mcs51Item::Label(l)) => masks_by_first_label.get(l).copied().unwrap_or(0),
+            _ => 0,
+        };
+        peephole_optimize_chunk(&mut chunk, mask, known_fn_labels);
         chunk
     });
 }
 
-fn peephole_optimize_chunk(items: &mut Vec<Mcs51Item>) {
+fn peephole_optimize_chunk(
+    items: &mut Vec<Mcs51Item>,
+    private_mask: u128,
+    known_fn_labels: &HashSet<String>,
+) {
     for _round in 0..4 {
         let before_len = items.len();
         let mut changed = false;
@@ -1119,6 +1172,14 @@ fn peephole_optimize_chunk(items: &mut Vec<Mcs51Item>) {
             i += 1;
         }
         *items = out2;
+
+        // Pass C (#1065): backward liveness-based dead store elimination on function-private,
+        // non-escaped direct IRAM (`0x08..0x7F`) frame slots.
+        if private_mask != 0
+            && dse::eliminate_dead_frame_stores_in_chunk(items, private_mask, known_fn_labels)
+        {
+            changed = true;
+        }
 
         if !changed && items.len() == before_len {
             break;

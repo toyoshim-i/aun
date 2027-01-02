@@ -1253,6 +1253,130 @@ fn prepare_mcs51_mir(program: &IrProgram, opts: &CompileOptions) -> aun_ir::pipe
     aun_ir::pipeline::prepare(program, TargetArch::Mcs51, &prep)
 }
 
+/// Computes `(private_iram, known_fn_labels)` for LIR dead frame-store elimination (#1065):
+/// each non-reentrant function maps to the bitmask of direct IRAM bytes (`0x08..0x7F`) belonging
+/// strictly to its own non-escaped *Uchiguri* frame (disjoint from globals, escaped locals, and
+/// callee frames/parameter slots).
+fn compute_private_iram_masks(
+    program: &IrProgram,
+    layout: &Mcs51Layout,
+) -> (HashMap<String, u128>, std::collections::HashSet<String>) {
+    let mut known_fn_labels: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for f in &program.functions {
+        if !f.is_test && !f.blocks.is_empty() {
+            known_fn_labels.insert(fn_label(program, f.id));
+        }
+    }
+    for (&ext_id, body) in &program.naked_bodies {
+        let lbl = body
+            .export_name
+            .clone()
+            .unwrap_or_else(|| format!("_{}", program.externs[ext_id as usize].name));
+        known_fn_labels.insert(lbl);
+    }
+
+    let span_mask = |reg: SlotRegion, sz: u16| -> u128 {
+        let SlotRegion::Data(a) = reg else {
+            return 0;
+        };
+        let mut m = 0u128;
+        for off in 0..sz {
+            let addr = u16::from(a) + off;
+            if (0x08..0x80).contains(&addr) {
+                m |= 1u128 << addr;
+            }
+        }
+        m
+    };
+
+    let mut global_data_mask = 0u128;
+    for ga in &layout.globals {
+        if ga.space == PtrSpace::Data && ga.rom_label.is_none() {
+            for off in 0..ga.size {
+                let addr = ga.addr.wrapping_add(off);
+                if (0x08..0x80).contains(&addr) {
+                    global_data_mask |= 1u128 << addr;
+                }
+            }
+        }
+    }
+
+    let mut fn_all_data_masks: Vec<u128> = vec![0u128; program.functions.len()];
+    let mut fn_escaped_masks: Vec<u128> = vec![0u128; program.functions.len()];
+    for f in &program.functions {
+        if f.is_test || f.blocks.is_empty() {
+            continue;
+        }
+        let fid = f.id;
+        let escaped = f.escaped_locals();
+        // Exclude every slot whose address is taken via `AddrLocal` (even when `escaped_locals()`
+        // treats direct `LoadPtr`/`StorePtr` as non-escaping), matching `layout/coloring.rs`.
+        let mut addr_taken: std::collections::HashSet<SlotId> = std::collections::HashSet::new();
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                if let IrInst::AddrLocal { slot, .. } = inst {
+                    addr_taken.insert(*slot);
+                }
+            }
+        }
+        let vsizes = crate::layout::val_byte_sizes(program, f);
+        let mut all_m = 0u128;
+        let mut esc_m = 0u128;
+        for (si, sl) in f.locals.iter().enumerate() {
+            let sz = program.type_size(&sl.ty).max(1);
+            let m = layout
+                .slot_locs
+                .get(&(fid, sl.id))
+                .map_or(0, |&loc| span_mask(loc, sz))
+                | layout
+                    .slot_ptr_tags
+                    .get(&(fid, sl.id))
+                    .map_or(0, |&loc| span_mask(loc, 1));
+            all_m |= m;
+            if escaped.get(si).copied().unwrap_or(false) || addr_taken.contains(&sl.id) {
+                esc_m |= m;
+            }
+        }
+        for v in 0..f.next_val {
+            let sz = vsizes.get(v as usize).copied().unwrap_or(1).max(1);
+            all_m |= layout
+                .val_locs
+                .get(&(fid, v))
+                .map_or(0, |&loc| span_mask(loc, sz))
+                | layout
+                    .val_ptr_tags
+                    .get(&(fid, v))
+                    .map_or(0, |&loc| span_mask(loc, 1));
+        }
+        fn_all_data_masks[fid as usize] = all_m;
+        fn_escaped_masks[fid as usize] = esc_m;
+    }
+
+    let mut private_iram: HashMap<String, u128> = HashMap::new();
+    for f in &program.functions {
+        if f.is_test || f.blocks.is_empty() || f.is_reentrant {
+            continue;
+        }
+        let fid = f.id as usize;
+        let mut mask = fn_all_data_masks[fid];
+        mask &= !fn_escaped_masks[fid];
+        mask &= !global_data_mask;
+        // Defensive exclusion of every direct callee's frame (including parameter slots).
+        if let Some(callees) = layout.fn_callees.get(fid) {
+            for &cid in callees {
+                if cid != fid {
+                    mask &= !fn_all_data_masks[cid];
+                }
+            }
+        }
+        if mask != 0 {
+            private_iram.insert(fn_label(program, f.id), mask);
+        }
+    }
+
+    (private_iram, known_fn_labels)
+}
+
 pub fn compile(program: &IrProgram, opts: CompileOptions) -> Result<Mcs51Output, String> {
     let prog = prepare_mcs51_mir(program, &opts);
     let layout = compute_layout(&prog, opts.code_origin, opts.allow_budget_overflow)?;
@@ -1260,7 +1384,8 @@ pub fn compile(program: &IrProgram, opts: CompileOptions) -> Result<Mcs51Output,
     cg.emit_program()?;
     let mut lir_items = crate::lir::parse_lir(&cg.asm);
     if opts.release {
-        crate::lir::peephole_optimize(&mut lir_items);
+        let (private_iram, known_fn_labels) = compute_private_iram_masks(&prog, &layout);
+        crate::lir::peephole_optimize_with_frames(&mut lir_items, &private_iram, &known_fn_labels);
         crate::lir::prune_unused_isr_saves(&prog, &mut lir_items);
         crate::lir::relax_branches(&mut lir_items);
     }
